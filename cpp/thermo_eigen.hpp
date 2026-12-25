@@ -844,7 +844,8 @@ inline void svd_split_super_two_site_cpp(
     double& norm_factor_out,
     double& s_vn_out,
     std::vector<int>& q_mid_out,
-    double svd_cutoff = 1.0e-13
+    double svd_cutoff = 1.0e-13,
+    double* discarded_weight_out = nullptr
 ) {
     const int d2 = d * d;
     const double raw_norm = theta_mat.norm();
@@ -875,6 +876,9 @@ inline void svd_split_super_two_site_cpp(
         }
         Eigen::VectorXd s_k = sv.head(keep);
         const double s_norm = s_k.norm();
+        if (discarded_weight_out != nullptr) {
+            *discarded_weight_out = std::max(0.0, 1.0 - s_norm * s_norm);
+        }
         s_k /= s_norm;
 
         double s_vn = 0.0;
@@ -965,7 +969,7 @@ inline void svd_split_super_two_site_cpp(
         // Fallback to dense if numerical symmetry broken
         svd_split_super_two_site_cpp(
             theta_mat, cl, d, cr, chi_max, right_dir, false, {}, {}, {},
-            a_l_out, a_r_out, norm_factor_out, s_vn_out, q_mid_out, svd_cutoff
+            a_l_out, a_r_out, norm_factor_out, s_vn_out, q_mid_out, svd_cutoff, discarded_weight_out
         );
         q_mid_out.assign(static_cast<size_t>(a_l_out.cr), 0);
         return;
@@ -997,6 +1001,9 @@ inline void svd_split_super_two_site_cpp(
     }
 
     const double s_norm = s_k.norm();
+    if (discarded_weight_out != nullptr) {
+        *discarded_weight_out = std::max(0.0, 1.0 - s_norm * s_norm);
+    }
     s_k /= s_norm;
     double s_vn = 0.0;
     for (int i = 0; i < keep; ++i) {
@@ -1619,7 +1626,9 @@ inline void w1_zipup_super_sweep_cpp(
     double& log_norm_out,
     std::vector<double>& ents_out,
     int& moves_out,
-    int chi_zip_override = -1
+    int chi_zip_override = -1,
+    double* max_disc_out = nullptr,
+    double* cum_disc_out = nullptr
 ) {
     const int n = static_cast<int>(tensors.size());
     const int d = tensors[0].d;
@@ -1692,6 +1701,9 @@ inline void w1_zipup_super_sweep_cpp(
                 const int kp = std::min(chi_zip, static_cast<int>(sv.size()));
                 Eigen::VectorXd s_k = sv.head(kp);
                 const double sn = s_k.norm();
+                const double dw = std::max(0.0, 1.0 - sn * sn);
+                if (max_disc_out != nullptr && dw > *max_disc_out) *max_disc_out = dw;
+                if (cum_disc_out != nullptr) *cum_disc_out += dw;
                 log_norm_out += std::log(sn);
                 s_k /= sn;
                 RowMatXcd u_k = u_m.leftCols(kp);
@@ -1725,8 +1737,10 @@ inline void w1_zipup_super_sweep_cpp(
             ++moves_out;
         }
         SuperSiteTensorCpp nl, nr;
-        double nrm_s = 1.0, s_vn = 0.0;
-        svd_split_super_two_site_cpp(theta, al.cl, d, ar.cr, chi_max, false, false, {}, {}, {}, nl, nr, nrm_s, s_vn, dummy_q);
+        double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
+        svd_split_super_two_site_cpp(theta, al.cl, d, ar.cr, chi_max, false, false, {}, {}, {}, nl, nr, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
+        if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
         ents_out[static_cast<size_t>(i)] = s_vn;
         cur_list[static_cast<size_t>(i)] = std::move(nl);
@@ -1750,7 +1764,9 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
     int n_disentangle_iters,
     double& log_norm_out,
     std::vector<double>& ents_out,
-    int& moves_out
+    int& moves_out,
+    double* max_disc_out = nullptr,
+    double* cum_disc_out = nullptr
 ) {
     const int n = static_cast<int>(tensors.size());
     const int d = tensors[0].d;
@@ -1807,8 +1823,10 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
         log_norm_out += krylov_exp_hermitian_vec(mv2, th_in, coeff_half, th_ev);
         Eigen::Map<const RowMatXcd> th_ev_map(th_ev.data(), cl * d2, d2 * cr);
         SuperSiteTensorCpp a_l, a_r;
-        double nrm_s = 1.0, s_vn = 0.0;
-        svd_split_super_two_site_cpp(th_ev_map, cl, d, cr, chi_max, true, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q);
+        double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
+        svd_split_super_two_site_cpp(th_ev_map, cl, d, cr, chi_max, true, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
+        if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
         ents_out[static_cast<size_t>(i)] = s_vn;
         tensors[static_cast<size_t>(i)] = std::move(a_l);
@@ -1873,8 +1891,10 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
             ++moves_out;
         }
         SuperSiteTensorCpp a_l, a_r;
-        double nrm_s = 1.0, s_vn = 0.0;
-        svd_split_super_two_site_cpp(th_ev_mat, cl, d, cr, chi_max, false, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q);
+        double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
+        svd_split_super_two_site_cpp(th_ev_mat, cl, d, cr, chi_max, false, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
+        if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
         ents_out[static_cast<size_t>(i)] = s_vn;
         tensors[static_cast<size_t>(i + 1)] = std::move(a_r);
@@ -1922,7 +1942,9 @@ inline void tdvp2_super_symmetric_sweep_cpp(
     int n_disentangle_iters,
     double& log_norm_out,
     std::vector<double>& ents_out,
-    int& moves_out
+    int& moves_out,
+    double* max_disc_out = nullptr,
+    double* cum_disc_out = nullptr
 ) {
     const auto sp_phys = build_sparse_mpo_sites_cpp(mpo_phys);
     std::vector<SparseMpoSiteCpp> sp_anc;
@@ -3062,6 +3084,7 @@ struct PurificationHamiltonianInputCpp {
     int num_sites = 0;
     int d = 2;
     double const_shift_meV = 0.0;
+    double u_inf_meV = 0.0;
     double energy_scale_typical_meV = 1.0;
     std::vector<RowMatXcd> bond_hs;
     std::vector<MpoSiteTensorCpp> mpo_sites;
@@ -3077,12 +3100,15 @@ struct PurificationTrajectoryOutCpp {
     Eigen::VectorXd ln_z;
     Eigen::VectorXd u_tot;
     Eigen::VectorXd var_h;
+    Eigen::VectorXd du_dbeta;
     Eigen::MatrixXd mag_tot;       // (M, 3)
     Eigen::MatrixXd cov_comm_flat; // (M, 9)
     Eigen::VectorXd half_s;
     Eigen::VectorXd max_s;
     Eigen::VectorXi max_chi;
     int moves = 0;
+    double max_discarded_weight = 0.0;
+    double cumulative_discarded_weight = 0.0;
     std::vector<std::vector<SuperSiteTensorCpp>> saved_states;  // populated when save_states == true
 };
 
@@ -3164,6 +3190,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
     out.ln_z = Eigen::VectorXd::Zero(m_pts);
     out.u_tot = Eigen::VectorXd::Zero(m_pts);
     out.var_h = Eigen::VectorXd::Zero(m_pts);
+    out.du_dbeta = Eigen::VectorXd::Constant(m_pts, std::numeric_limits<double>::quiet_NaN());
     out.mag_tot = Eigen::MatrixXd::Zero(m_pts, 3);
     out.cov_comm_flat = Eigen::MatrixXd::Zero(m_pts, 9);
     out.half_s = Eigen::VectorXd::Zero(m_pts);
@@ -3176,7 +3203,11 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
     double int_u_dbeta = 0.0;
     double u_prev_step = (has_custom_init && measure_energy_and_c && !use_tebd)
                              ? detail_thermo::expectation_super_physical_mpo_sparse_cpp(tensors, sp_mpo_sites)
-                             : ham.const_shift_meV;
+                             : ham.u_inf_meV;
+    double var_prev_step = (measure_energy_and_c && !use_tebd)
+                               ? std::max(0.0, detail_thermo::expectation_super_physical_mpo_sq_sparse_cpp(tensors, sp_mpo_sites) - u_prev_step * u_prev_step)
+                               : 0.0;
+    double last_du_dbeta = std::numeric_limits<double>::quiet_NaN();
     std::vector<double> last_ents(static_cast<size_t>(std::max(1, n - 1)), 0.0);
     int tdvp_saturated_steps = 0;
 
@@ -3199,12 +3230,14 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
             RowMatXcd th_g;
             detail_thermo::apply_two_site_gate_super(gates_h[static_cast<size_t>(i)], nullptr, th, cl, d, cr, th_g);
             SuperSiteTensorCpp al, ar;
-            double nrm_s = 1.0, s_vn = 0.0;
+            double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
             detail_thermo::svd_split_super_two_site_cpp(
                 th_g, cl, d, cr, chi_max, true, use_u1_symmetry, u1_charges,
                 bond_charges[static_cast<size_t>(i)], bond_charges[static_cast<size_t>(i + 2)],
-                al, ar, nrm_s, s_vn, q_mid
+                al, ar, nrm_s, s_vn, q_mid, 1.0e-13, &disc_w
             );
+            if (disc_w > out.max_discarded_weight) out.max_discarded_weight = disc_w;
+            out.cumulative_discarded_weight += disc_w;
             tensors[static_cast<size_t>(i)] = std::move(al);
             tensors[static_cast<size_t>(i + 1)] = std::move(ar);
             if (use_u1_symmetry && !q_mid.empty()) bond_charges[static_cast<size_t>(i + 1)] = q_mid;
@@ -3225,12 +3258,14 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 ++out.moves;
             }
             SuperSiteTensorCpp al, ar;
-            double nrm_s = 1.0, s_vn = 0.0;
+            double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
             detail_thermo::svd_split_super_two_site_cpp(
                 th_g, cl, d, cr, chi_max, false, use_u1_symmetry, u1_charges,
                 bond_charges[static_cast<size_t>(i)], bond_charges[static_cast<size_t>(i + 2)],
-                al, ar, nrm_s, s_vn, q_mid
+                al, ar, nrm_s, s_vn, q_mid, 1.0e-13, &disc_w
             );
+            if (disc_w > out.max_discarded_weight) out.max_discarded_weight = disc_w;
+            out.cumulative_discarded_weight += disc_w;
             tensors[static_cast<size_t>(i)] = std::move(al);
             tensors[static_cast<size_t>(i + 1)] = std::move(ar);
             if (use_u1_symmetry && !q_mid.empty()) bond_charges[static_cast<size_t>(i + 1)] = q_mid;
@@ -3255,9 +3290,17 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 if (beta_cur * ham.energy_scale_typical_meV > 2.5) {
                     geom_cap = std::min(3.8 * db_cap, std::max(db_cap, 0.05 * beta_cur));
                 }
-            } else {
+            } else if (has_custom_init) {
                 if (beta_cur * ham.energy_scale_typical_meV > 1.2) {
                     geom_cap = std::min(12.0 * db_cap, std::max(db_cap, 0.14 * beta_cur));
+                }
+            } else {
+                if (beta_cur <= 1.0e-15 && chi_max > 1) {
+                    geom_cap = std::min(db_cap, 0.005 / std::max(0.5, ham.energy_scale_typical_meV));
+                } else if (beta_cur * ham.energy_scale_typical_meV <= 2.5) {
+                    geom_cap = 0.75 * db_cap;
+                } else {
+                    geom_cap = std::min(1.5 * db_cap, std::max(0.75 * db_cap, 0.03 * beta_cur));
                 }
             }
             const double rem = b_targ - beta_cur;
@@ -3301,10 +3344,12 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                     const auto wp1 = detail_thermo::build_zaletel_w1_mpo_cpp(ham.mpo_sites, cd_t(0.5 * sub_dt, +0.5 * sub_dt));
                     const auto wp2 = detail_thermo::build_zaletel_w1_mpo_cpp(ham.mpo_sites, cd_t(0.5 * sub_dt, -0.5 * sub_dt));
                     detail_thermo::w1_zipup_super_sweep_cpp(
-                        tensors, wp1, c1_inter, "none", u1_anc_sec, 0, dl1, e1, mv1, cz_ov
+                        tensors, wp1, c1_inter, "none", u1_anc_sec, 0, dl1, e1, mv1, cz_ov,
+                        &out.max_discarded_weight, &out.cumulative_discarded_weight
                     );
                     detail_thermo::w1_zipup_super_sweep_cpp(
-                        tensors, wp2, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl2, last_ents, mv2, cz_ov
+                        tensors, wp2, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl2, last_ents, mv2, cz_ov,
+                        &out.max_discarded_weight, &out.cumulative_discarded_weight
                     );
                     log_psi_norm += dl1 + dl2;
                     out.moves += mv1 + mv2;
@@ -3322,7 +3367,8 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 double dl = 0.0;
                 int mv = 0;
                 detail_thermo::tdvp2_super_symmetric_sweep_sparse_cpp(
-                    tensors, sp_mpo_sites, nullptr, dtau, false, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl, last_ents, mv
+                    tensors, sp_mpo_sites, nullptr, dtau, false, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl, last_ents, mv,
+                    &out.max_discarded_weight, &out.cumulative_discarded_weight
                 );
                 log_psi_norm += dl;
                 out.moves += mv;
@@ -3332,8 +3378,16 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
             beta_cur += db_step;
             if (measure_energy_and_c && !use_tebd) {
                 const double u_now = detail_thermo::expectation_super_physical_mpo_sparse_cpp(tensors, sp_mpo_sites);
-                int_u_dbeta += 0.5 * db_step * (u_prev_step + u_now);
+                const double e2_now = detail_thermo::expectation_super_physical_mpo_sq_sparse_cpp(tensors, sp_mpo_sites);
+                const double var_now = std::max(0.0, e2_now - u_now * u_now);
+                // Cubic Hermite quadrature using dU/dbeta = -Var(H)
+                int_u_dbeta += 0.5 * db_step * (u_prev_step + u_now)
+                               + (db_step * db_step / 12.0) * (var_now - var_prev_step);
+                if (db_step > 1.0e-15) {
+                    last_du_dbeta = (u_now - u_prev_step) / db_step;
+                }
                 u_prev_step = u_now;
+                var_prev_step = var_now;
             }
         }
 
@@ -3353,12 +3407,16 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
         out.max_chi(idx) = mx_c;
 
         if (measure_energy_and_c) {
-            const double ev = (!use_tebd && beta_cur > 0.0)
-                                  ? u_prev_step
-                                  : detail_thermo::expectation_super_physical_mpo_sparse_cpp(tensors, sp_mpo_sites);
-            const double e2v = detail_thermo::expectation_super_physical_mpo_sq_sparse_cpp(tensors, sp_mpo_sites);
-            out.u_tot(idx) = ev;
-            out.var_h(idx) = std::max(0.0, e2v - ev * ev);
+            if (!use_tebd && beta_cur > 0.0) {
+                out.u_tot(idx) = u_prev_step;
+                out.var_h(idx) = var_prev_step;
+                out.du_dbeta(idx) = last_du_dbeta;
+            } else {
+                const double ev = detail_thermo::expectation_super_physical_mpo_sparse_cpp(tensors, sp_mpo_sites);
+                const double e2v = detail_thermo::expectation_super_physical_mpo_sq_sparse_cpp(tensors, sp_mpo_sites);
+                out.u_tot(idx) = ev;
+                out.var_h(idx) = std::max(0.0, e2v - ev * ev);
+            }
         }
 
         for (int a = 0; a < 3; ++a) {
@@ -3376,7 +3434,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
         }
         for (int a = 0; a < 3; ++a) {
             for (int b = a + 1; b < 3; ++b) {
-                if (ham.mag_commutes[static_cast<size_t>(a)] && ham.mag_commutes[static_cast<size_t>(b)] &&
+                if ((ham.mag_commutes[static_cast<size_t>(a)] || ham.mag_commutes[static_cast<size_t>(b)]) &&
                     static_cast<int>(ham.mag_site_ops[static_cast<size_t>(a)].size()) == n &&
                     static_cast<int>(ham.mag_site_ops[static_cast<size_t>(b)].size()) == n) {
                     auto [dummy_m, mab] = detail_thermo::expectation_super_one_body_sum_and_cov_cpp(
@@ -3403,7 +3461,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                                      ? ((kGasR / static_cast<double>(n)) * b_targ * b_targ * out.var_h(idx))
                                      : std::numeric_limits<double>::quiet_NaN();
             const double s_mol = measure_energy_and_c
-                                     ? (kGasR * std::max(0.0, (out.ln_z(idx) + b_targ * out.u_tot(idx)) / static_cast<double>(n)))
+                                     ? (kGasR * (out.ln_z(idx) + b_targ * out.u_tot(idx)) / static_cast<double>(n))
                                      : std::numeric_limits<double>::quiet_NaN();
             run_h->publish_finite_temperature_point(
                 phase_prefix,

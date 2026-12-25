@@ -352,6 +352,21 @@ def run_pulsed_protocol(
     g_e0, g_e1 = cycle.elec_slices[ig]
     g_s0, g_s1 = (0, g_man.dim_spin * cycle.dim_nuc) if ae else (g_e0 * cycle.dim_nuc, g_e1 * cycle.dim_nuc)
 
+    if defaults_raw.get("_auto_transition_factor") and "mw_rabi_MHz" in defaults_raw:
+        s_g = float(g_man.spin)
+        if abs(s_g - 1.0) < 1.0e-6:
+            auto_tf = math.sqrt(2.0)
+        elif abs(s_g - 0.5) < 1.0e-6:
+            auto_tf = 1.0
+        else:
+            auto_tf = math.sqrt(max(1.0, s_g * (s_g + 1.0)))
+        om_eff = abs(float(defaults_raw["mw_rabi_MHz"])) * auto_tf
+        if om_eff > 1.0e-15:
+            if defaults_raw.get("_auto_pi_half_us"):
+                defaults_raw["pi_half_us"] = 0.25 / om_eff
+            if defaults_raw.get("_auto_pi_us"):
+                defaults_raw["pi_us"] = 0.50 / om_eff
+
     n_pts = sweep_vals.size
     sig_photons = np.zeros(n_pts, dtype=np.float64)
     ref_photons = np.zeros(n_pts, dtype=np.float64)
@@ -513,7 +528,7 @@ def build_ramsey_protocol(
     mw_freq_MHz: float,
     mw_rabi_MHz: float,
     pi_half_us: float | None = None,
-    transition_factor: float = 1.0,
+    transition_factor: float | None = None,
     second_pulse_axis: str = "-X",
     optical_readout: bool = True,
     init_duration_us: float = 3.0,
@@ -522,15 +537,18 @@ def build_ramsey_protocol(
     laser_rate_per_us: float = 2.0,
     include_reference_window: bool = True,
 ) -> Dict[str, Any]:
-    t_pih, _ = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, None, transition_factor=transition_factor)
+    auto_tf = transition_factor is None
+    tf_eff = 1.0 if auto_tf else float(transition_factor)
+    t_pih, _ = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, None, transition_factor=tf_eff)
+    dur_pih: float | str = "pi_half_us" if (auto_tf and pi_half_us is None) else t_pih
     seq: List[Dict[str, Any]] = []
     if optical_readout and init_duration_us > 0.0:
         seq.append({"kind": "laser", "duration_us": float(init_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
     seq.extend(
         [
-            {"kind": "mw", "duration_us": t_pih, "axis": "X"},
+            {"kind": "mw", "duration_us": dur_pih, "axis": "X"},
             {"kind": "wait", "duration_us": "tau"},
-            {"kind": "mw", "duration_us": t_pih, "axis": second_pulse_axis},
+            {"kind": "mw", "duration_us": dur_pih, "axis": second_pulse_axis},
         ]
     )
     if optical_readout:
@@ -538,14 +556,18 @@ def build_ramsey_protocol(
         if include_reference_window:
             seq.append({"kind": "laser", "duration_us": float(repolarize_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
             seq.append({"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "reference"})
+    defs: Dict[str, Any] = {
+        "mw_freq_MHz": float(mw_freq_MHz),
+        "mw_rabi_MHz": float(mw_rabi_MHz),
+        "laser_rate_per_us": float(laser_rate_per_us),
+        "pi_half_us": t_pih,
+    }
+    if auto_tf and pi_half_us is None:
+        defs["_auto_transition_factor"] = True
+        defs["_auto_pi_half_us"] = True
     return {
         "protocol": "ramsey",
-        "defaults": {
-            "mw_freq_MHz": float(mw_freq_MHz),
-            "mw_rabi_MHz": float(mw_rabi_MHz),
-            "laser_rate_per_us": float(laser_rate_per_us),
-            "pi_half_us": t_pih,
-        },
+        "defaults": defs,
         "sweep": {"parameter": "tau", "values": np.asarray(delays_us, dtype=np.float64), "unit": "us"},
         "sequence": seq,
     }
@@ -558,7 +580,7 @@ def build_hahn_echo_protocol(
     mw_rabi_MHz: float,
     pi_half_us: float | None = None,
     pi_us: float | None = None,
-    transition_factor: float = 1.0,
+    transition_factor: float | None = None,
     refocus_axis: str = "Y",
     projection_pulse: bool = True,
     projection_axis: str = "-X",
@@ -575,34 +597,43 @@ def build_hahn_echo_protocol(
     With `refocus_axis='Y'` and `projection_axis='-X'` (1-pulse CPMG phase), a state initialized in
     `|0>` refocused at `T` returns to `|0>` with probability `(1 + exp(-T / T_2)) / 2`!
     """
-    t_pih, t_pi = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, pi_us, transition_factor=transition_factor)
+    auto_tf = transition_factor is None
+    tf_eff = 1.0 if auto_tf else float(transition_factor)
+    t_pih, t_pi = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, pi_us, transition_factor=tf_eff)
+    dur_pih: float | str = "pi_half_us" if (auto_tf and pi_half_us is None) else t_pih
+    dur_pi: float | str = "pi_us" if (auto_tf and pi_us is None) else t_pi
     seq: List[Dict[str, Any]] = []
     if optical_readout and init_duration_us > 0.0:
         seq.append({"kind": "laser", "duration_us": float(init_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
     seq.extend(
         [
-            {"kind": "mw", "duration_us": t_pih, "axis": "X"},
+            {"kind": "mw", "duration_us": dur_pih, "axis": "X"},
             {"kind": "wait", "duration_us": "0.5 * T_echo"},
-            {"kind": "mw", "duration_us": t_pi, "axis": refocus_axis},
+            {"kind": "mw", "duration_us": dur_pi, "axis": refocus_axis},
             {"kind": "wait", "duration_us": "0.5 * T_echo"},
         ]
     )
     if projection_pulse:
-        seq.append({"kind": "mw", "duration_us": t_pih, "axis": projection_axis})
+        seq.append({"kind": "mw", "duration_us": dur_pih, "axis": projection_axis})
     if optical_readout:
         seq.append({"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "signal"})
         if include_reference_window:
             seq.append({"kind": "laser", "duration_us": float(repolarize_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
             seq.append({"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "reference"})
+    defs: Dict[str, Any] = {
+        "mw_freq_MHz": float(mw_freq_MHz),
+        "mw_rabi_MHz": float(mw_rabi_MHz),
+        "laser_rate_per_us": float(laser_rate_per_us),
+        "pi_half_us": t_pih,
+        "pi_us": t_pi,
+    }
+    if auto_tf and (pi_half_us is None or pi_us is None):
+        defs["_auto_transition_factor"] = True
+        defs["_auto_pi_half_us"] = pi_half_us is None
+        defs["_auto_pi_us"] = pi_us is None
     return {
         "protocol": "hahn_echo",
-        "defaults": {
-            "mw_freq_MHz": float(mw_freq_MHz),
-            "mw_rabi_MHz": float(mw_rabi_MHz),
-            "laser_rate_per_us": float(laser_rate_per_us),
-            "pi_half_us": t_pih,
-            "pi_us": t_pi,
-        },
+        "defaults": defs,
         "sweep": {"parameter": "T_echo", "values": np.asarray(total_echo_times_us, dtype=np.float64), "unit": "us"},
         "sequence": seq,
     }
@@ -617,7 +648,7 @@ def build_dynamical_decoupling_protocol(
     n_pulses: int = 4,
     pi_half_us: float | None = None,
     pi_us: float | None = None,
-    transition_factor: float = 1.0,
+    transition_factor: float | None = None,
     projection_pulse: bool = True,
     optical_readout: bool = True,
     init_duration_us: float = 3.0,
@@ -635,7 +666,11 @@ def build_dynamical_decoupling_protocol(
     np_tot = int(n_pulses)
     if np_tot < 1:
         raise ValueError(f"n_pulses must be >= 1, got {np_tot}.")
-    t_pih, t_pi = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, pi_us, transition_factor=transition_factor)
+    auto_tf = transition_factor is None
+    tf_eff = 1.0 if auto_tf else float(transition_factor)
+    t_pih, t_pi = _default_pulse_times_us(mw_rabi_MHz, pi_half_us, pi_us, transition_factor=tf_eff)
+    dur_pih: float | str = "pi_half_us" if (auto_tf and pi_half_us is None) else t_pih
+    dur_pi: float | str = "pi_us" if (auto_tf and pi_us is None) else t_pi
 
     if sc == "cpmg":
         unit_axes = ["Y"]
@@ -659,7 +694,7 @@ def build_dynamical_decoupling_protocol(
         block_els.extend(
             [
                 {"kind": "wait", "duration_us": tau_expr},
-                {"kind": "mw", "duration_us": t_pi, "axis": ax},
+                {"kind": "mw", "duration_us": dur_pi, "axis": ax},
                 {"kind": "wait", "duration_us": tau_expr},
             ]
         )
@@ -667,24 +702,29 @@ def build_dynamical_decoupling_protocol(
     seq: List[Dict[str, Any]] = []
     if optical_readout and init_duration_us > 0.0:
         seq.append({"kind": "laser", "duration_us": float(init_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
-    seq.append({"kind": "mw", "duration_us": t_pih, "axis": "X"})
+    seq.append({"kind": "mw", "duration_us": dur_pih, "axis": "X"})
     seq.append({"kind": "repeat", "count": n_blocks, "elements": block_els})
     if projection_pulse:
-        seq.append({"kind": "mw", "duration_us": t_pih, "axis": "-X"})
+        seq.append({"kind": "mw", "duration_us": dur_pih, "axis": "-X"})
     if optical_readout:
         seq.append({"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "signal"})
         if include_reference_window:
             seq.append({"kind": "laser", "duration_us": float(repolarize_duration_us), "laser_rate_per_us": float(laser_rate_per_us)})
             seq.append({"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "reference"})
+    defs: Dict[str, Any] = {
+        "mw_freq_MHz": float(mw_freq_MHz),
+        "mw_rabi_MHz": float(mw_rabi_MHz),
+        "laser_rate_per_us": float(laser_rate_per_us),
+        "pi_half_us": t_pih,
+        "pi_us": t_pi,
+    }
+    if auto_tf and (pi_half_us is None or pi_us is None):
+        defs["_auto_transition_factor"] = True
+        defs["_auto_pi_half_us"] = pi_half_us is None
+        defs["_auto_pi_us"] = pi_us is None
     return {
         "protocol": f"dd_{sc}_{np_tot}",
-        "defaults": {
-            "mw_freq_MHz": float(mw_freq_MHz),
-            "mw_rabi_MHz": float(mw_rabi_MHz),
-            "laser_rate_per_us": float(laser_rate_per_us),
-            "pi_half_us": t_pih,
-            "pi_us": t_pi,
-        },
+        "defaults": defs,
         "sweep": {"parameter": "T_dd", "values": np.asarray(total_times_us, dtype=np.float64), "unit": "us"},
         "sequence": seq,
     }
@@ -697,7 +737,7 @@ def build_t1_relaxometry_protocol(
     mw_freq_MHz: float = 0.0,
     mw_rabi_MHz: float = 0.0,
     pi_us: float | None = None,
-    transition_factor: float = 1.0,
+    transition_factor: float | None = None,
     init_duration_us: float = 3.0,
     readout_duration_us: float = 0.30,
     repolarize_duration_us: float = 3.0,
@@ -707,12 +747,24 @@ def build_t1_relaxometry_protocol(
     """
     Constructs a `T_1` spin-lattice relaxometry sequence (`laser init -> [optional MW pi] -> dark wait -> readout`).
     """
+    auto_tf = transition_factor is None
+    tf_eff = 1.0 if auto_tf else float(transition_factor)
     seq: List[Dict[str, Any]] = [
         {"kind": "laser", "duration_us": float(init_duration_us), "laser_rate_per_us": float(laser_rate_per_us)}
     ]
+    defs: Dict[str, Any] = {
+        "mw_freq_MHz": float(mw_freq_MHz),
+        "mw_rabi_MHz": float(mw_rabi_MHz),
+        "laser_rate_per_us": float(laser_rate_per_us),
+    }
     if invert_with_pi_pulse:
-        _, t_pi = _default_pulse_times_us(mw_rabi_MHz, None, pi_us, transition_factor=transition_factor)
-        seq.append({"kind": "mw", "duration_us": t_pi, "rabi_MHz": float(mw_rabi_MHz), "freq_MHz": float(mw_freq_MHz), "axis": "X"})
+        _, t_pi = _default_pulse_times_us(mw_rabi_MHz, None, pi_us, transition_factor=tf_eff)
+        dur_pi: float | str = "pi_us" if (auto_tf and pi_us is None) else t_pi
+        defs["pi_us"] = t_pi
+        if auto_tf and pi_us is None:
+            defs["_auto_transition_factor"] = True
+            defs["_auto_pi_us"] = True
+        seq.append({"kind": "mw", "duration_us": dur_pi, "rabi_MHz": float(mw_rabi_MHz), "freq_MHz": float(mw_freq_MHz), "axis": "X"})
     seq.extend(
         [
             {"kind": "wait", "duration_us": "t_wait", "freq_MHz": 0.0},
@@ -728,11 +780,7 @@ def build_t1_relaxometry_protocol(
         )
     return {
         "protocol": "t1_relaxometry",
-        "defaults": {
-            "mw_freq_MHz": float(mw_freq_MHz),
-            "mw_rabi_MHz": float(mw_rabi_MHz),
-            "laser_rate_per_us": float(laser_rate_per_us),
-        },
+        "defaults": defs,
         "sweep": {"parameter": "t_wait", "values": np.asarray(wait_times_us, dtype=np.float64), "unit": "us"},
         "sequence": seq,
     }
@@ -743,7 +791,7 @@ def build_pulsed_odmr_protocol(
     *,
     mw_rabi_MHz: float,
     pi_us: float | None = None,
-    transition_factor: float = 1.0,
+    transition_factor: float | None = None,
     init_duration_us: float = 3.0,
     readout_duration_us: float = 0.30,
     repolarize_duration_us: float = 3.0,
@@ -754,10 +802,13 @@ def build_pulsed_odmr_protocol(
     Constructs a power-broadening-free pulsed-`\pi` ODMR frequency sweep (`laser init -> resonant pi(f_mw) -> readout`),
     applicable seamlessly across zero-field, high-field, and GSLAC / ESLAC level-anticrossing regimes.
     """
-    _, t_pi = _default_pulse_times_us(mw_rabi_MHz, None, pi_us, transition_factor=transition_factor)
+    auto_tf = transition_factor is None
+    tf_eff = math.sqrt(2.0) if auto_tf else float(transition_factor)
+    _, t_pi = _default_pulse_times_us(mw_rabi_MHz, None, pi_us, transition_factor=tf_eff)
+    dur_pi: float | str = "pi_us" if (auto_tf and pi_us is None) else t_pi
     seq: List[Dict[str, Any]] = [
         {"kind": "laser", "duration_us": float(init_duration_us), "laser_rate_per_us": float(laser_rate_per_us)},
-        {"kind": "mw", "duration_us": t_pi, "rabi_MHz": float(mw_rabi_MHz), "freq_MHz": "f_mw", "axis": "X"},
+        {"kind": "mw", "duration_us": dur_pi, "rabi_MHz": float(mw_rabi_MHz), "freq_MHz": "f_mw", "axis": "X"},
         {"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "signal"},
     ]
     if include_reference_window:
@@ -767,13 +818,17 @@ def build_pulsed_odmr_protocol(
                 {"kind": "readout", "duration_us": float(readout_duration_us), "laser_rate_per_us": float(laser_rate_per_us), "tag": "reference"},
             ]
         )
+    defs: Dict[str, Any] = {
+        "mw_rabi_MHz": float(mw_rabi_MHz),
+        "laser_rate_per_us": float(laser_rate_per_us),
+        "pi_us": t_pi,
+    }
+    if auto_tf and pi_us is None:
+        defs["_auto_transition_factor"] = True
+        defs["_auto_pi_us"] = True
     return {
         "protocol": "pulsed_odmr",
-        "defaults": {
-            "mw_rabi_MHz": float(mw_rabi_MHz),
-            "laser_rate_per_us": float(laser_rate_per_us),
-            "pi_us": t_pi,
-        },
+        "defaults": defs,
         "sweep": {"parameter": "f_mw", "values": np.asarray(freqs_MHz, dtype=np.float64), "unit": "MHz"},
         "sequence": seq,
     }

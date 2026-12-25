@@ -357,6 +357,20 @@ class MultilayerHubbardModel:
         if n_up is not None and n_down is not None:
             self.n_up = int(n_up)
             self.n_down = int(n_down)
+            if n_elec is not None and int(n_elec) != self.n_up + self.n_down:
+                raise ValueError(
+                    f"Inconsistent particle counts: n_up={self.n_up}, n_down={self.n_down}, n_elec={n_elec}"
+                )
+        elif n_up is not None and n_elec is not None:
+            self.n_up = int(n_up)
+            self.n_down = int(n_elec) - self.n_up
+        elif n_down is not None and n_elec is not None:
+            self.n_down = int(n_down)
+            self.n_up = int(n_elec) - self.n_down
+        elif n_up is not None or n_down is not None:
+            raise ValueError(
+                "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous"
+            )
         elif n_elec is not None:
             ne = int(n_elec)
             self.n_up = (ne + 1) // 2
@@ -799,13 +813,16 @@ class MultilayerHubbardModel:
             )
 
         ops0 = self._build_sector_ops_py(self.n_up, self.n_down)
-        evals, evecs, iters = _reorth_real_lanczos(
+        from .kondo import _reorth_real_lanczos_lowest
+
+        evals, evecs, iters, var_h, conv_ed = _reorth_real_lanczos_lowest(
             ops0["matvec"],
             ops0["dim"],
             num_eigs=2 if compute_gap else 1,
             max_iter=max_iter,
             tol=tol,
             seed=seed,
+            return_diagnostics=True,
         )
         e0 = float(evals[0])
         intra_gap = float(max(0.0, evals[1] - e0)) if (compute_gap and len(evals) >= 2) else None
@@ -824,28 +841,50 @@ class MultilayerHubbardModel:
             dim_sp = math.comb(self.n_sites, self.n_up + 1) * math.comb(self.n_sites, self.n_down - 1)
             if dim_sp <= self.MAX_SECTOR_ED_DIM:
                 ops_sp = self._build_sector_ops_py(self.n_up + 1, self.n_down - 1)
-                ev_sp, _, _ = _reorth_real_lanczos(
+                ev_sp, _, _ = _reorth_real_lanczos_lowest(
                     ops_sp["matvec"], ops_sp["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 19
                 )
                 spin_gap = float(ev_sp[0]) - e0
 
         charge_gap: float | None = None
         if compute_charge_gap and self.n_elec >= 1 and self.n_elec + 1 <= 2 * self.n_sites:
-            # N + 1 sector: add to minority spin (or up if balanced)
-            nu_p = (self.n_up + 1) if (self.n_up <= self.n_down and self.n_up + 1 <= self.n_sites) else self.n_up
-            nd_p = (self.n_elec + 1) - nu_p
-            # N - 1 sector: remove from majority spin (or down if balanced)
-            nd_m = (self.n_down - 1) if (self.n_down >= self.n_up and self.n_down >= 1) else self.n_down
-            nu_m = (self.n_elec - 1) - nd_m
-            if 0 <= nu_p <= self.n_sites and 0 <= nd_p <= self.n_sites and 0 <= nu_m <= self.n_sites and 0 <= nd_m <= self.n_sites:
+            # Use minimal-|S_z| ground energies E_0(N+1) + E_0(N-1) - 2 E_0(N)
+            nu_0 = (self.n_elec + 1) // 2
+            nd_0 = self.n_elec // 2
+            nu_p = (self.n_elec + 2) // 2
+            nd_p = (self.n_elec + 1) // 2
+            nu_m = self.n_elec // 2
+            nd_m = (self.n_elec - 1) // 2
+            if (
+                0 <= nu_0 <= self.n_sites
+                and 0 <= nd_0 <= self.n_sites
+                and 0 <= nu_p <= self.n_sites
+                and 0 <= nd_p <= self.n_sites
+                and 0 <= nu_m <= self.n_sites
+                and 0 <= nd_m <= self.n_sites
+            ):
+                dim_0 = math.comb(self.n_sites, nu_0) * math.comb(self.n_sites, nd_0)
                 dim_p = math.comb(self.n_sites, nu_p) * math.comb(self.n_sites, nd_p)
                 dim_m = math.comb(self.n_sites, nu_m) * math.comb(self.n_sites, nd_m)
-                if max(dim_p, dim_m) <= self.MAX_SECTOR_ED_DIM:
+                if max(dim_0, dim_p, dim_m) <= self.MAX_SECTOR_ED_DIM:
+                    if (self.n_up == nu_0 and self.n_down == nd_0) or (
+                        abs(self.hz) < 1e-14
+                        and not self.has_layer_fields
+                        and self.n_up == nd_0
+                        and self.n_down == nu_0
+                    ):
+                        e0_min_sz = e0
+                    else:
+                        op_0 = self._build_sector_ops_py(nu_0, nd_0)
+                        ev_0, _, _ = _reorth_real_lanczos_lowest(
+                            op_0["matvec"], op_0["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 23
+                        )
+                        e0_min_sz = float(ev_0[0])
                     op_p = self._build_sector_ops_py(nu_p, nd_p)
                     op_m = self._build_sector_ops_py(nu_m, nd_m)
-                    ev_p, _, _ = _reorth_real_lanczos(op_p["matvec"], op_p["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 31)
-                    ev_m, _, _ = _reorth_real_lanczos(op_m["matvec"], op_m["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 37)
-                    charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0
+                    ev_p, _, _ = _reorth_real_lanczos_lowest(op_p["matvec"], op_p["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 31)
+                    ev_m, _, _ = _reorth_real_lanczos_lowest(op_m["matvec"], op_m["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 37)
+                    charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0_min_sz
 
         obs = self._evaluate_sector_wavefunction_observables(ops0, p2d)
         obs.update(
@@ -880,7 +919,8 @@ class MultilayerHubbardModel:
                 "ground_energy": e0,
                 "energy_per_site": e0 / float(self.n_sites),
                 "energy_per_spin": e0 / float(self.P),
-                "energy_variance": 0.0,
+                "energy_variance": float(var_h),
+                "converged": bool(conv_ed),
                 "intra_sector_gap": intra_gap,
                 "spin_gap": spin_gap,
                 "charge_gap": charge_gap,
@@ -1385,7 +1425,18 @@ class MultilayerHubbardModel:
             and abs(self.V_intra) < 1e-12
         )
         p_swave = float(res["pair_onsite_swave_nonlocal_sum"])
+        p_bb = res.get("pair_band_BB_nonlocal_sum")
+        p_aa = res.get("pair_band_AA_nonlocal_sum")
         p_ba = res.get("pair_band_BA_interband_nonlocal_sum")
+        spm_sign_verified = bool(
+            not is_noninteracting
+            and p_ba is not None
+            and p_bb is not None
+            and p_aa is not None
+            and float(p_ba) < -1e-5
+            and max(float(p_bb), float(p_aa)) > 1e-5
+            and (float(p_bb) + float(p_aa)) > 0.0
+        )
         if is_noninteracting:
             dominant_channel = "noninteracting_wick_zero"
         elif self.U < -1e-9 and p_swave > max(mean_vr_nn, dwave_nonlocal_score):
@@ -1395,7 +1446,7 @@ class MultilayerHubbardModel:
                 dominant_channel = "half_filled_interlayer_rung_singlet_insulator"
             else:
                 dominant_channel = "half_filled_multilayer_antiferromagnetic_mott"
-        elif mean_vr_nn > max(1e-4, dwave_nonlocal_score) and (p_ba is None or float(p_ba) < -1e-5):
+        elif mean_vr_nn > max(1e-4, dwave_nonlocal_score) and (spm_sign_verified or p_ba is None):
             dominant_channel = "interlayer_singlet_spm_wave_dominant"
         elif intralayer_dwave_sign_reversal or (not has_disjoint_perp and dwave_nonlocal_score > max(1e-4, mean_vr_nn)):
             dominant_channel = "intralayer_dwave_bond_singlet_dominant"
@@ -1403,10 +1454,6 @@ class MultilayerHubbardModel:
             dominant_channel = "overdimerized_rung_singlet_regime"
         else:
             dominant_channel = "correlated_multilayer_crossover"
-
-        spm_sign_verified = bool(
-            not is_noninteracting and mean_vr_nn > 1e-4 and (p_ba is None or float(p_ba) < -1e-5)
-        )
         for arr_k in (
             "site_density",
             "site_sz",
@@ -1630,8 +1677,22 @@ def run_multilayer_hubbard_camps(
         return model._augment_derived_diagnostics(raw_cpp)
 
     t0 = time.perf_counter()
-    scale = max(1.0, abs(model.t), abs(model.t_perp), abs(model.U), abs(model.J_perp))
-    lam = float(penalty_weight) if penalty_weight is not None else (6.0 * scale)
+    max_abs_lp = max((abs(float(v)) for v in model.layer_potentials), default=0.0)
+    max_abs_lf = max((abs(float(v)) for v in model.layer_fields), default=0.0)
+    scale = max(
+        1.0,
+        abs(model.t)
+        + abs(model.t_prime)
+        + abs(model.t_perp)
+        + abs(model.U)
+        + abs(model.J_perp)
+        + abs(model.V_perp)
+        + abs(model.V_intra)
+        + abs(model.hz)
+        + max_abs_lp
+        + max_abs_lf,
+    )
+    lam = float(penalty_weight) if penalty_weight is not None else max(10.0, 6.0 * scale)
 
     c_phys, h_phys = model.physical_hamiltonian_pauli_table()
     c_pen, h_pen = model.build_pauli_hamiltonian(penalty_weight=lam)
@@ -1697,6 +1758,9 @@ def run_multilayer_hubbard_camps(
         elif rem == 2 * lz - 1:
             inter_col_bonds.append(float(bond_ent[q]))
 
+    half_bond_idx_ml = max(0, min(len(bond_ent) - 1, 2 * (model.n_sites // 2) - 1)) if len(bond_ent) > 0 else 0
+    s_half_ml = float(bond_ent[half_bond_idx_ml]) if len(bond_ent) > 0 else float(best_out["mps_half_cut_entropy"])
+
     res: Dict[str, Any] = {
         "family": "multilayer_hubbard_2d",
         "method": m_norm,
@@ -1733,7 +1797,7 @@ def run_multilayer_hubbard_camps(
         "energy_variance": energy_variance,
         "mps_bond_entropies": bond_ent.tolist(),
         "mps_max_entropy": max(0.0, float(best_out["mps_max_entropy"])),
-        "half_cut_entropy": float(best_out["mps_half_cut_entropy"]),
+        "half_cut_entropy": s_half_ml,
         "mean_interlayer_bond_entropy": float(np.mean(intra_rung_bonds)) if intra_rung_bonds else 0.0,
         "mean_intercolumn_bond_entropy": float(np.mean(inter_col_bonds)) if inter_col_bonds else 0.0,
         "num_clifford_gates": int(best_out["num_clifford_gates"]),
@@ -2333,7 +2397,7 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
       </div>
       <div class="card">
         <h3>Relative sign of pairing on the bonding and antibonding bands, and the spin gap</h3>
-        <p>A negative pair correlation between the bonding (k<sub>z</sub> = 0) and antibonding (k<sub>z</sub> = π) bands means that the pair amplitude has opposite sign on the two: s<sub>±</sub> pairing. It comes with antiferromagnetic correlations across the rungs and a spin gap.</p>
+        <p>A negative pair correlation between the bonding (k<sub>z</sub> = 0) and antibonding (k<sub>z</sub> = π) bands indicates opposite-sign pair amplitudes on the two bands (s<sub>±</sub>-like sign reversal). At intermediate and large t<sub>⊥</sub>/t this accompanies antiferromagnetic rung correlations and a growing spin gap, whereas at weak coupling (t<sub>⊥</sub>/t = 0.25) P<sub>BA</sub> is already negative (−0.025) while the rung spin correlation is slightly positive (+0.0175).</p>
         <canvas id="cv-tperp-band"></canvas>
         <div class="method"><b>Model</b> doped bilayer Hubbard model, 3×2×2 cluster (12 sites), open boundaries, 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
@@ -2391,7 +2455,7 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
       </div>
       <div class="card">
         <h3>Spin correlations and pairing, plane by plane</h3>
-        <p>The plane closer to half filling has the stronger antiferromagnetic correlations; the plane with more carriers has the stronger pairing correlations.</p>
+        <p>Across most of the Δε<sub>IP</sub>/t scan, the plane closer to half filling tends to have stronger antiferromagnetic correlations and the more doped plane stronger pairing, though on this 12-site cluster each trend inverts at one of the five points (at Δε<sub>IP</sub>/t = −0.4 the inner plane is closer to half filling yet has weaker AFM, −0.22 vs −0.27; at Δε<sub>IP</sub> = 0 the inner plane has more holes yet weaker pairing, 0.006 vs 0.012).</p>
         <canvas id="cv-tri-pair"></canvas>
         <div class="method"><b>Model</b> doped trilayer Hubbard model, 2×2×3 cluster (12 sites), 5↑ + 5↓ electrons. <b>Method</b> exact ground state by Lanczos in the block of fixed N<sub>↑</sub>, N<sub>↓</sub>. <b>Status</b> exact for 12 sites. A cluster of this size shows short-range pairing tendencies, not superconducting order. <b>Code</b> <code>multilayer_hubbard.MultilayerHubbardModel.exact_sector_ed</code></div>
       </div>
@@ -2409,7 +2473,7 @@ def render_multilayer_hubbard_html(payload: Dict[str, Any]) -> str:
     <div class="grid-2">
       <div class="card">
         <h3>Benchmark: entanglement across each bond in two representations (4×2×2 cluster)</h3>
-        <p>This tab compares numerical representations, not physics. When the two sites of a rung are neighbours in the one-dimensional ordering, a Clifford basis change removes most of the rung entanglement that a plain matrix-product state has to carry.</p>
+        <p>This tab compares numerical representations, not physics. When the two sites of a rung are neighbours in the one-dimensional ordering, a Clifford basis change removes most of the rung entanglement on the 2×1×2 dimer; on the coupled 2×2×2 and 4×2×2 clusters it lowers mean rung entanglement more modestly (by about 11% and 9%, respectively).</p>
         <canvas id="cv-camps-ent"></canvas>
         <div class="xform"><b>What the basis change does to one rung.</b> Two qubits: the orbitals of the two layers on one rung, for one spin. Before, the interlayer hopping is
         <span class="eqn">&minus;t<sub>⊥</sub> (c<sub>1</sub><sup>†</sup> c<sub>2</sub> + h.c.) = &minus;(t<sub>⊥</sub>/2) (X0 X1 + Y0 Y1)</span>

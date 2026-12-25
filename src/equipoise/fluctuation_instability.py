@@ -446,6 +446,16 @@ def find_pairing_instability_temperature(
         prev_kt, prev_flex, prev_gap = _nearest_warm(kt_val)
 
         if slv == "eliashberg":
+            if str(hf_mode).strip().lower() != "none":
+                raise ValueError(
+                    f"hf_mode={hf_mode!r} is not supported for solver='eliashberg' "
+                    "(Fermi-surface Eliashberg does not include Hartree-Fock self-energy; use solver='flex')."
+                )
+            if not any("Fermi-surface-only" in w for w in warnings_list):
+                warnings_list.append(
+                    "solver='eliashberg' uses the Fermi-surface-only Eliashberg approximation "
+                    "(off-FS band dispersion and Hartree-Fock shifts are neglected; cross-check with solver='flex')."
+                )
             try:
                 ns_cur = normal_state(
                     wtb,
@@ -464,6 +474,9 @@ def find_pairing_instability_temperature(
                     include_z=include_z,
                     n_eig=gap_n_eig,
                     method="lanczos",
+                    max_iter=int(gap_max_iter),
+                    tol=float(gap_tol),
+                    seed=int(seed),
                     dynamic_method=dynamic_method,
                     classify=True,
                     initial_gap=prev_gap if isinstance(prev_gap, EliashbergSolution) else None,

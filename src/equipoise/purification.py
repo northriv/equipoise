@@ -512,7 +512,7 @@ def _resolve_g_and_vv(
         and "g_tensor" in spec.metadata["operator_dictionary"]
     ):
         g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-    elif not spec.is_spin1:
+    else:
         exp_keys = (
             set(spec.metadata.get("explicit_keys", []))
             if isinstance(spec.metadata, Mapping)
@@ -528,8 +528,6 @@ def _resolve_g_and_vv(
             g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
         else:
             g_mat = 2.0 * np.eye(3, dtype=np.float64)
-    else:
-        g_mat = 2.0 * np.eye(3, dtype=np.float64)
 
     vv_molar = np.zeros((3, 3), dtype=np.float64)
     b_vec_T = np.zeros(3, dtype=np.float64)
@@ -656,7 +654,8 @@ def _extract_purification_hamiltonian(
         d_aniso = energy_scale_meV * float(s1_mod.D)
         hz_val = energy_scale_meV * float(s1_mod.hz)
         hx_val = energy_scale_meV * float(s1_mod.hx)
-        h1_base = d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx
+        hy_val = energy_scale_meV * float(getattr(s1_mod, "hy", 0.0))
+        h1_base = d_aniso * (sz @ sz) - hz_val * sz - hx_val * sx - hy_val * sy
         if has_db:
             for alpha in range(3):
                 if abs(db_vec[alpha]) > 0.0:
@@ -1053,6 +1052,7 @@ def _svd_split_super_two_site(
     u1_charges_site: Sequence[int] | None = None,
     q_left_bond: np.ndarray | None = None,
     q_right_bond: np.ndarray | None = None,
+    disc_acc: List[float] | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, float, float, np.ndarray | None]:
     """
     Splits `theta_6` `(chi_L, d, d, d, d, chi_R)` across `(chi_L, p_L, a_L) | (p_R, a_R, chi_R)`:
@@ -1126,6 +1126,7 @@ def _svd_split_super_two_site(
                 chi_max=chi_max,
                 direction=direction,
                 svd_cutoff=svd_cutoff,
+                disc_acc=disc_acc,
             )
 
         all_sv.sort(key=lambda t: t[0], reverse=True)
@@ -1149,6 +1150,11 @@ def _svd_split_super_two_site(
         _ = blk_records
 
     s_norm = float(np.linalg.norm(s_k))
+    if disc_acc is not None:
+        disc_w = max(0.0, 1.0 - s_norm * s_norm)
+        if disc_w > disc_acc[0]:
+            disc_acc[0] = disc_w
+        disc_acc[1] += disc_w
     s_unit = s_k / s_norm
     p_sch = s_unit * s_unit
     nz = p_sch[p_sch > 1.0e-16]
@@ -1303,6 +1309,7 @@ def _tebd_strang_sweep(
     u1_charges_site: Sequence[int] | None,
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
+    disc_acc: List[float] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Advances `|Psi> -> exp(-dtau_total * H_phys) |Psi>` via one symmetric center-tracking Strang sweep:
@@ -1330,6 +1337,7 @@ def _tebd_strang_sweep(
             u1_charges_site=(u1_charges_site if use_u1_symmetry else None),
             q_left_bond=(bond_charges[i] if use_u1_symmetry else None),
             q_right_bond=(bond_charges[i + 2] if use_u1_symmetry else None),
+            disc_acc=disc_acc,
         )
         tensors[i] = a_l
         tensors[i + 1] = a_r
@@ -1358,6 +1366,7 @@ def _tebd_strang_sweep(
             u1_charges_site=(u1_charges_site if use_u1_symmetry else None),
             q_left_bond=(bond_charges[i] if use_u1_symmetry else None),
             q_right_bond=(bond_charges[i + 2] if use_u1_symmetry else None),
+            disc_acc=disc_acc,
         )
         tensors[i] = a_l
         tensors[i + 1] = a_r
@@ -1535,6 +1544,7 @@ def _apply_mpo_zipup_and_compress(
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
     chi_zip_override: int | None = None,
+    disc_acc: List[float] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Applies a physical propagator MPO `w_prop` `(wl, p_out, p_in, wr)` to `tensors` `(cl, p_in, anc, cr)`
@@ -1577,6 +1587,11 @@ def _apply_mpo_zipup_and_compress(
                 kp = min(chi_zip, sv.size)
                 s_k = sv[:kp]
                 sn = float(np.linalg.norm(s_k))
+                if disc_acc is not None:
+                    dw = max(0.0, 1.0 - sn * sn)
+                    if dw > disc_acc[0]:
+                        disc_acc[0] = dw
+                    disc_acc[1] += dw
                 log_norm += math.log(sn)
                 cur_list.append(u_m[:, :kp].reshape(cz, d, d, kp))
                 carry_3 = ((s_k / sn)[:, None] * vh_m[:kp, :]).reshape(kp, wr, cr)
@@ -1601,7 +1616,7 @@ def _apply_mpo_zipup_and_compress(
         if did_move:
             moves += 1
         a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            theta, chi_max=chi_max, direction="left"
+            theta, chi_max=chi_max, direction="left", disc_acc=disc_acc
         )
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
@@ -1624,6 +1639,7 @@ def _w1_complex_2nd_order_sweep(
     n_disentangle_iters: int,
     chi_inter_override: int | None = None,
     chi_zip_override: int | None = None,
+    disc_acc: List[float] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     2nd-order complex-step Zaletel `W^I` step `W^I(((1+i)/2) dtau) * W^I(((1-i)/2) dtau) = exp(-dtau H) + O(dtau^3)`.
@@ -1641,6 +1657,7 @@ def _w1_complex_2nd_order_sweep(
         u1_anc_sectors=u1_anc_sectors,
         n_disentangle_iters=n_disentangle_iters,
         chi_zip_override=chi_zip_override,
+        disc_acc=disc_acc,
     )
     dl2, ents2, mv2 = _apply_mpo_zipup_and_compress(
         tensors,
@@ -1650,6 +1667,7 @@ def _w1_complex_2nd_order_sweep(
         u1_anc_sectors=u1_anc_sectors,
         n_disentangle_iters=n_disentangle_iters,
         chi_zip_override=chi_zip_override,
+        disc_acc=disc_acc,
     )
     return dl1 + dl2, ents2, mv1 + mv2
 
@@ -1663,6 +1681,7 @@ def _tdvp2_symmetric_sweep(
     ancilla_gauge: str,
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
+    disc_acc: List[float] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Advances `|Psi> -> exp(-dtau_total * H_phys) |Psi>` via one symmetric 2-site TDVP sweep
@@ -1692,7 +1711,7 @@ def _tdvp2_symmetric_sweep(
         )
         log_norm += dl_2
         a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            th_ev, chi_max=chi_max, direction="right"
+            th_ev, chi_max=chi_max, direction="right", disc_acc=disc_acc
         )
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
@@ -1730,7 +1749,7 @@ def _tdvp2_symmetric_sweep(
         if did_move:
             moves += 1
         a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            th_ev, chi_max=chi_max, direction="left"
+            th_ev, chi_max=chi_max, direction="left", disc_acc=disc_acc
         )
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
@@ -1956,6 +1975,10 @@ class PurificationResult:
     mpo_bond_dim_raw: int = 1
     mpo_bond_dim_compressed: int = 1
     ensemble: str = "canonical_spin"
+    max_discarded_weight: float = 0.0
+    cumulative_discarded_weight: float = 0.0
+    converged: bool = True
+    warnings: Tuple[str, ...] = ()
 
     @property
     def method_used(self) -> str:
@@ -1996,6 +2019,10 @@ class PurificationResult:
             "disentangle_moves_total": int(self.disentangle_moves_total),
             "kubo_axes_methods": list(self.kubo_axes_methods),
             "kubo_linearity_max_rel_diff": self.kubo_linearity_max_rel_diff,
+            "max_discarded_weight": float(self.max_discarded_weight),
+            "cumulative_discarded_weight": float(self.cumulative_discarded_weight),
+            "converged": bool(self.converged),
+            "warnings": list(self.warnings),
             "wall_time_s": float(self.wall_time_s),
         }
 
@@ -2010,6 +2037,7 @@ def _ext_to_cpp_ham_dict(
         "num_sites": int(ext.num_sites),
         "d": int(ext.local_space.dim),
         "const_shift_meV": float(ext.const_shift_meV),
+        "u_inf_meV": float(_infinite_temperature_energy_meV(ext)),
         "energy_scale_typical_meV": float(ext.energy_scale_typical_meV),
         "bond_hs": (_build_nn_bond_hamiltonians(ext) if include_bond_hs else None),
         "mpo_tensors": [np.ascontiguousarray(w, dtype=np.complex128) for w in ext.mpo_meV.tensors],
@@ -2069,12 +2097,13 @@ def _cool_single_trajectory(
     u1_charges = ext.local_space.u1_charges
     u1_anc_sec = _u1_block_sectors(u1_charges) if u1_charges is not None else None
 
+    use_tebd = evolver in ("tebd", "tebd2", "tebd4")
     if dbeta_max is not None:
         db_cap = float(dbeta_max)
-    else:
+    elif use_tebd or has_custom_init:
         db_cap = min(0.06, 0.06 / ext.energy_scale_typical_meV)
-
-    use_tebd = evolver in ("tebd", "tebd2", "tebd4")
+    else:
+        db_cap = min(0.03, 0.03 / ext.energy_scale_typical_meV)
     use_w1_mpo = evolver == "w1_mpo"
     use_tdvp1_only = evolver == "tdvp1"
     use_hybrid_w1_tdvp2 = evolver == "hybrid_w1_tdvp2"
@@ -2091,8 +2120,15 @@ def _cool_single_trajectory(
     u_prev_step = (
         _expectation_physical_mpo(tensors, ext.mpo_meV)
         if (has_custom_init and measure_energy_and_c and not use_tebd)
-        else float(ext.const_shift_meV)
+        else float(_infinite_temperature_energy_meV(ext))
     )
+    var_prev_step = (
+        max(0.0, _expectation_physical_mpo_squared(tensors, ext.mpo_meV) - u_prev_step * u_prev_step)
+        if (measure_energy_and_c and not use_tebd)
+        else 0.0
+    )
+    last_du_dbeta = float("nan")
+    disc_acc: List[float] = [0.0, 0.0]
     total_moves = 0
     tdvp_saturated_steps = 0
     m_pts = betas_asc.size
@@ -2100,6 +2136,7 @@ def _cool_single_trajectory(
     ln_z_arr = np.zeros(m_pts, dtype=np.float64)
     u_tot_arr = np.zeros(m_pts, dtype=np.float64)
     var_h_arr = np.zeros(m_pts, dtype=np.float64)
+    du_dbeta_arr = np.full(m_pts, np.nan, dtype=np.float64)
     mag_tot_arr = np.zeros((m_pts, 3), dtype=np.float64)
     cov_comm_arr = np.zeros((m_pts, 3, 3), dtype=np.float64)
     half_s_arr = np.zeros(m_pts, dtype=np.float64)
@@ -2119,13 +2156,20 @@ def _cool_single_trajectory(
                     geom_cap = db_cap
                 else:
                     geom_cap = min(3.8 * db_cap, max(db_cap, 0.05 * beta_cur))
-            else:
-                # 2-site Krylov TDVP integrates the full MPO without Trotter bond-splitting error,
-                # allowing smooth logarithmic beta-stepping once out of the initial W^I seed window.
+            elif has_custom_init:
                 if beta_cur * ext.energy_scale_typical_meV <= 1.2:
                     geom_cap = db_cap
                 else:
                     geom_cap = min(12.0 * db_cap, max(db_cap, 0.14 * beta_cur))
+            else:
+                # 2-site Krylov TDVP integrates the full MPO without Trotter bond-splitting error;
+                # keep step size bounded <= 1.5 * db_cap for accurate cubic Hermite beta-quadrature.
+                if beta_cur <= 1.0e-15 and int(chi_max) > 1:
+                    geom_cap = min(db_cap, 0.005 / max(0.5, ext.energy_scale_typical_meV))
+                elif beta_cur * ext.energy_scale_typical_meV <= 2.5:
+                    geom_cap = 0.75 * db_cap
+                else:
+                    geom_cap = min(1.5 * db_cap, max(0.75 * db_cap, 0.03 * beta_cur))
             rem = float(b_targ) - beta_cur
             if rem <= 1.25 * geom_cap:
                 db_step = rem
@@ -2150,6 +2194,7 @@ def _cool_single_trajectory(
                             u1_charges_site=u1_charges,
                             u1_anc_sectors=u1_anc_sec,
                             n_disentangle_iters=n_disentangle_iters,
+                            disc_acc=disc_acc,
                         )
                         log_psi_norm += dl
                         total_moves += mv
@@ -2165,6 +2210,7 @@ def _cool_single_trajectory(
                         u1_charges_site=u1_charges,
                         u1_anc_sectors=u1_anc_sec,
                         n_disentangle_iters=n_disentangle_iters,
+                        disc_acc=disc_acc,
                     )
                     log_psi_norm += dl
                     total_moves += mv
@@ -2198,6 +2244,7 @@ def _cool_single_trajectory(
                         n_disentangle_iters=n_disentangle_iters,
                         chi_inter_override=c1_ov,
                         chi_zip_override=cz_ov,
+                        disc_acc=disc_acc,
                     )
                     log_psi_norm += dl
                     total_moves += mv
@@ -2222,6 +2269,7 @@ def _cool_single_trajectory(
                     ancilla_gauge=active_gauge,
                     u1_anc_sectors=u1_anc_sec,
                     n_disentangle_iters=n_disentangle_iters,
+                    disc_acc=disc_acc,
                 )
                 log_psi_norm += dl
                 total_moves += mv
@@ -2230,8 +2278,17 @@ def _cool_single_trajectory(
             beta_cur += db_step
             if measure_energy_and_c and not use_tebd:
                 u_now_step = _expectation_physical_mpo(tensors, ext.mpo_meV)
-                int_u_dbeta += 0.5 * db_step * (u_prev_step + u_now_step)
+                e2_now_step = _expectation_physical_mpo_squared(tensors, ext.mpo_meV)
+                var_now_step = max(0.0, e2_now_step - u_now_step * u_now_step)
+                # Cubic Hermite quadrature using dU/dbeta = -Var(H) = -C / beta^2
+                int_u_dbeta += (
+                    0.5 * db_step * (u_prev_step + u_now_step)
+                    + (db_step * db_step / 12.0) * (var_now_step - var_prev_step)
+                )
+                if db_step > 1.0e-15:
+                    last_du_dbeta = (u_now_step - u_prev_step) / db_step
                 u_prev_step = u_now_step
+                var_prev_step = var_now_step
 
         if measure_energy_and_c and not use_tebd:
             # Thermodynamic beta-integration ln Z(beta) = ln Z_0 - int_0^beta U(b') db'
@@ -2244,10 +2301,15 @@ def _cool_single_trajectory(
         max_chi_arr[idx] = max(int(t.shape[3]) for t in tensors[:-1])
 
         if measure_energy_and_c:
-            e_val = u_prev_step if (not use_tebd and beta_cur > 0.0) else _expectation_physical_mpo(tensors, ext.mpo_meV)
-            e2_val = _expectation_physical_mpo_squared(tensors, ext.mpo_meV)
-            u_tot_arr[idx] = e_val
-            var_h_arr[idx] = max(0.0, e2_val - e_val * e_val)
+            if not use_tebd and beta_cur > 0.0:
+                u_tot_arr[idx] = u_prev_step
+                var_h_arr[idx] = var_prev_step
+                du_dbeta_arr[idx] = last_du_dbeta
+            else:
+                e_val = _expectation_physical_mpo(tensors, ext.mpo_meV)
+                e2_val = _expectation_physical_mpo_squared(tensors, ext.mpo_meV)
+                u_tot_arr[idx] = e_val
+                var_h_arr[idx] = max(0.0, e2_val - e_val * e_val)
 
         # Measure magnetizations (1-body fast pass, or pulled-back MPO when physical_frame is multi-site)
         for a in range(3):
@@ -2260,8 +2322,7 @@ def _cool_single_trajectory(
         for a in range(3):
             for b in range(a + 1, 3):
                 if (
-                    ext.mag_commutes_with_h[a]
-                    and ext.mag_commutes_with_h[b]
+                    (ext.mag_commutes_with_h[a] or ext.mag_commutes_with_h[b])
                     and len(ext.mag_site_ops_muB[a]) == n
                     and len(ext.mag_site_ops_muB[b]) == n
                 ):
@@ -2284,7 +2345,7 @@ def _cool_single_trajectory(
                 else None
             )
             s_m_pt = (
-                ((R_GAS_J_PER_MOL_K / float(n)) * max(0.0, ln_z_arr[idx] + float(b_targ) * u_tot_arr[idx]))
+                ((R_GAS_J_PER_MOL_K / float(n)) * (ln_z_arr[idx] + float(b_targ) * u_tot_arr[idx]))
                 if measure_energy_and_c
                 else None
             )
@@ -2305,12 +2366,15 @@ def _cool_single_trajectory(
         "ln_z": ln_z_arr,
         "u_tot": u_tot_arr,
         "var_h": var_h_arr,
+        "du_dbeta": du_dbeta_arr,
         "mag_tot": mag_tot_arr,
         "cov_comm": cov_comm_arr,
         "half_s": half_s_arr,
         "max_s": max_s_arr,
         "max_chi": max_chi_arr,
         "moves": total_moves,
+        "max_discarded_weight": float(disc_acc[0]),
+        "cumulative_discarded_weight": float(disc_acc[1]),
     }
     if save_states:
         out_d["saved_states"] = saved_states
@@ -2321,7 +2385,7 @@ def _spec_is_time_reversal_symmetric(spec: Any) -> bool:
     """Returns `True` when `H_0` has zero external magnetic / chiral fields (`<M(-dB)> == -<M(+dB)>` identically)."""
     if hasattr(spec, "is_time_reversal_symmetric"):
         return bool(spec.is_time_reversal_symmetric())
-    for fld in ("h111", "kappa", "hz", "hx", "hx_toric", "hz_toric"):
+    for fld in ("h111", "kappa", "hz", "hx", "hy", "hx_toric", "hz_toric"):
         val = getattr(spec, fld, None)
         if val is not None and abs(float(val)) > 1.0e-15:
             return False
@@ -2330,9 +2394,22 @@ def _spec_is_time_reversal_symmetric(spec: Any) -> bool:
         if vec is not None and any(abs(float(x)) > 1.0e-15 for x in vec):
             return False
     meta_sp = getattr(spec, "metadata", None)
-    if isinstance(meta_sp, Mapping) and "B_cubic_T" in meta_sp:
-        if float(np.linalg.norm(np.asarray(meta_sp["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
-            return False
+    if isinstance(meta_sp, Mapping):
+        if "B_cubic_T" in meta_sp:
+            if float(np.linalg.norm(np.asarray(meta_sp["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
+                return False
+        for lf_key in ("local_fields", "site_fields"):
+            lf_val = meta_sp.get(lf_key)
+            if lf_val is None:
+                continue
+            if isinstance(lf_val, Mapping):
+                for v in lf_val.values():
+                    if float(np.linalg.norm(np.asarray(v, dtype=np.float64))) > 1.0e-15:
+                        return False
+            else:
+                arr_lf = np.asarray(lf_val, dtype=np.float64)
+                if arr_lf.size > 0 and float(np.max(np.abs(arr_lf))) > 1.0e-15:
+                    return False
     return True
 
 
@@ -2354,7 +2431,7 @@ def run_purification_thermodynamics(
     compute_susceptibility: bool = True,
     kubo_mode: str = "auto",
     finite_field_delta_T: float | None = None,
-    verify_kubo_linearity: bool = False,
+    verify_kubo_linearity: bool = True,
     optimize_1d_ordering: bool | str = "auto",
     compress_mpo: bool = True,
     use_cpp: bool = True,
@@ -2438,7 +2515,12 @@ def run_purification_thermodynamics(
         if ev_low.startswith("tebd") and not ext0.is_nearest_neighbor_1d:
             raise ValueError(
                 f"TEBD requires nearest-neighbor 1D interactions; use evolver='hybrid_tdvp', "
-                f"'hybrid_w1_tdvp2', 'w1_mpo', 'tdvp2', 'tdvp1', or 'auto' for {fam_label!r} / periodic / framed models."
+                f"'hybrid_w1_tdvp2', 'w1_mpo', 'tdvp1', or 'auto' for {fam_label!r} / periodic / framed models."
+            )
+        if ev_low == "tdvp2" and not ext0.is_nearest_neighbor_1d:
+            raise ValueError(
+                f"Pure evolver='tdvp2' from chi=1 misses non-nearest-neighbor bonds; use evolver='hybrid_w1_tdvp2', "
+                f"'hybrid_tdvp', 'w1_mpo', or 'auto' (or enable optimize_1d_ordering) for {fam_label!r}."
             )
         ev_used = ev_low
     else:
@@ -2476,17 +2558,28 @@ def run_purification_thermodynamics(
         raise ValueError(f"Unknown kubo_mode {kubo_mode!r}; expected 'auto' or 'finite_field'.")
 
     kt_min = 1.0 / float(betas_asc[-1])
-    db_T = (
-        float(finite_field_delta_T)
-        if finite_field_delta_T is not None
-        else max(0.015, min(0.04, 0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
-    )
+    m_scale_muB = [1.0, 1.0, 1.0]
+    for b_ax in range(3):
+        if len(ext0.mag_site_ops_muB[b_ax]) > 0:
+            ms = max(float(np.linalg.norm(m_op, ord=2)) for m_op in ext0.mag_site_ops_muB[b_ax])
+            if ms > 1.0e-12:
+                m_scale_muB[b_ax] = ms
+    db_T_axes = [0.0, 0.0, 0.0]
+    for b_ax in range(3):
+        if finite_field_delta_T is not None:
+            db_T_axes[b_ax] = float(finite_field_delta_T)
+        else:
+            e_ref = min(kt_min, ext0.energy_scale_typical_meV)
+            db_T_axes[b_ax] = max(
+                1.0e-7,
+                min(0.055, 0.04 * e_ref / (max(1.0e-3, m_scale_muB[b_ax]) * MUB_MEV_PER_T)),
+            )
     tr_sym = _spec_is_time_reversal_symmetric(sp)
 
     traj_plan: List[Tuple[str, int, _ExtractedPhysicalHamiltonian, str, str, bool]] = [
         ("base", -1, ext0, ev_used, gauge_norm, u1_active)
     ]
-    linearity_axis: int | None = None
+    linearity_axes: List[int] = []
     if compute_susceptibility:
         for b_ax in range(3):
             use_comm = (km == "auto") and ext0.mag_commutes_with_h[b_ax] and len(ext0.mag_site_ops_muB[b_ax]) == n_sites
@@ -2494,8 +2587,9 @@ def run_purification_thermodynamics(
                 axes_methods[b_ax] = "commuting_exact_covariance"
             else:
                 axes_methods[b_ax] = "trs_odd_finite_field_kubo" if tr_sym else "centered_finite_field_kubo"
+                db_ax = db_T_axes[b_ax]
                 b_plus = [0.0, 0.0, 0.0]
-                b_plus[b_ax] = +db_T
+                b_plus[b_ax] = +db_ax
                 ext_p = _extract_purification_hamiltonian(
                     sp,
                     energy_scale_meV=e_scale,
@@ -2530,7 +2624,7 @@ def run_purification_thermodynamics(
                 traj_plan.append(("plus1", b_ax, ext_p, ev_pert, g_pert, u1_pert))
                 if not tr_sym:
                     b_minus = [0.0, 0.0, 0.0]
-                    b_minus[b_ax] = -db_T
+                    b_minus[b_ax] = -db_ax
                     ext_m = _extract_purification_hamiltonian(
                         sp,
                         energy_scale_meV=e_scale,
@@ -2545,10 +2639,10 @@ def run_purification_thermodynamics(
                     )
                     traj_plan.append(("minus1", b_ax, ext_m, ev_pert, g_pert, u1_pert))
 
-                if verify_kubo_linearity and linearity_axis is None:
-                    linearity_axis = b_ax
+                if verify_kubo_linearity:
+                    linearity_axes.append(b_ax)
                     b_p2 = [0.0, 0.0, 0.0]
-                    b_p2[b_ax] = +2.0 * db_T
+                    b_p2[b_ax] = +2.0 * db_ax
                     ext_p2 = _extract_purification_hamiltonian(
                         sp,
                         energy_scale_meV=e_scale,
@@ -2562,7 +2656,7 @@ def run_purification_thermodynamics(
                     traj_plan.append(("plus2", b_ax, ext_p2, ev_pert, g_pert, u1_pert))
                     if not tr_sym:
                         b_m2 = [0.0, 0.0, 0.0]
-                        b_m2[b_ax] = -2.0 * db_T
+                        b_m2[b_ax] = -2.0 * db_ax
                         ext_m2 = _extract_purification_hamiltonian(
                             sp,
                             energy_scale_meV=e_scale,
@@ -2604,6 +2698,15 @@ def run_purification_thermodynamics(
                     temps_in.tolist(), "cooling_zero_field_tfd", tot_stm_units, 0
                 )
 
+        dbeta_eff = (
+            float(dbeta_max)
+            if dbeta_max is not None
+            else (
+                min(0.06, 0.06 / ext0.energy_scale_typical_meV)
+                if (ev_used.startswith("tebd") or ext0.init_tensors is not None)
+                else min(0.03, 0.03 / ext0.energy_scale_typical_meV)
+            )
+        )
         traj_outputs: Dict[Tuple[str, int], Dict[str, Any]] = {}
         if can_use_cpp:
             u1_ch_list = (
@@ -2623,7 +2726,7 @@ def run_purification_thermodynamics(
                 [entry[4] for entry in traj_plan],
                 [bool(entry[5]) for entry in traj_plan],
                 u1_ch_list,
-                float(dbeta_max) if dbeta_max is not None else -1.0,
+                dbeta_eff,
                 int(n_disentangle_iters),
                 (asc_to_orig if is_top else []),
             )
@@ -2632,12 +2735,15 @@ def run_purification_thermodynamics(
                     "ln_z": np.asarray(raw_d["ln_z"], dtype=np.float64),
                     "u_tot": np.asarray(raw_d["u_tot"], dtype=np.float64),
                     "var_h": np.asarray(raw_d["var_h"], dtype=np.float64),
+                    "du_dbeta": np.asarray(raw_d["du_dbeta"], dtype=np.float64) if "du_dbeta" in raw_d else np.full(n_t, np.nan, dtype=np.float64),
                     "mag_tot": np.asarray(raw_d["mag_tot"], dtype=np.float64),
                     "cov_comm": np.asarray(raw_d["cov_comm"], dtype=np.float64),
                     "half_s": np.asarray(raw_d["half_s"], dtype=np.float64),
                     "max_s": np.asarray(raw_d["max_s"], dtype=np.float64),
                     "max_chi": np.asarray(raw_d["max_chi"], dtype=np.int64),
                     "moves": int(raw_d["moves"]),
+                    "max_discarded_weight": float(raw_d.get("max_discarded_weight", 0.0)),
+                    "cumulative_discarded_weight": float(raw_d.get("cumulative_discarded_weight", 0.0)),
                 }
         else:
             for t_i, (tag, b_ax, ext_obj, ev_s, g_s, u1_b) in enumerate(traj_plan):
@@ -2664,36 +2770,38 @@ def run_purification_thermodynamics(
             for b_ax in range(3):
                 if axes_methods[b_ax] == "commuting_exact_covariance":
                     for a_ax in range(3):
-                        if ext0.mag_commutes_with_h[a_ax]:
+                        if len(ext0.mag_site_ops_muB[a_ax]) == n_sites:
                             chi_ion_col = (betas_asc * base_traj["cov_comm"][:, a_ax, b_ax]) / float(n_sites)
                             chi_ten_asc[:, a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col
                 else:
+                    db_ax = db_T_axes[b_ax]
                     tr_p = traj_outputs[("plus1", b_ax)]
                     if tr_sym:
-                        denom_mev = MUB_MEV_PER_T * db_T * float(n_sites)
+                        denom_mev = MUB_MEV_PER_T * db_ax * float(n_sites)
                         chi_ion_col_3 = (tr_p["mag_tot"] - base_traj["mag_tot"]) / denom_mev
                     else:
                         tr_m = traj_outputs[("minus1", b_ax)]
-                        denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
+                        denom_mev = 2.0 * MUB_MEV_PER_T * db_ax * float(n_sites)
                         chi_ion_col_3 = (tr_p["mag_tot"] - tr_m["mag_tot"]) / denom_mev
                     chi_ten_asc[:, :, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_col_3
 
-                    if linearity_axis == b_ax:
+                    if b_ax in linearity_axes:
                         tr_p2 = traj_outputs[("plus2", b_ax)]
                         if tr_sym:
                             chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
                                 (tr_p2["mag_tot"][:, b_ax] - base_traj["mag_tot"][:, b_ax])
-                                / (2.0 * MUB_MEV_PER_T * db_T * float(n_sites))
+                                / (2.0 * MUB_MEV_PER_T * db_ax * float(n_sites))
                             )
                         else:
                             tr_m2 = traj_outputs[("minus2", b_ax)]
                             chi_2 = CHI_ION_MEV_TO_EMU_PER_MOL * (
                                 (tr_p2["mag_tot"][:, b_ax] - tr_m2["mag_tot"][:, b_ax])
-                                / (4.0 * MUB_MEV_PER_T * db_T * float(n_sites))
+                                / (4.0 * MUB_MEV_PER_T * db_ax * float(n_sites))
                             )
                         chi_1 = chi_ten_asc[:, b_ax, b_ax]
                         scale_c = np.maximum(1.0e-4, np.abs(chi_1))
-                        linearity_rel_diff = float(np.max(np.abs(chi_1 - chi_2) / scale_c))
+                        diff_ax = float(np.max(np.abs(chi_1 - chi_2) / scale_c))
+                        linearity_rel_diff = diff_ax if linearity_rel_diff is None else max(linearity_rel_diff, diff_ax)
 
             for idx in range(n_t):
                 c_sym = 0.5 * (chi_ten_asc[idx] + chi_ten_asc[idx].T) + ext0.van_vleck_chi_emu_per_mol
@@ -2706,10 +2814,45 @@ def run_purification_thermodynamics(
         f_site = (-ln_z / betas) / float(n_sites)
         u_site = u_tot / float(n_sites)
         c_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * var_h)
-        s_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * np.maximum(0.0, ln_z + betas * u_tot)
+        s_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (ln_z + betas * u_tot)
         mag_site = (base_traj["mag_tot"][inv_order] / float(n_sites)) + ext0.mu_vv_per_site_muB[None, :]
         chi_ten = chi_ten_asc[inv_order]
         chi_iso = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
+
+        max_disc = float(base_traj.get("max_discarded_weight", 0.0))
+        cum_disc = float(base_traj.get("cumulative_discarded_weight", 0.0))
+        conv_warnings: List[str] = []
+        is_converged = True
+        max_chi_used_all = int(np.max(base_traj["max_chi"])) if base_traj["max_chi"].size > 0 else 1
+        if max_disc > 1.0e-4 or cum_disc > 5.0e-3:
+            is_converged = False
+            conv_warnings.append(
+                f"SVD truncation exceeded threshold at chi_max={int(chi_max)} "
+                f"(max_discarded_weight={max_disc:.3e}, cumulative_discarded_weight={cum_disc:.3e})."
+            )
+        if max_chi_used_all >= int(chi_max):
+            du_db_orig = base_traj.get("du_dbeta")
+            if du_db_orig is not None:
+                du_db = np.asarray(du_db_orig, dtype=np.float64)[inv_order]
+                c_fd = -(R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * du_db)
+                valid_fd = np.isfinite(c_fd) & (np.maximum(np.abs(c_mol), np.abs(c_fd)) > 0.05)
+                if np.any(valid_fd):
+                    rel_c_diff = float(
+                        np.max(
+                            np.abs(c_mol[valid_fd] - c_fd[valid_fd])
+                            / np.maximum(np.abs(c_fd[valid_fd]), 0.05)
+                        )
+                    )
+                    if rel_c_diff > 0.10:
+                        is_converged = False
+                        conv_warnings.append(
+                            f"Fluctuation specific heat C = beta^2 Var(H) disagrees with finite-difference dU/dT "
+                            f"by {100.0 * rel_c_diff:.1f}% at saturated bond dimension chi_max={int(chi_max)}."
+                        )
+        if linearity_rel_diff is not None and linearity_rel_diff > 0.05:
+            conv_warnings.append(
+                f"Finite-field Kubo susceptibility linearity check deviated by {100.0 * linearity_rel_diff:.2f}%."
+            )
 
         fr_name = ext0.physical_frame.name if ext0.physical_frame is not None else "identity"
         elapsed = time.perf_counter() - t0
@@ -2743,6 +2886,10 @@ def run_purification_thermodynamics(
             mpo_bond_dim_raw=int(ext0.mpo_bond_dim_raw),
             mpo_bond_dim_compressed=int(ext0.mpo_bond_dim_compressed),
             ensemble=ens_label,
+            max_discarded_weight=max_disc,
+            cumulative_discarded_weight=cum_disc,
+            converged=is_converged,
+            warnings=tuple(conv_warnings),
         )
         if is_top:
             run_node.publish_python_finite_temperature(
@@ -2774,7 +2921,7 @@ def run_purification_thermodynamics(
                         int(res.max_bond_dims_used[k_i]),
                         -1,
                     )
-            run_node.mark_completed(res.to_summary_dict(), certificate_issued=True)
+            run_node.mark_completed(res.to_summary_dict(), certificate_issued=bool(res.converged))
         return res
 
 
@@ -2889,8 +3036,19 @@ def benchmark_purification_gauges(
     if is_open_xx:
         e_sc = energy_to_mev(1.0, str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV")
         hz_eff = float(sp.B_cubic[2]) if sp.B_cubic is not None else 0.0
+        g_mat_ref, _, _ = _resolve_g_and_vv(
+            sp,
+            g_tensor_override=None,
+            van_vleck_chi_override=None,
+            include_metadata_van_vleck=False,
+        )
         if abs(hz_eff) <= 1.0e-15:
-            ex = exact_xx_open_chain_thermodynamics(sp.resolved_n_sites(), temps, J_meV=e_sc * float(sp.Jx))
+            ex = exact_xx_open_chain_thermodynamics(
+                sp.resolved_n_sites(),
+                temps,
+                J_meV=e_sc * float(sp.Jx),
+                g_zz=float(abs(g_mat_ref[2, 2])),
+            )
             ref_info = {
                 "kind": "exact_xx_analytical",
                 "u_site": ex["internal_energy_per_site_meV"],
@@ -2900,7 +3058,7 @@ def benchmark_purification_gauges(
             }
         else:
             ref_run = run_purification_thermodynamics(
-                sp, temps, chi_max=int(reference_chi_max), ancilla_gauge="hauschild_u1", evolver=evolver, dbeta_max=dbeta_max, compute_susceptibility=compute_susceptibility
+                sp, temps, chi_max=int(reference_chi_max), ancilla_gauge="hauschild_u1", evolver=evolver, dbeta_max=dbeta_max, compute_susceptibility=compute_susceptibility, verify_kubo_linearity=False
             )
             ref_info = {
                 "kind": f"high_chi_{reference_chi_max}",
@@ -2931,6 +3089,7 @@ def benchmark_purification_gauges(
             evolver=evolver,
             dbeta_max=dbeta_max,
             compute_susceptibility=compute_susceptibility,
+            verify_kubo_linearity=False,
         )
         ref_info = {
             "kind": f"high_chi_{reference_chi_max}_{ref_gauge}",
@@ -2954,6 +3113,7 @@ def benchmark_purification_gauges(
             evolver=evolver,
             dbeta_max=dbeta_max,
             compute_susceptibility=compute_susceptibility,
+            verify_kubo_linearity=False,
         )
         u_err = float(np.max(np.abs(res.internal_energy_per_site_meV - ref_info["u_site"])))
         s_err = float(np.max(np.abs(res.entropy_J_per_mol_K - ref_info["s_mol"])))
@@ -3025,6 +3185,7 @@ def benchmark_purification_gauges(
                 evolver=evolver,
                 dbeta_max=dbeta_max,
                 compute_susceptibility=compute_susceptibility,
+                verify_kubo_linearity=False,
             )
             eq_rec = {
                 "name": f"standard_{'u1' if use_u1_eq else 'dense'}_eqtime_chi{chi_try}",

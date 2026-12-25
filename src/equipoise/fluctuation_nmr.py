@@ -183,9 +183,9 @@ def _particle_hole_mesh(
 
 
 def default_broadening(ns: NormalState) -> float:
-    """`max(kT, bandwidth / min(nk))`: the level spacing at fixed `q` on the mesh bounds `eta` from below."""
+    """`max(0.5 * kT, 0.35 * bandwidth / min(nk))`: scales with mesh spacing while minimizing van Hove smearing."""
     width = float(np.max(ns.xi) - np.min(ns.xi))
-    return max(float(ns.kT), width / float(min(ns.nk)))
+    return max(0.5 * float(ns.kT), 0.35 * width / float(min(ns.nk)))
 
 
 def bare_spin_spectral_slope(

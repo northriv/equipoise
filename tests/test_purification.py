@@ -209,6 +209,79 @@ class TestPurificationAndAncillaGauges(unittest.TestCase):
             0.25 * by_name["ancilla_clifford"]["max_abs_energy_err_meV"],
         )
 
+    def test_2d_jkgamma_torus_low_t_specific_heat_and_truncation_diagnostics(self) -> None:
+        sp = eq.SpinModelSpec(
+            family="jkgamma_j3",
+            l1=2,
+            l2=2,
+            boundary="torus",
+            J=-0.40,
+            K=1.40,
+            Gamma=0.55,
+            B_cubic=(0.45, -0.25, 0.30),
+        )
+        temps = [2.5, 4.0, 6.5, 16.0]
+        ft = eq.run_ftlm_thermodynamics(sp, temps, method="exact_full")
+
+        # Converged bond dimension matches exact U, C, and S closely on 2D torus
+        pu_ok = eq.run_purification_thermodynamics(
+            sp,
+            temps,
+            chi_max=80,
+            ancilla_gauge="hauschild_u4",
+            compute_susceptibility=False,
+        )
+        self.assertTrue(pu_ok.converged)
+        self.assertLess(pu_ok.max_discarded_weight, 1.0e-5)
+        np.testing.assert_allclose(
+            pu_ok.internal_energy_per_site_meV, ft.internal_energy_per_site_meV, atol=2.0e-3
+        )
+        np.testing.assert_allclose(
+            pu_ok.specific_heat_J_per_mol_K, ft.specific_heat_J_per_mol_K, atol=4.0e-2
+        )
+        np.testing.assert_allclose(
+            pu_ok.entropy_J_per_mol_K, ft.entropy_J_per_mol_K, atol=3.0e-2
+        )
+
+        # Severely truncated bond dimension flags non-convergence and records discarded weight
+        pu_trunc = eq.run_purification_thermodynamics(
+            sp,
+            temps,
+            chi_max=8,
+            ancilla_gauge="hauschild_u4",
+            compute_susceptibility=False,
+        )
+        self.assertFalse(pu_trunc.converged)
+        self.assertGreater(pu_trunc.max_discarded_weight, 1.0e-5)
+        self.assertGreater(len(pu_trunc.warnings), 0)
+
+    def test_periodic_chain_low_t_specific_heat_and_entropy_hermite_accuracy(self) -> None:
+        sp_pbc = eq.SpinModelSpec(
+            family="heisenberg_xyz_chain",
+            n_sites=6,
+            boundary="periodic",
+            J=1.0,
+        )
+        temps = [1.5, 3.0, 6.0, 15.0, 40.0]
+        ft = eq.run_ftlm_thermodynamics(sp_pbc, temps, method="exact_full")
+        pu = eq.run_purification_thermodynamics(
+            sp_pbc,
+            temps,
+            chi_max=64,
+            ancilla_gauge="hauschild_u4",
+            compute_susceptibility=False,
+        )
+        self.assertTrue(pu.converged)
+        np.testing.assert_allclose(
+            pu.internal_energy_per_site_meV, ft.internal_energy_per_site_meV, atol=2.0e-3
+        )
+        np.testing.assert_allclose(
+            pu.specific_heat_J_per_mol_K, ft.specific_heat_J_per_mol_K, atol=5.0e-2
+        )
+        np.testing.assert_allclose(
+            pu.entropy_J_per_mol_K, ft.entropy_J_per_mol_K, atol=4.0e-2
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

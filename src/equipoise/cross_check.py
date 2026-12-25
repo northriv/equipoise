@@ -3810,7 +3810,52 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
     raman_const_err = float(worst(np.abs(raman_res.chi_imag_screened["const"])))
     raman_scale = float(worst(1.0e-3, np.abs(raman_res.chi_imag_unscreened["A1g"])))
 
-    disc = worst(delta0_err, cpp_py_err, bcs_rel_err, yosida_lo, stiff_err, raman_const_err)
+    # 5. Independent 1-band BCS self-consistent gap & condensation energy (NB-4)
+    #    and non-constant B1g Raman pair-breaking Tsuneto sum (NR-14)
+    wtb_bcs = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.15)
+    u_bcs = 2.2
+    kt_bcs = 0.06
+    mu_bcs = -0.3
+    nk_bcs = 16
+    bdg_bcs = sn.run_nambu_bdg(
+        wtb_bcs, fp.hubbard_kernel([0], U=-u_bcs), kT=kt_bcs, nk=nk_bcs, mu=mu_bcs,
+        channel="singlet", pairing_source="bare", seed=seed,
+    )
+    k_1d = 2.0 * math.pi * np.arange(nk_bcs, dtype=np.float64) / float(nk_bcs)
+    kx_b, ky_b = np.meshgrid(k_1d, k_1d, indexing="ij")
+    xi_b = -2.0 * (np.cos(kx_b) + np.cos(ky_b)) - 4.0 * (-0.15) * np.cos(kx_b) * np.cos(ky_b) - mu_bcs
+    d_bcs = 0.4
+    for _ in range(400):
+        ek_b = np.hypot(xi_b, d_bcs)
+        d_next = float(u_bcs * np.mean(d_bcs / (2.0 * ek_b) * np.tanh(ek_b / (2.0 * kt_bcs))))
+        if abs(d_next - d_bcs) < 1.0e-14:
+            d_bcs = d_next
+            break
+        d_bcs = d_next
+    ek_b = np.hypot(xi_b, d_bcs)
+    om_sc = float(np.mean(xi_b - ek_b - 2.0 * kt_bcs * np.logaddexp(0.0, -ek_b / kt_bcs)) + d_bcs * d_bcs / u_bcs)
+    om_n = float(np.mean(xi_b - np.abs(xi_b) - 2.0 * kt_bcs * np.logaddexp(0.0, -np.abs(xi_b) / kt_bcs)))
+    d_om_bcs = om_sc - om_n
+    bcs_gap_err = worst(
+        abs(float(bdg_bcs.max_gap) - d_bcs) / worst(1.0e-12, d_bcs),
+        abs(float(bdg_bcs.condensation_energy) - d_om_bcs) / worst(1.0e-12, abs(d_om_bcs)),
+    )
+
+    eta_ram = 0.08
+    ram_b1g = sn.compute_superconducting_electronic_raman(
+        bdg_bcs, channels=("B1g",), omega_max=1.5, n_omega=31, eta=eta_ram
+    )
+    g_b1g = np.cos(kx_b) - np.cos(ky_b)
+    w_ts = (g_b1g * g_b1g) * (d_bcs * d_bcs / (ek_b * ek_b)) * np.tanh(ek_b / (2.0 * kt_bcs))
+    z_ram = ram_b1g.omegas[:, None] + 1.0j * eta_ram
+    e2_flat = (2.0 * ek_b).reshape(1, -1)
+    w_flat = w_ts.reshape(1, -1)
+    chi_ts = -np.mean(w_flat * (1.0 / (z_ram - e2_flat) - 1.0 / (z_ram + e2_flat)), axis=1)
+    im_ts = np.maximum(0.0, np.imag(chi_ts))
+    raman_b1g_scale = float(worst(1.0e-6, np.abs(im_ts)))
+    raman_b1g_err = float(worst(np.abs(ram_b1g.chi_imag_screened["B1g"] - im_ts))) / raman_b1g_scale
+
+    disc = worst(delta0_err, cpp_py_err, bcs_rel_err, yosida_lo, stiff_err, raman_const_err, bcs_gap_err, raman_b1g_err)
     tol = 4.0e-2
     nambu_checks = (
         CheckRecord("nambu_delta0_vs_paramagnetic_rpa_nmr", delta0_err, 1.0e-11, "independent_implementation",
@@ -3821,20 +3866,30 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
                     reference="pure-Python Nambu-Gor'kov susceptibility"),
         CheckRecord("nonlinear_eliashberg_universal_bcs_ratio", bcs_rel_err, tol, "analytic", 1.0,
                     subject=("superconducting_nambu",), reference="weak-coupling BCS 2 Delta_0 / k_B T_c = 2 pi / e^gamma"),
+        CheckRecord("nambu_bdg_vs_independent_bcs_gap_and_condensation", bcs_gap_err, 1.0e-6, "independent_implementation",
+                    1.0, subject=("superconducting_nambu",), against=("inline_lattice_sum",),
+                    reference="independent 1-band attractive-Hubbard BCS gap equation & grand-potential condensation energy",
+                    exact_reference="free_fermion"),
         CheckRecord("peierls_superfluid_stiffness_vs_twisted_fd", stiff_err, 1.0e-8, "independent_implementation",
                     abs(js_fd), subject=("superconducting_nambu",), against=("inline_lattice_sum",),
                     reference="5-point twisted-phase grand-potential 2nd derivative d^2 Omega / dq^2", exact_reference="free_fermion"),
         CheckRecord("raman_constant_vertex_backflow_screening", raman_const_err, 1.0e-11, "analytic",
                     raman_scale, subject=("superconducting_nambu",),
                     reference="particle-number conservation: constant Raman vertex screens identically to zero"),
+        CheckRecord("raman_b1g_pair_breaking_vs_tsuneto_sum", raman_b1g_err, 1.0e-7, "independent_implementation",
+                    1.0, subject=("superconducting_nambu",), against=("inline_lattice_sum",),
+                    reference="independent B1g effective-mass Tsuneto pair-breaking bubble sum",
+                    exact_reference="free_fermion"),
     )
     ok = bool(
         within(delta0_err, 1.0e-11)
         and within(cpp_py_err, 1.0e-11)
         and within(bcs_rel_err, tol)
+        and within(bcs_gap_err, 1.0e-6)
         and within(yosida_lo, 5.0e-3)
         and within(stiff_err, 1.0e-8)
         and within(raman_const_err, 1.0e-11)
+        and within(raman_b1g_err, 1.0e-7)
         and hs_s > 1.20
         and hs_d < 1.05
         and hs_spm < 1.08
@@ -4447,7 +4502,7 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
     f_se = float(lat_cor["fractions"]["single_1sigma"])
     z_lat = abs(f_meas - f_anal) / f_se if (f_se > 0.0 and math.isfinite(f_se)) else math.inf
 
-    # 6. Excitation migration kMC vs exact linear master equation on the identical disordered networks
+    # 6. Excitation migration kMC vs independent first-principles linear master equation on identical networks (OP-22)
     sp_kmc = ekmc.ExcitationKMCSpec(
         supercell=(7, 7, 3),
         concentration=0.025,
@@ -4461,12 +4516,58 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
         normalize_at_K=None,
         seed=int(seed) + 700,
     )
-    res_kmc = ekmc.run_excitation_migration_kmc(sp_kmc, [30.0, 90.0], include_master_equation_check=True)
-    me_cmp = res_kmc["master_equation_comparison"]
+    temps_kmc = [30.0, 90.0]
+    res_kmc = ekmc.run_excitation_migration_kmc(sp_kmc, temps_kmc, include_master_equation_check=False)
+    ind_n1_r = np.zeros(len(temps_kmc), dtype=np.float64)
+    ind_fracs = {sp_k: np.zeros(len(temps_kmc), dtype=np.float64) for sp_k in ("R", "N1", "N2", "cluster")}
+    r_seeds_kmc = res_kmc["certificate"]["realization_seeds"]
+    n_real_kmc = len(r_seeds_kmc)
+    for net_seed in r_seeds_kmc:
+        net_r = ekmc.build_excitation_network(sp_kmc, realization_seed=int(net_seed))
+        n_nd = int(net_r.n_nodes)
+        u_e = net_r.edge_src
+        v_e = net_r.edge_dst
+        delta_uv = net_r.node_energies_K[u_e] - net_r.node_energies_K[v_e]
+        p_ph = float(sp_kmc.phonon_exponent_p)
+        e_ref_ph = worst(1.0e-6, float(sp_kmc.phonon_ref_energy_K))
+        eta_ph = worst(1.0e-6, float(sp_kmc.homogeneous_width_K))
+        delta_reg = np.hypot(np.abs(delta_uv), eta_ph) if abs(p_ph - 1.0) > 1.0e-9 else np.maximum(np.abs(delta_uv), 1.0e-7)
+        u_tr = net_r.node_is_trap[u_e]
+        v_tr = net_r.node_is_trap[v_e]
+        for ti, t_val in enumerate(temps_kmc):
+            z_s = (1.0 + math.exp(-float(sp_kmc.delta_2E_K) / t_val)) if sp_kmc.include_2Abar_sublevel else 1.0
+            g_b = net_r.node_base_degeneracy.copy()
+            g_e = g_b.copy()
+            g_e[~net_r.node_is_trap] *= z_s
+            x_ph = np.clip(delta_reg / t_val, 1.0e-11, 500.0)
+            f_em = ((delta_reg / e_ref_ph) ** p_ph) / (-np.expm1(-x_ph))
+            boltz_u = np.where(delta_uv >= 0.0, 1.0, np.exp(np.clip(delta_uv / t_val, -500.0, 0.0)))
+            w_m = np.ones(u_e.size, dtype=np.float64)
+            st_m = (~u_tr) & v_tr
+            ts_m = u_tr & (~v_tr)
+            tt_m = u_tr & v_tr
+            w_m[st_m] = g_b[v_e[st_m]]
+            w_m[ts_m] = g_e[v_e[ts_m]]
+            w_m[tt_m] = np.sqrt(g_e[v_e[tt_m]] / np.maximum(1.0e-30, g_e[u_e[tt_m]]))
+            w_rates = net_r.edge_base_rate_per_s * w_m * f_em * boltz_u
+            m_lin = np.diag(net_r.node_A_rad_per_s.astype(np.float64))
+            np.add.at(m_lin, (u_e, u_e), w_rates)
+            np.add.at(m_lin, (v_e, u_e), -w_rates)
+            pops = np.linalg.solve(m_lin, net_r.pump_probabilities.astype(np.float64))
+            em_nd = net_r.node_A_rad_per_s * pops
+            tot_em = worst(1.0e-30, float(np.sum(em_nd)))
+            em_by_ch = {
+                ch: float(np.sum(em_nd[np.asarray(net_r.node_channels) == ch]))
+                for ch in ("R", "N1", "N2", "cluster")
+            }
+            for ch in ("R", "N1", "N2", "cluster"):
+                ind_fracs[ch][ti] += (em_by_ch[ch] / tot_em) / float(n_real_kmc)
+    ind_n1_r = ind_fracs["N1"] / np.maximum(1.0e-30, ind_fracs["R"])
+
     kmc_err = worst(
-        float(worst(np.abs(np.asarray(res_kmc["ratios_mean"]["N1/R"]) - np.asarray(me_cmp["ratios_mean"]["N1/R"])))),
+        float(worst(np.abs(np.asarray(res_kmc["ratios_mean"]["N1/R"]) - ind_n1_r))),
         *[
-            float(worst(np.abs(np.asarray(res_kmc["emission_fractions_mean"][sp_k]) - np.asarray(me_cmp["emission_fractions_mean"][sp_k]))))
+            float(worst(np.abs(np.asarray(res_kmc["emission_fractions_mean"][sp_k]) - ind_fracs[sp_k])))
             for sp_k in ("R", "N1", "N2", "cluster")
         ],
     )
@@ -4485,8 +4586,8 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
                     "analytic", f_anal, subject=("substitutional_lattice",),
                     reference="corundum (1,3,3,6) shells & binomial isolated-dopant fraction (1 - x)^Z", error_bar=f_se),
         CheckRecord("excitation_kmc_n1_r_vs_exact_master_equation", kmc_err, 3.0e-2, "independent_implementation", 1.0,
-                    subject=("excitation_kmc",), against=("open_system",),
-                    reference="exact disordered-network linear master equation (paired on identical realizations)",
+                    subject=("excitation_kmc",), against=("inline_exact_enumeration",),
+                    reference="independent first-principles linear master equation on identical disordered realizations",
                     exact_reference="exact_enumeration"),
     )
     disc = worst(fnv_err / e_mad_exact, cn_err / ef_exact, cenv_err, kmc_err)
@@ -5571,8 +5672,8 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
                     subject=("cef_superposition",), reference="Hutchings octahedral ratios B44/B40 = 5, B64/B60 = -21, B2m = 0"),
         CheckRecord("fitting_nmr_3axis_rotation_tensor_inversion", fit_err, 1.0e-3, "independent_implementation", 1.0,
                     subject=("fitting",), against=("resonance",), reference="synthetic 3-axis NMRProbe rotation patterns"),
-        CheckRecord("edlen_1966_standard_air_refractive_index", edlen_err, 5.0e-9, "literature", edlen_lit,
-                    subject=("fitting",), reference="Birch & Downs, Metrologia 30, 155 (1993) / Edlen (1966): dry air (n - 1) at 632.991 nm"),
+        CheckRecord("birch_downs_1993_standard_air_refractive_index", edlen_err, 5.0e-9, "literature", edlen_lit,
+                    subject=("fitting",), reference="Birch & Downs, Metrologia 30, 155 (1993): dry air (n - 1) at 632.991 nm"),
         CheckRecord("multiplet_lattice_vs_dense_kronecker_ed", worst(lme_u_err / worst(1.0e-6, abs(u_ed_m)), lme_chi_err / lme_chi_scale),
                     1.0e-10, "independent_implementation", 1.0, subject=("multiplet_lattice",), against=("inline_dense_ed",),
                     reference="16x16 dense Kronecker CEF dimer ED + Kubo Lehmann sum", exact_reference="ED"),
@@ -5593,7 +5694,7 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
             "Synthesis_Anneal_Container_XRD_Pourbaix_TTT",
             "Gaussian_Sphere_Quadrature",
             "Superposition_CEF",
-            "NMR_Inversion_Edlen1966",
+            "NMR_Inversion_BirchDowns1993",
             "Multiplet_Kronecker_ED",
         ),
         metric_name="max relative discrepancy across DFPT, elasticity, phase/CE/melt/vapor/synthesis suites, quadrature, CEF, NMR fit & multiplet ED",

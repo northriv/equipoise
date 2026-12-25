@@ -987,11 +987,11 @@ class LocalMultipletExpansion:
         n2_max = max((float(np.linalg.norm(m, ord=2)) for m in two_site_ops.values()), default=0.0)
         n1_max = max((float(np.linalg.norm(m, ord=2)) for m in onsite_ops.values()), default=0.0)
         if is_nn_1d and n2_max > 0.0:
-            # In 1D TEBD each 2-site gate exponentiates h_1 + H_12 analytically; Trotter error scales with
-            # ||[h_1 + H_12, H_23]|| <= O(sqrt(n2_max * (n2_max + n1_max))), avoiding tiny steps when Delta_CEF >> J!
-            e_typ = max(0.5, 2.0 * n2_max, math.sqrt(n2_max * (n2_max + n1_max)))
+            # Estimate typical energy scale including single-ion CEF splittings so Trotter step
+            # resolves both exchange and crystal-field level gaps accurately.
+            e_typ = max(0.5, 2.0 * n2_max + n1_max)
         else:
-            e_typ = max(0.25, max(n2_max, n1_max) if (n2_max > 0.0 or n1_max > 0.0) else 1.0)
+            e_typ = max(0.5, 2.0 * n2_max + n1_max) if (n2_max > 0.0 or n1_max > 0.0) else 1.0
 
         if van_vleck_chi_override is not None:
             vv_molar = np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
@@ -2393,9 +2393,9 @@ class LocalMultipletExpansion:
             s_lat = pu.entropy_J_per_mol_K
             mag_site = pu.magnetization_per_site_muB.copy()
             chi_ret = pu.chi_kubo_tensor_emu_per_mol
-            u_err = zeros_t
-            c_err = zeros_t
-            chi_err = zeros_t
+            u_err = np.full(n_t, np.nan, dtype=np.float64)
+            c_err = np.full(n_t, np.nan, dtype=np.float64)
+            chi_err = np.full(n_t, np.nan, dtype=np.float64)
             half_s = pu.half_cut_entropies
             max_chi_arr = pu.max_bond_dims_used
             meth_label = "multilevel_purification"

@@ -491,6 +491,15 @@ class InteractionKernel:
         """Scales every term (local and inter-site) by the same factor."""
         s = float(factor)
         qd = self.q_dependent
+        meta = dict(self.metadata)
+        if "intersite_density_bonds" in meta:
+            meta["intersite_density_bonds"] = [
+                (a, b, r, s * float(v)) for a, b, r, v in meta["intersite_density_bonds"]
+            ]
+        if "intersite_exchange_bonds" in meta:
+            meta["intersite_exchange_bonds"] = [
+                (a, b, r, s * float(j)) for a, b, r, j in meta["intersite_exchange_bonds"]
+            ]
         return InteractionKernel(
             pairs=self.pairs,
             u_spin=self.u_spin * s,
@@ -498,7 +507,7 @@ class InteractionKernel:
             u_bare=self.u_bare * s,
             description=f"{self.description} (scaled by {s:.12g})",
             q_dependent=None if qd is None else (lambda q, _f=qd, _s=s: tuple(_s * x for x in _f(q))),
-            metadata=dict(self.metadata),
+            metadata=meta,
         )
 
     def matrices_at(self, q_frac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -777,7 +786,7 @@ def _mesh_permutation(g: np.ndarray, n1: int, n2: int) -> np.ndarray | None:
     return (gi * n2 + gj).reshape(-1)
 
 
-def detect_point_group(ns: NormalState, *, elementwise: bool = False, tol: float = 1.0e-9) -> List[np.ndarray]:
+def detect_point_group(ns: NormalState, *, elementwise: bool = False, tol: float = 1.0e-6) -> List[np.ndarray]:
     """
     Point operations `g` (integer matrices on fractional `k`) detected numerically on the mesh.
     `elementwise=False`: band energies invariant, `eps_nu(g k) = eps_nu(k)` (used to classify gaps).
@@ -2096,6 +2105,11 @@ def run_fluctuation_pairing(
         raise ValueError("Give exactly one of hubbard_u or kernel.")
     ns = normal_state(wtb, nk=nk, kT=kT, density=density, mu=mu, shift_fermi=shift_fermi, energy_unit=energy_unit)
     kern = hubbard_kernel(ns.orbital_site_indices, hubbard_u) if kernel is None else kernel
+    if int(kern.pairs.num_orb) != int(ns.num_orb):
+        raise ValueError(
+            f"InteractionKernel orbital dimension ({kern.pairs.num_orb}) does not match "
+            f"WannierTightBinding num_wann ({ns.num_orb})."
+        )
     bare = bare_susceptibility(ns, kern.pairs)
     scale = 1.0
     if alpha_stoner_target is not None:
@@ -2190,6 +2204,23 @@ def run_fluctuation_pairing(
                 }
                 if not convergence["converged"]:
                     warnings.append("Mesh convergence not reached (numerical non-convergence, distinct from a Stoner instability).")
+        else:
+            # Lightweight Fermi-surface mesh resolution audit reusing already-computed X0(q)
+            nkfs_coarse = (max(6, (3 * nkfs[0]) // 4), max(6, (3 * nkfs[1]) // 4))
+            if nkfs_coarse != nkfs:
+                try:
+                    fs_c = fermi_surface(ns, nk_fs=nkfs_coarse)
+                    vert_c = pairing_vertex(fs_c, bare, kern, channel=channel)
+                    sol_c = solve_linearized_gap(fs_c, vert_c.total, channel=channel, n_eig=1)
+                    l_f, l_c = float(sol.eigenvalues[0]), float(sol_c.eigenvalues[0])
+                    rel_fs = abs(l_f - l_c) / max(abs(l_f), 1.0e-300)
+                    if rel_fs > max(float(convergence_tol), 0.05):
+                        warnings.append(
+                            f"Fermi-surface mesh nk_fs={nkfs} may be under-resolved: leading eigenvalue changed by "
+                            f"{rel_fs:.1%} vs nk_fs={nkfs_coarse} ({l_f:.4g} vs {l_c:.4g}); increase nk_fs."
+                        )
+                except Exception:
+                    pass
     else:
         warnings.append("Paramagnetic RPA refused: Stoner instability (see instabilities). No pairing computed.")
 
@@ -2669,31 +2700,7 @@ def compare_rpa_with_cluster_ed(
 
 def _scale_interaction_kernel(kernel: InteractionKernel, factor: float) -> InteractionKernel:
     """Returns a copy of `kernel` with all local and q-dependent vertices multiplied by `factor`."""
-    f = float(factor)
-    prev_q = kernel.q_dependent
-
-    def _q_scaled(q_frac: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        ds, dc = prev_q(q_frac)  # type: ignore[misc]
-        return f * np.asarray(ds), f * np.asarray(dc)
-
-    meta = dict(kernel.metadata)
-    if "intersite_density_bonds" in meta:
-        meta["intersite_density_bonds"] = [
-            (a, b, r, f * float(v)) for a, b, r, v in meta["intersite_density_bonds"]
-        ]
-    if "intersite_exchange_bonds" in meta:
-        meta["intersite_exchange_bonds"] = [
-            (a, b, r, f * float(j)) for a, b, r, j in meta["intersite_exchange_bonds"]
-        ]
-    return InteractionKernel(
-        pairs=kernel.pairs,
-        u_spin=f * np.asarray(kernel.u_spin),
-        u_charge=f * np.asarray(kernel.u_charge),
-        u_bare=f * np.asarray(kernel.u_bare),
-        description=f"{f:g} * ({kernel.description})",
-        q_dependent=(_q_scaled if prev_q is not None else None),
-        metadata=meta,
-    )
+    return kernel.scaled(float(factor))
 
 
 def _channel_from_classification(lev: Mapping[str, Any] | None) -> str:
@@ -2756,6 +2763,7 @@ def compare_weak_and_strong_pairing(
 
     is_mh_model = hasattr(wtb_or_model, "n_layers") and hasattr(wtb_or_model, "t_perp") and hasattr(wtb_or_model, "exact_sector_ed")
     mh_ref_model: Any = None
+    extra_caveats: List[str] = []
     if is_mh_model:
         mh_ref_model = wtb_or_model
         e_scale = 100.0
@@ -2766,8 +2774,51 @@ def compare_weak_and_strong_pairing(
             n_layers=n_layers,
             t_perp=e_scale * float(mh_ref_model.t_perp),
         )
+        lp = getattr(mh_ref_model, "layer_potentials", None)
+        if lp is not None and len(lp) == n_layers and any(abs(float(v)) > 0.0 for v in lp):
+            r0_idx = wtb._find_r_index((0, 0, 0))
+            if r0_idx is not None:
+                h_r_mod = wtb.h_r_meV.copy()
+                for l_i, v_l in enumerate(lp):
+                    h_r_mod[r0_idx, l_i, l_i] += e_scale * float(v_l) * float(wtb.ndegen[r0_idx])
+                wtb = WannierTightBinding(
+                    num_wann=wtb.num_wann,
+                    r_vectors=wtb.r_vectors.copy(),
+                    ndegen=wtb.ndegen.copy(),
+                    h_r_meV=h_r_mod,
+                    orbital_site_indices=list(wtb.orbital_site_indices),
+                    orbital_labels=list(wtb.orbital_labels),
+                    spinor=wtb.spinor,
+                    fermi_energy_meV=wtb.fermi_energy_meV,
+                    spread_angstrom2=wtb.spread_angstrom2,
+                )
         dens = float(mh_ref_model.n_elec) / float(mh_ref_model.lx * mh_ref_model.ly) if density is None else float(density)
-        kern = hubbard_kernel(list(range(n_layers)), e_scale * float(mh_ref_model.U)) if kernel is None else kernel
+        if kernel is None:
+            kern = hubbard_kernel(list(range(n_layers)), e_scale * float(mh_ref_model.U))
+            jp_val = float(getattr(mh_ref_model, "J_perp", 0.0))
+            v_in = float(getattr(mh_ref_model, "V", 0.0))
+            v_perp = float(getattr(mh_ref_model, "V_perp", 0.0))
+            ex_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
+            den_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
+            if abs(jp_val) > 0.0 and n_layers >= 2:
+                for l_i in range(n_layers - 1):
+                    ex_bonds.append((l_i, l_i + 1, (0, 0), e_scale * jp_val))
+            if abs(v_perp) > 0.0 and n_layers >= 2:
+                for l_i in range(n_layers - 1):
+                    den_bonds.append((l_i, l_i + 1, (0, 0), e_scale * v_perp))
+            if abs(v_in) > 0.0:
+                for l_i in range(n_layers):
+                    den_bonds.append((l_i, l_i, (1, 0), e_scale * v_in))
+                    den_bonds.append((l_i, l_i, (0, 1), e_scale * v_in))
+            if ex_bonds or den_bonds:
+                kern = with_intersite_terms(
+                    kern,
+                    density_bonds=den_bonds,
+                    exchange_bonds=ex_bonds,
+                    exchange_origin="independent_exchange",
+                )
+        else:
+            kern = kernel
         cluster_shape = (int(mh_ref_model.lx), int(mh_ref_model.ly))
         cluster_bc = (str(mh_ref_model.bc_x), str(mh_ref_model.bc_y))
     else:
@@ -2861,7 +2912,24 @@ def compare_weak_and_strong_pairing(
         }
         weak_channels.append(fg_ch)
 
-    weak_agree = len(set(weak_channels)) == 1 and weak_channels[0] != "none"
+    weak_agree = len(set(weak_channels)) == 1 and weak_channels[0] not in ("none", "unlabelled", "A")
+    if not weak_agree and len(set(weak_channels)) == 1 and weak_channels[0] in ("unlabelled", "A"):
+        if (
+            rpa_scaled.fermi_surface is not None
+            and rpa_scaled.solution is not None
+            and include_eliashberg
+            and "eliashberg" in weak_out
+            and not include_flex
+        ):
+            el_sol = el_res["solution"]
+            g_rpa = rpa_scaled.solution.gaps[:, 0]
+            g_el_raw = el_sol.phi[0, 0] / el_sol.z[0]
+            if g_rpa.shape == g_el_raw.shape:
+                w_fs = rpa_scaled.fermi_surface.weight
+                g_r = g_rpa / max(math.sqrt(float(np.sum(w_fs * np.abs(g_rpa) ** 2))), 1.0e-300)
+                g_e = g_el_raw / max(math.sqrt(float(np.sum(w_fs * np.abs(g_el_raw) ** 2))), 1.0e-300)
+                overlap = abs(float(np.real(np.sum(w_fs * np.conj(g_r) * g_e))))
+                weak_agree = overlap >= 0.70
 
     # 2. Strong-coupling real-space cluster pairing (FermionGraphModel FTLM + optional MultilayerHubbard / t-J ED)
     shp = tuple(int(x) for x in cluster_shape)
@@ -2974,14 +3042,28 @@ def compare_weak_and_strong_pairing(
             lx_m, ly_m = int(shp[0]), int(shp[1] if len(shp) > 1 else 1)
             bcx_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[0])
             bcy_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[1])
-            t_v = 1.0
-            tp_v = 0.0
-            tperp_v = 0.0
-            u_v = float(strong_hubbard_u_over_t)
+            r_10 = wtb._find_r_index((1, 0, 0))
+            t_v = abs(float(np.real(wtb.h_r_meV[r_10, 0, 0] / wtb.ndegen[r_10]))) if r_10 is not None else 1.0
+            if t_v <= 1.0e-12:
+                t_v = 1.0
+            r_11 = wtb._find_r_index((1, 1, 0))
+            tp_v = -float(np.real(wtb.h_r_meV[r_11, 0, 0] / wtb.ndegen[r_11])) if r_11 is not None else 0.0
+            r_00 = wtb._find_r_index((0, 0, 0))
+            if nl_m >= 2 and r_00 is not None and wtb.num_wann >= 2:
+                tperp_v = abs(float(np.real(wtb.h_r_meV[r_00, 0, 1] / wtb.ndegen[r_00])))
+            else:
+                tperp_v = 0.0
+            dens_idx_k = kern_str.pairs.density_indices()
+            u_diag = np.real(np.diag(kern_str.u_spin)[dens_idx_k])
+            u_v = float(np.mean(u_diag)) if (u_diag.size > 0 and float(np.mean(u_diag)) > 1.0e-12) else float(strong_hubbard_u_over_t) * t_v
             jp_bare = 0.0
+            for _a, _b, _r, _jv in kern_str.metadata.get("intersite_exchange_bonds", ()):
+                if tuple(_r) == (0, 0) and _a != _b:
+                    jp_bare = float(_jv)
+                    break
             nu_m = (n_elec_int + (n_elec_int & 1)) // 2
             nd_m = n_elec_int - nu_m
-            mh_tmp = MultilayerHubbardModel(lx_m, ly_m, nl_m, bc_x=bcx_m, bc_y=bcy_m, t=t_v, t_prime=tp_v, t_perp=tperp_v, U=u_v, n_up=nu_m, n_down=nd_m)
+            mh_tmp = MultilayerHubbardModel(lx_m, ly_m, nl_m, bc_x=bcx_m, bc_y=bcy_m, t=t_v, t_prime=tp_v, t_perp=tperp_v, U=u_v, J_perp=jp_bare, n_up=nu_m, n_down=nd_m)
             mh_ed = dict(mh_tmp.exact_sector_ed(compute_gap=False, use_cpp=True))
 
         strong_out["hubbard_ed"] = {
@@ -3043,5 +3125,5 @@ def compare_weak_and_strong_pairing(
         "caveats": [
             "Weak-coupling pairing eigenvalues lambda(T) and finite-cluster pair correlations P^{conn}(r) are distinct observables; only dominant symmetry, correlation signs, and parameter-response trends are compared.",
             "Finite clusters have discrete momentum grids; compare trends across interlayer coupling or interaction strength rather than single-point magnitudes.",
-        ],
+        ] + extra_caveats,
     }

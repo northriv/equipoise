@@ -161,6 +161,11 @@ def build_magnetic_supercell_wannier(
     commensurate `(L_1, L_2, L_3)` magnetic supercell (`N_cell * M` orbitals), preserving exact
     Bravais hopping matrix elements (`R_prim = R_super * L + r_dest - r_src`).
     """
+    if bool(getattr(wtb, "spinor", False)):
+        raise ValueError(
+            "Spinor WannierTightBinding models (spinor=True) already contain both spin projections "
+            "and are not supported by collinear two-spin SDW Hartree-Fock."
+        )
     if kernel.q_dependent is not None:
         raise ValueError("build_magnetic_supercell_wannier currently supports local InteractionKernel (q_dependent=None).")
     l1, l2, l3 = _normalize_supercell(supercell)
@@ -267,19 +272,43 @@ def build_magnetic_supercell_wannier(
 
 
 def _solve_mu_two_spin(eps_up: np.ndarray, eps_dn: np.ndarray, kT: float, target_electrons_super: float) -> float:
-    lo = float(min(np.min(eps_up), np.min(eps_dn))) - 45.0 * float(kT)
-    hi = float(max(np.max(eps_up), np.max(eps_dn))) + 45.0 * float(kT)
+    kT_f = float(kT)
+    e_min = float(min(np.min(eps_up), np.min(eps_dn)))
+    e_max = float(max(np.max(eps_up), np.max(eps_dn)))
+    lo_init = e_min - 45.0 * kT_f
+    hi_init = e_max + 45.0 * kT_f
     nk = float(eps_up.shape[0])
+
+    # Bracket from both below and above so insulating gaps (where Fermi tails hit float64 floor)
+    # place mu at the exact mid-gap (preserving particle-hole symmetry mu = U/2 at half-filling).
+    n_tol = 1.0e-13 * max(1.0, float(target_electrons_super))
+
+    lo = lo_init
+    hi = hi_init
     for _ in range(180):
         mid = 0.5 * (lo + hi)
-        n_cur = float(np.sum(_fermi_dirac((eps_up - mid) / kT)) + np.sum(_fermi_dirac((eps_dn - mid) / kT))) / nk
-        if n_cur < target_electrons_super:
+        n_cur = float(np.sum(_fermi_dirac((eps_up - mid) / kT_f)) + np.sum(_fermi_dirac((eps_dn - mid) / kT_f))) / nk
+        if n_cur < target_electrons_super - n_tol:
             lo = mid
         else:
             hi = mid
-        if hi - lo <= 1.0e-15 * max(1.0, abs(mid)):
+        if hi - lo <= 1.0e-14 * max(1.0, abs(mid)):
             break
-    return 0.5 * (lo + hi)
+    mu_lo = 0.5 * (lo + hi)
+
+    lo = lo_init
+    hi = hi_init
+    for _ in range(180):
+        mid = 0.5 * (lo + hi)
+        n_cur = float(np.sum(_fermi_dirac((eps_up - mid) / kT_f)) + np.sum(_fermi_dirac((eps_dn - mid) / kT_f))) / nk
+        if n_cur <= target_electrons_super + n_tol:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1.0e-14 * max(1.0, abs(mid)):
+            break
+    mu_hi = 0.5 * (lo + hi)
+    return 0.5 * (mu_lo + mu_hi)
 
 
 def _pair_expectation_from_bands(
@@ -373,6 +402,52 @@ def _build_seed_moments_per_orbital(
 
     pat = str(pattern).strip().lower()
     amp = float(seed_amplitude)
+    if abs(amp) <= 1.0e-15:
+        return np.zeros(m_sup, dtype=np.float64)
+    l1, l2, l3 = sup.supercell
+    n_prim_sites = int(sup.prim_num_sites)
+    if pat in ("neel", "checkerboard", "afm_2d", "g_type"):
+        if (l1 % 2 != 0) and (l2 % 2 != 0) and (l3 % 2 != 0):
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                "at least one supercell dimension must be even."
+            )
+    elif pat in ("stripe_x", "collinear_x", "pi_0"):
+        if l1 % 2 != 0:
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                "L1 must be a multiple of 2."
+            )
+    elif pat in ("stripe_y", "collinear_y", "0_pi"):
+        if l2 % 2 != 0:
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                "L2 must be a multiple of 2."
+            )
+    elif pat in ("stripe_yz", "0_pi_pi"):
+        if (l2 % 2 != 0) and (l3 % 2 != 0):
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                "L2 or L3 must be a multiple of 2."
+            )
+    elif pat in ("double_stripe", "up_up_dn_dn_x", "spin_charge_stripe_x", "up_0_dn_0"):
+        if l1 % 4 != 0:
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                "L1 must be a multiple of 4."
+            )
+    elif pat in ("bilayer_afm", "sublattice_afm"):
+        if n_prim_sites < 2 and (l1 % 2 != 0) and (l2 % 2 != 0) and (l3 % 2 != 0):
+            raise ValueError(
+                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell} "
+                f"and prim_num_sites={n_prim_sites}."
+            )
+    elif pat not in ("ferromagnetic", "fm"):
+        raise ValueError(
+            f"Unknown magnetic seed pattern {pattern!r}; expected 'neel', 'stripe_x', 'stripe_y', "
+            "'stripe_yz', 'double_stripe', 'spin_charge_stripe_x', 'bilayer_afm', or 'ferromagnetic'."
+        )
+
     out = np.zeros(m_sup, dtype=np.float64)
     prim_sites = sup.wtb_prim.orbital_site_indices
     for s_idx in range(sup.n_cells):
@@ -394,15 +469,109 @@ def _build_seed_moments_per_orbital(
             sgn_cell = 1.0
         elif pat in ("bilayer_afm", "sublattice_afm"):
             sgn_cell = -1.0 if ((rx + ry + rz) % 2 == 1) else 1.0
-        else:
-            raise ValueError(
-                f"Unknown magnetic seed pattern {pattern!r}; expected 'neel', 'stripe_x', 'stripe_y', "
-                "'stripe_yz', 'double_stripe', 'spin_charge_stripe_x', 'bilayer_afm', or 'ferromagnetic'."
-            )
         for a in range(m_prim):
             sgn_orb = sgn_cell * (-1.0 if (pat in ("bilayer_afm", "sublattice_afm") and (int(prim_sites[a]) % 2 == 1)) else 1.0)
             out[s_idx * m_prim + a] = amp * sgn_orb
     return out
+
+
+def _classify_sdw_pattern(
+    sup: MagneticSupercellModel,
+    site_moments_muB: np.ndarray,
+    order_threshold_muB: float,
+    requested_pattern: str,
+) -> str:
+    """Classify the actual converged magnetic pattern from `site_moments_muB`."""
+    m = np.asarray(site_moments_muB, dtype=np.float64).reshape(-1)
+    if m.size == 0 or float(np.max(np.abs(m))) <= float(order_threshold_muB):
+        return "paramagnetic"
+    m_norm = m / float(np.linalg.norm(m))
+
+    n_prim_sites = int(sup.prim_num_sites)
+    candidates = [
+        str(requested_pattern),
+        "neel",
+        "stripe_x",
+        "stripe_y",
+        "stripe_yz",
+        "double_stripe",
+        "spin_charge_stripe_x",
+        "bilayer_afm",
+        "ferromagnetic",
+    ]
+    seen: set[str] = set()
+    best_pat = "custom_sdw"
+    best_sim = -1.0
+    for cand in candidates:
+        key = cand.strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            orb_ref = _build_seed_moments_per_orbital(sup, cand, 1.0, None)
+        except ValueError:
+            continue
+        site_ref = np.zeros(m.size, dtype=np.float64)
+        for a, st in enumerate(sup.wtb_super.orbital_site_indices):
+            site_ref[int(st)] += float(orb_ref[a])
+        rn = float(np.linalg.norm(site_ref))
+        if rn <= 1.0e-12:
+            continue
+        sim = abs(float(np.dot(m_norm, site_ref / rn)))
+        if sim > 0.995 and cand == str(requested_pattern):
+            return str(requested_pattern)
+        if sim > best_sim:
+            best_sim = sim
+            best_pat = cand
+    return best_pat if best_sim > 0.99 else "custom_sdw"
+
+
+def _infer_prim_site_positions_frac(wtb_prim: WannierTightBinding) -> np.ndarray:
+    """
+    Infers fractional intra-cell site positions `tau_u` (`(N_prim_sites, 3)`) from the periodic
+    hopping graph of `wtb_prim` via harmonic (spring) embedding minimizing
+    `sum_{u != v, R} ||H_{uv}(R)||_F * ||tau_v + R - tau_u||^2` with `tau_0 = 0`.
+    """
+    prim_sites = [int(x) for x in wtb_prim.orbital_site_indices]
+    uniq_sites = sorted(set(prim_sites))
+    n_sites = len(uniq_sites)
+    if n_sites <= 1:
+        return np.zeros((max(1, n_sites), 3), dtype=np.float64)
+
+    site_rank = {st: idx for idx, st in enumerate(uniq_sites)}
+    orbs_by_rank: List[List[int]] = [[] for _ in range(n_sites)]
+    for orb_i, st in enumerate(prim_sites):
+        orbs_by_rank[site_rank[st]].append(orb_i)
+
+    r_vecs = np.asarray(wtb_prim.r_vectors, dtype=np.float64)
+    ndeg = np.maximum(1.0, np.asarray(wtb_prim.ndegen, dtype=np.float64))
+    hr = np.asarray(wtb_prim.h_r_meV, dtype=np.complex128) / ndeg[:, None, None]
+
+    lap = np.zeros((n_sites, n_sites), dtype=np.float64)
+    rhs = np.zeros((n_sites, 3), dtype=np.float64)
+    for ir in range(r_vecs.shape[0]):
+        rv = r_vecs[ir]
+        h_mat = hr[ir]
+        for u in range(n_sites):
+            ou = orbs_by_rank[u]
+            for v in range(n_sites):
+                if u == v:
+                    continue
+                ov = orbs_by_rank[v]
+                blk = h_mat[np.ix_(ou, ov)]
+                w = float(np.linalg.norm(blk))
+                if w <= 1.0e-12:
+                    continue
+                lap[u, u] += w
+                lap[u, v] -= w
+                rhs[u] += w * rv
+
+    tau = np.zeros((n_sites, 3), dtype=np.float64)
+    sub_lap = lap[1:, 1:]
+    if float(np.max(np.abs(sub_lap))) > 1.0e-12:
+        sol, _, _, _ = np.linalg.lstsq(sub_lap, rhs[1:], rcond=1.0e-12)
+        tau[1:] = sol
+    return tau
 
 
 @dataclass
@@ -647,74 +816,116 @@ def run_sdw_hartree_fock(
 
     # 2. Seed broken-symmetry spin polarization `mz_pair` on diagonal `(a, a)` orbital pairs
     seed_orb = _build_seed_moments_per_orbital(sup, pattern, seed_amplitude, initial_moments)
-    n0_cur = n0_pm.copy()
-    mz_cur = np.zeros(pb.size, dtype=np.complex128)
     diag_idx = pb.density_indices()
-    mz_cur[diag_idx] = 0.5 * seed_orb  # `<S^z_a> = m_a / 2` for `g = 2`
+    mz_seed = np.zeros(pb.size, dtype=np.complex128)
+    mz_seed[diag_idx] = 0.5 * seed_orb  # `<S^z_a> = m_a / 2` for `g = 2`
 
-    diis = _RealPulayDiis(max_hist=max(1, diis_history))
-    history: List[Dict[str, float]] = []
-    converged = False
-    res_norm = float("inf")
-    mu_cur = mu_pm
-    xi_u = eps_pm - mu_pm
-    xi_d = eps_pm - mu_pm
-    ev_u = ev0
-    ev_d = ev0
-    dm_u = np.zeros((m_sup, m_sup), dtype=np.complex128)
-    dm_d = np.zeros((m_sup, m_sup), dtype=np.complex128)
-    sig_c = np.zeros((m_sup, m_sup), dtype=np.complex128)
-    del_s = np.zeros((m_sup, m_sup), dtype=np.complex128)
-
-    it_used = 0
-    for it in range(1, int(max_iter) + 1):
-        it_used = it
-        sig_c = _pair_vec_to_hermitian(u_c @ (n0_cur - nref_pair), pb, m_sup)
-        del_s = _pair_vec_to_hermitian(u_s @ mz_cur, pb, m_sup)
-
-        h_up = hk0 + (sig_c - del_s + h_ext_up)[None, :, :]
-        h_dn = hk0 + (sig_c + del_s + h_ext_dn)[None, :, :]
-        eps_u, ev_u = np.linalg.eigh(0.5 * (h_up + np.conj(np.swapaxes(h_up, -1, -2))))
-        eps_d, ev_d = np.linalg.eigh(0.5 * (h_dn + np.conj(np.swapaxes(h_dn, -1, -2))))
-        mu_cur = _solve_mu_two_spin(eps_u, eps_d, kT, target_n_sup)
-        xi_u = eps_u - mu_cur
-        xi_d = eps_d - mu_cur
-
-        dm_u, n_u = _pair_expectation_from_bands(xi_u, ev_u, kT, pb)
-        dm_d, n_d = _pair_expectation_from_bands(xi_d, ev_d, kT, pb)
-        n0_new = 0.5 * (n_u + n_d)
-        mz_new = 0.5 * (n_u - n_d)
-
-        res_norm = float(max(np.max(np.abs(n0_new - n0_cur)), np.max(np.abs(mz_new - mz_cur))))
-        max_m = float(g_factor) * float(np.max(np.abs(np.real(mz_new[diag_idx]))))
-        history.append({"iter": float(it), "residual": res_norm, "max_orb_moment_muB": max_m, "mu": float(mu_cur)})
-        if res_norm <= float(tol):
-            n0_cur = n0_new
-            mz_cur = mz_new
-            sig_c = _pair_vec_to_hermitian(u_c @ (n0_cur - nref_pair), pb, m_sup)
-            del_s = _pair_vec_to_hermitian(u_s @ mz_cur, pb, m_sup)
-            converged = True
-            break
-
+    def _run_scf_candidate(dh: int, mix_val: float, max_it_val: int, mz_init: np.ndarray) -> Dict[str, Any]:
+        n0_c = n0_pm.copy()
+        mz_c = mz_init.copy()
+        diis_loc = _RealPulayDiis(max_hist=max(1, int(dh)))
+        hist_loc: List[Dict[str, float]] = []
+        conv_loc = False
+        res_loc = float("inf")
+        sig_c_loc = np.zeros((m_sup, m_sup), dtype=np.complex128)
+        del_s_loc = np.zeros((m_sup, m_sup), dtype=np.complex128)
+        it_loc = 0
         p_sz = pb.size
-        x_in = np.concatenate([np.real(n0_cur), np.imag(n0_cur), np.real(mz_cur), np.imag(mz_cur)])
-        x_out = np.concatenate([np.real(n0_new), np.imag(n0_new), np.real(mz_new), np.imag(mz_new)])
-        x_nxt = diis.step(x_in, x_out, mixing)
-        n0_cur = x_nxt[0:p_sz] + 1j * x_nxt[p_sz : 2 * p_sz]
-        mz_cur = x_nxt[2 * p_sz : 3 * p_sz] + 1j * x_nxt[3 * p_sz : 4 * p_sz]
 
-    # Final exact evaluation at `(n0_cur, mz_cur)` so eigenstates match `(sig_c, del_s)` to machine precision!
-    h_up = hk0 + (sig_c - del_s + h_ext_up)[None, :, :]
-    h_dn = hk0 + (sig_c + del_s + h_ext_dn)[None, :, :]
-    eps_u, ev_u = np.linalg.eigh(0.5 * (h_up + np.conj(np.swapaxes(h_up, -1, -2))))
-    eps_d, ev_d = np.linalg.eigh(0.5 * (h_dn + np.conj(np.swapaxes(h_dn, -1, -2))))
-    mu_cur = _solve_mu_two_spin(eps_u, eps_d, kT, target_n_sup)
-    xi_u = eps_u - mu_cur
-    xi_d = eps_d - mu_cur
-    dm_u, n_u = _pair_expectation_from_bands(xi_u, ev_u, kT, pb)
-    dm_d, n_d = _pair_expectation_from_bands(xi_d, ev_d, kT, pb)
+        for it in range(1, int(max_it_val) + 1):
+            it_loc = it
+            sig_c_loc = _pair_vec_to_hermitian(u_c @ (n0_c - nref_pair), pb, m_sup)
+            del_s_loc = _pair_vec_to_hermitian(u_s @ mz_c, pb, m_sup)
 
-    f_sdw = _variational_free_energy_per_prim(xi_u, xi_d, mu_cur, 0.5 * (n_u + n_d), 0.5 * (n_u - n_d))
+            h_up = hk0 + (sig_c_loc - del_s_loc + h_ext_up)[None, :, :]
+            h_dn = hk0 + (sig_c_loc + del_s_loc + h_ext_dn)[None, :, :]
+            eps_u, ev_u_l = np.linalg.eigh(0.5 * (h_up + np.conj(np.swapaxes(h_up, -1, -2))))
+            eps_d, ev_d_l = np.linalg.eigh(0.5 * (h_dn + np.conj(np.swapaxes(h_dn, -1, -2))))
+            mu_l = _solve_mu_two_spin(eps_u, eps_d, kT, target_n_sup)
+            xi_u_l = eps_u - mu_l
+            xi_d_l = eps_d - mu_l
+
+            _, n_u_l = _pair_expectation_from_bands(xi_u_l, ev_u_l, kT, pb)
+            _, n_d_l = _pair_expectation_from_bands(xi_d_l, ev_d_l, kT, pb)
+            n0_new = 0.5 * (n_u_l + n_d_l)
+            mz_new = 0.5 * (n_u_l - n_d_l)
+
+            res_loc = float(max(np.max(np.abs(n0_new - n0_c)), np.max(np.abs(mz_new - mz_c))))
+            max_m = float(g_factor) * float(np.max(np.abs(np.real(mz_new[diag_idx]))))
+            hist_loc.append({"iter": float(it), "residual": res_loc, "max_orb_moment_muB": max_m, "mu": float(mu_l)})
+            if res_loc <= float(tol):
+                n0_c = n0_new
+                mz_c = mz_new
+                sig_c_loc = _pair_vec_to_hermitian(u_c @ (n0_c - nref_pair), pb, m_sup)
+                del_s_loc = _pair_vec_to_hermitian(u_s @ mz_c, pb, m_sup)
+                conv_loc = True
+                break
+
+            x_in = np.concatenate([np.real(n0_c), np.imag(n0_c), np.real(mz_c), np.imag(mz_c)])
+            x_out = np.concatenate([np.real(n0_new), np.imag(n0_new), np.real(mz_new), np.imag(mz_new)])
+            x_nxt = diis_loc.step(x_in, x_out, mix_val)
+            n0_c = x_nxt[0:p_sz] + 1j * x_nxt[p_sz : 2 * p_sz]
+            mz_c = x_nxt[2 * p_sz : 3 * p_sz] + 1j * x_nxt[3 * p_sz : 4 * p_sz]
+
+        # Final exact evaluation at `(sig_c_loc, del_s_loc)` so eigenstates match potentials to machine precision
+        h_up = hk0 + (sig_c_loc - del_s_loc + h_ext_up)[None, :, :]
+        h_dn = hk0 + (sig_c_loc + del_s_loc + h_ext_dn)[None, :, :]
+        eps_u, ev_u_l = np.linalg.eigh(0.5 * (h_up + np.conj(np.swapaxes(h_up, -1, -2))))
+        eps_d, ev_d_l = np.linalg.eigh(0.5 * (h_dn + np.conj(np.swapaxes(h_dn, -1, -2))))
+        mu_l = _solve_mu_two_spin(eps_u, eps_d, kT, target_n_sup)
+        xi_u_l = eps_u - mu_l
+        xi_d_l = eps_d - mu_l
+        dm_u_l, n_u_l = _pair_expectation_from_bands(xi_u_l, ev_u_l, kT, pb)
+        dm_d_l, n_d_l = _pair_expectation_from_bands(xi_d_l, ev_d_l, kT, pb)
+        f_loc = _variational_free_energy_per_prim(xi_u_l, xi_d_l, mu_l, 0.5 * (n_u_l + n_d_l), 0.5 * (n_u_l - n_d_l))
+        return {
+            "converged": conv_loc,
+            "iterations": it_loc,
+            "residual": res_loc,
+            "free_energy": f_loc,
+            "sig_c": sig_c_loc,
+            "del_s": del_s_loc,
+            "mu": mu_l,
+            "xi_u": xi_u_l,
+            "xi_d": xi_d_l,
+            "ev_u": ev_u_l,
+            "ev_d": ev_d_l,
+            "dm_u": dm_u_l,
+            "dm_d": dm_d_l,
+            "n_u": n_u_l,
+            "n_d": n_d_l,
+            "history": hist_loc,
+        }
+
+    cand_primary = _run_scf_candidate(diis_history, mixing, max_iter, mz_seed)
+    best = cand_primary
+    if int(diis_history) > 1 and int(max_iter) >= 10:
+        # Compare against damped linear mixing to prevent DIIS from collapsing to the paramagnetic
+        # or a higher-free-energy saddle point.
+        cand_lin = _run_scf_candidate(1, min(float(mixing), 0.45), max_iter, mz_seed)
+        if cand_lin["converged"] and (
+            (not best["converged"]) or (cand_lin["free_energy"] < best["free_energy"] - 1.0e-10)
+        ):
+            best = cand_lin
+        elif (not best["converged"]) and (not cand_lin["converged"]) and cand_lin["residual"] < best["residual"]:
+            best = cand_lin
+
+    converged = bool(best["converged"])
+    it_used = int(best["iterations"])
+    res_norm = float(best["residual"])
+    f_sdw = float(best["free_energy"])
+    sig_c = best["sig_c"]
+    del_s = best["del_s"]
+    mu_cur = float(best["mu"])
+    xi_u = best["xi_u"]
+    xi_d = best["xi_d"]
+    ev_u = best["ev_u"]
+    ev_d = best["ev_d"]
+    dm_u = best["dm_u"]
+    dm_d = best["dm_d"]
+    n_u = best["n_u"]
+    n_d = best["n_d"]
+    history = best["history"]
 
     orb_occ = np.real(np.diagonal(dm_u) + np.diagonal(dm_d))
     orb_mom = float(g_factor) * 0.5 * np.real(np.diagonal(dm_u) - np.diagonal(dm_d))
@@ -728,6 +939,7 @@ def run_sdw_hartree_fock(
 
     max_site_m = float(np.max(np.abs(site_mom))) if site_mom.size > 0 else 0.0
     sym_broken = bool(max_site_m > float(order_threshold_muB))
+    resolved_pattern = _classify_sdw_pattern(sup, site_mom, order_threshold_muB, str(pattern))
 
     # Estimate indirect gap around Fermi level `xi = 0`: if any band crosses 0 or max(xi < 0) >= min(xi > 0), metallic!
     all_xi = np.concatenate([xi_u.reshape(-1), xi_d.reshape(-1)])
@@ -743,7 +955,7 @@ def run_sdw_hartree_fock(
 
     return SDWHartreeFockResult(
         supercell_model=sup,
-        pattern=str(pattern),
+        pattern=resolved_pattern,
         double_counting=dc,
         nk_super=nk3,
         kT=float(kT),
@@ -974,15 +1186,24 @@ def audit_sdw_goldstone_mode(
     denom_long = np.eye(2 * p_sz, dtype=np.complex128) + (x0_diag @ v_long)
     min_long_eig = float(np.min(np.real(np.linalg.eigvals(denom_long))))
 
-    tol_eff = max(float(tol), 50.0 * float(hf_result.self_consistency_residual))
-    passed = bool(wt_res <= tol_eff and abs(lam_goldstone - 1.0) <= tol_eff and min_long_eig > 1.0e-6)
+    tol_eff = float(tol)
+    trans_q0_stable = bool(lam_max_trans <= 1.0 + tol_eff)
+    passed = bool(
+        hf_result.converged
+        and wt_res <= tol_eff
+        and abs(lam_goldstone - 1.0) <= tol_eff
+        and trans_q0_stable
+        and min_long_eig > 1.0e-6
+    )
     return {
-        "eligible": True,
+        "eligible": bool(hf_result.converged),
+        "converged": bool(hf_result.converged),
         "symmetry_broken": True,
         "ward_takahashi_rel_residual": wt_res,
         "goldstone_stoner_eigenvalue": lam_goldstone,
         "goldstone_eigenvalue_error": abs(lam_goldstone - 1.0),
         "max_transverse_q0_eigenvalue": lam_max_trans,
+        "transverse_q0_locally_stable": trans_q0_stable,
         "min_longitudinal_denominator_eigenvalue": min_long_eig,
         "longitudinal_locally_stable": bool(min_long_eig > 1.0e-6),
         "tolerance": tol_eff,
@@ -1021,6 +1242,7 @@ def compute_sdw_generalized_rpa(
     *,
     eta_broadening: float = 0.05,
     instability_tol: float = 1.0e-3,
+    prim_site_positions_frac: Sequence[Sequence[float]] | np.ndarray | None = None,
     use_cpp: bool = True,
 ) -> SDWGeneralizedRPAResult:
     """
@@ -1183,21 +1405,36 @@ def compute_sdw_generalized_rpa(
     competing_q: Tuple[float, float, float] | None = None
     best_excess = 0.0
 
+    # Intra-cell sublattice/site fractional positions `tau_a` for multi-site primitive cells
+    prim_sites_list = [int(x) for x in sup.wtb_prim.orbital_site_indices]
+    uniq_prim_sites = sorted(set(prim_sites_list))
+    prim_site_rank = {st: idx for idx, st in enumerate(uniq_prim_sites)}
+    if prim_site_positions_frac is not None:
+        tau_sites = np.asarray(prim_site_positions_frac, dtype=np.float64)
+        if tau_sites.ndim == 1:
+            tau_sites = tau_sites[None, :]
+        if tau_sites.shape[1] == 2:
+            tau_sites = np.column_stack([tau_sites, np.zeros(tau_sites.shape[0], dtype=np.float64)])
+    else:
+        tau_sites = _infer_prim_site_positions_frac(sup.wtb_prim)
+    tau_orb = np.array([tau_sites[prim_site_rank[prim_sites_list[a]]] for a in range(m_p)], dtype=np.float64)
+
     for iq in range(n_q):
         iu = int(q_to_uniq[iq])
         max_st_eigs[iq] = uq_max_eig[iu]
-        sh = uniq_shifts[iu]
-        if (sh[0] != 0 or sh[1] != 0 or sh[2] != 0) and uq_max_eig[iu] > 1.0 + float(instability_tol):
+        if uq_max_eig[iu] > 1.0 + float(instability_tol):
             instab = True
             if uq_max_eig[iu] - 1.0 > best_excess:
                 best_excess = uq_max_eig[iu] - 1.0
                 competing_q = (float(q_prim[iq, 0]), float(q_prim[iq, 1]), float(q_prim[iq, 2]))
 
-        # Form-factor vector `v_form[P]` of length `P_sup` supported on `diag_pairs` `(s, a)`
+        # Form-factor vector `v_form[P]` of length `P_sup` supported on `diag_pairs` `(s, a)`,
+        # including both supercell offset `r_s` and intra-cell sublattice position `tau_a`.
         ph_s = np.exp((2.0j * math.pi) * (sup.cell_offsets.astype(np.float64) @ q_prim[iq])) / math.sqrt(float(n_c))
+        ph_a = np.exp((2.0j * math.pi) * (tau_orb @ q_prim[iq]))
         v_form = np.zeros(p_sz, dtype=np.complex128)
         for s_idx in range(n_c):
-            v_form[diag_pairs[s_idx * m_p : (s_idx + 1) * m_p]] = ph_s[s_idx]
+            v_form[diag_pairs[s_idx * m_p : (s_idx + 1) * m_p]] = ph_s[s_idx] * ph_a
         v_conj = np.conj(v_form)
 
         cpm = np.einsum("p,wpq,q->w", v_conj, rpa_pm_u[iu], v_form)

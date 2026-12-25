@@ -24,7 +24,8 @@ struct ImpurityObservablesCpp {
     double energy = 0.0;
     double energy_per_site = 0.0;
     double energy_per_spin = 0.0;
-    double energy_variance = 0.0;
+    double energy_variance = std::numeric_limits<double>::quiet_NaN();
+    bool converged = true;
     double gap = std::numeric_limits<double>::quiet_NaN();
     double spin_gap = std::numeric_limits<double>::quiet_NaN();
     double half_cut_entropy = 0.0;
@@ -154,8 +155,14 @@ public:
           h_phys_(2 * n_sites),
           h_pen_(2 * n_sites),
           corr_pauli_table_(2 * n_sites) {
-        if (n_sites_ < 2 || P_ > 256) {
-            throw std::invalid_argument("AndersonImpurityCpp requires 2 <= n_sites <= 128");
+        if (n_sites_ < 2 || n_sites_ > 62 || P_ > 256) {
+            throw std::invalid_argument("AndersonImpurityCpp requires 2 <= n_sites <= 62");
+        }
+        if (n_up < -1 || n_down < -1) {
+            throw std::invalid_argument("AndersonImpurityCpp requires n_up, n_down >= 0 (or -1 if omitted)");
+        }
+        if ((n_up >= 0) != (n_down >= 0)) {
+            throw std::invalid_argument("Partial spin-sector specification (only n_up or only n_down) is ambiguous");
         }
         n_up_ = (n_up >= 0) ? n_up : ((n_sites_ + 1) / 2);
         n_down_ = (n_down >= 0) ? n_down : (n_sites_ / 2);
@@ -242,35 +249,33 @@ public:
 
         // Spatial cut entropies: impurity cut (l_cut = 1) and half-chain cut (l_cut = max(1, L / 2))
         auto spatial_cut_entropy = [&](int l_cut) -> std::pair<double, std::vector<double>> {
-            const uint32_t low_m = (uint32_t{1} << l_cut) - 1U;
-            std::unordered_map<uint64_t, int> l_map, r_map;
-            std::vector<int> u_l_id(static_cast<size_t>(sec_gs.du)), u_r_id(static_cast<size_t>(sec_gs.du));
+            const uint64_t low_m = (uint64_t{1} << l_cut) - 1ULL;
+            std::map<std::pair<uint64_t, uint64_t>, int> l_map, r_map;
+            std::vector<uint64_t> u_l_id(static_cast<size_t>(sec_gs.du)), u_r_id(static_cast<size_t>(sec_gs.du));
             std::vector<int> nu_r_par(static_cast<size_t>(sec_gs.du));
             for (int iu = 0; iu < sec_gs.du; ++iu) {
-                const uint32_t mu = sec_gs.u_masks[static_cast<size_t>(iu)];
+                const uint64_t mu = sec_gs.u_masks[static_cast<size_t>(iu)];
                 nu_r_par[static_cast<size_t>(iu)] = std::popcount(mu >> l_cut) & 1;
-                u_l_id[static_cast<size_t>(iu)] = static_cast<int>(mu & low_m);
-                u_r_id[static_cast<size_t>(iu)] = static_cast<int>(mu >> l_cut);
+                u_l_id[static_cast<size_t>(iu)] = mu & low_m;
+                u_r_id[static_cast<size_t>(iu)] = mu >> l_cut;
             }
-            std::vector<int> d_l_id(static_cast<size_t>(sec_gs.dd)), d_r_id(static_cast<size_t>(sec_gs.dd));
+            std::vector<uint64_t> d_l_id(static_cast<size_t>(sec_gs.dd)), d_r_id(static_cast<size_t>(sec_gs.dd));
             std::vector<int> nd_l_par(static_cast<size_t>(sec_gs.dd));
             for (int id = 0; id < sec_gs.dd; ++id) {
-                const uint32_t md = sec_gs.d_masks[static_cast<size_t>(id)];
+                const uint64_t md = sec_gs.d_masks[static_cast<size_t>(id)];
                 nd_l_par[static_cast<size_t>(id)] = std::popcount(md & low_m) & 1;
-                d_l_id[static_cast<size_t>(id)] = static_cast<int>(md & low_m);
-                d_r_id[static_cast<size_t>(id)] = static_cast<int>(md >> l_cut);
+                d_l_id[static_cast<size_t>(id)] = md & low_m;
+                d_r_id[static_cast<size_t>(id)] = md >> l_cut;
             }
 
             std::vector<int> row_idx(static_cast<size_t>(sec_gs.du * sec_gs.dd));
             std::vector<int> col_idx(static_cast<size_t>(sec_gs.du * sec_gs.dd));
-            l_map.reserve(static_cast<size_t>(sec_gs.du * 4 + 8));
-            r_map.reserve(static_cast<size_t>(sec_gs.dd * 4 + 8));
             for (int iu = 0; iu < sec_gs.du; ++iu) {
-                const uint64_t ul = static_cast<uint64_t>(u_l_id[static_cast<size_t>(iu)]);
-                const uint64_t ur = static_cast<uint64_t>(u_r_id[static_cast<size_t>(iu)]);
+                const uint64_t ul = u_l_id[static_cast<size_t>(iu)];
+                const uint64_t ur = u_r_id[static_cast<size_t>(iu)];
                 for (int id = 0; id < sec_gs.dd; ++id) {
-                    const uint64_t l_key = ul | (static_cast<uint64_t>(d_l_id[static_cast<size_t>(id)]) << l_cut);
-                    const uint64_t r_key = ur | (static_cast<uint64_t>(d_r_id[static_cast<size_t>(id)]) << (L - l_cut));
+                    const std::pair<uint64_t, uint64_t> l_key = {ul, d_l_id[static_cast<size_t>(id)]};
+                    const std::pair<uint64_t, uint64_t> r_key = {ur, d_r_id[static_cast<size_t>(id)]};
                     auto [itl, _1] = l_map.emplace(l_key, static_cast<int>(l_map.size()));
                     auto [itr, _2] = r_map.emplace(r_key, static_cast<int>(r_map.size()));
                     const size_t flat = static_cast<size_t>(iu * sec_gs.dd + id);
@@ -379,6 +384,7 @@ public:
         obs.energy_per_site = e0 / static_cast<double>(L);
         obs.energy_per_spin = e0 / static_cast<double>(P_);
         obs.energy_variance = e_var;
+        obs.converged = (e_var <= std::max(1e-10, 1e-8 * std::max(1.0, e0 * e0)));
         obs.gap = gap_val;
         obs.spin_gap = spin_gap;
         obs.half_cut_entropy = s_half;
@@ -411,9 +417,9 @@ public:
                         SectorOperator sec_p = build_sector_operator_(n_up_ + 1, n_down_);
                         RowMajorMat seed_p = RowMajorMat::Zero(sec_p.du, sec_gs.dd);
                         for (int iu = 0; iu < sec_gs.du; ++iu) {
-                            const uint32_t m = sec_gs.u_masks[static_cast<size_t>(iu)];
-                            if ((m & 1U) == 0U) {
-                                const int dst = sec_p.u_map.at(m | 1U);
+                            const uint64_t m = sec_gs.u_masks[static_cast<size_t>(iu)];
+                            if ((m & 1ULL) == 0ULL) {
+                                const int dst = sec_p.u_map.at(m | 1ULL);
                                 seed_p.row(dst) = psi_mat.row(iu);
                             }
                         }
@@ -423,9 +429,9 @@ public:
                         SectorOperator sec_m = build_sector_operator_(n_up_ - 1, n_down_);
                         RowMajorMat seed_m = RowMajorMat::Zero(sec_m.du, sec_gs.dd);
                         for (int iu = 0; iu < sec_gs.du; ++iu) {
-                            const uint32_t m = sec_gs.u_masks[static_cast<size_t>(iu)];
-                            if ((m & 1U) != 0U) {
-                                const int dst = sec_m.u_map.at(m ^ 1U);
+                            const uint64_t m = sec_gs.u_masks[static_cast<size_t>(iu)];
+                            if ((m & 1ULL) != 0ULL) {
+                                const int dst = sec_m.u_map.at(m ^ 1ULL);
                                 seed_m.row(dst) = psi_mat.row(iu);
                             }
                         }
@@ -437,9 +443,9 @@ public:
                         SectorOperator sec_p = build_sector_operator_(n_up_, n_down_ + 1);
                         RowMajorMat seed_p = RowMajorMat::Zero(sec_gs.du, sec_p.dd);
                         for (int id = 0; id < sec_gs.dd; ++id) {
-                            const uint32_t m = sec_gs.d_masks[static_cast<size_t>(id)];
-                            if ((m & 1U) == 0U) {
-                                const int dst = sec_p.d_map.at(m | 1U);
+                            const uint64_t m = sec_gs.d_masks[static_cast<size_t>(id)];
+                            if ((m & 1ULL) == 0ULL) {
+                                const int dst = sec_p.d_map.at(m | 1ULL);
                                 seed_p.col(dst) = up_par_sgn * psi_mat.col(id);
                             }
                         }
@@ -449,9 +455,9 @@ public:
                         SectorOperator sec_m = build_sector_operator_(n_up_, n_down_ - 1);
                         RowMajorMat seed_m = RowMajorMat::Zero(sec_gs.du, sec_m.dd);
                         for (int id = 0; id < sec_gs.dd; ++id) {
-                            const uint32_t m = sec_gs.d_masks[static_cast<size_t>(id)];
-                            if ((m & 1U) != 0U) {
-                                const int dst = sec_m.d_map.at(m ^ 1U);
+                            const uint64_t m = sec_gs.d_masks[static_cast<size_t>(id)];
+                            if ((m & 1ULL) != 0ULL) {
+                                const int dst = sec_m.d_map.at(m ^ 1ULL);
                                 seed_m.col(dst) = up_par_sgn * psi_mat.col(id);
                             }
                         }
@@ -912,10 +918,10 @@ private:
         int L = 0;
         int du = 0;
         int dd = 0;
-        std::vector<uint32_t> u_masks;
-        std::vector<uint32_t> d_masks;
-        std::unordered_map<uint32_t, int> u_map;
-        std::unordered_map<uint32_t, int> d_map;
+        std::vector<uint64_t> u_masks;
+        std::vector<uint64_t> d_masks;
+        std::unordered_map<uint64_t, int> u_map;
+        std::unordered_map<uint64_t, int> d_map;
         RowMajorMat u_occ;
         RowMajorMat d_occ;
         RowMajorMat diag_mat;
@@ -949,26 +955,27 @@ private:
         return res;
     }
 
-    static std::vector<uint32_t> enumerate_bitmasks_(int L, int k) {
+    static std::vector<uint64_t> enumerate_bitmasks_(int L, int k) {
+        if (L > 62) throw std::invalid_argument("L > 62 exceeds 64-bit bitmask limit");
         if (k < 0 || k > L) return {};
-        if (k == 0) return {0U};
+        if (k == 0) return {0ULL};
         const int64_t cnt = binom_i64_(L, k);
-        std::vector<uint32_t> out;
+        std::vector<uint64_t> out;
         out.reserve(static_cast<size_t>(cnt));
-        uint32_t cur = (uint32_t{1} << k) - 1U;
-        const uint32_t limit = uint32_t{1} << L;
+        uint64_t cur = (uint64_t{1} << k) - 1ULL;
+        const uint64_t limit = uint64_t{1} << L;
         while (cur < limit) {
             out.push_back(cur);
-            const uint32_t c = cur & (~cur + 1U);
-            const uint32_t r = cur + c;
+            const uint64_t c = cur & (~cur + 1ULL);
+            const uint64_t r = cur + c;
             cur = (((r ^ cur) >> 2) / c) | r;
         }
         return out;
     }
 
     static std::vector<SignHopEntry> build_1p_sign_hops_(
-        const std::vector<uint32_t>& masks,
-        const std::unordered_map<uint32_t, int>& m_map,
+        const std::vector<uint64_t>& masks,
+        const std::unordered_map<uint64_t, int>& m_map,
         int j_cre,
         int i_ann
     ) {
@@ -976,12 +983,12 @@ private:
         if (j_cre == i_ann || masks.empty()) return out;
         const int p = std::min(i_ann, j_cre);
         const int q = std::max(i_ann, j_cre);
-        const uint32_t btw = ((uint32_t{1} << q) - 1U) ^ ((uint32_t{1} << (p + 1)) - 1U);
+        const uint64_t btw = ((uint64_t{1} << q) - 1ULL) ^ ((uint64_t{1} << (p + 1)) - 1ULL);
         const int n = static_cast<int>(masks.size());
         for (int idx = 0; idx < n; ++idx) {
-            const uint32_t m = masks[static_cast<size_t>(idx)];
-            if (((m >> i_ann) & 1U) && !((m >> j_cre) & 1U)) {
-                const uint32_t dm = (m ^ (uint32_t{1} << i_ann)) | (uint32_t{1} << j_cre);
+            const uint64_t m = masks[static_cast<size_t>(idx)];
+            if (((m >> i_ann) & 1ULL) && !((m >> j_cre) & 1ULL)) {
+                const uint64_t dm = (m ^ (uint64_t{1} << i_ann)) | (uint64_t{1} << j_cre);
                 const auto it = m_map.find(dm);
                 if (it != m_map.end()) {
                     const double sg = (std::popcount(m & btw) & 1) ? -1.0 : 1.0;
@@ -993,8 +1000,8 @@ private:
     }
 
     std::vector<WeightedHopEntry> build_weighted_hops_(
-        const std::vector<uint32_t>& masks,
-        const std::unordered_map<uint32_t, int>& m_map
+        const std::vector<uint64_t>& masks,
+        const std::unordered_map<uint64_t, int>& m_map
     ) const {
         std::vector<WeightedHopEntry> out;
         const int n = static_cast<int>(masks.size());
@@ -1003,13 +1010,13 @@ private:
             if (std::abs(amp) <= 1e-15) continue;
             const int p = std::min(b0, b1);
             const int q = std::max(b0, b1);
-            const uint32_t btw = ((uint32_t{1} << q) - 1U) ^ ((uint32_t{1} << (p + 1)) - 1U);
+            const uint64_t btw = ((uint64_t{1} << q) - 1ULL) ^ ((uint64_t{1} << (p + 1)) - 1ULL);
             for (int idx = 0; idx < n; ++idx) {
-                const uint32_t m = masks[static_cast<size_t>(idx)];
-                const bool occ_p = ((m >> p) & 1U) != 0U;
-                const bool occ_q = ((m >> q) & 1U) != 0U;
+                const uint64_t m = masks[static_cast<size_t>(idx)];
+                const bool occ_p = ((m >> p) & 1ULL) != 0ULL;
+                const bool occ_q = ((m >> q) & 1ULL) != 0ULL;
                 if (occ_p != occ_q) {
-                    const uint32_t dm = m ^ ((uint32_t{1} << p) | (uint32_t{1} << q));
+                    const uint64_t dm = m ^ ((uint64_t{1} << p) | (uint64_t{1} << q));
                     const auto it = m_map.find(dm);
                     if (it != m_map.end()) {
                         const double sg = (std::popcount(m & btw) & 1) ? -1.0 : 1.0;
@@ -1036,17 +1043,17 @@ private:
         sec.u_occ = RowMajorMat::Zero(sec.du, n_sites_);
         sec.d_occ = RowMajorMat::Zero(sec.dd, n_sites_);
         for (int iu = 0; iu < sec.du; ++iu) {
-            const uint32_t m = sec.u_masks[static_cast<size_t>(iu)];
+            const uint64_t m = sec.u_masks[static_cast<size_t>(iu)];
             sec.u_map[m] = iu;
             for (int x = 0; x < n_sites_; ++x) {
-                if ((m >> x) & 1U) sec.u_occ(iu, x) = 1.0;
+                if ((m >> x) & 1ULL) sec.u_occ(iu, x) = 1.0;
             }
         }
         for (int id = 0; id < sec.dd; ++id) {
-            const uint32_t m = sec.d_masks[static_cast<size_t>(id)];
+            const uint64_t m = sec.d_masks[static_cast<size_t>(id)];
             sec.d_map[m] = id;
             for (int x = 0; x < n_sites_; ++x) {
-                if ((m >> x) & 1U) sec.d_occ(id, x) = 1.0;
+                if ((m >> x) & 1ULL) sec.d_occ(id, x) = 1.0;
             }
         }
         sec.u_hops = build_weighted_hops_(sec.u_masks, sec.u_map);
@@ -1383,8 +1390,12 @@ private:
         c_phys_ = c0;
         h_phys_ = deduplicate_bitpacked_pauli_sum(raw_phys);
 
-        const double e_scale = std::max({std::abs(t_), std::abs(V_hyb_), 0.5 * std::abs(U_), 0.5 * std::abs(U_bath_), 1.0});
-        const double lam = std::max(10.0, 8.0 * e_scale);
+        const double e_scale = std::max(
+            std::abs(t_) + std::abs(V_hyb_) + std::abs(U_) + std::abs(eps_f_) +
+            std::abs(mu_bath_) + std::abs(U_bath_) + std::abs(hz_imp_),
+            1.0
+        );
+        const double lam = std::max(10.0, 6.0 * e_scale);
         BitPackedPauliSumCpp raw_pen = h_phys_;
         double c_pen = c_phys_;
 
@@ -2080,7 +2091,8 @@ private:
         obs.energy_per_spin = phys_e / static_cast<double>(P_);
         obs.sweep_energies = Eigen::Map<const Eigen::VectorXd>(sweep_e_hist.data(), sweep_e_hist.size());
         obs.bond_entropies = bond_entropies;
-        obs.half_cut_entropy = bond_entropies(P_ / 2 - 1);
+        const int hb_siam = std::clamp(2 * (n_sites_ / 2) - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
+        obs.half_cut_entropy = bond_entropies(hb_siam);
         obs.max_entropy = bond_entropies.maxCoeff();
         obs.fermion_parity = f_par;
         obs.fermion_parity_error = std::abs(f_par - static_cast<double>(target_fermion_parity()));

@@ -1274,6 +1274,12 @@ class SectorDecomposition:
             dn_q = [2 * i + 1 for i in range(n_sites)]
             pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
         elif fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
+            b_cub_chk = sp.resolved_b_cubic()
+            if abs(float(b_cub_chk[0])) > 1.0e-14 or abs(float(b_cub_chk[1])) > 1.0e-14:
+                raise SectorConservationError(
+                    f"Transverse magnetic field (Bx={b_cub_chk[0]}, By={b_cub_chk[1]}) breaks spin-resolved "
+                    f"(N_up, N_down) conservation on {fam!r}."
+                )
             fm = sp.to_fermionic_model()
             c0_raw, h_raw = fm.physical_hamiltonian_pauli_table()
             n_sites = int(fm.n_sites)

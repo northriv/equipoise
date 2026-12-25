@@ -57,6 +57,7 @@ struct MultilayerHubbardObservablesCpp {
     double hole_doping = 0.0;
     int64_t sector_dimension = 0;
     int lanczos_iterations = 0;
+    bool converged = true;
 
     double energy = 0.0;
     double energy_per_site = 0.0;
@@ -194,6 +195,12 @@ public:
             delta_eps_inner_ = 0.0;
         }
 
+        if (n_up < -1 || n_down < -1) {
+            throw std::invalid_argument("(n_up, n_down) must be >= 0 (or -1 if omitted)");
+        }
+        if ((n_up >= 0) != (n_down >= 0)) {
+            throw std::invalid_argument("Partial spin-sector specification (only n_up or only n_down) is ambiguous");
+        }
         n_up_ = (n_up >= 0) ? n_up : ((n_sites_ + 1) / 2);
         n_down_ = (n_down >= 0) ? n_down : (n_sites_ / 2);
         if (n_up_ < 0 || n_up_ > n_sites_ || n_down_ < 0 || n_down_ > n_sites_) {
@@ -246,7 +253,7 @@ public:
         }
 
         SectorOps ops0 = build_sector_ops_(n_up_, n_down_);
-        auto [evals, evecs, iters] = reorth_real_lanczos_lowest_cpp(
+        auto [evals, evecs, iters, var_h, conv_ed] = reorth_real_lanczos_lowest_diag_cpp(
             [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                 ops0.apply(vin, vout);
             },
@@ -260,10 +267,11 @@ public:
         MultilayerHubbardObservablesCpp obs;
         init_obs_metadata_(obs, "ed");
         obs.lanczos_iterations = iters;
+        obs.converged = conv_ed;
         obs.energy = evals(0);
         obs.energy_per_site = obs.energy / static_cast<double>(n_sites_);
         obs.energy_per_spin = obs.energy / static_cast<double>(P_);
-        obs.energy_variance = 0.0;
+        obs.energy_variance = var_h;
         if (compute_gap && evals.size() >= 2) {
             obs.intra_sector_gap = std::max(0.0, evals(1) - evals(0));
         }
@@ -272,37 +280,54 @@ public:
             const int64_t dsp = binom_i64_(n_sites_, n_up_ + 1) * binom_i64_(n_sites_, n_down_ - 1);
             if (dsp > 0 && dsp <= kMaxMultilayerSectorEdDim) {
                 SectorOps ops_sp = build_sector_ops_(n_up_ + 1, n_down_ - 1);
-                auto [ev_sp, _, __] = reorth_real_lanczos_lowest_cpp(
+                auto [ev_sp, _1, _2, _3, _4] = reorth_real_lanczos_lowest_diag_cpp(
                     [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                         ops_sp.apply(vin, vout);
                     },
                     ops_sp.dim, 1, max_iter, tol, seed + 19ULL
                 );
+                (void)_1; (void)_2; (void)_3; (void)_4;
                 obs.spin_gap = ev_sp(0) - obs.energy;
             }
         }
 
         if (compute_charge_gap && n_elec_ >= 1 && n_elec_ + 1 <= 2 * n_sites_) {
-            const int nu_p = (n_up_ <= n_down_ && n_up_ + 1 <= n_sites_) ? (n_up_ + 1) : n_up_;
-            const int nd_p = (n_elec_ + 1) - nu_p;
-            const int nd_m = (n_down_ >= n_up_ && n_down_ >= 1) ? (n_down_ - 1) : n_down_;
-            const int nu_m = (n_elec_ - 1) - nd_m;
-            if (nu_p >= 0 && nu_p <= n_sites_ && nd_p >= 0 && nd_p <= n_sites_
+            const int nu_0 = (n_elec_ + 1) / 2;
+            const int nd_0 = n_elec_ / 2;
+            const int nu_p = (n_elec_ + 2) / 2;
+            const int nd_p = (n_elec_ + 1) / 2;
+            const int nu_m = n_elec_ / 2;
+            const int nd_m = (n_elec_ - 1) / 2;
+            if (nu_0 >= 0 && nu_0 <= n_sites_ && nd_0 >= 0 && nd_0 <= n_sites_
+                && nu_p >= 0 && nu_p <= n_sites_ && nd_p >= 0 && nd_p <= n_sites_
                 && nu_m >= 0 && nu_m <= n_sites_ && nd_m >= 0 && nd_m <= n_sites_) {
+                const int64_t dim_0 = binom_i64_(n_sites_, nu_0) * binom_i64_(n_sites_, nd_0);
                 const int64_t dim_p = binom_i64_(n_sites_, nu_p) * binom_i64_(n_sites_, nd_p);
                 const int64_t dim_m = binom_i64_(n_sites_, nu_m) * binom_i64_(n_sites_, nd_m);
-                if (dim_p > 0 && dim_m > 0 && std::max(dim_p, dim_m) <= kMaxMultilayerSectorEdDim) {
+                if (dim_0 > 0 && dim_p > 0 && dim_m > 0 && std::max({dim_0, dim_p, dim_m}) <= kMaxMultilayerSectorEdDim) {
+                    double e0_min_sz = obs.energy;
+                    if (!((n_up_ == nu_0 && n_down_ == nd_0) || (std::abs(hz_) < 1e-14 && n_up_ == nd_0 && n_down_ == nu_0))) {
+                        SectorOps op_0 = build_sector_ops_(nu_0, nd_0);
+                        auto [ev_0, _a, _b, _c, _d] = reorth_real_lanczos_lowest_diag_cpp(
+                            [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_0.apply(vin, vout); },
+                            op_0.dim, 1, max_iter, tol, seed + 23ULL
+                        );
+                        (void)_a; (void)_b; (void)_c; (void)_d;
+                        e0_min_sz = ev_0(0);
+                    }
                     SectorOps op_p = build_sector_ops_(nu_p, nd_p);
                     SectorOps op_m = build_sector_ops_(nu_m, nd_m);
-                    auto [ev_p, _p, __p] = reorth_real_lanczos_lowest_cpp(
+                    auto [ev_p, _p1, _p2, _p3, _p4] = reorth_real_lanczos_lowest_diag_cpp(
                         [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_p.apply(vin, vout); },
                         op_p.dim, 1, max_iter, tol, seed + 31ULL
                     );
-                    auto [ev_m, _m, __m] = reorth_real_lanczos_lowest_cpp(
+                    auto [ev_m, _m1, _m2, _m3, _m4] = reorth_real_lanczos_lowest_diag_cpp(
                         [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_m.apply(vin, vout); },
                         op_m.dim, 1, max_iter, tol, seed + 37ULL
                     );
-                    obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * obs.energy;
+                    (void)_p1; (void)_p2; (void)_p3; (void)_p4;
+                    (void)_m1; (void)_m2; (void)_m3; (void)_m4;
+                    obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * e0_min_sz;
                 }
             }
         }
@@ -323,8 +348,14 @@ public:
         int n_trials = 1
     ) const {
         const auto t_start = std::chrono::steady_clock::now();
-        const double scale = std::max({1.0, std::abs(t_), std::abs(t_perp_), std::abs(U_), std::abs(J_perp_)});
-        const double lam = (penalty_weight > 0.0) ? penalty_weight : (6.0 * scale);
+        double max_abs_lp = 0.0;
+        for (double v : layer_potentials_) max_abs_lp = std::max(max_abs_lp, std::abs(v));
+        const double scale = std::max(
+            1.0,
+            std::abs(t_) + std::abs(t_prime_) + std::abs(t_perp_) + std::abs(U_) +
+                std::abs(J_perp_) + std::abs(V_perp_) + std::abs(V_intra_) + std::abs(hz_) + max_abs_lp
+        );
+        const double lam = (penalty_weight > 0.0) ? penalty_weight : std::max(10.0, 6.0 * scale);
 
         BitPackedPauliSumCpp h_phys(P_), h_pen(P_);
         double c_phys = 0.0, c_pen = 0.0;
@@ -2186,7 +2217,8 @@ private:
         obs.energy_per_spin = phys_e / static_cast<double>(P_);
         obs.mps_bond_entropies = bond_entropies;
         obs.mps_max_entropy = std::max(0.0, bond_entropies.maxCoeff());
-        obs.half_cut_entropy = bond_entropies(P_ / 2 - 1);
+        const int hb_ml = std::clamp(2 * (n_sites_ / 2) - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
+        obs.half_cut_entropy = bond_entropies(hb_ml);
         obs.num_clifford_gates = static_cast<int>(clifford_gates.size());
         obs.disentangle_moves = disentangle_moves;
         int max_bd = 1;

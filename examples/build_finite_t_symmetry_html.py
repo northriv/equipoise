@@ -201,13 +201,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <p>Cross-checking five finite-temperature quantum algorithms when magnetization fails to commute with the Hamiltonian, discovering hidden continuous and coupled spin-space symmetries directly from exchange tensors, and contrasting quantum zero-point physics against classical O(3) thermal fluctuations.</p>
     </div>
 
-    <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
-    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Two purification curves in tab 1 are wrong.</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 1, left panel.</b> The purification curve of the specific heat is wrong at low temperature because its bond dimension (20) is too small: it shows 3.52, 2.79 and 2.09 J/(mol·K) at 2.5, 4 and 6.5 K, where the exact values are 2.11, 2.25 and 1.96. Its internal energy is about 2 % too high at the same temperatures. The exact curve in the same panel is correct. The METTS points are averages over only 16 samples and have no error bars: they scatter around the exact curve by up to 39 % in the internal energy and 36 % in <code>χ_zz</code> (both at 40 K).</p>
-      <p style="margin:0; margin-top:6px;">Tabs 2 and 3 are not affected. The curves will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP29).</p>
-    </div>
-
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -216,7 +209,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div style="padding: 10px 14px 12px;">
         <table class="mtable">
           <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
-          <tr><td>1 · 5-solver audit &amp; <code>[H, M_z] ≠ 0</code> Kubo susceptibility</td><td><code>2×2</code> periodic <code>J-K-Γ</code> honeycomb torus in a tilted field <code>B = (0.45, −0.25, 0.30)</code> (<code>P = 8, 2⁸ = 256</code> states)</td><td>Unreduced <code>Exact Full 2⁸</code> vs Two-Krylov <code>FTLM</code>, Forward-Tangent Bessel–Chebyshev <code>cTPQ</code>, <code>Purification</code> MPS (<code>χ = 20</code>), and <code>METTS</code>; right panel runs <code>O(D)</code>-memory <code>cTPQ</code> vs <code>mTPQ</code> Legendre transform on an <code>N = 18</code> (<code>3×2</code>, <code>2¹⁸ = 262,144</code>) Kagome antiferromagnet</td><td><code>Exact Full</code> is exact; <code>FTLM</code> and <code>cTPQ/mTPQ</code> converge unbiasedly with random trace samples; <code>Purification</code> and <code>METTS</code> have bond-truncation / Markov-sampling variance</td></tr>
+          <tr><td>1 · 5-solver audit &amp; <code>[H, M_z] ≠ 0</code> Kubo susceptibility</td><td><code>2×2</code> periodic <code>J-K-Γ</code> honeycomb torus in a tilted field <code>B = (0.45, −0.25, 0.30)</code> (<code>P = 8, 2⁸ = 256</code> states)</td><td>Unreduced <code>Exact Full 2⁸</code> vs Two-Krylov <code>FTLM</code>, Forward-Tangent Bessel–Chebyshev <code>cTPQ</code>, <code>Purification</code> MPS (<code>χ = 80</code>), and <code>METTS</code> (64 samples with ±1σ jackknife error bars); right panel runs <code>O(D)</code>-memory <code>cTPQ</code> vs <code>mTPQ</code> Legendre transform on an <code>N = 18</code> (<code>3×2</code>, <code>2¹⁸ = 262,144</code>) Kagome antiferromagnet</td><td><code>Exact Full</code> is exact; <code>FTLM</code> and <code>cTPQ/mTPQ</code> converge unbiasedly with random trace samples; <code>Purification</code> (<code>χ = 80</code>) and <code>METTS</code> (64 samples ±1σ) track the exact curve within truncation / sampling uncertainty</td></tr>
           <tr><td>2 · Automatic symmetry discovery &amp; irrep reduction</td><td>12-site <code>SU(2)</code> Heisenberg ring (<code>4,096</code>), 12-site <code>bernu_12</code> triangular XXZ (<code>4,096</code>), 10-site <code>[111]</code>-rotated ring (<code>1,024</code>), and <code>2×2</code> <code>J-K-Γ</code> torus (<code>256</code>)</td><td>Algebraic commutator SVD for continuous spin axes + spatial/spin-space automorphism discovery + Wigner–Eckart highest-weight &amp; Bloch character projection (<code>build_irrep_decomposition</code>, <code>SymmetryReducedSolver</code>)</td><td>Exact unitary block-diagonalization (off-block leakage <code>&lt; 10⁻¹⁴ meV</code>; reduced vs unreduced <code>S(q, ω; T)</code> agrees to <code>&lt; 10⁻¹³</code>)</td></tr>
           <tr><td>3 · Quantum <code>S = 1/2</code> vs Classical <code>O(3)</code> crossover</td><td>2D triangular (<code>bernu_12</code> quantum vs <code>6×6</code> classical) and kagome (<code>2×2</code> <code>N = 12</code> quantum vs <code>6×6</code> <code>N = 108</code> classical) Heisenberg antiferromagnets</td><td>Quantum <code>U(1)_Sz</code> ground-state ED &amp; <code>cTPQ</code> thermodynamics vs classical <code>O(3)</code> parallel-tempering spherical Heatbath + microcanonical Overrelaxation Monte Carlo</td><td>Quantum <code>T = 0</code> ED is exact on <code>bernu_12</code>; <code>cTPQ</code> and classical parallel-tempering MC carry statistical error bars on their respective finite clusters</td></tr>
         </table>
@@ -251,7 +244,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-ft-left">Canonical Kubo χ_zz(T) vs naive Curie variance when [H, M_z] ≠ 0</h3>
           <p id="desc-ft-left"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The purification curves of the specific heat and the internal energy are wrong at 6.5 K and below; see the note at the top of the page.</p>
           <canvas id="cv-ft-p8" width="580" height="320"></canvas>
           <div class="legend" id="leg-ft-left"></div>
           <div class="method"><b>Model</b> <code>2×2</code> periodic <code>J-K-Γ</code> honeycomb torus in tilted field <code>B = (0.45, −0.25, 0.30)</code> (<code>P = 8</code>). <b>Method</b> <code>Exact Full 2⁸</code> vs Two-Krylov <code>FTLM</code>, Forward-Tangent Bessel–Chebyshev <code>cTPQ</code>, <code>Purification</code>, and <code>METTS</code>. <b>Status</b> 5-way cross-validation. <b>Code</b> <code>compare_finite_t_solvers</code></div>
@@ -446,6 +438,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ctx.fill();
     }
 
+    function plotErrorBars(ctx, xs, ys, yerrs, pad, w, h, xmin, xmax, ymin, ymax, color) {
+      if (!yerrs || yerrs.length !== xs.length) return;
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 1.4;
+      for (let i = 0; i < xs.length; i++) {
+        const err = Number(yerrs[i]);
+        if (!Number.isFinite(err) || err <= 0) continue;
+        const px = pad.l + ((xs[i] - xmin) / Math.max(1e-12, xmax - xmin)) * (w - pad.l - pad.r);
+        const yHi = Math.max(ymin, Math.min(ymax, ys[i] + err));
+        const yLo = Math.max(ymin, Math.min(ymax, ys[i] - err));
+        const pyHi = pad.t + ((ymax - yHi) / Math.max(1e-12, ymax - ymin)) * (h - pad.t - pad.b);
+        const pyLo = pad.t + ((ymax - yLo) / Math.max(1e-12, ymax - ymin)) * (h - pad.t - pad.b);
+        ctx.beginPath();
+        ctx.moveTo(px, pyHi); ctx.lineTo(px, pyLo);
+        ctx.moveTo(px - 3.5, pyHi); ctx.lineTo(px + 3.5, pyHi);
+        ctx.moveTo(px - 3.5, pyLo); ctx.lineTo(px + 3.5, pyLo);
+        ctx.stroke();
+      }
+    }
+
     function renderTab0() {
       const obs = document.getElementById("sel-ft-obs").value;
       const kObs = document.getElementById("sel-kag18-obs").value;
@@ -472,7 +485,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <span><i class="sw" style="background:#e2e8f0"></i>Exact Full 2⁸ Kubo χ_zz</span>
           <span><i class="sw" style="background:#38bdf8"></i>Forward-Tangent cTPQ</span>
           <span><i class="sw" style="background:#2dd4bf"></i>Two-Krylov FTLM</span>
-          <span><i class="sw" style="background:#fbbf24"></i>Purification MPS</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Purification MPS (χ=80)</span>
+          <span><i class="sw" style="background:#a78bfa"></i>METTS (±1σ)</span>
           <span><i class="sw" style="background:#fb7185"></i>Naive Equal-Time β·Var(M_z) (spurious, dashed)</span>
         `;
         const ymax1 = Math.max(...S.exact_full.chi_zz_kubo_emu_mol, ...B8.naive_curie_chi_zz_emu_mol) * 1.12;
@@ -481,18 +495,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotLine(c1.ctx, ts8, S.exact_full.chi_zz_kubo_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, cssVar("--fg"), 2.6);
         plotLine(c1.ctx, ts8, S.ftlm.chi_zz_kubo_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, "#2dd4bf", 2.0);
         plotLine(c1.ctx, ts8, S.purification.chi_zz_kubo_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, "#fbbf24", 1.8, [3, 3]);
+        plotLine(c1.ctx, ts8, S.metts.chi_zz_kubo_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, "#a78bfa", 1.6, [4, 3]);
+        plotErrorBars(c1.ctx, ts8, S.metts.chi_zz_kubo_emu_mol, S.metts.chi_zz_err_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, "#a78bfa");
         plotLine(c1.ctx, ts8, S.tpq.chi_zz_kubo_emu_mol, pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], 0, ymax1, "#38bdf8", 2.2);
       } else {
         const fld = obs === "cv" ? "cv_J_mol_K" : "u_meV";
+        const errFld = obs === "cv" ? "cv_err_J_mol_K" : "u_err_meV";
         const ylab = obs === "cv" ? "Specific Heat C_v [J/(mol·K)]" : "Internal Energy u(T) [meV/site]";
         document.getElementById("title-ft-left").textContent = `5-way finite-temperature solver agreement: ${ylab}`;
-        document.getElementById("desc-ft-left").innerHTML = "All five independent quantum thermal algorithms—full dense diagonalization, deflated Krylov <code>FTLM</code>, Bessel–Chebyshev <code>cTPQ</code>, ancilla <code>Purification</code> MPS, and minimally entangled typical thermal states (<code>METTS</code>)—converge onto the same thermodynamic trajectory.";
+        document.getElementById("desc-ft-left").innerHTML = "All five independent quantum thermal algorithms—full dense diagonalization, deflated Krylov <code>FTLM</code>, Bessel–Chebyshev <code>cTPQ</code>, ancilla <code>Purification</code> MPS (<code>χ = 80</code>), and minimally entangled typical thermal states (<code>METTS</code>, 64 samples ±1σ)—converge onto the same thermodynamic trajectory.";
         document.getElementById("leg-ft-left").innerHTML = `
           <span><i class="sw" style="background:#e2e8f0"></i>Exact Full 2⁸</span>
           <span><i class="sw" style="background:#38bdf8"></i>cTPQ</span>
           <span><i class="sw" style="background:#2dd4bf"></i>FTLM</span>
-          <span><i class="sw" style="background:#fbbf24"></i>Purification</span>
-          <span><i class="sw" style="background:#a78bfa"></i>METTS (dashed)</span>
+          <span><i class="sw" style="background:#fbbf24"></i>Purification (χ=80)</span>
+          <span><i class="sw" style="background:#a78bfa"></i>METTS (±1σ, dashed)</span>
         `;
         const allY = [...S.exact_full[fld], ...S.tpq[fld], ...S.ftlm[fld], ...S.purification[fld], ...S.metts[fld]];
         const ymin1 = obs === "cv" ? 0 : Math.min(...allY) * 1.08;
@@ -502,6 +519,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotLine(c1.ctx, ts8, S.ftlm[fld], pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], ymin1, ymax1, "#2dd4bf", 2.0);
         plotLine(c1.ctx, ts8, S.purification[fld], pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], ymin1, ymax1, "#fbbf24", 1.9);
         plotLine(c1.ctx, ts8, S.metts[fld], pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], ymin1, ymax1, "#a78bfa", 1.9, [4, 3]);
+        plotErrorBars(c1.ctx, ts8, S.metts[fld], S.metts[errFld], pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], ymin1, ymax1, "#a78bfa");
         plotLine(c1.ctx, ts8, S.tpq[fld], pad1, c1.w, c1.h, ts8[0], ts8[ts8.length - 1], ymin1, ymax1, "#38bdf8", 2.2);
       }
 

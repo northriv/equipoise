@@ -40,6 +40,7 @@ from dataclasses import dataclass, field, replace
 import math
 import re
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -242,13 +243,17 @@ def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.
         ket_exc_s1_top[base + 4 * 0 + 1] = -math.sqrt(0.25)  # -|tau, +1/2, +1/2>
 
         for s_val, top_e in ((1, ket_exc_s1_top), (2, ket_exc_s2_top)):
+            # Exact Tanabe-Moriya-Sugano reduced matrix element for V(1/2 -> 3/2) . S(3/2):
+            # per-state strength |<gnd; S, M| V.S |exc; S, M>|^2 is 5/3 for S=1 and 3 for S=2,
+            # giving the exact Clebsch-Gordan ratio (S*=2)/(S*=1) = 9/5 = 1.8.
+            tms_amp = math.sqrt(5.0 / 3.0) if s_val == 1 else math.sqrt(3.0)
             t_mat_a = np.zeros((16, 16), dtype=np.complex128)
             cur_e = top_e
             for step_m, ket_g in enumerate(gnd_ladders[s_val]):
                 if step_m > 0:
                     cur_e = exc_sm @ cur_e
                     cur_e /= float(np.linalg.norm(cur_e))
-                t_mat_a += np.outer(ket_g, cur_e.conj())
+                t_mat_a += tms_amp * np.outer(ket_g, cur_e.conj())
             ops_out[("A", tau_idx, s_val)] = t_mat_a
             # Sector B swaps ion 1 <-> ion 2: P12_gnd @ T_A carries exact CG swap sign
             ops_out[("B", tau_idx, s_val)] = _GND_P12 @ t_mat_a
@@ -283,19 +288,19 @@ class RubyPairSpec:
     g_ground: float = 1.984
     zfs_traceless: bool = True  # True: D (S_z^2 - 5/4); False: D S_z^2
 
-    # Excited (^2E x ^4A_2) (+) (^4A_2 x ^2E) parameters
-    E0_cm_inv: float = 14286.2
+    # Excited (^2E x ^4A_2) (+) (^4A_2 x ^2E) parameters (aligned with 4nn preset; J_b = V_res_z = 0 for B=0 TR symmetry)
+    E0_cm_inv: float = 14398.99
     Delta_2E_cm_inv: float = 29.0
-    J_a_cm_inv: float = -12.0
-    J_b_cm_inv: float = 3.0
-    J_c_cm_inv: float = 0.0
+    J_a_cm_inv: float = 27.99
+    J_b_cm_inv: float = 0.0
+    J_c_cm_inv: float = -58.49
     Jz_exc_cm_inv: float = 0.0
     j_exc_cm_inv: float = 0.0
     Dg_exc_cm_inv: float = -0.19
     homonuclear_resonance: bool = True
-    V_res_cm_inv: float = -5.5
+    V_res_cm_inv: float = 55.56
     V_res_z_cm_inv: float = 0.0
-    V_res_x_cm_inv: float = 0.0
+    V_res_x_cm_inv: float = 33.65
     g_exc_spin: float = 1.98
     g_exc_orb_z: float = 0.46
     dipole_weight_sym: float = 1.0
@@ -305,12 +310,18 @@ class RubyPairSpec:
     b_ext_T: Tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     # Provenance & convention metadata (§3.2)
-    source: str = "literature"
+    source: str = "empirical_fit_kisliuk_1969"
     convention: str = "H_gnd = +J (S1.S2) + j (S1.S2)^2 + sum_i D_i (S_iz^2 - 5/4); J>0 AFM, J<0 FM"
     reference: str = "Imbusch, Phys. Rev. 153, 326 (1967); Kisliuk et al., Phys. Rev. 184, 367 (1969)"
     notes: str = ""
 
-    def with_updates(self, params: Mapping[str, Any] | None = None, **kwargs: Any) -> "RubyPairSpec":
+    def with_updates(
+        self,
+        params: Mapping[str, Any] | None = None,
+        *,
+        strict: bool = True,
+        **kwargs: Any,
+    ) -> "RubyPairSpec":
         merged: Dict[str, Any] = {}
         if params:
             merged.update(params)
@@ -342,19 +353,40 @@ class RubyPairSpec:
             "V_res_x": "V_res_x_cm_inv",
         }
         valid_fields = set(self.__dataclass_fields__.keys())
+        pt_low = str(self.pair_type).strip().lower()
+        pair_suffixes: List[str] = [f"_{self.pair_type}"]
+        if pt_low != self.pair_type:
+            pair_suffixes.append(f"_{pt_low}")
+        if pt_low in ("3nn", "n1", "pair_n1"):
+            pair_suffixes.extend(["_3nn", "_N1", "_n1", "_pair_N1", "_pair_n1"])
+        elif pt_low in ("4nn", "n2", "pair_n2"):
+            pair_suffixes.extend(["_4nn", "_N2", "_n2", "_pair_N2", "_pair_n2"])
+        # Deduplicate while preserving longest-first order
+        pair_suffixes = sorted(set(pair_suffixes), key=len, reverse=True)
+
         upd: Dict[str, Any] = {}
+        unknown_keys: List[str] = []
         for k, v in merged.items():
-            # Also support pair-scoped parameter names like `J_4nn` or `E0_N1`
-            k_clean = k
+            # Also support pair-scoped parameter names like `J_4nn`, `E0_3nn`, `E0_N1`, `E0_N2`
+            k_clean = str(k)
             if k_clean not in valid_fields and k_clean not in alias_map:
-                suffix = f"_{self.pair_type}"
-                if k_clean.endswith(suffix):
-                    k_clean = k_clean[: -len(suffix)]
+                for suffix in pair_suffixes:
+                    if k_clean.endswith(suffix):
+                        cand = k_clean[: -len(suffix)]
+                        if cand in valid_fields or cand in alias_map:
+                            k_clean = cand
+                            break
             target_k = alias_map.get(k_clean, k_clean)
             if target_k in valid_fields:
                 if target_k == "D1_cm_inv" and "D" in merged and "D2" not in merged and "D2_cm_inv" not in merged and self.D2_cm_inv is not None:
                     upd["D2_cm_inv"] = float(v)
                 upd[target_k] = float(v) if isinstance(getattr(self, target_k), float) and v is not None else v
+            else:
+                unknown_keys.append(str(k))
+        if strict and unknown_keys:
+            raise ValueError(
+                f"Unknown RubyPairSpec parameter key(s) for pair_type={self.pair_type!r}: {unknown_keys}."
+            )
         return replace(self, **upd)
 
 
@@ -433,6 +465,16 @@ class RubyPairModel:
         sp = self.spec
         eye16 = np.eye(16, dtype=np.complex128)
         shift_g = 1.25 if sp.zfs_traceless else 0.0
+        bx, by, bz = (float(x) for x in sp.b_ext_T)
+        if (abs(bx) + abs(by) + abs(bz) <= 1.0e-15) and (
+            abs(float(sp.J_b_cm_inv)) > 1.0e-12 or abs(float(sp.V_res_z_cm_inv)) > 1.0e-12
+        ):
+            warnings.warn(
+                "Non-zero J_b_cm_inv or V_res_z_cm_inv breaks zero-field time-reversal symmetry "
+                "(tau_z is time-reversal odd under the ^2E Kramers term Delta_2E * 2 tau_z s_{e,z}).",
+                UserWarning,
+                stacklevel=2,
+            )
 
         # Single-sector 16x16 Hamiltonian H_sec on |tau_z, m_e, m_g>
         exch_orb = (
@@ -786,7 +828,7 @@ class RubyPairModel:
         )
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
             sp_pops = mod.thermal_populations(float(t_k), side="ground")["spin_sector_populations"]
             fl_val = float(prm[floor]) if isinstance(floor, str) and floor in prm else float(floor if not isinstance(floor, str) else 0.0)
             acc = sum(w_s * float(sp_pops.get(s_int, 0.0)) for s_int, w_s in w_map.items())
@@ -822,7 +864,7 @@ class RubyPairModel:
             return z_raw / max(1.0, g0)
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -860,7 +902,7 @@ class RubyPairModel:
             return max(0.0, min(1.0, zpl_w / tot_w))
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -918,6 +960,136 @@ class RubyPairModel:
                 "emits": em_ch,
             }
         return manifold
+
+    def excited_thermodynamics(
+        self,
+        temperatures_K: float | Sequence[float] | np.ndarray,
+        *,
+        group_tol_cm_inv: float = 1.0e-3,
+    ) -> Dict[str, Any]:
+        """
+        Computes excited-pair manifold thermodynamics (`Z_exc(T)`, normalized `Z_exc(T)/g_0*`,
+        mean excitation energy, free energy, entropy, heat capacity, and spin-sector populations).
+        """
+        sol = self.solve()
+        scalar_in = np.ndim(temperatures_K) == 0
+        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        tp = self.thermal_populations(t_arr, side="excited")
+        ee = sol["excited_evals_cm_inv"]
+        rel_cm = ee - float(ee[0])
+        rel_k = rel_cm * INV_CM_TO_K
+        g0 = max(1.0, float(np.sum(rel_cm <= float(group_tol_cm_inv))))
+        p_lvl = np.asarray(tp["level_populations"], dtype=np.float64)
+        z_arr = np.asarray(tp["partition_function"], dtype=np.float64)
+        mean_e_k = p_lvl @ rel_k
+        mean_e2_k = p_lvl @ (rel_k ** 2)
+        var_e_k = np.maximum(0.0, mean_e2_k - mean_e_k ** 2)
+        free_e_k = -t_arr * np.log(np.maximum(1.0e-300, z_arr))
+        entropy_kb = np.log(np.maximum(1.0e-300, z_arr)) + mean_e_k / t_arr
+        cv_kb = var_e_k / (t_arr ** 2)
+        return {
+            "temperatures_K": float(t_arr[0]) if scalar_in else t_arr,
+            "partition_function": float(z_arr[0]) if scalar_in else z_arr,
+            "normalized_partition_function": float(z_arr[0] / g0) if scalar_in else (z_arr / g0),
+            "lowest_degeneracy": int(round(g0)),
+            "level_populations": p_lvl[0] if scalar_in else p_lvl,
+            "spin_sector_populations": {
+                k: (float(np.asarray(v)[0]) if scalar_in else np.asarray(v))
+                for k, v in tp["spin_sector_populations"].items()
+            },
+            "mean_rel_energy_K": float(mean_e_k[0]) if scalar_in else mean_e_k,
+            "mean_rel_energy_cm_inv": float(mean_e_k[0] / INV_CM_TO_K) if scalar_in else (mean_e_k / INV_CM_TO_K),
+            "free_energy_rel_K": float(free_e_k[0]) if scalar_in else free_e_k,
+            "entropy_kB": float(entropy_kb[0]) if scalar_in else entropy_kb,
+            "heat_capacity_kB": float(cv_kb[0]) if scalar_in else cv_kb,
+        }
+
+    def excited_zpl_transition_table(
+        self,
+        *,
+        temperature_K: float = 4.2,
+        window_cm_inv: float = 2.0,
+        medium: str = "air",
+        min_weight: float = 1.0e-6,
+        group_tol_cm_inv: float | None = 1.0e-4,
+    ) -> List[Dict[str, Any]]:
+        """
+        Returns the `Delta S = 0` transitions originating within `window_cm_inv` above the lowest
+        bright excited level (zero-phonon-line manifold), annotated with `is_zpl` and the total
+        ZPL thermal branching fraction at `temperature_K`.
+        """
+        sol = self.solve()
+        ee = sol["excited_evals_cm_inv"]
+        w_f = np.sum(sol["delta_s0_weight_matrix"], axis=0)
+        bright = np.where(w_f > 1.0e-8)[0]
+        e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else float(ee[0])
+        win = max(0.0, float(window_cm_inv))
+        b_zpl = float(self.excited_zpl_branching_callable(window_cm_inv=win)(float(temperature_K), {}))
+        lines = self.n_transitions(
+            temperature_K=temperature_K,
+            medium=medium,
+            min_weight=min_weight,
+            group_tol_cm_inv=group_tol_cm_inv,
+        )
+        out: List[Dict[str, Any]] = []
+        for ln in lines:
+            exc_idx = int(ln["excited_index"])
+            if (float(ee[exc_idx]) - e_bright_0) <= win + 1.0e-12:
+                entry = dict(ln)
+                entry["is_zpl"] = True
+                entry["zpl_branching_fraction"] = b_zpl
+                out.append(entry)
+        return out
+
+    def to_electronic_manifolds(
+        self,
+        *,
+        base_energy_expr: str = "-D3",
+        A_rad_per_s: float = 900.0,
+        zpl_channel: str = "N2",
+        hot_channel: str | None = None,
+        zpl_window_cm_inv: float = 2.0,
+        group_tol_cm_inv: float = 1.0e-3,
+        energy_unit: str = "K",
+    ) -> Dict[str, Any]:
+        """
+        Exports both ground (`^4A_2 x ^4A_2`) and excited (`^2E x ^4A_2`) manifolds in
+        `RateEquationEngine`-compatible form.
+        """
+        sol = self.solve()
+        eg = sol["ground_evals_cm_inv"]
+        gl = sol["ground_levels"]
+        rel_g = eg - float(eg[0])
+        tol = max(0.0, float(group_tol_cm_inv))
+        g_clusters: List[List[int]] = []
+        for idx in range(eg.size):
+            if not g_clusters or (float(rel_g[idx]) - float(rel_g[g_clusters[-1][0]])) > tol:
+                g_clusters.append([idx])
+            else:
+                g_clusters[-1].append(idx)
+        cm_to_unit = float(convert_energy(1.0, "cm-1", energy_unit))
+        g_manifold: Dict[str, Dict[str, Any]] = {}
+        for c_idx, idxs in enumerate(g_clusters):
+            g_manifold[f"gnd_{c_idx}"] = {
+                "E": float(np.mean(rel_g[idxs])) * cm_to_unit,
+                "degeneracy": float(len(idxs)),
+                "S_nearest": int(gl[idxs[0]]["S_nearest"]),
+            }
+        exc_manifold = self.to_rate_engine_excited_manifold(
+            base_energy_expr=base_energy_expr,
+            A_rad_per_s=A_rad_per_s,
+            zpl_channel=zpl_channel,
+            hot_channel=hot_channel,
+            zpl_window_cm_inv=zpl_window_cm_inv,
+            group_tol_cm_inv=group_tol_cm_inv,
+            energy_unit=energy_unit,
+        )
+        return {
+            "pair_type": self.spec.pair_type,
+            "energy_unit": str(energy_unit),
+            "ground": g_manifold,
+            "excited": exc_manifold,
+        }
 
     def _match_line_or_level_label_cm_inv(self, label: str, *, temperature_K: float = 4.2) -> float:
         """
@@ -1012,7 +1184,7 @@ class RubyPairModel:
         datasets (`labels` in vacuum `cm^-1`) and temperature-swept datasets (`x = T_K`, predicting
         Boltzmann-weighted `N`-line emission centroids in `cm^-1` or air/vacuum `nm`).
         """
-        mod = RubyPairModel(self.spec.with_updates(params))
+        mod = RubyPairModel(self.spec.with_updates(params, strict=False))
         t_ref = float(params.get("T_ref_K", 4.2))
         if labels is not None:
             return np.array(
@@ -1078,42 +1250,49 @@ class RubyPairRegistry:
             E0_cm_inv=14120.0,
             Delta_2E_cm_inv=29.0,
             J_a_cm_inv=135.0,
-            J_b_cm_inv=18.0,
+            J_b_cm_inv=0.0,
+            J_c_cm_inv=0.0,
             V_res_cm_inv=-25.0,
+            V_res_x_cm_inv=0.0,
             source="literature",
             reference="Kisliuk et al., Phys. Rev. 184, 367 (1969); Kaplyanskii & Przhevuskii (1967)",
-            notes="1st-nn face-sharing pair along c-axis (r ~ 2.65 A, z_1 = 1); strong antiferromagnetic J > 0 (S=0 ground).",
+            notes="1st-nn face-sharing pair along c-axis (r ~ 2.65 A, z_1 = 1); strong antiferromagnetic J > 0 (S=0 ground); J_b = 0 for exact B=0 TR symmetry.",
         ),
         "2nn": RubyPairSpec(
             pair_type="2nn",
             J_cm_inv=83.6,
-            j_cm_inv=-1.8,
+            j_cm_inv=-9.7,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14195.0,
+            E0_cm_inv=13635.80,
             Delta_2E_cm_inv=29.0,
             J_a_cm_inv=48.0,
-            J_b_cm_inv=8.0,
+            J_b_cm_inv=0.0,
+            J_c_cm_inv=0.0,
             V_res_cm_inv=-12.0,
-            source="literature",
-            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969)",
-            notes="2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J > 0 (S=0 ground).",
+            V_res_x_cm_inv=0.0,
+            source="empirical_fit_kisliuk_1969",
+            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at 721.4 nm)",
+            notes="2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 (S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level at 14004.9 cm^-1 above S=0 emitting at 721.4 nm.",
         ),
         "3nn": RubyPairSpec(
             pair_type="3nn",
             J_cm_inv=11.60,
             j_cm_inv=0.12,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14228.48,
+            E0_cm_inv=14257.21,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=-18.0,
-            J_b_cm_inv=4.0,
-            V_res_cm_inv=-8.0,
-            source="literature",
-            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969)",
+            J_a_cm_inv=-53.97,
+            J_b_cm_inv=0.0,
+            J_c_cm_inv=-6.27,
+            V_res_cm_inv=7.01,
+            V_res_x_cm_inv=-28.48,
+            source="empirical_fit_kisliuk_1969",
+            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969) Table I",
             notes=(
                 "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), N1 (~704.06 nm air, 14199.4 cm^-1 vac) "
-                "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; lowest excited S*=2 "
-                "at 14232.6 cm^-1 (~268 K below Ebar) transitioning via Delta S=0 to S=2."
+                "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; time-reversal-invariant "
+                "excited manifold empirically fitted to Kisliuk et al. (1969) Table I (lowest S*=2 at 14232.6 cm^-1, "
+                "S*=1 manifold within <1 cm^-1 of Table I)."
             ),
         ),
         "4nn": RubyPairSpec(
@@ -1121,17 +1300,19 @@ class RubyPairRegistry:
             J_cm_inv=-6.95,
             j_cm_inv=0.10,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14316.95,
+            E0_cm_inv=14398.99,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=12.0,
-            J_b_cm_inv=3.0,
-            V_res_cm_inv=-5.5,
-            source="literature",
-            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al. (1969)",
+            J_a_cm_inv=27.99,
+            J_b_cm_inv=0.0,
+            J_c_cm_inv=-58.49,
+            V_res_cm_inv=55.56,
+            V_res_x_cm_inv=33.65,
+            source="empirical_fit_kisliuk_1969",
+            reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969) Table I",
             notes=(
                 "4th-nn corner-sharing pair (r ~ 3.50 A, z_4 = 6); ferromagnetic J < 0 (S=3 ground), "
-                "lowest excited S*=1 at 14299.2 cm^-1 (~172 K below Ebar) transitioning via Delta S=0 "
-                "to S=1 (~35.4 cm^-1) at N2 (~700.89 nm air, 14263.6 cm^-1 vac)."
+                "time-reversal-invariant excited manifold empirically fitted to Kisliuk et al. (1969) Table I "
+                "(lowest S*=1 at 14299.2 cm^-1 transitioning at N2 = 700.89 nm air; S*=1 levels within <0.5 cm^-1 of Table I)."
             ),
         ),
     }

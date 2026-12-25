@@ -192,34 +192,39 @@ def _resize_delta_fourier(delta_old: np.ndarray, target_nk: Tuple[int, int]) -> 
 
 def _diis_extrapolate(xs: List[np.ndarray], rs: List[np.ndarray]) -> np.ndarray | None:
     """Pulay DIIS linear combination of iterates `xs` minimizing `||sum_i c_i r_i||_2` s.t. `sum c_i = 1`."""
-    m = len(rs)
-    if m < 2:
+    m_full = len(rs)
+    if m_full < 2:
         return None
-    b = np.zeros((m + 1, m + 1), dtype=np.float64)
-    for i in range(m):
-        for j in range(i, m):
-            v = float(np.real(np.vdot(rs[i], rs[j])))
-            b[i, j] = v
-            b[j, i] = v
-    scale = max(float(np.max(np.abs(b[:m, :m]))), 1.0e-300)
-    b[:m, :m] /= scale
-    for i in range(m):
-        b[i, i] += 1.0e-12
-    b[:m, m] = -1.0
-    b[m, :m] = -1.0
-    rhs = np.zeros(m + 1, dtype=np.float64)
-    rhs[m] = -1.0
-    try:
-        sol = np.linalg.solve(b, rhs)
-    except np.linalg.LinAlgError:
-        return None
-    coeffs = sol[:m]
-    if not np.all(np.isfinite(coeffs)) or float(np.sum(np.abs(coeffs))) > 25.0:
-        return None
-    out = np.zeros_like(xs[-1])
-    for c, x in zip(coeffs, xs):
-        out = out + float(c) * x
-    return out
+    for start in range(0, m_full - 1):
+        xs_sub = xs[start:]
+        rs_sub = rs[start:]
+        m = len(rs_sub)
+        b = np.zeros((m + 1, m + 1), dtype=np.float64)
+        for i in range(m):
+            for j in range(i, m):
+                v = float(np.real(np.vdot(rs_sub[i], rs_sub[j])))
+                b[i, j] = v
+                b[j, i] = v
+        scale = max(float(np.max(np.abs(b[:m, :m]))), 1.0e-300)
+        b[:m, :m] /= scale
+        for i in range(m):
+            b[i, i] += 1.0e-10
+        b[:m, m] = -1.0
+        b[m, :m] = -1.0
+        rhs = np.zeros(m + 1, dtype=np.float64)
+        rhs[m] = -1.0
+        try:
+            sol = np.linalg.solve(b, rhs)
+        except np.linalg.LinAlgError:
+            continue
+        coeffs = sol[:m]
+        if not np.all(np.isfinite(coeffs)) or float(np.sum(np.abs(coeffs))) > 100.0:
+            continue
+        out = np.zeros_like(xs_sub[-1])
+        for c, x in zip(coeffs, xs_sub):
+            out = out + float(c) * x
+        return out
+    return None
 
 
 # =============================================================================
@@ -561,6 +566,7 @@ def _build_static_pairing_kernel_r(
     pairing_source: str = "rpa",
     flex_result: FlexResult | None = None,
     x0_override: np.ndarray | None = None,
+    x0_charge_override: np.ndarray | None = None,
     vertex_scale: float = 1.0,
     use_cpp: bool = True,
 ) -> Tuple[np.ndarray, List[Tuple[int, int, int, int, int, int]], float, float]:
@@ -587,24 +593,28 @@ def _build_static_pairing_kernel_r(
     a_s, a_c = 0.0, 0.0
     if src in ("rpa", "flex_static"):
         if x0_override is not None:
-            x0 = np.asarray(x0_override, dtype=np.complex128)
+            x0_s = np.asarray(x0_override, dtype=np.complex128)
+            x0_c = x0_s if x0_charge_override is None else np.asarray(x0_charge_override, dtype=np.complex128)
         elif src == "flex_static":
             if flex_result is None:
                 raise ValueError("pairing_source='flex_static' requires flex_result.")
-            x0 = np.asarray(flex_result.x0[0], dtype=np.complex128)
-            if x0.shape[:2] != (n1, n2):
-                raise ValueError(f"flex_result mesh {x0.shape[:2]} does not match nk={(n1, n2)}.")
+            x0_s = np.asarray(flex_result.x0[0], dtype=np.complex128)
+            if x0_s.shape[:2] != (n1, n2):
+                raise ValueError(f"flex_result mesh {x0_s.shape[:2]} does not match nk={(n1, n2)}.")
+            x0_c = x0_s
         else:
-            x0 = bare_susceptibility(ns, pb, use_cpp=use_cpp).x0
-        a_s, a_c = stoner_factors(x0, kernel)
+            x0_s = bare_susceptibility(ns, pb, use_cpp=use_cpp).x0
+            x0_c = x0_s
+        a_s, _ac_tmp = stoner_factors(x0_s, kernel)
+        _as_tmp, a_c = stoner_factors(x0_c, kernel) if x0_c is not x0_s else (a_s, _ac_tmp)
         if a_s >= 1.0 or a_c >= 1.0:
             raise FluctuationPairingRefusal(
                 f"Normal state Stoner-unstable (alpha_S={a_s:.4f}, alpha_C={a_c:.4f}); static RPA pairing kernel diverges.",
                 {"reason": "stoner_unstable", "alpha_spin": float(a_s), "alpha_charge": float(a_c)},
             )
         eye = np.eye(p, dtype=np.complex128)[None, None, :, :]
-        chi_s = np.linalg.solve(eye - x0 @ u_s, x0)
-        chi_c = np.linalg.solve(eye + x0 @ u_c, x0)
+        chi_s = np.linalg.solve(eye - x0_s @ u_s, x0_s)
+        chi_c = np.linalg.solve(eye + x0_c @ u_c, x0_c)
         m_q = m_q + c_spin * (u_s @ chi_s @ u_s) + c_charge * (u_c @ chi_c @ u_c)
 
     m_q = float(vertex_scale) * m_q
@@ -770,13 +780,20 @@ def _symmetry_seed_delta(ns: NormalState, symmetry_seed: str, channel: str, ampl
     return pauli_project_orbital_gap(d, channel=channel)
 
 
-def _classify_bdg_on_fs(ns: NormalState, delta_k: np.ndarray, channel: str) -> Tuple[float, float, Dict[str, Any] | None]:
+def _classify_bdg_on_fs(
+    ns: NormalState,
+    delta_k: np.ndarray,
+    channel: str,
+    *,
+    evals: np.ndarray | None = None,
+) -> Tuple[float, float, Dict[str, Any] | None]:
     n1, n2 = ns.nk
     nk_fs = min(24, max(12, min(n1, n2) // 2))
     try:
         fs = fermi_surface(ns, nk_fs=nk_fs)
     except FluctuationPairingRefusal:
-        return 0.0, 0.0, None
+        min_qp = float(np.min(np.abs(evals))) if evals is not None else float("nan")
+        return 0.0, min_qp, None
     d_fs = _bilinear(delta_k, fs.k)  # (n_fs, M, M)
     g_fs = np.einsum("ia,iab,ib->i", np.conj(fs.evec), d_fs, np.conj(fs.evec[fs.partner]))
     abs_g = np.abs(g_fs)
@@ -819,7 +836,7 @@ def run_nambu_bdg(
     calibrate_to_kT_inst: float | None = None,
     pair_cutoff_energy: float | None = None,
     feedback_chi: bool = False,
-    max_iter: int = 120,
+    max_iter: int = 600,
     tol: float = 1.0e-8,
     mixing: float = 0.5,
     diis_history: int = 6,
@@ -876,7 +893,7 @@ def run_nambu_bdg(
             mu_sc = mu_norm
             ev_sc = _evaluate_nambu_bdg_mesh(h_k, d_use, mu_sc, float(kT), use_cpp=use_cpp)
         max_gap = float(np.max(np.abs(d_use)))
-        fs_rms, min_e, sym_cls = _classify_bdg_on_fs(ns, d_use, ch)
+        fs_rms, min_e, sym_cls = _classify_bdg_on_fs(ns, d_use, ch, evals=np.asarray(ev_sc["evals"], dtype=np.float64))
         return NambuBdGResult(
             wtb=wtb,
             kernel=kernel,
@@ -905,7 +922,7 @@ def run_nambu_bdg(
             min_quasiparticle_energy_on_fs=min_e,
             grand_potential_sc=float(ev_sc["omega_kin_pair"]),
             grand_potential_normal=om_norm,
-            condensation_energy=0.0,
+            condensation_energy=float("nan"),
             pauli_symmetry_error=_pauli_symmetry_error(d_use, ch),
             symmetry_classification=sym_cls,
             energy_unit=str(energy_unit),
@@ -915,6 +932,28 @@ def run_nambu_bdg(
 
     if kernel is None:
         raise ValueError(f"kernel is required for pairing_source={src!r}.")
+
+    if src == "flex_static" and flex_result is not None:
+        fl_kt = float(getattr(flex_result.state, "kT", flex_result.state.grid.kT))
+        if abs(fl_kt - float(kT)) > 1.0e-6 * max(1.0, abs(float(kT))):
+            warnings.append(
+                f"flex_result.state.kT={fl_kt:.6g} does not match BdG kT={float(kT):.6g}."
+            )
+        if density is not None:
+            fl_dens = 2.0 * float(np.sum(flex_result.orbital_occupations_per_spin))
+            if abs(fl_dens - float(density)) > 1.0e-3 * max(1.0, abs(float(density))):
+                warnings.append(
+                    f"flex_result total density={fl_dens:.6g} does not match BdG density={float(density):.6g}."
+                )
+        fl_k = flex_result.kernel
+        k_mismatch = (
+            fl_k.u_spin.shape != kernel.u_spin.shape
+            or float(np.max(np.abs(fl_k.u_spin - kernel.u_spin))) > 1.0e-6 * max(1.0, float(np.max(np.abs(kernel.u_spin))))
+            or float(np.max(np.abs(fl_k.u_charge - kernel.u_charge))) > 1.0e-6 * max(1.0, float(np.max(np.abs(kernel.u_charge))))
+            or float(np.max(np.abs(fl_k.u_bare - kernel.u_bare))) > 1.0e-6 * max(1.0, float(np.max(np.abs(kernel.u_bare))))
+        )
+        if k_mismatch:
+            warnings.append("flex_result.kernel interaction parameters do not match the BdG kernel.")
 
     if calibrate_to_kT_inst is not None:
         cal = calibrate_nambu_coupling_to_instability(
@@ -953,7 +992,7 @@ def run_nambu_bdg(
         delta_cur = _symmetry_seed_delta(ns, symmetry_seed, ch, amp)
     else:
         if lam_lin <= 1.0 + 1.0e-7:
-            fs_rms, min_e, _ = _classify_bdg_on_fs(ns, zero_delta, ch)
+            fs_rms, min_e, _ = _classify_bdg_on_fs(ns, zero_delta, ch, evals=np.asarray(ev_norm["evals"], dtype=np.float64))
             return NambuBdGResult(
                 wtb=wtb,
                 kernel=kernel,
@@ -997,6 +1036,10 @@ def run_nambu_bdg(
     rs_hist: List[np.ndarray] = []
     converged = False
     residual = float("inf")
+    prev_residual = float("inf")
+    prev_diff: np.ndarray | None = None
+    alpha_eff = min(max(float(mixing), 0.02), 1.0)
+    smooth_steps = 0
     ev_sc = ev_norm
     it_done = 0
 
@@ -1018,12 +1061,23 @@ def run_nambu_bdg(
                 linearized_eigenvalue=lam_lin, vertex_scale=v_scale, max_gap=float(np.max(np.abs(delta_cur))),
                 fs_rms_gap=0.0, min_quasiparticle_energy_on_fs=0.0, grand_potential_sc=0.0,
                 grand_potential_normal=om_norm, condensation_energy=0.0, pauli_symmetry_error=0.0,
+                energy_unit=str(energy_unit),
             )
-            x0_sc = nambu_spin_susceptibility_and_slope(
-                tmp_bdg, kernel=None, compute_y0=False, reduce_symmetry=True, use_cpp=use_cpp
+            x0_sc_spin = nambu_spin_susceptibility_and_slope(
+                tmp_bdg, kernel=None, compute_y0=False, reduce_symmetry=True, use_cpp=use_cpp, anomalous_sign=1.0
+            )["x0"]
+            x0_sc_charge = nambu_spin_susceptibility_and_slope(
+                tmp_bdg, kernel=None, compute_y0=False, reduce_symmetry=True, use_cpp=False, anomalous_sign=-1.0
             )["x0"]
             inf_r, pair_terms, _as, _ac = _build_static_pairing_kernel_r(
-                ns, kernel, channel=ch, pairing_source="rpa", x0_override=x0_sc, vertex_scale=v_scale, use_cpp=use_cpp
+                ns,
+                kernel,
+                channel=ch,
+                pairing_source="rpa",
+                x0_override=x0_sc_spin,
+                x0_charge_override=x0_sc_charge,
+                vertex_scale=v_scale,
+                use_cpp=use_cpp,
             )
 
         phi_k = np.asarray(ev_sc["phi_k"], dtype=np.complex128)
@@ -1039,11 +1093,29 @@ def run_nambu_bdg(
             converged = True
             break
 
-        # Linear mixed iterate for DIIS history (guard against DIIS jumping to unstable Delta = 0 fixed point)
-        d_lin = (1.0 - float(mixing)) * delta_cur + float(mixing) * delta_target
+        # Adaptive damping for repulsive/oscillatory channels + Pulay/Anderson acceleration
         nrm_cur = float(np.linalg.norm(delta_cur))
         nrm_tgt = float(np.linalg.norm(delta_target))
-        growing = nrm_tgt > 1.05 * max(nrm_cur, 1.0e-30)
+        oscillating = (
+            prev_diff is not None
+            and float(np.real(np.vdot(diff, prev_diff))) < 0.0
+        )
+        growing = (nrm_tgt > 1.001 * max(nrm_cur, 1.0e-30)) and not oscillating
+        if oscillating:
+            alpha_eff = max(0.05, 0.5 * alpha_eff)
+            smooth_steps = 0
+        elif not growing and residual > 1.15 * prev_residual and it > 3:
+            alpha_eff = max(0.05, 0.6 * alpha_eff)
+            smooth_steps = 0
+        elif residual < 0.98 * prev_residual:
+            smooth_steps += 1
+            if smooth_steps >= 4:
+                alpha_eff = min(float(mixing), 1.15 * alpha_eff)
+                smooth_steps = 0
+        prev_residual = residual
+        prev_diff = diff.copy()
+
+        d_lin = (1.0 - alpha_eff) * delta_cur + alpha_eff * delta_target
         if int(diis_history) >= 2 and not growing:
             xs_hist.append(d_lin.reshape(-1).copy())
             rs_hist.append(diff.reshape(-1).copy())
@@ -1051,7 +1123,15 @@ def run_nambu_bdg(
                 xs_hist.pop(0)
                 rs_hist.pop(0)
             d_diis = _diis_extrapolate(xs_hist, rs_hist) if len(xs_hist) >= 2 else None
-            if d_diis is not None and float(np.linalg.norm(d_diis)) >= 0.25 * nrm_tgt:
+            diis_ok = (
+                d_diis is not None
+                and np.all(np.isfinite(d_diis))
+                and (
+                    lam_lin <= 1.0 + 1.0e-7
+                    or float(np.linalg.norm(d_diis)) >= 0.25 * nrm_tgt
+                )
+            )
+            if diis_ok:
                 delta_cur = pauli_project_orbital_gap(d_diis.reshape(delta_cur.shape), channel=ch)
             else:
                 delta_cur = pauli_project_orbital_gap(d_lin, channel=ch)
@@ -1062,33 +1142,49 @@ def run_nambu_bdg(
 
     if not converged:
         warnings.append(f"Nambu-BdG did not reach tol={tol:.2e} within {max_iter} iterations (residual={residual:.2e}).")
-
-    # Final evaluation at converged delta_cur
-    if density is not None:
-        mu_cur, ev_sc = _solve_mu_nambu(h_k, delta_cur, float(density), float(kT), mu_cur, use_cpp=use_cpp)
-    else:
-        ev_sc = _evaluate_nambu_bdg_mesh(h_k, delta_cur, mu_cur, float(kT), use_cpp=use_cpp)
-
-    phi_k = np.asarray(ev_sc["phi_k"], dtype=np.complex128)
-    max_gap = float(np.max(np.abs(delta_cur)))
-    is_sc = bool(max_gap > 1.0e-7)
-    if not is_sc:
+        is_sc = False
         delta_cur = zero_delta
         ev_sc = ev_norm
         mu_cur = mu_norm
         phi_k = np.asarray(ev_norm["phi_k"], dtype=np.complex128)
-
-    # Exact variational grand potential & Helmholtz free energy
-    # DC term: -(1/Nk) sum_k Re Tr[Delta(k)^dag Phi(k)]
-    dc_term = float(np.real(np.mean(np.sum(np.conj(delta_cur) * phi_k, axis=(-2, -1)))))
-    om_sc = float(ev_sc["omega_kin_pair"]) - dc_term
-    if density is not None:
-        f_sc = om_sc + mu_cur * float(ev_sc["density"])
-        cond_e = f_sc - f_norm
+        max_gap = 0.0
+        om_sc = om_norm
+        cond_e = float("nan")
     else:
-        cond_e = om_sc - om_norm
+        # Final evaluation at converged delta_cur
+        if density is not None:
+            mu_cur, ev_sc = _solve_mu_nambu(h_k, delta_cur, float(density), float(kT), mu_cur, use_cpp=use_cpp)
+        else:
+            ev_sc = _evaluate_nambu_bdg_mesh(h_k, delta_cur, mu_cur, float(kT), use_cpp=use_cpp)
 
-    fs_rms, min_e, sym_cls = _classify_bdg_on_fs(ns, delta_cur, ch)
+        phi_k = np.asarray(ev_sc["phi_k"], dtype=np.complex128)
+        max_gap = float(np.max(np.abs(delta_cur)))
+        dc_term = float(np.real(np.mean(np.sum(np.conj(delta_cur) * phi_k, axis=(-2, -1)))))
+        om_sc = float(ev_sc["omega_kin_pair"]) - dc_term
+        if density is not None:
+            f_sc = om_sc + mu_cur * float(ev_sc["density"])
+            cond_e = f_sc - f_norm
+        else:
+            cond_e = om_sc - om_norm
+
+        is_sc = bool(max_gap > 1.0e-7)
+        if is_sc and lam_lin < 1.0 - 1.0e-9 and (cond_e >= -1.0e-9 or max_gap < 1.0e-5):
+            is_sc = False
+        if not is_sc:
+            delta_cur = zero_delta
+            ev_sc = ev_norm
+            mu_cur = mu_norm
+            phi_k = np.asarray(ev_norm["phi_k"], dtype=np.complex128)
+            max_gap = 0.0
+            om_sc = om_norm
+            cond_e = 0.0
+            if lam_lin > 1.0 + 1.0e-7:
+                warnings.append(
+                    f"Normal state is linearly unstable (linearized_eigenvalue={lam_lin:.4f} > 1), "
+                    f"but BdG iteration converged to the normal state (symmetry_seed={symmetry_seed!r} may be orthogonal to the leading instability)."
+                )
+
+    fs_rms, min_e, sym_cls = _classify_bdg_on_fs(ns, delta_cur, ch, evals=np.asarray(ev_sc["evals"], dtype=np.float64))
     return NambuBdGResult(
         wtb=wtb,
         kernel=kernel,
@@ -1528,12 +1624,17 @@ def compute_superconducting_spectroscopy(
     # Gap morphology classification (U-shaped full gap vs V-shaped nodal)
     if not bdg.superconducting or bdg.max_gap <= 1.0e-7:
         morph = "normal_ungapped"
-    elif n0_ratio <= 0.06 and bdg.min_quasiparticle_energy_on_fs >= 0.20 * max(bdg.fs_rms_gap, 1.0e-12):
-        morph = "full_gap_u_shaped"
-    elif bdg.min_quasiparticle_energy_on_fs < 0.15 * max(bdg.fs_rms_gap, 1.0e-12):
-        morph = "nodal_v_shaped"
+    elif bdg.fs_rms_gap <= 1.0e-12:
+        min_qp = float(np.min(np.abs(bdg.evals)))
+        morph = "full_gap_u_shaped" if min_qp >= 0.15 * bdg.max_gap else "nodal_v_shaped"
     else:
-        morph = "anisotropic_nodeless"
+        ratio_min = float(bdg.min_quasiparticle_energy_on_fs) / max(float(bdg.fs_rms_gap), 1.0e-12)
+        if ratio_min >= 0.50 or (n0_ratio <= 0.06 and ratio_min >= 0.20):
+            morph = "full_gap_u_shaped"
+        elif ratio_min < 0.15:
+            morph = "nodal_v_shaped"
+        else:
+            morph = "anisotropic_nodeless"
 
     sum_rule = float(np.trapezoid(dos_tot, omegas)) if hasattr(np, "trapezoid") else float(np.trapz(dos_tot, omegas))
 
@@ -1699,6 +1800,7 @@ def _compute_nambu_spin_response_mesh_py(
     orbit_offsets: Sequence[int],
     orbit_targets: Sequence[int],
     orbit_conj: Sequence[int],
+    anomalous_sign: float = 1.0,
 ) -> Dict[str, np.ndarray]:
     n1, n2, nb = evals.shape
     nq = n1 * n2
@@ -1733,7 +1835,7 @@ def _compute_nambu_spin_response_mesh_py(
         # A[k1,k2,P,al,be] = uf_c[k,P,al] * vs_kt[k,P,be]
         a_t = uf_c[:, :, :, :, None] * vs_kt[:, :, :, None, :]
         cb_t = vs_c[:, :, :, :, None] * uf_kt[:, :, :, None, :]
-        r_t = a_t - cb_t
+        r_t = a_t - float(anomalous_sign) * cb_t
 
         def _contract(w_arr: np.ndarray) -> np.ndarray:
             sw = np.sqrt(np.maximum(w_arr, 0.0))[:, :, None, :, :]
@@ -1790,6 +1892,7 @@ def nambu_spin_susceptibility_and_slope(
     reduce_symmetry: bool = True,
     also_compute_wide_eta: bool = False,
     use_cpp: bool = True,
+    anomalous_sign: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Evaluates the multi-orbital spin-singlet Nambu Gor'kov bare spin bubble `X0^SC(q)` and
@@ -1814,7 +1917,7 @@ def nambu_spin_susceptibility_and_slope(
 
     rep_q, orb_off, orb_tgt, orb_cj = _build_nambu_q_orbit_tables(ns, bdg.delta_k, reduce_symmetry)
     need_x0 = bool(compute_x0 or (kernel is not None))
-    cpp_mod = _try_load_nambu_cpp() if bool(use_cpp) else None
+    cpp_mod = _try_load_nambu_cpp() if (bool(use_cpp) and float(anomalous_sign) == 1.0) else None
     if cpp_mod is not None:
         raw = cpp_mod.compute_nambu_spin_response_mesh_cpp(
             evals=np.ascontiguousarray(bdg.evals, dtype=np.float64),
@@ -1838,7 +1941,7 @@ def nambu_spin_susceptibility_and_slope(
         res_d = _compute_nambu_spin_response_mesh_py(
             bdg.evals, bdg.u_mat, bdg.v_mat, pb, float(bdg.kT), eta_use,
             (ktype == "gaussian"), need_x0, bool(compute_y0), bool(also_compute_wide_eta and compute_y0),
-            rep_q, orb_off, orb_tgt, orb_cj,
+            rep_q, orb_off, orb_tgt, orb_cj, anomalous_sign=float(anomalous_sign),
         )
 
     res_d["eta"] = eta_use
@@ -2129,12 +2232,29 @@ def compute_nambu_dynamic_spin_susceptibility(
     )
 
 
+def _resolve_energy_unit_eV(energy_unit: str | None, energy_unit_eV: float | None) -> float:
+    if energy_unit_eV is not None:
+        unit = float(energy_unit_eV)
+        if unit <= 0.0:
+            raise ValueError("energy_unit_eV must be positive.")
+        return unit
+    if energy_unit is None:
+        return 1.0
+    u_str = str(energy_unit).strip()
+    if u_str in ("", "t", "dimensionless"):
+        return 1.0
+    try:
+        return float(energy_to_mev(1.0, u_str)) * 1.0e-3
+    except Exception:
+        return 1.0
+
+
 def superconducting_nmr_observables(
     bdg: NambuBdGResult,
     nuclei: Sequence[NuclearSite],
     *,
     kernel: InteractionKernel | None = None,
-    energy_unit_eV: float = 1.0,
+    energy_unit_eV: float | None = None,
     g_factor: float = 2.0,
     field_direction: Sequence[float] = (0.0, 0.0, 1.0),
     eta: float | None = None,
@@ -2149,9 +2269,7 @@ def superconducting_nmr_observables(
     spin-lattice relaxation rate `1 / (T_1 T)` & `1 / T_1` (Hebel-Slichter vs sign-reversing
     coherence-factor diagnostic) across arbitrary `NuclearSite` hyperfine form factors.
     """
-    unit = float(energy_unit_eV)
-    if unit <= 0.0:
-        raise ValueError("energy_unit_eV must be positive.")
+    unit = _resolve_energy_unit_eV(bdg.energy_unit, energy_unit_eV)
     g = float(g_factor)
     n1, n2 = bdg.nk
     nq = n1 * n2
@@ -2172,7 +2290,9 @@ def superconducting_nmr_observables(
     pb: PairBasis = sc_resp["pairs"]
     dens = np.asarray(pb.density_indices(), dtype=np.int64)
 
+    warnings: List[str] = []
     norm_resp: Dict[str, Any] | None = None
+    norm_stoner_unstable = False
     if compare_normal_state:
         bdg_norm = run_nambu_bdg(
             bdg.wtb,
@@ -2199,7 +2319,12 @@ def superconducting_nmr_observables(
                 use_cpp=use_cpp,
             )
         except FluctuationPairingRefusal:
-            # Normal state can be Stoner-unstable even when SC gap stabilizes alpha_S^SC < 1
+            # Normal state is Stoner-unstable at this T: RPA normal-state reference is undefined
+            norm_stoner_unstable = True
+            warnings.append(
+                "Normal state at the same temperature is Stoner-unstable (alpha_S >= 1): "
+                "normal-state RPA reference and inv_T1_ratio_vs_normal_same_T are undefined (NaN)."
+            )
             norm_resp = nambu_spin_susceptibility_and_slope(
                 bdg_norm,
                 kernel=None,
@@ -2240,7 +2365,6 @@ def superconducting_nmr_observables(
         pi_mat[np.arange(m), perm] = 1.0
         projectors = {"even": 0.5 * (np.eye(m) + pi_mat), "odd": 0.5 * (np.eye(m) - pi_mat)}
 
-    warnings: List[str] = []
     if bdg.superconducting and bdg.max_gap > 0.0 and eta_use > 0.5 * bdg.max_gap:
         warnings.append(
             f"eta = {eta_use:.4g} > 0.5 * max_gap = {0.5 * bdg.max_gap:.4g}: coherence peak and gap edge are smeared by mesh broadening."
@@ -2287,15 +2411,21 @@ def superconducting_nmr_observables(
         if y_wide is not None:
             entry["broadening_sensitivity_rel"] = abs(rate(y_wide) - inv_t1t) / max(abs(inv_t1t), 1.0e-300)
         if y_n_rpa is not None and y_n_bare is not None and chi_n_q0 is not None and chi0_n_q0 is not None:
-            inv_t1t_n = rate(y_n_rpa)
             inv_t1t_n_bare = rate(y_n_bare)
-            k_spin_n = float(b_dir @ shift(chi_n_q0) @ b_dir)
             k_spin_n_bare = float(b_dir @ shift(chi0_n_q0) @ b_dir)
-            entry["inv_T1T_normal_same_T_s_inv_K_inv"] = inv_t1t_n
-            entry["inv_T1_normal_same_T_s_inv"] = inv_t1t_n * temperature_K
-            entry["inv_T1_ratio_vs_normal_same_T"] = inv_t1t / inv_t1t_n if inv_t1t_n > 0.0 else float("nan")
+            if norm_stoner_unstable:
+                entry["inv_T1T_normal_same_T_s_inv_K_inv"] = float("nan")
+                entry["inv_T1_normal_same_T_s_inv"] = float("nan")
+                entry["inv_T1_ratio_vs_normal_same_T"] = float("nan")
+                entry["yosida_knight_ratio"] = float("nan")
+            else:
+                inv_t1t_n = rate(y_n_rpa)
+                k_spin_n = float(b_dir @ shift(chi_n_q0) @ b_dir)
+                entry["inv_T1T_normal_same_T_s_inv_K_inv"] = inv_t1t_n
+                entry["inv_T1_normal_same_T_s_inv"] = inv_t1t_n * temperature_K
+                entry["inv_T1_ratio_vs_normal_same_T"] = inv_t1t / inv_t1t_n if inv_t1t_n > 0.0 else float("nan")
+                entry["yosida_knight_ratio"] = k_spin / k_spin_n if abs(k_spin_n) > 1.0e-30 else float("nan")
             entry["coherence_enhancement_bare"] = inv_t1t_bare / inv_t1t_n_bare if inv_t1t_n_bare > 0.0 else float("nan")
-            entry["yosida_knight_ratio"] = k_spin / k_spin_n if abs(k_spin_n) > 1.0e-30 else float("nan")
             entry["yosida_knight_ratio_bare"] = k_spin_bare / k_spin_n_bare if abs(k_spin_n_bare) > 1.0e-30 else float("nan")
         if projectors:
             parts = {name: rate(y_rpa, p_m, p_m) for name, p_m in projectors.items()}
@@ -2340,7 +2470,7 @@ def scan_superconducting_temperature_evolution(
     pair_cutoff_energy: float | None = None,
     nmr_kernel: InteractionKernel | None = None,
     energy_unit: str = "eV",
-    energy_unit_eV: float = 1.0,
+    energy_unit_eV: float | None = None,
     eta_nmr: float | None = None,
     kernel_type_nmr: str = "gaussian",
     seed: int = 0,
@@ -2355,6 +2485,7 @@ def scan_superconducting_temperature_evolution(
     kts = sorted([float(x) for x in kT_values], reverse=True)
     if not kts:
         raise ValueError("kT_values must be non-empty.")
+    unit_ev = _resolve_energy_unit_eV(energy_unit, energy_unit_eV)
 
     v_scale = float(vertex_scale)
     if calibrate_to_kT_inst is not None:
@@ -2387,7 +2518,7 @@ def scan_superconducting_temperature_evolution(
             mu=mu,
             channel=channel,
             pairing_source=pairing_source,
-            initial_delta=(prev_bdg if (prev_bdg is not None and prev_bdg.superconducting) else None),
+            initial_delta=(prev_bdg if (prev_bdg is not None and prev_bdg.superconducting and prev_bdg.converged) else None),
             vertex_scale=v_scale,
             pair_cutoff_energy=pair_cutoff_energy,
             energy_unit=energy_unit,
@@ -2396,10 +2527,11 @@ def scan_superconducting_temperature_evolution(
         )
         if eta_fixed is None:
             eta_fixed = default_superconducting_nmr_broadening(bdg)
-        prev_bdg = bdg
+        if bdg.superconducting and bdg.converged:
+            prev_bdg = bdg
         pt: Dict[str, Any] = {
             "kT": kt,
-            "temperature_K": kt * float(energy_unit_eV) / _K_B_EV_PER_K,
+            "temperature_K": kt * unit_ev / _K_B_EV_PER_K,
             "superconducting": bool(bdg.superconducting),
             "converged": bool(bdg.converged),
             "max_gap": float(bdg.max_gap),
@@ -2414,7 +2546,7 @@ def scan_superconducting_temperature_evolution(
                 bdg,
                 nuclei,
                 kernel=nmr_kernel,
-                energy_unit_eV=energy_unit_eV,
+                energy_unit_eV=unit_ev,
                 eta=eta_fixed,
                 kernel_type=kernel_type_nmr,
                 check_broadening=False,
@@ -2465,8 +2597,10 @@ class SuperfluidStiffnessResult:
     superfluid_weight_ds_tensor: np.ndarray  # (2, 2) D_s^{ab} = 4 J_s^{ab} (parabolic limit n / m^*)
     diamagnetic_tensor: np.ndarray  # (2, 2)
     paramagnetic_tensor: np.ndarray  # (2, 2)
-    phase_stiffness_isotropic: float  # sqrt(max(0, J_xx) * max(0, J_yy))
+    phase_stiffness_isotropic: float  # sqrt(max(0, det(J_s)))
     bkt_upper_bound_kT: float  # (pi / 2) * J_s^{iso}
+    energy_unit: str = "eV"
+    warnings: List[str] = field(default_factory=list)
     tc_claim_refused: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
@@ -2480,6 +2614,8 @@ class SuperfluidStiffnessResult:
             "paramagnetic_tensor": self.paramagnetic_tensor.tolist(),
             "phase_stiffness_isotropic": float(self.phase_stiffness_isotropic),
             "bkt_upper_bound_kT": float(self.bkt_upper_bound_kT),
+            "energy_unit": str(self.energy_unit),
+            "warnings": list(self.warnings),
             "tc_claim_refused": bool(self.tc_claim_refused),
         }
 
@@ -2544,64 +2680,138 @@ def _bloch_derivatives_2d(
     return vx, vy, txx, tyy, txy
 
 
-def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResult:
-    """
-    Computes the exact multi-orbital Peierls 2D superfluid phase stiffness tensor `J_s^{ab}(T)`
-    (including both conventional intraband and interband/quantum-geometric contributions) via
-    exact second-order Daleckii-Krein perturbation theory of the BdG grand potential:
-
-        J_s^{ab}(T) = (1 / N_k) sum_k [ sum_n f(E_n) <n| M_{ab}(k) |n>
-                        - sum_{n,m} L(E_n, E_m; kT) Re(<n| J_a(k) |m> <m| J_b(k) |n>) ],
-
-    where `J_a = (1/2) diag(v_a(k), -v_a(-k)^T)` and `M_{ab} = (1/4) diag(t_{ab}(k), -t_{ab}(-k)^T)`.
-    In a 2D parabolic Fermi gas, `J_s(0) = n / (4 m^*)`, `D_s = 4 J_s = n / m^*`, and the
-    Nelson-Kosterlitz BKT condition is `k_B T_BKT = (pi / 2) J_s(T_BKT)`.
-    """
-    n1, n2 = bdg.nk
+def _compute_stiffness_core(
+    h_k: np.ndarray,
+    v_list: Tuple[np.ndarray, np.ndarray],
+    t_mat: Tuple[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray]],
+    u_mat: np.ndarray,
+    v_mat: np.ndarray,
+    ev: np.ndarray,
+    kt: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n1, n2 = int(h_k.shape[0]), int(h_k.shape[1])
     nq = float(n1 * n2)
-    m = int(bdg.h_k.shape[-1])
-    kt = float(bdg.kT)
-
-    vx, vy, txx, tyy, txy = _bloch_derivatives_2d(bdg.wtb, bdg.nk)
-    v_list = (vx, vy)
-    t_mat = ((txx, txy), (txy, tyy))
-
-    # BdG eigenvectors W = [U; V] of shape (n1, n2, 2M, 2M)
-    w_bdg = np.concatenate([bdg.u_mat, bdg.v_mat], axis=2)  # (n1, n2, 2M, 2M)
+    m = int(h_k.shape[-1])
+    w_bdg = np.concatenate([u_mat, v_mat], axis=2)  # (n1, n2, 2M, 2M)
     w_dag = np.conj(np.swapaxes(w_bdg, -1, -2))
-    ev = np.asarray(bdg.evals, dtype=np.float64)  # (n1, n2, 2M)
     f_ev = _fermi(ev / kt)  # (n1, n2, 2M)
     lind = _lindhard(ev[..., :, None], ev[..., None, :], kt)  # (n1, n2, 2M, 2M) >= 0
 
-    # Transform Nambu current operators J_a into BdG eigenbasis: J_eig[a] of shape (n1, n2, 2M, 2M)
-    j_eig: List[np.ndarray] = []
-    for a in range(2):
-        va = v_list[a]
-        va_mk_t = np.swapaxes(_minus_k_2d(va), -1, -2)
-        j_nambu = np.zeros((n1, n2, 2 * m, 2 * m), dtype=np.complex128)
-        j_nambu[..., :m, :m] = 0.5 * va
-        j_nambu[..., m:, m:] = -0.5 * va_mk_t
-        j_eig.append(w_dag @ j_nambu @ w_bdg)
+    def _lift_nambu(op_el: np.ndarray) -> np.ndarray:
+        op_mk_t = np.swapaxes(_minus_k_2d(op_el), -1, -2)
+        out = np.zeros((n1, n2, 2 * m, 2 * m), dtype=np.complex128)
+        out[..., :m, :m] = op_el
+        out[..., m:, m:] = -op_mk_t
+        return out
+
+    def _exp_diag(m_nambu: np.ndarray) -> float:
+        mw = m_nambu @ w_bdg
+        diag_m = np.real(np.sum(np.conj(w_bdg) * mw, axis=2))
+        return float(np.sum(f_ev * diag_m)) / nq
+
+    j_eig: List[np.ndarray] = [w_dag @ _lift_nambu(0.5 * v_list[a]) @ w_bdg for a in range(2)]
 
     dia = np.zeros((2, 2), dtype=np.float64)
     para = np.zeros((2, 2), dtype=np.float64)
     for a in range(2):
         for b in range(a, 2):
-            tab = t_mat[a][b]
-            tab_mk_t = np.swapaxes(_minus_k_2d(tab), -1, -2)
-            m_nambu = np.zeros((n1, n2, 2 * m, 2 * m), dtype=np.complex128)
-            m_nambu[..., :m, :m] = 0.25 * tab
-            m_nambu[..., m:, m:] = -0.25 * tab_mk_t
-            # Diagonal elements <n| M_ab |n> = sum_p conj(W_{p,n}) (M_ab W)_{p,n}
-            mw = m_nambu @ w_bdg
-            diag_m = np.real(np.sum(np.conj(w_bdg) * mw, axis=2))  # (n1, n2, 2M)
-            d_val = float(np.sum(f_ev * diag_m)) / nq
+            d_val = _exp_diag(_lift_nambu(0.25 * t_mat[a][b]))
             p_val = -float(np.sum(lind * np.real(j_eig[a] * np.swapaxes(j_eig[b], -1, -2)))) / nq
             dia[a, b] = dia[b, a] = d_val
             para[a, b] = para[b, a] = p_val
 
     js = dia + para
-    js_iso = math.sqrt(max(0.0, float(js[0, 0])) * max(0.0, float(js[1, 1])))
+
+    # Relax internal orbital U(1) gauge phases (minimal quantum metric / Schur complement):
+    # guarantees exact invariance under unit-cell choice and intra-cell orbital positions.
+    if m > 1:
+        eye_m = np.eye(m, dtype=np.float64)
+        j_orb_eig: List[np.ndarray] = []
+        for p in range(m):
+            diff_p = (eye_m[:, p][:, None] - eye_m[:, p][None, :])[None, None, :, :]
+            v_p = -1.0j * diff_p * h_k
+            j_orb_eig.append(w_dag @ _lift_nambu(v_p) @ w_bdg)
+
+        c_mat = np.zeros((2, m), dtype=np.float64)
+        for a in range(2):
+            for p in range(m):
+                diff_p = (eye_m[:, p][:, None] - eye_m[:, p][None, :])[None, None, :, :]
+                m_ap = -0.5j * diff_p * v_list[a]
+                d_ap = _exp_diag(_lift_nambu(m_ap))
+                p_ap = -float(np.sum(lind * np.real(j_eig[a] * np.swapaxes(j_orb_eig[p], -1, -2)))) / nq
+                c_mat[a, p] = d_ap + p_ap
+
+        if float(np.max(np.abs(c_mat))) > 1.0e-12:
+            k_mat = np.zeros((m, m), dtype=np.float64)
+            for p in range(m):
+                diff_p = (eye_m[:, p][:, None] - eye_m[:, p][None, :])[None, None, :, :]
+                for q in range(p, m):
+                    diff_q = (eye_m[:, q][:, None] - eye_m[:, q][None, :])[None, None, :, :]
+                    m_pq = -(diff_p * diff_q) * h_k
+                    d_pq = _exp_diag(_lift_nambu(m_pq))
+                    p_pq = -float(np.sum(lind * np.real(j_orb_eig[p] * np.swapaxes(j_orb_eig[q], -1, -2)))) / nq
+                    k_mat[p, q] = k_mat[q, p] = d_pq + p_pq
+            evals_k, evecs_k = np.linalg.eigh(k_mat)
+            k_scale = max(float(np.max(np.abs(evals_k))), 1.0e-12)
+            inv_k = np.where(evals_k > 1.0e-9 * k_scale, 1.0 / np.where(evals_k > 1.0e-9 * k_scale, evals_k, 1.0), 0.0)
+            k_pinv = (evecs_k * inv_k[None, :]) @ evecs_k.T
+            relax = c_mat @ k_pinv @ c_mat.T
+            js = js - relax
+            para = para - relax
+
+    return js, dia, para
+
+
+def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResult:
+    """
+    Computes the exact multi-orbital Peierls 2D superfluid phase stiffness tensor `J_s^{ab}(T)`
+    (including both conventional intraband, interband/quantum-geometric, and internal orbital-phase
+    relaxation contributions) via exact second-order Daleckii-Krein perturbation theory:
+
+        J_s^{ab}(T) = (1 / N_k) sum_k [ sum_n f(E_n) <n| M_{ab}(k) |n>
+                        - sum_{n,m} L(E_n, E_m; kT) Re(<n| J_a(k) |m> <m| J_b(k) |n>) ] - (C K^+ C^T)_{ab},
+
+    where `J_a = (1/2) diag(v_a(k), -v_a(-k)^T)` and `M_{ab} = (1/4) diag(t_{ab}(k), -t_{ab}(-k)^T)`.
+    The isotropic stiffness is `J_s^{iso} = sqrt(max(0, det J_s))` (invariant under unimodular lattice
+    basis changes), and the Nelson-Kosterlitz BKT condition is `k_B T_BKT = (pi / 2) J_s^{iso}(T_BKT)`.
+    """
+    n1, n2 = bdg.nk
+    kt = float(bdg.kT)
+    vx, vy, txx, tyy, txy = _bloch_derivatives_2d(bdg.wtb, bdg.nk)
+    v_list = (vx, vy)
+    t_mat = ((txx, txy), (txy, tyy))
+    ev = np.asarray(bdg.evals, dtype=np.float64)
+
+    js, dia, para = _compute_stiffness_core(bdg.h_k, v_list, t_mat, bdg.u_mat, bdg.v_mat, ev, kt)
+    det_js = float(js[0, 0] * js[1, 1] - js[0, 1] * js[1, 0])
+    js_iso = math.sqrt(max(0.0, det_js))
+
+    warnings: List[str] = []
+    if bdg.superconducting:
+        if det_js <= 0.0:
+            warnings.append(
+                f"Superconducting state has non-positive stiffness determinant det(J_s)={det_js:.4g} on nk={bdg.nk}; "
+                "k-mesh may be under-resolved relative to Delta / v_F."
+            )
+        elif n1 >= 4 and n2 >= 4 and n1 % 2 == 0 and n2 % 2 == 0:
+            js_half, _, _ = _compute_stiffness_core(
+                bdg.h_k[::2, ::2],
+                (vx[::2, ::2], vy[::2, ::2]),
+                ((txx[::2, ::2], txy[::2, ::2]), (txy[::2, ::2], tyy[::2, ::2])),
+                bdg.u_mat[::2, ::2],
+                bdg.v_mat[::2, ::2],
+                ev[::2, ::2],
+                kt,
+            )
+            det_half = float(js_half[0, 0] * js_half[1, 1] - js_half[0, 1] * js_half[1, 0])
+            js_iso_half = math.sqrt(max(0.0, det_half))
+            rel_diff = abs(js_iso - js_iso_half) / max(abs(js_iso), abs(js_iso_half), 1.0e-12)
+            if rel_diff > 0.05:
+                warnings.append(
+                    f"Superfluid stiffness may be under-resolved on nk={bdg.nk}: "
+                    f"full-mesh J_s={js_iso:.4g} vs half-mesh J_s={js_iso_half:.4g} (rel_diff={rel_diff:.1%}); refine nk."
+                )
+
     return SuperfluidStiffnessResult(
         kT=kt,
         nk=bdg.nk,
@@ -2612,6 +2822,8 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
         paramagnetic_tensor=para,
         phase_stiffness_isotropic=js_iso,
         bkt_upper_bound_kT=0.5 * math.pi * js_iso,
+        energy_unit=str(bdg.energy_unit),
+        warnings=warnings,
         tc_claim_refused=True,
     )
 
@@ -2676,7 +2888,7 @@ def compute_pearl_and_london_lengths(
         e_unit = str(bdg_or_stiffness.energy_unit) if energy_unit is None else str(energy_unit)
     elif isinstance(bdg_or_stiffness, SuperfluidStiffnessResult):
         st = bdg_or_stiffness
-        e_unit = "eV" if energy_unit is None else str(energy_unit)
+        e_unit = str(st.energy_unit) if energy_unit is None else str(energy_unit)
     else:
         raise TypeError(
             "bdg_or_stiffness must be a NambuBdGResult or SuperfluidStiffnessResult."
@@ -2770,10 +2982,11 @@ def estimate_bkt_temperature(
         st_i = compute_superfluid_stiffness(bdg_i)
         return bdg_i, st_i
 
+    warnings: List[str] = []
     for r in ratios:
         kt_i = float(kt_ref * r)
         bdg_i, st_i = _eval_at(kt_i, prev_delta)
-        if bdg_i.superconducting:
+        if bdg_i.superconducting and bdg_i.converged:
             prev_delta = bdg_i.delta_k
         g_val = 0.5 * math.pi * st_i.phase_stiffness_isotropic - kt_i
         pts.append(
@@ -2790,7 +3003,7 @@ def estimate_bkt_temperature(
         )
 
     pts.sort(key=lambda p: p["kT"])
-    kT_bkt = 0.0
+    kT_bkt = float("nan")
     bracket: Tuple[Dict[str, Any], Dict[str, Any]] | None = None
     for i in range(len(pts) - 1):
         if pts[i]["g_bkt"] >= 0.0 and pts[i + 1]["g_bkt"] <= 0.0:
@@ -2809,7 +3022,7 @@ def estimate_bkt_temperature(
             else:
                 mid_t = 0.5 * (lo_t + hi_t)
             bdg_m, st_m = _eval_at(mid_t, seed_ref)
-            if bdg_m.superconducting:
+            if bdg_m.superconducting and bdg_m.converged:
                 seed_ref = bdg_m.delta_k
             mid_g = 0.5 * math.pi * st_m.phase_stiffness_isotropic - mid_t
             if mid_g >= 0.0:
@@ -2823,15 +3036,25 @@ def estimate_bkt_temperature(
     elif pts and pts[0]["g_bkt"] < 0.0:
         # Very low-density / phase-fluctuation-dominated regime: extrapolate below lowest grid point
         kT_bkt = min(pts[0]["kT"], 0.5 * math.pi * pts[0]["phase_stiffness_iso"])
+        warnings.append(
+            "Nelson-Kosterlitz crossing lies below the lowest scanned temperature; kT_bkt is extrapolated."
+        )
+    else:
+        warnings.append(
+            "No Nelson-Kosterlitz crossing ((pi/2) J_s(T) = k_B T) found in the scanned temperature range; "
+            "(pi/2) J_s remained above k_B T up to the highest scanned temperature."
+        )
 
-    ratio_bkt = kT_bkt / kt_ref
+    ratio_bkt = (kT_bkt / kt_ref) if math.isfinite(kT_bkt) else float("nan")
+    suppression = max(0.0, 1.0 - ratio_bkt) if math.isfinite(ratio_bkt) else float("nan")
     return {
         "kT_bkt": float(kT_bkt),
         "kT_inst": float(kt_ref),
         "bkt_to_mean_field_ratio": float(ratio_bkt),
-        "phase_fluctuation_suppression": float(max(0.0, 1.0 - ratio_bkt)),
+        "phase_fluctuation_suppression": float(suppression),
         "zero_t_stiffness_extrapolated": float(pts[0]["phase_stiffness_iso"]) if pts else 0.0,
         "points": pts,
+        "warnings": warnings,
         "tc_claim_refused": True,
     }
 
@@ -2857,7 +3080,35 @@ def compute_superconducting_electronic_raman(
     m = int(bdg.h_k.shape[-1])
     kt = float(bdg.kT)
 
-    _vx, _vy, txx, tyy, txy = _bloch_derivatives_2d(bdg.wtb, bdg.nk)
+    _vx, _vy, t11, t22, t12 = _bloch_derivatives_2d(bdg.wtb, bdg.nk)
+    # Transform second derivatives from fractional crystal momentum to Cartesian k
+    # using the lattice metric invariant under the detected 2D point group.
+    a_lat = np.eye(2, dtype=np.float64)
+    try:
+        ns_pg = normal_state(bdg.wtb, nk=(min(n1, 16), min(n2, 16)), kT=kt, mu=bdg.mu_normal, energy_unit=bdg.energy_unit)
+        ops_pg = detect_point_group(ns_pg)
+        if ops_pg:
+            g_rec = np.mean([g.T @ g for g in ops_pg], axis=0).astype(np.float64)
+            g_real = np.linalg.inv(g_rec)
+            g_real = g_real / math.sqrt(max(float(np.linalg.det(g_real)), 1.0e-30))
+            a_lat = np.linalg.cholesky(g_real)
+    except Exception:
+        a_lat = np.eye(2, dtype=np.float64)
+    txx = (
+        (a_lat[0, 0] ** 2) * t11
+        + 2.0 * a_lat[0, 0] * a_lat[1, 0] * t12
+        + (a_lat[1, 0] ** 2) * t22
+    )
+    tyy = (
+        (a_lat[0, 1] ** 2) * t11
+        + 2.0 * a_lat[0, 1] * a_lat[1, 1] * t12
+        + (a_lat[1, 1] ** 2) * t22
+    )
+    txy = (
+        a_lat[0, 0] * a_lat[0, 1] * t11
+        + (a_lat[0, 0] * a_lat[1, 1] + a_lat[1, 0] * a_lat[0, 1]) * t12
+        + a_lat[1, 0] * a_lat[1, 1] * t22
+    )
     built_in: Dict[str, np.ndarray] = {
         "A1g": 0.5 * (txx + tyy),
         "B1g": 0.5 * (txx - tyy),

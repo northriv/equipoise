@@ -116,11 +116,11 @@ class TestUnitaryFrames(unittest.TestCase):
             self.assertLess(diff_sv, 1.0e-12, msg=f"Givens statevector mismatch on {fr.name}")
 
         # Verify direct invariant quadratic number-sector penalty matches full Majorana transformation to ~1e-13!
-        c_pen0, h_pen0 = fm.sector_penalized_pauli_table()
         lam_fm = max(
             10.0,
             6.0 * (abs(fm.t) + abs(fm.t_perp) + abs(fm.t_prime) + abs(fm.U) + abs(fm.V) + 1.0),
         )
+        c_pen0, h_pen0 = fm.sector_penalized_pauli_table(penalty_scale=lam_fm)
         c_pe_full, h_pe_full = g_rhf.transform_pauli_table(h_pen0, const_shift=c_pen0)
         c_ph_eff, h_ph_eff = g_rhf.transform_pauli_table(h_hub, const_shift=c0_h)
         c_pe_fast, h_pe_fast = _add_invariant_number_penalty_pauli(

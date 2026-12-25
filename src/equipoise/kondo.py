@@ -216,13 +216,15 @@ def build_kondo_hybrid_bond_cosets(n_cells: int) -> Tuple[Tuple[TwoQubitClifford
 
 
 def _comb_states(n_bits: int, k_ones: int) -> Tuple[np.ndarray, Dict[int, int]]:
+    if n_bits > 62:
+        raise ValueError(f"n_bits={n_bits} exceeds 62-bit occupation bitmask limit.")
     if k_ones < 0 or k_ones > n_bits:
-        return np.zeros(0, dtype=np.int32), {}
+        return np.zeros(0, dtype=np.int64), {}
     if k_ones == 0:
-        return np.array([0], dtype=np.int32), {0: 0}
+        return np.array([0], dtype=np.int64), {0: 0}
     states = [sum(1 << b for b in comb) for comb in combinations(range(n_bits), k_ones)]
     states.sort()
-    arr = np.asarray(states, dtype=np.int32)
+    arr = np.asarray(states, dtype=np.int64)
     idx_map = {int(s): idx for idx, s in enumerate(states)}
     return arr, idx_map
 
@@ -334,9 +336,11 @@ def _reorth_real_lanczos_lowest(
     max_iter: int = 160,
     tol: float = 1e-11,
     seed: int = 42,
-) -> Tuple[np.ndarray, np.ndarray, int]:
+    return_diagnostics: bool = False,
+) -> Tuple[Any, ...]:
     """
-    Real-symmetric full-reorthogonalized Lanczos eigensolver returning `(evals, evecs, iters)`.
+    Real-symmetric thick-restart full-reorthogonalized Lanczos eigensolver returning
+    `(evals, evecs, iters)` (or `(evals, evecs, iters, var0, converged)` when `return_diagnostics=True`).
     Switches to exact dense `np.linalg.eigh` automatically when `dim <= 512`.
     """
     k_req = min(max(1, int(num_eigs)), dim)
@@ -347,87 +351,127 @@ def _reorth_real_lanczos_lowest(
         h_mat = np.column_stack([matvec_fn(eye[:, c]) for c in range(dim)])
         h_mat = 0.5 * (h_mat + h_mat.T)
         ev, ec = np.linalg.eigh(h_mat)
+        if return_diagnostics:
+            return ev[:k_req].copy(), ec[:, :k_req].T.copy(), dim, 0.0, True
         return ev[:k_req].copy(), ec[:, :k_req].T.copy(), dim
 
     rng = np.random.default_rng(seed)
-    m_steps = min(max(int(max_iter), 24), dim)
-    V = np.zeros((m_steps, dim), dtype=np.float64)
-    alphas = np.zeros(m_steps, dtype=np.float64)
-    betas = np.zeros(m_steps, dtype=np.float64)
+    max_matvecs = max(2000, int(max_iter) * 12)
+    m_chunk = min(max(60, min(int(max_iter), 120), k_req + 12), dim)
+    k_keep = min(max(k_req + 8, 12), max(k_req + 1, m_chunk // 3))
+    V = np.zeros((m_chunk, dim), dtype=np.float64)
+    T = np.zeros((m_chunk, m_chunk), dtype=np.float64)
 
     v0 = rng.normal(size=dim)
     v0 /= float(np.linalg.norm(v0))
     V[0] = v0
     prev_e0 = float("inf")
     prev_e1 = float("inf")
-    k_used = m_steps
+    j_start = 0
+    total_mv = 0
+    converged_flag = False
+    k_used = m_chunk
 
-    for j in range(m_steps):
-        w = matvec_fn(V[j])
-        if j > 0:
-            w -= betas[j - 1] * V[j - 1]
-        aj = float(np.dot(V[j], w))
-        alphas[j] = aj
-        w -= aj * V[j]
-        if j > 0:
-            ov = V[: j + 1] @ w
-            w -= ov @ V[: j + 1]
+    while total_mv < max_matvecs:
+        k_used = m_chunk
+        last_bj = 0.0
+        for j in range(j_start, m_chunk):
+            w = matvec_fn(V[j])
+            total_mv += 1
+            ov1 = V[: j + 1] @ w
+            w -= ov1 @ V[: j + 1]
             ov2 = V[: j + 1] @ w
             w -= ov2 @ V[: j + 1]
-        bj = float(np.linalg.norm(w))
+            ov_tot = ov1 + ov2
+            T[: j + 1, j] = ov_tot
+            T[j, : j + 1] = ov_tot
+            bj = float(np.linalg.norm(w))
+            last_bj = bj
 
-        if bj < 1e-12:
-            if j + 1 < k_req and j + 1 < m_steps:
-                # Invariant subspace reached before k_req states: restart with orthogonal random vector
-                v_new = rng.normal(size=dim)
-                v_new -= (V[: j + 1] @ v_new) @ V[: j + 1]
-                v_new -= (V[: j + 1] @ v_new) @ V[: j + 1]
-                n_new = float(np.linalg.norm(v_new))
-                if n_new > 1e-12:
-                    betas[j] = 0.0
-                    V[j + 1] = v_new / n_new
-                    continue
-            k_used = j + 1
+            if bj < 1e-12:
+                if j + 1 < k_req and j + 1 < m_chunk:
+                    v_new = rng.normal(size=dim)
+                    v_new -= (V[: j + 1] @ v_new) @ V[: j + 1]
+                    v_new -= (V[: j + 1] @ v_new) @ V[: j + 1]
+                    n_new = float(np.linalg.norm(v_new))
+                    if n_new > 1e-12:
+                        V[j + 1] = v_new / n_new
+                        continue
+                k_used = j + 1
+                converged_flag = True
+                break
+
+            if (j >= max(16, j_start + 5, k_req + 4) and ((j - j_start) % 5 == 0)) or j == m_chunk - 1 or total_mv >= max_matvecs:
+                t_sub = 0.5 * (T[: j + 1, : j + 1] + T[: j + 1, : j + 1].T)
+                te, tv = np.linalg.eigh(t_sub)
+                cur_e0 = float(te[0])
+                cur_e1 = float(te[1]) if (k_req >= 2 and len(te) >= 2) else cur_e0
+                res0 = bj * abs(float(tv[j, 0]))
+                res1 = bj * abs(float(tv[j, 1])) if (k_req >= 2 and len(te) >= 2) else 0.0
+                if (
+                    max(res0, res1) < tol
+                    and abs(cur_e0 - prev_e0) < max(tol, 1e-11)
+                    and abs(cur_e1 - prev_e1) < max(tol, 1e-11)
+                ):
+                    k_used = j + 1
+                    converged_flag = True
+                    break
+                prev_e0 = cur_e0
+                prev_e1 = cur_e1
+                if total_mv >= max_matvecs:
+                    k_used = j + 1
+                    break
+
+            if j + 1 < m_chunk:
+                T[j, j + 1] = bj
+                T[j + 1, j] = bj
+                V[j + 1] = w / bj
+
+        if converged_flag or total_mv >= max_matvecs or last_bj < 1e-12 or m_chunk >= dim:
+            if m_chunk >= dim or last_bj < 1e-12:
+                converged_flag = True
             break
 
-        if (j >= max(16, k_req + 4) and (j % 5 == 0)) or j == m_steps - 1:
-            t_mat = np.diag(alphas[: j + 1])
-            if j > 0:
-                ib = np.arange(j)
-                t_mat[ib, ib + 1] = betas[:j]
-                t_mat[ib + 1, ib] = betas[:j]
-            te, tv = np.linalg.eigh(t_mat)
-            cur_e0 = float(te[0])
-            cur_e1 = float(te[1]) if (k_req >= 2 and len(te) >= 2) else cur_e0
-            res0 = bj * abs(float(tv[j, 0]))
-            res1 = bj * abs(float(tv[j, 1])) if (k_req >= 2 and len(te) >= 2) else 0.0
-            if (
-                max(res0, res1) < tol
-                and abs(cur_e0 - prev_e0) < tol
-                and abs(cur_e1 - prev_e1) < tol
-            ) or j == m_steps - 1:
-                k_used = j + 1
-                break
-            prev_e0 = cur_e0
-            prev_e1 = cur_e1
+        t_sub = 0.5 * (T[:m_chunk, :m_chunk] + T[:m_chunk, :m_chunk].T)
+        te, tv = np.linalg.eigh(t_sub)
+        kk = min(k_keep, m_chunk - 2)
+        V_keep = tv[:, :kk].T @ V[:m_chunk]
+        for r in range(kk):
+            for p in range(r):
+                V_keep[r] -= float(np.dot(V_keep[p], V_keep[r])) * V_keep[p]
+            V_keep[r] /= float(np.linalg.norm(V_keep[r]))
+        V[:kk] = V_keep
+        v_next = w / last_bj
+        v_next -= (V[:kk] @ v_next) @ V[:kk]
+        n_vn = float(np.linalg.norm(v_next))
+        if n_vn < 1e-12:
+            k_used = kk
+            converged_flag = True
+            break
+        V[kk] = v_next / n_vn
+        T.fill(0.0)
+        for r in range(kk):
+            T[r, r] = float(te[r])
+        j_start = kk
 
-        if j + 1 < m_steps:
-            betas[j] = bj
-            V[j + 1] = w / bj
-
-    t_mat = np.diag(alphas[:k_used])
-    if k_used > 1:
-        ib = np.arange(k_used - 1)
-        t_mat[ib, ib + 1] = betas[: k_used - 1]
-        t_mat[ib + 1, ib] = betas[: k_used - 1]
-    te, tv = np.linalg.eigh(t_mat)
+    t_sub = 0.5 * (T[:k_used, :k_used] + T[:k_used, :k_used].T)
+    te, tv = np.linalg.eigh(t_sub)
     k_out = min(k_req, k_used)
     evecs = (tv[:, :k_out].T @ V[:k_used]).copy()
     for r in range(k_out):
         nrm = float(np.linalg.norm(evecs[r]))
         if nrm > 0.0:
             evecs[r] /= nrm
-    return te[:k_out].copy(), evecs, k_used
+    evals_out = te[:k_out].copy()
+    h_psi0 = matvec_fn(evecs[0])
+    e0_exact = float(np.dot(evecs[0], h_psi0))
+    evals_out[0] = e0_exact
+    r0 = h_psi0 - e0_exact * evecs[0]
+    var0 = max(0.0, float(np.dot(r0, r0)))
+    conv_final = bool(converged_flag and var0 <= max(1e-10, 1e-8 * max(1.0, e0_exact * e0_exact)))
+    if return_diagnostics:
+        return evals_out, evecs, total_mv, var0, conv_final
+    return evals_out, evecs, total_mv
 
 
 def _lanczos_poles_real(
@@ -902,17 +946,18 @@ class KondoLatticeChain:
 
             return out
 
-        evals, evecs, iters = _reorth_real_lanczos_lowest(
+        evals, evecs, iters, var0, conv0 = _reorth_real_lanczos_lowest(
             matvec,
             tot_dim,
             num_eigs=num_eigs,
             max_iter=max_iter,
             tol=tol,
             seed=seed,
+            return_diagnostics=True,
         )
         for b in blocks:
             b["_kondo_couplings"] = kondo_couplings
-        return evals, evecs, blocks, iters
+        return evals, evecs, blocks, iters, var0, conv0
 
     def exact_sector_ed(
         self,
@@ -972,7 +1017,7 @@ class KondoLatticeChain:
             res_cpp["elapsed_s"] = time.perf_counter() - t0
             return self._augment_postprocessed_observables(res_cpp)
 
-        evals, evecs, blocks, iters = self._solve_sector_lanczos_py(
+        evals, evecs, blocks, iters, var_h, conv_ed = self._solve_sector_lanczos_py(
             self.n_elec,
             self.two_sz,
             num_eigs=2 if compute_gap else 1,
@@ -991,7 +1036,7 @@ class KondoLatticeChain:
         if compute_gap and abs(self.hz) < 1e-14 and abs(self.two_sz) + 2 <= max_tsz:
             tsz_next = abs(self.two_sz) + 2
             if self.sector_blocks_spec(self.n_elec, tsz_next):
-                ev_sp, _, _, _ = self._solve_sector_lanczos_py(
+                ev_sp, _, _, _, _, _ = self._solve_sector_lanczos_py(
                     self.n_elec,
                     tsz_next,
                     num_eigs=1,
@@ -1001,20 +1046,29 @@ class KondoLatticeChain:
                 )
                 spin_gap = float(ev_sp[0]) - e0
 
-        # Quasi-particle / Kondo-insulator charge gap when N_c == L (or general 1 <= N_c <= 2L-1)
+        # Quasi-particle / Kondo-insulator charge gap E_0(N+1) + E_0(N-1) - 2 E_0(N) using minimal-|S_z| ground energies
         charge_gap: float | None = None
         if compute_charge_gap and 1 <= self.n_elec <= 2 * L - 1 and abs(self.hz) < 1e-14:
             tsz_pm = 0 if ((L + self.n_elec + 1) % 2 == 0) else 1
+            tsz_0 = 0 if ((L + self.n_elec) % 2 == 0) else 1
             dim_p = sum(b[3] for b in self.sector_blocks_spec(self.n_elec + 1, tsz_pm))
             dim_m = sum(b[3] for b in self.sector_blocks_spec(self.n_elec - 1, tsz_pm))
-            if 0 < dim_p <= self.MAX_SECTOR_ED_DIM and 0 < dim_m <= self.MAX_SECTOR_ED_DIM:
-                ev_p, _, _, _ = self._solve_sector_lanczos_py(
+            dim_0 = sum(b[3] for b in self.sector_blocks_spec(self.n_elec, tsz_0))
+            if 0 < dim_p <= self.MAX_SECTOR_ED_DIM and 0 < dim_m <= self.MAX_SECTOR_ED_DIM and 0 < dim_0 <= self.MAX_SECTOR_ED_DIM:
+                if abs(self.two_sz) == tsz_0:
+                    e0_min_sz = e0
+                else:
+                    ev_0, _, _, _, _, _ = self._solve_sector_lanczos_py(
+                        self.n_elec, tsz_0, num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 23
+                    )
+                    e0_min_sz = float(ev_0[0])
+                ev_p, _, _, _, _, _ = self._solve_sector_lanczos_py(
                     self.n_elec + 1, tsz_pm, num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 31
                 )
-                ev_m, _, _, _ = self._solve_sector_lanczos_py(
+                ev_m, _, _, _, _, _ = self._solve_sector_lanczos_py(
                     self.n_elec - 1, tsz_pm, num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 47
                 )
-                charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0
+                charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0_min_sz
 
         # Evaluate full L x L correlation matrices C_ff, C_cc, C_cf, local densities, n_c(k), and S_EE
         n_c_profile = np.zeros(L, dtype=np.float64)
@@ -1198,7 +1252,8 @@ class KondoLatticeChain:
             "c_cf_matrix": c_cf.tolist(),
             "conduction_one_rdm": one_rdm_c.tolist(),
             "half_cut_entropy": half_cut_entropy,
-            "energy_variance": 0.0,
+            "energy_variance": float(var_h),
+            "converged": bool(conv_ed),
             "backend": "python_numpy_lanczos",
             "elapsed_s": time.perf_counter() - t0,
         }
@@ -1321,17 +1376,12 @@ class KondoLatticeChain:
             if one_rdm.shape == (L, L):
                 nk_c.append(0.5 * float(np.sum(one_rdm * cos_mat)) / float(L))
 
-        # Phase classification grounded strictly in computed observables
+        # Phase classification grounded strictly in state-dependent observables (solver-independent)
         nc = self.n_elec
-        sp_gap = res.get("spin_gap")
-        ch_gap = res.get("charge_gap")
         if abs(self.J_K) < 1e-12 and abs(self.J_H) < 1e-12:
             phase = "decoupled_band_and_free_f_moments"
         elif nc == L:
-            if mean_local_kondo < -0.25 and (
-                abs(mean_local_kondo) >= 1.15 * abs(mean_nn_ff)
-                or (sp_gap is not None and sp_gap > 0.08 * max(1e-6, abs(self.t)))
-            ):
+            if mean_local_kondo < -0.25 and abs(mean_local_kondo) >= 1.15 * abs(mean_nn_ff):
                 phase = "kondo_insulator"
             elif mean_nn_ff < -0.20:
                 phase = "rkky_antiferromagnetic_correlated_regime"
@@ -1340,15 +1390,20 @@ class KondoLatticeChain:
         else:
             # Doped Kondo lattice (N_c != L): check Tsunetsugu-Sigrist-Ueda ferromagnetism!
             n_unpaired = abs(L - nc)
+            s_min = 0.5 if ((L + nc) % 2 == 1) else 0.0
             s_fm_max = 0.5 * float(n_unpaired)
             s2_fm_max = s_fm_max * (s_fm_max + 1.0)
-            if s2_fm_max > 0.5 and total_spin_s2_clamped >= 0.75 * s2_fm_max:
+            if s_fm_max > s_min + 0.4 and total_spin_s2_clamped >= 0.75 * s2_fm_max and mean_nn_ff > -0.05:
                 phase = "ferromagnetic_kondo_metal"
-            elif s_eff >= 0.9:
+            elif s_eff >= max(0.9, s_min + 0.4) and mean_nn_ff > 0.0:
                 phase = "partially_polarized_kondo_metal"
+            elif mean_nn_ff < -0.15:
+                phase = "antiferromagnetic_kondo_metal"
             else:
                 phase = "heavy_fermion_tll_paramagnet"
 
+        stag = (-1.0) ** np.arange(L, dtype=np.float64)
+        s_ff_qpi_exact = float((stag @ c_ff @ stag) / float(L))
         cg_val = res.get("charge_gap")
         res.update(
             {
@@ -1369,7 +1424,7 @@ class KondoLatticeChain:
                 "s_tot_structure_factor": s_tot_q,
                 "conduction_momentum_nk": nk_c,
                 "s_ff_q0": s_ff_q[0],
-                "s_ff_qpi": s_ff_q[-1],
+                "s_ff_qpi": s_ff_qpi_exact,
                 "phase_diagnosis": phase,
             }
         )
@@ -1382,6 +1437,7 @@ def run_kondo_lattice_camps(
     method: str = "camps",
     chi_max: int = 24,
     n_sweeps: int = 8,
+    n_trials: int = 2,
     penalty_weight: float | None = None,
     compute_variance: bool = True,
     seed: int = 42,
@@ -1404,10 +1460,11 @@ def run_kondo_lattice_camps(
         raise ValueError(f"Unsupported KondoLatticeChain variational method {method!r} (expected 'camps' or 'mps')")
 
     L = model.n_sites
+    tot_trials = max(1, int(n_trials))
     lam = (
         float(penalty_weight)
         if penalty_weight is not None
-        else max(6.0, 2.5 * (abs(model.t) + abs(model.J_K) + abs(model.J_H) + abs(model.U_c)))
+        else max(6.0, 2.5 * (abs(model.t) + abs(model.J_K) + abs(model.J_H) + abs(model.U_c) + abs(model.hz) + 1.0))
     )
 
     if use_cpp and HAS_CPP and hasattr(_cpp, "KondoLatticeCpp"):
@@ -1422,19 +1479,39 @@ def run_kondo_lattice_camps(
             model.n_elec,
             model.two_sz,
         )
-        res_cpp = {
-            k: (v.tolist() if isinstance(v, np.ndarray) else v)
-            for k, v in dict(
+        best_raw: Dict[str, Any] | None = None
+        best_pen = float("inf")
+        best_tr_seed = int(seed)
+        for tr in range(tot_trials):
+            cand = dict(
                 cpp_mod.run_camps(
                     m_norm,
                     int(chi_max),
                     int(n_sweeps),
                     float(lam),
-                    bool(compute_variance),
-                    int(seed),
+                    bool(compute_variance) if tot_trials == 1 else False,
+                    int(seed) + 1009 * tr,
                 )
-            ).items()
-        }
+            )
+            pen_e = float(cand.get("penalized_energy", cand.get("energy", float("inf"))))
+            if pen_e < best_pen:
+                best_pen = pen_e
+                best_raw = cand
+                best_tr_seed = int(seed) + 1009 * tr
+        if tot_trials > 1 and compute_variance and best_raw is not None:
+            best_raw = dict(
+                cpp_mod.run_camps(
+                    m_norm,
+                    int(chi_max),
+                    int(n_sweeps),
+                    float(lam),
+                    True,
+                    best_tr_seed,
+                )
+            )
+        assert best_raw is not None
+        res_cpp = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in best_raw.items()}
+        res_cpp["n_trials"] = tot_trials
         res_cpp["backend"] = f"cpp20_hybrid_{m_norm}"
         res_cpp["elapsed_s"] = time.perf_counter() - t0
         return model._augment_postprocessed_observables(res_cpp)
@@ -1470,28 +1547,37 @@ def run_kondo_lattice_camps(
     for c in (preferred_f_dn + fallback_f_dn)[:n_f_dn]:
         occ_bits[3 * c + 2] = 1
 
-    rng = np.random.default_rng(seed)
-    chi0 = min(int(chi_max), 4)
-    dims = [1] + [min(chi0, 1 << min(k, model.P - k, 8)) for k in range(1, model.P)] + [1]
-    init_tensors: List[np.ndarray] = []
-    for q in range(model.P):
-        dl, dr = dims[q], dims[q + 1]
-        ten = 3e-2 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
-        ten[0, int(occ_bits[q]), 0] += 1.0
-        init_tensors.append(ten)
-
     adapter = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
     bond_cosets = build_kondo_hybrid_bond_cosets(L) if m_norm == "camps" else None
-    solver = CliffordAugmentedMPS(
-        adapter,  # type: ignore[arg-type]
-        chi_max=int(chi_max),
-        mode="camps" if m_norm == "camps" else "mps",
-        use_flux_init=False,
-        seed=int(seed),
-        init_tensors=init_tensors,
-        bond_cosets=bond_cosets,
-    )
-    run_out = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=1 if int(n_sweeps) >= 3 else 0)
+    chi0 = min(int(chi_max), 4)
+    dims = [1] + [min(chi0, 1 << min(k, model.P - k, 8)) for k in range(1, model.P)] + [1]
+    solver: CliffordAugmentedMPS | None = None
+    run_out: Dict[str, Any] | None = None
+    best_pen_py = float("inf")
+    for tr in range(tot_trials):
+        tr_seed = int(seed) + 1009 * tr
+        rng = np.random.default_rng(tr_seed)
+        init_tensors: List[np.ndarray] = []
+        for q in range(model.P):
+            dl, dr = dims[q], dims[q + 1]
+            ten = 3e-2 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
+            ten[0, int(occ_bits[q]), 0] += 1.0
+            init_tensors.append(ten)
+        slv = CliffordAugmentedMPS(
+            adapter,  # type: ignore[arg-type]
+            chi_max=int(chi_max),
+            mode="camps" if m_norm == "camps" else "mps",
+            use_flux_init=False,
+            seed=tr_seed,
+            init_tensors=init_tensors,
+            bond_cosets=bond_cosets,
+        )
+        rr = slv.run(n_sweeps=int(n_sweeps), polish_sweeps=1 if int(n_sweeps) >= 3 else 0)
+        if float(rr["energy"]) < best_pen_py:
+            best_pen_py = float(rr["energy"])
+            solver = slv
+            run_out = rr
+    assert solver is not None and run_out is not None
 
     # Evaluate physical <H>, <N_c>, <2 S_tot^z>, <(-1)^{N_c}>, and full correlation matrices C_ff, C_cc, C_cf
     # Note: solver.measure_pauli_table(tab) already multiplies each row by tab.signed_weights()!
@@ -1629,6 +1715,7 @@ def run_kondo_lattice_camps(
         "sz_target": model.sz_target,
         "chi_max": int(chi_max),
         "n_sweeps": int(n_sweeps),
+        "n_trials": tot_trials,
         "penalty_weight": lam,
         "energy": e_phys,
         "ground_energy": e_phys,
@@ -1722,11 +1809,27 @@ class PeriodicAndersonChain:
         self.eps_f = (-0.5 * self.U) if eps_f is None else float(eps_f)
         self.hz = float(hz)
         self.n_orbitals = 2 * self.n_sites
+        if self.n_orbitals > 62:
+            raise ValueError(f"PeriodicAndersonChain n_orbitals={self.n_orbitals} exceeds 62-orbital bitmask limit.")
         self.P = 4 * self.n_sites
 
         if n_up is not None and n_down is not None:
             self.n_up = int(n_up)
             self.n_down = int(n_down)
+            if n_elec is not None and int(n_elec) != self.n_up + self.n_down:
+                raise ValueError(
+                    f"Inconsistent particle counts: n_up={self.n_up}, n_down={self.n_down}, n_elec={n_elec}"
+                )
+        elif n_up is not None and n_elec is not None:
+            self.n_up = int(n_up)
+            self.n_down = int(n_elec) - self.n_up
+        elif n_down is not None and n_elec is not None:
+            self.n_down = int(n_down)
+            self.n_up = int(n_elec) - self.n_down
+        elif n_up is not None or n_down is not None:
+            raise ValueError(
+                "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous"
+            )
         elif n_elec is not None:
             ne = int(n_elec)
             self.n_up = (ne + 1) // 2
@@ -2047,13 +2150,14 @@ class PeriodicAndersonChain:
             return self._augment_postprocessed_observables(res_cpp)
 
         ops0 = self._build_sector_ops_py(self.n_up, self.n_down)
-        evals, evecs, iters = _reorth_real_lanczos_lowest(
+        evals, evecs, iters, var_h, conv_ed = _reorth_real_lanczos_lowest(
             ops0["matvec"],
             ops0["dim"],
             num_eigs=2 if compute_gap else 1,
             max_iter=max_iter,
             tol=tol,
             seed=seed,
+            return_diagnostics=True,
         )
         e0 = float(evals[0])
         e1_intra = float(evals[1]) if len(evals) >= 2 else None
@@ -2325,7 +2429,8 @@ class PeriodicAndersonChain:
             "c_cc_matrix": c_cc.tolist(),
             "c_cf_matrix": c_cf.tolist(),
             "half_cut_entropy": float(half_cut_entropy),
-            "energy_variance": 0.0,
+            "energy_variance": float(var_h),
+            "converged": bool(conv_ed),
             "probe_cell": p_cell,
             "spectral_eta": float(eta) if compute_spectral else None,
             "omega_grid": omega_grid,
@@ -2383,16 +2488,21 @@ class PeriodicAndersonChain:
             af_zero = float(af[idx0])
 
         mean_sf2 = float(res.get("mean_f_local_moment_s2", float(np.mean(np.diag(c_ff)))))
+        mean_f_docc = float(res.get("mean_f_double_occupancy", 0.25))
         if abs(self.V_hyb) < 1e-12:
             phase = "decoupled_conduction_and_hubbard_f_orbitals"
         elif self.n_elec == 2 * L:
             if mean_sf2 >= 0.50 and mean_local_kondo <= -0.15:
                 phase = "kondo_insulator_local_moment_regime"
+            elif mean_sf2 >= 0.55 and mean_f_docc < 0.08:
+                phase = "local_moment_weak_hybridization_insulator"
             else:
                 phase = "mixed_valence_hybridization_insulator"
         else:
             phase = "doped_heavy_fermion_metallic_regime"
 
+        stag = (-1.0) ** np.arange(L, dtype=np.float64)
+        s_ff_qpi_exact = float((stag @ c_ff @ stag) / float(L))
         res.update(
             {
                 "total_spin_s2": total_spin_s2,
@@ -2407,7 +2517,7 @@ class PeriodicAndersonChain:
                 "s_ff_structure_factor": s_ff_q,
                 "s_tot_structure_factor": s_tot_q,
                 "s_ff_q0": s_ff_q[0],
-                "s_ff_qpi": s_ff_q[-1],
+                "s_ff_qpi": s_ff_qpi_exact,
                 "spectral_A_c_zero": ac_zero,
                 "spectral_A_f_zero": af_zero,
                 "phase_diagnosis": phase,
@@ -2422,6 +2532,7 @@ def run_periodic_anderson_camps(
     method: str = "camps",
     chi_max: int = 24,
     n_sweeps: int = 8,
+    n_trials: int = 2,
     penalty_weight: float | None = None,
     compute_variance: bool = True,
     seed: int = 42,
@@ -2445,10 +2556,14 @@ def run_periodic_anderson_camps(
         raise ValueError(f"Unsupported PeriodicAndersonChain variational method {method!r}")
 
     L = model.n_sites
+    tot_trials = max(1, int(n_trials))
     lam = (
         float(penalty_weight)
         if penalty_weight is not None
-        else max(6.0, 2.5 * (abs(model.t) + abs(model.V_hyb) + 0.5 * abs(model.U)))
+        else max(
+            6.0,
+            2.5 * (abs(model.t) + abs(model.t_f) + abs(model.V_hyb) + 0.5 * abs(model.U) + abs(model.eps_f + 0.5 * model.U) + abs(model.hz)),
+        )
     )
 
     if use_cpp and HAS_CPP and hasattr(_cpp, "PeriodicAndersonCpp"):
@@ -2464,19 +2579,39 @@ def run_periodic_anderson_camps(
             model.n_up,
             model.n_down,
         )
-        res_cpp = {
-            k: (v.tolist() if isinstance(v, np.ndarray) else v)
-            for k, v in dict(
+        best_raw_p: Dict[str, Any] | None = None
+        best_pen_p = float("inf")
+        best_tr_seed_p = int(seed)
+        for tr in range(tot_trials):
+            cand_p = dict(
                 cpp_mod.run_camps(
                     m_norm,
                     int(chi_max),
                     int(n_sweeps),
                     float(lam),
-                    bool(compute_variance),
-                    int(seed),
+                    bool(compute_variance) if tot_trials == 1 else False,
+                    int(seed) + 1009 * tr,
                 )
-            ).items()
-        }
+            )
+            pen_ep = float(cand_p.get("penalized_energy", cand_p.get("energy", float("inf"))))
+            if pen_ep < best_pen_p:
+                best_pen_p = pen_ep
+                best_raw_p = cand_p
+                best_tr_seed_p = int(seed) + 1009 * tr
+        if tot_trials > 1 and compute_variance and best_raw_p is not None:
+            best_raw_p = dict(
+                cpp_mod.run_camps(
+                    m_norm,
+                    int(chi_max),
+                    int(n_sweeps),
+                    float(lam),
+                    True,
+                    best_tr_seed_p,
+                )
+            )
+        assert best_raw_p is not None
+        res_cpp = {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in best_raw_p.items()}
+        res_cpp["n_trials"] = tot_trials
         res_cpp["backend"] = f"cpp20_fermion_{m_norm}"
         res_cpp["elapsed_s"] = time.perf_counter() - t0
         return model._augment_postprocessed_observables(res_cpp)
@@ -2509,32 +2644,41 @@ def run_periodic_anderson_camps(
             occ_bits[2 * o + 1] = 1
             rem_d -= 1
 
-    rng = np.random.default_rng(seed)
-    chi0 = min(int(chi_max), 4)
-    dims = [1] + [min(chi0, 1 << min(k, model.P - k, 8)) for k in range(1, model.P)] + [1]
-    init_tensors: List[np.ndarray] = []
-    for q in range(model.P):
-        dl, dr = dims[q], dims[q + 1]
-        ten = 1e-3 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
-        ten[0, int(occ_bits[q]), 0] = 1.0
-        init_tensors.append(ten)
-
     cosets = (
         CL2_PARITY_EVEN_FERMION_COSETS
         if m_norm == "camps"
         else (CL2_U1_NUMBER_CONSERVING_COSETS if m_norm == "camps_u1" else None)
     )
     adapter = _PenalizedFermionPauliAdapter(model.P, h_pen, phys_table=h_phys, phys_const=c_phys)
-    solver = CliffordAugmentedMPS(
-        adapter,  # type: ignore[arg-type]
-        chi_max=int(chi_max),
-        mode="camps" if m_norm in ("camps", "camps_u1") else "mps",
-        use_flux_init=False,
-        seed=int(seed),
-        init_tensors=init_tensors,
-        cosets=cosets,
-    )
-    run_out = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=1 if int(n_sweeps) >= 3 else 0)
+    chi0 = min(int(chi_max), 4)
+    dims = [1] + [min(chi0, 1 << min(k, model.P - k, 8)) for k in range(1, model.P)] + [1]
+    solver: CliffordAugmentedMPS | None = None
+    run_out: Dict[str, Any] | None = None
+    best_pen_py = float("inf")
+    for tr in range(tot_trials):
+        tr_seed = int(seed) + 1009 * tr
+        rng = np.random.default_rng(tr_seed)
+        init_tensors: List[np.ndarray] = []
+        for q in range(model.P):
+            dl, dr = dims[q], dims[q + 1]
+            ten = 1e-3 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
+            ten[0, int(occ_bits[q]), 0] = 1.0
+            init_tensors.append(ten)
+        slv = CliffordAugmentedMPS(
+            adapter,  # type: ignore[arg-type]
+            chi_max=int(chi_max),
+            mode="camps" if m_norm in ("camps", "camps_u1") else "mps",
+            use_flux_init=False,
+            seed=tr_seed,
+            init_tensors=init_tensors,
+            cosets=cosets,
+        )
+        rr = slv.run(n_sweeps=int(n_sweeps), polish_sweeps=1 if int(n_sweeps) >= 3 else 0)
+        if float(rr["energy"]) < best_pen_py:
+            best_pen_py = float(rr["energy"])
+            solver = slv
+            run_out = rr
+    assert solver is not None and run_out is not None
 
     e_phys = float(c_phys + np.sum(solver.measure_pauli_table(h_phys)))
     energy_variance: float | None = None
@@ -2601,7 +2745,8 @@ def run_periodic_anderson_camps(
     c_cc = c_orb[0::2, 0::2].copy()
     c_ff = c_orb[1::2, 1::2].copy()
     c_cf = c_orb[0::2, 1::2].copy()
-    bond_ent = np.asarray(run_out["mps_bond_entropies"], dtype=np.float64)
+    bond_ent = np.maximum(0.0, np.asarray(run_out["mps_bond_entropies"], dtype=np.float64))
+    half_bond_idx_pam = max(0, min(len(bond_ent) - 1, 4 * (L // 2) - 1))
 
     res: Dict[str, Any] = {
         "family": "periodic_anderson_1d",
@@ -2621,6 +2766,7 @@ def run_periodic_anderson_camps(
         "n_elec": model.n_elec,
         "chi_max": int(chi_max),
         "n_sweeps": int(n_sweeps),
+        "n_trials": tot_trials,
         "penalty_weight": lam,
         "energy": e_phys,
         "ground_energy": e_phys,
@@ -2643,7 +2789,7 @@ def run_periodic_anderson_camps(
         "c_cf_matrix": c_cf.tolist(),
         "mps_bond_entropies": bond_ent.tolist(),
         "mps_max_entropy": max(0.0, float(run_out["mps_max_entropy"])),
-        "half_cut_entropy": float(run_out["mps_half_cut_entropy"]),
+        "half_cut_entropy": float(bond_ent[half_bond_idx_pam]) if len(bond_ent) > 0 else 0.0,
         "num_clifford_gates": int(run_out["num_clifford_gates"]),
         "clifford_gates": [[str(g[0]), int(g[1]), int(g[2])] for g in solver.clifford_gates],
         "disentangle_moves": int(run_out["disentangle_moves"]),
@@ -3000,7 +3146,7 @@ def render_kondo_doniach_pam_html(
       </div>
       <div class="card">
         <h2>Spin of a block of R unit cells, &langle;S<sub>tot, R</sub><sup>2</sup>&rangle;</h2>
-        <p class="sub">In the ferromagnetic state the squared spin of a block grows quadratically with its size; in the paramagnetic state it stays small.</p>
+        <p class="sub">On this 6-cell chain (N<sub>c</sub> = 4), the ferromagnetic state (J<sub>K</sub> = 4, S<sub>tot</sub> = 1) rises from 0.19 at R = 1 to S(S+1) = 2.0 at R = 6 (roughly as R<sup>1.3</sup> rather than asymptotic R<sup>2</sup>); for R = 1–4 cells its block spin is smaller than in the weakly coupled paramagnetic state (J<sub>K</sub> = 0.5, S<sub>tot</sub> = 0), whose unscreened moments only cancel across the full chain.</p>
         <canvas id="cv-doped-block"></canvas>
         <div class="kpi-row" id="kpi-doped"></div>
         <div class="method"><b>Model</b> same doped chain. <b>Method</b> exact ground state by Lanczos in the block of fixed electron number and total <code>S^z</code>. <b>Status</b> exact for the finite chain. <b>Code</b> <code>kondo.KondoLatticeChain.exact_sector_ed</code></div>
@@ -3017,7 +3163,7 @@ def render_kondo_doniach_pam_html(
     <div class="grid-2">
       <div class="card">
         <h2>Spectral functions of the conduction and f electrons</h2>
-        <p class="sub">At half filling the hybridization between conduction and f electrons opens a gap at &omega; = 0 in both spectra, and the f electrons show Hubbard bands near &plusmn;U<sub>f</sub>/2.</p>
+        <p class="sub">On this 4-cell open chain at half filling, finite-size level spacing already creates a 1.24 t conduction gap at V<sub>hyb</sub> = 0; turning on hybridization initially narrows the local pole spacing (1.03, 0.87, 1.06 t at V<sub>hyb</sub> = 0.45, 0.80, 1.15 t; opening a gap from zero requires a long chain), while the f electrons display Hubbard sidebands near &plusmn;U<sub>f</sub>/2.</p>
         <canvas id="cv-pam-spec"></canvas>
         <div class="legend">
           <span><i class="dot" style="background:#60a5fa"></i>Conduction A<sub>c</sub>(&omega;)</span>
@@ -3286,7 +3432,7 @@ function renderPAM() {{
   c1.ctx.setLineDash([]);
 
   document.getElementById('kpi-pam').innerHTML = [
-    ['Pole gap Delta_qp^c', cur.quasiparticle_pole_gap_c !== null ? cur.quasiparticle_pole_gap_c.toFixed(4) : 'n/a'],
+    ['Local 1-cell pole spacing Delta_qp^c', cur.quasiparticle_pole_gap_c !== null ? cur.quasiparticle_pole_gap_c.toFixed(4) : 'n/a'],
     ['<S_f^2> (3/4 limit)', cur.mean_f_local_moment_s2.toFixed(4)],
     ['<s_c . S_f>', cur.mean_local_kondo_singlet.toFixed(4)],
     ['Sum rule int A_c, A_f', `${{cur.spectral_sum_rule_c.toFixed(4)}} / ${{cur.spectral_sum_rule_f.toFixed(4)}}`],

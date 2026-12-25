@@ -1462,9 +1462,14 @@ def _eval_spin52_quadrupolar_transitions_MHz(
         )
         weights_15 = 0.5 * np.maximum(0.0, tot_i2 - np.abs(m_par) ** 2)
 
-    # Normalize total transition weight per site to 1.0 (in pure Zeeman, sum_{m} (I(I+1)-m(m-1))/2 = 35/4 = 8.75)
-    w_sum = np.sum(weights_15, axis=1, keepdims=True)
-    weights_norm = np.where(w_sum > 1.0e-15, weights_15 / np.maximum(1.0e-15, w_sum), 0.0)
+    # Normalize transition weights: when an explicit rf_direction is given, divide by the
+    # pure-Zeeman perpendicular-coil total weight sum_{m} |<m|I_x|m-1>|^2 = 35/4 = 8.75 so
+    # a coil parallel to the local quantization axis properly suppresses the NMR signal.
+    if rf_direction is not None:
+        weights_norm = weights_15 / 8.75
+    else:
+        w_sum = np.sum(weights_15, axis=1, keepdims=True)
+        weights_norm = np.where(w_sum > 1.0e-15, weights_15 / np.maximum(1.0e-15, w_sum), 0.0)
     return freqs_15, weights_norm
 
 
@@ -1540,6 +1545,7 @@ def simulate_spin_ice_17o_nmr(
                     lz=mod.lz,
                     J_global_K=mod.J_global_K,
                     D_dipolar_K=mod.D_dipolar_K,
+                    J_nn_override_K=mod.J_nn_K,
                     field_tesla=b_override,
                     mu_eff_muB=mod.mu_eff_muB,
                     lattice_a_angstrom=mod.lattice_a_angstrom,
@@ -1640,6 +1646,20 @@ def simulate_spin_ice_17o_nmr(
             nu_tet = abs_gamma * b_tet_mag
             max_freq_seen = max(max_freq_seen, float(np.max(nu_tet)) + 3.0)
 
+            # Transverse RF coil polarization weight sin^2(theta_rf) = 1 - (e_rf . b_hat)^2
+            if rf_direction is not None:
+                e_rf_vec = np.asarray(rf_direction, dtype=np.float64).reshape(3)
+                e_rf_vec = e_rf_vec / max(1.0e-15, float(np.linalg.norm(e_rf_vec)))
+                b_hat_all = np.where(
+                    b_tet_mag[:, :, None] > 1.0e-12,
+                    b_tet / np.maximum(1.0e-12, b_tet_mag[:, :, None]),
+                    np.array([[[0.0, 0.0, 1.0]]]),
+                )
+                cos_rf = np.einsum("mta,a->mt", b_hat_all, e_rf_vec)
+                w_tet_rf: np.ndarray | None = np.maximum(0.0, 1.0 - cos_rf * cos_rf)
+            else:
+                w_tet_rf = None
+
             # Classify every tetrahedron by local monopole charge |Q_t| in {0 (2-in-2-out), 1 (monopole), 2 (double)}
             nn4 = oxy["tet_center_nn4_dy"]
             tet_sum = np.sum(sig_stack[:, nn4], axis=2) * eta_tet_sign[None, :]  # in {-4, -2, 0, +2, +4}
@@ -1662,9 +1682,13 @@ def simulate_spin_ice_17o_nmr(
             tet_records.append(
                 {
                     "nu_all": nu_tet.reshape(-1),
+                    "w_all": None if w_tet_rf is None else w_tet_rf.reshape(-1),
                     "nu_ice": nu_tet[ice_mask],
+                    "w_ice": None if w_tet_rf is None else w_tet_rf[ice_mask],
                     "nu_mono": nu_tet[mono_mask],
+                    "w_mono": None if w_tet_rf is None else w_tet_rf[mono_mask],
                     "nu_dbl": nu_tet[dbl_mask],
+                    "w_dbl": None if w_tet_rf is None else w_tet_rf[dbl_mask],
                     "total_count": int(m_snap * mod.n_tet),
                     "ice_fraction": float(np.mean(ice_mask)),
                     "monopole_fraction": float(np.mean(mono_mask)),
@@ -1722,11 +1746,13 @@ def simulate_spin_ice_17o_nmr(
                 }
             )
 
+    sigma_f = max(1.0e-4, float(fwhm_MHz)) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
     if freqs_MHz is None:
-        f_grid = np.linspace(0.0, max(12.0, round(max_freq_seen, 1)), max(101, int(n_freq_points)))
+        f_max = max(12.0, round(max_freq_seen, 1))
+        min_pts = int(math.ceil(f_max / max(1.0e-4, 0.25 * sigma_f))) + 1
+        f_grid = np.linspace(0.0, f_max, max(101, int(n_freq_points), min_pts))
     else:
         f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
-    sigma_f = max(1.0e-4, float(fwhm_MHz)) / (2.0 * math.sqrt(2.0 * math.log(2.0)))
     inv_g_norm = 1.0 / (math.sqrt(2.0 * math.pi) * sigma_f)
 
     def _kde_1d(vals: np.ndarray, weights: np.ndarray | None, denom_total: float) -> np.ndarray:
@@ -1774,10 +1800,10 @@ def simulate_spin_ice_17o_nmr(
         if do_tet:
             tr = tet_records[m_i]
             n_tot_tet = float(tr["total_count"])
-            sp_tet_tot = _kde_1d(tr["nu_all"], None, n_tot_tet)
-            sp_tet_ice = _kde_1d(tr["nu_ice"], None, n_tot_tet)
-            sp_tet_mono = _kde_1d(tr["nu_mono"], None, n_tot_tet)
-            sp_tet_dbl = _kde_1d(tr["nu_dbl"], None, n_tot_tet)
+            sp_tet_tot = _kde_1d(tr["nu_all"], tr["w_all"], n_tot_tet)
+            sp_tet_ice = _kde_1d(tr["nu_ice"], tr["w_ice"], n_tot_tet)
+            sp_tet_mono = _kde_1d(tr["nu_mono"], tr["w_mono"], n_tot_tet)
+            sp_tet_dbl = _kde_1d(tr["nu_dbl"], tr["w_dbl"], n_tot_tet)
             w_tet = tr["mean_omega_rad_s"]
             t1_rate_tet = 0.5 * (gamma_rad_s_T ** 2) * tr["db_perp2_T2"] * (2.0 * tau_c_s / (1.0 + (w_tet * tau_c_s) ** 2))
             entry["tet_center_8a_8b"] = {

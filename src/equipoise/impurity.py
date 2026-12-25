@@ -466,13 +466,23 @@ class SingleImpurityAndersonChain:
         hz_imp: float = 0.0,
         n_up: int | None = None,
         n_down: int | None = None,
+        n_elec: int | None = None,
     ) -> None:
         if int(n_sites) < 2:
             raise ValueError(f"SingleImpurityAndersonChain requires n_sites >= 2 (1 impurity + >=1 bath), got {n_sites}")
+        if int(n_sites) > 62:
+            raise ValueError(f"SingleImpurityAndersonChain n_sites={n_sites} exceeds 62-orbital bitmask limit.")
         self.n_sites = int(n_sites)
         self.n_bath = self.n_sites - 1
-        self.periodic_bath = str(bc).strip().lower() in ("periodic", "torus", "pbc", "ring")
-        self.bc = "periodic" if self.periodic_bath else "open"
+        bc_norm = str(bc).strip().lower()
+        if bc_norm in ("periodic", "torus", "pbc", "ring"):
+            self.periodic_bath = True
+            self.bc = "periodic"
+        elif bc_norm in ("open", "obc"):
+            self.periodic_bath = False
+            self.bc = "open"
+        else:
+            raise ValueError(f"Unknown boundary condition bc={bc!r}; expected 'open' or 'periodic'.")
         self.t = float(t)
         self.V_hyb = float(V_hyb)
         self.U = float(U)
@@ -481,8 +491,30 @@ class SingleImpurityAndersonChain:
         self.mu_bath = float(mu_bath)
         self.hz_imp = float(hz_imp)
 
-        self.n_up = ((self.n_sites + 1) // 2) if (n_up is None) else int(n_up)
-        self.n_down = (self.n_sites // 2) if (n_down is None) else int(n_down)
+        if n_up is not None and n_down is not None:
+            self.n_up = int(n_up)
+            self.n_down = int(n_down)
+            if n_elec is not None and int(n_elec) != self.n_up + self.n_down:
+                raise ValueError(
+                    f"Inconsistent particle counts: n_up={self.n_up}, n_down={self.n_down}, n_elec={n_elec}"
+                )
+        elif n_up is not None and n_elec is not None:
+            self.n_up = int(n_up)
+            self.n_down = int(n_elec) - self.n_up
+        elif n_down is not None and n_elec is not None:
+            self.n_down = int(n_down)
+            self.n_up = int(n_elec) - self.n_down
+        elif n_up is not None or n_down is not None:
+            raise ValueError(
+                "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous"
+            )
+        elif n_elec is not None:
+            ne = int(n_elec)
+            self.n_up = (ne + 1) // 2
+            self.n_down = ne // 2
+        else:
+            self.n_up = (self.n_sites + 1) // 2
+            self.n_down = self.n_sites // 2
         if not (0 <= self.n_up <= self.n_sites and 0 <= self.n_down <= self.n_sites):
             raise ValueError(
                 f"Invalid spin sector (n_up={self.n_up}, n_down={self.n_down}) for L={self.n_sites} sites"
@@ -742,7 +774,10 @@ class SingleImpurityAndersonChain:
             apply_h, (du, dd), compute_gap=compute_gap, max_iter=max_iter, tol=tol, seed=seed
         )
         h_psi = apply_h(psi_mat)
-        e_var = max(0.0, float(np.sum(h_psi * h_psi)) - e0 * e0)
+        e0 = float(np.sum(psi_mat * h_psi))
+        r_mat = h_psi - e0 * psi_mat
+        e_var = max(0.0, float(np.sum(r_mat * r_mat)))
+        conv_ed = bool(e_var <= max(1e-10, 1e-8 * max(1.0, e0 * e0)))
 
         spin_gap: float | None = None
         if (
@@ -862,6 +897,7 @@ class SingleImpurityAndersonChain:
             "energy_per_site": e0 / float(L),
             "energy_per_spin": e0 / float(self.P),
             "energy_variance": e_var,
+            "converged": conv_ed,
             "gap": gap,
             "spin_gap": spin_gap,
             "half_cut_entropy": s_half,
@@ -1106,6 +1142,7 @@ def run_anderson_impurity_camps(
     method: str = "camps",
     chi_max: int = 24,
     n_sweeps: int = 8,
+    n_trials: int = 2,
     penalty_weight: float | None = None,
     compute_variance: bool = True,
     seed: int = 42,
@@ -1128,18 +1165,32 @@ def run_anderson_impurity_camps(
         camps_mode = "camps"
         cosets = CL2_U1_NUMBER_CONSERVING_COSETS
         space_lbl = "4_coset_u1_number_conserving"
-    else:
+    elif m_norm in ("camps", "fermionic_camps"):
         camps_mode = "camps"
         cosets = CL2_PARITY_EVEN_FERMION_COSETS
         space_lbl = "12_coset_z2f_parity_even"
+    else:
+        raise ValueError(
+            f"Unknown method {method!r} for run_anderson_impurity_camps; expected 'camps', 'camps_u1', or 'mps'."
+        )
 
-    e_scale = max(abs(model.t), abs(model.V_hyb), 0.5 * abs(model.U), 1.0)
-    lam = (8.0 * e_scale) if (penalty_weight is None) else float(penalty_weight)
+    e_scale = max(
+        abs(model.t)
+        + abs(model.V_hyb)
+        + abs(model.U)
+        + abs(model.eps_f)
+        + abs(model.mu_bath)
+        + abs(model.U_bath)
+        + abs(model.hz_imp),
+        1.0,
+    )
+    lam = max(10.0, 6.0 * e_scale) if (penalty_weight is None) else float(penalty_weight)
 
     c0_phys, tab_phys = model.build_pauli_hamiltonian(penalty_weight=0.0)
     c0_opt, tab_opt = model.build_pauli_hamiltonian(penalty_weight=lam)
     adapter = _PenalizedFermionPauliAdapter(P, tab_opt, phys_table=tab_phys, phys_const=c0_phys)
-    adapter.n_trials = 2
+    tot_trials = max(1, int(n_trials))
+    adapter.n_trials = tot_trials
 
     def build_parity_graded_seed_mps(tr_rng: np.random.Generator) -> List[np.ndarray]:
         k_states = min(max(3, int(chi_max)), 8)
@@ -1218,7 +1269,7 @@ def run_anderson_impurity_camps(
     best_solver: CliffordAugmentedMPS | None = None
     best_e_opt = float("inf")
     best_res_opt: Dict[str, Any] = {}
-    for tr_idx in range(2):
+    for tr_idx in range(tot_trials):
         adapter.trial_idx = tr_idx
         tr_seed = int(seed) + 1009 * tr_idx
         init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed))
@@ -1240,7 +1291,7 @@ def run_anderson_impurity_camps(
 
     assert best_solver is not None
     e_phys = c0_phys + float(np.sum(best_solver.measure_pauli_table(tab_phys)))
-    var_phys = 0.0
+    var_phys: float | None = None
     if compute_variance:
         c2, tab_sq = build_pauli_table_squared(tab_phys)
         e_sq = (
@@ -1330,16 +1381,21 @@ def run_anderson_impurity_camps(
     # Diagonal bound / estimate when C mixes impurity & bath; exact when single-site RDM is diagonal in (n_up, n_dn)
     s_imp_est = float(-sum(p * math.log(p) for p in p_probs))
 
+    bond_ent_list = [float(x) for x in best_solver.bond_entropies]
+    half_bond_idx_siam = max(0, min(len(bond_ent_list) - 1, 2 * (L // 2) - 1)) if bond_ent_list else 0
+    s_half_mps = bond_ent_list[half_bond_idx_siam] if bond_ent_list else float(best_res_opt["mps_half_cut_entropy"])
+
     return {
         "energy": float(e_phys),
         "energy_per_site": float(e_phys) / float(L),
         "energy_per_spin": float(e_phys) / float(P),
-        "energy_variance": float(var_phys),
+        "energy_variance": (None if var_phys is None else float(var_phys)),
         "gap": None,
         "spin_gap": None,
-        "half_cut_entropy": float(best_res_opt["mps_half_cut_entropy"]),
-        "max_entropy": float(best_res_opt.get("mps_max_entropy", max(best_solver.bond_entropies, default=0.0))),
-        "bond_entropies": [float(x) for x in best_solver.bond_entropies],
+        "half_cut_entropy": float(s_half_mps),
+        "max_entropy": float(best_res_opt.get("mps_max_entropy", max(bond_ent_list, default=0.0))),
+        "bond_entropies": bond_ent_list,
+        "n_trials": tot_trials,
         "sweep_energies": [float(x) + c0_opt for x in best_res_opt.get("sweep_energies", [])],
         "impurity_entanglement_entropy": s_imp_est,
         "fermion_parity": float(f_par),
@@ -1424,8 +1480,15 @@ class SpinHalfXXZChain:
         if int(n_sites) < 2:
             raise ValueError(f"SpinHalfXXZChain requires n_sites >= 2, got {n_sites}")
         self.n_sites = int(n_sites)
-        self.periodic = str(bc).strip().lower() in ("periodic", "torus", "pbc", "ring")
-        self.bc = "periodic" if self.periodic else "open"
+        bc_norm = str(bc).strip().lower()
+        if bc_norm in ("periodic", "torus", "pbc", "ring"):
+            self.periodic = True
+            self.bc = "periodic"
+        elif bc_norm in ("open", "obc"):
+            self.periodic = False
+            self.bc = "open"
+        else:
+            raise ValueError(f"Unknown boundary condition bc={bc!r}; expected 'open' or 'periodic'.")
         self.J = float(J)
         self.delta = float(delta)
         self.hz = float(hz)
@@ -1433,8 +1496,14 @@ class SpinHalfXXZChain:
         for v in self.vacancy_sites:
             if v < 0 or v >= self.n_sites:
                 raise ValueError(f"vacancy site {v} out of range [0, {self.n_sites})")
+        if (impurity_bond is None) != (J_imp is None):
+            raise ValueError("impurity_bond and J_imp must either both be provided or both be None.")
         self.impurity_bond = None if impurity_bond is None else int(impurity_bond)
         self.J_imp = None if J_imp is None else float(J_imp)
+        if self.impurity_bond is not None:
+            max_b = self.n_sites if self.periodic else (self.n_sites - 1)
+            if not (0 <= self.impurity_bond < max_b):
+                raise ValueError(f"impurity_bond {self.impurity_bond} out of range [0, {max_b})")
 
         n_active = self.n_sites - len(self.vacancy_sites)
         if sz_twice_target is None:
@@ -1546,7 +1615,12 @@ class SpinHalfXXZChain:
             (start_site + k) % L for k in range(L) if ((start_site + k) % L) not in vac_set
         ]
         block_lengths = list(range(1, len(ordered_act) + 1))
-        is_clean_ring = self.periodic and not vac_set and self.impurity_bond is None
+        has_effective_imp_bond = (
+            self.impurity_bond is not None
+            and self.J_imp is not None
+            and abs(self.J_imp - self.J) > 1e-12
+        )
+        is_clean_ring = self.periodic and not vac_set and not has_effective_imp_bond
         block_s2: List[float] = []
         block_sz2: List[float] = []
         for r_len in block_lengths:
@@ -1576,16 +1650,34 @@ class SpinHalfXXZChain:
                 s_dst = ordered_act[r]
                 spin_dot_r.append(float(ss_mat[s_ref, s_dst]))
 
-        su2_inv = abs(self.delta - 1.0) < 1e-11 and abs(self.hz) < 1e-12
-        cft_ref = tll_cft_block_s2_reference(
-            block_lengths,
-            n_act,
-            periodic=is_clean_ring,
-            numerical_s2=block_s2,
-            numerical_sz2=block_sz2,
-            delta_xxz=self.delta,
-            su2_invariant=su2_inv,
+        cft_in_domain = (
+            not has_effective_imp_bond
+            and len(vac_set) <= 1
+            and (-1.0 - 1e-12 <= self.delta <= 1.0 + 1e-12)
+            and abs(self.hz) <= 1e-12
+            and abs(self.sz_twice_target) <= (n_act % 2)
         )
+        su2_inv = abs(self.delta - 1.0) < 1e-11 and abs(self.hz) < 1e-12
+        if cft_in_domain:
+            cft_ref = tll_cft_block_s2_reference(
+                block_lengths,
+                n_act,
+                periodic=is_clean_ring,
+                numerical_s2=block_s2,
+                numerical_sz2=block_sz2,
+                delta_xxz=self.delta,
+                su2_invariant=su2_inv,
+            )
+            cft_ref["tll_cft_domain_valid"] = True
+        else:
+            cft_ref = {
+                "tll_cft_domain_valid": False,
+                "tll_luttinger_K_bethe": None,
+                "tll_cft_sz2_slope_analytic": None,
+                "tll_cft_s2_slope_analytic": None,
+                "tll_cft_block_sz2_curve": None,
+                "tll_cft_block_s2_curve": None,
+            }
 
         out: Dict[str, Any] = {
             "energy": e0,
@@ -1856,7 +1948,7 @@ const VIEWS = [
   {{ id: "tll_sz2", label: "2. Gapless chain: fluctuations of S^z in a block", title: "Variance of the block magnetization, ⟨(S<sub>R</sub><sup>z</sup>)²⟩, against field theory", desc: "For a Luttinger liquid the variance grows as (K/π²) ln[(L/π) sin(πR/L)], so its slope measures the Luttinger parameter K: 1 for the XX chain, 1/2 for the Heisenberg chain. A vacancy turns the ring into an open chain, where a block has a single cut and half the slope.", method: "<div class=\\"method\\"><b>Model</b> spin-1/2 XX and Heisenberg rings (16 sites), Heisenberg ring with one vacancy. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 16 sites; compared with the asymptotic field-theory formula. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
   {{ id: "vacancy_edge", label: "3. Haldane chain with a missing site: spin-1/2 at the ends", title: "Magnetization ⟨S<sub>i</sub><sup>z</sup>⟩ around a vacancy in the spin-1 chain", desc: "Removing a site cuts the ring. Each free end of a Haldane chain carries an effective spin-1/2; in the state with total S<sup>z</sup> = 1 the two end spins are aligned, and the magnetization summed outward from the vacancy approaches +1/2 on each side.", method: "<div class=\\"method\\"><b>Model</b> spin-1 Heisenberg ring of 11 sites with one non-magnetic site, total S<sup>z</sup> = 1. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for 11 sites; the correlation length is comparable to the chain length. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
   {{ id: "kondo_cloud", label: "4. Magnetic impurity: screening cloud", title: "Spin of the impurity together with the first R bath sites", desc: "A magnetic impurity (U<sub>f</sub> = 6) binds the conduction electrons into a singlet. Adding bath sites to the block lowers its total spin from the local moment toward zero, which shows over what distance the moment is screened. The non-interacting level (U<sub>f</sub> = 0) is shown for comparison. This is single-impurity physics; the lattice of moments is on the <a href=\\"./kondo_doniach_pam_explorer.html\\">Kondo lattice page</a>.", method: "<div class=\\"method\\"><b>Model</b> single-impurity Anderson model: one correlated level attached to a 10-site chain. <b>Method</b> exact ground state by Lanczos in the block of fixed total <i>S<sup>z</sup></i> (spins) or fixed N<sub>↑</sub>, N<sub>↓</sub> (electrons). <b>Status</b> exact for the finite chain; the true Kondo cloud is much longer than 10 sites. <b>Code</b> <code>impurity.compare_haldane_tll_kondo_s2_profiles</code></div>" }},
-  {{ id: "spectral_aw", label: "5. Magnetic impurity: spectral function", title: "Impurity spectral function A<sub>f</sub>(ω)", desc: "With interaction the impurity level splits into two Hubbard bands and a narrow peak remains at the Fermi level, the Kondo resonance. Without interaction there is a single broadened level.", method: "<div class=\\"method\\"><b>Model</b> same single-impurity Anderson model (U<sub>f</sub> = 6, ε<sub>f</sub> = −3; and U<sub>f</sub> = 0). <b>Method</b> exact ground state; local Green's function by Lanczos continued fraction with Lorentzian broadening. <b>Status</b> exact for the finite chain; the width of the central peak is limited by the level spacing of the bath. <b>Code</b> <code>impurity.SingleImpurityAndersonChain.exact_sector_ed</code></div>" }}
+  {{ id: "spectral_aw", label: "5. Magnetic impurity: spectral function", title: "Impurity spectral function A<sub>f</sub>(ω)", desc: "With interaction (U<sub>f</sub> = 6, ε<sub>f</sub> = −3), spectral weight splits into Hubbard sidebands while two finite-size L = 10 poles at ω = ±0.043 t merge under the η = 0.12 t Lorentzian broadening into a central peak (a finite-chain feature rather than a thermodynamically resolved Kondo resonance). Without interaction (U<sub>f</sub> = 0), the finite 10-site chain shows a dip at ω = 0 between two main peaks near ±0.17 t and weaker discrete bath peaks further out.", method: "<div class=\\"method\\"><b>Model</b> same single-impurity Anderson model (U<sub>f</sub> = 6, ε<sub>f</sub> = −3; and U<sub>f</sub> = 0). <b>Method</b> exact ground state; local Green's function by Lanczos continued fraction with Lorentzian broadening η = 0.12 t. <b>Status</b> exact for the 10-site chain; central structure reflects finite bath level spacing and η broadening. <b>Code</b> <code>impurity.SingleImpurityAndersonChain.exact_sector_ed</code></div>" }}
 ];
 let curView = 0;
 let hoverX = null;
@@ -1923,7 +2015,7 @@ function getSeries() {{
       xLabel: "Distance R from Impurity (R = 0 is bare f-orbital)",
       yLabel: "Screening Cloud ⟨S_cloud(R)²⟩ & ⟨S_f · s_R⟩",
       series: [
-        {{ name: "Kondo Regime (U_f=6): ⟨(S_f + Σ_{{r≤R}} s_r)²⟩ (0.69 -> 0)", col: "#e11d48", dash: [], xs: s.u6_kondo_singlet.distances, ys: s.u6_kondo_singlet.cumulative_screening_s2 }},
+        {{ name: "Kondo Regime (U_f=6): ⟨(S_f + Σ_{{r≤R}} s_r)²⟩ (0.7274 -> 0)", col: "#e11d48", dash: [], xs: s.u6_kondo_singlet.distances, ys: s.u6_kondo_singlet.cumulative_screening_s2 }},
         {{ name: "Free Level (U_f=0): ⟨(S_f + Σ_{{r≤R}} s_r)²⟩ (0.375 -> 0)", col: "#2563eb", dash: [5,3], xs: s.u0_resonant_level.distances, ys: s.u0_resonant_level.cumulative_screening_s2 }},
         {{ name: "Kondo Impurity-Bath Spin Corr ⟨S_f · s_R⟩ (R ≥ 1)", col: "#0d9488", dash: [], xs: s.u6_kondo_singlet.distances.slice(1), ys: s.u6_kondo_singlet.impurity_spin_corr.slice(1) }}
       ]
@@ -1933,7 +2025,7 @@ function getSeries() {{
     xLabel: "Frequency ω / t (relative to Fermi level ω = 0)",
     yLabel: "Impurity Spectral Density A_f(ω)",
     series: [
-      {{ name: "Correlated Kondo SIAM (U_f=6, ε_f=-3): Hubbard Bands + ω=0 Kondo Peak", col: "#e11d48", dash: [], xs: s.u6_kondo_singlet.omega_grid, ys: s.u6_kondo_singlet.spectral_A_imp }},
+      {{ name: "Correlated SIAM (U_f=6, ε_f=-3): Hubbard Sidebands + Broadened Finite-Chain Central Peak", col: "#e11d48", dash: [], xs: s.u6_kondo_singlet.omega_grid, ys: s.u6_kondo_singlet.spectral_A_imp }},
       {{ name: "Non-Interacting Resonant Level (U_f=0, ε_f=0)", col: "#2563eb", dash: [5,3], xs: s.u0_resonant_level.omega_grid, ys: s.u0_resonant_level.spectral_A_imp }}
     ]
   }};

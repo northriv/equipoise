@@ -185,12 +185,18 @@ class LimitCertificate:
         }
 
 
-def _estimate_power_law_exponent(eps_arr: np.ndarray, err_arr: np.ndarray) -> float:
-    """Fits log(err) ~ p * log(eps) + c across the asymptotic tail (smallest `eps` points with `err > 1e-13`)."""
+def _estimate_power_law_exponent(
+    eps_arr: np.ndarray,
+    err_arr: np.ndarray,
+    *,
+    scale: float = 1.0,
+) -> float:
+    """Fits log(err) ~ p * log(eps) + c across the asymptotic tail, excluding floating-point roundoff floor."""
     order = np.argsort(eps_arr)  # ascending epsilon (deepest asymptotic points first!)
     ep_s = eps_arr[order]
     er_s = err_arr[order]
-    valid = (ep_s > 1.0e-14) & (er_s > 1.0e-13)
+    floor = 1.0e-11 * max(float(scale), 1.0e-30)
+    valid = (ep_s > 1.0e-14) & (er_s > floor)
     if int(np.sum(valid)) < 2:
         return float("inf")
     ep_v = ep_s[valid]
@@ -290,7 +296,9 @@ class EffectiveModel:
         operating accuracy.
         """
         op_val = self.operating_control_value if operating_value is None else float(operating_value)
-        seq_vals = list(self.default_sequence if control_sequence is None else [float(x) for x in control_sequence])
+        raw_seq = self.default_sequence if control_sequence is None else [float(x) for x in control_sequence]
+        user_seq_len = len(raw_seq)
+        seq_vals = list(raw_seq)
         if all(abs(x - op_val) > 1.0e-12 for x in seq_vals):
             seq_vals.append(op_val)
 
@@ -302,28 +310,62 @@ class EffectiveModel:
         eps_arr = np.array([p.small_parameter_epsilon for p in pts_sorted], dtype=np.float64)
         e_err_arr = np.array([p.energy_abs_error for p in pts_sorted], dtype=np.float64)
         o_err_arr = np.array([p.max_observable_rel_error for p in pts_sorted], dtype=np.float64)
+        e_scale = max(
+            1.0e-30,
+            max(abs(p.effective_energy) for p in pts_sorted),
+            max(abs(p.parent_energy_shifted) for p in pts_sorted),
+        )
+        e_floor = 1.0e-10 * e_scale
 
-        p_emp_e = _estimate_power_law_exponent(eps_arr, e_err_arr)
-        p_emp_o = _estimate_power_law_exponent(eps_arr, o_err_arr)
+        p_emp_e = _estimate_power_law_exponent(eps_arr, e_err_arr, scale=e_scale)
+        p_emp_o = _estimate_power_law_exponent(eps_arr, o_err_arr, scale=1.0)
 
-        # Check overall residual decay from largest epsilon to smallest epsilon (allowing tiny 1e-11 numerical floor)
-        if len(pts_sorted) >= 2:
+        # Require at least 2 control points to certify asymptotic convergence
+        has_enough_pts = bool(len(pts_sorted) >= 2 and user_seq_len >= 2)
+        richardson_ok = True
+        if has_enough_pts:
             e_monotone = all(
-                e_err_arr[k + 1] <= 1.05 * e_err_arr[k] + 1.0e-10 for k in range(len(pts_sorted) - 1)
-            ) and (e_err_arr[-1] <= 0.55 * max(e_err_arr[0], 1.0e-12) + 1.0e-10)
+                e_err_arr[k + 1] <= 1.05 * e_err_arr[k] + e_floor for k in range(len(pts_sorted) - 1)
+            ) and (e_err_arr[-1] <= 0.55 * max(e_err_arr[0], e_floor) + e_floor)
             o_monotone = all(
                 o_err_arr[k + 1] <= 1.08 * o_err_arr[k] + 1.0e-9 for k in range(len(pts_sorted) - 1)
             ) and (o_err_arr[-1] <= 0.65 * max(o_err_arr[0], 1.0e-12) + 1.0e-9)
             monotone_ok = bool(e_monotone and o_monotone)
+
+            # Richardson extrapolation of signed energy residual as eps -> 0 to detect O(1) coupling bias
+            de_signed = np.array(
+                [p.parent_energy_shifted - p.effective_energy for p in pts_sorted], dtype=np.float64
+            )
+            eps_prev, eps_last = float(eps_arr[-2]), float(eps_arr[-1])
+            de_prev, de_last = float(de_signed[-2]), float(de_signed[-1])
+            p_th = float(self.theoretical_error_order)
+            denom_r = (eps_prev ** p_th) - (eps_last ** p_th)
+            if abs(denom_r) > 1.0e-30 and abs(de_last) > 1.0e-11 * e_scale:
+                de_extrap = ((eps_prev ** p_th) * de_last - (eps_last ** p_th) * de_prev) / denom_r
+                richardson_ok = bool(abs(de_extrap) <= 0.30 * abs(de_last) + e_floor)
         else:
-            monotone_ok = True
+            monotone_ok = False
 
-        min_exp_req = 0.68 * float(self.theoretical_error_order)
-        exp_ok = (p_emp_e >= min_exp_req) and (p_emp_o >= min_exp_req)
-        asym_ok = bool(monotone_ok and exp_ok)
+        # Energy must converge at O(eps^p_th); un-rotated parent observables converge at least at O(eps^min(1, p_th))
+        min_exp_e = 0.68 * float(self.theoretical_error_order)
+        min_exp_o = 0.68 * float(min(1, self.theoretical_error_order))
+        # Reject vacuous / symmetry-pinned observable sets (all identically zero when energy error is non-zero)
+        obs_informative = bool(
+            np.any(o_err_arr > 1.0e-12) or not np.any(e_err_arr > 1.0e-11 * e_scale)
+        )
+        exp_ok = bool(
+            has_enough_pts
+            and (p_emp_e >= min_exp_e)
+            and (p_emp_o >= min_exp_o)
+            and obs_informative
+            and richardson_ok
+        )
+        asym_ok = bool(has_enough_pts and monotone_ok and exp_ok)
 
+        # Scale-relative energy tolerance so verdicts are invariant under energy unit rescaling (e.g. eV vs meV)
+        e_tol_eff = float(energy_tol) * e_scale
         op_ok = bool(
-            op_pt.energy_abs_error <= float(energy_tol)
+            op_pt.energy_abs_error <= e_tol_eff
             and op_pt.max_observable_rel_error <= float(observable_rel_tol)
             and op_pt.subspace_leakage <= float(leakage_tol)
             and op_pt.small_parameter_epsilon < 0.85
@@ -434,9 +476,8 @@ class EffectiveModel:
         )
         klm_ed = klm.exact_sector_ed(compute_gap=True, compute_charge_gap=False, use_cpp=True)
         e_klm = float(klm_ed["energy_per_cell"])
-        gap_klm = float(
-            klm_ed["spin_gap"] if klm_ed.get("spin_gap") is not None else (klm_ed.get("intra_sector_gap") or 0.0)
-        )
+        klm_spin_gap = klm_ed.get("spin_gap")
+        klm_intra_gap = float(klm_ed.get("intra_sector_gap") or 0.0)
         kondo_klm = float(klm_ed["mean_local_kondo_singlet"])
         ff_nn_klm = float(klm_ed["mean_nn_f_spin_corr"])
         s_ff_pi_klm = float(klm_ed["s_ff_qpi"])
@@ -461,9 +502,13 @@ class EffectiveModel:
             pam_ed = pam.exact_sector_ed(compute_gap=True, compute_spectral=False, use_cpp=True)
             e_shift_cell = -0.5 * uf - 0.25 * float(J_K_target)
             e_pam_shifted = float(pam_ed["energy_per_cell"]) - e_shift_cell
-            gap_pam = float(
-                pam_ed["spin_gap"] if pam_ed.get("spin_gap") is not None else (pam_ed.get("intra_sector_gap") or 0.0)
-            )
+            pam_spin_gap = pam_ed.get("spin_gap")
+            if pam_spin_gap is not None and klm_spin_gap is not None:
+                gap_pam = float(pam_spin_gap)
+                gap_klm = float(klm_spin_gap)
+            else:
+                gap_pam = float(pam_ed.get("intra_sector_gap") or 0.0)
+                gap_klm = klm_intra_gap
             # Local f-charge fluctuation probability P(n_f = 0) + P(n_f = 2) = 1 - (<n_f> - 2 <d_f>) (= 2 <d_f> at <n_f>=1)
             nf_mean = float(np.mean(pam_ed["f_density_profile"]))
             df_mean = float(np.mean(pam_ed["f_double_occupancy_profile"]))
@@ -681,17 +726,25 @@ class EffectiveModel:
                 e_hub = float(rh["energy"]) / float(n_sites)
                 gap_hub = float(rh.get("gap") or 0.0)
                 docc_mean = float(rh.get("double_occupancy", 0.0))
-                obs_pairs = {
-                    "max_site_density": (
-                        float(np.max(rh["local_density"])) if "local_density" in rh else float(ne) / float(n_sites),
-                        float(np.max(rt["site_density"])),
-                    ),
-                }
+                obs_pairs = {}
                 if "spin_dot_corr" in rh and len(rh["spin_dot_corr"]) > 1:
                     obs_pairs["mean_nn_spin_corr"] = (
                         float(rh["spin_dot_corr"][1]),
                         float(rt["mean_intralayer_nn_spin_corr"]),
                     )
+                elif "spin_zz_corr" in rh and len(rh["spin_zz_corr"]) > 1 and nu == nd:
+                    obs_pairs["mean_nn_spin_corr"] = (
+                        3.0 * float(rh["spin_zz_corr"][1]),
+                        float(rt["mean_intralayer_nn_spin_corr"]),
+                    )
+                if "local_density" in rh and "site_density" in rt:
+                    loc_d = np.asarray(rh["local_density"], dtype=np.float64)
+                    # Only include max_site_density when density is not symmetry-pinned to a uniform constant
+                    if float(np.ptp(loc_d)) > 1.0e-10 or not obs_pairs:
+                        obs_pairs["max_site_density"] = (
+                            float(np.max(loc_d)),
+                            float(np.max(rt["site_density"])),
+                        )
 
             obs_map, max_oa, max_or = _build_observable_residual_map(obs_pairs, rel_floor=0.05)
             e_abs = abs(e_hub - e_tj)
@@ -786,9 +839,9 @@ class EffectiveModel:
                 else:
                     cf_scaled[k] = v
             sp_scaled["crystal_field"] = cf_scaled
-            # For transition metals where SOC sets j_eff splitting alongside crystal_field, scale soc_meV if requested
-            if "soc_meV" in sp_scaled and sp_scaled["soc_meV"] is not None:
-                sp_scaled["soc_meV"] = float(lam) * float(sp_scaled["soc_meV"])
+            # For transition metals where SOC sets j_eff splitting alongside crystal_field, scale soc if requested
+            if "soc" in sp_scaled and sp_scaled["soc"] is not None:
+                sp_scaled["soc"] = float(lam) * float(sp_scaled["soc"])
             return sp_scaled
 
         def _eval_cef_scale(lam_val: float) -> LimitPointAudit:
@@ -930,10 +983,13 @@ class EffectiveModel:
             e_sc = float(sc_ed["energy_per_site"])
             gap_sc = float(sc_ed["neutral_gap"] or 0.0)
             var_n_sc = float(sc_ed["onsite_number_variance"])
-            n_fill = float(nb) / float(L)
-            # Exact mean <n_i (n_i - 1) / 2> = 0.5 * (<n_i^2> - <n_i>) = 0.5 * (Var(n_i) + n_fill^2 - n_fill)
-            # (strictly 0 in the hard-core n_i in {0, 1} subspace where n_i^2 == n_i!)
-            multi_occ_leak = max(0.0, 0.5 * (var_n_sc + n_fill * n_fill - n_fill))
+            if "local_density" in sc_ed and len(sc_ed["local_density"]) == L:
+                loc_n = np.asarray(sc_ed["local_density"], dtype=np.float64)
+                # Exact site-average <n_i (n_i - 1) / 2> = 0.5 * mean_i(Var(n_i) + <n_i>^2 - <n_i>)
+                multi_occ_leak = max(0.0, 0.5 * (var_n_sc + float(np.mean(loc_n * loc_n)) - float(np.mean(loc_n))))
+            else:
+                n_fill = float(nb) / float(L)
+                multi_occ_leak = max(0.0, 0.5 * (var_n_sc + n_fill * n_fill - n_fill))
 
             obs_map, max_oa, max_or = _build_observable_residual_map(
                 {
@@ -1217,6 +1273,8 @@ def cluster_perturbation_susceptibility(
     # Resolve bare static (and optional dynamical) cluster susceptibility & cluster ion count N_cluster
     dyn_omegas: np.ndarray | None = None
     chi_im_33_tqw: np.ndarray | None = None
+    sqw_33_tqw: np.ndarray | None = None
+    dyn_eta: float = 0.1
     inferred_n_sites = int(getattr(cluster_chi_or_result, "num_sites", 1) or 1)
     n_cluster = int(cluster_num_sites) if cluster_num_sites is not None else max(1, inferred_n_sites)
     if n_cluster < 1:
@@ -1231,10 +1289,29 @@ def cluster_perturbation_susceptibility(
             f"Unknown bonds_normalization {bonds_normalization!r}; expected 'per_cluster' or 'per_ion'."
         )
 
+    dimer_staggered_delta_meV: float | None = None
     if hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol"):
         temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
         chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_tensor_emu_per_mol, dtype=np.float64)
         chi_bare_tq_mol = chi_q0_mol[:, None, :, :]  # q-independent single-cluster / q_par=0 tensor
+        # Detect spin-1/2 dimer solved by SectorResolvedThermalSolver so intra-dimer staggered mode is included
+        if (
+            n_cluster == 2
+            and int(getattr(cluster_chi_or_result, "total_hilbert_dim", 0) or 0) == 4
+            and hasattr(cluster_chi_or_result, "sector_labels")
+            and hasattr(cluster_chi_or_result, "sector_ground_energies_meV")
+        ):
+            s_lbls = tuple(getattr(cluster_chi_or_result, "sector_labels"))
+            s_e0 = np.asarray(getattr(cluster_chi_or_result, "sector_ground_energies_meV"), dtype=np.float64)
+            e_sz0 = None
+            e_sz2 = None
+            for idx_s, lbl in enumerate(s_lbls):
+                if "2Sz=+0" in str(lbl) or "2Sz=0" in str(lbl):
+                    e_sz0 = float(s_e0[idx_s])
+                elif "2Sz=+2" in str(lbl) or "2Sz=2" in str(lbl) or "2Sz=-2" in str(lbl):
+                    e_sz2 = float(s_e0[idx_s])
+            if e_sz0 is not None and e_sz2 is not None:
+                dimer_staggered_delta_meV = e_sz2 - e_sz0
     elif hasattr(cluster_chi_or_result, "chi_kubo_sum_rule_tensor_emu_per_mol") and (
         cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol is not None
     ):
@@ -1242,8 +1319,11 @@ def cluster_perturbation_susceptibility(
         if q_vectors is None:
             q_vectors = cluster_chi_or_result.q_vectors
         dyn_omegas = np.asarray(cluster_chi_or_result.omegas_meV, dtype=np.float64).reshape(-1)
+        dyn_eta = float(getattr(cluster_chi_or_result, "eta_broadening_meV", 0.1) or 0.1)
         if cluster_chi_or_result.chi_imag_tensor is not None:
             chi_im_33_tqw = np.asarray(cluster_chi_or_result.chi_imag_tensor, dtype=np.complex128)
+        if getattr(cluster_chi_or_result, "sqw_tensor", None) is not None:
+            sqw_33_tqw = np.asarray(cluster_chi_or_result.sqw_tensor, dtype=np.complex128)
         chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol, dtype=np.float64)
         chi_bare_tq_mol = chi_q0_mol[:, None, :, :]
     else:
@@ -1300,100 +1380,225 @@ def cluster_perturbation_susceptibility(
             g_mat = g_arr.reshape(3, 3)
         g_inv = np.linalg.inv(g_mat)
     elif ex_mode in ("moment", "magnetic_moment", "mu_b"):
+        g_mat = np.eye(3, dtype=np.float64)
         g_inv = np.eye(3, dtype=np.float64)
     else:
         raise ValueError(f"Unknown exchange_acts_on {exchange_acts_on!r}; expected 'spin' or 'moment'.")
 
     # Build Hermitian J_tilde(q) = (g^{-1})^T [sum_delta J_delta exp(-i q . delta)] g^{-1} [meV / mu_B^2]
     j_tilde_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
-    for delta_raw, j_raw in inter_cluster_bonds:
+    # Also build intra-cluster 2x2 sublattice J_tilde_sub(q) [shape (n_q, 6, 6)] for dimer clusters
+    use_dimer_sublattice = dimer_staggered_delta_meV is not None
+    j_tilde_dimer_q = np.zeros((n_q, 6, 6), dtype=np.complex128) if use_dimer_sublattice else None
+    a_dimer = np.zeros(sp_dim, dtype=np.float64)
+    a_dimer[0] = 1.0  # intra-dimer bond unit vector along axis 0
+    for bond_item in inter_cluster_bonds:
+        delta_raw, j_raw = bond_item[0], bond_item[1]
         dv = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
         if dv.size != qs.shape[1]:
             raise ValueError(f"Bond displacement dim {dv.size} != q_vectors dim {qs.shape[1]}.")
         ja = np.asarray(j_raw, dtype=np.float64)
-        jm = (
+        jm_raw = (
             float(ja) * np.eye(3, dtype=np.float64)
             if ja.ndim == 0
             else (np.diag(ja) if ja.shape == (3,) else ja.reshape(3, 3))
-        ) / bond_ion_div
+        )
+        jm = jm_raw / bond_ion_div
         jm_tilde = g_inv.T @ jm @ g_inv
         ph = np.exp(-1j * (qs @ dv))
         j_tilde_q += ph[:, None, None] * jm_tilde[None, :, :]
+        if j_tilde_dimer_q is not None:
+            if len(bond_item) >= 4:
+                sa, sb = int(bond_item[2]), int(bond_item[3])
+                jm_site_tilde = g_inv.T @ jm_raw @ g_inv
+                j_tilde_dimer_q[:, 3 * sa : 3 * sa + 3, 3 * sb : 3 * sb + 3] += ph[:, None, None] * jm_site_tilde[None, :, :]
+            else:
+                # Detect end-to-end dimer chain bonds (e.g. delta = +-2 along dimer axis):
+                # delta = +2 connects site 1 -> site 0; delta = -2 connects site 0 -> site 1.
+                dv_norm = float(np.linalg.norm(dv))
+                proj_a = float(np.dot(dv, a_dimer))
+                is_end_to_end = (dv_norm >= 1.99) and (abs(abs(proj_a) - dv_norm) < 1.0e-6)
+                if is_end_to_end:
+                    jm_site_tilde = g_inv.T @ jm_raw @ g_inv
+                    if proj_a > 0.0:
+                        j_tilde_dimer_q[:, 3:6, 0:3] += ph[:, None, None] * jm_site_tilde[None, :, :]
+                    else:
+                        j_tilde_dimer_q[:, 0:3, 3:6] += ph[:, None, None] * jm_site_tilde[None, :, :]
+                else:
+                    # Transverse / cubic inter-dimer bond: couples both sublattices identically with J/N_cluster
+                    j_tilde_dimer_q[:, 0:3, 0:3] += ph[:, None, None] * jm_tilde[None, :, :]
+                    j_tilde_dimer_q[:, 3:6, 3:6] += ph[:, None, None] * jm_tilde[None, :, :]
     j_tilde_q = 0.5 * (j_tilde_q + np.swapaxes(j_tilde_q.conj(), -1, -2))
+    if j_tilde_dimer_q is not None:
+        j_tilde_dimer_q = 0.5 * (j_tilde_dimer_q + np.swapaxes(j_tilde_dimer_q.conj(), -1, -2))
 
-    # If dynamical chi''(q, w) is available, reconstruct static q-resolved bare Kubo chi_0^{ion}(q, w=0; T) via FDT/KK!
+    # If dynamical chi''(q, w) is available, reconstruct static q-resolved bare Kubo chi_0^{ion}(q, w=0; T)
+    # via Kramers-Kronig (inelastic) + elastic/Curie weight from S(q, w) - S_inel(q, w) (NO q=0 shift!).
     chi_dyn_0_tqw: np.ndarray | None = None
+    sqw_elastic_tqw: np.ndarray | None = None
     if chi_im_33_tqw is not None and dyn_omegas is not None and chi_im_33_tqw.shape[3] == n_q:
-        # Causal response chi_0(q, w) = chi'_0(q, w) + i chi''_0(q, w) via Kramers-Kronig on Hermitian/anti-Hermitian parts:
-        # Note: dissipative susceptibility matrix chi''_{ab}(q, w) = (1 / 2i)[chi_{ab}(q, w) - chi_{ba}^*(q, w)] is Hermitian!
-        # By matrix Kramers-Kronig, reactive Hermitian part chi'_H(q, w) = KK[chi''(q, w)]!
         chi_re_tqw = _kramers_kronig_real_from_imag_grid(dyn_omegas, chi_im_33_tqw)
         chi_dyn_0_tqw = chi_re_tqw + 1.0j * chi_im_33_tqw
         w0_idx = int(np.argmin(np.abs(dyn_omegas)))
-        chi_static_ion_from_kk = np.real(0.5 * (chi_re_tqw[:, :, :, :, w0_idx] + np.swapaxes(chi_re_tqw[:, :, :, :, w0_idx].conj(), 1, 2)))
-        # Add q-independent Van Vleck shift (difference between total q=0 static tensor and KK elastic+inelastic window)
-        q0_i = int(np.argmin(np.linalg.norm(qs, axis=1)))
-        vv_offset_ion = (chi_bare_tq_mol[:, q0_i, :, :] / CHI_ION_MEV_TO_EMU_PER_MOL) - chi_static_ion_from_kk[:, :, :, q0_i]
+        chi_static_ion_from_kk = np.real(
+            0.5 * (chi_re_tqw[:, :, :, :, w0_idx] + np.swapaxes(chi_re_tqw[:, :, :, :, w0_idx].conj(), 1, 2))
+        )
+
+        # Extract per-q elastic/Curie weight directly from S(q, w) - S_inel(q, w)
+        chi_elastic_ion = np.zeros((n_t, 3, 3, n_q), dtype=np.float64)
+        if sqw_33_tqw is not None and sqw_33_tqw.shape == chi_im_33_tqw.shape:
+            sqw_elastic_tqw = np.zeros_like(sqw_33_tqw)
+            dw = np.gradient(dyn_omegas)
+            w_el_cut = max(5.0 * dyn_eta, 2.5 * float(abs(dw[w0_idx])) if dw.size > 0 else 0.5)
+            el_mask = np.abs(dyn_omegas) <= w_el_cut
+            for ti in range(n_t):
+                beta = 1.0 / (KB_MEV_PER_K * float(temps[ti]))
+                bw = beta * dyn_omegas
+                # Compute inelastic S_inel(q, w) = 2 chi''(q, w) / (1 - exp(-beta w)) smoothly across w = 0
+                s_in = np.zeros_like(chi_im_33_tqw[ti])
+                for iw in range(dyn_omegas.size):
+                    bwi = float(bw[iw])
+                    if abs(bwi) <= 1.0e-6:
+                        continue
+                    elif bwi > 60.0:
+                        s_in[:, :, :, iw] = 2.0 * chi_im_33_tqw[ti, :, :, :, iw]
+                    elif bwi < -60.0:
+                        s_in[:, :, :, iw] = 0.0
+                    else:
+                        s_in[:, :, :, iw] = (2.0 / (1.0 - math.exp(-bwi))) * chi_im_33_tqw[ti, :, :, :, iw]
+                # Interpolate smooth inelastic background across w = 0 if w0_idx is interior
+                if 0 < w0_idx < dyn_omegas.size - 1 and abs(float(bw[w0_idx])) <= 1.0e-6:
+                    s_in[:, :, :, w0_idx] = 0.5 * (s_in[:, :, :, w0_idx - 1] + s_in[:, :, :, w0_idx + 1])
+                s_el_ti = sqw_33_tqw[ti] - s_in
+                sqw_elastic_tqw[ti] = s_el_ti
+                # Integrate elastic peak over |w| <= w_el_cut: chi_Curie = beta * int S_el(q, w) dw / (2 pi)
+                s_el_int = np.einsum("abqw,w->abq", s_el_ti[:, :, :, el_mask], dw[el_mask])
+                chi_el_ti = (beta / (2.0 * math.pi)) * np.real(0.5 * (s_el_int + np.swapaxes(s_el_int.conj(), 0, 1)))
+                # Clip tiny numerical negatives from inelastic tail subtraction
+                for iq in range(n_q):
+                    ew_e, ev_e = np.linalg.eigh(chi_el_ti[:, :, iq])
+                    chi_elastic_ion[ti, :, :, iq] = (ev_e * np.maximum(0.0, ew_e)[None, :]) @ ev_e.T
+
         for iq in range(n_q):
             chi_bare_tq_mol[:, iq, :, :] = CHI_ION_MEV_TO_EMU_PER_MOL * (
-                chi_static_ion_from_kk[:, :, :, iq] + vv_offset_ion
+                chi_static_ion_from_kk[:, :, :, iq] + chi_elastic_ion[:, :, :, iq]
             )
-            chi_dyn_0_tqw[:, :, :, iq, :] += vv_offset_ion[:, :, :, None]
 
     eye3 = np.eye(3, dtype=np.complex128)
+    eye6 = np.eye(6, dtype=np.complex128)
     chi_cpt_tq_mol = np.zeros((n_t, n_q, 3, 3), dtype=np.float64)
     stoner_max = np.zeros(n_t, dtype=np.float64)
     ord_q_idx = np.zeros(n_t, dtype=np.int64)
     warnings: List[str] = []
 
-    for ti in range(n_t):
-        best_lam = -1.0e30
-        best_iq = 0
-        for iq in range(n_q):
-            c0_ion = 0.5 * (chi_bare_tq_mol[ti, iq] + chi_bare_tq_mol[ti, iq].T) / CHI_ION_MEV_TO_EMU_PER_MOL
-            ew0, ev0 = np.linalg.eigh(c0_ion)
-            ew0_pos = np.maximum(0.0, ew0)
-            c0_sqrt = (ev0 * np.sqrt(ew0_pos)[None, :]) @ ev0.T
-            m_stoner = -c0_sqrt @ j_tilde_q[iq] @ c0_sqrt
-            m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
-            lam_q = float(np.max(np.linalg.eigvalsh(m_stoner)))
-            if lam_q > best_lam:
-                best_lam = lam_q
-                best_iq = iq
-
-            denom_mat = eye3 + c0_ion.astype(np.complex128) @ j_tilde_q[iq]
-            if lam_q < 0.999999:
-                c_dressed = np.linalg.solve(denom_mat, c0_ion.astype(np.complex128))
-                c_herm = 0.5 * (c_dressed + c_dressed.conj().T)
-                chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+    if use_dimer_sublattice and j_tilde_dimer_q is not None and dimer_staggered_delta_meV is not None:
+        # Matrix-valued 2x2 intra-dimer sublattice RPA: chi_mat = [[chi_00, chi_01], [chi_10, chi_11]]
+        delta_d = float(dimer_staggered_delta_meV)
+        g2_mat = g_mat @ g_mat.T
+        for ti in range(n_t):
+            kT_mev = KB_MEV_PER_K * float(temps[ti])
+            e_min = min(0.0, delta_d)
+            w0 = math.exp((e_min - 0.0) / kT_mev)
+            wt = math.exp((e_min - delta_d) / kT_mev)
+            z_d = w0 + 3.0 * wt
+            if abs(delta_d) > 1.0e-9:
+                chi_minus_ion = g2_mat * ((w0 - wt) / (z_d * delta_d))
             else:
-                chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
+                chi_minus_ion = g2_mat * (w0 / (z_d * kT_mev))
+            chi_plus_ion = 0.5 * (chi_bare_tq_mol[ti, 0] + chi_bare_tq_mol[ti, 0].T) / CHI_ION_MEV_TO_EMU_PER_MOL
+            c_00 = 0.5 * (chi_plus_ion + chi_minus_ion)
+            c_01 = 0.5 * (chi_plus_ion - chi_minus_ion)
+            chi_6 = np.block([[c_00, c_01], [c_01, c_00]])
+            ew6, ev6 = np.linalg.eigh(0.5 * (chi_6 + chi_6.T))
+            c6_sqrt = (ev6 * np.sqrt(np.maximum(0.0, ew6))[None, :]) @ ev6.T
 
-        stoner_max[ti] = best_lam
-        ord_q_idx[ti] = best_iq
+            best_lam = -1.0e30
+            best_iq = 0
+            for iq in range(n_q):
+                # Update bare q-resolved susceptibility per ion: chi_0(q) = (1/2) v(q)^dag chi_6 v(q)
+                ph_d = np.exp(1j * float(np.dot(qs[iq], a_dimer)))
+                # Projection matrix P_q (6 x 3): [I_3, ph_d * I_3]^T / sqrt(2)
+                p_q = np.vstack([eye3, ph_d * eye3]) / math.sqrt(2.0)
+                c0_q = np.real(p_q.conj().T @ chi_6 @ p_q)
+                chi_bare_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (c0_q + c0_q.T)
 
-    # Estimate mean-field / CPT Néel ordering temperature T_N^{CPT} where stoner_max(T) crosses 1.0
+                m_stoner = -c6_sqrt @ j_tilde_dimer_q[iq] @ c6_sqrt
+                m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
+                lam_q = float(np.max(np.linalg.eigvalsh(m_stoner)))
+                if lam_q > best_lam:
+                    best_lam = lam_q
+                    best_iq = iq
+
+                if lam_q < 0.999999:
+                    denom6 = eye6 + chi_6.astype(np.complex128) @ j_tilde_dimer_q[iq]
+                    c_dr6 = np.linalg.solve(denom6, chi_6.astype(np.complex128))
+                    c_dr_q = p_q.conj().T @ c_dr6 @ p_q
+                    c_herm = 0.5 * (c_dr_q + c_dr_q.conj().T)
+                    chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+                else:
+                    chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
+
+            stoner_max[ti] = best_lam
+            ord_q_idx[ti] = best_iq
+    else:
+        for ti in range(n_t):
+            best_lam = -1.0e30
+            best_iq = 0
+            for iq in range(n_q):
+                c0_ion = 0.5 * (chi_bare_tq_mol[ti, iq] + chi_bare_tq_mol[ti, iq].T) / CHI_ION_MEV_TO_EMU_PER_MOL
+                ew0, ev0 = np.linalg.eigh(c0_ion)
+                ew0_pos = np.maximum(0.0, ew0)
+                c0_sqrt = (ev0 * np.sqrt(ew0_pos)[None, :]) @ ev0.T
+                m_stoner = -c0_sqrt @ j_tilde_q[iq] @ c0_sqrt
+                m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
+                lam_q = float(np.max(np.linalg.eigvalsh(m_stoner)))
+                if lam_q > best_lam:
+                    best_lam = lam_q
+                    best_iq = iq
+
+                denom_mat = eye3 + c0_ion.astype(np.complex128) @ j_tilde_q[iq]
+                if lam_q < 0.999999:
+                    c_dressed = np.linalg.solve(denom_mat, c0_ion.astype(np.complex128))
+                    c_herm = 0.5 * (c_dressed + c_dressed.conj().T)
+                    chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+                else:
+                    chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
+
+            stoner_max[ti] = best_lam
+            ord_q_idx[ti] = best_iq
+
+    # Estimate mean-field / CPT Néel ordering temperature T_N^{CPT} via linear interpolation in 1 / lambda_max(T)
+    # (exact for Curie-Weiss 1/lambda(T) ~ T/T_N). Return None if T_N lies outside [T.min(), T.max()].
     t_neel: float | None = None
     t_order = np.argsort(temps)  # ascending T
     t_asc = temps[t_order]
     s_asc = stoner_max[t_order]
     for k in range(len(t_asc) - 1):
-        if (s_asc[k] >= 1.0 and s_asc[k + 1] < 1.0) or (s_asc[k] < 1.0 and s_asc[k + 1] >= 1.0):
-            ds = float(s_asc[k + 1] - s_asc[k])
-            frac = (1.0 - float(s_asc[k])) / ds if abs(ds) > 1.0e-15 else 0.0
+        s_lo, s_hi = float(s_asc[k]), float(s_asc[k + 1])
+        if (s_lo >= 1.0 and s_hi < 1.0) or (s_lo < 1.0 and s_hi >= 1.0):
+            if s_lo > 1.0e-15 and s_hi > 1.0e-15:
+                inv_lo, inv_hi = 1.0 / s_lo, 1.0 / s_hi
+                d_inv = inv_hi - inv_lo
+                frac = (1.0 - inv_lo) / d_inv if abs(d_inv) > 1.0e-15 else 0.0
+            else:
+                ds = s_hi - s_lo
+                frac = (1.0 - s_lo) / ds if abs(ds) > 1.0e-15 else 0.0
             t_neel = float(t_asc[k] + frac * (t_asc[k + 1] - t_asc[k]))
             break
-    if t_neel is None and np.all(s_asc >= 1.0):
-        t_neel = float(t_asc[-1])
 
     stable = bool(np.all(stoner_max < 1.0))
     if not stable:
         bad_i = int(np.argmax(stoner_max))
         q_ord = qs[int(ord_q_idx[bad_i])].tolist()
+        tn_note = (
+            f" (estimated T_N^CPT ~ {t_neel:.3f} K)"
+            if t_neel is not None
+            else (f" (T_N^CPT > {float(t_asc[-1]):g} K, above highest queried temperature)" if np.all(s_asc >= 1.0) else "")
+        )
         msg = (
             f"CPT/RPA Stoner ordering instability lambda_max = {stoner_max[bad_i]:.4f} >= 1.0 "
             f"at T = {temps[bad_i]:g} K, q_ord = {q_ord}"
-            + (f" (estimated T_N^CPT ~ {t_neel:.3f} K)" if t_neel is not None else "")
+            + tn_note
             + "; paramagnetic RPA breaks down in the ordered phase."
         )
         warnings.append(msg)
@@ -1412,6 +1617,8 @@ def cluster_perturbation_susceptibility(
             beta = float(betas[ti])
             for iq in range(n_q):
                 jt = j_tilde_q[iq]
+                c0_stat = 0.5 * (chi_bare_tq_mol[ti, iq] + chi_bare_tq_mol[ti, iq].T) / CHI_ION_MEV_TO_EMU_PER_MOL
+                denom_stat = eye3 + c0_stat.astype(np.complex128) @ jt
                 for iw in range(n_w):
                     c0_w = chi_dyn_0_tqw[ti, :, :, iq, iw]
                     c_cpt_w = np.linalg.solve(eye3 + c0_w @ jt, c0_w)
@@ -1420,15 +1627,20 @@ def cluster_perturbation_susceptibility(
                     chi_im_w = -0.5j * (c_cpt_w - c_cpt_w.conj().T)
                     wv = float(dyn_omegas[iw])
                     bw = beta * wv
-                    if abs(bw) <= 1.0e-7:
-                        bose_fdt = 2.0 / max(beta, 1.0e-12)
+                    if abs(bw) <= 1.0e-6:
+                        s_inel_w = np.zeros((3, 3), dtype=np.complex128)
                     elif bw > 60.0:
-                        bose_fdt = 2.0
+                        s_inel_w = 2.0 * chi_im_w
                     elif bw < -60.0:
-                        bose_fdt = 0.0
+                        s_inel_w = np.zeros((3, 3), dtype=np.complex128)
                     else:
-                        bose_fdt = 2.0 / (1.0 - math.exp(-bw))
-                    s_mat = bose_fdt * chi_im_w
+                        s_inel_w = (2.0 / (1.0 - math.exp(-bw))) * chi_im_w
+                    # Preserve dressed elastic/quasielastic weight S_el^{CPT}(q, w) = [I + chi_0(q,0) J(q)]^{-1} S_el(q, w)
+                    if sqw_elastic_tqw is not None:
+                        s_el_dr = np.linalg.solve(denom_stat, sqw_elastic_tqw[ti, :, :, iq, iw])
+                        s_mat = s_inel_w + s_el_dr
+                    else:
+                        s_mat = s_inel_w
                     ew_s, ev_s = np.linalg.eigh(0.5 * (s_mat + s_mat.conj().T))
                     sqw_cpt[ti, :, :, iq, iw] = (ev_s * np.maximum(0.0, ew_s)[None, :]) @ ev_s.conj().T
 

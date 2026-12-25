@@ -48,6 +48,17 @@ from equipoise.fluctuation_pairing import (
     layered_stack_wannier,
     normal_state,
     run_fluctuation_pairing,
+    with_intersite_terms,
+)
+from equipoise.superconducting_nambu import (
+    _resize_delta_fourier,
+    calibrate_nambu_coupling_to_instability,
+    compute_superconducting_electronic_raman,
+    compute_superconducting_spectroscopy,
+    estimate_bkt_temperature,
+    run_nambu_bdg,
+    scan_superconducting_temperature_evolution,
+    superconducting_nmr_observables,
 )
 
 
@@ -78,8 +89,8 @@ def build_tab1_fluctuation_pairing() -> Dict[str, Any]:
         ("bilayer_spm", "Strongly Coupled Bilayer (t_⊥/t = 1.25, n = 1.80, U/t = 1.95 → Interlayer Sign-Reversing s_±)", 2, -0.15, 1.25, 1.80, 1.95),
     ]
     kT = 0.08
-    nk = 16
-    nk_fs = 20
+    nk = 32
+    nk_fs = 48
 
     presets_out: Dict[str, Any] = {}
     for key, label, n_lay, tp, t_perp, dens, u_val in presets_cfg:
@@ -89,8 +100,9 @@ def build_tab1_fluctuation_pairing() -> Dict[str, Any]:
 
         fp = run_fluctuation_pairing(wtb, kT=kT, density=dens, kernel=kern, nk=nk, nk_fs=nk_fs, n_eig=6)
         el = run_linearized_eliashberg(ns, kern, n_matsubara=12, nk_fs=nk_fs, n_eig=4)
-        flx = run_flex(wtb, kern, kT=kT, density=dens, nk=nk, n_freq=24, max_iter=35, tol=1.0e-5)
-        fg = run_flex_gap(flx, ns=ns, nk_fs=nk_fs, n_eig=4)
+        flx = run_flex(wtb, kern, kT=kT, density=dens, nk=16, n_freq=24, max_iter=35, tol=1.0e-5)
+        ns_flx = normal_state(wtb, nk=16, kT=kT, density=dens)
+        fg = run_flex_gap(flx, ns=ns_flx, nk_fs=nk_fs, n_eig=4)
 
         fs = fp.fermi_surface
         # Fold fractional `[0, 1)` -> `k / pi in [-1, +1)` centered at Gamma
@@ -101,9 +113,9 @@ def build_tab1_fluctuation_pairing() -> Dict[str, Any]:
         sgn0 = 1.0 if float(g_rpa_raw[i_anchor]) >= 0.0 else -1.0
         g_rpa = (sgn0 * g_rpa_raw) / max(1.0e-12, float(np.max(np.abs(g_rpa_raw))))
 
-        # Eliashberg lowest positive Matsubara frequency `n_matsubara // 2`
+        # Eliashberg lowest positive Matsubara frequency `i * pi * kT` (index 0)
         phi_arr = np.asarray(el["solution"].phi, dtype=np.complex128)
-        iw0 = phi_arr.shape[1] // 2
+        iw0 = 0
         g_eli = _align_gap_sign(phi_arr[0, iw0, :], g_rpa)
 
         # Project `FLEX` gap onto the identical `fp.fermi_surface` contour!
@@ -167,7 +179,7 @@ def build_tab1_fluctuation_pairing() -> Dict[str, Any]:
         wtb_c = layered_stack_wannier(t=1.0, t_prime=-0.16, n_layers=2, t_perp=tpv)
         kern_c = hubbard_kernel(list(wtb_c.orbital_site_indices), 1.85)
         ns_c = normal_state(wtb_c, nk=nk, kT=kT, density=1.78)
-        fp_c = run_fluctuation_pairing(wtb_c, kT=kT, density=1.78, kernel=kern_c, nk=nk, nk_fs=16, n_eig=6)
+        fp_c = run_fluctuation_pairing(wtb_c, kT=kT, density=1.78, kernel=kern_c, nk=nk, nk_fs=32, n_eig=6)
         b1_v, a1_v = 0.0, 0.0
         for cl_item in fp_c.classification:
             ev_v = float(cl_item["eigenvalues"][0])
@@ -178,11 +190,12 @@ def build_tab1_fluctuation_pairing() -> Dict[str, Any]:
         rpa_b1g.append(b1_v)
         rpa_a1g.append(a1_v)
 
-        el_c = run_linearized_eliashberg(ns_c, kern_c, n_matsubara=12, nk_fs=16, n_eig=3)
+        el_c = run_linearized_eliashberg(ns_c, kern_c, n_matsubara=12, nk_fs=32, n_eig=3)
         eli_lead.append(float(el_c["eigenvalues"][0]))
 
-        flx_c = run_flex(wtb_c, kern_c, kT=kT, density=1.78, nk=nk, n_freq=24, max_iter=35, tol=1.0e-5)
-        fg_c = run_flex_gap(flx_c, ns=ns_c, nk_fs=16, n_eig=3)
+        flx_c = run_flex(wtb_c, kern_c, kT=kT, density=1.78, nk=16, n_freq=24, max_iter=35, tol=1.0e-5)
+        ns_cf = normal_state(wtb_c, nk=16, kT=kT, density=1.78)
+        fg_c = run_flex_gap(flx_c, ns=ns_cf, nk_fs=24, n_eig=3)
         flex_lead.append(float(fg_c["solutions"]["dynamic"]["eigenvalues"][0]))
         lead_irreps_flex.append(str(fg_c["solutions"]["dynamic"]["classification"][0]["irrep"]))
 
@@ -240,8 +253,9 @@ def build_tab2_spin_fluctuation_nmr() -> Dict[str, Any]:
         m_korr, o_korr = [], []
         for tk in temps_K:
             kt_dimless = (kb_eV_per_K * tk) / t_eV
-            ns = normal_state(wtb, nk=24, kT=kt_dimless, density=0.86)
-            res = nmr_observables(ns, kern, [nuc_M, nuc_O], energy_unit_eV=t_eV, check_broadening=False)
+            ns = normal_state(wtb, nk=128, kT=kt_dimless, density=0.86)
+            eta_nmr = max(0.20 * kt_dimless, 0.008)
+            res = nmr_observables(ns, kern, [nuc_M, nuc_O], energy_unit_eV=t_eV, eta=eta_nmr, check_broadening=False)
             alpha_s_list.append(float(res["alpha_spin"]))
             rm, ro = res["nuclei"][0], res["nuclei"][1]
             m_t1t.append(float(rm["inv_T1T_s_inv_K_inv"]))
@@ -361,19 +375,257 @@ def build_tab3_mott_dmft() -> Dict[str, Any]:
     }
 
 
+def build_tab4_nambu_sc() -> Dict[str, Any]:
+    t0 = time.perf_counter()
+    kT_inst = 0.20
+    t_ratios = [0.16, 0.25, 0.38, 0.52, 0.66, 0.78, 0.88, 0.95, 1.02, 1.12]
+    kT_values = [kT_inst * r for r in t_ratios]
+    nk_scf = 32
+    nk_fine = 256
+
+    configs = [
+        (
+            "bilayer_spm",
+            "Bilayer Interlayer A₁g s_± (Sign-Reversing Full Gap)",
+            layered_stack_wannier(n_layers=2, t=1.0, t_prime=-0.20, t_perp=1.20),
+            with_intersite_terms(
+                hubbard_kernel([0, 1], U=0.0),
+                exchange_bonds=[(0, 1, (0, 0), 2.0)],
+                exchange_origin="independent_exchange",
+            ),
+            1.70,
+            NuclearSite("X", 10.0, [(0, (0, 0), 5.0), (1, (0, 0), 5.0)]),
+        ),
+        (
+            "single_dwave",
+            "Unconventional Nodal B₁g d_{x²−y²} (Antiferromagnetic Exchange)",
+            layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.20),
+            with_intersite_terms(
+                hubbard_kernel([0], U=0.0),
+                exchange_bonds=[(0, 0, (1, 0), 1.5), (0, 0, (0, 1), 1.5)],
+                exchange_origin="independent_exchange",
+            ),
+            0.85,
+            NuclearSite("X", 10.0, [(0, (0, 0), 5.0)]),
+        ),
+        (
+            "single_spp",
+            "Conventional Isotropic A₁g s_++ (Attractive-U BCS Reference)",
+            layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.20),
+            hubbard_kernel([0], U=-2.5),
+            0.85,
+            NuclearSite("X", 10.0, [(0, (0, 0), 5.0)]),
+        ),
+    ]
+
+    def _yosida_ratio_fine(wtb_m: Any, delta_coarse: np.ndarray, kt_val: float, dens: float, channel: str = "singlet") -> float:
+        d_fine = _resize_delta_fourier(delta_coarse, (nk_fine, nk_fine))
+        bdg_f = run_nambu_bdg(
+            wtb_m,
+            None,
+            kT=kt_val,
+            nk=nk_fine,
+            density=dens,
+            channel=channel,
+            pairing_source="fixed_gap",
+            fixed_delta_k=d_fine,
+        )
+        m_orb = int(bdg_f.h_k.shape[-1])
+        ev_sc = bdg_f.evals
+        ev_n = np.linalg.eigvalsh(bdg_f.h_k - bdg_f.mu_normal * np.eye(m_orb, dtype=np.complex128)[None, None, :, :])
+        # Exact q = 0 Pauli spin susceptibility chi_s(q=0) = (1/Nk) sum_k sum_n (-df(E_n)/dE_n)
+        # Note: Nambu spectrum has both +E and -E, so 0.5 * sum_{2M} (-df/dE) = sum_{M} (-df/dE)
+        def _mdf_mean(e_arr: np.ndarray) -> float:
+            x = np.clip(e_arr / (2.0 * kt_val), -300.0, 300.0)
+            return float(np.mean(np.sum(1.0 / (4.0 * kt_val * (np.cosh(x) ** 2)), axis=-1)))
+
+        chi_sc = 0.5 * _mdf_mean(ev_sc)
+        chi_n = _mdf_mean(ev_n)
+        return chi_sc / max(chi_n, 1.0e-300)
+
+    states_out: Dict[str, Any] = {}
+    for key, label, wtb_m, kern_m, dens, nuc in configs:
+        cal = calibrate_nambu_coupling_to_instability(
+            wtb_m, kern_m, kT_inst=kT_inst, nk=nk_scf, density=dens, pairing_source="bare"
+        )
+        v_scale = float(cal["vertex_scale"])
+
+        # Temperature sweep on nk=32 for converged order parameter + NMR 1/T1
+        scan = scan_superconducting_temperature_evolution(
+            wtb_m,
+            kern_m,
+            kT_values,
+            nuclei=[nuc],
+            nk=nk_scf,
+            density=dens,
+            pairing_source="bare",
+            vertex_scale=v_scale,
+            eta_nmr=0.08,
+        )
+        pts = scan["points"]
+
+        # Re-solve converged gaps at each T and compute fine-mesh Yosida Knight ratio
+        gaps_over_kt = []
+        yosida_fine = []
+        inv_t1_vals = []
+        inv_t1t_vals = []
+        inv_t1_ratio_same = []
+        prev_b = None
+        bdg_by_r: Dict[float, Any] = {}
+        for r_val in sorted(t_ratios, reverse=True):
+            kt_i = kT_inst * r_val
+            b_i = run_nambu_bdg(
+                wtb_m,
+                kern_m,
+                kT=kt_i,
+                nk=nk_scf,
+                density=dens,
+                pairing_source="bare",
+                vertex_scale=v_scale,
+                initial_delta=(prev_b if (prev_b is not None and prev_b.superconducting and prev_b.converged) else None),
+            )
+            if b_i.superconducting and b_i.converged:
+                prev_b = b_i
+            bdg_by_r[r_val] = b_i
+
+        for r_val, pt in zip(t_ratios, pts):
+            b_i = bdg_by_r[r_val]
+            gaps_over_kt.append(float(b_i.max_gap) / kT_inst)
+            if b_i.superconducting:
+                yosida_fine.append(_yosida_ratio_fine(wtb_m, b_i.delta_k, kT_inst * r_val, dens))
+            else:
+                yosida_fine.append(1.0)
+            nmr_0 = pt["nmr"][0]
+            inv_t1_vals.append(float(nmr_0["inv_T1_s_inv"]))
+            inv_t1t_vals.append(float(nmr_0["inv_T1T_s_inv_K_inv"]))
+            inv_t1_ratio_same.append(float(nmr_0["inv_T1_ratio_vs_normal_same_T"]))
+
+        # Normalize 1/T1 and 1/(T1T) to T_inst (first normal-state point above T_inst, T/T_inst = 1.02)
+        i_ref = t_ratios.index(1.02)
+        t1_ref = max(inv_t1_vals[i_ref], 1.0e-300)
+        t1t_ref = max(inv_t1t_vals[i_ref], 1.0e-300)
+        inv_t1_norm = [v / t1_ref for v in inv_t1_vals]
+        inv_t1t_norm = [v / t1t_ref for v in inv_t1t_vals]
+
+        # Low-T spectroscopy at T / T_inst = 0.18 (kT = 0.036) on fine 256x256 mesh
+        kT_low = 0.18 * kT_inst
+        bdg_low_32 = run_nambu_bdg(
+            wtb_m,
+            kern_m,
+            kT=kT_low,
+            nk=nk_scf,
+            density=dens,
+            pairing_source="bare",
+            vertex_scale=v_scale,
+            initial_delta=bdg_by_r[0.16],
+        )
+        d0_low = float(bdg_low_32.max_gap)
+        d_low_fine = _resize_delta_fourier(bdg_low_32.delta_k, (nk_fine, nk_fine))
+        bdg_low_fine = run_nambu_bdg(
+            wtb_m,
+            None,
+            kT=kT_low,
+            nk=nk_fine,
+            density=dens,
+            pairing_source="fixed_gap",
+            fixed_delta_k=d_low_fine,
+        )
+        spec = compute_superconducting_spectroscopy(
+            bdg_low_fine,
+            omega_max=2.6 * d0_low,
+            n_omega=241,
+            eta=0.055,
+            kernel_type="gaussian",
+        )
+        i_w0 = int(np.argmin(np.abs(spec.omegas)))
+        n0_norm = max(float(spec.dos_normal_per_spin[i_w0]), 1.0e-300)
+        dos_over_n0 = spec.dos_per_spin / n0_norm
+
+        # Electronic Raman on 96x96 mesh for clean sub-gap curves
+        d_ram = _resize_delta_fourier(bdg_low_32.delta_k, (96, 96))
+        bdg_ram = run_nambu_bdg(
+            wtb_m,
+            None,
+            kT=kT_low,
+            nk=96,
+            density=dens,
+            pairing_source="fixed_gap",
+            fixed_delta_k=d_ram,
+        )
+        ram = compute_superconducting_electronic_raman(
+            bdg_ram,
+            channels=("A1g", "B1g", "B2g"),
+            omega_max=3.2 * d0_low,
+            n_omega=141,
+            eta=0.04,
+        )
+
+        # 2D BKT phase-stiffness estimate
+        bkt = estimate_bkt_temperature(
+            wtb_m,
+            kern_m,
+            kT_inst=kT_inst,
+            nk=nk_scf,
+            density=dens,
+            pairing_source="bare",
+            vertex_scale=v_scale,
+            n_grid=10,
+        )
+        bkt_pts = bkt["points"]
+        cls = bdg_low_32.symmetry_classification or {}
+        states_out[key] = {
+            "key": key,
+            "label": label,
+            "kT_inst": kT_inst,
+            "two_delta0_over_kBTinst": round(2.0 * d0_low / kT_inst, 4),
+            "max_gap_lowT": round(d0_low, 5),
+            "condensation_energy_lowT": round(float(bdg_low_32.condensation_energy), 5),
+            "irrep": str(cls.get("irrep", "A1g")),
+            "is_s_plus_minus": bool(cls.get("is_s_plus_minus", False)),
+            "gap_morphology": str(spec.gap_morphology),
+            "zero_bias_dos_ratio": round(float(spec.zero_bias_dos_ratio), 5),
+            "hebel_slichter_peak_ratio": round(float(scan["hebel_slichter_peak_ratio"]), 4),
+            "has_hebel_slichter_peak": bool(scan["has_hebel_slichter_peak"]),
+            "T_over_Tinst": t_ratios,
+            "max_gap_over_kBTinst": _round_list(gaps_over_kt, 5),
+            "inv_T1_over_T1_Tc": _round_list(inv_t1_norm, 5),
+            "inv_T1T_over_T1T_Tc": _round_list(inv_t1t_norm, 5),
+            "inv_T1_ratio_same_T": _round_list(inv_t1_ratio_same, 5),
+            "yosida_knight_ratio": _round_list(yosida_fine, 5),
+            "omegas_over_Delta0": _round_list(spec.omegas / d0_low, 5),
+            "dos_over_N0": _round_list(dos_over_n0, 5),
+            "didv_normalized": _round_list(spec.didv_normalized, 5),
+            "T_BKT_over_Tinst": round(float(bkt["bkt_to_mean_field_ratio"]), 4),
+            "phase_fluctuation_suppression": round(float(bkt["phase_fluctuation_suppression"]), 4),
+            "bkt_T_over_Tinst": _round_list([p["T_over_Tinst"] for p in bkt_pts], 4),
+            "phase_stiffness_over_kBTinst": _round_list([p["phase_stiffness_iso"] / kT_inst for p in bkt_pts], 5),
+            "nk_line_over_kBTinst": _round_list([p["nk_line_2_over_pi_kT"] / kT_inst for p in bkt_pts], 5),
+            "raman_omegas_over_Delta0": _round_list(ram.omegas / d0_low, 5),
+            "raman_A1g_screened": _round_list(ram.chi_imag_screened["A1g"], 5),
+            "raman_B1g_screened": _round_list(ram.chi_imag_screened["B1g"], 5),
+            "raman_B2g_screened": _round_list(ram.chi_imag_screened["B2g"], 5),
+            "raman_A1g_backflow_ratio": round(float(ram.backflow_suppression_ratio["A1g"]), 4),
+        }
+
+    print(f"[Tab 4] Ordered SC Nambu-BdG built in {time.perf_counter() - t0:.2f}s")
+    return {
+        "kT_inst": kT_inst,
+        "states": states_out,
+    }
+
+
 def main() -> None:
     out_path = ROOT / "docs" / "fluctuation_sc_dmft_results.json"
-    existing_tab4 = None
+    existing_tab3 = None
     if out_path.exists():
-        existing_tab4 = json.loads(out_path.read_text(encoding="utf-8")).get("tab4_nambu_sc")
+        existing_tab3 = json.loads(out_path.read_text(encoding="utf-8")).get("tab3")
     payload = {
         "software": eq.software_provenance(),
         "tab1": build_tab1_fluctuation_pairing(),
         "tab2": build_tab2_spin_fluctuation_nmr(),
-        "tab3": build_tab3_mott_dmft(),
+        "tab3": existing_tab3 if existing_tab3 is not None else build_tab3_mott_dmft(),
+        "tab4_nambu_sc": build_tab4_nambu_sc(),
     }
-    if existing_tab4 is not None:
-        payload["tab4_nambu_sc"] = existing_tab4
     out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 

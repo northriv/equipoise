@@ -56,6 +56,7 @@ from equipoise.symmetry import (
     verify_symmetry_reduction_against_unreduced,
 )
 from equipoise.thermo_dynamics import run_finite_t_spin_dynamics
+from equipoise.metts import run_metts_thermodynamics
 from equipoise.tpq import run_tpq_thermodynamics
 
 KB_MEV_PER_K = 8.617333262e-2
@@ -138,18 +139,28 @@ def build_tab1_finite_t_solvers() -> Dict[str, Any]:
     cmp = eq.compare_finite_t_solvers(
         sp8,
         temperatures_K=temps_8,
-        solvers=("exact_full", "purification", "ftlm", "tpq", "metts"),
-        chi_max=20,
+        solvers=("exact_full", "purification", "ftlm", "tpq"),
+        chi_max=80,
         ftlm_samples=24,
         ftlm_krylov_dim=36,
         tpq_samples=16,
-        metts_samples=16,
         seed=42,
     )
+    t_metts0 = time.perf_counter()
+    rm_metts = run_metts_thermodynamics(
+        sp8,
+        temps_8,
+        chi_max=80,
+        n_samples=64,
+        n_warmup=3,
+        compute_susceptibility=True,
+        seed=42,
+    )
+    metts_elapsed = time.perf_counter() - t_metts0
     naive_curie = _exact_naive_curie_vs_kubo_chi_zz(sp8, temps_8)
 
     solvers_p8: Dict[str, Any] = {}
-    for s_name in ("exact_full", "ftlm", "tpq", "purification", "metts"):
+    for s_name in ("exact_full", "ftlm", "tpq", "purification"):
         rn = cmp.runs[s_name]
         solvers_p8[s_name] = {
             "u_meV": _round_list(rn["u_meV"], 5),
@@ -160,6 +171,22 @@ def build_tab1_finite_t_solvers() -> Dict[str, Any]:
             "max_chi_diff_emu_mol": round(float(rn.get("max_abs_chi_zz_diff_emu_mol", 0.0)), 6),
             "elapsed_s": round(float(rn["elapsed_s"]), 3),
         }
+    u_ref_arr = np.asarray(cmp.runs["exact_full"]["u_meV"], dtype=np.float64)
+    chi_ref_arr = np.asarray(cmp.runs["exact_full"]["chi_zz_emu_per_mol"], dtype=np.float64)
+    metts_chi_zz = rm_metts.chi_kubo_tensor_emu_per_mol[:, 2, 2]
+    metts_chi_zz_err = rm_metts.chi_kubo_tensor_err_emu_per_mol[:, 2, 2]
+    solvers_p8["metts"] = {
+        "u_meV": _round_list(rm_metts.internal_energy_per_site_meV, 5),
+        "u_err_meV": _round_list(rm_metts.internal_energy_err_meV, 5),
+        "cv_J_mol_K": _round_list(rm_metts.specific_heat_J_per_mol_K, 4),
+        "cv_err_J_mol_K": _round_list(rm_metts.specific_heat_err_J_per_mol_K, 4),
+        "s_J_mol_K": None,
+        "chi_zz_kubo_emu_mol": _round_list(metts_chi_zz, 5),
+        "chi_zz_err_emu_mol": _round_list(metts_chi_zz_err, 5),
+        "max_energy_diff_meV": round(float(np.max(np.abs(rm_metts.internal_energy_per_site_meV - u_ref_arr))), 5),
+        "max_chi_diff_emu_mol": round(float(np.max(np.abs(metts_chi_zz - chi_ref_arr))), 6),
+        "elapsed_s": round(float(metts_elapsed), 3),
+    }
 
     # Beyond-dense-ED `N = 18` (`3 x 2` Kagome antiferromagnet, `2^18 = 262,144` states): full-space `cTPQ` vs `mTPQ`
     temps_18 = np.array([2.0, 3.0, 4.5, 6.8, 10.0, 15.0, 22.0, 34.0, 52.0], dtype=np.float64)

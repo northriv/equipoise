@@ -201,15 +201,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <p>Momentum-space and dynamical-mean-field correlated-electron engines: how retardation and self-energy feedback reshape Fermi-surface pairing between nodal d-wave and interlayer s±, how hyperfine form factors filter antiferromagnetic spin fluctuations in NMR, and how single-site Mott localization differs from bilayer-rung singlet formation.</p>
     </div>
 
-    <!-- KNOWN-ERROR NOTE: remove here and in the builder once the data are recomputed (docs/audits/AUDIT_HANDOFF.md) -->
-    <div class="eq-notice" role="note" style="margin-bottom:13px; padding:10px 14px; border:1px solid var(--border); border-left:4px solid var(--amber); border-radius:8px; background:var(--card-2); font-size:12.8px;">
-      <p style="margin:0;"><b>Known errors (noted 24 December 2026).</b> Some of the numbers and curves in tabs 1, 2 and 4 are wrong. The pairing symmetries and the position of the crossover in tab 1, tab 3, and <code>2Δ₀/k_B T_inst</code> and <code>T_BKT</code> in tab 4, are correct.</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 1.</b> For the single layer, the static RPA eigenvalue is 0.79, not 1.026, and the linearized Eliashberg eigenvalue is 0.435, not 0.473: the Fermi-surface mesh was too coarse. In the crossover panel, the RPA eigenvalues are off by up to 11 % for the same reason: both are too large at <code>t_⊥/t</code> = 0.35 and too small at 0.55 and 0.75. <code>Z_min</code> was read at the seventh Matsubara frequency. At the lowest frequency it is 0.38, 0.68 and 0.83 for the three presets, not 0.77, 0.89 and 0.93. The Eliashberg gap maps have the same fault and are off by up to 0.13, 0.04 and 0.10 of the maximum gap.</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 2.</b> <code>(T₁T)⁻¹</code> is 1.7 to 4.8 times too small, most of all at low temperature and strong interaction. At <code>U/t</code> = 1.60 the rate at the metal site rises by a factor of about 11 between 460 K and 85 K, not 5. All Korringa ratios are wrong as a result: at <code>U</code> = 0 and 85 K they are about 130 (metal) and 0.52 (oxygen), not 57 and 0.25, so “Korringa Ratio ≈ 1” in the menu holds for neither site. The Knight shifts at 85 K are 8 to 16 % too low, and the Stoner factor <code>α_S</code> at 85 K and <code>U/t</code> = 1.60 is 0.933, not 0.960.</p>
-      <p style="margin:0; margin-top:6px;"><b>Tab 4.</b> The low-temperature density of states, <code>dI/dV</code> and Raman curves were computed on a mesh that is too coarse, so their shapes are not reliable. For example, the d-wave density of states is 0.035 at <code>ω = 0</code> and 0.29 at <code>0.5 Δ₀</code>, not 0.102 and 0.077, and the <code>s_±</code> value at <code>ω = Δ₀</code> is 1.87, not 4.01. The <code>ω³</code> law of the <code>B₁g</code> Raman channel in the d-wave state cannot be seen in the plotted curve. At <code>0.16 T_inst</code> the d-wave Knight shift ratio is 0.053, not 0.112, and the d-wave <code>1/T₁</code> is also too large. At <code>0.95 T_inst</code> the gap in units of <code>k_B T_inst</code> is 0.70 for <code>s_++</code> and 0.67 for <code>s_±</code>, not 0.61 and 0.53, and the phase stiffness of these two states is too small. The Hebel–Slichter ratios are 1.63 (<code>s_++</code>) and 1.00 (d-wave) on a converged mesh, not 1.50 and 0.89, and they depend on the chosen broadening. The BCS value 3.528 applies to s-wave states; the weak-coupling value for the d-wave state is 4.28.</p>
-      <p style="margin:0; margin-top:6px;">The data will be recomputed after the code is corrected (details: <a href="https://github.com/northriv/equipoise/blob/main/docs/audits/AUDIT_HANDOFF.md" target="_blank" rel="noopener" style="color:var(--accent)">audit record</a>, WP27 and WP28).</p>
-    </div>
-
     <details class="eq-spec-box" open>
       <summary>
         <span>▾ Which calculation produced which panel</span>
@@ -218,8 +209,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div style="padding: 10px 14px 12px;">
         <table class="mtable">
           <tr><th>Tab / panel</th><th>Model</th><th>Method</th><th>Exact or approximate</th></tr>
-          <tr><td>1 · Fermi-surface gap <code>Δ(k_F)</code> &amp; <code>t_⊥/t</code> crossover</td><td>2D single-layer and bilayer square-lattice Hubbard models (<code>k_B T / t = 0.08</code>, <code>nk = 16</code> Brillouin-zone mesh)</td><td>Three diagram hierarchies on the identical Fermi-surface contour: Static <code>RPA</code> (<code>run_fluctuation_pairing</code>), Matsubara <code>Linearized Eliashberg</code> with <code>Z(iω_n)</code> renormalization (<code>run_linearized_eliashberg</code>), and conserving self-consistent <code>FLEX</code> + linearized <code>FLEX</code> gap (<code>run_flex_gap</code>)</td><td>Approximate weak-to-intermediate-coupling fluctuation diagram hierarchies (point-group irrep classification exact on the discretized Fermi surface; <code>T_c</code> claims refused until <code>λ = 1</code>)</td></tr>
-          <tr><td>2 · Spin-fluctuation NMR <code>(T₁T)⁻¹</code> &amp; <code>K(T)</code></td><td>2D doped square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86, nk = 24</code>) across <code>T = 85..460 K</code> and <code>U/t ∈ {0, 1.30, 1.60}</code></td><td><code>RPA</code> q-resolved dynamic spin spectral slope <code>lim_{ω→0} χ''(q, ω)/ω</code> contracted with site-specific hyperfine form factors <code>|F_M(q)|²</code> (on-site + 4 NN) vs <code>|F_O(q)|² ∝ cos²(q_x/2)</code> (symmetric bridging ligand)</td><td>Approximate (paramagnetic <code>RPA</code> spin susceptibility; strict Stoner stability check <code>α_S &lt; 1</code>)</td></tr>
+          <tr><td>1 · Fermi-surface gap <code>Δ(k_F)</code> &amp; <code>t_⊥/t</code> crossover</td><td>2D single-layer and bilayer square-lattice Hubbard models (<code>k_B T / t = 0.08</code>, <code>nk = 32, nk_fs = 48</code>)</td><td>Three diagram hierarchies on the identical Fermi-surface contour: Static <code>RPA</code> (<code>run_fluctuation_pairing</code>), Matsubara <code>Linearized Eliashberg</code> with <code>Z(iω_n)</code> renormalization (<code>run_linearized_eliashberg</code>), and conserving self-consistent <code>FLEX</code> + linearized <code>FLEX</code> gap (<code>run_flex_gap</code>)</td><td>Approximate weak-to-intermediate-coupling fluctuation diagram hierarchies (point-group irrep classification exact on the discretized Fermi surface; <code>T_c</code> claims refused until <code>λ = 1</code>)</td></tr>
+          <tr><td>2 · Spin-fluctuation NMR <code>(T₁T)⁻¹</code> &amp; <code>K(T)</code></td><td>2D doped square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86, nk = 128</code>) across <code>T = 85..460 K</code> and <code>U/t ∈ {0, 1.30, 1.60}</code></td><td><code>RPA</code> q-resolved dynamic spin spectral slope <code>lim_{ω→0} χ''(q, ω)/ω</code> contracted with site-specific hyperfine form factors <code>|F_M(q)|²</code> (on-site + 4 NN) vs <code>|F_O(q)|² ∝ cos²(q_x/2)</code> (symmetric bridging ligand)</td><td>Approximate (paramagnetic <code>RPA</code> spin susceptibility; strict Stoner stability check <code>α_S &lt; 1</code>)</td></tr>
           <tr><td>3 · Mott <code>ED-DMFT</code> vs Bilayer-Rung <code>CDMFT</code></td><td>Half-filled particle-hole-symmetric Hubbard model on the Bethe lattice (<code>D = 500 meV, T = 45 K</code>) across <code>U/D ∈ [0.4, 3.4]</code>; bilayer rung adds <code>t_⊥ = 180 meV, J_⊥ = 85 meV</code></td><td>Exact multi-sector Lehmann impurity solver (<code>n_bath = 4</code>, <code>4⁵ = 1024</code> Fock states per site/channel) iterated to DMFT / 2-site rung-CDMFT self-consistency, plus bath-pole-free Dyson Thiele Padé real-frequency continuation (<code>η = 32 meV</code>)</td><td>Impurity step is exact for the 5-orbital star bath; DMFT local-self-energy ansatz and finite-bath discretization are controlled approximations</td></tr>
           <tr><td>4 · Ordered SC (<code>T &lt; T_inst</code>): Nambu-BdG, STM / Raman, NMR <code>1/T₁</code> &amp; 2D <code>T_BKT</code></td><td>Generic 2D square-lattice single-layer and bilayer Hubbard/exchange models calibrated to <code>k_B T_inst = 0.20</code> (<code>nk = 32</code>): bilayer <code>A₁g s_±</code>, nodal <code>B₁g d_{x²−y²}</code>, and isotropic <code>A₁g s_++</code></td><td>Self-consistent Nambu–Gor'kov BdG solver (<code>superconducting_nambu.run_nambu_bdg</code>), STM <code>dI/dV</code> (<code>compute_superconducting_spectroscopy</code>), Coulomb-screened electronic Raman <code>χ''(ω)</code> (<code>compute_superconducting_electronic_raman</code>), coherence-factor NMR <code>1/T₁(T)</code>, and Peierls 2D phase stiffness <code>J_s(T)</code> with Nelson–Kosterlitz <code>T_BKT</code> (<code>estimate_bkt_temperature</code>)</td><td>Mean-field self-consistent Nambu-BdG below <code>T_inst</code> with exact Type-II coherence factors, Coulomb backflow screening, and exact Peierls Daleckii–Krein stiffness (<code>tc_claim_refused = True</code>)</td></tr>
         </table>
@@ -256,7 +247,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-sc-fs">2D Brillouin-zone Fermi-surface gap Δ(k_F)</h3>
           <p>In the single-layer and weak-<code>t_⊥</code> bilayer regimes, <code>(π, π)</code> antiferromagnetic spin fluctuations force a sign change across the zone diagonals <code>|k_x| = |k_y|</code> (<code>B₁g d_{x²−y²}</code>). At large interlayer hopping <code>t_⊥/t = 1.25</code>, interlayer pair scattering favors a nodeless gap of opposite sign between bonding and antibonding Fermi sheets (<code>A₁g s_±</code>).</p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The RPA and linearized Eliashberg eigenvalues of the single layer, <code>Z_min</code> and the Eliashberg gap maps contain known errors; see the note at the top of the page.</p>
           <canvas id="cv-sc-fs" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Δ(k_F) &gt; 0 (Positive Lobe / Sheet)</span>
@@ -268,7 +258,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3>Bilayer d_{x²−y²} (B₁g) → s_± (A₁g) crossover &amp; diagram renormalization</h3>
           <p>Increasing interlayer hopping <code>t_⊥/t</code> in the bilayer Hubbard model drives a sharp symmetry transition from intralayer <code>B₁g</code> (<code>d_{x²−y²}</code>) to interlayer <code>A₁g</code> (<code>s_±</code>) near <code>t_⊥/t ≈ 0.8</code> across <code>Static RPA</code>, <code>Linearized Eliashberg</code>, and self-consistent <code>FLEX</code>.</p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The RPA eigenvalues are off by up to 11 %; see the note at the top of the page.</p>
           <canvas id="cv-sc-cross" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>Static RPA λ(B₁g d-wave)</span>
@@ -286,9 +275,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       <div class="controls">
         <label>Correlation Strength U/t:
           <select id="sel-nmr-u" onchange="renderTab1()">
-            <option value="u0p0">U/t = 0.00 (Non-Interacting Fermi Liquid · Korringa Ratio ≈ 1)</option>
+            <option value="u0p0">U/t = 0.00 (Non-Interacting Fermi Liquid · Hyperfine Form-Factor Baseline)</option>
             <option value="u1p3">U/t = 1.30 (Moderate Antiferromagnetic Spin Fluctuations)</option>
-            <option value="u1p60" selected>U/t = 1.60 (Strong Antiferromagnetic Fluctuations · α_S → 0.96)</option>
+            <option value="u1p60" selected>U/t = 1.60 (Strong Antiferromagnetic Fluctuations · α_S → 0.93)</option>
           </select>
         </label>
         <label>Right panel observable:
@@ -303,19 +292,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3>Spin-lattice relaxation (T₁T)⁻¹(T): metal site vs bridging oxygen form-factor filtering</h3>
           <p>As temperature drops at <code>U/t = 1.60</code>, antiferromagnetic fluctuations near <code>Q = (π, π)</code> strongly enhance <code>(T₁T)⁻¹</code> at the on-site metal nucleus (cyan). At the symmetric planar bridging oxygen site (teal), the geometric hyperfine form factor <code>|F_O(q)|² ∝ cos²(q_x/2)</code> vanishes at <code>Q = (π, π)</code>, filtering out the antiferromagnetic peak.</p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These rates are 1.7 to 4.8 times too small; see the note at the top of the page.</p>
           <canvas id="cv-nmr-t1t" width="580" height="320"></canvas>
           <div class="legend">
             <span><i class="sw" style="background:#38bdf8"></i>On-Site Metal Nucleus M-Site: (T₁T)⁻¹ [s⁻¹K⁻¹]</span>
             <span><i class="sw" style="background:#2dd4bf"></i>Planar Bridging Oxygen O-Site (×5 scaled): 5·(T₁T)⁻¹</span>
             <span><i class="sw" style="background:#94a3b8"></i>U/t = 0 Non-Interacting M-Site Baseline (dashed)</span>
           </div>
-          <div class="method"><b>Model</b> 2D square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86</code>). <b>Method</b> Moriya q-summed RPA spin spectral slope <code>∑_q |F(q)|² χ''(q, ω)/ω</code> on a <code>24×24</code> mesh. <b>Status</b> paramagnetic RPA approximation. <b>Code</b> <code>fluctuation_nmr.nmr_observables</code></div>
+          <div class="method"><b>Model</b> 2D square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86</code>). <b>Method</b> Moriya q-summed RPA spin spectral slope <code>∑_q |F(q)|² χ''(q, ω)/ω</code> on a <code>128×128</code> mesh. <b>Status</b> paramagnetic RPA approximation. <b>Code</b> <code>fluctuation_nmr.nmr_observables</code></div>
         </div>
         <div class="card">
           <h3 id="title-nmr-right">Korringa ratio K(T): diagnostic of q = (π, π) vs q = 0 fluctuations</h3>
           <p id="desc-nmr-right"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The Korringa ratios and the low-temperature Knight shifts contain known errors; see the note at the top of the page.</p>
           <canvas id="cv-nmr-right" width="580" height="320"></canvas>
           <div class="legend" id="leg-nmr-right"></div>
           <div class="method"><b>Model</b> same two nuclear sites (<code>M-site</code> vs bridging <code>O-site</code>). <b>Method</b> uniform <code>q = 0</code> RPA Knight shift <code>K_spin</code> and dimensionless Korringa ratio relative to <code>S₀ = (ħ/4πk_B)(γ_e/γ_n)²</code>. <b>Status</b> paramagnetic RPA approximation. <b>Code</b> <code>fluctuation_nmr.korringa_constant_s_K</code></div>
@@ -396,7 +383,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-nb-left">Low-T Quasiparticle DOS N_SC(ω) &amp; STM dI/dV</h3>
           <p id="desc-nb-left"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">These curves are not converged; see the note at the top of the page.</p>
           <canvas id="cv-nb-left" width="580" height="340"></canvas>
           <div class="legend" id="leg-nb-left"></div>
           <div class="method" id="meth-nb-left"></div>
@@ -404,7 +390,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="card">
           <h3 id="title-nb-right">NMR 1/T₁(T) &amp; Hebel–Slichter Coherence Peak</h3>
           <p id="desc-nb-right"></p>
-          <p class="eq-notice-card" style="margin:6px 0; padding-left:8px; border-left:3px solid var(--amber); font-size:12.3px; color:var(--fg);">The lowest-temperature d-wave points, the points at <code>0.95 T_inst</code> and the Hebel–Slichter ratios contain known errors; see the note at the top of the page.</p>
           <canvas id="cv-nb-right" width="580" height="340"></canvas>
           <div class="legend" id="leg-nb-right"></div>
           <div class="method" id="meth-nb-right"></div>
@@ -681,8 +666,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const S = allS[sKey];
 
       const hsTag = S.has_hebel_slichter_peak ? "Coherence Peak" : "Suppressed (Sign-Changing)";
+      const bcsRef = (sKey === "single_dwave") ? "d-wave BCS: 4.28" : "s-wave BCS: 3.528";
       document.getElementById("kpi-tab3").innerHTML = `
-        <div class="kpi"><div class="k">Coupling Ratio 2Δ₀ / k_B T_inst</div><div class="v">${S.two_delta0_over_kBTinst.toFixed(3)} (BCS: 3.528)</div></div>
+        <div class="kpi"><div class="k">Coupling Ratio 2Δ₀ / k_B T_inst</div><div class="v">${S.two_delta0_over_kBTinst.toFixed(3)} (${bcsRef})</div></div>
         <div class="kpi"><div class="k">Hebel–Slichter Peak Ratio</div><div class="v">${S.hebel_slichter_peak_ratio.toFixed(3)}× · ${hsTag}</div></div>
         <div class="kpi"><div class="k">Zero-Bias Tunneling N(0)/N_N(0)</div><div class="v">${S.zero_bias_dos_ratio.toFixed(4)} (${S.gap_morphology})</div></div>
         <div class="kpi"><div class="k">2D Phase-Stiffness T_BKT / T_inst</div><div class="v">${S.T_BKT_over_Tinst.toFixed(3)} (J_s(0)=${S.phase_stiffness_over_kBTinst[0].toFixed(2)} kT_inst)</div></div>
@@ -710,7 +696,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       } else {
         document.getElementById("title-nb-left").textContent = `Screened Electronic Raman χ''(ω) [${S.irrep}${S.is_s_plus_minus ? " s_±" : ""}]`;
         document.getElementById("desc-nb-left").innerHTML =
-          `Coulomb backflow screening suppresses isotropic <code>A₁g</code> Raman (ratio <code>${S.raman_A1g_backflow_ratio.toFixed(2)}</code>), while <code>B₁g</code> (antinodal) and <code>B₂g</code> (nodal) remain unscreened and resolve the <code>2Δ₀</code> pair-breaking peak and sub-gap <code>ω³</code> vs <code>ω</code> power laws in <code>d_{x²−y²}</code>.`;
+          `Coulomb backflow screening suppresses isotropic <code>A₁g</code> Raman (ratio <code>${S.raman_A1g_backflow_ratio.toFixed(2)}</code>), while <code>B₁g</code> (antinodal) and <code>B₂g</code> (nodal) remain unscreened and resolve the <code>2Δ₀</code> pair-breaking peak with stronger sub-gap suppression in <code>B₁g</code> than <code>B₂g</code> for nodal <code>d_{x²−y²}</code>.`;
         document.getElementById("leg-nb-left").innerHTML = `
           <span><i class="sw" style="background:#38bdf8"></i>Screened B₁g (Antinodal)</span>
           <span><i class="sw" style="background:#fbbf24"></i>Screened A₁g (Backflow-Corrected)</span>

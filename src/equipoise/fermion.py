@@ -165,13 +165,16 @@ def _lanczos_hermitian_sector(
     max_iter: int = 200,
     tol: float = 1e-12,
     seed: int = 42,
-) -> Tuple[float, float | None, np.ndarray]:
-    """2-pass reorthogonalized Lanczos + 2x2 Rayleigh-Ritz gap solver on a canonical fermion sector."""
+    return_diagnostics: bool = False,
+) -> Tuple[Any, ...]:
+    """Thick-restart reorthogonalized Lanczos + 2x2 Rayleigh-Ritz gap solver on a canonical fermion sector."""
     if dim <= 0:
         raise ValueError("Sector Hilbert space dimension must be >= 1")
     if dim == 1:
         v1 = np.array([1.0 + 0.0j], dtype=np.complex128)
         e0 = float(np.real(np.vdot(v1, matvec_fn(v1))))
+        if return_diagnostics:
+            return e0, None, v1, 0.0, True, 1
         return e0, None, v1
     if dim <= 256:
         eye = np.eye(dim, dtype=np.complex128)
@@ -180,83 +183,151 @@ def _lanczos_hermitian_sector(
         ev, ec = np.linalg.eigh(h_mat)
         e0 = float(ev[0])
         gap = float(max(0.0, ev[1] - ev[0])) if (compute_gap and dim >= 2) else None
+        if return_diagnostics:
+            return e0, gap, ec[:, 0].copy(), 0.0, True, dim
         return e0, gap, ec[:, 0].copy()
 
-    def run_pass(v_start: np.ndarray, orth_to: np.ndarray | None = None) -> Tuple[float, np.ndarray]:
+    max_matvecs = max(2000, int(max_iter) * 10)
+
+    def run_pass(v_start: np.ndarray, orth_to: np.ndarray | None = None) -> Tuple[float, np.ndarray, bool, int]:
         v0 = v_start.copy()
         if orth_to is not None:
             v0 -= np.vdot(orth_to, v0) * orth_to
         v0 /= float(np.linalg.norm(v0))
-        m_steps = min(int(max_iter), dim - (1 if orth_to is not None else 0))
-        V = np.zeros((m_steps, dim), dtype=np.complex128)
-        alphas = np.zeros(m_steps, dtype=np.float64)
-        betas = np.zeros(m_steps, dtype=np.float64)
+        eff_dim = dim - (1 if orth_to is not None else 0)
+        m_chunk = min(max(60, min(int(max_iter), 120)), eff_dim)
+        k_keep = min(12, max(2, m_chunk // 4))
+        V = np.zeros((m_chunk, dim), dtype=np.complex128)
+        T = np.zeros((m_chunk, m_chunk), dtype=np.complex128)
         V[0] = v0
-        k_used = m_steps
+        j_start = 0
+        total_mv = 0
         prev_e = float("inf")
-        for j in range(m_steps):
-            if (j & 7) == 0:
-                stm_check_stopped()
-            w = matvec_fn(V[j])
+        converged_pass = False
+        best_e = float("inf")
+        best_psi = v0.copy()
+
+        while total_mv < max_matvecs:
+            k_used = m_chunk
+            last_bj = 0.0
+            for j in range(j_start, m_chunk):
+                if (total_mv & 7) == 0:
+                    stm_check_stopped()
+                w = matvec_fn(V[j])
+                total_mv += 1
+                if orth_to is not None:
+                    w -= np.vdot(orth_to, w) * orth_to
+                # Full two-pass Gram-Schmidt orthogonalization against V[:j+1]
+                ov1 = V[: j + 1].conj() @ w
+                w -= ov1 @ V[: j + 1]
+                ov2 = V[: j + 1].conj() @ w
+                w -= ov2 @ V[: j + 1]
+                ov_tot = ov1 + ov2
+                T[: j + 1, j] = ov_tot
+                T[j, : j + 1] = np.conj(ov_tot)
+                T[j, j] = float(np.real(T[j, j]))
+                if orth_to is not None:
+                    w -= np.vdot(orth_to, w) * orth_to
+                bj = float(np.linalg.norm(w))
+                last_bj = bj
+                if (j >= max(10, j_start + 5) and (j - j_start) % 5 == 0) or bj < 1e-13 or j == m_chunk - 1 or total_mv >= max_matvecs:
+                    t_sub = 0.5 * (T[: j + 1, : j + 1] + T[: j + 1, : j + 1].conj().T)
+                    te, tv = np.linalg.eigh(t_sub)
+                    cur_e = float(te[0])
+                    res = bj * abs(complex(tv[j, 0]))
+                    if orth_to is None:
+                        stm_publish_krylov_step(
+                            sector_dim=dim,
+                            lanczos_iter=total_mv,
+                            max_iter=max_matvecs,
+                            ritz_energy_per_spin=cur_e,
+                            residual_norm=res,
+                        )
+                    if bj < 1e-13 or (res < tol and abs(cur_e - prev_e) < max(tol, 1e-11)):
+                        k_used = j + 1
+                        best_e = cur_e
+                        best_psi = tv[:, 0] @ V[:k_used]
+                        best_psi /= float(np.linalg.norm(best_psi))
+                        converged_pass = True
+                        break
+                    prev_e = cur_e
+                    if total_mv >= max_matvecs:
+                        k_used = j + 1
+                        best_e = cur_e
+                        best_psi = tv[:, 0] @ V[:k_used]
+                        best_psi /= float(np.linalg.norm(best_psi))
+                        break
+                if j + 1 < m_chunk:
+                    T[j, j + 1] = bj
+                    T[j + 1, j] = bj
+                    V[j + 1] = w / bj
+            if converged_pass or total_mv >= max_matvecs or last_bj < 1e-13 or m_chunk >= eff_dim:
+                if not converged_pass:
+                    t_sub = 0.5 * (T[:k_used, :k_used] + T[:k_used, :k_used].conj().T)
+                    te, tv = np.linalg.eigh(t_sub)
+                    best_e = float(te[0])
+                    best_psi = tv[:, 0] @ V[:k_used]
+                    best_psi /= float(np.linalg.norm(best_psi))
+                    if m_chunk >= eff_dim or last_bj < 1e-13:
+                        converged_pass = True
+                break
+            # Thick restart: keep lowest k_keep Ritz vectors + normalized residual vector
+            t_sub = 0.5 * (T[:m_chunk, :m_chunk] + T[:m_chunk, :m_chunk].conj().T)
+            te, tv = np.linalg.eigh(t_sub)
+            kk = min(k_keep, m_chunk - 2)
+            V_keep = tv[:, :kk].T @ V[:m_chunk]
+            # Re-orthonormalize V_keep via QR-like Gram-Schmidt for numerical safety
+            for r in range(kk):
+                for p in range(r):
+                    V_keep[r] -= np.vdot(V_keep[p], V_keep[r]) * V_keep[p]
+                V_keep[r] /= float(np.linalg.norm(V_keep[r]))
+            V[:kk] = V_keep
+            v_next = w / last_bj
             if orth_to is not None:
-                w -= np.vdot(orth_to, w) * orth_to
-            if j > 0:
-                w -= betas[j - 1] * V[j - 1]
-            aj = float(np.real(np.vdot(V[j], w)))
-            alphas[j] = aj
-            w -= aj * V[j]
-            if orth_to is not None:
-                w -= np.vdot(orth_to, w) * orth_to
-            if j > 0:
-                ov = V[: j + 1].conj() @ w
-                w -= ov @ V[: j + 1]
-            bj = float(np.linalg.norm(w))
-            if (j >= 10 and j % 5 == 0) or bj < 1e-13 or j == m_steps - 1:
-                t_mat = np.diag(alphas[: j + 1])
-                if j > 0:
-                    ib = np.arange(j)
-                    t_mat[ib, ib + 1] = betas[:j]
-                    t_mat[ib + 1, ib] = betas[:j]
-                te, tv = np.linalg.eigh(t_mat)
-                cur_e = float(te[0])
-                res = bj * abs(float(tv[j, 0]))
-                if orth_to is None:
-                    stm_publish_krylov_step(
-                        sector_dim=dim,
-                        lanczos_iter=j + 1,
-                        max_iter=m_steps,
-                        ritz_energy_per_spin=cur_e,
-                        residual_norm=res,
-                    )
-                if bj < 1e-13 or (res < tol and abs(cur_e - prev_e) < tol) or j == m_steps - 1:
-                    k_used = j + 1
-                    break
-                prev_e = cur_e
-            if j + 1 < m_steps:
-                betas[j] = bj
-                V[j + 1] = w / bj
-        t_mat = np.diag(alphas[:k_used])
-        if k_used > 1:
-            ib = np.arange(k_used - 1)
-            t_mat[ib, ib + 1] = betas[: k_used - 1]
-            t_mat[ib + 1, ib] = betas[: k_used - 1]
-        te, tv = np.linalg.eigh(t_mat)
-        psi = tv[:, 0] @ V[:k_used]
-        psi /= float(np.linalg.norm(psi))
-        return float(te[0]), psi
+                v_next -= np.vdot(orth_to, v_next) * orth_to
+            ov_n = V[:kk].conj() @ v_next
+            v_next -= ov_n @ V[:kk]
+            n_vn = float(np.linalg.norm(v_next))
+            if n_vn < 1e-13:
+                best_e = float(te[0])
+                best_psi = V[0].copy()
+                converged_pass = True
+                break
+            V[kk] = v_next / n_vn
+            T.fill(0.0)
+            for r in range(kk):
+                T[r, r] = float(te[r])
+            j_start = kk
+        return best_e, best_psi, converged_pass, total_mv
 
     rng = np.random.default_rng(seed)
     v_init0 = rng.normal(size=dim) + 1j * rng.normal(size=dim)
-    e0, psi0 = run_pass(v_init0)
+    e0, psi0, conv0, mv0 = run_pass(v_init0)
+    total_mv = mv0
     if not compute_gap:
-        return e0, None, psi0
+        h0 = matvec_fn(psi0)
+        e0_exact = float(np.real(np.vdot(psi0, h0)))
+        r0 = h0 - e0_exact * psi0
+        var0 = max(0.0, float(np.real(np.vdot(r0, r0))))
+        conv_all = bool(conv0 and var0 <= max(1e-10, 1e-8 * max(1.0, e0_exact * e0_exact)))
+        if return_diagnostics:
+            return e0_exact, None, psi0, var0, conv_all, total_mv
+        return e0_exact, None, psi0
 
     v_init1 = rng.normal(size=dim) + 1j * rng.normal(size=dim)
-    _, psi1 = run_pass(v_init1, orth_to=psi0)
+    _, psi1, conv1, mv1 = run_pass(v_init1, orth_to=psi0)
+    total_mv += mv1
     psi1 -= np.vdot(psi0, psi1) * psi0
     n1 = float(np.linalg.norm(psi1))
     if n1 < 1e-13:
-        return e0, 0.0, psi0
+        h0 = matvec_fn(psi0)
+        e0_exact = float(np.real(np.vdot(psi0, h0)))
+        r0 = h0 - e0_exact * psi0
+        var0 = max(0.0, float(np.real(np.vdot(r0, r0))))
+        conv_all = bool(conv0 and var0 <= max(1e-10, 1e-8 * max(1.0, e0_exact * e0_exact)))
+        if return_diagnostics:
+            return e0_exact, 0.0, psi0, var0, conv_all, total_mv
+        return e0_exact, 0.0, psi0
     psi1 /= n1
     h0 = matvec_fn(psi0)
     h1 = matvec_fn(psi1)
@@ -271,7 +342,14 @@ def _lanczos_hermitian_sector(
     ev2, ec2 = np.linalg.eigh(h_sub)
     psi_best = ec2[0, 0] * psi0 + ec2[1, 0] * psi1
     psi_best /= float(np.linalg.norm(psi_best))
-    return float(ev2[0]), float(max(0.0, ev2[1] - ev2[0])), psi_best
+    h_best = ec2[0, 0] * h0 + ec2[1, 0] * h1
+    e0_exact = float(np.real(np.vdot(psi_best, h_best)))
+    r0 = h_best - e0_exact * psi_best
+    var0 = max(0.0, float(np.real(np.vdot(r0, r0))))
+    conv_all = bool(conv0 and conv1 and var0 <= max(1e-10, 1e-8 * max(1.0, e0_exact * e0_exact)))
+    if return_diagnostics:
+        return e0_exact, float(max(0.0, ev2[1] - ev2[0])), psi_best, var0, conv_all, total_mv
+    return e0_exact, float(max(0.0, ev2[1] - ev2[0])), psi_best
 
 
 def _build_spinless_hop_transitions(
@@ -409,10 +487,27 @@ class FermionicLatticeModel:
             raise ValueError(f"impurity_site {self.impurity_site} out of range [0, {self.n_sites})")
         self.V_imp = float(V_imp)
 
+        if self.n_sites > 62:
+            raise ValueError(f"n_sites={self.n_sites} exceeds 62-orbital bitmask limit for FermionicLatticeModel.")
         if self.spinful:
             if n_up is not None and n_down is not None:
                 self.n_up = int(n_up)
                 self.n_down = int(n_down)
+                if n_elec is not None and int(n_elec) != self.n_up + self.n_down:
+                    raise ValueError(
+                        f"Inconsistent particle counts: n_up={self.n_up}, n_down={self.n_down}, n_elec={n_elec}."
+                    )
+            elif n_up is not None and n_elec is not None:
+                self.n_up = int(n_up)
+                self.n_down = int(n_elec) - self.n_up
+            elif n_down is not None and n_elec is not None:
+                self.n_down = int(n_down)
+                self.n_up = int(n_elec) - self.n_down
+            elif n_up is not None or n_down is not None:
+                raise ValueError(
+                    "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous; "
+                    "specify both n_up and n_down, or pair with n_elec."
+                )
             elif n_elec is not None:
                 ne = int(n_elec)
                 self.n_up = (ne + 1) // 2
@@ -424,6 +519,10 @@ class FermionicLatticeModel:
                 raise ValueError(f"Invalid (n_up, n_down)=({self.n_up}, {self.n_down}) for n_sites={self.n_sites}")
             self.n_elec = self.n_up + self.n_down
         else:
+            if n_up is not None or n_down is not None:
+                raise ValueError(
+                    "n_up and n_down are not valid for spinless tv_chain_1d; specify n_elec instead."
+                )
             self.n_elec = int(self.n_sites // 2 if n_elec is None else n_elec)
             if not (0 <= self.n_elec <= self.n_sites):
                 raise ValueError(f"Invalid n_elec={self.n_elec} for n_sites={self.n_sites}")
@@ -518,9 +617,6 @@ class FermionicLatticeModel:
         if self.bc == "periodic" and L >= 5:
             bonds.append((L - 2, 0))
             bonds.append((L - 1, 1))
-        elif self.bc == "periodic" and L == 4:
-            bonds.append((2, 0))
-            bonds.append((3, 1))
         return bonds
 
     def _2d_pair_geometry(self) -> Dict[str, Any]:
@@ -644,6 +740,16 @@ class FermionicLatticeModel:
                         c0 += dc
                         terms.extend(dt)
 
+            if abs(self.V_prime) > 1e-15:
+                for i, j in self.nnn_bonds():
+                    for sa in (0, 1):
+                        for sb in (0, 1):
+                            qa, qb = 2 * i + sa, 2 * j + sb
+                            c0 += 0.25 * self.V_prime
+                            terms.append((-0.25 * self.V_prime, [(qa, "z")]))
+                            terms.append((-0.25 * self.V_prime, [(qb, "z")]))
+                            terms.append((+0.25 * self.V_prime, [(qa, "z"), (qb, "z")]))
+
             if abs(self.U) > 1e-15:
                 for i in range(self.n_sites):
                     qu, qd = 2 * i, 2 * i + 1
@@ -714,6 +820,8 @@ class FermionicLatticeModel:
                     + abs(self.U)
                     + abs(self.V)
                     + abs(self.V_prime)
+                    + abs(self.hz)
+                    + abs(self.V_imp)
                     + 1.0
                 ),
             )
@@ -1096,8 +1204,13 @@ class FermionicLatticeModel:
                     "onsite_singlet_s_wave": s_sw_nl,
                     "rung_triplet_p_wave": s_tp_nl,
                 }
-                if not is_doped_2d and self.U > 1e-9:
+                is_nonint = abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12
+                if is_nonint:
+                    dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                elif not is_doped_2d and self.U > 1e-9 and mean_rung_sz < -0.08 and double_occ < 0.22:
                     dom_ch = "mott_rung_singlet_insulator (half_filled)"
+                elif not is_doped_2d and self.U > 1e-9 and double_occ < 0.22 and not has_coupled_rungs:
+                    dom_ch = "mott_insulator_decoupled_chains (half_filled)"
                 elif not has_coupled_rungs and s_sw_nl <= 5e-3:
                     dom_ch = "weak_rung_coupling"
                 elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
@@ -1110,9 +1223,12 @@ class FermionicLatticeModel:
                         "onsite_singlet_s_wave": s_sw_nl,
                         "rung_triplet_p_wave": s_tp_nl,
                     }
-                    dom_ch = max(cand_map, key=lambda k: cand_map[k])
-                    if cand_map[dom_ch] <= 5e-3:
+                    sorted_c = sorted(cand_map.items(), key=lambda kv: kv[1], reverse=True)
+                    dom_ch = sorted_c[0][0]
+                    if sorted_c[0][1] <= 5e-3:
                         dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
+                    elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
+                        dom_ch = "degenerate_or_inconclusive"
 
                 return {
                     "n_up_expectation": n_up_tot,
@@ -1174,9 +1290,15 @@ class FermionicLatticeModel:
                 "bond_singlet_extended_s_d": s_bs_nl,
                 "bond_triplet_p_wave": s_tp_nl,
             }
-            dom_ch = max(channels, key=lambda k: channels[k])
-            if channels[dom_ch] <= 1e-4:
-                dom_ch = "none_enhancing (repulsive / normal / SDW-CDW regime)"
+            if abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
+                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            else:
+                sorted_c = sorted(channels.items(), key=lambda kv: kv[1], reverse=True)
+                dom_ch = sorted_c[0][0]
+                if sorted_c[0][1] <= 1e-4:
+                    dom_ch = "none_enhancing (repulsive / normal / SDW-CDW regime)"
+                elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
+                    dom_ch = "degenerate_or_inconclusive"
 
             # Full 1D isotropic spin correlation matrix C_{ij} = <S_i . S_j> & cumulative block <S_R^2>
             zz_mat = np.zeros((L, L), dtype=np.float64)
@@ -1296,7 +1418,10 @@ class FermionicLatticeModel:
             dens_conn.append(float(np.mean(dc_a)))
 
         s_pw_nl = float(sum(pw_conn[2:])) if len(pw_conn) > 2 else 0.0
-        dom_ch = "spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)"
+        if abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
+            dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+        else:
+            dom_ch = "spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)"
         return {
             "n_elec_expectation": n_tot,
             "particle_number_variance": var_n,
@@ -1399,12 +1524,18 @@ class FermionicLatticeModel:
                         np.add.at(out.T, dst, sgn[:, None] * pmat[:, src].T)
                     return out.reshape(-1)
 
-                e_sub, g_sub, psi_sub = _lanczos_hermitian_sector(
-                    mv_fn, du_loc * dd_loc, compute_gap=want_gap, max_iter=max_iter, tol=tol, seed=sub_seed
+                e_sub, g_sub, psi_sub, var_sub, conv_sub, mv_sub = _lanczos_hermitian_sector(
+                    mv_fn,
+                    du_loc * dd_loc,
+                    compute_gap=want_gap,
+                    max_iter=max_iter,
+                    tol=tol,
+                    seed=sub_seed,
+                    return_diagnostics=True,
                 )
-                return e_sub, g_sub, psi_sub.reshape(du_loc, dd_loc), um, dm, uo, do
+                return e_sub, g_sub, psi_sub.reshape(du_loc, dd_loc), um, dm, uo, do, var_sub, conv_sub, mv_sub
 
-            e0, gap, psi_mat, u_masks, d_masks, u_occ, d_occ = solve_spinful_sector(
+            e0, gap, psi_mat, u_masks, d_masks, u_occ, d_occ, var_h, conv_ed, lanczos_mv = solve_spinful_sector(
                 self.n_up, self.n_down, compute_gap, seed
             )
 
@@ -1419,7 +1550,7 @@ class FermionicLatticeModel:
             ):
                 dim_s1 = math.comb(L, self.n_up + 1) * math.comb(L, self.n_down - 1)
                 if dim_s1 <= 120_000:
-                    e0_s1, _, _, _, _, _, _ = solve_spinful_sector(
+                    e0_s1, _, _, _, _, _, _, _, _, _ = solve_spinful_sector(
                         self.n_up + 1, self.n_down - 1, False, seed + 17
                     )
                     spin_gap = float(max(0.0, e0_s1 - e0))
@@ -1485,7 +1616,9 @@ class FermionicLatticeModel:
                 "energy": e0,
                 "energy_per_site": e0 / L,
                 "energy_per_spin": e0 / self.P,
-                "energy_variance": 0.0,
+                "energy_variance": float(var_h),
+                "converged": bool(conv_ed),
+                "lanczos_iterations": int(lanczos_mv),
                 "gap": gap,
                 "spin_gap": spin_gap,
                 "half_cut_entropy": s_half,
@@ -1516,8 +1649,14 @@ class FermionicLatticeModel:
                 np.add.at(out, dst, sgn * v_vec[src])
             return out
 
-        e0, gap, psi_sec = _lanczos_hermitian_sector(
-            matvec_sl, dim, compute_gap=compute_gap, max_iter=max_iter, tol=tol, seed=seed
+        e0, gap, psi_sec, var_h, conv_ed, lanczos_mv = _lanczos_hermitian_sector(
+            matvec_sl,
+            dim,
+            compute_gap=compute_gap,
+            max_iter=max_iter,
+            tol=tol,
+            seed=seed,
+            return_diagnostics=True,
         )
 
         l_half = L // 2
@@ -1559,7 +1698,9 @@ class FermionicLatticeModel:
             "energy": e0,
             "energy_per_site": e0 / L,
             "energy_per_spin": e0 / self.P,
-            "energy_variance": 0.0,
+            "energy_variance": float(var_h),
+            "converged": bool(conv_ed),
+            "lanczos_iterations": int(lanczos_mv),
             "gap": gap,
             "spin_gap": None,
             "half_cut_entropy": s_half,
@@ -1789,8 +1930,13 @@ class FermionicLatticeModel:
                 "onsite_singlet_s_wave": s_sw_nl,
                 "rung_triplet_p_wave": s_tp_nl,
             }
-            if not is_doped_2d and self.U > 1e-9:
+            is_nonint = abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12
+            if is_nonint:
+                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            elif not is_doped_2d and self.U > 1e-9 and mean_rung_sz < -0.08 and double_occ < 0.22:
                 dom_ch = "mott_rung_singlet_insulator (half_filled)"
+            elif not is_doped_2d and self.U > 1e-9 and double_occ < 0.22 and not has_coupled_rungs:
+                dom_ch = "mott_insulator_decoupled_chains (half_filled)"
             elif not has_coupled_rungs and s_sw_nl <= 5e-3:
                 dom_ch = "weak_rung_coupling"
             elif d_wave_rev and s_rung_nl >= max(s_sw_nl, s_tp_nl, s_leg_nl):
@@ -1803,9 +1949,12 @@ class FermionicLatticeModel:
                     "onsite_singlet_s_wave": s_sw_nl,
                     "rung_triplet_p_wave": s_tp_nl,
                 }
-                dom_ch = max(cand_map, key=lambda k: cand_map[k])
-                if cand_map[dom_ch] <= 5e-3:
+                sorted_c = sorted(cand_map.items(), key=lambda kv: kv[1], reverse=True)
+                dom_ch = sorted_c[0][0]
+                if sorted_c[0][1] <= 5e-3:
                     dom_ch = "none_enhancing (repulsive / normal / Mott-SDW regime)"
+                elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
+                    dom_ch = "degenerate_or_inconclusive"
 
             return {
                 "n_up_expectation": float(self.n_up),
@@ -1891,9 +2040,15 @@ class FermionicLatticeModel:
             "bond_singlet_extended_s_d": s_bs_nl,
             "bond_triplet_p_wave": s_tp_nl,
         }
-        dom_ch = max(channels, key=lambda k: channels[k])
-        if channels[dom_ch] <= 1e-4:
-            dom_ch = "none_enhancing (repulsive / normal / SDW-CDW regime)"
+        if abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
+            dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+        else:
+            sorted_c = sorted(channels.items(), key=lambda kv: kv[1], reverse=True)
+            dom_ch = sorted_c[0][0]
+            if sorted_c[0][1] <= 1e-4:
+                dom_ch = "none_enhancing (repulsive / normal / SDW-CDW regime)"
+            elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
+                dom_ch = "degenerate_or_inconclusive"
 
         zz_mat = 0.25 * (uu_corr - ud_corr - ud_corr.T + dd_corr)
         ss_mat = zz_mat.copy()
@@ -2048,7 +2203,11 @@ class FermionicLatticeModel:
             "pair_triplet_pwave_conn": pw_conn,
             "pair_triplet_pwave_conn_nonlocal_sum": s_pw_nl,
             "integrated_nonlocal_pair_conn": {"spinless_triplet_p_wave": s_pw_nl},
-            "dominant_pairing_candidate": "spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)",
+            "dominant_pairing_candidate": (
+                "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                if (abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12)
+                else ("spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)")
+            ),
         }
 
     def _build_sector_seed_mps_tensors(self, chi_max: int, rng: np.random.Generator) -> List[np.ndarray]:
@@ -2395,4 +2554,12 @@ def run_fermionic_camps(
         "elapsed_s": time.perf_counter() - t0,
     }
     res.update(corr)
+    is_nonint = abs(model.U) <= 1e-12 and abs(model.V) <= 1e-12 and abs(model.V_prime) <= 1e-12
+    if (
+        not is_nonint
+        and var_phys is not None
+        and var_phys > 0.05 * max(1.0, abs(e_phys))
+        and not str(res.get("dominant_pairing_candidate", "")).startswith("none")
+    ):
+        res["dominant_pairing_candidate"] = "mps_truncated_inconclusive"
     return res

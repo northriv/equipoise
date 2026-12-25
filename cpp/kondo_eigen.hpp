@@ -187,9 +187,9 @@ get_cl2_hybrid_fermion_spin_coset_pair_cpp() {
     return *instance;
 }
 
-// Shared real-symmetric reorthogonalized Lanczos helper for KondoLatticeCpp & PeriodicAndersonCpp
+// Shared real-symmetric thick-restart reorthogonalized Lanczos helper for KondoLatticeCpp & PeriodicAndersonCpp
 template <typename MatVecFn>
-inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_lowest_cpp(
+inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int, double, bool> reorth_real_lanczos_lowest_diag_cpp(
     MatVecFn&& matvec,
     int64_t dim64,
     int num_eigs,
@@ -215,13 +215,14 @@ inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_low
         }
         h_mat = 0.5 * (h_mat + h_mat.transpose().eval());
         Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(h_mat);
-        return {es.eigenvalues().head(k_req), es.eigenvectors().leftCols(k_req), dim};
+        return {es.eigenvalues().head(k_req), es.eigenvectors().leftCols(k_req), dim, 0.0, true};
     }
 
-    const int m_steps = std::min(std::max(max_iter, 24), dim);
-    Eigen::MatrixXd V(dim, m_steps);
-    std::vector<double> alphas(static_cast<size_t>(m_steps), 0.0);
-    std::vector<double> betas(static_cast<size_t>(m_steps), 0.0);
+    const int max_matvecs = std::max(2000, max_iter * 12);
+    const int m_chunk = std::min(std::max({60, std::min(max_iter, 120), k_req + 12}), dim);
+    const int k_keep = std::min(std::max(k_req + 8, 12), std::max(k_req + 1, m_chunk / 3));
+    Eigen::MatrixXd V(dim, m_chunk);
+    Eigen::MatrixXd T = Eigen::MatrixXd::Zero(m_chunk, m_chunk);
 
     std::mt19937_64 rng(seed);
     std::normal_distribution<double> nd(0.0, 1.0);
@@ -231,81 +232,116 @@ inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_low
     Eigen::VectorXd w(dim);
     double prev_e0 = std::numeric_limits<double>::infinity();
     double prev_e1 = std::numeric_limits<double>::infinity();
-    int k_used = m_steps;
+    int j_start = 0;
+    int total_mv = 0;
+    bool converged_flag = false;
+    int k_used = m_chunk;
 
     auto run_h_lanczos = current_thread_run_handle();
-    for (int j = 0; j < m_steps; ++j) {
-        if ((j & 3) == 0 && run_h_lanczos) {
-            run_h_lanczos->check_or_throw_stopped();
-        }
-        matvec(V.col(j), w);
-        if (j > 0) {
-            w.noalias() -= betas[static_cast<size_t>(j - 1)] * V.col(j - 1);
-        }
-        const double aj = V.col(j).dot(w);
-        alphas[static_cast<size_t>(j)] = aj;
-        w.noalias() -= aj * V.col(j);
-        if (j > 0) {
-            Eigen::VectorXd ov = V.leftCols(j + 1).transpose() * w;
-            w.noalias() -= V.leftCols(j + 1) * ov;
+    while (total_mv < max_matvecs) {
+        k_used = m_chunk;
+        double last_bj = 0.0;
+        for (int j = j_start; j < m_chunk; ++j) {
+            if ((total_mv & 3) == 0 && run_h_lanczos) {
+                run_h_lanczos->check_or_throw_stopped();
+            }
+            matvec(V.col(j), w);
+            ++total_mv;
+            Eigen::VectorXd ov1 = V.leftCols(j + 1).transpose() * w;
+            w.noalias() -= V.leftCols(j + 1) * ov1;
             Eigen::VectorXd ov2 = V.leftCols(j + 1).transpose() * w;
             w.noalias() -= V.leftCols(j + 1) * ov2;
-        }
-        const double bj = w.norm();
+            Eigen::VectorXd ov_tot = ov1 + ov2;
+            T.block(0, j, j + 1, 1) = ov_tot;
+            T.block(j, 0, 1, j + 1) = ov_tot.transpose();
+            const double bj = w.norm();
+            last_bj = bj;
 
-        if (bj < 1e-12) {
-            if (j + 1 < k_req && j + 1 < m_steps) {
-                Eigen::VectorXd v_new(dim);
-                for (int i = 0; i < dim; ++i) v_new(i) = nd(rng);
-                v_new.noalias() -= V.leftCols(j + 1) * (V.leftCols(j + 1).transpose() * v_new);
-                v_new.noalias() -= V.leftCols(j + 1) * (V.leftCols(j + 1).transpose() * v_new);
-                const double nn = v_new.norm();
-                if (nn > 1e-12) {
-                    betas[static_cast<size_t>(j)] = 0.0;
-                    V.col(j + 1) = v_new / nn;
-                    continue;
+            if (bj < 1e-12) {
+                if (j + 1 < k_req && j + 1 < m_chunk) {
+                    Eigen::VectorXd v_new(dim);
+                    for (int i = 0; i < dim; ++i) v_new(i) = nd(rng);
+                    v_new.noalias() -= V.leftCols(j + 1) * (V.leftCols(j + 1).transpose() * v_new);
+                    v_new.noalias() -= V.leftCols(j + 1) * (V.leftCols(j + 1).transpose() * v_new);
+                    const double nn = v_new.norm();
+                    if (nn > 1e-12) {
+                        V.col(j + 1) = v_new / nn;
+                        continue;
+                    }
+                }
+                k_used = j + 1;
+                converged_flag = true;
+                break;
+            }
+
+            if ((j >= std::max({16, j_start + 5, k_req + 4}) && ((j - j_start) % 5 == 0)) ||
+                j == m_chunk - 1 || total_mv >= max_matvecs) {
+                Eigen::MatrixXd tm = 0.5 * (T.topLeftCorner(j + 1, j + 1) +
+                                            T.topLeftCorner(j + 1, j + 1).transpose());
+                Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
+                const double ce0 = ts.eigenvalues()(0);
+                const double ce1 = (k_req >= 2 && j + 1 >= 2) ? ts.eigenvalues()(1) : ce0;
+                const double r0 = bj * std::abs(ts.eigenvectors()(j, 0));
+                const double r1 = (k_req >= 2 && j + 1 >= 2) ? (bj * std::abs(ts.eigenvectors()(j, 1))) : 0.0;
+                if (run_h_lanczos) {
+                    run_h_lanczos->publish_krylov_iter("krylov_lanczos", dim64, total_mv, max_matvecs, ce0, 1.0, std::max(r0, r1));
+                }
+                if (std::max(r0, r1) < tol &&
+                    std::abs(ce0 - prev_e0) < std::max(tol, 1e-11) &&
+                    std::abs(ce1 - prev_e1) < std::max(tol, 1e-11)) {
+                    k_used = j + 1;
+                    converged_flag = true;
+                    break;
+                }
+                prev_e0 = ce0;
+                prev_e1 = ce1;
+                if (total_mv >= max_matvecs) {
+                    k_used = j + 1;
+                    break;
                 }
             }
-            k_used = j + 1;
+
+            if (j + 1 < m_chunk) {
+                T(j, j + 1) = bj;
+                T(j + 1, j) = bj;
+                V.col(j + 1) = w / bj;
+            }
+        }
+
+        if (converged_flag || total_mv >= max_matvecs || last_bj < 1e-12 || m_chunk >= dim) {
+            if (m_chunk >= dim || last_bj < 1e-12) converged_flag = true;
             break;
         }
 
-        if ((j >= std::max(16, k_req + 4) && (j % 5 == 0)) || j == m_steps - 1) {
-            Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(j + 1, j + 1);
-            for (int r = 0; r <= j; ++r) tm(r, r) = alphas[static_cast<size_t>(r)];
-            for (int r = 0; r < j; ++r) {
-                tm(r, r + 1) = betas[static_cast<size_t>(r)];
-                tm(r + 1, r) = betas[static_cast<size_t>(r)];
+        // Thick restart: keep lowest k_keep Ritz vectors + normalized residual vector
+        Eigen::MatrixXd tm = 0.5 * (T.topLeftCorner(m_chunk, m_chunk) +
+                                    T.topLeftCorner(m_chunk, m_chunk).transpose());
+        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
+        const int kk = std::min(k_keep, m_chunk - 2);
+        Eigen::MatrixXd V_keep = V.leftCols(m_chunk) * ts.eigenvectors().leftCols(kk);
+        for (int r = 0; r < kk; ++r) {
+            for (int p = 0; p < r; ++p) {
+                V_keep.col(r).noalias() -= V_keep.col(p).dot(V_keep.col(r)) * V_keep.col(p);
             }
-            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
-            const double ce0 = ts.eigenvalues()(0);
-            const double ce1 = (k_req >= 2 && j + 1 >= 2) ? ts.eigenvalues()(1) : ce0;
-            const double r0 = bj * std::abs(ts.eigenvectors()(j, 0));
-            const double r1 = (k_req >= 2 && j + 1 >= 2) ? (bj * std::abs(ts.eigenvectors()(j, 1))) : 0.0;
-            if (run_h_lanczos) {
-                run_h_lanczos->publish_krylov_iter("krylov_lanczos", dim64, j + 1, m_steps, ce0, 1.0, std::max(r0, r1));
-            }
-            if ((std::max(r0, r1) < tol && std::abs(ce0 - prev_e0) < tol && std::abs(ce1 - prev_e1) < tol) ||
-                j == m_steps - 1) {
-                k_used = j + 1;
-                break;
-            }
-            prev_e0 = ce0;
-            prev_e1 = ce1;
+            V_keep.col(r).normalize();
         }
-
-        if (j + 1 < m_steps) {
-            betas[static_cast<size_t>(j)] = bj;
-            V.col(j + 1) = w / bj;
+        V.leftCols(kk) = V_keep;
+        Eigen::VectorXd v_next = w / last_bj;
+        v_next.noalias() -= V.leftCols(kk) * (V.leftCols(kk).transpose() * v_next);
+        const double n_vn = v_next.norm();
+        if (n_vn < 1e-12) {
+            k_used = kk;
+            converged_flag = true;
+            break;
         }
+        V.col(kk) = v_next / n_vn;
+        T.setZero();
+        for (int r = 0; r < kk; ++r) T(r, r) = ts.eigenvalues()(r);
+        j_start = kk;
     }
 
-    Eigen::MatrixXd tm = Eigen::MatrixXd::Zero(k_used, k_used);
-    for (int r = 0; r < k_used; ++r) tm(r, r) = alphas[static_cast<size_t>(r)];
-    for (int r = 0; r < k_used - 1; ++r) {
-        tm(r, r + 1) = betas[static_cast<size_t>(r)];
-        tm(r + 1, r) = betas[static_cast<size_t>(r)];
-    }
+    Eigen::MatrixXd tm = 0.5 * (T.topLeftCorner(k_used, k_used) +
+                                T.topLeftCorner(k_used, k_used).transpose());
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tm);
     const int k_out = std::min(k_req, k_used);
     Eigen::MatrixXd evecs = V.leftCols(k_used) * ts.eigenvectors().leftCols(k_out);
@@ -313,7 +349,31 @@ inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_low
         const double nrm = evecs.col(c).norm();
         if (nrm > 0.0) evecs.col(c) /= nrm;
     }
-    return {ts.eigenvalues().head(k_out), std::move(evecs), k_used};
+    Eigen::VectorXd evals_out = ts.eigenvalues().head(k_out);
+    Eigen::VectorXd h_psi0(dim);
+    matvec(evecs.col(0), h_psi0);
+    const double e0_exact = evecs.col(0).dot(h_psi0);
+    evals_out(0) = e0_exact;
+    const double var0 = std::max(0.0, (h_psi0 - e0_exact * evecs.col(0)).squaredNorm());
+    const bool conv_final = converged_flag && (var0 <= std::max(1e-10, 1e-8 * std::max(1.0, e0_exact * e0_exact)));
+    return {evals_out, std::move(evecs), total_mv, var0, conv_final};
+}
+
+template <typename MatVecFn>
+inline std::tuple<Eigen::VectorXd, Eigen::MatrixXd, int> reorth_real_lanczos_lowest_cpp(
+    MatVecFn&& matvec,
+    int64_t dim64,
+    int num_eigs,
+    int max_iter,
+    double tol,
+    uint64_t seed
+) {
+    auto [ev, vecs, iters, var0, conv] = reorth_real_lanczos_lowest_diag_cpp(
+        std::forward<MatVecFn>(matvec), dim64, num_eigs, max_iter, tol, seed
+    );
+    (void)var0;
+    (void)conv;
+    return {std::move(ev), std::move(vecs), iters};
 }
 
 // ============================================================================
@@ -332,6 +392,7 @@ struct KondoLatticeObservablesCpp {
     int two_sz = 0;
     int64_t sector_dimension = 0;
     int lanczos_iterations = 0;
+    bool converged = true;
 
     double energy = 0.0;
     double energy_per_cell = 0.0;
@@ -445,7 +506,7 @@ public:
         }
 
         SectorArena arena = build_sector_arena_(n_elec_, two_sz_);
-        auto [evals, evecs, iters] = reorth_real_lanczos_lowest_cpp(
+        auto [evals, evecs, iters, var_h, conv_ed] = reorth_real_lanczos_lowest_diag_cpp(
             [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                 apply_arena_matvec_(arena, vin, vout);
             },
@@ -469,10 +530,11 @@ public:
         obs.two_sz = two_sz_;
         obs.sector_dimension = sector_dim_;
         obs.lanczos_iterations = iters;
+        obs.converged = conv_ed;
         obs.energy = evals(0);
         obs.energy_per_cell = obs.energy / static_cast<double>(n_sites_);
         obs.energy_per_spin = obs.energy / static_cast<double>(P_);
-        obs.energy_variance = 0.0;
+        obs.energy_variance = var_h;
         if (evals.size() >= 2) {
             obs.first_excited_energy = evals(1);
             obs.intra_sector_gap = evals(1) - evals(0);
@@ -484,36 +546,53 @@ public:
             const int64_t d_sp = sector_dim_for_(n_elec_, tsz_sp);
             if (d_sp > 0 && d_sp <= kMaxKondoSectorEdDim) {
                 SectorArena ar_sp = build_sector_arena_(n_elec_, tsz_sp);
-                auto [ev_sp, _, __] = reorth_real_lanczos_lowest_cpp(
+                auto [ev_sp, _1, _2, _3, _4] = reorth_real_lanczos_lowest_diag_cpp(
                     [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                         apply_arena_matvec_(ar_sp, vin, vout);
                     },
                     ar_sp.total_dim, 1, max_iter, tol, seed + 17ULL
                 );
+                (void)_1; (void)_2; (void)_3; (void)_4;
                 obs.spin_gap = ev_sp(0) - obs.energy;
             }
         }
 
         if (compute_charge_gap && n_elec_ >= 1 && n_elec_ <= 2 * n_sites_ - 1 && std::abs(hz_) < 1e-14) {
             const int tsz_pm = ((n_sites_ + n_elec_ + 1) & 1) ? 1 : 0;
+            const int tsz_0 = ((n_sites_ + n_elec_) & 1) ? 1 : 0;
             const int64_t dp = sector_dim_for_(n_elec_ + 1, tsz_pm);
             const int64_t dm = sector_dim_for_(n_elec_ - 1, tsz_pm);
-            if (dp > 0 && dp <= kMaxKondoSectorEdDim && dm > 0 && dm <= kMaxKondoSectorEdDim) {
+            const int64_t d0 = sector_dim_for_(n_elec_, tsz_0);
+            if (dp > 0 && dp <= kMaxKondoSectorEdDim && dm > 0 && dm <= kMaxKondoSectorEdDim && d0 > 0 && d0 <= kMaxKondoSectorEdDim) {
+                double e0_min_sz = obs.energy;
+                if (std::abs(two_sz_) != tsz_0) {
+                    SectorArena ar_0 = build_sector_arena_(n_elec_, tsz_0);
+                    auto [ev_0, _a, _b, _c, _d] = reorth_real_lanczos_lowest_diag_cpp(
+                        [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
+                            apply_arena_matvec_(ar_0, vin, vout);
+                        },
+                        ar_0.total_dim, 1, max_iter, tol, seed + 23ULL
+                    );
+                    (void)_a; (void)_b; (void)_c; (void)_d;
+                    e0_min_sz = ev_0(0);
+                }
                 SectorArena ar_p = build_sector_arena_(n_elec_ + 1, tsz_pm);
                 SectorArena ar_m = build_sector_arena_(n_elec_ - 1, tsz_pm);
-                auto [ev_p, _, __] = reorth_real_lanczos_lowest_cpp(
+                auto [ev_p, _1, _2, _3, _4] = reorth_real_lanczos_lowest_diag_cpp(
                     [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                         apply_arena_matvec_(ar_p, vin, vout);
                     },
                     ar_p.total_dim, 1, max_iter, tol, seed + 31ULL
                 );
-                auto [ev_m, ___, ____] = reorth_real_lanczos_lowest_cpp(
+                auto [ev_m, _5, _6, _7, _8] = reorth_real_lanczos_lowest_diag_cpp(
                     [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                         apply_arena_matvec_(ar_m, vin, vout);
                     },
                     ar_m.total_dim, 1, max_iter, tol, seed + 47ULL
                 );
-                obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * obs.energy;
+                (void)_1; (void)_2; (void)_3; (void)_4;
+                (void)_5; (void)_6; (void)_7; (void)_8;
+                obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * e0_min_sz;
             }
         }
 
@@ -833,8 +912,8 @@ private:
         int n_u = 0, n_d = 0, n_f = 0;
         int du = 0, dd = 0, df = 0;
         int64_t offset = 0, bdim = 0;
-        std::vector<uint32_t> st_u, st_d, st_f;
-        std::unordered_map<uint32_t, int> map_u, map_d, map_f;
+        std::vector<uint64_t> st_u, st_d, st_f;
+        std::unordered_map<uint64_t, int> map_u, map_d, map_f;
         Eigen::VectorXd v_diag;
         std::vector<HopTriplet> hop_u, hop_d, flip_f;
     };
@@ -860,17 +939,18 @@ private:
         return r;
     }
 
-    static std::vector<uint32_t> enumerate_masks_(int n_bits, int k_ones) {
+    static std::vector<uint64_t> enumerate_masks_(int n_bits, int k_ones) {
+        if (n_bits > 62) throw std::invalid_argument("n_bits > 62 exceeds 64-bit bitmask limit");
         if (k_ones < 0 || k_ones > n_bits) return {};
-        if (k_ones == 0) return {0U};
-        std::vector<uint32_t> out;
+        if (k_ones == 0) return {0ULL};
+        std::vector<uint64_t> out;
         out.reserve(static_cast<size_t>(binom_i64_(n_bits, k_ones)));
-        uint32_t cur = (uint32_t{1} << k_ones) - 1U;
-        const uint32_t lim = uint32_t{1} << n_bits;
+        uint64_t cur = (uint64_t{1} << k_ones) - 1ULL;
+        const uint64_t lim = uint64_t{1} << n_bits;
         while (cur < lim) {
             out.push_back(cur);
-            const uint32_t c = cur & (~cur + 1U);
-            const uint32_t r = cur + c;
+            const uint64_t c = cur & (~cur + 1ULL);
+            const uint64_t r = cur + c;
             cur = (((r ^ cur) >> 2) / c) | r;
         }
         return out;
@@ -919,17 +999,17 @@ private:
             for (int r = 0; r < blk.dd; ++r) blk.map_d[blk.st_d[static_cast<size_t>(r)]] = r;
             for (int r = 0; r < blk.df; ++r) blk.map_f[blk.st_f[static_cast<size_t>(r)]] = r;
 
-            auto build_f_hops = [&](const std::vector<uint32_t>& st, const std::unordered_map<uint32_t, int>& mp) {
+            auto build_f_hops = [&](const std::vector<uint64_t>& st, const std::unordered_map<uint64_t, int>& mp) {
                 std::vector<HopTriplet> hops;
                 if (std::abs(t_) <= 1e-15) return hops;
                 for (int r = 0; r < static_cast<int>(st.size()); ++r) {
-                    const uint32_t m = st[static_cast<size_t>(r)];
+                    const uint64_t m = st[static_cast<size_t>(r)];
                     for (const auto& [i, j] : bonds_) {
-                        if (((m >> i) & 1U) == ((m >> j) & 1U)) continue;
+                        if (((m >> i) & 1ULL) == ((m >> j) & 1ULL)) continue;
                         const int lo = std::min(i, j), hi = std::max(i, j);
-                        const uint32_t btw = ((uint32_t{1} << hi) - 1U) ^ ((uint32_t{1} << (lo + 1)) - 1U);
+                        const uint64_t btw = ((uint64_t{1} << hi) - 1ULL) ^ ((uint64_t{1} << (lo + 1)) - 1ULL);
                         const double sgn = (std::popcount(m & btw) & 1) ? -1.0 : 1.0;
-                        const int c = mp.at(m ^ (uint32_t{1} << i) ^ (uint32_t{1} << j));
+                        const int c = mp.at(m ^ (uint64_t{1} << i) ^ (uint64_t{1} << j));
                         hops.push_back({c, r, -t_ * sgn});
                     }
                 }
@@ -940,10 +1020,10 @@ private:
 
             if (std::abs(J_H_) > 1e-15) {
                 for (int r = 0; r < blk.df; ++r) {
-                    const uint32_t mf = blk.st_f[static_cast<size_t>(r)];
+                    const uint64_t mf = blk.st_f[static_cast<size_t>(r)];
                     for (const auto& [i, j] : bonds_) {
-                        if (((mf >> i) & 1U) == ((mf >> j) & 1U)) continue;
-                        const int cf = blk.map_f.at(mf ^ (uint32_t{1} << i) ^ (uint32_t{1} << j));
+                        if (((mf >> i) & 1ULL) == ((mf >> j) & 1ULL)) continue;
+                        const int cf = blk.map_f.at(mf ^ (uint64_t{1} << i) ^ (uint64_t{1} << j));
                         blk.flip_f.push_back({cf, r, 0.5 * J_H_});
                     }
                 }
@@ -953,11 +1033,11 @@ private:
             std::vector<double> vf_diag(static_cast<size_t>(blk.df), -0.5 * hz_ * static_cast<double>(tsz));
             if (std::abs(J_H_) > 1e-15) {
                 for (int rf = 0; rf < blk.df; ++rf) {
-                    const uint32_t mf = blk.st_f[static_cast<size_t>(rf)];
+                    const uint64_t mf = blk.st_f[static_cast<size_t>(rf)];
                     double acc = 0.0;
                     for (const auto& [i, j] : bonds_) {
-                        const double si = ((mf >> i) & 1U) ? 0.5 : -0.5;
-                        const double sj = ((mf >> j) & 1U) ? 0.5 : -0.5;
+                        const double si = ((mf >> i) & 1ULL) ? 0.5 : -0.5;
+                        const double sj = ((mf >> j) & 1ULL) ? 0.5 : -0.5;
                         acc += J_H_ * si * sj;
                     }
                     vf_diag[static_cast<size_t>(rf)] += acc;
@@ -965,21 +1045,21 @@ private:
             }
 
             for (int iu = 0; iu < blk.du; ++iu) {
-                const uint32_t mu = blk.st_u[static_cast<size_t>(iu)];
+                const uint64_t mu = blk.st_u[static_cast<size_t>(iu)];
                 for (int id = 0; id < blk.dd; ++id) {
-                    const uint32_t md = blk.st_d[static_cast<size_t>(id)];
+                    const uint64_t md = blk.st_d[static_cast<size_t>(id)];
                     const double e_uc = (std::abs(U_c_) > 1e-15)
                                             ? (U_c_ * static_cast<double>(std::popcount(mu & md)))
                                             : 0.0;
                     const int64_t base_ud = (static_cast<int64_t>(iu) * blk.dd + id) * blk.df;
                     for (int rf = 0; rf < blk.df; ++rf) {
-                        const uint32_t mf = blk.st_f[static_cast<size_t>(rf)];
+                        const uint64_t mf = blk.st_f[static_cast<size_t>(rf)];
                         double e_jk = 0.0;
                         if (std::abs(J_K_) > 1e-15) {
                             for (int i = 0; i < L; ++i) {
-                                const int sc2 = static_cast<int>((mu >> i) & 1U) - static_cast<int>((md >> i) & 1U);
+                                const int sc2 = static_cast<int>((mu >> i) & 1ULL) - static_cast<int>((md >> i) & 1ULL);
                                 if (sc2 != 0) {
-                                    const double sfz = ((mf >> i) & 1U) ? 0.5 : -0.5;
+                                    const double sfz = ((mf >> i) & 1ULL) ? 0.5 : -0.5;
                                     e_jk += 0.5 * J_K_ * static_cast<double>(sc2) * sfz;
                                 }
                             }
@@ -1007,28 +1087,28 @@ private:
             kc.b_hi = b_hi_i;
             kc.sites.resize(static_cast<size_t>(L));
             for (int i = 0; i < L; ++i) {
-                const uint32_t bit = uint32_t{1} << i;
-                const uint32_t low = bit - 1U;
+                const uint64_t bit = uint64_t{1} << i;
+                const uint64_t low = bit - 1ULL;
                 auto& sm = kc.sites[static_cast<size_t>(i)];
                 for (int r = 0; r < blo.du; ++r) {
-                    const uint32_t mu = blo.st_u[static_cast<size_t>(r)];
-                    if ((mu & bit) == 0U) {
+                    const uint64_t mu = blo.st_u[static_cast<size_t>(r)];
+                    if ((mu & bit) == 0ULL) {
                         sm.u_src.push_back(r);
                         sm.u_dst.push_back(bhi.map_u.at(mu ^ bit));
                         sm.u_sgn.push_back(((std::popcount(mu & low) & 1) ? -1.0 : 1.0) * nu_sgn);
                     }
                 }
                 for (int r = 0; r < blo.dd; ++r) {
-                    const uint32_t md = blo.st_d[static_cast<size_t>(r)];
-                    if ((md & bit) != 0U) {
+                    const uint64_t md = blo.st_d[static_cast<size_t>(r)];
+                    if ((md & bit) != 0ULL) {
                         sm.d_src.push_back(r);
                         sm.d_dst.push_back(bhi.map_d.at(md ^ bit));
                         sm.d_sgn.push_back((std::popcount(md & low) & 1) ? -1.0 : 1.0);
                     }
                 }
                 for (int r = 0; r < blo.df; ++r) {
-                    const uint32_t mf = blo.st_f[static_cast<size_t>(r)];
-                    if ((mf & bit) != 0U) {
+                    const uint64_t mf = blo.st_f[static_cast<size_t>(r)];
+                    if ((mf & bit) != 0ULL) {
                         sm.f_src.push_back(r);
                         sm.f_dst.push_back(bhi.map_f.at(mf ^ bit));
                     }
@@ -1176,11 +1256,11 @@ private:
             obs.c_ff_matrix.noalias() += szf.transpose() * wf.asDiagonal() * szf;
             for (int i = 0; i < L; ++i) {
                 for (int j = i + 1; j < L; ++j) {
-                    const uint32_t bij = (uint32_t{1} << i) ^ (uint32_t{1} << j);
+                    const uint64_t bij = (uint64_t{1} << i) ^ (uint64_t{1} << j);
                     double vij = 0.0;
                     for (int rf = 0; rf < df; ++rf) {
-                        const uint32_t mf = blk.st_f[static_cast<size_t>(rf)];
-                        if (((mf >> i) & 1U) != ((mf >> j) & 1U)) {
+                        const uint64_t mf = blk.st_f[static_cast<size_t>(rf)];
+                        if (((mf >> i) & 1ULL) != ((mf >> j) & 1ULL)) {
                             vij += 0.5 * rho_f(rf, blk.map_f.at(mf ^ bij));
                         }
                     }
@@ -1205,15 +1285,15 @@ private:
 
             for (int i = 0; i < L; ++i) {
                 for (int j = i + 1; j < L; ++j) {
-                    const uint32_t bmask = ((uint32_t{1} << j) - 1U) ^ ((uint32_t{1} << (i + 1)) - 1U);
-                    const uint32_t bij = (uint32_t{1} << i) ^ (uint32_t{1} << j);
+                    const uint64_t bmask = ((uint64_t{1} << j) - 1ULL) ^ ((uint64_t{1} << (i + 1)) - 1ULL);
+                    const uint64_t bij = (uint64_t{1} << i) ^ (uint64_t{1} << j);
                     std::vector<int> hu_r, hu_c, hd_r, hd_c;
                     std::vector<double> hu_s, hd_s;
                     double rdm_u = 0.0, rdm_d = 0.0;
 
                     for (int ru = 0; ru < du; ++ru) {
-                        const uint32_t mu = blk.st_u[static_cast<size_t>(ru)];
-                        if (((mu >> j) & 1U) && !((mu >> i) & 1U)) {
+                        const uint64_t mu = blk.st_u[static_cast<size_t>(ru)];
+                        if (((mu >> j) & 1ULL) && !((mu >> i) & 1ULL)) {
                             const int cu = blk.map_u.at(mu ^ bij);
                             const double s = (std::popcount(mu & bmask) & 1) ? -1.0 : 1.0;
                             hu_r.push_back(cu); hu_c.push_back(ru); hu_s.push_back(s);
@@ -1221,8 +1301,8 @@ private:
                         }
                     }
                     for (int rd = 0; rd < dd; ++rd) {
-                        const uint32_t md = blk.st_d[static_cast<size_t>(rd)];
-                        if (((md >> i) & 1U) && !((md >> j) & 1U)) {
+                        const uint64_t md = blk.st_d[static_cast<size_t>(rd)];
+                        if (((md >> i) & 1ULL) && !((md >> j) & 1ULL)) {
                             const int cd_i = blk.map_d.at(md ^ bij);
                             const double s = (std::popcount(md & bmask) & 1) ? -1.0 : 1.0;
                             hd_r.push_back(cd_i); hd_c.push_back(rd); hd_s.push_back(s);
@@ -1289,31 +1369,30 @@ private:
 
         // Exact half-chain bipartite entanglement entropy across unit-cell cut L_A = L / 2
         const int la = L / 2;
-        const int lb = L - la;
-        const uint32_t mask_a = (uint32_t{1} << la) - 1U;
-        std::map<std::pair<int, int>, std::unordered_map<uint32_t, int>> l_maps, r_maps;
+        const uint64_t mask_a = (uint64_t{1} << la) - 1ULL;
+        std::map<std::pair<int, int>, std::map<std::array<uint64_t, 3>, int>> l_maps, r_maps;
         std::map<std::pair<int, int>, std::vector<std::tuple<int, int, double>>> entries_map;
 
         for (const auto& blk : ar.blocks) {
             const double* p_ptr = psi0.data() + blk.offset;
             for (int iu = 0; iu < blk.du; ++iu) {
-                const uint32_t mu = blk.st_u[static_cast<size_t>(iu)];
-                const uint32_t ua = mu & mask_a, ub = mu >> la;
+                const uint64_t mu = blk.st_u[static_cast<size_t>(iu)];
+                const uint64_t ua = mu & mask_a, ub = mu >> la;
                 const int nua = std::popcount(ua), nub = blk.n_u - nua;
                 for (int id = 0; id < blk.dd; ++id) {
-                    const uint32_t md = blk.st_d[static_cast<size_t>(id)];
-                    const uint32_t da = md & mask_a, db = md >> la;
+                    const uint64_t md = blk.st_d[static_cast<size_t>(id)];
+                    const uint64_t da = md & mask_a, db = md >> la;
                     const int nda = std::popcount(da);
                     const double sgn_sw = ((nda * nub) & 1) ? -1.0 : 1.0;
                     const double* row_f = p_ptr + (static_cast<int64_t>(iu) * blk.dd + id) * blk.df;
                     for (int rf = 0; rf < blk.df; ++rf) {
                         if (std::abs(row_f[rf]) <= 1e-16) continue;
-                        const uint32_t mf = blk.st_f[static_cast<size_t>(rf)];
-                        const uint32_t fa = mf & mask_a, fb = mf >> la;
+                        const uint64_t mf = blk.st_f[static_cast<size_t>(rf)];
+                        const uint64_t fa = mf & mask_a, fb = mf >> la;
                         const int nfa = std::popcount(fa);
                         const std::pair<int, int> key = {nua + nda, (nua - nda) + (2 * nfa - la)};
-                        const uint32_t ca = (ua << (2 * la)) | (da << la) | fa;
-                        const uint32_t cb = (ub << (2 * lb)) | (db << lb) | fb;
+                        const std::array<uint64_t, 3> ca = {ua, da, fa};
+                        const std::array<uint64_t, 3> cb = {ub, db, fb};
                         auto& lm = l_maps[key];
                         auto& rm = r_maps[key];
                         int ia = static_cast<int>(lm.size());
@@ -2015,6 +2094,7 @@ struct PeriodicAndersonObservablesCpp {
     int n_elec = 8;
     int64_t sector_dimension = 0;
     int lanczos_iterations = 0;
+    bool converged = true;
 
     double energy = 0.0;
     double energy_per_cell = 0.0;
@@ -2102,8 +2182,14 @@ public:
           U_(U),
           eps_f_(std::isnan(eps_f) ? (-0.5 * U) : eps_f),
           hz_(hz) {
-        if (n_sites_ < 2 || P_ > 256) {
-            throw std::invalid_argument("PeriodicAndersonCpp requires 2 <= n_sites <= 64");
+        if (n_sites_ < 2 || n_orbitals_ > 62 || P_ > 256) {
+            throw std::invalid_argument("PeriodicAndersonCpp requires 2 <= n_sites <= 31 (n_orbitals <= 62)");
+        }
+        if (n_up < -1 || n_down < -1) {
+            throw std::invalid_argument("(n_up, n_down) must be >= 0 (or -1 if omitted)");
+        }
+        if ((n_up >= 0) != (n_down >= 0)) {
+            throw std::invalid_argument("Partial spin-sector specification (only n_up or only n_down) is ambiguous");
         }
         n_up_ = (n_up >= 0) ? n_up : n_sites_;
         n_down_ = (n_down >= 0) ? n_down : n_sites_;
@@ -2154,7 +2240,7 @@ public:
         }
 
         PamSectorOps ops0 = build_sector_ops_(n_up_, n_down_);
-        auto [evals, evecs, iters] = reorth_real_lanczos_lowest_cpp(
+        auto [evals, evecs, iters, var_h, conv_ed] = reorth_real_lanczos_lowest_diag_cpp(
             [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                 ops0.apply(vin, vout);
             },
@@ -2174,10 +2260,11 @@ public:
         obs.n_up = n_up_; obs.n_down = n_down_; obs.n_elec = n_elec_;
         obs.sector_dimension = sector_dim_;
         obs.lanczos_iterations = iters;
+        obs.converged = conv_ed;
         obs.energy = evals(0);
         obs.energy_per_cell = obs.energy / static_cast<double>(n_sites_);
         obs.energy_per_spin = obs.energy / static_cast<double>(P_);
-        obs.energy_variance = 0.0;
+        obs.energy_variance = var_h;
         obs.schrieffer_wolff_J_K = schrieffer_wolff_J_K();
         if (evals.size() >= 2) {
             obs.first_excited_energy = evals(1);
@@ -2188,12 +2275,13 @@ public:
             const int64_t dsp = binom_i64_(n_orbitals_, n_up_ + 1) * binom_i64_(n_orbitals_, n_down_ - 1);
             if (dsp > 0 && dsp <= kMaxPamSectorEdDim) {
                 PamSectorOps ops_sp = build_sector_ops_(n_up_ + 1, n_down_ - 1);
-                auto [ev_sp, _, __] = reorth_real_lanczos_lowest_cpp(
+                auto [ev_sp, _1, _2, _3, _4] = reorth_real_lanczos_lowest_diag_cpp(
                     [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) {
                         ops_sp.apply(vin, vout);
                     },
                     ops_sp.dim, 1, max_iter, tol, seed + 19ULL
                 );
+                (void)_1; (void)_2; (void)_3; (void)_4;
                 obs.spin_gap = ev_sp(0) - obs.energy;
             }
         }
@@ -2600,8 +2688,8 @@ private:
         int du = 0;
         int dd = 0;
         int64_t dim = 0;
-        std::vector<uint32_t> st_u, st_d;
-        std::unordered_map<uint32_t, int> map_u, map_d;
+        std::vector<uint64_t> st_u, st_d;
+        std::unordered_map<uint64_t, int> map_u, map_d;
         RowMajorMat v_diag;
         std::vector<HopTriplet> hop_u, hop_d;
         bool use_dense = false;
@@ -2636,17 +2724,18 @@ private:
         return r;
     }
 
-    static std::vector<uint32_t> enumerate_masks_(int n_bits, int k_ones) {
+    static std::vector<uint64_t> enumerate_masks_(int n_bits, int k_ones) {
+        if (n_bits > 62) throw std::invalid_argument("n_bits > 62 exceeds 64-bit bitmask limit");
         if (k_ones < 0 || k_ones > n_bits) return {};
-        if (k_ones == 0) return {0U};
-        std::vector<uint32_t> out;
+        if (k_ones == 0) return {0ULL};
+        std::vector<uint64_t> out;
         out.reserve(static_cast<size_t>(binom_i64_(n_bits, k_ones)));
-        uint32_t cur = (uint32_t{1} << k_ones) - 1U;
-        const uint32_t lim = uint32_t{1} << n_bits;
+        uint64_t cur = (uint64_t{1} << k_ones) - 1ULL;
+        const uint64_t lim = uint64_t{1} << n_bits;
         while (cur < lim) {
             out.push_back(cur);
-            const uint32_t c = cur & (~cur + 1U);
-            const uint32_t r = cur + c;
+            const uint64_t c = cur & (~cur + 1ULL);
+            const uint64_t r = cur + c;
             cur = (((r ^ cur) >> 2) / c) | r;
         }
         return out;
@@ -2669,18 +2758,18 @@ private:
             if (std::abs(t_f_) > 1e-15) hb.emplace_back(2 * i + 1, 2 * j + 1, t_f_);
         }
 
-        auto build_hops = [&](const std::vector<uint32_t>& st, const std::unordered_map<uint32_t, int>& mp) {
+        auto build_hops = [&](const std::vector<uint64_t>& st, const std::unordered_map<uint64_t, int>& mp) {
             std::vector<HopTriplet> hops;
             for (int r = 0; r < static_cast<int>(st.size()); ++r) {
-                const uint32_t m = st[static_cast<size_t>(r)];
+                const uint64_t m = st[static_cast<size_t>(r)];
                 std::map<int, double> row_e;
                 for (const auto& [a, b, amp] : hb) {
                     if (std::abs(amp) <= 1e-15 || a == b) continue;
-                    if (((m >> a) & 1U) == ((m >> b) & 1U)) continue;
+                    if (((m >> a) & 1ULL) == ((m >> b) & 1ULL)) continue;
                     const int lo = std::min(a, b), hi = std::max(a, b);
-                    const uint32_t btw = ((uint32_t{1} << hi) - 1U) ^ ((uint32_t{1} << (lo + 1)) - 1U);
+                    const uint64_t btw = ((uint64_t{1} << hi) - 1ULL) ^ ((uint64_t{1} << (lo + 1)) - 1ULL);
                     const double sgn = (std::popcount(m & btw) & 1) ? -1.0 : 1.0;
-                    const int c = mp.at(m ^ (uint32_t{1} << a) ^ (uint32_t{1} << b));
+                    const int c = mp.at(m ^ (uint64_t{1} << a) ^ (uint64_t{1} << b));
                     row_e[c] += -amp * sgn;
                 }
                 for (const auto& [c, v] : row_e) {
@@ -2700,11 +2789,11 @@ private:
             for (const auto& h : op.hop_d) op.t_d_dense(h.dst, h.src) += h.val;
         }
 
-        uint32_t f_mask = 0U;
-        for (int i = 0; i < n_sites_; ++i) f_mask |= (uint32_t{1} << (2 * i + 1));
+        uint64_t f_mask = 0ULL;
+        for (int i = 0; i < n_sites_; ++i) f_mask |= (uint64_t{1} << (2 * i + 1));
 
         op.v_diag.resize(op.du, op.dd);
-        std::vector<uint32_t> fu_m(static_cast<size_t>(op.du)), fd_m(static_cast<size_t>(op.dd));
+        std::vector<uint64_t> fu_m(static_cast<size_t>(op.du)), fd_m(static_cast<size_t>(op.dd));
         std::vector<double> eu(static_cast<size_t>(op.du)), ed(static_cast<size_t>(op.dd));
         for (int r = 0; r < op.du; ++r) {
             fu_m[static_cast<size_t>(r)] = op.st_u[static_cast<size_t>(r)] & f_mask;
@@ -2715,7 +2804,7 @@ private:
             ed[static_cast<size_t>(c)] = eps_f_ * static_cast<double>(std::popcount(fd_m[static_cast<size_t>(c)])) + 0.5 * hz_ * static_cast<double>(nd);
         }
         for (int r = 0; r < op.du; ++r) {
-            const uint32_t fum = fu_m[static_cast<size_t>(r)];
+            const uint64_t fum = fu_m[static_cast<size_t>(r)];
             const double eur = eu[static_cast<size_t>(r)];
             for (int c = 0; c < op.dd; ++c) {
                 op.v_diag(r, c) = eur + ed[static_cast<size_t>(c)] + U_ * static_cast<double>(std::popcount(fum & fd_m[static_cast<size_t>(c)]));
@@ -2733,13 +2822,13 @@ private:
         bool is_creation
     ) {
         RowMajorMat out = RowMajorMat::Zero(dst.du, dst.dd);
-        const uint32_t bit = uint32_t{1} << orbital;
-        const uint32_t low = bit - 1U;
-        const uint32_t want = is_creation ? 0U : bit;
+        const uint64_t bit = uint64_t{1} << orbital;
+        const uint64_t low = bit - 1ULL;
+        const uint64_t want = is_creation ? 0ULL : bit;
 
         if (spin == 0) {
             for (int r = 0; r < src.du; ++r) {
-                const uint32_t m = src.st_u[static_cast<size_t>(r)];
+                const uint64_t m = src.st_u[static_cast<size_t>(r)];
                 if ((m & bit) == want) {
                     const int rd = dst.map_u.at(m ^ bit);
                     const double sgn = (std::popcount(m & low) & 1) ? -1.0 : 1.0;
@@ -2750,7 +2839,7 @@ private:
             const int nu = src.du > 0 ? std::popcount(src.st_u[0]) : 0;
             const double nu_s = (nu & 1) ? -1.0 : 1.0;
             for (int c = 0; c < src.dd; ++c) {
-                const uint32_t m = src.st_d[static_cast<size_t>(c)];
+                const uint64_t m = src.st_d[static_cast<size_t>(c)];
                 if ((m & bit) == want) {
                     const int cd_i = dst.map_d.at(m ^ bit);
                     const double sgn = ((std::popcount(m & low) & 1) ? -1.0 : 1.0) * nu_s;
@@ -2900,15 +2989,15 @@ private:
 
         for (int a = 0; a < norb; ++a) {
             for (int b = a + 1; b < norb; ++b) {
-                const uint32_t bmask = ((uint32_t{1} << b) - 1U) ^ ((uint32_t{1} << (a + 1)) - 1U);
-                const uint32_t bab = (uint32_t{1} << a) ^ (uint32_t{1} << b);
+                const uint64_t bmask = ((uint64_t{1} << b) - 1ULL) ^ ((uint64_t{1} << (a + 1)) - 1ULL);
+                const uint64_t bab = (uint64_t{1} << a) ^ (uint64_t{1} << b);
                 std::vector<int> hu_d, hu_s, hd_d, hd_s;
                 std::vector<double> su_v, sd_v;
                 double hyb_u = 0.0, hyb_d = 0.0;
 
                 for (int ru = 0; ru < du; ++ru) {
-                    const uint32_t mu = ops0.st_u[static_cast<size_t>(ru)];
-                    if (((mu >> b) & 1U) && !((mu >> a) & 1U)) {
+                    const uint64_t mu = ops0.st_u[static_cast<size_t>(ru)];
+                    if (((mu >> b) & 1ULL) && !((mu >> a) & 1ULL)) {
                         const int rd = ops0.map_u.at(mu ^ bab);
                         const double s = (std::popcount(mu & bmask) & 1) ? -1.0 : 1.0;
                         hu_d.push_back(rd); hu_s.push_back(ru); su_v.push_back(s);
@@ -2916,8 +3005,8 @@ private:
                     }
                 }
                 for (int rd_i = 0; rd_i < dd; ++rd_i) {
-                    const uint32_t md = ops0.st_d[static_cast<size_t>(rd_i)];
-                    if (((md >> a) & 1U) && !((md >> b) & 1U)) {
+                    const uint64_t md = ops0.st_d[static_cast<size_t>(rd_i)];
+                    if (((md >> a) & 1ULL) && !((md >> b) & 1ULL)) {
                         const int cd_i = ops0.map_d.at(md ^ bab);
                         const double s = (std::popcount(md & bmask) & 1) ? -1.0 : 1.0;
                         hd_d.push_back(cd_i); hd_s.push_back(rd_i); sd_v.push_back(s);
@@ -2958,24 +3047,23 @@ private:
 
         // Exact half-chain bipartite entanglement entropy across unit-cell cut L_A = L / 2
         const int la_orb = 2 * (L / 2);
-        const int lb_orb = norb - la_orb;
-        const uint32_t mask_a = (uint32_t{1} << la_orb) - 1U;
-        std::map<std::pair<int, int>, std::unordered_map<uint32_t, int>> l_maps, r_maps;
+        const uint64_t mask_a = (uint64_t{1} << la_orb) - 1ULL;
+        std::map<std::pair<int, int>, std::map<std::pair<uint64_t, uint64_t>, int>> l_maps, r_maps;
         std::map<std::pair<int, int>, std::vector<std::tuple<int, int, double>>> ents_map;
         for (int iu = 0; iu < du; ++iu) {
-            const uint32_t mu = ops0.st_u[static_cast<size_t>(iu)];
-            const uint32_t ua = mu & mask_a, ub = mu >> la_orb;
+            const uint64_t mu = ops0.st_u[static_cast<size_t>(iu)];
+            const uint64_t ua = mu & mask_a, ub = mu >> la_orb;
             const int nua = std::popcount(ua), nub = n_up_ - nua;
             for (int id = 0; id < dd; ++id) {
                 const double amp = p2d(iu, id);
                 if (std::abs(amp) <= 1e-16) continue;
-                const uint32_t md = ops0.st_d[static_cast<size_t>(id)];
-                const uint32_t da = md & mask_a, db = md >> la_orb;
+                const uint64_t md = ops0.st_d[static_cast<size_t>(id)];
+                const uint64_t da = md & mask_a, db = md >> la_orb;
                 const int nda = std::popcount(da);
                 const double sgn = ((nda * nub) & 1) ? -1.0 : 1.0;
                 const std::pair<int, int> key = {nua, nda};
-                const uint32_t ca = (ua << la_orb) | da;
-                const uint32_t cb = (ub << lb_orb) | db;
+                const std::pair<uint64_t, uint64_t> ca = {ua, da};
+                const std::pair<uint64_t, uint64_t> cb = {ub, db};
                 auto& lm = l_maps[key];
                 auto& rm = r_maps[key];
                 int ia = static_cast<int>(lm.size());
@@ -3455,7 +3543,8 @@ private:
         obs.energy_per_spin = phys_e / static_cast<double>(P_);
         obs.mps_bond_entropies = bond_entropies;
         obs.mps_max_entropy = std::max(0.0, bond_entropies.maxCoeff());
-        obs.half_cut_entropy = bond_entropies(P_ / 2 - 1);
+        const int hb_pam = std::clamp(4 * (n_sites_ / 2) - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
+        obs.half_cut_entropy = bond_entropies(hb_pam);
         obs.num_clifford_gates = static_cast<int>(clifford_gates.size());
         obs.disentangle_moves = disentangle_moves;
         int max_bd = 1;

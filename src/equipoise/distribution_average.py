@@ -224,10 +224,51 @@ def _average_once(fn, base, items, n) -> Tuple[Dict[str, np.ndarray], bool, int]
 def _change(fine: Dict[str, np.ndarray], coarse: Dict[str, np.ndarray]) -> float:
     worst = 0.0
     for k, f in fine.items():
-        d = float(np.max(np.abs(f - coarse[k]))) if f.size else 0.0
-        scale = float(np.max(np.abs(f))) if f.size else 0.0
-        worst = max(worst, d / scale if scale > 0.0 else d)
+        c = coarse[k]
+        if f.size == 0:
+            continue
+        if np.any(~np.isfinite(f)) or np.any(~np.isfinite(c)):
+            return float("nan")
+        d = float(np.max(np.abs(f - c)))
+        scale = float(np.max(np.abs(f)))
+        val = d / scale if scale > 0.0 else d
+        if not math.isfinite(val):
+            return float("nan")
+        if val > worst:
+            worst = val
     return worst
+
+
+def _probe_points_1d(spec: Mapping[str, Any], n_probe: int = 401) -> np.ndarray | None:
+    kind = _kind(spec)
+    if kind in ("gaussian", "normal"):
+        mu = float(spec.get("mean", 0.0))
+        sig = float(spec.get("sigma", spec.get("std", 0.0)))
+        if sig <= 0.0:
+            return None
+        lo, hi = mu - 4.0 * sig, mu + 4.0 * sig
+        if "min" in spec and spec["min"] is not None:
+            lo = max(lo, float(spec["min"]))
+        if "max" in spec and spec["max"] is not None:
+            hi = min(hi, float(spec["max"]))
+        return np.linspace(lo, hi, n_probe)
+    if kind == "uniform":
+        lo = float(spec["min"])
+        hi = float(spec["max"])
+        return np.linspace(lo, hi, n_probe) if hi > lo else None
+    if kind in ("lorentzian", "cauchy"):
+        x0 = float(spec.get("mean", spec.get("center", 0.0)))
+        gam = float(spec.get("gamma", spec.get("hwhm", 0.0)))
+        if gam <= 0.0:
+            return None
+        return np.linspace(x0 - 8.0 * gam, x0 + 8.0 * gam, n_probe)
+    if kind == "lognormal":
+        mu = float(spec.get("mean", 1.0))
+        sig = float(spec.get("sigma_log", spec.get("sigma", 0.0)))
+        if sig <= 0.0 or mu <= 0.0:
+            return None
+        return mu * np.exp(np.linspace(-4.0 * sig, 4.0 * sig, n_probe))
+    return None
 
 
 def average_over_distributions(
@@ -278,9 +319,37 @@ def average_over_distributions(
             total += cnt
             change = _change(fine, mean)
             history.append((n_next, change))
-            diff_ok = atol > 0.0 and all(float(np.max(np.abs(fine[k] - mean[k]))) <= atol for k in fine)
+            all_finite = all(
+                bool(np.all(np.isfinite(fine[k])) and np.all(np.isfinite(mean[k])))
+                for k in fine
+            )
+            diff_ok = (
+                all_finite
+                and atol > 0.0
+                and all(float(np.max(np.abs(fine[k] - mean[k]))) <= atol for k in fine)
+            )
             mean, n = fine, n_next
-            converged = change <= float(rtol) or diff_ok
+            converged = all_finite and math.isfinite(change) and (change <= float(rtol) or diff_ok)
+        # Guard against narrow unresolved features missed by coarse quadrature nodes
+        if converged and len(items) == 1 and _kind(items[0][1]) not in _DIRECTION_KINDS and _kind(items[0][1]) != "discrete":
+            max_mean = max((float(np.max(np.abs(v))) if v.size else 0.0) for v in mean.values()) if mean else 0.0
+            if max_mean <= 1.0e-5:
+                probe_pts = _probe_points_1d(items[0][1], n_probe=401)
+                if probe_pts is not None:
+                    p_name = items[0][0]
+                    for xp in probe_pts:
+                        p_try = dict(base)
+                        p_try[p_name] = float(xp)
+                        _, p_vals = _as_arrays(fn(p_try))
+                        total += 1
+                        p_mag = max(
+                            (float(np.max(np.abs(v))) if (v.size and np.all(np.isfinite(v))) else float("inf"))
+                            for v in p_vals.values()
+                        ) if p_vals else 0.0
+                        if not math.isfinite(p_mag) or p_mag > max(1.0e-8, 1.0e3 * max_mean):
+                            converged = False
+                            change = float("nan") if not math.isfinite(p_mag) else max(change, 1.0)
+                            break
         if not converged and warn:
             warnings.warn(
                 f"distribution average not converged: relative change {change:.3g} at {n} nodes per distribution "

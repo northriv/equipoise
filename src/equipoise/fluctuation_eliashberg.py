@@ -307,14 +307,15 @@ def solve_linearized_eliashberg(
                 v0 = (y_warm / nw) + (noise * (v_rand / max(nr, 1.0e-300)) if noise > 0.0 else 0.0)
                 used_warm = True
 
+    effective_key = "dense" if (key == "lanczos" and dim <= 1024) else key
     cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
-    if cpp_mod is not None and dim > 0:
+    if cpp_mod is not None and dim > 0 and effective_key != "dense":
         rc = cpp_mod.solve_linearized_eliashberg_cpp(
             k_ext=np.ascontiguousarray(k_ext, dtype=np.float64),
             sa=np.ascontiguousarray(sa, dtype=np.float64),
             pref=float(pref),
             n_eig=min(int(n_eig), dim),
-            method=key,
+            method=effective_key,
             max_iter=int(max_iter),
             tol=float(tol),
             v0=np.ascontiguousarray(v0, dtype=np.float64),
@@ -323,7 +324,7 @@ def solve_linearized_eliashberg(
         y = np.asarray(rc["y_vecs"], dtype=np.float64)
         its = int(rc["iterations"])
         res = np.asarray(rc["residuals"], dtype=np.float64)
-    elif key == "dense":
+    elif effective_key == "dense":
         mat = np.empty((n, nf, n, nf))
         for i in range(n):
             mat[i] = np.transpose(k_ext[idx_minus[i]] + k_ext[idx_plus[i]], (1, 0, 2))
@@ -798,6 +799,9 @@ def run_linearized_eliashberg(
     include_z: bool = True,
     n_eig: int = 4,
     method: str = "lanczos",
+    max_iter: int = 300,
+    tol: float = 1.0e-10,
+    seed: int = 0,
     dynamic_method: str = "fft",
     classify: bool = True,
     initial_gap: EliashbergSolution | np.ndarray | None = None,
@@ -846,6 +850,9 @@ def run_linearized_eliashberg(
         pairing_asymptote=vert["pairing_asymptote"],
         n_eig=n_eig,
         method=method,
+        max_iter=int(max_iter),
+        tol=float(tol),
+        seed=int(seed),
         use_cpp=use_cpp,
     )
     full, info = solve_linearized_eliashberg(
@@ -876,7 +883,7 @@ def run_linearized_eliashberg(
         no_z = full
         static = None
         static_z = None
-        static_err = 0.0
+        static_err = None
 
     def labels(sol: EliashbergSolution) -> List[Dict[str, Any]]:
         if not classify:

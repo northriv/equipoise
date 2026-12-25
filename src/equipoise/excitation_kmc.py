@@ -52,7 +52,7 @@ import numpy as np
 
 from .abinitio import CrystalStructure
 from .fitting import run_declarative_fit
-from .open_system import RateEquationEngine, build_jamison_imbusch_ruby_spec
+from .open_system import RateEquationEngine, build_jamison_imbusch_ruby_spec, matrix_expm
 from .ruby_pair import RubyPairModel
 from .substitutional_lattice import generate_substitutional_lattice
 
@@ -135,6 +135,42 @@ class ExcitationKMCSpec:
     max_time_s: float = 0.05
     normalize_at_K: float | None = 20.0
     seed: int = 2026
+
+    def __post_init__(self) -> None:
+        # Normalize JSON-deserialized collections (stringified int keys, list -> tuple)
+        if self.pair_shell_channels is not None:
+            norm_psc = {int(k): str(v) for k, v in self.pair_shell_channels.items()}
+            object.__setattr__(self, "pair_shell_channels", norm_psc)
+        object.__setattr__(self, "supercell", tuple(int(x) for x in self.supercell))
+        object.__setattr__(self, "f7_allowed_spins", tuple(int(x) for x in self.f7_allowed_spins))
+
+        law = str(self.distance_law).strip().lower()
+        valid_laws = {
+            "exchange",
+            "multipole_6",
+            "dipole_dipole",
+            "c6",
+            "multipole_8",
+            "dipole_quadrupole",
+            "c8",
+            "multipole",
+            "custom",
+        }
+        if law not in valid_laws:
+            raise ValueError(
+                f"Unknown distance_law {self.distance_law!r}; expected one of {sorted(valid_laws)}."
+            )
+        if law in ("multipole_8", "dipole_quadrupole", "c8") and float(self.C8_A8_per_s) <= 0.0:
+            raise ValueError(
+                f"distance_law={self.distance_law!r} requires C8_A8_per_s > 0 (got {self.C8_A8_per_s})."
+            )
+        pm = str(self.pump_mode).strip().lower()
+        if pm not in ("single_only", "all_ions"):
+            raise ValueError(
+                f"Unknown pump_mode {self.pump_mode!r}; expected 'single_only' or 'all_ions'."
+            )
+        if self.normalize_at_K is not None and float(self.normalize_at_K) <= 0.0:
+            raise ValueError(f"normalize_at_K must be strictly positive or None, got {self.normalize_at_K}.")
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -310,6 +346,10 @@ def _evaluate_distance_coupling(dist_A: np.ndarray, spec: ExcitationKMCSpec) -> 
     elif law in ("multipole_6", "dipole_dipole", "c6"):
         out = float(spec.C6_A6_per_s) / (r ** 6)
     elif law in ("multipole_8", "dipole_quadrupole", "c8"):
+        if float(spec.C8_A8_per_s) <= 0.0:
+            raise ValueError(
+                f"distance_law={spec.distance_law!r} requires C8_A8_per_s > 0 (got {spec.C8_A8_per_s})."
+            )
         out = float(spec.C8_A8_per_s) / (r ** 8)
     elif law == "multipole":
         out = float(spec.C6_A6_per_s) / (r ** 6) + float(spec.C8_A8_per_s) / (r ** 8)
@@ -692,9 +732,12 @@ def compute_network_transition_rates(
 
     # Effective thermal multiplicity g_u(T) of each node:
     # Single ions carry Z_S(T) = 1 + exp(-Delta_2E / T) when include_2Abar_sublevel=True;
-    # Traps carry g_base * f_acc(T) * z_exc(T) when F7 ground/excited hooks are enabled!
+    # Traps carry g_base * z_pair(T) where z_pair(T) = Z_exc(T) / Z_gnd(T) when f7_excited_models
+    # are enabled. Acceptor spin-selection gating f_acc(T) is a symmetric kinetic gate multiplying
+    # BOTH forward and reverse ion <-> pair rates so thermal equilibrium is strictly preserved.
     z_s = (1.0 + math.exp(-float(sp.delta_2E_K) / t_k)) if sp.include_2Abar_sublevel else 1.0
-    g_acc = net.node_base_degeneracy.copy()
+    g_base = net.node_base_degeneracy.copy()
+    f_acc_node = np.ones(net.n_nodes, dtype=np.float64)
     z_exc_node = np.ones(net.n_nodes, dtype=np.float64)
 
     acc_factors: Dict[str, float] = {"N1": 1.0, "N2": 1.0, "cluster": 1.0}
@@ -704,7 +747,7 @@ def compute_network_transition_rates(
             acc_factors[ch_name] = val_acc
             cid = _CHANNEL_TO_ID.get(ch_name)
             if cid is not None:
-                g_acc[net.node_channel_ids == cid] *= val_acc
+                f_acc_node[net.node_channel_ids == cid] *= val_acc
 
     exc_factors: Dict[str, float] = {"N1": 1.0, "N2": 1.0, "cluster": 1.0}
     if f7_excited_callables:
@@ -715,7 +758,7 @@ def compute_network_transition_rates(
             if cid is not None:
                 z_exc_node[net.node_channel_ids == cid] *= val_exc
 
-    g_eff = g_acc * z_exc_node
+    g_eff = g_base * z_exc_node
     g_eff[~net.node_is_trap] *= z_s
 
     if net.edge_src.size == 0:
@@ -756,11 +799,15 @@ def compute_network_transition_rates(
     ts_mask = u_trap & (~v_trap)
     tt_mask = u_trap & v_trap
     if np.any(st_mask):
-        w_mult[st_mask] = g_acc[v[st_mask]]
+        w_mult[st_mask] = g_base[v[st_mask]] * f_acc_node[v[st_mask]]
     if np.any(ts_mask):
-        w_mult[ts_mask] = g_eff[v[ts_mask]] / np.maximum(1.0e-30, z_exc_node[u[ts_mask]])
+        w_mult[ts_mask] = (
+            g_eff[v[ts_mask]] / np.maximum(1.0e-30, z_exc_node[u[ts_mask]])
+        ) * f_acc_node[u[ts_mask]]
     if np.any(tt_mask):
-        w_mult[tt_mask] = np.sqrt(g_eff[v[tt_mask]] / np.maximum(1.0e-30, g_eff[u[tt_mask]]))
+        w_mult[tt_mask] = np.sqrt(g_eff[v[tt_mask]] / np.maximum(1.0e-30, g_eff[u[tt_mask]])) * np.sqrt(
+            f_acc_node[u[tt_mask]] * f_acc_node[v[tt_mask]]
+        )
 
     rates = net.edge_base_rate_per_s * w_mult * f_emit * boltz_uphill
 
@@ -883,20 +930,37 @@ def solve_excitation_network_master_equation(
     pulsed_out: Dict[str, Any] | None = None
     if time_grid_s is not None:
         t_arr = np.asarray(time_grid_s, dtype=np.float64).reshape(-1)
-        # Symmetrize M via detailed-balance similarity transform S = diag(1 / sqrt(pi_boltz))!
-        # Since W_{v<-u} pi_u = W_{u<-v} pi_v, pi^{-1/2} M pi^{+1/2} is REAL SYMMETRIC!!
-        # That guarantees real eigenvalues and O(N^3) `np.linalg.eigh` (5x faster & stabler than `eig`)!
-        s_half = np.sqrt(np.maximum(1.0e-300, pi_boltz))
-        s_inv_half = 1.0 / s_half
-        m_sym = (s_inv_half[:, None] * m_mat) * s_half[None, :]
-        m_sym = 0.5 * (m_sym + m_sym.T)
-        evals, evecs = np.linalg.eigh(m_sym)
-        evals = np.minimum(0.0, evals)
-        # P(t) = s_half * (evecs @ diag(exp(evals * t)) @ (evecs.T @ (s_inv_half * P0)))
-        c0 = evecs.T @ (s_inv_half * net.pump_probabilities)
-        exp_lt = np.exp(evals[:, None] * t_arr[None, :])  # (N, T_grid)
-        p_t = s_half[:, None] * (evecs @ (c0[:, None] * exp_lt))
-        p_t = np.maximum(0.0, p_t)
+        pi_min = float(np.min(pi_boltz))
+        pi_max = float(np.max(pi_boltz))
+        use_sym_eigh = (pi_min > 1.0e-12 * max(1.0e-300, pi_max)) and (rt["max_detailed_balance_rel_error"] < 1.0e-8)
+        if use_sym_eigh:
+            # Symmetrize M via detailed-balance similarity transform S = diag(1 / sqrt(pi_boltz))
+            # when well-conditioned (avoids catastrophic cancellation at ultra-low T).
+            s_half = np.sqrt(np.maximum(1.0e-300, pi_boltz))
+            s_inv_half = 1.0 / s_half
+            m_sym = (s_inv_half[:, None] * m_mat) * s_half[None, :]
+            m_sym = 0.5 * (m_sym + m_sym.T)
+            evals, evecs = np.linalg.eigh(m_sym)
+            evals = np.minimum(0.0, evals)
+            c0 = evecs.T @ (s_inv_half * net.pump_probabilities)
+            exp_lt = np.exp(evals[:, None] * t_arr[None, :])  # (N, T_grid)
+            p_t = s_half[:, None] * (evecs @ (c0[:, None] * exp_lt))
+            p_t = np.maximum(0.0, p_t)
+        else:
+            # Stiff / large Boltzmann dynamic range (e.g. T <= 4 K): use exact scaling-and-squaring
+            # Padé matrix exponential sequentially along sorted time steps (probability-conserving).
+            order_t = np.argsort(t_arr, kind="mergesort")
+            p_t = np.zeros((n, t_arr.size), dtype=np.float64)
+            p_cur = np.asarray(net.pump_probabilities, dtype=np.float64).copy()
+            t_prev = 0.0
+            for idx_t in order_t:
+                t_val = float(t_arr[int(idx_t)])
+                dt = t_val - t_prev
+                if dt > 0.0:
+                    p_cur = matrix_expm(m_mat * dt) @ p_cur
+                    p_cur = np.maximum(0.0, p_cur)
+                    t_prev = t_val
+                p_t[:, int(idx_t)] = p_cur
         intensities: Dict[str, np.ndarray] = {}
         for ch, cid in _CHANNEL_TO_ID.items():
             mask_ch = net.node_channel_ids == cid
@@ -1138,9 +1202,9 @@ def _run_bkl_single_realization_one_temp(
                 trapped_ever[tr_w] = True
                 first_trap_time[tr_w] = t_cur[tr_w]
 
-    # For any walker that hit max_steps before radiating in open mode, assign terminal emission channel
-    # proportionally to current node's channel (records truncated fraction explicitly!)
-    n_truncated = int(np.sum(active)) if not closed else 0
+    # For any walker that hit max_steps before radiating (open mode) or before t_max (closed mode),
+    # record n_truncated_walkers explicitly.
+    n_truncated = int(np.sum(active))
     if not closed and n_truncated > 0:
         rem_w = np.where(active)[0]
         emit_channel[rem_w] = net.node_channel_ids[pos[rem_w]]
@@ -1169,9 +1233,9 @@ def _run_bkl_single_realization_one_temp(
         n1_f = em_fracs["N1"] * zpl_factors["N1"]
         n2_f = em_fracs["N2"] * zpl_factors["N2"]
         ratios = {
-            "N1/R": (n1_f / r_f) if r_f > 0.0 else 0.0,
-            "N2/R": (n2_f / r_f) if r_f > 0.0 else 0.0,
-            "N2/N1": (n2_f / n1_f) if n1_f > 0.0 else 0.0,
+            "N1/R": (n1_f / r_f) if r_f > 0.0 else (float("inf") if n1_f > 0.0 else float("nan")),
+            "N2/R": (n2_f / r_f) if r_f > 0.0 else (float("inf") if n2_f > 0.0 else float("nan")),
+            "N2/N1": (n2_f / n1_f) if n1_f > 0.0 else (float("inf") if n2_f > 0.0 else float("nan")),
         }
 
     # Coarse-grained microscopic flux transfer rate from empirical KMC dwell times
@@ -1233,19 +1297,30 @@ def _jackknife_mean_and_se(samples: np.ndarray) -> Tuple[float, float]:
     return mean_val, math.sqrt(max(0.0, var_jk))
 
 
-def _jackknife_ratio_of_means(num_samples: np.ndarray, den_samples: np.ndarray) -> Tuple[float, float]:
-    """Jackknife ratio of disorder-averaged emission fractions `<I_a> / <I_b>` (avoids 0-count blowup)."""
+def _jackknife_ratio_of_means(
+    num_samples: np.ndarray,
+    den_samples: np.ndarray,
+    *,
+    zero_den_as_zero: bool = False,
+) -> Tuple[float, float]:
+    """Jackknife ratio of disorder-averaged emission fractions `<I_a> / <I_b>`."""
     num = np.asarray(num_samples, dtype=np.float64)
     den = np.asarray(den_samples, dtype=np.float64)
     m = num.shape[0]
     mean_n = float(np.mean(num))
     mean_d = float(np.mean(den))
-    r_full = (mean_n / mean_d) if mean_d > 1.0e-30 else 0.0
+    if mean_d <= 1.0e-30:
+        if zero_den_as_zero:
+            return 0.0, 0.0
+        return (float("inf") if mean_n > 1.0e-30 else float("nan")), float("nan")
+    r_full = mean_n / mean_d
     if m <= 1:
         return r_full, 0.0
     jk_n = (float(np.sum(num)) - num) / float(m - 1)
     jk_d = (float(np.sum(den)) - den) / float(m - 1)
-    jk_r = np.where(jk_d > 1.0e-30, jk_n / np.maximum(1.0e-30, jk_d), 0.0)
+    if np.any(jk_d <= 1.0e-30):
+        return r_full, float("nan")
+    jk_r = jk_n / jk_d
     jk_bar = float(np.mean(jk_r))
     var_jk = float((m - 1) / float(m) * np.sum((jk_r - jk_bar) ** 2))
     return r_full, math.sqrt(max(0.0, var_jk))
@@ -1278,7 +1353,23 @@ def _resolve_f7_excited_callables(
     zpl_out: Dict[str, Callable[[float, Mapping[str, float]], float]] = {}
     for ch_key, m_val in spec.f7_excited_models.items():
         pair_mod = m_val if isinstance(m_val, RubyPairModel) else RubyPairModel(m_val)
-        exc_out[str(ch_key)] = pair_mod.excited_partition_function_callable(normalize_at_zero_T=True)
+        z_exc_fn = pair_mod.excited_partition_function_callable(normalize_at_zero_T=True)
+
+        def _make_pair_partition_ratio(
+            mod: RubyPairModel,
+            fn_exc: Callable[[float, Mapping[str, float]], float],
+        ) -> Callable[[float, Mapping[str, float]], float]:
+            gnd_evals = mod.solve()["ground_evals_cm_inv"]
+            gnd_g0 = max(1.0, float(np.sum((gnd_evals - float(gnd_evals[0])) <= 1.0e-3)))
+
+            def _ratio(t_k: float, prm: Mapping[str, float]) -> float:
+                z_exc = float(fn_exc(t_k, prm))
+                z_gnd = float(mod.thermal_populations(float(t_k), side="ground")["partition_function"]) / gnd_g0
+                return z_exc / max(1.0e-30, z_gnd)
+
+            return _ratio
+
+        exc_out[str(ch_key)] = _make_pair_partition_ratio(pair_mod, z_exc_fn)
         if spec.f7_zpl_window_cm_inv is not None:
             zpl_out[str(ch_key)] = pair_mod.excited_zpl_branching_callable(
                 window_cm_inv=float(spec.f7_zpl_window_cm_inv)
@@ -1391,7 +1482,9 @@ def run_excitation_migration_kmc(
         for t_idx in range(n_t):
             z_scale = float(zpl_arr_by_ch[c_num][t_idx]) / max(1.0e-30, float(zpl_arr_by_ch[c_den][t_idx]))
             rm_raw, rs_raw = _jackknife_ratio_of_means(
-                em_samples[c_num][:, t_idx], em_samples[c_den][:, t_idx]
+                em_samples[c_num][:, t_idx],
+                em_samples[c_den][:, t_idx],
+                zero_den_as_zero=bool(sp.closed_system),
             )
             rm[t_idx] = rm_raw * z_scale
             rs[t_idx] = rs_raw * z_scale
@@ -1401,10 +1494,40 @@ def run_excitation_migration_kmc(
     # Normalized ratios at `normalize_at_K` if requested
     normalized_ratios: Dict[str, np.ndarray] = {}
     if sp.normalize_at_K is not None and not sp.closed_system:
-        idx_norm = int(np.argmin(np.abs(t_arr - float(sp.normalize_at_K))))
+        t_norm = float(sp.normalize_at_K)
+        idx_norm = int(np.argmin(np.abs(t_arr - t_norm)))
+        if abs(float(t_arr[idx_norm]) - t_norm) <= 1.0e-6 * max(1.0, abs(t_norm)):
+            ref_by_key = {r_key: float(arr_v[idx_norm]) for r_key, arr_v in ratios_mean.items()}
+        else:
+            # Evaluate reference ratios explicitly at `normalize_at_K` across the same networks
+            norm_ss = np.random.SeedSequence([int(sp.seed), 918273645]).spawn(n_r)
+            em_norm = {ch: np.zeros(n_r, dtype=np.float64) for ch in _ID_TO_CHANNEL}
+            for r_idx, net in enumerate(networks):
+                res_n = _run_bkl_single_realization_one_temp(
+                    net,
+                    t_norm,
+                    rng=np.random.default_rng(norm_ss[r_idx]),
+                    time_grid_s=None,
+                    f7_callables=f7_calls,
+                    f7_excited_callables=f7_exc_calls,
+                    f7_zpl_callables=f7_zpl_calls,
+                )
+                for ch in _ID_TO_CHANNEL:
+                    em_norm[ch][r_idx] = res_n["emission_fractions"][ch]
+            zpl_norm = {
+                ch: (float(f7_zpl_calls[ch](t_norm, {})) if ch in f7_zpl_calls else 1.0)
+                for ch in _ID_TO_CHANNEL
+            }
+            ref_by_key = {}
+            for r_key, (c_num, c_den) in (("N1/R", ("N1", "R")), ("N2/R", ("N2", "R")), ("N2/N1", ("N2", "N1"))):
+                z_sc = zpl_norm[c_num] / max(1.0e-30, zpl_norm[c_den])
+                ref_raw, _ = _jackknife_ratio_of_means(em_norm[c_num], em_norm[c_den])
+                ref_by_key[r_key] = ref_raw * z_sc
         for r_key, arr_v in ratios_mean.items():
-            ref_v = float(arr_v[idx_norm])
-            normalized_ratios[r_key] = arr_v / ref_v if ref_v > 1.0e-30 else np.zeros_like(arr_v)
+            ref_v = ref_by_key[r_key]
+            normalized_ratios[r_key] = (
+                arr_v / ref_v if (math.isfinite(ref_v) and ref_v > 1.0e-30) else np.full_like(arr_v, np.nan)
+            )
 
     msd_mean = np.zeros(n_t, dtype=np.float64)
     msd_se = np.zeros(n_t, dtype=np.float64)
@@ -1570,12 +1693,23 @@ def build_matched_mean_field_f9_engine(
         include_2Abar_channel=False,
         normalize_at_K=sp.normalize_at_K,
         detailed_balance_convention="strict_manifold" if sp.include_2Abar_sublevel else "ji_single_level",
+        f7_excited_models=sp.f7_excited_models,
+        zpl_window_cm_inv=sp.f7_zpl_window_cm_inv,
     )
     ji_spec["levels"]["S"]["manifold"] = {"Ebar": 0.0, "2Abar": float(sp.delta_2E_K)}
     ji_spec["levels"]["S"]["A_rad"] = float(sp.A_rad_R_per_s)
-    ji_spec["levels"]["pair2nn"]["A_rad"] = float(sp.A_rad_N1_per_s)
-    ji_spec["levels"]["pair4nn"]["A_rad"] = float(sp.A_rad_N2_per_s)
+    if "manifold" not in ji_spec["levels"]["pair2nn"]:
+        ji_spec["levels"]["pair2nn"]["A_rad"] = float(sp.A_rad_N1_per_s)
+    if "manifold" not in ji_spec["levels"]["pair4nn"]:
+        ji_spec["levels"]["pair4nn"]["A_rad"] = float(sp.A_rad_N2_per_s)
     ji_spec["levels"]["cluster"]["A_rad"] = float(sp.A_rad_cluster_per_s)
+    if sp.f7_acceptor_models:
+        f7_calls = _resolve_f7_callables(sp)
+        dst_to_ch = {"pair2nn": "N1", "pair4nn": "N2", "cluster": "cluster"}
+        for tr in ji_spec["transfers"]:
+            ch_t = dst_to_ch.get(str(tr.get("to", "")))
+            if ch_t and ch_t in f7_calls:
+                tr["acceptor_thermal_factor"] = f7_calls[ch_t]
     return RateEquationEngine(ji_spec), params_mf
 
 
@@ -1795,6 +1929,7 @@ def _run_interacting_bkl_one_realization_one_temp(
     max_simultaneous_excitations: int,
     rng: np.random.Generator,
     f7_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
+    f7_excited_callables: Mapping[str, Callable[[float, Mapping[str, float]], float]] | None = None,
 ) -> Dict[str, Any]:
     """
     Simulates continuous-time steady-state multi-excitation Gillespie/BKL dynamics on `net` with:
@@ -1803,7 +1938,9 @@ def _run_interacting_bkl_one_realization_one_temp(
       - On-site double-occupancy (`occ[u] >= 2`) and finite-range (`remote_auger_map`) Auger
         annihilation (`E_a^* + E_b^* -> E_survivor^* + heat`, keeping the lower-energy trap state).
     """
-    rt = compute_network_transition_rates(net, temperature_K, f7_callables=f7_callables)
+    rt = compute_network_transition_rates(
+        net, temperature_K, f7_callables=f7_callables, f7_excited_callables=f7_excited_callables
+    )
     edge_rates = rt["edge_rates_per_s"]
     total_exit, rad_prob, cum_prob, nbr_dst, _ = _build_padded_bkl_tables(net, edge_rates)
 
@@ -2025,6 +2162,7 @@ def run_interacting_excitation_kmc(
                     max_simultaneous_excitations=int(max_simultaneous_excitations),
                     rng=rng_pt,
                     f7_callables=f7_calls,
+                    f7_excited_callables=f7_exc_calls,
                 )
                 for ch in _ID_TO_CHANNEL:
                     em_samples[ch][r_idx, ip, it] = res_pt["emission_fractions"][ch]
@@ -2038,15 +2176,13 @@ def run_interacting_excitation_kmc(
 
     for ip in range(n_p):
         for it in range(n_t):
-            ratios_mean["N1/R"][ip, it], ratios_se["N1/R"][ip, it] = _jackknife_ratio_of_means(
-                em_samples["N1"][:, ip, it], em_samples["R"][:, ip, it]
-            )
-            ratios_mean["N2/R"][ip, it], ratios_se["N2/R"][ip, it] = _jackknife_ratio_of_means(
-                em_samples["N2"][:, ip, it], em_samples["R"][:, ip, it]
-            )
-            ratios_mean["N2/N1"][ip, it], ratios_se["N2/N1"][ip, it] = _jackknife_ratio_of_means(
-                em_samples["N2"][:, ip, it], em_samples["N1"][:, ip, it]
-            )
+            for r_key, (c_num, c_den) in (("N1/R", ("N1", "R")), ("N2/R", ("N2", "R")), ("N2/N1", ("N2", "N1"))):
+                z_scale = float(zpl_arr_by_ch[c_num][it]) / max(1.0e-30, float(zpl_arr_by_ch[c_den][it]))
+                rm_raw, rs_raw = _jackknife_ratio_of_means(
+                    em_samples[c_num][:, ip, it], em_samples[c_den][:, ip, it]
+                )
+                ratios_mean[r_key][ip, it] = rm_raw * z_scale
+                ratios_se[r_key][ip, it] = rs_raw * z_scale
             mean_exc_out[ip, it], _ = _jackknife_mean_and_se(mean_exc_samples[:, ip, it])
             auger_frac_out[ip, it], _ = _jackknife_mean_and_se(auger_frac_samples[:, ip, it])
 

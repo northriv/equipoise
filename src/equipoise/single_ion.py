@@ -1810,15 +1810,40 @@ class SingleIonSpec:
     J_hund: float = 0.0
     g_spin: float = 2.0
     orbital_reduction_k: float = 1.0
+    b_field_T: Tuple[float, float, float] | None = None
+    b_field_c3_spherical: Tuple[float, float, float] | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SingleIonSpec":
+        allowed_keys = {
+            "shell",
+            "energy_unit",
+            "unit",
+            "crystal_field",
+            "soc",
+            "U",
+            "J_hund",
+            "hund",
+            "g_spin",
+            "orbital_reduction_k",
+            "k_orbital",
+            "b_field_T",
+            "b_field_c3_spherical",
+        }
+        unknown_keys = sorted(str(k) for k in data.keys() if k not in allowed_keys)
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown key(s) in SingleIonSpec: {unknown_keys}. "
+                f"Supported keys are {sorted(allowed_keys)}."
+            )
         unit = str(data.get("energy_unit", data.get("unit", "meV")))
         cf = dict(data.get("crystal_field", {}) or {})
         k_orb = data.get(
             "orbital_reduction_k",
             data.get("k_orbital", cf.get("orbital_reduction_k", cf.get("k_orbital", 1.0))),
         )
+        b_t = data.get("b_field_T", None)
+        b_c3 = data.get("b_field_c3_spherical", None)
         return cls(
             shell=str(data["shell"]),
             energy_unit=unit,
@@ -1828,6 +1853,8 @@ class SingleIonSpec:
             J_hund=float(data.get("J_hund", data.get("hund", 0.0))),
             g_spin=float(data.get("g_spin", 2.0)),
             orbital_reduction_k=float(k_orb),
+            b_field_T=None if b_t is None else tuple(float(x) for x in b_t),
+            b_field_c3_spherical=None if b_c3 is None else tuple(float(x) for x in b_c3),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -2568,8 +2595,25 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
         )
         ion_kind = "tm_fock_space"
 
-    mean_diag = float(np.real(np.trace(model.H_ion_meV))) / float(model.dim)
-    h_centered = model.H_ion_meV - mean_diag * np.eye(model.dim, dtype=np.complex128)
+    h_total = np.asarray(model.H_ion_meV, dtype=np.complex128)
+    b_vec_eff: np.ndarray | None = None
+    if sp.b_field_c3_spherical is not None:
+        b_mag, th_deg, ph_deg = (
+            float(sp.b_field_c3_spherical[0]),
+            float(sp.b_field_c3_spherical[1]),
+            float(sp.b_field_c3_spherical[2]),
+        )
+        b_vec_eff = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
+    elif sp.b_field_T is not None:
+        b_vec_eff = np.asarray(sp.b_field_T, dtype=np.float64)
+    if b_vec_eff is not None and float(np.linalg.norm(b_vec_eff)) > 0.0:
+        h_total = h_total + float(MUB_MEV_PER_T) * (
+            float(b_vec_eff[0]) * model.Mx
+            + float(b_vec_eff[1]) * model.My
+            + float(b_vec_eff[2]) * model.Mz
+        )
+    mean_diag = float(np.real(np.trace(h_total))) / float(model.dim)
+    h_centered = h_total - mean_diag * np.eye(model.dim, dtype=np.complex128)
     w_c, v = np.linalg.eigh(h_centered)
     e0 = float(w_c[0]) + mean_diag
     e_rel = np.asarray(w_c - float(w_c[0]), dtype=np.float64)

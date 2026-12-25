@@ -192,9 +192,16 @@ def build_octahedral_hopping_matrix(
          axial `e_g` sigma-orbital (`d_{3z^2-r^2}` for `z`, `(+-sqrt(3)/2 d_{x^2-y^2} - 1/2 d_{3z^2-r^2})`
          for `x` / `y`!).
     """
-    axis = str(bond_spec.get("axis", default_axis)).strip().lower()
-    if axis not in ("x", "y", "z"):
-        axis = "z"
+    if "axis" in bond_spec and bond_spec["axis"] is not None:
+        axis = str(bond_spec["axis"]).strip().lower()
+        if axis not in ("x", "y", "z"):
+            raise ValueError(
+                f"Unsupported octahedral bond axis {bond_spec['axis']!r}; expected 'x', 'y', or 'z'."
+            )
+    else:
+        axis = str(default_axis).strip().lower()
+        if axis not in ("x", "y", "z"):
+            axis = "z"
     scale = energy_to_mev(1.0, str(bond_spec.get("energy_unit", energy_unit)))
 
     if "matrix" in bond_spec and bond_spec["matrix"] is not None:
@@ -238,8 +245,33 @@ def build_octahedral_hopping_matrix(
         if mat.shape == (n_orb, n_orb):
             return mat, axis
 
+    # Validate analytic octahedral bond_spec keys, geometry, and angle
+    valid_oct_keys = {
+        "axis", "energy_unit", "geometry", "angle",
+        "t", "t1", "t2", "t3", "t4", "t_eg", "t_pi", "t_sigma", "t_t2g",
+    }
+    unk_bk = sorted(set(bond_spec.keys()) - valid_oct_keys)
+    if unk_bk:
+        raise ValueError(
+            f"Unknown key(s) in octahedral bond_spec: {unk_bk}; supported keys: {sorted(valid_oct_keys)}."
+        )
+
     geom = str(bond_spec.get("geometry", "")).strip().lower()
-    angle = float(bond_spec.get("angle", 90.0 if "180" not in geom else 180.0))
+    valid_oct_geoms = {"", "edge_90", "edge", "edge_sharing", "90", "corner_180", "corner", "corner_sharing", "180"}
+    if geom not in valid_oct_geoms:
+        raise ValueError(
+            f"Unsupported octahedral bond geometry {bond_spec.get('geometry')!r}; "
+            "expected 'edge_90'/'edge_sharing', 'corner_180'/'corner_sharing', or 'corundum_sk'."
+        )
+    if "angle" in bond_spec and bond_spec["angle"] is not None:
+        angle = float(bond_spec["angle"])
+        if abs(angle - 90.0) >= 15.0 and abs(angle - 180.0) >= 15.0:
+            raise ValueError(
+                f"Unsupported octahedral bond angle {angle} deg; analytic templates only support ~90 deg "
+                "(edge-sharing) and ~180 deg (corner-sharing). Use 'corundum_sk' or an explicit 'matrix' for general angles."
+            )
+    else:
+        angle = 90.0 if ("180" not in geom and "corner" not in geom) else 180.0
     is_180 = ("180" in geom) or ("corner" in geom) or (abs(angle - 180.0) < 15.0)
 
     t_mat = np.zeros((n_orb, n_orb), dtype=np.complex128)
@@ -614,6 +646,7 @@ def _solve_closed_or_open_tm_sector(
         U_meV=ref_model.U_meV,
         J_hund_meV=ref_model.J_hund_meV,
         g_spin=ref_model.g_spin,
+        orbital_reduction_k=ref_model.orbital_reduction_k,
     )
     # Guarantee exact 2-body tensor match even if custom F2/F4 were supplied on ref_model
     if not np.allclose(sec.v2_orb_meV, ref_model.v2_orb_meV, atol=1e-13):
@@ -928,6 +961,7 @@ class BondExchangeResult:
     higher_order_t4_correction_meV: float | None
     dressed_bond_moment_renormalization: float
     certificate: ProjectionCertificate
+    mean_energy_shift_meV: float = 0.0
 
     def in_unit(self, energy_unit: str = "cm-1") -> Dict[str, Any]:
         """Returns all energetic bond-exchange quantities converted from `meV` to `energy_unit`."""
@@ -1052,6 +1086,7 @@ def _block_krylov_two_site_sector_factored(
             U_meV=ref_mod.U_meV,
             J_hund_meV=ref_mod.J_hund_meV,
             g_spin=ref_mod.g_spin,
+            orbital_reduction_k=ref_mod.orbital_reduction_k,
         )
         if not np.allclose(sec.v2_orb_meV, ref_mod.v2_orb_meV, atol=1e-13):
             sec.v2_orb_meV = ref_mod.v2_orb_meV.copy()
@@ -1326,6 +1361,66 @@ def downfold_two_site_exchange(
         b_dict, n_orb=m1.n_orb, default_axis=default_ax, energy_unit=energy_unit
     )
 
+    # For corundum/CIF Slater-Koster bonds where site 2's local octahedron is rotated relative to
+    # site 1 (e.g. 56 deg in corundum shell 1), bring site 2's crystal field and hopping into site 1's
+    # common frame so both sites share a single global spin quantization axis!
+    geom_b = str(b_dict.get("geometry", "")).strip().lower()
+    if proj2 is None and (
+        geom_b in ("corundum", "corundum_sk", "cif_sk", "slater_koster")
+        or ("shell_index" in b_dict and ("cif" in b_dict or "structure" in b_dict or not geom_b))
+    ):
+        sk_meta = build_corundum_pair_hopping_matrix(
+            structure_or_cif=b_dict.get("structure", b_dict.get("cif", "corundum")),
+            shell_index=int(b_dict.get("shell_index", 1)),
+            center_element=str(b_dict.get("center_element", "Al")),
+            anion_element=str(b_dict.get("anion_element", "O")),
+            pressure_GPa=float(b_dict.get("pressure_GPa", 0.0)),
+            n_orb=m1.n_orb,
+            V_pds_eV=float(b_dict.get("V_pds_eV", -1.85)),
+            V_pdp_eV=float(b_dict.get("V_pdp_eV", 0.95)),
+            delta_pd_eV=float(b_dict.get("delta_pd_eV", 5.5)),
+            V_dds_eV=float(b_dict.get("V_dds_eV", -0.55)),
+            V_ddp_eV=float(b_dict.get("V_ddp_eV", 0.30)),
+            V_ddd_eV=float(b_dict.get("V_ddd_eV", -0.06)),
+            r0_pd_A=float(b_dict.get("r0_pd_A", 1.91)),
+            r0_dd_A=float(b_dict.get("r0_dd_A", 2.654)),
+        )
+        r_f1 = np.asarray(sk_meta["site1_local_cubic_frame"], dtype=np.float64)
+        r_f2 = np.asarray(sk_meta["site2_local_cubic_frame"], dtype=np.float64)
+        r_rel = r_f1.T @ r_f2
+        if float(np.linalg.norm(r_rel - np.eye(3))) > 1.0e-6:
+            d_rel_5 = _d_orbital_rotation_matrix(r_rel)
+            if m1.n_orb == 5 or float(np.max(np.abs(d_rel_5[:3, 3:]))) < 1.0e-6:
+                d_rel = d_rel_5[: m1.n_orb, : m1.n_orb]
+                t_mat_meV = t_mat_meV @ d_rel.T
+                h_cef_2 = (d_rel @ m1.h_cef_1body_meV @ d_rel.T).real
+                sp1 = p1.ion_result.spec
+                cf2_rot: Dict[str, Any] = {"matrix": h_cef_2.tolist()}
+                if getattr(m1, "racah_B_meV", None) is not None:
+                    cf2_rot["racah_B"] = float(m1.racah_B_meV)
+                if getattr(m1, "racah_C_meV", None) is not None:
+                    cf2_rot["racah_C"] = float(m1.racah_C_meV)
+                if getattr(m1, "slater_F2_meV", None) is not None:
+                    cf2_rot["slater_F2"] = float(m1.slater_F2_meV)
+                if getattr(m1, "slater_F4_meV", None) is not None:
+                    cf2_rot["slater_F4"] = float(m1.slater_F4_meV)
+                ion2_rot = solve_single_ion(
+                    {
+                        "shell": sp1.shell,
+                        "soc": float(m1.soc_meV),
+                        "U": float(m1.U_meV),
+                        "hund": float(m1.J_hund_meV),
+                        "g_spin": float(m1.g_spin),
+                        "orbital_reduction_k": float(m1.orbital_reduction_k),
+                        "crystal_field": cf2_rot,
+                    }
+                )
+                sel2_rot = keep2 if keep2 is not None else (keep1 if keep1 is not None else (keep if keep is not None else p1.certificate.target_dim))
+                if isinstance(sel2_rot, dict) and "label" in sel2_rot:
+                    sel2_rot = int(p1.certificate.target_dim)
+                p2 = project_low_energy_multiplet(ion2_rot, keep=sel2_rot, strict=strict)
+                m2 = p2.ion_result.model
+
     tot_modes = 2 * (2 * m1.n_orb)
     tot_elec = m1.n_elec + m2.n_elec
     d_cluster = math.comb(tot_modes, tot_elec)
@@ -1399,7 +1494,7 @@ def downfold_two_site_exchange(
                 if other_idx
                 else float("inf")
             )
-        elif d_cluster <= 600:
+        elif d_cluster <= 1500:
             states, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(m1, m2, t_mat_meV)
             m_modes = 2 * m1.n_orb
             b1 = np.asarray(m1.basis_states, dtype=np.int32)
@@ -1453,9 +1548,11 @@ def downfold_two_site_exchange(
         moment_renorm = float(np.mean(sig_s))
         dec = _decompose_two_site_spin_hamiltonian(h_eff, s1, s2, bond_axis=axis)
         t4_diff = float(np.max(np.abs(dec["exchange_tensor_meV"] - j_sw_mat)))
+        mean_shift_mev = float(np.real(np.trace(h_sw))) / float(d12)
         used_method = "exact_lowdin"
     else:
         w_sw = np.linalg.eigvalsh(h_sw)
+        mean_shift_mev = float(np.real(np.trace(h_sw))) / float(d12)
         e_rel_low = np.asarray(w_sw - float(w_sw[0]), dtype=np.float64)
         h_eff = h_sw - float(w_sw[0]) * np.eye(d12, dtype=np.complex128)
         gap_mev = ct_gap_sw
@@ -1532,6 +1629,7 @@ def downfold_two_site_exchange(
         higher_order_t4_correction_meV=t4_diff,
         dressed_bond_moment_renormalization=moment_renorm,
         certificate=cert,
+        mean_energy_shift_meV=mean_shift_mev,
     )
 
 
@@ -1554,10 +1652,26 @@ def build_lattice_spec_from_downfolding(
     if not bonds:
         raise ValueError("At least one downfolded bond is required to construct a lattice SpinModelSpec.")
 
+    valid_lat_keys = {
+        "stage", "family", "solver", "l1", "l2", "l3", "n_sites", "sites",
+        "boundary", "bc_x", "bc_y", "vacancy_sites", "sz_target",
+        "B_cubic_T", "B_T", "B_cubic", "B_cryst_T", "B_cryst",
+        "B_spherical_cryst_T", "B_spherical_cryst", "J3", "energy_unit",
+        "chi_max", "n_sweeps", "n_trials", "compute_gap", "use_cpp", "seed",
+        "local_multiplet_expansion", "d_keep", "keep", "energy_window_meV",
+        "bonds", "bond_j_tensors_meV", "J_exchange_meV", "J", "exchange_generator",
+    }
+    unk_lat = sorted(set(lattice_stage.keys()) - valid_lat_keys)
+    if unk_lat:
+        raise ValueError(
+            f"Unknown key(s) in lattice stage: {unk_lat}; supported keys: {sorted(valid_lat_keys)}."
+        )
+
     fam_raw = str(lattice_stage.get("family", "jkgamma_j3")).strip().lower()
     od = projection.operator_dictionary
     s_eff = od.effective_spin
     g_ab, g_c = od.g_honeycomb_ab_c
+    lat_warnings: List[str] = []
 
     # Extract external magnetic field in Tesla (supports B_cubic_T / B_T / B_cryst_T / B_spherical_cryst_T)
     b_cub_t = lattice_stage.get("B_cubic_T", lattice_stage.get("B_T", lattice_stage.get("B_cubic")))
@@ -1604,7 +1718,23 @@ def build_lattice_spec_from_downfolding(
         "projection_certificate": projection.certificate.to_dict(),
         "operator_dictionary": od.to_summary_dict(),
         "exchange_bonds": {k: v.to_summary_dict() for k, v in bonds.items()},
+        "pipeline_warnings": lat_warnings,
     }
+
+    if len(rep_bonds) > 1:
+        j_vals = [float(b.J_meV) for b in rep_bonds]
+        k_vals = [float(b.K_meV) for b in rep_bonds]
+        g_vals = [float(b.Gamma_meV) for b in rep_bonds]
+        is_kh_xyz = fam_raw in ("kitaev_honeycomb", "kitaev", "kitaev_2d") and all(ax in nn_bonds for ax in ("x", "y", "z"))
+        if (
+            (max(j_vals) - min(j_vals) > 1.0e-4)
+            or (not is_kh_xyz and (max(k_vals) - min(k_vals) > 1.0e-4))
+            or (max(g_vals) - min(g_vals) > 1.0e-4)
+        ):
+            lat_warnings.append(
+                f"inequivalent_bonds_averaged: {len(rep_bonds)} inequivalent nearest-neighbor bonds "
+                f"(J={j_vals}, K={k_vals}) are mapped onto a uniform {fam_raw!r} lattice model."
+            )
 
     if fam_raw in (
         "jkgamma_j3",
@@ -1623,6 +1753,18 @@ def build_lattice_spec_from_downfolding(
         j_avg = float(np.mean([b.J_meV for b in rep_bonds]))
         k_avg = float(np.mean([b.K_meV for b in rep_bonds]))
         g_avg = float(np.mean([b.Gamma_meV for b in rep_bonds]))
+        gp_max = float(np.max([abs(b.Gamma_prime_meV) for b in rep_bonds]))
+        dm_max = float(np.max([float(np.linalg.norm(b.dm_vector_meV)) for b in rep_bonds]))
+
+        if fam_raw in ("kitaev_heisenberg", "kh") and abs(g_avg) > 1.0e-4:
+            lat_warnings.append(
+                f"dropped_exchange_terms: family {fam_raw!r} does not include off-diagonal Gamma={g_avg:.4g} meV; "
+                "use family='jkgamma_j3' to retain Gamma."
+            )
+        if gp_max > 1.0e-4 or dm_max > 1.0e-4:
+            lat_warnings.append(
+                f"dropped_exchange_terms: family {fam_raw!r} drops Gamma' (max {gp_max:.4g} meV) / DM (max {dm_max:.4g} meV)."
+            )
 
         spec_kwargs: Dict[str, Any] = {
             "family": fam_raw,
@@ -1658,8 +1800,13 @@ def build_lattice_spec_from_downfolding(
                 f"Spin-1/2 chain {fam_raw!r} requires S_eff = 1/2, got S_eff = {s_eff}."
             )
         j_ten = b_rep.exchange_tensor_meV
-        # Physical Zeeman coupling -mu_B B . (g S) -> effective field h_eff = mu_B (B . g) [meV] with mu_b = 1
-        # Wait: use exact -g_signed so heterometallic/chiral sign of H_Z = +mu_B B . g_signed . S = -(-mu_B B . g_signed) . S is exact!
+        j_sym = 0.5 * (j_ten + j_ten.T)
+        off_diag_sym = float(np.max(np.abs(j_sym - np.diag(np.diag(j_sym)))))
+        if off_diag_sym > 1.0e-4:
+            lat_warnings.append(
+                f"dropped_exchange_terms: heisenberg_xyz_chain retains only diagonal (Jx, Jy, Jz) and DM; "
+                f"symmetric off-diagonal Gamma/Gamma' (max {off_diag_sym:.4g} meV) are dropped."
+            )
         h_eff_mev = -MUB_MEV_PER_T * (b_cubic_vec_T @ od.g_tensor_signed)
         b_cub_arg = (
             (float(h_eff_mev[0]), float(h_eff_mev[1]), float(h_eff_mev[2]))
@@ -1683,16 +1830,35 @@ def build_lattice_spec_from_downfolding(
             raise ProjectionRefusalError(
                 f"Spin-1 chain {fam_raw!r} requires S_eff = 1.0 (triplet projection), got S_eff = {s_eff}."
             )
-        # Spin1HaldaneChain convention: H = J sum [S_i.S_{i+1} + beta (S_i.S_{i+1})^2] + D sum (S_i^z)^2 - hz sum S_i^z - hx sum S_i^x
-        # Matching M_spin = g_pos @ <S> (with H_Zeeman = -mu_B B . g_pos . S):
+        # Check if projected single-ion ZFS is along a non-cubic-z axis (e.g. trigonal [111])
+        if abs(float(od.zfs_D_meV)) > 1.0e-5 and "H_eff_meV" in od.effective_operators:
+            h_ion_eff = np.asarray(od.effective_operators["H_eff_meV"], dtype=np.complex128)
+            sz1 = spin_matrices(1.0)["Sz"]
+            h_z_model = float(od.zfs_D_meV) * (sz1 @ sz1)
+            h_ion_tr = h_ion_eff - (np.trace(h_ion_eff) / 3.0) * np.eye(3)
+            h_z_tr = h_z_model - (np.trace(h_z_model) / 3.0) * np.eye(3)
+            if float(np.linalg.norm(h_ion_tr - h_z_tr)) > 1.0e-3 * max(1.0, abs(float(od.zfs_D_meV))):
+                lat_warnings.append(
+                    f"zfs_axis_mismatch: spin1_haldane_chain places single-ion D={float(od.zfs_D_meV):.4g} meV "
+                    "along cubic z, whereas the projected single-ion ZFS principal axis is tilted (e.g. trigonal [111])."
+                )
         h_eff_mev = MUB_MEV_PER_T * (b_cubic_vec_T @ od.g_tensor)
+        b_cub_s1 = (
+            (float(h_eff_mev[0]), float(h_eff_mev[1]), float(h_eff_mev[2]))
+            if float(np.linalg.norm(h_eff_mev)) > 1.0e-15
+            else None
+        )
+        if b_cub_s1 is not None and "sz_target" not in geom_kwargs:
+            geom_kwargs["sz_target"] = None
         return SpinModelSpec(
             family="spin1_haldane_chain",
             J=float(b_rep.J_spin1_haldane_meV),
             beta_bq=float(b_rep.beta_bq),
             D_aniso=float(od.zfs_D_meV),
-            hx=float(h_eff_mev[0]) if abs(h_eff_mev[0]) > 1.0e-15 else None,
-            hz=float(h_eff_mev[2]) if abs(h_eff_mev[2]) > 1.0e-15 else None,
+            B_cubic=b_cub_s1,
+            g_ab=1.0,
+            g_c=1.0,
+            mu_b=1.0,
             metadata=provenance_meta,
             **geom_kwargs,
         )
@@ -2173,9 +2339,12 @@ def _execute_observe_stage(
             }
 
     # Resolve static site magnetic moment [mu_B] from Stage 4 (if any) for internal hyperfine / stray fields
-    m_site_muB = np.asarray(
-        exp_obs.get("magnetic_moment_total_muB", [0.0, 0.0, 0.0]), dtype=np.float64
-    ).reshape(3)
+    m_raw_muB = exp_obs.get("magnetic_moment_total_muB", None)
+    m_site_muB = (
+        np.zeros(3, dtype=np.float64)
+        if m_raw_muB is None
+        else np.asarray(m_raw_muB, dtype=np.float64).reshape(3)
+    )
 
     if ("nmr" in obs_cfg and obs_cfg["nmr"] is not None) or ("nmr" in quants):
         nmr_cfg = dict(obs_cfg.get("nmr", {}) or {})
@@ -2528,17 +2697,23 @@ def run_downfolding_pipeline(
     else:
         stage_list = list(stages)
 
+    valid_stages = {"single_ion", "project", "exchange", "lattice", "observe"}
     by_name: Dict[str, Mapping[str, Any]] = {}
     for st in stage_list:
         nm = str(st.get("stage", "")).strip().lower()
         if not nm:
             raise ValueError(f"Each pipeline entry must specify 'stage', got {st!r}")
+        if nm not in valid_stages:
+            raise ValueError(
+                f"Unknown pipeline stage {st.get('stage')!r}; expected one of {sorted(valid_stages)}."
+            )
         by_name[nm] = st
 
     if "single_ion" not in by_name:
         raise ValueError("Pipeline must include a 'single_ion' stage.")
 
     s_ion_cfg = dict(by_name["single_ion"])
+    s_ion_cfg.pop("stage", None)
     ex_cfg = dict(by_name["exchange"]) if "exchange" in by_name else None
     # Convenience: if `U` or `hund` was supplied on `stage: exchange` while omitted on `single_ion`
     # (as in compact YAML pipelines), propagate `(U, hund)` consistently to `single_ion`!
@@ -2743,6 +2918,7 @@ def run_downfolding_pipeline(
             )
         else:
             lat_spec = build_lattice_spec_from_downfolding(proj_res, bonds_out, lat_cfg)
+            all_warnings.extend(lat_spec.metadata.get("pipeline_warnings", []))
             if "solver" in lat_cfg and lat_cfg["solver"] is not None:
                 solver_name = str(lat_cfg["solver"]).strip()
             else:
@@ -2769,17 +2945,34 @@ def run_downfolding_pipeline(
                 od = proj_res.operator_dictionary
                 b_vec_T = np.asarray(lat_spec.metadata.get("B_cubic_T", [0.0, 0.0, 0.0]), dtype=np.float64)
                 s_exp = np.zeros(3, dtype=np.float64)
-                for m_key in ("magnetization_cubic", "magnetization_xyz", "magnetization"):
+                s_found = False
+                for m_key in ("magnetization_cubic", "magnetization_xyz", "magnetization", "mag_xyz"):
                     if isinstance(ob.get(m_key), (list, tuple)) and len(ob[m_key]) == 3:
                         s_exp = np.asarray(ob[m_key], dtype=np.float64)
+                        s_found = True
                         break
                 else:
                     if isinstance(ob.get("mean_sz"), (int, float)):
                         s_exp = np.array([0.0, 0.0, float(ob["mean_sz"])], dtype=np.float64)
+                        s_found = True
 
-                mu_spin_muB = od.g_tensor @ s_exp
-                mu_vv_muB = od.van_vleck_chi_ion_muB2_per_meV @ (MUB_MEV_PER_T * b_vec_T)
-                mu_tot_muB = mu_spin_muB + mu_vv_muB
+                if s_found:
+                    if lat_spec.family == "heisenberg_xyz_chain":
+                        mu_spin_muB = -(od.g_tensor_signed @ s_exp)
+                    else:
+                        mu_spin_muB = od.g_tensor @ s_exp
+                    mu_vv_muB = od.van_vleck_chi_ion_muB2_per_meV @ (MUB_MEV_PER_T * b_vec_T)
+                    mu_tot_muB = mu_spin_muB + mu_vv_muB
+                    mu_spin_out: Any = [float(x) for x in mu_spin_muB]
+                    mu_vv_out: Any = [float(x) for x in mu_vv_muB]
+                    mu_tot_out: Any = [float(x) for x in mu_tot_muB]
+                    mag_emu_out: Any = [float(x * MU_B_PER_ION_TO_EMU_PER_MOL) for x in mu_tot_muB]
+                else:
+                    mu_vv_muB = od.van_vleck_chi_ion_muB2_per_meV @ (MUB_MEV_PER_T * b_vec_T)
+                    mu_spin_out = None
+                    mu_vv_out = [float(x) for x in mu_vv_muB]
+                    mu_tot_out = None
+                    mag_emu_out = None
 
                 exp_obs.update(
                     {
@@ -2793,13 +2986,11 @@ def run_downfolding_pipeline(
                         "gap_K": float(gap_mev) * MEV_TO_K if isinstance(gap_mev, (int, float)) else None,
                         "gap_GHz": float(gap_mev) * MEV_TO_GHZ if isinstance(gap_mev, (int, float)) else None,
                         "applied_field_cubic_T": [float(x) for x in b_vec_T],
-                        "pseudospin_expectation": [float(x) for x in s_exp],
-                        "magnetic_moment_spin_muB": [float(x) for x in mu_spin_muB],
-                        "magnetic_moment_van_vleck_muB": [float(x) for x in mu_vv_muB],
-                        "magnetic_moment_total_muB": [float(x) for x in mu_tot_muB],
-                        "magnetization_total_emu_per_mol": [
-                            float(x * MU_B_PER_ION_TO_EMU_PER_MOL) for x in mu_tot_muB
-                        ],
+                        "pseudospin_expectation": [float(x) for x in s_exp] if s_found else None,
+                        "magnetic_moment_spin_muB": mu_spin_out,
+                        "magnetic_moment_van_vleck_muB": mu_vv_out,
+                        "magnetic_moment_total_muB": mu_tot_out,
+                        "magnetization_total_emu_per_mol": mag_emu_out,
                     }
                 )
                 ledger.append(
@@ -3008,33 +3199,84 @@ def apply_hydrostatic_pressure_to_structure(
 def _fit_local_trigonal_octahedral_frame(ligand_vecs_A: Sequence[np.ndarray]) -> np.ndarray:
     """
     Fits a right-handed local octahedral cubic frame `R in SO(3)` (`r_cryst = R @ r_local_cubic`)
-    whose trigonal `[1, 1, 1] / sqrt(3)` axis aligns strictly with crystallographic `+c = (0, 0, 1)`
-    (matching `SingleIonSpec` / `CRYST_TO_CUBIC_MATRIX`) while aligning `(+x, +y, +z)` with the 3
-    upper (`z > 0`) ligand bonds and `(-x, -y, -z)` with the 3 lower (`z < 0`) ligand bonds.
+    whose three axes `(+x, +y, +z)` lie along the actual `M-O` octahedral ligand bonds.
+    For trigonal corundum-like octahedra (where all 6 bonds have `|z| > 0.2 |v|` and `[1,1,1] || +c`),
+    orients `(+x, +y, +z)` along the 3 upper (`z > 0`) bonds with canonical right-handed ordering
+    around `+c`, preserving exact compatibility with `CRYST_TO_CUBIC_MATRIX`.
     """
-    r_base = CRYST_TO_CUBIC_MATRIX.T  # columns = cubic x, y, z in crystallographic frame; [1,1,1]/sqrt(3) = +z_cryst
-
-    def _c3_director(vecs: Sequence[np.ndarray]) -> complex:
-        acc = 0.0 + 0.0j
-        for v in vecs:
-            vv = np.asarray(v, dtype=np.float64).reshape(3)
-            rho = math.hypot(float(vv[0]), float(vv[1]))
-            if rho <= 1.0e-12:
+    vecs = [np.asarray(v, dtype=np.float64).reshape(3) for v in ligand_vecs_A if float(np.linalg.norm(v)) > 1.0e-12]
+    if len(vecs) == 6:
+        unit_v = [v / float(np.linalg.norm(v)) for v in vecs]
+        # Pair opposite ligands (u_i . u_j < -0.5) to extract the 3 octahedral axes
+        used = [False] * 6
+        axes_raw: List[np.ndarray] = []
+        for i in range(6):
+            if used[i]:
                 continue
-            ang = math.atan2(float(vv[1]), float(vv[0]))
-            if float(vv[2]) < 0.0:
-                ang += math.pi
-            acc += complex(math.cos(3.0 * ang), math.sin(3.0 * ang))
-        return acc
+            best_j = -1
+            best_dot = 1.0
+            for j in range(i + 1, 6):
+                if used[j]:
+                    continue
+                d_ij = float(np.dot(unit_v[i], unit_v[j]))
+                if d_ij < best_dot:
+                    best_dot = d_ij
+                    best_j = j
+            if best_j >= 0 and best_dot < -0.5:
+                used[i] = used[best_j] = True
+                ax = unit_v[i] - unit_v[best_j]
+                ax /= float(np.linalg.norm(ax))
+                axes_raw.append(ax)
+        if len(axes_raw) == 3:
+            # Check if this is a corundum-like trigonal octahedron with [1,1,1] || +c
+            # (all 3 axes have |z| > 0.25) vs a general/cubic perovskite octahedron
+            all_tilted_c = all(abs(float(ax[2])) > 0.25 for ax in axes_raw)
+            if all_tilted_c:
+                # Orient all 3 axes into upper hemisphere z > 0 and sort by azimuth around +c
+                axes_up = [ax if float(ax[2]) >= 0.0 else -ax for ax in axes_raw]
+                # Check if [1,1,1] is closely aligned with +c
+                c_sum = axes_up[0] + axes_up[1] + axes_up[2]
+                c_sum /= float(np.linalg.norm(c_sum))
+                if abs(float(c_sum[2])) > 0.95:
+                    # Use canonical trigonal frame (matching CRYST_TO_CUBIC_MATRIX azimuth)
+                    r_base = CRYST_TO_CUBIC_MATRIX.T
+                    def _c3_dir(vs: Sequence[np.ndarray]) -> complex:
+                        acc = 0.0 + 0.0j
+                        for vv in vs:
+                            rho = math.hypot(float(vv[0]), float(vv[1]))
+                            if rho <= 1.0e-12:
+                                continue
+                            ang = math.atan2(float(vv[1]), float(vv[0]))
+                            if float(vv[2]) < 0.0:
+                                ang += math.pi
+                            acc += complex(math.cos(3.0 * ang), math.sin(3.0 * ang))
+                        return acc
+                    z_b = _c3_dir([r_base[:, 0], r_base[:, 1], r_base[:, 2], -r_base[:, 0], -r_base[:, 1], -r_base[:, 2]])
+                    z_s = _c3_dir(vecs)
+                    if abs(z_s) > 1.0e-12 and abs(z_b) > 1.0e-12:
+                        dphi = (math.atan2(z_s.imag, z_s.real) - math.atan2(z_b.imag, z_b.real)) / 3.0
+                        cp, sp_a = math.cos(dphi), math.sin(dphi)
+                        rz = np.array([[cp, -sp_a, 0.0], [sp_a, cp, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+                        return rz @ r_base
+            # General / cubic octahedron: align closest to global (x, y, z) and polar-orthogonalize to SO(3)
+            assigned: List[np.ndarray] = []
+            rem = list(axes_raw)
+            for coord in range(3):
+                best_k = int(np.argmax([abs(float(a[coord])) for a in rem]))
+                ax = rem.pop(best_k)
+                if float(ax[coord]) < 0.0:
+                    ax = -ax
+                assigned.append(ax)
+            m_mat = np.column_stack(assigned)
+            u_s, _, vt_s = np.linalg.svd(m_mat)
+            r_so3 = u_s @ vt_s
+            if float(np.linalg.det(r_so3)) < 0.0:
+                u_s[:, -1] *= -1.0
+                r_so3 = u_s @ vt_s
+            return r_so3
 
-    z_base = _c3_director([r_base[:, 0], r_base[:, 1], r_base[:, 2], -r_base[:, 0], -r_base[:, 1], -r_base[:, 2]])
-    z_site = _c3_director(ligand_vecs_A)
-    if abs(z_site) <= 1.0e-12 or abs(z_base) <= 1.0e-12:
-        return r_base.copy()
-    dphi = (cmath_phase := math.atan2(z_site.imag, z_site.real) - math.atan2(z_base.imag, z_base.real)) / 3.0
-    c_p, s_p = math.cos(dphi), math.sin(dphi)
-    rz = np.array([[c_p, -s_p, 0.0], [s_p, c_p, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    return rz @ r_base
+    r_base = CRYST_TO_CUBIC_MATRIX.T
+    return r_base.copy()
 
 
 def build_corundum_pair_hopping_matrix(
@@ -3229,7 +3471,10 @@ def extract_wannier_pair_hopping_matrix(
         )
     idx = tb._find_r_index(r_cell)
     if idx is None:
-        return np.zeros((n_orb, n_orb), dtype=np.complex128)
+        raise KeyError(
+            f"Requested cell vector R={r_cell} not found in WannierTightBinding model "
+            f"(available R vectors: {[tuple(int(x) for x in rv) for rv in tb.r_vectors[:12]]})."
+        )
     sign_conv = float(bond_spec.get("wannier_sign", -1.0))
     h_slice = tb.h_r_meV[idx][np.ix_(orb1, orb2)] / float(tb.ndegen[idx])
     return (sign_conv * np.asarray(h_slice, dtype=np.complex128)).reshape(n_orb, n_orb)
@@ -3460,12 +3705,13 @@ class ExcitedPairExchangeResult:
 
         mev_to_cm = float(convert_energy(1.0, "meV", "cm^-1"))
         j_gnd_iso = float(np.trace(ground_exchange.exchange_tensor_meV) / 3.0)
+        gnd_mean_shift = float(getattr(ground_exchange, "mean_energy_shift_meV", 0.0))
         return RubyPairSpec(
             pair_type=str(pair_type),
             J_cm_inv=j_gnd_iso * mev_to_cm,
             j_cm_inv=float(ground_exchange.J_biquadratic_meV) * mev_to_cm,
             D1_cm_inv=0.0,
-            E0_cm_inv=float(self.excitation_origin_meV) * mev_to_cm,
+            E0_cm_inv=(float(self.excitation_origin_meV) - gnd_mean_shift) * mev_to_cm,
             Delta_2E_cm_inv=float(self.delta_2E_meV) * mev_to_cm,
             J_a_cm_inv=float(self.J_exc_isotropic_meV) * mev_to_cm,
             J_b_cm_inv=float(self.J_exc_orbital_diff_meV) * mev_to_cm,

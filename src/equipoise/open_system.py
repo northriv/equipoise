@@ -555,7 +555,7 @@ class RateEquationEngine:
             val = float(tr["func"](t_k, prm))
         else:
             law_s = str(law).strip().lower()
-            f0 = float(_eval_expr(tr.get("f0", tr.get("rate", 0.0)), prm))
+            f0 = float(_eval_expr(tr.get("f0", tr.get("rate", tr.get("rate_per_s", 0.0))), prm))
             if f0 < -1.0e-15:
                 raise ValueError(
                     f"Negative base rate f0={f0} on transfer ({tr.get('from')} -> {tr.get('to')})."
@@ -632,7 +632,22 @@ class RateEquationEngine:
         db_expected_ratios: Dict[Tuple[int, int], float] = {}
         warnings: List[str] = []
 
+        _valid_tr_keys = {
+            "from", "to", "law", "func", "f0", "rate", "rate_per_s", "delta",
+            "exponent", "p", "T_ref", "Ea", "activation_energy",
+            "channel_weight", "acceptor_thermal_factor", "reverse",
+            "source", "reference", "notes",
+        }
+        _valid_rev_keys = {
+            "detailed_balance", "density_ratio", "degeneracy_ratio",
+            "law", "func", "f0", "rate", "rate_per_s", "delta",
+            "exponent", "p", "T_ref", "Ea", "activation_energy",
+        }
+
         for tr in self.transfers_cfg:
+            unk_tr = sorted(set(tr.keys()) - _valid_tr_keys)
+            if unk_tr:
+                raise ValueError(f"Unknown key(s) in RateEquationEngine transfer {tr.get('from')}->{tr.get('to')}: {unk_tr}.")
             u_nm = str(tr["from"])
             v_nm = str(tr["to"])
             iu = self.node_to_idx[u_nm]
@@ -676,7 +691,12 @@ class RateEquationEngine:
                     rev_dict: Dict[str, Any] = {"detailed_balance": True}
                 else:
                     rev_dict = dict(rev_cfg)
-                gamma_ratio = float(_eval_expr(rev_dict.get("density_ratio", 1.0), prm))
+                unk_rev = sorted(set(rev_dict.keys()) - _valid_rev_keys)
+                if unk_rev:
+                    raise ValueError(f"Unknown key(s) in transfer reverse spec ({v_nm} -> {u_nm}): {unk_rev}.")
+                gamma_ratio = float(
+                    _eval_expr(rev_dict.get("density_ratio", rev_dict.get("degeneracy_ratio", 1.0)), prm)
+                )
                 if gamma_ratio < 0.0:
                     raise ValueError(f"Negative density_ratio {gamma_ratio} on ({v_nm} -> {u_nm}).")
 
@@ -691,10 +711,12 @@ class RateEquationEngine:
                 expected_rev_over_fwd = gamma_ratio * z_ratio * boltz_db
                 db_expected_ratios[(iu, iv)] = expected_rev_over_fwd
 
-                if rev_dict.get("detailed_balance", True):
+                has_manual_rev = any(k in rev_dict for k in ("rate", "f0", "rate_per_s", "law", "func"))
+                use_db = bool(rev_dict.get("detailed_balance", not has_manual_rev))
+                if use_db:
                     f_rev = f_fwd * expected_rev_over_fwd
                     w_mat[iu, iv] += f_rev
-                elif "rate" in rev_dict or "f0" in rev_dict:
+                elif has_manual_rev:
                     f_rev_manual = self._evaluate_base_law_rate(rev_dict, t_k, -delta_k, prm)
                     w_mat[iu, iv] += f_rev_manual
                     explicit_edges[(iv, iu)] = explicit_edges.get((iv, iu), 0.0) + f_rev_manual
@@ -795,26 +817,33 @@ class RateEquationEngine:
             flux_out = float(np.dot(a_loss, pops))
             flux_err = abs(flux_out - pump_sum) / max(1.0e-30, pump_sum)
         else:
-            # Closed or unpumped equilibrium nullspace M n = 0 with sum_i n_i = 1
-            # Scale M by its infinity norm before augmented least-squares so ultra-small
-            # physical rates (<= 1e-14 s^-1) are never truncated by lstsq's rcond relative to 1^T.
-            m_scale = float(np.max(np.abs(m_mat))) if m_mat.size > 0 else 0.0
-            if self.n_nodes > 1 and (not math.isfinite(m_scale) or m_scale <= 0.0):
-                raise SolverRefusalError(
-                    f"Identically zero or non-finite unpumped rate matrix at T={t_k:g} K "
-                    "(disconnected levels with no unique steady state).",
-                    {"solver": "RateEquationEngine.solve_steady_state", "eligible": False},
+            if float(np.max(a_loss)) > 0.0:
+                # Open system with radiative/nonradiative loss and zero optical pump:
+                # the unique steady state is identically zero (no excitations).
+                pops = np.zeros(self.n_nodes, dtype=np.float64)
+                flux_err = 0.0
+                rm["warnings"].append(
+                    f"zero_pump_open_system at T={t_k:g} K: pump is zero while loss rates > 0; steady-state populations are identically zero."
                 )
-            m_scaled = (m_mat / m_scale) if m_scale > 0.0 else m_mat
-            aug_a = np.vstack([m_scaled, np.ones((1, self.n_nodes), dtype=np.float64)])
-            aug_b = np.zeros(self.n_nodes + 1, dtype=np.float64)
-            aug_b[-1] = 1.0
-            pops, _, _, _ = np.linalg.lstsq(aug_a, aug_b, rcond=None)
-            pops = np.maximum(0.0, pops)
-            s_p = float(np.sum(pops))
-            if s_p > 0.0:
-                pops /= s_p
-            flux_err = float(np.linalg.norm(m_scaled @ pops))
+            else:
+                # Closed system (zero loss): equilibrium nullspace M n = 0 with sum_i n_i = 1
+                m_scale = float(np.max(np.abs(m_mat))) if m_mat.size > 0 else 0.0
+                if self.n_nodes > 1 and (not math.isfinite(m_scale) or m_scale <= 0.0):
+                    raise SolverRefusalError(
+                        f"Identically zero or non-finite unpumped rate matrix at T={t_k:g} K "
+                        "(disconnected levels with no unique steady state).",
+                        {"solver": "RateEquationEngine.solve_steady_state", "eligible": False},
+                    )
+                m_scaled = (m_mat / m_scale) if m_scale > 0.0 else m_mat
+                aug_a = np.vstack([m_scaled, np.ones((1, self.n_nodes), dtype=np.float64)])
+                aug_b = np.zeros(self.n_nodes + 1, dtype=np.float64)
+                aug_b[-1] = 1.0
+                pops, _, _, _ = np.linalg.lstsq(aug_a, aug_b, rcond=None)
+                pops = np.maximum(0.0, pops)
+                s_p = float(np.sum(pops))
+                if s_p > 0.0:
+                    pops /= s_p
+                flux_err = float(np.linalg.norm(m_scaled @ pops))
 
         # Compute emission channel intensities I(ch)
         node_props = rm["node_properties"]
@@ -1379,8 +1408,21 @@ class RateEquationEngine:
                 p_tot_0 = ps * float(np.sum(p_base))
 
                 if p_tot_0 <= 0.0:
-                    st0 = self._solve_single_temperature_steady_state(tv, prm)
-                    return st0["populations"], st0["intensities"], st0["observables"], 0.0, 0.0
+                    n_zero = np.zeros(self.n_nodes, dtype=np.float64)
+                    intens_zero: Dict[str, float] = {}
+                    for nm in self.node_names:
+                        for ch_lbl in node_props[nm]["emits_rate_by_channel"].keys():
+                            intens_zero[ch_lbl] = 0.0
+                    pop_map0 = {nm: 0.0 for nm in self.node_names}
+                    obs_zero: Dict[str, float] = {}
+                    for obs_name, obs_expr in self.observables_cfg.items():
+                        if callable(obs_expr):
+                            obs_zero[obs_name] = float(obs_expr(pop_map0, intens_zero, prm))
+                        else:
+                            obs_zero[obs_name] = float(
+                                _eval_expr(obs_expr, prm, channels_I=intens_zero, populations_P=pop_map0)
+                            )
+                    return n_zero, intens_zero, obs_zero, 0.0, 0.0
 
                 # Start from exact linear steady-state solution, scaled down if ground_capacity is exceeded
                 n_cur = np.maximum(0.0, np.linalg.solve(m_mat, -(ps * p_base)))
@@ -1536,9 +1578,26 @@ class RateEquationEngine:
         def _advance(n_start: np.ndarray, dt_tot: float) -> np.ndarray:
             if dt_tot <= 0.0:
                 return n_start.copy()
-            h = dt_tot / float(n_sub)
+            if not reactions and n_cap is None:
+                # Exact matrix-exponential propagation for linear ODE dn/dt = M n + ps * p_base
+                if ps <= 0.0 or float(np.sum(p_base)) <= 0.0:
+                    return np.maximum(0.0, matrix_expm(m_mat * dt_tot) @ n_start)
+                aug = np.zeros((self.n_nodes + 1, self.n_nodes + 1), dtype=np.float64)
+                aug[: self.n_nodes, : self.n_nodes] = m_mat * dt_tot
+                aug[: self.n_nodes, self.n_nodes] = (ps * p_base) * dt_tot
+                v0 = np.concatenate([n_start, [1.0]])
+                return np.maximum(0.0, (matrix_expm(aug) @ v0)[: self.n_nodes])
+            _, j_init, _ = self._eval_nonlinear_rhs_and_jacobian(
+                n_start, m_mat, p_base, ps, reactions, n_cap
+            )
+            max_rate = max(
+                float(np.max(np.abs(np.diag(m_mat)))) if m_mat.size > 0 else 0.0,
+                float(np.max(np.sum(np.abs(j_init), axis=0))) if j_init.size > 0 else 0.0,
+            )
+            n_sub_eff = max(n_sub, min(4096, int(math.ceil(dt_tot * max_rate / 0.25))))
+            h = dt_tot / float(n_sub_eff)
             n_s = n_start.copy()
-            for _ in range(n_sub):
+            for _ in range(n_sub_eff):
                 f_old, j_old, _ = self._eval_nonlinear_rhs_and_jacobian(
                     n_s, m_mat, p_base, ps, reactions, n_cap
                 )
@@ -1602,6 +1661,16 @@ class RateEquationEngine:
         t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         prm0 = self._resolve_params(base_params)
         dist_items = list(distributions.items())
+        valid_dist_keys = {"kind", "dist", "mean", "sigma", "std", "sigma_log", "min", "max"}
+        known_params = set(prm0.keys()) | self.referenced_parameter_names()
+        for p_nm, d_cfg in dist_items:
+            if str(p_nm) not in known_params:
+                raise ValueError(
+                    f"Unknown parameter {p_nm!r} in distributions; known parameters: {sorted(known_params)}."
+                )
+            unk_dk = sorted(set(d_cfg.keys()) - valid_dist_keys)
+            if unk_dk:
+                raise ValueError(f"Unknown key(s) in distribution spec for {p_nm!r}: {unk_dk}.")
         if not dist_items:
             res0 = self.solve_steady_state(t_arr, prm0, audit_sensitivity=False, audit_conventions=False)
             return {
@@ -1617,6 +1686,10 @@ class RateEquationEngine:
             for _, d in dist_items
         )
         m_low = str(method).strip().lower()
+        if m_low not in ("auto", "gauss_hermite", "monte_carlo", "mc"):
+            raise ValueError(f"Unsupported distribution averaging method {method!r}; expected 'auto', 'gauss_hermite', or 'monte_carlo'.")
+        if m_low == "gauss_hermite" and not all_gaussian:
+            raise ValueError("method='gauss_hermite' requires all distributions to be Gaussian/normal.")
         use_gh = (m_low == "gauss_hermite") or (m_low == "auto" and all_gaussian and len(dist_items) <= 2)
 
         if use_gh:
@@ -1685,7 +1758,7 @@ class RateEquationEngine:
                 elif kind == "lognormal":
                     mu = float(d_cfg.get("mean", prm0.get(p_nm, 1.0)))
                     sig_log = float(d_cfg.get("sigma_log", d_cfg.get("sigma", 0.0)))
-                    val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(0.0, sig_log)))
+                    val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(-0.5 * sig_log * sig_log, sig_log)))
                 else:
                     raise ValueError(f"Unsupported parameter distribution kind {kind!r}.")
                 if d_cfg.get("min") is not None:
@@ -1750,6 +1823,11 @@ def average_callable_over_distributions(
     """
     prm0 = {str(k): float(v) for k, v in base_params.items()}
     dist_items = list(distributions.items())
+    valid_dist_keys = {"kind", "dist", "mean", "sigma", "std", "sigma_log", "min", "max"}
+    for p_nm, d_cfg in dist_items:
+        unk_dk = sorted(set(d_cfg.keys()) - valid_dist_keys)
+        if unk_dk:
+            raise ValueError(f"Unknown key(s) in distribution spec for {p_nm!r}: {unk_dk}.")
 
     # Check if all distributions have zero width (exact deterministic limit)
     def _is_zero_width(p_nm: str, cfg: Mapping[str, Any]) -> Tuple[bool, float]:
@@ -1798,6 +1876,10 @@ def average_callable_over_distributions(
         for _, d in dist_items
     )
     m_low = str(method).strip().lower()
+    if m_low not in ("auto", "gauss_hermite", "monte_carlo", "mc"):
+        raise ValueError(f"Unsupported distribution averaging method {method!r}; expected 'auto', 'gauss_hermite', or 'monte_carlo'.")
+    if m_low == "gauss_hermite" and not all_gaussian:
+        raise ValueError("method='gauss_hermite' requires all distributions to be Gaussian/normal.")
     use_gh = (m_low == "gauss_hermite") or (m_low == "auto" and all_gaussian and len(dist_items) <= 2)
 
     if use_gh:
@@ -1868,7 +1950,7 @@ def average_callable_over_distributions(
             elif kind == "lognormal":
                 mu = float(d_cfg.get("mean", prm0.get(p_nm, 1.0)))
                 sig_log = float(d_cfg.get("sigma_log", d_cfg.get("sigma", 0.0)))
-                val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(0.0, sig_log)))
+                val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(-0.5 * sig_log * sig_log, sig_log)))
             else:
                 raise ValueError(f"Unsupported parameter distribution kind {kind!r}.")
             if d_cfg.get("min") is not None:
@@ -2362,6 +2444,14 @@ class ElectronicManifold:
         if not isinstance(obj, Mapping):
             raise TypeError(f"Expected ElectronicManifold or dict, got {type(obj).__name__}.")
         d = dict(obj)
+        valid_man_keys = {
+            "name", "spin", "zfs", "zfs_D_GHz", "zfs_E_GHz", "zfs_D_MHz", "zfs_E_MHz",
+            "zfs_tensor_MHz", "g_tensor", "hyperfine_MHz", "hyperfine", "energy_offset_K",
+            "E", "unit", "role", "mw_drive", "quantization_axis", "source", "reference",
+        }
+        unk_mk = sorted(set(d.keys()) - valid_man_keys)
+        if unk_mk:
+            raise ValueError(f"Unknown key(s) in ElectronicManifold spec {d.get('name')!r}: {unk_mk}.")
         e_off_k = float(d.get("energy_offset_K", 0.0))
         if "E" in d and "energy_offset_K" not in d:
             u_e = str(d.get("unit", "K"))
@@ -2496,6 +2586,13 @@ class OpticalCycleModel:
                 parsed_nuc.append(nc)
             elif isinstance(nc, Mapping):
                 d_nc = dict(nc)
+                valid_nuc_keys = {
+                    "spin", "hyperfine_MHz", "gamma_MHz_per_T", "quadrupole_P_MHz", "eta",
+                    "quadrupole_tensor_MHz", "efg_rotation", "label", "source", "reference",
+                }
+                unk_nk = sorted(set(d_nc.keys()) - valid_nuc_keys)
+                if unk_nk:
+                    raise ValueError(f"Unknown key(s) in nucleus spec {d_nc.get('label', '')!r}: {unk_nk}.")
                 parsed_nuc.append(
                     CoupledHyperfineSpin(
                         spin=float(d_nc["spin"]),
@@ -2525,13 +2622,54 @@ class OpticalCycleModel:
             raise ValueError(f"Unsupported rate_unit {rate_unit!r}; expected 'per_us' or 'per_s'.")
 
         self.transitions_cfg: List[Dict[str, Any]] = [dict(t) for t in transitions]
+        valid_oc_tr_keys = {
+            "from", "to", "kind", "rate", "rate_per_us", "rate_per_s", "f0", "law",
+            "delta_K", "Ea_K", "rate_multiplier", "radiative", "emits",
+            "rates_by_ms", "channel_rates", "spin_conserving", "reverse",
+            "source", "reference", "notes",
+        }
+        valid_oc_kinds = {
+            "optical_pump", "pump", "laser", "radiative", "isc",
+            "nonradiative", "phonon", "thermal", "relaxation", "decay",
+        }
+        valid_oc_laws = {"constant", "one_phonon", "phonon_1", "arrhenius"}
         for tr in self.transitions_cfg:
+            unk_tk = sorted(set(tr.keys()) - valid_oc_tr_keys)
+            if unk_tk:
+                raise ValueError(
+                    f"Unknown key(s) in OpticalCycleModel transition ({tr.get('from')!r} -> {tr.get('to')!r}): {unk_tk}."
+                )
             u_nm, v_nm = str(tr.get("from", "")), str(tr.get("to", ""))
             if u_nm not in self.manifold_by_name or v_nm not in self.manifold_by_name:
                 raise ValueError(
                     f"OpticalCycleModel transition ({u_nm!r} -> {v_nm!r}) references unknown manifold."
                 )
+            kind_tr = str(tr.get("kind", "nonradiative")).strip().lower()
+            if kind_tr not in valid_oc_kinds:
+                raise ValueError(
+                    f"Unknown OpticalCycleModel transition kind {tr.get('kind')!r}; expected one of {sorted(valid_oc_kinds)}."
+                )
+            law_tr = str(tr.get("law", "constant")).strip().lower()
+            if law_tr not in valid_oc_laws:
+                raise ValueError(
+                    f"Unsupported transition rate law {tr.get('law')!r} in OpticalCycleModel; expected one of {sorted(valid_oc_laws)}."
+                )
         self.relaxation_cfg: Dict[str, Any] = dict(relaxation or {})
+        valid_rel_keys = {
+            "t1_rate_per_us", "gamma_1_per_us", "nuclear_t1_rate_per_us",
+            "dephasing_rate_per_us", "gamma_phi_per_us",
+        }
+        for rk, rv in self.relaxation_cfg.items():
+            if rk in valid_rel_keys:
+                continue
+            if rk in self.manifold_by_name and isinstance(rv, Mapping):
+                unk_sub = sorted(set(rv.keys()) - valid_rel_keys)
+                if unk_sub:
+                    raise ValueError(f"Unknown relaxation key(s) for manifold {rk!r}: {unk_sub}.")
+            else:
+                raise ValueError(
+                    f"Unknown relaxation key {rk!r} in OpticalCycleModel; expected one of {sorted(valid_rel_keys)} or a manifold name."
+                )
         self.temperature_K: float = float(temperature_K)
         self.max_liouvillian_dim: int = int(max_liouvillian_dim)
 
@@ -2746,6 +2884,8 @@ class OpticalCycleModel:
         r_pas = g_man.zfs.R_pas_so3
         bn = float(np.linalg.norm(b_ext_T))
         if bn <= 1.0e-9:
+            if abs(g_man.zfs.D_MHz) > 1.0e-6 or abs(g_man.zfs.E_MHz) > 1.0e-6:
+                return [r_pas[:, 0].copy(), r_pas[:, 1].copy()]
             return [r_pas[:, 0].copy(), r_pas[:, 1].copy(), r_pas[:, 2].copy()]
 
         b_hat = b_ext_T / bn
@@ -2873,7 +3013,15 @@ class OpticalCycleModel:
             if "rates_by_ms" in tr and tr["rates_by_ms"] is not None:
                 # Spin-selective ISC (e.g. ^3E [S=1] -> singlet [S=0] or singlet [S=0] -> ^3A_2 [S=1] or S_u == S_v)
                 rmap_raw = dict(tr["rates_by_ms"])
-                rmap: Dict[float, float] = {round(2.0 * float(k)) / 2.0: float(v) * self._rate_scale_to_per_us for k, v in rmap_raw.items()}
+                pump_scale = (
+                    max(0.0, float(laser_rate_per_us)) * float(tr.get("rate_multiplier", 1.0))
+                    if kind in ("optical_pump", "pump", "laser")
+                    else 1.0
+                )
+                rmap: Dict[float, float] = {
+                    round(2.0 * float(k)) / 2.0: float(v) * self._rate_scale_to_per_us * pump_scale
+                    for k, v in rmap_raw.items()
+                }
                 for r_val in rmap.values():
                     if r_val < -1.0e-15:
                         raise ValueError(f"Negative rate in rates_by_ms on ({u_nm} -> {v_nm}).")
@@ -2910,9 +3058,14 @@ class OpticalCycleModel:
                 # Explicit (m_from, m_to): rate mapping for arbitrary spin pairs (e.g. Ruby 2E S=1/2 -> 4A2 S=3/2)
                 idx_u_map = {m: i for i, m in enumerate(ms_u)}
                 idx_v_map = {m: i for i, m in enumerate(ms_v)}
+                pump_scale_ch = (
+                    max(0.0, float(laser_rate_per_us)) * float(tr.get("rate_multiplier", 1.0))
+                    if kind in ("optical_pump", "pump", "laser")
+                    else 1.0
+                )
                 for pair_k, r_raw in dict(tr["channel_rates"]).items():
                     mf, mt = (round(2.0 * float(pair_k[0])) / 2.0, round(2.0 * float(pair_k[1])) / 2.0)
-                    gam = float(r_raw) * self._rate_scale_to_per_us
+                    gam = float(r_raw) * self._rate_scale_to_per_us * pump_scale_ch
                     if gam < -1.0e-15:
                         raise ValueError(f"Negative rate {gam} in channel_rates on ({u_nm} -> {v_nm}).")
                     if gam > 0.0:
@@ -3019,11 +3172,14 @@ class OpticalCycleModel:
             sx, sy, sz = self._elec_spin_ops[man.name]
             eye_n = np.eye(self.dim_nuc, dtype=np.complex128)
             s_full = [np.kron(sx, eye_n), np.kron(sy, eye_n), np.kron(sz, eye_n)]
+            # For S=1/2, |<+|S_x|->|^2 + |<+|S_y|->|^2 = 1/2 so W(+->-) + W(-->+) = rate_pair;
+            # for S=1, W(0->+1) + W(0->-1) + W(+1->0) = 3 * rate_pair.
+            t1_pref = t1_rate if man.dim_spin == 2 else (t1_rate / 3.0)
             n_sh = len(projs)
             if n_sh == 1:
                 # Completely degenerate manifold (e.g. B = 0, D = 0): isotropic spin jumps
                 for sa in s_full:
-                    ops_out.append(math.sqrt(t1_rate / 3.0) * sa)
+                    ops_out.append(math.sqrt(t1_pref) * sa)
             else:
                 for g_from in range(n_sh):
                     for g_to in range(n_sh):
@@ -3035,7 +3191,7 @@ class OpticalCycleModel:
                         # Glauber / Davies detailed-balance weight 2 / (1 + exp(beta * (E_to - E_from))):
                         # w(to<-from) / w(from<-to) == exp(-beta * (E_to - E_from))!
                         w_db = 0.0 if x_b > 700.0 else (2.0 / (1.0 + math.exp(max(-700.0, x_b))))
-                        rate_pair = (t1_rate / 3.0) * w_db
+                        rate_pair = t1_pref * w_db
                         if rate_pair <= 1.0e-20:
                             continue
                         p_to = projs[g_to]
@@ -3273,8 +3429,54 @@ class OpticalCycleModel:
         for iq in q_man_indices:
             mq = self.manifolds[iq]
             q0, q1 = self.elec_slices[iq]
-            h_elec_fast[q0:q1, q0:q1] = self._manifold_electronic_hamiltonian_MHz(mq, b_ext_T)
+            h_q_elec = self._manifold_electronic_hamiltonian_MHz(mq, b_ext_T)
+            h_elec_fast[q0:q1, q0:q1] = h_q_elec
         l_elec = barthel_tfd_coherent_liouvillian(2.0 * math.pi * h_elec_fast)
+
+        # Retain intra-manifold relaxation (T_1, dephasing) inside eliminated excited/metastable manifolds
+        for iq in q_man_indices:
+            mq = self.manifolds[iq]
+            if mq.name in self.relaxation_cfg and isinstance(self.relaxation_cfg[mq.name], Mapping):
+                q0, q1 = self.elec_slices[iq]
+                h_q_elec = h_elec_fast[q0:q1, q0:q1]
+                m_rel_q = dict(self.relaxation_cfg[mq.name])
+                t1_q = float(m_rel_q.get("t1_rate_per_us", m_rel_q.get("gamma_1_per_us", 0.0)))
+                deph_q = float(m_rel_q.get("dephasing_rate_per_us", m_rel_q.get("gamma_phi_per_us", 0.0)))
+                if (t1_q > 0.0 or deph_q > 0.0) and mq.dim_spin >= 2:
+                    sh_q, pr_q, _, _ = _spectral_shells_and_projectors(h_q_elec)
+                    beta_q = MHZ_TO_K / max(1.0e-4, float(t_k))
+                    sx_q, sy_q, sz_q = self._elec_spin_ops[mq.name]
+                    if t1_q > 0.0:
+                        t1_pref_q = t1_q if mq.dim_spin == 2 else (t1_q / 3.0)
+                        if len(pr_q) == 1:
+                            for sa_q in (sx_q, sy_q, sz_q):
+                                c_emb = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                                c_emb[q0:q1, q0:q1] = math.sqrt(t1_pref_q) * sa_q
+                                l_elec += barthel_tfd_dissipator(c_emb)
+                        else:
+                            for gf in range(len(pr_q)):
+                                for gt in range(len(pr_q)):
+                                    if gf == gt:
+                                        continue
+                                    xb_q = beta_q * float(sh_q[gt] - sh_q[gf])
+                                    w_db_q = 0.0 if xb_q > 700.0 else (2.0 / (1.0 + math.exp(max(-700.0, xb_q))))
+                                    rp_q = t1_pref_q * w_db_q
+                                    if rp_q <= 1.0e-20:
+                                        continue
+                                    for sa_q in (sx_q, sy_q, sz_q):
+                                        op_j = pr_q[gt] @ sa_q @ pr_q[gf]
+                                        if float(np.max(np.abs(op_j))) > 1.0e-15:
+                                            c_emb = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                                            c_emb[q0:q1, q0:q1] = math.sqrt(rp_q) * op_j
+                                            l_elec += barthel_tfd_dissipator(c_emb)
+                    if deph_q > 0.0:
+                        ax_q = mq.axis_unit
+                        sp_q = ax_q[0] * sx_q + ax_q[1] * sy_q + ax_q[2] * sz_q
+                        sp_zero = sum((p_s @ sp_q @ p_s for p_s in pr_q), np.zeros_like(sp_q))
+                        if float(np.max(np.abs(sp_zero))) > 1.0e-15:
+                            c_emb = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                            c_emb[q0:q1, q0:q1] = math.sqrt(deph_q) * sp_zero
+                            l_elec += barthel_tfd_dissipator(c_emb)
 
         inter_jumps = self._build_electronic_intermanifold_jumps(laser_rate_per_us, t_k)
         rad_op_elec_tot = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
@@ -3485,7 +3687,7 @@ class OpticalCycleModel:
         rho_raw = rho_vec.reshape(d_h, d_h)
         raw_herm_res = float(np.max(np.abs(rho_raw - rho_raw.conj().T)))
         rho_herm = 0.5 * (rho_raw + rho_raw.conj().T)
-        herm_err = float(np.max(np.abs(rho_herm - rho_herm.conj().T)))
+        herm_err = raw_herm_res
         liouv_res = float(np.max(np.abs(asm["liouvillian"] @ rho_herm.reshape(-1))))
         tr_tot_err = abs(float(np.real(np.dot(asm["trace_bra"], rho_herm.reshape(-1)))) - 1.0)
         eig_rho = np.linalg.eigvalsh(rho_herm)
@@ -3815,6 +4017,17 @@ class OpticalCycleModel:
         over segments tagged `readout=True`.
         """
         t_k = float(self.temperature_K if temperature_K is None else temperature_K)
+        if adiabatic_elimination and len(self.manifolds) > 1:
+            raise SolverRefusalError(
+                "Adiabatic elimination of excited/metastable electronic manifolds is not valid for "
+                "time-dependent pulsed sequences (laser switching violates quasi-steady-state trace conservation). "
+                "Re-run propagate_pulse_sequence with adiabatic_elimination=False.",
+                {
+                    "solver": "OpticalCycleModel.propagate_pulse_sequence",
+                    "eligible": False,
+                    "adiabatic_elimination": True,
+                },
+            )
         if initial_rho is None:
             st0 = self.solve_cw_steady_state(
                 b_ext_T=b_ext_T,
@@ -3842,28 +4055,74 @@ class OpticalCycleModel:
             is_ro = bool(seg.get("readout", False))
 
             if is_ro and dt > 0.0:
-                # 4-substep Simpson/trapezoidal photon integration across readout window
-                n_sub = max(4, int(seg.get("readout_substeps", 8)))
-                dt_sub = dt / float(n_sub)
-                prop_sub, asm_s = self.segment_propagator(
-                    duration_us=dt_sub,
-                    b_ext_T=b_ext_T,
-                    laser_rate_per_us=las,
-                    mw_rabi_MHz=mw_rabi,
-                    mw_freq_MHz=mw_freq,
-                    mw_phase_rad=mw_phase,
-                    coil_direction=coil_direction,
-                    adiabatic_elimination=adiabatic_elimination,
-                    temperature_K=t_k,
-                )
-                pl_bra = asm_s["pl_bra"]
-                p_prev = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
-                seg_counts = 0.0
-                for _ in range(n_sub):
-                    rho_cur = prop_sub @ rho_cur
-                    p_now = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
-                    seg_counts += 0.5 * (p_prev + p_now) * dt_sub
-                    p_prev = p_now
+                if "readout_substeps" in seg and seg["readout_substeps"] is not None:
+                    n_sub = max(4, int(seg["readout_substeps"]))
+                    dt_sub = dt / float(n_sub)
+                    prop_sub, asm_s = self.segment_propagator(
+                        duration_us=dt_sub,
+                        b_ext_T=b_ext_T,
+                        laser_rate_per_us=las,
+                        mw_rabi_MHz=mw_rabi,
+                        mw_freq_MHz=mw_freq,
+                        mw_phase_rad=mw_phase,
+                        coil_direction=coil_direction,
+                        adiabatic_elimination=adiabatic_elimination,
+                        temperature_K=t_k,
+                    )
+                    pl_bra = asm_s["pl_bra"]
+                    p_prev = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
+                    seg_counts = 0.0
+                    for _ in range(n_sub):
+                        rho_cur = prop_sub @ rho_cur
+                        p_now = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
+                        seg_counts += 0.5 * (p_prev + p_now) * dt_sub
+                        p_prev = p_now
+                else:
+                    # Exact block-matrix-exponential readout integration when Liouvillian is compact,
+                    # or adaptive substepping (||L|| * dt_sub <= 0.05) for large Hilbert spaces.
+                    _, asm_s = self.segment_propagator(
+                        duration_us=0.0,
+                        b_ext_T=b_ext_T,
+                        laser_rate_per_us=las,
+                        mw_rabi_MHz=mw_rabi,
+                        mw_freq_MHz=mw_freq,
+                        mw_phase_rad=mw_phase,
+                        coil_direction=coil_direction,
+                        adiabatic_elimination=adiabatic_elimination,
+                        temperature_K=t_k,
+                    )
+                    l_mat = asm_s["liouvillian"]
+                    pl_bra = asm_s["pl_bra"]
+                    dim_l = l_mat.shape[0]
+                    if dim_l <= 256:
+                        aug = np.zeros((dim_l + 1, dim_l + 1), dtype=np.complex128)
+                        aug[:dim_l, :dim_l] = l_mat * dt
+                        aug[dim_l, :dim_l] = pl_bra * dt
+                        e_aug = matrix_expm(aug)
+                        seg_counts = max(0.0, float(np.real(e_aug[dim_l, :dim_l] @ rho_cur)))
+                        rho_cur = e_aug[:dim_l, :dim_l] @ rho_cur
+                    else:
+                        l_norm = float(np.max(np.abs(np.diag(l_mat)))) if dim_l > 0 else 1.0
+                        n_sub = max(16, min(4096, int(math.ceil(dt * max(1.0, l_norm) / 0.05))))
+                        dt_sub = dt / float(n_sub)
+                        prop_sub, _ = self.segment_propagator(
+                            duration_us=dt_sub,
+                            b_ext_T=b_ext_T,
+                            laser_rate_per_us=las,
+                            mw_rabi_MHz=mw_rabi,
+                            mw_freq_MHz=mw_freq,
+                            mw_phase_rad=mw_phase,
+                            coil_direction=coil_direction,
+                            adiabatic_elimination=adiabatic_elimination,
+                            temperature_K=t_k,
+                        )
+                        p_prev = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
+                        seg_counts = 0.0
+                        for _ in range(n_sub):
+                            rho_cur = prop_sub @ rho_cur
+                            p_now = max(0.0, float(np.real(np.dot(pl_bra, rho_cur))))
+                            seg_counts += 0.5 * (p_prev + p_now) * dt_sub
+                            p_prev = p_now
                 readout_photons += seg_counts
             else:
                 prop, asm_s = self.segment_propagator(

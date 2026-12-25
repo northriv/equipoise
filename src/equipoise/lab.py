@@ -1103,8 +1103,31 @@ class SpinModelSpec:
             label=self.cluster_preset,
         )
 
+    def _validate_fermionic_field_and_g_overrides(self) -> Tuple[float, float, float]:
+        bx, by, bz = self.resolved_b_cubic()
+        if abs(bx) > 1e-14 or abs(by) > 1e-14:
+            raise ValueError(
+                f"Transverse magnetic fields (Bx={bx}, By={by}) are not supported on {self.family!r}; "
+                "only longitudinal Bz (hz) is supported."
+            )
+        exp = set(self.metadata.get("explicit_keys", []))
+        bad_g = [
+            k
+            for k, def_v in (("g_ab", 1.0), ("g_c", 1.0), ("mu_b", 1.0))
+            if k in exp and abs(float(getattr(self, k)) - def_v) > 1e-12
+        ]
+        if bad_g:
+            raise ValueError(
+                f"Spin-Hamiltonian g-tensor / Bohr-magneton overrides {bad_g} are not supported on {self.family!r}."
+            )
+        return bx, by, bz
+
     def to_kondo_lattice_model(self) -> KondoLatticeChain:
-        _, _, bz = self.resolved_b_cubic()
+        _, _, bz = self._validate_fermionic_field_and_g_overrides()
+        if self.n_up is not None or self.n_down is not None:
+            raise ValueError(
+                "n_up and n_down are not valid for kondo_lattice_1d; specify n_elec and two_sz / sz_target instead."
+            )
         exp = set(self.metadata.get("explicit_keys", []))
         sz_arg = float(self.sz_target) if ("sz_target" in exp and self.two_sz is None) else None
         return KondoLatticeChain(
@@ -1121,7 +1144,7 @@ class SpinModelSpec:
         )
 
     def to_periodic_anderson_model(self) -> PeriodicAndersonChain:
-        _, _, bz = self.resolved_b_cubic()
+        _, _, bz = self._validate_fermionic_field_and_g_overrides()
         return PeriodicAndersonChain(
             n_sites=self.resolved_n_sites(),
             bc=self.bc_x,
@@ -1137,7 +1160,7 @@ class SpinModelSpec:
         )
 
     def to_impurity_model(self) -> SingleImpurityAndersonChain:
-        _, _, bz = self.resolved_b_cubic()
+        _, _, bz = self._validate_fermionic_field_and_g_overrides()
         hz_eff = self.hz_imp if abs(self.hz_imp) > 1e-15 else bz
         return SingleImpurityAndersonChain(
             n_sites=self.resolved_n_sites(),
@@ -1151,6 +1174,7 @@ class SpinModelSpec:
             hz_imp=hz_eff,
             n_up=self.n_up,
             n_down=self.n_down,
+            n_elec=self.n_elec,
         )
 
     @property
@@ -1229,7 +1253,7 @@ class SpinModelSpec:
         return int(self.l1)
 
     def to_fermionic_model(self) -> FermionicLatticeModel:
-        _, _, bz = self.resolved_b_cubic()
+        _, _, bz = self._validate_fermionic_field_and_g_overrides()
         if self.family == "hubbard_2d":
             return FermionicLatticeModel(
                 family="hubbard_2d",
@@ -4302,7 +4326,14 @@ def _run_experiment_impl(
                 cross_checks["ideal_bec_exact_energy_per_site"] = round(e_bec_ps, 12)
                 cross_checks["abs_diff_vs_ideal_bec_per_site"] = abs(float(obs["energy_per_spin"]) - e_bec_ps)
         elif isinstance(native, Spin1HaldaneChain):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "Spin1HaldaneCpp") and not native.vacancy_sites:
+            if (
+                use_cpp
+                and HAS_CPP
+                and hasattr(_cpp, "Spin1HaldaneCpp")
+                and not native.vacancy_sites
+                and abs(float(getattr(native, "hy", 0.0))) < 1e-14
+                and native.sz_target is not None
+            ):
                 backend_used = "cpp20_eigen_spin1_sector_lanczos"
                 eng_s1 = _cpp.Spin1HaldaneCpp(
                     native.n_sites,
@@ -4436,8 +4467,8 @@ def _run_experiment_impl(
                     native.V,
                     native.V_prime,
                     native.hz,
-                    native.n_up,
-                    native.n_down,
+                    native.n_up if native.spinful else -1,
+                    native.n_down if native.spinful else -1,
                     native.n_elec,
                     l1=native.lx,
                     l2=native.ly,
@@ -4588,7 +4619,14 @@ def _run_experiment_impl(
                 cross_checks["luttinger_K_analytic"] = obs["luttinger_K_analytic"]
                 cross_checks["luttinger_K_abs_error"] = obs["luttinger_K_abs_error"]
         elif isinstance(native, Spin1HaldaneChain):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "Spin1HaldaneCpp") and not native.vacancy_sites:
+            if (
+                use_cpp
+                and HAS_CPP
+                and hasattr(_cpp, "Spin1HaldaneCpp")
+                and not native.vacancy_sites
+                and abs(float(getattr(native, "hy", 0.0))) < 1e-14
+                and native.sz_target is not None
+            ):
                 backend_used = "cpp20_eigen_fsa_mpo_dmrg"
                 eng_s1 = _cpp.Spin1HaldaneCpp(
                     native.n_sites,
@@ -4634,6 +4672,7 @@ def _run_experiment_impl(
                 method=kl_m,
                 chi_max=chi_max,
                 n_sweeps=n_sweeps,
+                n_trials=n_trials,
                 compute_variance=True,
                 seed=seed,
                 use_cpp=use_cpp,
@@ -4674,6 +4713,7 @@ def _run_experiment_impl(
                 method=pam_m,
                 chi_max=chi_max,
                 n_sweeps=n_sweeps,
+                n_trials=n_trials,
                 compute_variance=True,
                 seed=seed,
                 use_cpp=use_cpp,
@@ -4724,6 +4764,7 @@ def _run_experiment_impl(
                         method=imp_m,
                         chi_max=chi_max,
                         n_sweeps=n_sweeps,
+                        n_trials=n_trials,
                         compute_variance=True,
                         seed=seed,
                     )
@@ -4772,8 +4813,8 @@ def _run_experiment_impl(
                     native.V,
                     native.V_prime,
                     native.hz,
-                    native.n_up,
-                    native.n_down,
+                    native.n_up if native.spinful else -1,
+                    native.n_down if native.spinful else -1,
                     native.n_elec,
                     l1=native.lx,
                     l2=native.ly,
@@ -5407,11 +5448,62 @@ def _classify_variational_eigenstate_quality(
 ) -> str:
     """Scale-invariant variational eigenstate quality label shared by `run_experiment` and `scan_parameter`."""
     if chosen_solver in ("stabilizer", "free_majorana", "aklt_exact", "ed"):
+        if observables.get("converged") is False:
+            return "unconverged_lanczos (ED Lanczos did not reach residual tolerance; increase max_iter)"
         return "exact"
     if chosen_solver == "lswt":
         return "semiclassical_1_over_S_lswt"
     if var_v is None:
         return "statistical_qmc"
+
+    # Post-run particle-number & S_z sector verification for penalized variational solvers (FK-10)
+    if (
+        spec.is_fermionic
+        or spec.is_impurity
+        or spec.is_periodic_anderson
+        or spec.is_multilayer_hubbard
+        or spec.is_kondo_lattice
+    ):
+        target_ne = observables.get("n_elec")
+        if target_ne is None:
+            if spec.n_elec is not None:
+                target_ne = int(spec.n_elec)
+            elif spec.n_up is not None and spec.n_down is not None:
+                target_ne = int(spec.n_up) + int(spec.n_down)
+        meas_ne = observables.get("n_elec_expectation", observables.get("measured_n_elec"))
+        if target_ne is not None and meas_ne is not None and abs(float(meas_ne) - float(target_ne)) > 1e-2:
+            return f"wrong_sector (measured N_elec={float(meas_ne):.3f} != requested {int(target_ne)})"
+        target_nu = observables.get("n_up", spec.n_up)
+        target_nd = observables.get("n_down", spec.n_down)
+        meas_nu = observables.get("n_up_expectation")
+        meas_nd = observables.get("n_down_expectation")
+        if target_nu is not None and meas_nu is not None and abs(float(meas_nu) - float(target_nu)) > 1e-2:
+            return f"wrong_sector (measured N_up={float(meas_nu):.3f} != requested {int(target_nu)})"
+        if target_nd is not None and meas_nd is not None and abs(float(meas_nd) - float(target_nd)) > 1e-2:
+            return f"wrong_sector (measured N_down={float(meas_nd):.3f} != requested {int(target_nd)})"
+        if spec.is_kondo_lattice:
+            target_tsz = observables.get("two_sz")
+            meas_tsz = observables.get("measured_two_sz")
+            if target_tsz is not None and meas_tsz is not None and abs(float(meas_tsz) - float(target_tsz)) > 1e-2:
+                return f"wrong_sector (measured 2*S_z={float(meas_tsz):.3f} != requested {int(target_tsz)})"
+
+    # SU(2) total-spin quantization audit: <S_tot^2> must match S(S+1) when SU(2) is conserved (FK-16)
+    if (
+        (spec.is_kondo_lattice or spec.is_periodic_anderson or spec.is_multilayer_hubbard)
+        and observables.get("total_spin_s2") is not None
+    ):
+        bx, by, bz = spec.resolved_b_cubic()
+        lf_spec = getattr(spec, "layer_fields", None)
+        has_lf = bool(lf_spec and any(abs(float(v)) > 1e-14 for v in lf_spec))
+        if abs(bx) < 1e-14 and abs(by) < 1e-14 and abs(bz) < 1e-14 and not has_lf:
+            s2_val = float(observables["total_spin_s2"])
+            s_near = round(2.0 * (math.sqrt(max(0.0, s2_val) + 0.25) - 0.5)) / 2.0
+            s2_quant = s_near * (s_near + 1.0)
+            if abs(s2_val - s2_quant) > 0.05:
+                return (
+                    f"unconverged_spin_symmetry (total_spin_s2={s2_val:.3f} deviates from "
+                    f"S(S+1)={s2_quant:.3f}; increase chi_max / n_sweeps)"
+                )
 
     # Guard Shastry-Sutherland metastable dimer-singlet trapping above J'/J > 0.66:
     # The exact dimer-singlet product state has sigma_H^2 == 0 identically even when it is an
@@ -5515,6 +5607,7 @@ def _scan_parameter_impl(
         and HAS_CPP
         and hasattr(_cpp, "FermionicCampsCpp")
         and param_name in ("U", "V", "V_prime", "V'", "t", "t_perp", "t_prime", "t'", "hz")
+        and abs(float(base_spec.V_imp)) <= 1e-15
         and len(vals) >= 2
     ):
         fm_base = base_spec.to_fermionic_model()
@@ -5534,8 +5627,8 @@ def _scan_parameter_impl(
                     base_V=fm_base.V,
                     base_V_prime=fm_base.V_prime,
                     hz=fm_base.hz,
-                    n_up=fm_base.n_up,
-                    n_down=fm_base.n_down,
+                    n_up=(fm_base.n_up if fm_base.spinful else -1),
+                    n_down=(fm_base.n_down if fm_base.spinful else -1),
                     n_elec=fm_base.n_elec,
                     chi_max=chi_max,
                     n_sweeps=n_sweeps,
@@ -5549,7 +5642,7 @@ def _scan_parameter_impl(
                     l2=fm_base.ly,
                     periodic_x=fm_base.periodic_x,
                     periodic_y=fm_base.periodic_y,
-                    base_t_perp=fm_base.t_perp,
+                    base_t_perp=(None if base_spec.t_perp is None else float(fm_base.t_perp)),
                 )
     elif (
         base_spec.is_spin1

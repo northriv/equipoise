@@ -1067,7 +1067,7 @@ class Spin1HaldaneChain:
         hz: float = 0.0,
         hx: float = 0.0,
         hy: float = 0.0,
-        sz_target: int = 0,
+        sz_target: int | None = 0,
         vacancy_sites: Sequence[int] = (),
     ) -> None:
         if n_sites < 2:
@@ -1081,13 +1081,13 @@ class Spin1HaldaneChain:
         self.hz = float(hz)
         self.hx = float(hx)
         self.hy = float(hy)
-        self.sz_target = int(sz_target)
+        self.sz_target = None if sz_target is None else int(sz_target)
         self.vacancy_sites = tuple(sorted({int(v) for v in vacancy_sites}))
         for v in self.vacancy_sites:
             if v < 0 or v >= self.n_sites:
                 raise ValueError(f"vacancy site {v} out of range [0, {self.n_sites})")
         n_active = self.n_sites - len(self.vacancy_sites)
-        if abs(self.sz_target) > max(0, n_active):
+        if self.sz_target is not None and abs(self.sz_target) > max(0, n_active):
             raise ValueError(f"|sz_target| = {abs(self.sz_target)} exceeds max active S_tot^z = {n_active}")
 
         self.local_space = LocalHilbertSpace.spin_1()
@@ -1099,7 +1099,7 @@ class Spin1HaldaneChain:
 
     @property
     def u1_sz_conserved(self) -> bool:
-        return abs(self.hx) < 1e-14 and abs(self.hy) < 1e-14
+        return self.sz_target is not None and abs(self.hx) < 1e-14 and abs(self.hy) < 1e-14
 
     @property
     def is_aklt_coupling(self) -> bool:

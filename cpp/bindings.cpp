@@ -106,6 +106,9 @@ PurificationHamiltonianInputCpp parse_purif_ham_from_py(const py::dict& d_in) {
     h.num_sites = py::cast<int>(d_in["num_sites"]);
     h.d = py::cast<int>(d_in["d"]);
     h.const_shift_meV = py::cast<double>(d_in["const_shift_meV"]);
+    h.u_inf_meV = (d_in.contains("u_inf_meV") && !d_in["u_inf_meV"].is_none())
+                      ? py::cast<double>(d_in["u_inf_meV"])
+                      : h.const_shift_meV;
     h.energy_scale_typical_meV = py::cast<double>(d_in["energy_scale_typical_meV"]);
 
     if (d_in.contains("bond_hs") && !d_in["bond_hs"].is_none()) {
@@ -158,6 +161,7 @@ py::dict purif_traj_to_py_dict(const PurificationTrajectoryOutCpp& tr, bool incl
     d["ln_z"] = tr.ln_z;
     d["u_tot"] = tr.u_tot;
     d["var_h"] = tr.var_h;
+    d["du_dbeta"] = tr.du_dbeta;
     d["mag_tot"] = tr.mag_tot;
     const int m_pts = static_cast<int>(tr.ln_z.size());
     py::array_t<double> cov3({m_pts, 3, 3});
@@ -172,6 +176,8 @@ py::dict purif_traj_to_py_dict(const PurificationTrajectoryOutCpp& tr, bool incl
     d["max_s"] = tr.max_s;
     d["max_chi"] = tr.max_chi;
     d["moves"] = tr.moves;
+    d["max_discarded_weight"] = tr.max_discarded_weight;
+    d["cumulative_discarded_weight"] = tr.cumulative_discarded_weight;
     if (include_states) {
         py::list states_py;
         for (const auto& st_vec : tr.saved_states) {
@@ -207,7 +213,9 @@ py::dict fermionic_obs_to_py_dict(const FermionicObservablesCpp& r) {
     d["energy"] = r.energy;
     d["energy_per_site"] = r.energy_per_site;
     d["energy_per_spin"] = r.energy_per_spin;
-    d["energy_variance"] = r.energy_variance;
+    d["energy_variance"] = std::isnan(r.energy_variance) ? py::object(py::none()) : py::cast(r.energy_variance);
+    d["converged"] = r.converged;
+    d["lanczos_iterations"] = r.lanczos_iterations;
     d["gap"] = r.gap;
     if (std::isnan(r.spin_gap)) {
         d["spin_gap"] = py::none();
@@ -430,7 +438,8 @@ py::dict impurity_obs_to_py_dict(const ImpurityObservablesCpp& r) {
     if (!std::isnan(r.scan_phase1_penalized_energy)) d["scan_phase1_penalized_energy"] = r.scan_phase1_penalized_energy;
     d["energy_per_site"] = r.energy_per_site;
     d["energy_per_spin"] = r.energy_per_spin;
-    d["energy_variance"] = r.energy_variance;
+    d["energy_variance"] = std::isnan(r.energy_variance) ? py::object(py::none()) : py::cast(r.energy_variance);
+    d["converged"] = r.converged;
     d["gap"] = std::isnan(r.gap) ? py::none() : py::cast(r.gap);
     d["spin_gap"] = std::isnan(r.spin_gap) ? py::none() : py::cast(r.spin_gap);
     d["half_cut_entropy"] = r.half_cut_entropy;
@@ -535,6 +544,7 @@ py::dict multilayer_hubbard_obs_to_py_dict(const MultilayerHubbardObservablesCpp
     d["energy_per_site"] = r.energy_per_site;
     d["energy_per_spin"] = r.energy_per_spin;
     d["energy_variance"] = std::isnan(r.energy_variance) ? py::none() : py::cast(r.energy_variance);
+    d["converged"] = r.converged;
     d["half_cut_entropy"] = r.half_cut_entropy;
     d["site_density"] = r.site_density;
     d["site_sz"] = r.site_sz;
@@ -727,6 +737,7 @@ py::dict kondo_lattice_obs_to_py_dict(const KondoLatticeObservablesCpp& r) {
     d["sz_target"] = 0.5 * static_cast<double>(r.two_sz);
     d["sector_dimension"] = r.sector_dimension;
     d["lanczos_iterations"] = r.lanczos_iterations;
+    d["converged"] = r.converged;
     d["energy"] = r.energy;
     d["ground_energy"] = r.energy;
     d["energy_per_cell"] = r.energy_per_cell;
@@ -788,6 +799,7 @@ py::dict periodic_anderson_obs_to_py_dict(const PeriodicAndersonObservablesCpp& 
     d["n_elec"] = r.n_elec;
     d["sector_dimension"] = r.sector_dimension;
     d["lanczos_iterations"] = r.lanczos_iterations;
+    d["converged"] = r.converged;
     d["energy"] = r.energy;
     d["ground_energy"] = r.energy;
     d["energy_per_cell"] = r.energy_per_cell;
