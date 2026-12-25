@@ -864,17 +864,42 @@ def generate_nuclear_spin_bath(
         el = s.element
         if el in elem_tables:
             continue
-        if el in overrides and overrides[el] <= 0.0:
-            elem_tables[el] = []
-            continue
+        if el in overrides:
+            target_el = float(overrides[el])
+            if target_el <= 0.0:
+                elem_tables[el] = []
+                continue
         mag_isos = [iso for iso in _ISOTOPES_BY_ELEMENT.get(el, []) if iso.spin > 0.0]
         spin0_map = dict(_SPIN0_NATURAL_ISOTOPES.get(el, {}))
         # Natural abundances of all isotopes (magnetic + spin-0) of this element
         nat_probs: Dict[str, float] = {iso.symbol: max(0.0, float(iso.natural_abundance)) for iso in mag_isos}
         for s0_sym, s0_p in spin0_map.items():
             nat_probs[s0_sym] = s0_p
+        # Account for unlisted natural spin-0 isotopes (e.g. Sn, Mo, Cd, Te, ...) so removing one
+        # magnetic isotope never dumps its probability exclusively onto the remaining magnetic isotopes.
+        sum_nat_listed = sum(nat_probs.values())
+        if sum_nat_listed < 1.0 - 1.0e-6:
+            nat_probs["__spin0_natural__"] = 1.0 - sum_nat_listed
+
         ov_for_el = {sym: overrides[sym] for sym in nat_probs if sym in overrides}
-        if ov_for_el:
+        if el in overrides and overrides[el] > 0.0:
+            if ov_for_el and abs(sum(ov_for_el.values()) - float(overrides[el])) > 1.0e-6:
+                raise ValueError(
+                    f"Cannot combine element-level override {el!r} with conflicting isotope-level overrides {sorted(ov_for_el)}."
+                )
+            if ov_for_el:
+                eff_probs = dict(ov_for_el)
+            else:
+                # Scale total spin-bearing abundance of element `el` to overrides[el], preserving natural
+                # relative proportions among magnetic isotopes.
+                target_mag = float(overrides[el])
+                nat_mag_sum = sum(nat_probs.get(iso.symbol, 0.0) for iso in mag_isos)
+                eff_probs = {}
+                if nat_mag_sum > 0.0:
+                    scale_m = target_mag / nat_mag_sum
+                    for iso in mag_isos:
+                        eff_probs[iso.symbol] = nat_probs[iso.symbol] * scale_m
+        elif ov_for_el:
             sum_ov = sum(ov_for_el.values())
             if sum_ov > 1.0 + 1.0e-9:
                 raise ValueError(
@@ -883,7 +908,7 @@ def generate_nuclear_spin_bath(
             rem_prob = max(0.0, 1.0 - sum_ov)
             un_ov_syms = [sym for sym in nat_probs if sym not in ov_for_el]
             un_ov_nat_sum = sum(nat_probs[sym] for sym in un_ov_syms)
-            eff_probs: Dict[str, float] = dict(ov_for_el)
+            eff_probs = dict(ov_for_el)
             for sym in un_ov_syms:
                 eff_probs[sym] = (rem_prob * (nat_probs[sym] / un_ov_nat_sum)) if un_ov_nat_sum > 0.0 else 0.0
         else:

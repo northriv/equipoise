@@ -206,8 +206,8 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
                 hyb = 2.0 * t_hyb * (cx - cy)
                 h[s, s + 1] = hyb
                 h[s + 1, s] = hyb
-            # The bilayer pair is split across the cell boundary: <1, 0|H|3, R = (0, 0, 1)> = t_perp.
-            h[1, 3] = t_perp * np.exp(2.0j * math.pi * k[2])
+            # The bilayer pair is split across the cell boundary (z: 0.18 -> 0.82 - 1 = -0.18): <1, 0|H|3, R = (0, 0, -1)> = t_perp.
+            h[1, 3] = t_perp * np.exp(-2.0j * math.pi * k[2])
             # A hop with no mirror partner: <0, 0|H|2, R = (1, 0, 0)> = t_skew, none at R = (-1, 0, 0).
             h[0, 2] = t_skew * np.exp(2.0j * math.pi * k[0])
             h[3, 1] = np.conj(h[1, 3])
@@ -239,8 +239,8 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
             idx = wtb_x._find_r_index(r_vec)
             return complex(wtb_x.h_r_meV[idx][a, b] / wtb_x.ndegen[idx])
 
-        # analytic: t_perp sits at R = (0, 0, 1), t_skew at R = (1, 0, 0) and not at (-1, 0, 0)
-        self.assertAlmostEqual(h_r(wtb, (0, 0, 1), 1, 3).real, t_perp, places=10)
+        # analytic: t_perp sits at R = (0, 0, -1), t_skew at R = (1, 0, 0) and not at (-1, 0, 0)
+        self.assertAlmostEqual(h_r(wtb, (0, 0, -1), 1, 3).real, t_perp, places=10)
         self.assertAlmostEqual(abs(h_r(wtb, (0, 0, 0), 1, 3)), 0.0, places=10)
         self.assertAlmostEqual(h_r(wtb, (1, 0, 0), 0, 2).real, t_skew, places=10)
         self.assertAlmostEqual(abs(h_r(wtb, (-1, 0, 0), 0, 2)), 0.0, places=10)
@@ -258,7 +258,7 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
                                                    position_phase_sign=-1.0)
         res_pos = eq.parse_qe_atomic_proj_wannier(xml_pos, sublattice_gauge="auto", **kwargs)
         self.assertEqual(res_pos["sublattice_gauge_chosen"], "strip_plus")
-        self.assertAlmostEqual(h_r(res_pos["wtb"], (0, 0, 1), 1, 3).real, t_perp, places=10)
+        self.assertAlmostEqual(h_r(res_pos["wtb"], (0, 0, -1), 1, 3).real, t_perp, places=10)
         self.assertLess(res_pos["max_imag_hr_eV"], 1.0e-12)
         self.assertGreater(eq.parse_qe_atomic_proj_wannier(xml_pos, **kwargs)["max_imag_hr_eV"], 0.05)
         with self.assertRaises(ValueError):  # a strip gauge without orbital positions

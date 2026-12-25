@@ -200,6 +200,83 @@ inline SseQmcCppOut run_sse_qmc_impl(
         }
     }
 
+    // Classical diagonal/Ising staggered ordering signs minimizing sum_b J_z[b] s_u s_v
+    // (separate from the XY bipartite sign-problem gauge `sub_sgn`).
+    std::vector<double> stag_zz_sgn(static_cast<std::size_t>(n_sites), 0.0);
+    {
+        std::vector<std::vector<std::pair<int, int>>> adj_zz(static_cast<std::size_t>(n_sites));
+        std::vector<double> b_jz(nbond_sz, 0.0);
+        double max_jz = 0.0;
+        for (int ib = 0; ib < n_bonds; ++ib) {
+            const double* w6b = weights_6 + static_cast<std::size_t>(ib) * 6;
+            const double jz_val = (w6b[1] + w6b[2]) - (w6b[0] + w6b[3]);
+            b_jz[static_cast<std::size_t>(ib)] = jz_val;
+            if (std::abs(jz_val) > max_jz) max_jz = std::abs(jz_val);
+        }
+        const double jz_tol = std::max(1.0e-12, 1.0e-12 * max_jz);
+        bool has_jz = false;
+        for (int ib = 0; ib < n_bonds; ++ib) {
+            const double jz_val = b_jz[static_cast<std::size_t>(ib)];
+            if (std::abs(jz_val) > jz_tol) {
+                has_jz = true;
+                const int rel = (jz_val > 0.0) ? -1 : 1;
+                const int u = bond_u[ib];
+                const int v = bond_v[ib];
+                adj_zz[static_cast<std::size_t>(u)].push_back({v, rel});
+                adj_zz[static_cast<std::size_t>(v)].push_back({u, rel});
+            }
+        }
+        bool bip_ok = has_jz;
+        if (has_jz) {
+            std::vector<int> q_bfs;
+            q_bfs.reserve(static_cast<std::size_t>(n_sites));
+            for (int root = 0; root < n_sites && bip_ok; ++root) {
+                if (stag_zz_sgn[static_cast<std::size_t>(root)] != 0.0) continue;
+                stag_zz_sgn[static_cast<std::size_t>(root)] = 1.0;
+                q_bfs.clear();
+                q_bfs.push_back(root);
+                for (std::size_t head = 0; head < q_bfs.size() && bip_ok; ++head) {
+                    const int u = q_bfs[head];
+                    const double su = stag_zz_sgn[static_cast<std::size_t>(u)];
+                    for (const auto& edge : adj_zz[static_cast<std::size_t>(u)]) {
+                        const int v = edge.first;
+                        const int rel = edge.second;
+                        const double want = su * static_cast<double>(rel);
+                        if (stag_zz_sgn[static_cast<std::size_t>(v)] == 0.0) {
+                            stag_zz_sgn[static_cast<std::size_t>(v)] = want;
+                            q_bfs.push_back(v);
+                        } else if (stag_zz_sgn[static_cast<std::size_t>(v)] != want) {
+                            bip_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!bip_ok) {
+            for (int i = 0; i < n_sites; ++i) {
+                stag_zz_sgn[static_cast<std::size_t>(i)] = sub_sgn[i];
+            }
+            if (has_jz) {
+                for (int pass = 0; pass < 32; ++pass) {
+                    bool improved = false;
+                    for (int u = 0; u < n_sites; ++u) {
+                        double h_loc = 0.0;
+                        for (int ib = 0; ib < n_bonds; ++ib) {
+                            if (bond_u[ib] == u) h_loc += b_jz[static_cast<std::size_t>(ib)] * stag_zz_sgn[static_cast<std::size_t>(bond_v[ib])];
+                            else if (bond_v[ib] == u) h_loc += b_jz[static_cast<std::size_t>(ib)] * stag_zz_sgn[static_cast<std::size_t>(bond_u[ib])];
+                        }
+                        if (stag_zz_sgn[static_cast<std::size_t>(u)] * h_loc > jz_tol) {
+                            stag_zz_sgn[static_cast<std::size_t>(u)] = -stag_zz_sgn[static_cast<std::size_t>(u)];
+                            improved = true;
+                        }
+                    }
+                    if (!improved) break;
+                }
+            }
+        }
+    }
+
     std::vector<int> chain_cutoffs(total_tasks, 0);
     std::vector<int64_t> chain_bounces(total_tasks, 0);
     std::vector<int64_t> chain_steps(total_tasks, 0);
@@ -436,11 +513,12 @@ inline SseQmcCppOut run_sse_qmc_impl(
                         bool closed = false;
 
                         int site_tail = 0, gs_tail = 0, gl_tail = 0;
-                        double sgn_tail = 1.0;
+                        double sgn_tail = 1.0, stag_tail = 1.0;
                         double tmp_stag = 0.0, tmp_unif = 0.0;
                         if (is_meas) {
                             site_tail = leg_site_of(start_leg);
                             sgn_tail = sub_sgn[site_tail];
+                            stag_tail = sgn_tail * stag_zz_sgn[static_cast<std::size_t>(site_tail)];
                             link_gap_arc(start_leg, gs_tail, gl_tail);
                             if (n_q > 0) {
                                 std::fill(tmp_perp_q.begin(), tmp_perp_q.end(), 0.0);
@@ -482,7 +560,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
                                 const int ov1 = std::max(0, std::min(gl_tail, delta + gl_head) - delta);
                                 const int ov2 = std::max(0, std::min(gl_tail, delta + gl_head - M_g));
                                 const double w_xx = step_pref_xx * (static_cast<double>(gl_tail) * static_cast<double>(gl_head) + static_cast<double>(ov1 + ov2));
-                                tmp_stag += w_xx;
+                                tmp_stag += w_xx * (stag_tail * (sub_sgn[site_head] * stag_zz_sgn[static_cast<std::size_t>(site_head)]));
                                 tmp_unif += w_xx * (sgn_tail * sub_sgn[site_head]);
                                 if (n_q > 0) {
                                     for (int iq = 0; iq < n_q; ++iq) {
@@ -624,7 +702,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
                     const double szi = static_cast<double>(sigma[static_cast<std::size_t>(i)]) - 0.5;
                     sz_run[static_cast<std::size_t>(i)] = szi;
                     mz_tot += szi;
-                    stag_cur += sub_sgn[i] * szi;
+                    stag_cur += stag_zz_sgn[static_cast<std::size_t>(i)] * szi;
                 }
 
                 out.bin_n[g_bin] += static_cast<double>(n_ops);
@@ -699,7 +777,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
                             jz += hop_sgn * dr[2];
                             sz_run[static_cast<std::size_t>(u)] = -sz_run[static_cast<std::size_t>(u)];
                             sz_run[static_cast<std::size_t>(v)] = -sz_run[static_cast<std::size_t>(v)];
-                            stag_cur += hop_sgn * (sub_sgn[v] - sub_sgn[u]);
+                            stag_cur += hop_sgn * (stag_zz_sgn[static_cast<std::size_t>(v)] - stag_zz_sgn[static_cast<std::size_t>(u)]);
 
                             if (n_q > 0) {
                                 if (n_wm > 0) {

@@ -713,8 +713,18 @@ def main() -> None:
     }
 
     out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(_sanitize_json(payload), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB) in {time.perf_counter() - t_start:.1f}s")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, float) and (not math.isfinite(obj)):
+        return None
+    return obj
 
 
 def update_analytic_and_exp_only() -> None:
@@ -826,7 +836,7 @@ def update_analytic_and_exp_only() -> None:
     payload["sse"]["bose_inv_T1_0p5K"] = bose_t1_05
     payload["sse"]["bose_inv_T1_1p1K"] = bose_t1_11
     payload["exp_matsumoto2024"] = dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY)
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(_sanitize_json(payload), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Recalculated all analytic BEC maps, curves & experimental fields in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 
@@ -853,7 +863,7 @@ def update_sse_map_and_analytic_only() -> None:
         fields_full_dst=fields_full,
     )
     payload["software"] = eq.software_provenance()
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(_sanitize_json(payload), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Updated sse.thermo_map + software provenance in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 

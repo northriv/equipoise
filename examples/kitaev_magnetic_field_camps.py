@@ -323,12 +323,19 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
         s_ed = float(ed["half_cut_entropy"])
         s_cam = float(rch["half_cut_entropy"])
         rem_frac = max(0.0, 1.0 - s_cam / max(1e-12, s_ed))
-        scan_18.append(
-            {
+        ed_gap_v = float(ed["gap"])
+        camps_gap_v = float(rch["gap"])
+        gap_ok = (
+            camps_gap_v >= 0.0
+            and not bool(rch.get("ground_state_missed", False))
+            and (ed_gap_v <= 1e-4 or (0.5 < camps_gap_v / ed_gap_v < 2.0))
+        )
+        rec18 = {
                 "h": round(hv, 4),
                 "e_ed_per_spin": e_ed / 18.0,
-                "ed_gap": float(ed["gap"]),
-                "camps_gap": float(rch["gap"]),
+                "ed_gap": ed_gap_v,
+                "camps_gap": camps_gap_v,
+                "gap_converged": gap_ok,
                 "e_mps_low_per_spin": float(rm["energy_per_spin"]),
                 "e_flux_low_per_spin": float(rf["energy_per_spin"]),
                 "e_camps_low_per_spin": float(rcl["energy_per_spin"]),
@@ -354,7 +361,11 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
                 "mag111_camps28": 0.0 if abs(hv) < 1e-12 else 2.0 * float(rch["mag_c_star"]),
                 "winning_frame": rch.get("winning_frame", "camps_flux"),
             }
-        )
+        if not gap_ok:
+            rec18["note"] = (
+                "CAMPS excited-state gap is a variational upper bound / not converged to exact Lanczos gap at chi=48"
+            )
+        scan_18.append(rec18)
 
     # Low-field 2nd-order Majorana perturbation reference & finite-difference susceptibilities
     if len(scan_18) >= 2 and scan_18[1]["h"] > 0:

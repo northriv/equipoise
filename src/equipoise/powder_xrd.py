@@ -818,116 +818,158 @@ def unmix_multiphase_xrd_weights(
     cols = [_col_for(pats[i], 1.0, width_scale) for i in range(n_ph)]
     scales, y_fit, best_res = _fit_from_cols(cols)
 
-    # First check global peak-width scaling at unstrained lattices (handles broadened single-phase patterns cleanly)
-    if refine_peak_width and best_res > 1.0e-10 * y_norm and any(p.reflections for p in pats):
-        width_scale, cols, scales, y_fit, best_res = _optimize_width(etas, width_scale)
-
     eps_max = float(max_lattice_strain)
-    if refine_lattice_strain and eps_max > 0.0 and best_res > 1.0e-10 * y_norm:
-        n_coarse = max(11, int(round(2.0 * eps_max / 0.0005)) + 1)
-        coarse_grid = np.linspace(1.0 - eps_max, 1.0 + eps_max, n_coarse)
+    opt_strain = bool(refine_lattice_strain and eps_max > 0.0)
+    opt_width = bool(refine_peak_width and any(p.reflections for p in pats))
 
-        # Common-strain scan first (captures uniform thermal expansion / Vegard shift without peak stealing)
-        if n_ph > 1:
-            best_e_all = 1.0
-            best_r_all = best_res
-            best_c_all = cols
-            for e_try in coarse_grid:
-                c_try = [_col_for(pats[i], float(e_try), width_scale) for i in range(n_ph)]
-                _, _, r_try = _fit_from_cols(c_try)
-                if r_try < best_r_all - 1.0e-14:
-                    best_r_all = r_try
-                    best_e_all = float(e_try)
-                    best_c_all = c_try
-            step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
-            lo = max(1.0 - eps_max, best_e_all - step_c)
-            hi = min(1.0 + eps_max, best_e_all + step_c)
-            x1 = hi - inv_phi * (hi - lo)
-            x2 = lo + inv_phi * (hi - lo)
-            c1 = [_col_for(pats[i], x1, width_scale) for i in range(n_ph)]
-            _, _, f1 = _fit_from_cols(c1)
-            c2 = [_col_for(pats[i], x2, width_scale) for i in range(n_ph)]
-            _, _, f2 = _fit_from_cols(c2)
-            for _ in range(18):
-                if f1 < f2:
-                    hi, x2, f2, c2 = x2, x1, f1, c1
-                    x1 = hi - inv_phi * (hi - lo)
-                    c1 = [_col_for(pats[i], x1, width_scale) for i in range(n_ph)]
-                    _, _, f1 = _fit_from_cols(c1)
-                else:
-                    lo, x1, f1, c1 = x1, x2, f2, c2
-                    x2 = lo + inv_phi * (hi - lo)
-                    c2 = [_col_for(pats[i], x2, width_scale) for i in range(n_ph)]
-                    _, _, f2 = _fit_from_cols(c2)
-            if f1 < best_r_all:
-                best_r_all, best_e_all, best_c_all = f1, x1, c1
-            if f2 < best_r_all:
-                best_r_all, best_e_all, best_c_all = f2, x2, c2
-            if best_r_all < best_res - 1.0e-14:
-                etas = [best_e_all for _ in range(n_ph)]
-                cols = best_c_all
-                scales, y_fit, best_res = _fit_from_cols(cols)
+    def _joint_refine(
+        etas_start: Sequence[float],
+        w_start: float,
+    ) -> Tuple[List[float], float, List[np.ndarray], np.ndarray, np.ndarray, float]:
+        """Simultaneous Levenberg-Marquardt (variable projection over inner NNLS) on (etas, log_width)."""
+        e_cur = [float(np.clip(e, 1.0 - eps_max, 1.0 + eps_max)) for e in etas_start]
+        lw_cur = math.log(float(np.clip(w_start, 0.35, 4.5)))
+        w_cur = math.exp(lw_cur)
+        c_cur = [_col_for(pats[i], e_cur[i], w_cur) for i in range(n_ph)]
+        sc_cur, yf_cur, r_norm_cur = _fit_from_cols(c_cur)
+        r_vec_cur = y_obs - yf_cur
 
-        if best_res > 1.0e-10 * y_norm:
-            for _sweep in range(2):
-                changed = False
+        n_params = (n_ph if opt_strain else 0) + (1 if opt_width else 0)
+        if n_params == 0 or r_norm_cur <= 1.0e-10 * y_norm:
+            return e_cur, w_cur, c_cur, sc_cur, yf_cur, r_norm_cur
+
+        lam = 1.0e-2
+        h_eta = min(1.0e-4, 0.05 * eps_max) if opt_strain else 1.0e-4
+        h_lw = 2.0e-3
+
+        for _it in range(28):
+            if r_norm_cur <= 1.0e-10 * y_norm:
+                break
+            j_cols: List[np.ndarray] = []
+            if opt_strain:
                 for p_idx in range(n_ph):
-                    pat = pats[p_idx]
-                    best_e = etas[p_idx]
-                    best_c = cols[p_idx]
-                    for e_try in coarse_grid:
-                        c_try = _col_for(pat, float(e_try), width_scale)
-                        cols_try = list(cols)
-                        cols_try[p_idx] = c_try
-                        _, _, r_try = _fit_from_cols(cols_try)
-                        if r_try < best_res - 1.0e-14:
-                            best_res = r_try
-                            best_e = float(e_try)
-                            best_c = c_try
-                            changed = True
+                    step = h_eta if e_cur[p_idx] + h_eta <= 1.0 + eps_max else -h_eta
+                    e_pert = e_cur[p_idx] + step
+                    c_pert = list(c_cur)
+                    c_pert[p_idx] = _col_for(pats[p_idx], e_pert, w_cur)
+                    _, yf_p, _ = _fit_from_cols(c_pert)
+                    j_cols.append(((y_obs - yf_p) - r_vec_cur) / step)
+            if opt_width:
+                lw_hi = math.log(4.5)
+                step_w = h_lw if lw_cur + h_lw <= lw_hi else -h_lw
+                w_pert = math.exp(lw_cur + step_w)
+                c_pert = [_col_for(pats[i], e_cur[i], w_pert) for i in range(n_ph)]
+                _, yf_p, _ = _fit_from_cols(c_pert)
+                j_cols.append(((y_obs - yf_p) - r_vec_cur) / step_w)
 
-                    step_c = (2.0 * eps_max) / max(1, n_coarse - 1)
-                    lo = max(1.0 - eps_max, best_e - step_c)
-                    hi = min(1.0 + eps_max, best_e + step_c)
+            jac = np.column_stack(j_cols)
+            jtj = jac.T @ jac
+            jtr = jac.T @ r_vec_cur
+            diag_scale = np.maximum(np.diag(jtj), 1.0e-12)
 
-                    def _obj_p(e_val: float) -> Tuple[float, np.ndarray]:
-                        c_v = _col_for(pat, e_val, width_scale)
-                        cols_v = list(cols)
-                        cols_v[p_idx] = c_v
-                        _, _, r_v = _fit_from_cols(cols_v)
-                        return r_v, c_v
+            accepted = False
+            for _damp in range(7):
+                lhs = jtj + lam * np.diag(diag_scale)
+                try:
+                    delta = -np.linalg.solve(lhs, jtr)
+                except np.linalg.LinAlgError:
+                    delta = -np.linalg.lstsq(lhs, jtr, rcond=1.0e-12)[0]
+                if not np.all(np.isfinite(delta)):
+                    lam *= 5.0
+                    continue
 
-                    x1 = hi - inv_phi * (hi - lo)
-                    x2 = lo + inv_phi * (hi - lo)
-                    f1, c1 = _obj_p(x1)
-                    f2, c2 = _obj_p(x2)
-                    for _ in range(18):
-                        if f1 < f2:
-                            hi, x2, f2, c2 = x2, x1, f1, c1
-                            x1 = hi - inv_phi * (hi - lo)
-                            f1, c1 = _obj_p(x1)
-                        else:
-                            lo, x1, f1, c1 = x1, x2, f2, c2
-                            x2 = lo + inv_phi * (hi - lo)
-                            f2, c2 = _obj_p(x2)
-                    if f1 < best_res:
-                        best_res, best_e, best_c = f1, x1, c1
-                        changed = True
-                    if f2 < best_res:
-                        best_res, best_e, best_c = f2, x2, c2
-                        changed = True
+                e_new = list(e_cur)
+                idx = 0
+                if opt_strain:
+                    for p_idx in range(n_ph):
+                        de = float(np.clip(delta[idx], -0.25 * eps_max, 0.25 * eps_max))
+                        e_new[p_idx] = float(np.clip(e_cur[p_idx] + de, 1.0 - eps_max, 1.0 + eps_max))
+                        idx += 1
+                lw_new = lw_cur
+                if opt_width:
+                    dlw = float(np.clip(delta[idx], -0.35, 0.35))
+                    lw_new = float(np.clip(lw_cur + dlw, math.log(0.35), math.log(4.5)))
+                w_new = math.exp(lw_new)
 
-                    etas[p_idx] = best_e
-                    cols[p_idx] = best_c
-
-                scales, y_fit, best_res = _fit_from_cols(cols)
-                if not changed or best_res <= 1.0e-10 * y_norm:
+                c_new = [_col_for(pats[i], e_new[i], w_new) for i in range(n_ph)]
+                sc_new, yf_new, r_norm_new = _fit_from_cols(c_new)
+                if r_norm_new < r_norm_cur - 1.0e-14 * y_norm:
+                    max_de = max((abs(e_new[i] - e_cur[i]) for i in range(n_ph)), default=0.0)
+                    max_dlw = abs(lw_new - lw_cur)
+                    e_cur, lw_cur, w_cur = e_new, lw_new, w_new
+                    c_cur, sc_cur, yf_cur, r_norm_cur = c_new, sc_new, yf_new, r_norm_new
+                    r_vec_cur = y_obs - yf_cur
+                    lam = max(1.0e-6, lam * 0.35)
+                    accepted = True
+                    if max_de < 1.0e-6 and max_dlw < 1.0e-4:
+                        return e_cur, w_cur, c_cur, sc_cur, yf_cur, r_norm_cur
                     break
+                lam *= 5.0
 
-            if refine_peak_width and best_res > 1.0e-10 * y_norm and any(p.reflections for p in pats):
-                w_new, c_new, sc_new, yf_new, r_new = _optimize_width(etas, width_scale)
-                if r_new < best_res - 1.0e-14:
-                    width_scale, cols, scales, y_fit, best_res = w_new, c_new, sc_new, yf_new, r_new
+            if not accepted:
+                break
+
+        return e_cur, w_cur, c_cur, sc_cur, yf_cur, r_norm_cur
+
+    if (opt_strain or opt_width) and best_res > 1.0e-10 * y_norm:
+        starts: List[Tuple[List[float], float]] = [([1.0 for _ in range(n_ph)], 1.0)]
+
+        if opt_strain:
+            n_coarse = max(11, int(round(2.0 * eps_max / 0.0005)) + 1)
+            coarse_grid = np.linspace(1.0 - eps_max, 1.0 + eps_max, n_coarse)
+
+            # Symmetric common-strain scan (captures uniform thermal expansion / Vegard shift)
+            if n_ph > 1:
+                best_e_all = 1.0
+                best_r_all = best_res
+                for e_try in coarse_grid:
+                    c_try = [_col_for(pats[i], float(e_try), 1.0) for i in range(n_ph)]
+                    _, _, r_try = _fit_from_cols(c_try)
+                    if r_try < best_r_all - 1.0e-14:
+                        best_r_all = r_try
+                        best_e_all = float(e_try)
+                if abs(best_e_all - 1.0) > 1.0e-4:
+                    starts.append(([best_e_all for _ in range(n_ph)], 1.0))
+
+            # Symmetric independent per-phase matched-filter initialization
+            y_ref = y_proj if fit_linear_background else y_obs
+            e_matched: List[float] = []
+            for p_idx in range(n_ph):
+                best_e_p = 1.0
+                best_corr = -math.inf
+                for e_try in coarse_grid:
+                    c_p = _col_for(pats[p_idx], float(e_try), 1.0)
+                    if fit_linear_background:
+                        assert q_bg is not None
+                        c_p = c_p - q_bg @ (q_bg.T @ c_p)
+                    cn = float(np.linalg.norm(c_p))
+                    if cn > 1.0e-30:
+                        corr = float(np.dot(c_p, y_ref)) / cn
+                        if corr > best_corr:
+                            best_corr = corr
+                            best_e_p = float(e_try)
+                e_matched.append(best_e_p)
+            if any(abs(e_matched[i] - 1.0) > 1.0e-4 for i in range(n_ph)):
+                starts.append((e_matched, 1.0))
+
+        if opt_width:
+            w_u, _, _, _, _ = _optimize_width([1.0 for _ in range(n_ph)], 1.0)
+            if abs(w_u - 1.0) > 1.0e-3:
+                starts.append(([1.0 for _ in range(n_ph)], w_u))
+
+        for e_s, w_s in starts:
+            e_cand, w_cand, c_cand, sc_cand, yf_cand, r_cand = _joint_refine(e_s, w_s)
+            if r_cand < best_res - 1.0e-14 * y_norm:
+                etas, width_scale, cols, scales, y_fit, best_res = (
+                    e_cand,
+                    w_cand,
+                    c_cand,
+                    sc_cand,
+                    yf_cand,
+                    r_cand,
+                )
+            if best_res <= 1.0e-7 * y_norm:
+                break
 
     s_sum_raw = float(np.sum(scales))
     if s_sum_raw <= 1.0e-300:

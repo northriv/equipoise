@@ -1660,6 +1660,7 @@ def build_lattice_spec_from_downfolding(
         "chi_max", "n_sweeps", "n_trials", "compute_gap", "use_cpp", "seed",
         "local_multiplet_expansion", "d_keep", "keep", "energy_window_meV",
         "bonds", "bond_j_tensors_meV", "J_exchange_meV", "J", "exchange_generator",
+        "lattice_vectors_angstrom", "positions_angstrom",
     }
     unk_lat = sorted(set(lattice_stage.keys()) - valid_lat_keys)
     if unk_lat:
@@ -1720,6 +1721,10 @@ def build_lattice_spec_from_downfolding(
         "exchange_bonds": {k: v.to_summary_dict() for k, v in bonds.items()},
         "pipeline_warnings": lat_warnings,
     }
+    if "lattice_vectors_angstrom" in lattice_stage:
+        provenance_meta["lattice_vectors_angstrom"] = lattice_stage["lattice_vectors_angstrom"]
+    if "positions_angstrom" in lattice_stage:
+        provenance_meta["positions_angstrom"] = lattice_stage["positions_angstrom"]
 
     if len(rep_bonds) > 1:
         j_vals = [float(b.J_meV) for b in rep_bonds]

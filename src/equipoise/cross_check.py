@@ -845,9 +845,11 @@ def compare_finite_t_solvers(
                     compute_susceptibility=compute_susceptibility,
                     seed=int(seed),
                 )
+                metts_ens = "grand_canonical" if (getattr(sp, "is_tj_lattice", False) or sp.is_fermionic) else "canonical"
                 runs[s_name] = {
                     "eligible": True,
                     "is_exact": False,
+                    "ensemble": metts_ens,
                     "u_meV": rm.internal_energy_per_site_meV.tolist(),
                     "cv_J_mol_K": rm.specific_heat_J_per_mol_K.tolist(),
                     "s_J_mol_K": None,
@@ -3615,10 +3617,43 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
     tj_chi_rel = float(worst(np.abs(tj_ex.chi_spin_zz_emu_per_mol - tj_pur.chi_spin_zz_emu_per_mol))) / tj_chi_scale
     tj_dens_err = float(worst(np.abs(tj_pur.electron_density_per_site - (2.0 / 6.0))))
 
-    disc = worst(mpo_comp_err, spin_u_err, spin_s_err, 0.25 * spin_chi_rel, tj_u_err, 0.25 * tj_pair_rel, 0.25 * tj_chi_rel, tj_dens_err)
+    # 2b) Harder 2-hole (N_e = 4) 3x2 canonical t-J ladder check (HT-12):
+    #     hybrid_tdvp TFD Purification vs Exact Canonical Gibbs at T = 40 K, chi_max = 56
+    m_tj_2h = TJLatticeModel(
+        lx=3,
+        ly=2,
+        n_layers=1,
+        bc_x="open",
+        bc_y="open",
+        t=1.0,
+        J=0.45,
+        n_holes=2,
+    )
+    tj2h_ex = run_tj_thermodynamics(m_tj_2h, [40.0], method="exact_gibbs", ensemble="canonical_n")
+    tj2h_pur = run_tj_thermodynamics(
+        m_tj_2h,
+        [40.0],
+        method="purification",
+        ensemble="canonical_n",
+        chi_max=56,
+        dbeta_max=0.025,
+        evolver="hybrid_tdvp",
+        optimize_1d_ordering="auto",
+        compress_mpo=True,
+    )
+    tj2h_u_err = float(worst(np.abs(tj2h_ex.internal_energy_per_site_meV - tj2h_pur.internal_energy_per_site_meV)))
+    tj2h_perp_scale = float(worst(1.0e-4, np.abs(tj2h_ex.pair_intralayer_perp_conn)))
+    tj2h_perp_rel = float(worst(np.abs(tj2h_ex.pair_intralayer_perp_conn - tj2h_pur.pair_intralayer_perp_conn))) / tj2h_perp_scale
+
+    disc = worst(
+        mpo_comp_err, spin_u_err, spin_s_err, 0.25 * spin_chi_rel,
+        tj_u_err, 0.25 * tj_pair_rel, 0.25 * tj_chi_rel, tj_dens_err,
+        tj2h_u_err, 0.15 * tj2h_perp_rel,
+    )
     tol = 1.5e-2
     spin_u_scale = float(worst(1.0e-3, np.abs(ex_spin.internal_energy_per_site_meV)))
     tj_u_scale = float(worst(1.0e-3, np.abs(tj_ex.internal_energy_per_site_meV)))
+    tj2h_u_scale = float(worst(1.0e-3, np.abs(tj2h_ex.internal_energy_per_site_meV)))
     pur_checks = (
         CheckRecord("spin_2d_rcm_purification_u_vs_exact_full", spin_u_err, tol, "independent_implementation",
                     spin_u_scale, subject=("purification",), against=("ftlm",),
@@ -3632,6 +3667,12 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
         CheckRecord("canonical_tj_purification_pairing_vs_exact_sector", tj_pair_rel, 0.05,
                     "independent_implementation", 1.0, subject=("purification",), against=("tj_model",),
                     reference="canonical-N_e 4-point pairing Gibbs (max relative error across parallel & perpendicular channels)", exact_reference="ED"),
+        CheckRecord("canonical_tj_2hole_3x2_purification_u_vs_exact_sector", tj2h_u_err, tol, "independent_implementation",
+                    tj2h_u_scale, subject=("purification",), against=("tj_model",),
+                    reference="canonical 2-hole (N_e=4) 3x2 ladder exact Gibbs at 40 K", exact_reference="ED"),
+        CheckRecord("canonical_tj_2hole_3x2_purification_perp_pairing_vs_exact_sector", tj2h_perp_rel, 0.08,
+                    "independent_implementation", 1.0, subject=("purification",), against=("tj_model",),
+                    reference="canonical 2-hole (N_e=4) 3x2 ladder perpendicular connected pair correlation at 40 K (chi_max=56)", exact_reference="ED"),
         CheckRecord("canonical_tj_density_conservation", tj_dens_err, 1.0e-9, "analytic", 2.0 / 6.0,
                     subject=("purification",), reference="exact canonical particle number <n> = N_e / N"),
     )
@@ -4274,6 +4315,53 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
     cce_err = float(worst(np.abs(r_cce["coherence_cce3"] - l_16d)))
     cce1_neg_ctrl = float(worst(np.abs(r_cce["coherence_cce1"] - l_16d)))
 
+    # 1b. 2-spin off-axis CCE-2 vs exact 8D coupled density-matrix Hahn echo (exercises L_CCE1 pair-factor division)
+    pts_c2 = pts_c[:2]
+    sites_c2 = sites_c[:2]
+    sp_cce2 = cce_mod.CCESpec(
+        structure_or_cif=ab.CrystalStructure(lat_c, sites_c2),
+        center_cart_A=(0.0, 0.0, 0.0),
+        bath_radius_A=10.0,
+        pair_cutoff_A=10.0,
+        triple_cutoff_A=0.0,
+        order=2,
+        qubit_ms=(0.0, -1.0),
+        g_electron=2.0028,
+        quantization_axis=(0.0, 0.0, 1.0),
+        b_ext_T=(0.0, 0.0, b_z_c),
+        abundance_overrides={"13C": 1.0},
+    )
+    r_cce2 = cce_mod.evaluate_cce_realization(sp_cce2, t_cce, realization_seed=1, use_cpp=True)
+    ms_full3 = _op4([np.diag([0.0, -1.0]).astype(np.complex128), id2, id2])
+    i_ops3 = [[_op4([id2] + [s if k == n else id2 for k in range(2)]) for s in (sx2, sy2, sz2)] for n in range(2)]
+    h_8d = np.zeros((8, 8), dtype=np.complex128)
+    for n_c in range(2):
+        rv = np.asarray(pts_c2[n_c], dtype=np.float64) * 1.0e-10
+        rn = float(np.linalg.norm(rv))
+        uh = rv / rn
+        pref_a = mu0_4pi * 2.0028 * mu_b_si * (gam_13c * 1.0e6) / (rn ** 3)
+        a_vec = pref_a * (3.0 * uh[2] * uh - np.array([0.0, 0.0, 1.0]))
+        h_8d += ms_full3 @ (a_vec[0] * i_ops3[n_c][0] + a_vec[1] * i_ops3[n_c][1] + a_vec[2] * i_ops3[n_c][2])
+        h_8d -= (gam_13c * 1.0e6 * b_z_c) * i_ops3[n_c][2]
+    dv12 = (np.asarray(pts_c2[1], dtype=np.float64) - np.asarray(pts_c2[0], dtype=np.float64)) * 1.0e-10
+    dn12 = float(np.linalg.norm(dv12))
+    du12 = dv12 / dn12
+    d_mat12 = (mu0_4pi * h_si * ((gam_13c * 1.0e6) ** 2) / (dn12 ** 3)) * (np.eye(3) - 3.0 * np.outer(du12, du12))
+    for a_i in range(3):
+        for b_i in range(3):
+            if abs(d_mat12[a_i, b_i]) > 0.0:
+                h_8d += d_mat12[a_i, b_i] * (i_ops3[0][a_i] @ i_ops3[1][b_i])
+    rho_coh3 = np.kron(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.complex128), np.eye(4, dtype=np.complex128) / 4.0)
+    pi_x3 = _op4([np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), id2, id2])
+    sig_rd3 = _op4([np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128), id2, id2])
+    ev_8, vec_8 = np.linalg.eigh(h_8d)
+    l_8d = np.empty(t_cce.size, dtype=np.complex128)
+    for it_c, tm_c in enumerate(t_cce):
+        u_t3 = (vec_8 * np.exp(-1.0j * math.pi * ev_8 * (tm_c * 1.0e-3))) @ vec_8.conj().T
+        u_ec3 = pi_x3 @ u_t3 @ pi_x3 @ u_t3
+        l_8d[it_c] = np.conj(np.trace(sig_rd3 @ (u_ec3 @ rho_coh3 @ u_ec3.conj().T)))
+    cce2_err = float(worst(np.abs(r_cce2["coherence_cce2"] - l_8d)))
+
     # 2. P1 electron spin bath: quartile half-width vs analytical Kittel-Abrahams HWHM
     p1_res = pb_mod.simulate_nv_p1_static_spectrum(
         1.0, (0.0, 0.0, 0.3), exact_pair_radius_nm=0.0, min_distance_nm=0.0, intrinsic_fwhm_MHz=0.01
@@ -4390,6 +4478,9 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
         CheckRecord("cce3_offaxis_three_spin_vs_exact_16d_coupled_echo", cce_err, 1.0e-5, "independent_implementation", 1.0,
                     subject=("cce",), against=("inline_dense_ed",), reference="exact 16D coupled qubit+3-off-axis-spin density-matrix Hahn echo (0.05 T)",
                     note="exercises transverse ESEEM, L1 division, CCE-3, and unclamped cluster factors", exact_reference="ED"),
+        CheckRecord("cce2_offaxis_two_spin_vs_exact_8d_coupled_echo", cce2_err, 1.0e-5, "independent_implementation", 1.0,
+                    subject=("cce",), against=("inline_dense_ed",), reference="exact 8D coupled qubit+2-off-axis-spin density-matrix Hahn echo (0.05 T)",
+                    note="exercises CCE-2 pair-factor division by single-spin ESEEM factors where L_CCE1 != 1", exact_reference="ED"),
         CheckRecord("p1_bath_quartile_vs_kittel_abrahams", p1_err, 0.035 * ka_exact, "analytic", ka_exact,
                     subject=("p1_bath",), reference="Kittel-Abrahams dilute dipolar Lorentzian HWHM"),
         CheckRecord("open_system_dark_lindblad_vs_gibbs", osys_gibbs_err, 1.0e-7, "analytic", 1.0,
@@ -4408,7 +4499,7 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
         CheckRecord("tanabe_sugano_1954_d3_secular_table", ts_err, 1.0e-4 * ts_scale, "literature", ts_scale,
                     subject=("single_ion",), reference="Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III"),
     )
-    disc = worst(cce_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
+    disc = worst(cce_err, cce2_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
     tol = 3.5e-2
     return CrossCheckItem(
         suite="defect_spin_decoherence_and_odmr",

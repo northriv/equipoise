@@ -83,7 +83,8 @@
       "e_pert_per_spin": -0.7354271807999456,
       "err_pert": 1.986188991054405e-13,
       "chi_mag111_ed": 0.43525,
-      "neg_dflux_dh_ed": 0.0488
+      "neg_dflux_dh_ed": 0.0488,
+      "gap_converged": true
     },
     {
       "h": 0.08,
@@ -117,7 +118,9 @@
       "e_pert_per_spin": -0.7368160353718903,
       "err_pert": 1.986188991054405e-13,
       "chi_mag111_ed": 0.4398,
-      "neg_dflux_dh_ed": 0.12236
+      "neg_dflux_dh_ed": 0.12236,
+      "gap_converged": false,
+      "note": "CAMPS excited-state gap is not converged to exact Lanczos gap at chi=48; see ed_gap"
     },
     {
       "h": 0.16,
@@ -151,7 +154,8 @@
       "e_pert_per_spin": -0.7409825990877245,
       "err_pert": 3.685461598335049e-05,
       "chi_mag111_ed": 0.44539,
-      "neg_dflux_dh_ed": 0.27595
+      "neg_dflux_dh_ed": 0.27595,
+      "gap_converged": true
     },
     {
       "h": 0.25,
@@ -185,7 +189,8 @@
       "e_pert_per_spin": -0.7489902137290931,
       "err_pert": 0.00017343988743956373,
       "chi_mag111_ed": 0.51253,
-      "neg_dflux_dh_ed": 0.69162
+      "neg_dflux_dh_ed": 0.69162,
+      "gap_converged": true
     },
     {
       "h": 0.35,
@@ -219,7 +224,8 @@
       "e_pert_per_spin": -0.7620107253410748,
       "err_pert": 0.001613084079790661,
       "chi_mag111_ed": 0.42999,
-      "neg_dflux_dh_ed": 0.60941
+      "neg_dflux_dh_ed": 0.60941,
+      "gap_converged": true
     },
     {
       "h": 0.45,
@@ -253,7 +259,8 @@
       "e_pert_per_spin": -0.7793714074903836,
       "err_pert": 0.002421852346584541,
       "chi_mag111_ed": 0.32407,
-      "neg_dflux_dh_ed": 0.2987
+      "neg_dflux_dh_ed": 0.2987,
+      "gap_converged": true
     },
     {
       "h": 0.55,
@@ -287,7 +294,9 @@
       "e_pert_per_spin": -0.8010722601770197,
       "err_pert": 0.002101949850728535,
       "chi_mag111_ed": 0.39295,
-      "neg_dflux_dh_ed": 0.57106
+      "neg_dflux_dh_ed": 0.57106,
+      "gap_converged": false,
+      "note": "CAMPS excited-state gap is not converged to exact Lanczos gap at chi=48; see ed_gap"
     },
     {
       "h": 0.62,
@@ -321,7 +330,8 @@
       "e_pert_per_spin": -0.8188452585273747,
       "err_pert": 0.001656920039955545,
       "chi_mag111_ed": 0.47301,
-      "neg_dflux_dh_ed": 1.20594
+      "neg_dflux_dh_ed": 1.20594,
+      "gap_converged": true
     },
     {
       "h": 0.67,
@@ -355,7 +365,8 @@
       "e_pert_per_spin": -0.832842308510255,
       "err_pert": 0.0014552403034183703,
       "chi_mag111_ed": 0.56442,
-      "neg_dflux_dh_ed": 2.21621
+      "neg_dflux_dh_ed": 2.21621,
+      "gap_converged": true
     },
     {
       "h": 0.7,
@@ -389,7 +400,8 @@
       "e_pert_per_spin": -0.8417613589644622,
       "err_pert": 0.0014930953269439717,
       "chi_mag111_ed": 0.75152,
-      "neg_dflux_dh_ed": 4.46696
+      "neg_dflux_dh_ed": 4.46696,
+      "gap_converged": true
     },
     {
       "h": 0.73,
@@ -423,7 +435,9 @@
       "e_pert_per_spin": -0.8510710247670291,
       "err_pert": 0.001771718230598185,
       "chi_mag111_ed": 0.92899,
-      "neg_dflux_dh_ed": 6.53609
+      "neg_dflux_dh_ed": 6.53609,
+      "gap_converged": false,
+      "note": "CAMPS excited-state gap is not converged to exact Lanczos gap at chi=48; see ed_gap"
     },
     {
       "h": 0.76,
@@ -457,7 +471,8 @@
       "e_pert_per_spin": -0.8607713059179556,
       "err_pert": 0.0026191686049998886,
       "chi_mag111_ed": 0.77372,
-      "neg_dflux_dh_ed": 4.11225
+      "neg_dflux_dh_ed": 4.11225,
+      "gap_converged": true
     },
     {
       "h": 0.8,
@@ -491,7 +506,8 @@
       "e_pert_per_spin": -0.8743126379944165,
       "err_pert": 0.004142455296043734,
       "chi_mag111_ed": 0.59607,
-      "neg_dflux_dh_ed": 1.4333
+      "neg_dflux_dh_ed": 1.4333,
+      "gap_converged": true
     },
     {
       "h": 0.85,
@@ -525,7 +541,8 @@
       "e_pert_per_spin": -0.8922158414608911,
       "err_pert": 0.006420164124019578,
       "chi_mag111_ed": 0.57569,
-      "neg_dflux_dh_ed": 0.89007
+      "neg_dflux_dh_ed": 0.89007,
+      "gap_converged": true
     },
     {
       "h": 0.9,
@@ -559,7 +576,8 @@
       "e_pert_per_spin": -0.9112040875616978,
       "err_pert": 0.009035256357073473,
       "chi_mag111_ed": 0.56133,
-      "neg_dflux_dh_ed": 0.5094
+      "neg_dflux_dh_ed": 0.5094,
+      "gap_converged": true
     },
     {
       "h": 0.96,
@@ -593,7 +611,8 @@
       "e_pert_per_spin": -0.9354222391599836,
       "err_pert": 0.012590438916847968,
       "chi_mag111_ed": 0.55827,
-      "neg_dflux_dh_ed": 0.3394
+      "neg_dflux_dh_ed": 0.3394,
+      "gap_converged": true
     },
     {
       "h": 1.02,
@@ -627,7 +646,8 @@
       "e_pert_per_spin": -0.9612028521517073,
       "err_pert": 0.016592493067184022,
       "chi_mag111_ed": 0.55675,
-      "neg_dflux_dh_ed": 0.23172
+      "neg_dflux_dh_ed": 0.23172,
+      "gap_converged": true
     },
     {
       "h": 1.08,
@@ -661,7 +681,8 @@
       "e_pert_per_spin": -0.9885459265368688,
       "err_pert": 0.02103887803946991,
       "chi_mag111_ed": 0.54927,
-      "neg_dflux_dh_ed": 0.13601
+      "neg_dflux_dh_ed": 0.13601,
+      "gap_converged": true
     },
     {
       "h": 1.14,
@@ -695,7 +716,8 @@
       "e_pert_per_spin": -1.017451462315468,
       "err_pert": 0.025901838234020147,
       "chi_mag111_ed": 0.53638,
-      "neg_dflux_dh_ed": 0.05098
+      "neg_dflux_dh_ed": 0.05098,
+      "gap_converged": true
     },
     {
       "h": 1.2,
@@ -729,7 +751,8 @@
       "e_pert_per_spin": -1.047919459487505,
       "err_pert": 0.031133757228914094,
       "chi_mag111_ed": 0.51988,
-      "neg_dflux_dh_ed": -0.012
+      "neg_dflux_dh_ed": -0.012,
+      "gap_converged": true
     },
     {
       "h": 1.27,
@@ -763,7 +786,8 @@
       "e_pert_per_spin": -1.085440233782699,
       "err_pert": 0.037630967330103404,
       "chi_mag111_ed": 0.49979,
-      "neg_dflux_dh_ed": -0.04702
+      "neg_dflux_dh_ed": -0.04702,
+      "gap_converged": true
     },
     {
       "h": 1.35,
@@ -797,7 +821,8 @@
       "e_pert_per_spin": -1.1309252210138883,
       "err_pert": 0.04545622129046789,
       "chi_mag111_ed": 0.47413,
-      "neg_dflux_dh_ed": -0.06139
+      "neg_dflux_dh_ed": -0.06139,
+      "gap_converged": true
     },
     {
       "h": 1.43,
@@ -831,7 +856,8 @@
       "e_pert_per_spin": -1.1791879173889666,
       "err_pert": 0.05354172242477251,
       "chi_mag111_ed": 0.44315,
-      "neg_dflux_dh_ed": -0.06321
+      "neg_dflux_dh_ed": -0.06321,
+      "gap_converged": true
     },
     {
       "h": 1.5,
@@ -865,7 +891,8 @@
       "e_pert_per_spin": -1.2236963662492573,
       "err_pert": 0.060663012500400404,
       "chi_mag111_ed": 0.40393,
-      "neg_dflux_dh_ed": -0.0589
+      "neg_dflux_dh_ed": -0.0589,
+      "gap_converged": true
     },
     {
       "h": 1.58,
@@ -899,7 +926,8 @@
       "e_pert_per_spin": -1.2771672672691285,
       "err_pert": 0.06862835764242137,
       "chi_mag111_ed": 0.38557,
-      "neg_dflux_dh_ed": -0.05635
+      "neg_dflux_dh_ed": -0.05635,
+      "gap_converged": true
     }
   ],
   "dynamical_sqw_18": {
@@ -2569,7 +2597,9 @@
       "magic_m2": 10.616141316242116,
       "magic_m2_per_spin": 0.44233922151008814,
       "winning_frame": "camps_id",
-      "rel_energy_variance": 6.364020856015478e-05
+      "rel_energy_variance": 6.364020856015478e-05,
+      "converged": false,
+      "note": "Unconverged near intermediate-phase transition at chi=64 (flux=0.4059 vs exact 0.220; E/N=-0.85485 vs exact -0.85536)"
     },
     {
       "h": 0.76,

@@ -844,7 +844,7 @@ class FrustratedSpin2DModel:
                 sub_lbl[s_a0], sub_lbl[s_a1] = 0, 1
                 col_lbl[s_a0], col_lbl[s_a1] = 0, 0
                 dimers_l.append((s_a0, s_a1))
-                bond_acc[(s_a0, s_a1)] = (self.J, self.Jz, "dimer")
+                bond_acc[(s_a0, s_a1)] = (self.J, self.Jz, self.Dm, "dimer")
 
                 # Dimer B(u, v): (2u + 1, 2v) <-> ((2u + 2) mod Lx, (2v - 1) mod Ly) ('\' orthogonal diagonal)
                 xb0, yb0 = 2 * u + 1, 2 * v
@@ -863,7 +863,7 @@ class FrustratedSpin2DModel:
                 )
                 if in_bounds_b:
                     dimers_l.append((s_b0, s_b1))
-                    bond_acc[(s_b0, s_b1)] = (self.J, self.Jz, "dimer")
+                    bond_acc[(s_b0, s_b1)] = (self.J, self.Jz, self.Dm, "dimer")
 
         assert len(xy_to_idx) == n
         # Interdimer square-lattice J' (J_prime) bonds
@@ -883,17 +883,24 @@ class FrustratedSpin2DModel:
                     v_s = xy_to_idx[(nx_s, ny_s)]
                     if u_s == v_s:
                         continue
+                    dm_s = 1.0 if u_s < v_s else -1.0
+                    dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
                     pair = (min(u_s, v_s), max(u_s, v_s))
                     if pair in bond_acc:
                         multiedge = True
-                        ojx, ojz, okind = bond_acc[pair]
-                        bond_acc[pair] = (ojx + self.J_prime, ojz + self.Jz_prime, okind)
+                        ojx, ojz, odm, okind = bond_acc[pair]
+                        bond_acc[pair] = (
+                            ojx + self.J_prime,
+                            ojz + self.Jz_prime,
+                            (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
+                            okind,
+                        )
                     else:
-                        bond_acc[pair] = (self.J_prime, self.Jz_prime, "interdimer")
+                        bond_acc[pair] = (self.J_prime, self.Jz_prime, dm_v, "interdimer")
 
         bonds_l = [
-            SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=self.Dm, kind=kind)
-            for (u, v), (jx, jz, kind) in sorted(bond_acc.items())
+            SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
+            for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
         ]
         return (
             n,

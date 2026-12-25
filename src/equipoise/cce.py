@@ -981,6 +981,15 @@ def fit_cce_stretched_exponential(
     n_opt = float(lm["x"][1])
     pred_full = np.exp(-((np.maximum(0.0, t_fit) / t2_opt) ** n_opt))
     rmse = float(np.sqrt(np.mean((pred_full - y_fit) ** 2)))
+    # If the optimizer hits the upper box ceiling (1e4 ms), the decay is unresolved on this window.
+    if t2_opt >= 9.9e3:
+        return {
+            "T2_ms": float("inf"),
+            "T2_us": float("inf"),
+            "stretch_exponent": float("nan"),
+            "fit_rmse": rmse,
+            "eseem_modulated": is_modulated,
+        }
     return {
         "T2_ms": t2_opt,
         "T2_us": t2_opt * 1.0e3,
@@ -1015,9 +1024,13 @@ def compute_cce_hahn_echo_t2(
             sp = get_cce_host_preset(p_nm, **merged)
         else:
             if "b_field_T" in merged and "b_ext_T" not in merged:
+                import numbers as _numbers
+
                 bf = merged.pop("b_field_T")
-                if isinstance(bf, (int, float)):
-                    q_ax_in = merged.get("quantization_axis") or (0.0, 0.0, 1.0)
+                if isinstance(bf, (_numbers.Real, np.floating, np.integer)) and not isinstance(bf, bool):
+                    q_ax_in = merged.get("quantization_axis", CCESpec.quantization_axis)
+                    if q_ax_in is None:
+                        q_ax_in = (0.0, 0.0, 1.0)
                     ax_a = np.asarray(q_ax_in, dtype=np.float64).reshape(3)
                     ax_a = ax_a / max(1.0e-15, float(np.linalg.norm(ax_a)))
                     merged["b_ext_T"] = tuple(float(bf) * float(c) for c in ax_a)
@@ -1046,7 +1059,8 @@ def compute_cce_hahn_echo_t2(
             stacklevel=2,
         )
 
-    if times_ms is None:
+    auto_time_window = times_ms is None
+    if auto_time_window:
         t_arr = np.linspace(0.0, float(sp.default_max_time_ms), max(9, int(n_time_points)), dtype=np.float64)
     else:
         t_arr = np.asarray(times_ms, dtype=np.float64).reshape(-1)
@@ -1056,23 +1070,13 @@ def compute_cce_hahn_echo_t2(
     n_r = max(1, int(sp.n_realizations))
     root_ss = np.random.SeedSequence(int(sp.seed))
     child_streams = root_ss.spawn(n_r)
-    realization_seeds: List[int] = []
-
-    coh_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
-    coh_cce1_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
-    coh_cce2_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
-    coh_cce3_reals = np.zeros((n_r, t_arr.size), dtype=np.float64)
-    spin_counts: List[int] = []
-    pair_counts: List[int] = []
-    triple_counts: List[int] = []
-    quad_counts: List[int] = []
+    realization_seeds = [int(ch_ss.generate_state(1, dtype=np.uint32)[0]) for ch_ss in child_streams]
 
     cpp_mod = _try_load_cce_cpp() if bool(use_cpp) else None
+    packed_baths: List[Dict[str, Any]] | None = None
     if cpp_mod is not None:
-        packed_baths: List[Dict[str, Any]] = []
-        for ch_ss in child_streams:
-            r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
-            realization_seeds.append(r_seed)
+        packed_baths = []
+        for r_seed in realization_seeds:
             bath = generate_nuclear_spin_bath(
                 sp.structure_or_cif,
                 center_cart_A=sp.center_cart_A,
@@ -1084,57 +1088,88 @@ def compute_cce_hahn_echo_t2(
                 seed=r_seed,
             )
             packed_baths.append(_pack_bath_for_cpp(bath, sp, custom_site_hyperfine_Hz))
-        z_e_c, b_vec_c, q_ax_c = _resolve_cce_axes(sp)
-        tau_s = 0.5 * (t_arr * 1.0e-3)
-        with scoped_solver_run(action="compute_cce_hahn_echo_t2", family=sp.preset_name, solver="cce_cpp20"):
-            evs = cpp_mod.evaluate_cce_batch_cpp(
-                baths=packed_baths,
-                tau_s=np.ascontiguousarray(tau_s, dtype=np.float64),
-                order=int(sp.order),
-                pair_cutoff_A=float(sp.pair_cutoff_A),
-                triple_cutoff_A=float(sp.triple_cutoff_A),
-                quad_cutoff_A=float(sp.quad_cutoff_A),
-                max_pairs=int(sp.max_pairs),
-                max_triples=int(sp.max_triples),
-                max_quads=int(sp.max_quads),
-                m_alpha=float(sp.qubit_ms[0]),
-                m_beta=float(sp.qubit_ms[1]),
-                g_electron=float(sp.g_electron),
-                z_e=(float(z_e_c[0]), float(z_e_c[1]), float(z_e_c[2])),
-                b_ext_T=(float(b_vec_c[0]), float(b_vec_c[1]), float(b_vec_c[2])),
-                quad_axis=(float(q_ax_c[0]), float(q_ax_c[1]), float(q_ax_c[2])),
-            )
-        for r_idx, ev in enumerate(evs):
-            coh_reals[r_idx] = np.real(ev["coherence"])
-            coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
-            coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
-            coh_cce3_reals[r_idx] = np.real(ev["coherence_cce3"])
-            spin_counts.append(int(ev["n_nuclear_spins"]))
-            pair_counts.append(int(ev["n_pairs"]))
-            triple_counts.append(int(ev["n_triples"]))
-            quad_counts.append(int(ev.get("n_quads", 0)))
-    else:
-        for r_idx, ch_ss in enumerate(child_streams):
-            r_seed = int(ch_ss.generate_state(1, dtype=np.uint32)[0])
-            realization_seeds.append(r_seed)
-            ev = evaluate_cce_realization(
-                sp,
-                t_arr,
-                realization_seed=r_seed,
-                custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
-                use_cpp=False,
-            )
-            # Physical Hahn-echo <sigma_x> signal on unpolarized bath is Re L(t); envelope is |Re L(t)| or |L(t)|
-            coh_reals[r_idx] = np.real(ev["coherence"])
-            coh_cce1_reals[r_idx] = np.real(ev["coherence_cce1"])
-            coh_cce2_reals[r_idx] = np.real(ev["coherence_cce2"])
-            coh_cce3_reals[r_idx] = np.real(ev["coherence_cce3"])
-            spin_counts.append(int(ev["n_nuclear_spins"]))
-            pair_counts.append(int(ev["n_pairs"]))
-            triple_counts.append(int(ev["n_triples"]))
-            quad_counts.append(int(ev.get("n_quads", 0)))
 
+    def _eval_on_grid(t_grid: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, List[int], List[int], List[int], List[int]]:
+        cr = np.zeros((n_r, t_grid.size), dtype=np.float64)
+        c1 = np.zeros((n_r, t_grid.size), dtype=np.float64)
+        c2 = np.zeros((n_r, t_grid.size), dtype=np.float64)
+        c3 = np.zeros((n_r, t_grid.size), dtype=np.float64)
+        sc_l: List[int] = []
+        pc_l: List[int] = []
+        tc_l: List[int] = []
+        qc_l: List[int] = []
+        if cpp_mod is not None and packed_baths is not None:
+            z_e_c, b_vec_c, q_ax_c = _resolve_cce_axes(sp)
+            tau_s = 0.5 * (t_grid * 1.0e-3)
+            with scoped_solver_run(action="compute_cce_hahn_echo_t2", family=sp.preset_name, solver="cce_cpp20"):
+                evs = cpp_mod.evaluate_cce_batch_cpp(
+                    baths=packed_baths,
+                    tau_s=np.ascontiguousarray(tau_s, dtype=np.float64),
+                    order=int(sp.order),
+                    pair_cutoff_A=float(sp.pair_cutoff_A),
+                    triple_cutoff_A=float(sp.triple_cutoff_A),
+                    quad_cutoff_A=float(sp.quad_cutoff_A),
+                    max_pairs=int(sp.max_pairs),
+                    max_triples=int(sp.max_triples),
+                    max_quads=int(sp.max_quads),
+                    m_alpha=float(sp.qubit_ms[0]),
+                    m_beta=float(sp.qubit_ms[1]),
+                    g_electron=float(sp.g_electron),
+                    z_e=(float(z_e_c[0]), float(z_e_c[1]), float(z_e_c[2])),
+                    b_ext_T=(float(b_vec_c[0]), float(b_vec_c[1]), float(b_vec_c[2])),
+                    quad_axis=(float(q_ax_c[0]), float(q_ax_c[1]), float(q_ax_c[2])),
+                )
+            for r_idx, ev in enumerate(evs):
+                cr[r_idx] = np.real(ev["coherence"])
+                c1[r_idx] = np.real(ev["coherence_cce1"])
+                c2[r_idx] = np.real(ev["coherence_cce2"])
+                c3[r_idx] = np.real(ev["coherence_cce3"])
+                sc_l.append(int(ev["n_nuclear_spins"]))
+                pc_l.append(int(ev["n_pairs"]))
+                tc_l.append(int(ev["n_triples"]))
+                qc_l.append(int(ev.get("n_quads", 0)))
+        else:
+            for r_idx, r_seed in enumerate(realization_seeds):
+                ev = evaluate_cce_realization(
+                    sp,
+                    t_grid,
+                    realization_seed=r_seed,
+                    custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
+                    use_cpp=False,
+                )
+                cr[r_idx] = np.real(ev["coherence"])
+                c1[r_idx] = np.real(ev["coherence_cce1"])
+                c2[r_idx] = np.real(ev["coherence_cce2"])
+                c3[r_idx] = np.real(ev["coherence_cce3"])
+                sc_l.append(int(ev["n_nuclear_spins"]))
+                pc_l.append(int(ev["n_pairs"]))
+                tc_l.append(int(ev["n_triples"]))
+                qc_l.append(int(ev.get("n_quads", 0)))
+        return cr, c1, c2, c3, sc_l, pc_l, tc_l, qc_l
+
+    coh_reals, coh_cce1_reals, coh_cce2_reals, coh_cce3_reals, spin_counts, pair_counts, triple_counts, quad_counts = _eval_on_grid(t_arr)
     coh_mean = np.mean(coh_reals, axis=0)
+    env_mean = np.abs(coh_mean)
+
+    # Adaptively extend automatic time window if the late-time echo envelope has not decayed below 1/e
+    if auto_time_window:
+        inv_e_thr = math.exp(-1.0)
+        for _ext in range(2):
+            tail_n = max(3, env_mean.size // 8)
+            tail_max = float(np.max(env_mean[-tail_n:]))
+            if (
+                np.all(np.isfinite(coh_reals))
+                and float(np.max(np.abs(coh_reals))) <= 1.05
+                and tail_max > inv_e_thr
+                and float(np.min(env_mean)) < 0.995
+            ):
+                t_arr = np.linspace(0.0, float(t_arr[-1]) * 3.0, t_arr.size, dtype=np.float64)
+                coh_reals, coh_cce1_reals, coh_cce2_reals, coh_cce3_reals, spin_counts, pair_counts, triple_counts, quad_counts = _eval_on_grid(t_arr)
+                coh_mean = np.mean(coh_reals, axis=0)
+                env_mean = np.abs(coh_mean)
+            else:
+                break
+
     coh_cce1_mean = np.mean(coh_cce1_reals, axis=0)
     coh_cce2_mean = np.mean(coh_cce2_reals, axis=0)
     coh_cce3_mean = np.mean(coh_cce3_reals, axis=0)
@@ -1143,11 +1178,31 @@ def compute_cce_hahn_echo_t2(
     else:
         coh_se = np.zeros_like(coh_mean)
 
-    env_mean = np.abs(coh_mean)
+    # Detect CCE cluster-expansion divergence (|L| > 1.05) without silent clipping
+    max_abs_l_real = float(np.max(np.abs(coh_reals))) if coh_reals.size > 0 else 0.0
+    if (not np.all(np.isfinite(coh_reals))) or max_abs_l_real > 1.05:
+        _warnings.warn(
+            f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
+            f"(max |L| = {max_abs_l_real:.3g}), likely due to low-field ESEEM near-zero subcluster "
+            "denominators or insufficient CCE order; use a higher field or gCCE.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    tail_n_final = max(3, env_mean.size // 8)
+    tail_max_final = float(np.max(env_mean[-tail_n_final:]))
     fit_main = fit_cce_stretched_exponential(t_arr, env_mean)
     if not math.isfinite(float(fit_main["T2_ms"])):
         _warnings.warn(
             "Hahn-echo coherence did not decay appreciably on the simulated time window; returning T2 = inf.",
+            UserWarning,
+            stacklevel=2,
+        )
+    elif tail_max_final > math.exp(-1.0):
+        _warnings.warn(
+            f"Hahn-echo coherence envelope did not decay below 1/e by the end of the simulated time window "
+            f"(tail max |L| = {tail_max_final:.3f} near t_max = {float(t_arr[-1]):.4g} ms); "
+            "extend times_ms for an accurate T2.",
             UserWarning,
             stacklevel=2,
         )
@@ -1176,10 +1231,24 @@ def compute_cce_hahn_echo_t2(
             f_jk = fit_cce_stretched_exponential(t_arr, np.abs(c_leave))
             jk_t2[r_idx] = f_jk["T2_ms"]
             jk_n[r_idx] = f_jk["stretch_exponent"]
-        t2_bar = float(np.mean(jk_t2))
-        n_bar = float(np.mean(jk_n))
-        t2_se_ms = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_t2 - t2_bar) ** 2))))
-        n_se = math.sqrt(max(0.0, float((n_r - 1) / float(n_r) * np.sum((jk_n - n_bar) ** 2))))
+        if not np.all(np.isfinite(jk_t2)):
+            t2_se_ms = float("inf")
+            n_se = float("nan")
+            _warnings.warn(
+                "One or more jackknife subsamples did not decay within the fit window; T2 uncertainty is unbounded (inf).",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            t2_bar = float(np.mean(jk_t2))
+            var_t2 = float((n_r - 1) / float(n_r) * np.sum((jk_t2 - t2_bar) ** 2))
+            t2_se_ms = math.sqrt(max(0.0, var_t2)) if math.isfinite(var_t2) else float("inf")
+            if np.all(np.isfinite(jk_n)):
+                n_bar = float(np.mean(jk_n))
+                var_n = float((n_r - 1) / float(n_r) * np.sum((jk_n - n_bar) ** 2))
+                n_se = math.sqrt(max(0.0, var_n)) if math.isfinite(var_n) else float("nan")
+            else:
+                n_se = float("nan")
     else:
         t2_se_ms = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")
         n_se = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")

@@ -889,9 +889,10 @@ def run_classical_spin_mc(
             if field_tesla is not None:
                 b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
                 if new_gt is not None:
-                    new_h = MUB_MEV_PER_T * np.einsum("a,nab->nb", b_t, new_gt)
+                    h_zeeman = MUB_MEV_PER_T * np.einsum("a,nab->nb", b_t, new_gt)
                 else:
-                    new_h = np.broadcast_to((MUB_MEV_PER_T * (b_t @ new_g))[None, :], (lat.num_sites, 3)).copy()
+                    h_zeeman = np.broadcast_to((MUB_MEV_PER_T * (b_t @ new_g))[None, :], (lat.num_sites, 3)).copy()
+                new_h = ratio * lat.eff_field_meV + h_zeeman
             else:
                 new_h = ratio * lat.eff_field_meV
             lat = ClassicalSpinLattice(

@@ -1213,10 +1213,7 @@ def compute_crystallization_path_window(
                 terminal_melt_fractions=x0_dict,
             )
         xi_stoich = float(min(xi_stoich_limits))
-        if competitors:
-            xi_max = xi_stoich
-        else:
-            xi_max = min(xi_stoich, float(max_crystallized_fraction) / max(1.0e-12, nu_sum))
+        xi_max = min(xi_stoich, float(max_crystallized_fraction) / max(1.0e-12, nu_sum))
 
         def _eval_xi(xi_val: float) -> Tuple[Optional[float], float, Optional[str], np.ndarray]:
             n_rem = np.maximum(0.0, x0 - xi_val * nu_p)
@@ -1314,14 +1311,15 @@ def compute_crystallization_path_window(
         # Cleanly clamp ultra-depleted trace solutes so they never stall integration
         n_cur = np.where(n_cur < 1.0e-13, 0.0, n_cur)
         tot_n = float(np.sum(n_cur))
-        if tot_n <= 1.0e-9 or (not competitors and tot_n <= 1.0 - float(max_crystallized_fraction) + 1.0e-9):
+        f_rem_floor = 1.0 - float(max_crystallized_fraction)
+        if tot_n <= 1.0e-9 or tot_n <= f_rem_floor + 1.0e-9:
             break
         if prim_comp_indices and float(np.sum(n_cur[prim_comp_indices])) <= 1.0e-12:
             break
         x_cur = n_cur / tot_n
         nu_cur = _stoich_vec_at(x_cur, t_cur)
         nu_sum = max(1.0e-12, float(np.sum(nu_cur)))
-        dxi = df_target / nu_sum
+        dxi = min(df_target, max(0.0, tot_n - f_rem_floor)) / nu_sum
         major_caps = [
             0.25 * n_cur[i] / nu_cur[i]
             for i in range(len(nu_cur))
@@ -2185,24 +2183,63 @@ def simulate_flux_evaporation_and_cooling(
                 if eta_s.size:
                     sub_eta_mat[:, s_i] = eta_s
         else:
+            def _canonical_el(sym: str) -> str:
+                s = str(sym).strip()
+                if len(s) >= 2 and s[0].isupper() and s[1].islower():
+                    return s[:2]
+                if len(s) >= 1 and s[0].isupper():
+                    return s[:1]
+                return s
+
             nu_base, eta_base = liquid_model.project_phase_stoichiometry(target_solid.composition)
-            sub_lcs = {active_sub.liquid_component_map[sp] for sp in active_sub.species}
+            m_mult_sub = float(active_sub.site_multiplicity)
+
+            # Resolve cations_per_lc for every sublattice species (normalizing ionic names like 'Y3+' -> 'Y')
+            sp_cations_per_lc: Dict[str, float] = {}
+            lc_cations_map: Dict[int, float] = {}
+            for sp in active_sub.species:
+                lc = active_sub.liquid_component_map[sp]
+                lc_idx = liquid_model._comp_idx[lc]
+                lc_comp = liquid_model.endmembers[lc_idx].composition
+                sp_el = _canonical_el(sp)
+                if sp in lc_comp and float(lc_comp[sp]) > 0.0:
+                    c_per_lc = float(lc_comp[sp])
+                elif sp_el in lc_comp and float(lc_comp[sp_el]) > 0.0:
+                    c_per_lc = float(lc_comp[sp_el])
+                elif float(nu_base[lc_idx]) > 1.0e-12:
+                    c_per_lc = m_mult_sub / float(nu_base[lc_idx])
+                else:
+                    raise ValueError(
+                        f"Cannot map sublattice species {sp!r} (element {sp_el!r}) to liquid endmember {lc!r} "
+                        f"with composition {dict(lc_comp)}."
+                    )
+                sp_cations_per_lc[sp] = c_per_lc
+                lc_cations_map[lc_idx] = c_per_lc
+
+            # Subtract ONLY the substituted sublattice's multiplicity from nu_base, preserving
+            # non-substituted host crystallographic sites (e.g. 3 tetrahedral Al in Y3Al5O12 when Cr substitutes on 2 octahedral Al).
+            sub_base_cations = sum(
+                float(nu_base[lc_idx]) * c_per_lc
+                for lc_idx, c_per_lc in lc_cations_map.items()
+                if float(nu_base[lc_idx]) > 1.0e-12
+            )
+            if sub_base_cations > 1.0e-12 and m_mult_sub > sub_base_cations + 1.0e-9:
+                raise ValueError(
+                    f"Sublattice {active_sub.site_name!r} multiplicity ({m_mult_sub}) exceeds host cation count "
+                    f"({sub_base_cations}) in {target_solid.name!r}."
+                )
             nu_fixed = nu_base.copy()
-            for lc in sub_lcs:
-                if lc in liquid_model._comp_idx:
-                    nu_fixed[liquid_model._comp_idx[lc]] = 0.0
+            if sub_base_cations > 1.0e-12:
+                keep_frac = max(0.0, 1.0 - m_mult_sub / sub_base_cations)
+                for lc_idx in lc_cations_map:
+                    if float(nu_base[lc_idx]) > 1.0e-12:
+                        nu_fixed[lc_idx] = float(nu_base[lc_idx]) * keep_frac
+
             for s_i, sp in enumerate(active_sub.species):
                 col = nu_fixed.copy()
                 lc = active_sub.liquid_component_map[sp]
                 lc_idx = liquid_model._comp_idx[lc]
-                lc_comp = liquid_model.endmembers[lc_idx].composition
-                if sp in lc_comp and float(lc_comp[sp]) > 0.0:
-                    cations_per_lc = float(lc_comp[sp])
-                elif float(nu_base[lc_idx]) > 1.0e-12:
-                    cations_per_lc = float(active_sub.site_multiplicity) / float(nu_base[lc_idx])
-                else:
-                    cations_per_lc = 1.0
-                col[lc_idx] += float(active_sub.site_multiplicity) / cations_per_lc
+                col[lc_idx] += m_mult_sub / sp_cations_per_lc[sp]
                 sub_n_mat[:, s_i] = col
                 if eta_base.size:
                     sub_eta_mat[:, s_i] = eta_base
@@ -2219,6 +2256,13 @@ def simulate_flux_evaporation_and_cooling(
             target_solid, state, tk, open_potential_overrides_eV=ov
         )
         if active_sub is not None and sub_n_mat is not None:
+            sub_lcs_present = any(
+                float(state.get(active_sub.liquid_component_map[sp], 0.0)) > 0.0
+                for sp in active_sub.species
+            )
+            if not sub_lcs_present:
+                nu_l, _ = liquid_model.project_phase_stoichiometry(target_solid.composition)
+                return math.inf, nu_l, None
             y_eq_opt = solve_equilibrium_crystal_partitioning(liquid_model, active_sub, state, tk)["site_fractions"]
             y_vec = np.array([y_eq_opt[sp] for sp in active_sub.species], dtype=np.float64)
             nu_l = sub_n_mat @ y_vec
@@ -2306,29 +2350,86 @@ def simulate_flux_evaporation_and_cooling(
                     g_liq_init = tot_state * liquid_model.gibbs_eV_per_mol(state_vec / tot_state, tk) - float(
                         np.dot(dn_full_vec, eta_mu + m_mult * res_offs)
                     )
-                    # Test solidus: check if any liquid droplet x can have lower Gibbs energy than mu_sol_full
-                    # For ideal/regular liquid, test min_x [g_liq(x) - x . (sub_n_mat^{-T} mu_sol_full)] >= 0
+                    # Test solidus: check if any liquid droplet x supported on PRESENT components (state_vec > 0)
+                    # can have lower Gibbs energy than mu_sol_full.
+                    # Formulation in shift-invariant excess potentials delta_mu = mu_liq - g0_liq so
+                    # per-element reference-energy shifts g_i -> g_i + sum_e nu_{i,e} c_e cancel identically:
+                    #   min_{delta_mu: A_p @ delta_mu = r_sol} sum_{m in present} exp((delta_mu_m - mu_ex_m) / kBT) <= 1.
                     if dn_full_tot * g_sol_full <= g_liq_init + 1.0e-12:
                         try:
-                            mu_liq_target = np.linalg.lstsq(sub_n_mat.T, mu_sol_full, rcond=1.0e-12)[0]
-                            g0_liq = np.array([em.pure_liquid_gibbs_eV(tk) for em in liquid_model.endmembers], dtype=np.float64)
-                            # Exact check for ideal liquid (and fixed-point for regular liquid):
-                            # equilibrium liquid activity sum_m exp((mu_target_m - g0_m - mu_ex_m)/kBT) <= 1 <=> T <= T_solidus
-                            x_drop = np.exp(np.clip((mu_liq_target - g0_liq) / kbt, -500.0, 500.0))
-                            s_drop = float(np.sum(x_drop))
-                            if liquid_model.binary_terms and s_drop > 0.0 and math.isfinite(s_drop):
-                                x_d = x_drop / s_drop
-                                for _ in range(15):
-                                    _, mu_ex_d = liquid_model.excess_gibbs_and_potentials_eV(x_d, tk)
-                                    x_try = np.exp(np.clip((mu_liq_target - g0_liq - mu_ex_d) / kbt, -500.0, 500.0))
-                                    s_drop = float(np.sum(x_try))
-                                    if s_drop <= 0.0 or not math.isfinite(s_drop):
-                                        break
-                                    x_d = 0.5 * x_d + 0.5 * (x_try / s_drop)
-                            if s_drop <= 1.0 + 1.0e-9:
-                                y_full_dict = {sp: float(y_full[i]) for i, sp in enumerate(active_sub.species)}
-                                st_zero = {nm: 0.0 for nm in liquid_model.component_names}
-                                return st_zero, dn_full_tot, 0.0, y_full_dict, y_full_dict
+                            pres_idx = [i for i in range(n_m) if state_vec[i] > 0.0]
+                            if pres_idx:
+                                g0_liq_all = np.array(
+                                    [em.pure_liquid_gibbs_eV(tk) for em in liquid_model.endmembers], dtype=np.float64
+                                )
+                                a_p = sub_n_mat[pres_idx, :].T  # (n_s_sub, n_pres)
+                                g0_p = g0_liq_all[pres_idx]
+                                r_sol = mu_sol_full - a_p @ g0_p
+
+                                def _min_droplet_activity(rhs_v: np.ndarray) -> Tuple[float, np.ndarray]:
+                                    d0, _, _, _ = np.linalg.lstsq(a_p, rhs_v, rcond=1.0e-12)
+                                    if float(np.max(np.abs(a_p @ d0 - rhs_v))) > 1.0e-7 * max(1.0, float(np.max(np.abs(rhs_v)))):
+                                        return math.inf, np.zeros(len(pres_idx), dtype=np.float64)
+                                    _, sv_a, vt_a = np.linalg.svd(a_p, full_matrices=True)
+                                    tol_a = 1.0e-12 * max(1.0, float(sv_a[0]) if sv_a.size else 1.0)
+                                    rank_a = int(np.sum(sv_a > tol_a))
+                                    null_a = vt_a[rank_a:, :].T  # (n_pres, n_null)
+                                    d_cur = d0.copy()
+                                    if null_a.shape[1] > 0:
+                                        z_cur = np.zeros(null_a.shape[1], dtype=np.float64)
+                                        for _ in range(30):
+                                            u = np.clip((d0 + null_a @ z_cur) / kbt, -500.0, 500.0)
+                                            u_max = float(np.max(u))
+                                            w = np.exp(u - u_max)
+                                            sw = float(np.sum(w))
+                                            p = w / max(1.0e-300, sw)
+                                            grad = null_a.T @ p
+                                            if float(np.linalg.norm(grad)) < 1.0e-12:
+                                                break
+                                            # Hessian of log(sum exp(u)) w.r.t. z / kbt
+                                            p_n = null_a * p[:, None]
+                                            hess = null_a.T @ p_n - np.outer(grad, grad)
+                                            try:
+                                                dz = -kbt * np.linalg.solve(
+                                                    hess + 1.0e-12 * np.eye(null_a.shape[1]), grad
+                                                )
+                                            except np.linalg.LinAlgError:
+                                                dz = -kbt * np.linalg.lstsq(hess, grad, rcond=1.0e-12)[0]
+                                            phi0 = u_max + math.log(max(1.0e-300, sw))
+                                            alpha = 1.0
+                                            for _ls in range(15):
+                                                z_try = z_cur + alpha * dz
+                                                u_t = np.clip((d0 + null_a @ z_try) / kbt, -500.0, 500.0)
+                                                um_t = float(np.max(u_t))
+                                                phi_t = um_t + math.log(max(1.0e-300, float(np.sum(np.exp(u_t - um_t)))))
+                                                if phi_t < phi0 + 1.0e-14:
+                                                    z_cur = z_try
+                                                    break
+                                                alpha *= 0.5
+                                            else:
+                                                break
+                                        d_cur = d0 + null_a @ z_cur
+                                    x_p = np.exp(np.clip(d_cur / kbt, -500.0, 500.0))
+                                    return float(np.sum(x_p)), x_p
+
+                                s_drop, x_drop_p = _min_droplet_activity(r_sol)
+                                if liquid_model.binary_terms and s_drop > 0.0 and math.isfinite(s_drop):
+                                    x_full_d = np.zeros(n_m, dtype=np.float64)
+                                    x_full_d[pres_idx] = x_drop_p / s_drop
+                                    for _ in range(15):
+                                        _, mu_ex_d = liquid_model.excess_gibbs_and_potentials_eV(x_full_d, tk)
+                                        r_adj = mu_sol_full - a_p @ (g0_p + mu_ex_d[pres_idx])
+                                        s_try, x_try_p = _min_droplet_activity(r_adj)
+                                        s_drop = s_try
+                                        if s_drop <= 0.0 or not math.isfinite(s_drop):
+                                            break
+                                        x_new_d = np.zeros(n_m, dtype=np.float64)
+                                        x_new_d[pres_idx] = x_try_p / s_drop
+                                        x_full_d = 0.5 * x_full_d + 0.5 * x_new_d
+                                if s_drop <= 1.0 + 1.0e-9:
+                                    y_full_dict = {sp: float(y_full[i]) for i, sp in enumerate(active_sub.species)}
+                                    st_zero = {nm: 0.0 for nm in liquid_model.component_names}
+                                    return st_zero, dn_full_tot, 0.0, y_full_dict, y_full_dict
                         except np.linalg.LinAlgError:
                             pass
 
@@ -2547,6 +2648,18 @@ def simulate_flux_evaporation_and_cooling(
                     break
                 nu_sum = max(1.0e-12, float(np.sum(nu_cur)))
                 d_dn = 0.05 * tot_state / nu_sum
+                # Strict element/component non-negativity cap: NEVER exceed available moles of ANY consumed component
+                hard_caps_b = [
+                    st_cur[nm] / float(nu_cur[i])
+                    for i, nm in enumerate(liquid_model.component_names)
+                    if float(nu_cur[i]) > 1.0e-12
+                ]
+                if not hard_caps_b:
+                    break
+                max_feasible_cur = min(hard_caps_b)
+                if max_feasible_cur <= 1.0e-15 * max(1.0, tot_state):
+                    break
+                d_dn = min(d_dn, 0.999999 * max_feasible_cur)
                 major_caps_b = [
                     0.25 * st_cur[nm] / float(nu_cur[i])
                     for i, nm in enumerate(liquid_model.component_names)
@@ -2554,15 +2667,6 @@ def simulate_flux_evaporation_and_cooling(
                 ]
                 if major_caps_b:
                     d_dn = min(d_dn, min(major_caps_b))
-                else:
-                    all_caps_b = [
-                        0.90 * st_cur[nm] / float(nu_cur[i])
-                        for i, nm in enumerate(liquid_model.component_names)
-                        if st_cur[nm] > 0.0 and float(nu_cur[i]) > 1.0e-12
-                    ]
-                    if not all_caps_b:
-                        break
-                    d_dn = min(d_dn, min(all_caps_b))
                 if d_dn <= 1.0e-15:
                     break
 
@@ -2578,6 +2682,18 @@ def simulate_flux_evaporation_and_cooling(
                 _, nu_mid, y_mid = _eval_dg_and_nu(st_half, tk)
                 if y_mid is None:
                     nu_mid, y_mid = nu_cur, y_cur_b
+                # Re-enforce non-negativity against midpoint stoichiometry nu_mid
+                hard_caps_mid = [
+                    st_cur[nm] / float(nu_mid[i])
+                    for i, nm in enumerate(liquid_model.component_names)
+                    if float(nu_mid[i]) > 1.0e-12
+                ]
+                if not hard_caps_mid:
+                    break
+                max_feasible_mid = min(hard_caps_mid)
+                if max_feasible_mid <= 1.0e-15 * max(1.0, tot_state):
+                    break
+                d_dn = min(d_dn, 0.999999 * max_feasible_mid)
                 st_next = _st_sub(st_cur, d_dn, nu_mid)
                 dg_next, _, y_next = _eval_dg_and_nu(st_next, tk)
                 if math.isfinite(dg_next) and dg_next >= 0.0:

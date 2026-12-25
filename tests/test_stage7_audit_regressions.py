@@ -61,16 +61,22 @@ class TestStage7AuditRegressions(unittest.TestCase):
         self.assertTrue(within(float(np.max(np.abs(r_vac.internal_energy_per_site_meV - r_open.internal_energy_per_site_meV))), 1.0e-11))
         self.assertTrue(within(float(np.max(np.abs(r_vac.chi_iso_emu_per_mol - r_open.chi_iso_emu_per_mol))), 1.0e-11))
 
-        # definition: U(1) anisotropic XXZ does not compute chi_xx/chi_yy -> must return NaN, not 0.0
+        # definition: U(1)-sector anisotropic XXZ does not compute chi_xx/chi_yy -> must return NaN (not 0.0);
+        # pure-Python full-space fallback computes the full 3x3 Kubo tensor (finite, positive chi_xx).
         sp_xxz = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=1.0, Jz=1.5)
         r_u1 = eq.run_tpq_thermodynamics(sp_xxz, [10.0], ensemble="ctpq", use_u1_sectors=True, exact_sector_cutoff=256, n_samples=2, seed=7)
-        self.assertTrue(math.isnan(float(r_u1.chi_kubo_tensor_emu_per_mol[0, 0, 0])))
-        self.assertTrue(math.isfinite(float(r_u1.chi_kubo_tensor_emu_per_mol[0, 2, 2])))
+        chi_xx = float(r_u1.chi_kubo_tensor_emu_per_mol[0, 0, 0])
+        chi_zz = float(r_u1.chi_kubo_tensor_emu_per_mol[0, 2, 2])
+        if "cpp" in str(r_u1.backend_used).lower() or "u1" in str(r_u1.backend_used).lower():
+            self.assertTrue(math.isnan(chi_xx))
+        else:
+            self.assertTrue(math.isfinite(chi_xx) and chi_xx > 0.0)
+        self.assertTrue(math.isfinite(chi_zz) and chi_zz > 0.0)
 
     def test_wp23_moriya_open_chain_positivity(self) -> None:
-        # definition: open 5-site AFM chain 1/T1 must match local site-averaged spectral density (no per-q clipping bias)
+        # definition: open 5-site AFM chain 1/T1 must match local site-averaged spectral density (no per-q aliasing)
         sp_ch5 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=5, boundary="open", J=1.0)
-        res = td.run_finite_t_spin_dynamics(
+        res_all = td.run_finite_t_spin_dynamics(
             sp_ch5,
             [4.0],
             omegas_meV=np.linspace(-3.0, 3.0, 61),
@@ -78,8 +84,22 @@ class TestStage7AuditRegressions(unittest.TestCase):
             nmr_isotope="63Cu",
             exact_dim_threshold=256,
         )
-        self.assertIsNotNone(res.nmr_inv_t1_s_inv)
-        self.assertGreater(float(res.nmr_inv_t1_s_inv[0]), 0.0)
+        res_q0 = td.run_finite_t_spin_dynamics(
+            sp_ch5,
+            [4.0],
+            q_vectors=np.array([[0.0]]),
+            omegas_meV=np.linspace(-3.0, 3.0, 61),
+            observable="magnetic_moment",
+            nmr_isotope="63Cu",
+            exact_dim_threshold=256,
+        )
+        self.assertIsNotNone(res_all.nmr_inv_t1_s_inv)
+        self.assertIsNotNone(res_q0.nmr_inv_t1_s_inv)
+        t1_all = float(res_all.nmr_inv_t1_s_inv[0])
+        t1_q0 = float(res_q0.nmr_inv_t1_s_inv[0])
+        self.assertGreater(t1_all, 0.0)
+        # On-site 1/T1 is independent of the requested q_vectors mesh when hyperfine_bonds is None
+        self.assertTrue(within(abs(t1_all - t1_q0) / t1_all, 1.0e-10))
 
     def test_wp24_classical_tj_refusal_and_lswt_ring_dispersion(self) -> None:
         # definition: fermionic t-J spec must be refused by classical spin solver

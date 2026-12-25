@@ -261,7 +261,7 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
                 {
                     "stage": "observe",
                     "temperatures_K": [4.0, 30.0],
-                    "thermo_chi_max": 12,
+                    "thermo_chi_max": 20,
                     "fields_T": [0.0, 3.0],
                     "field_temperature_K": 4.0,
                     "nmr": {"isotope": "19F", "hyperfine_T_per_muB": 0.8},
@@ -275,8 +275,8 @@ class TestMETTSAnd2DFiniteTemperature(unittest.TestCase):
                     "stage": "observe",
                     "thermo_method": "metts",
                     "temperatures_K": [4.0, 30.0],
-                    "thermo_chi_max": 10,
-                    "metts_n_samples": 10,
+                    "thermo_chi_max": 12,
+                    "metts_n_samples": 20,
                     "metts_n_warmup": 3,
                     "nmr": {"isotope": "19F", "hyperfine_T_per_muB": 0.8},
                 }

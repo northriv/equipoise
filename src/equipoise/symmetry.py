@@ -1680,6 +1680,8 @@ def _discover_symmetries_impl(
         if vac_set_pos and pos_full.shape[0] > n_sites:
             pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
         pos = pos_full.reshape(n_sites, -1)
+    elif vac_set_pos and pos.shape[0] > n_sites:
+        pos = np.asarray([pos[i] for i in range(pos.shape[0]) if i not in vac_set_pos], dtype=np.float64)
 
     pauli_z2_gens = _discover_termwise_pauli_z2_symmetries(h_tab, pos, e_scale, tol, max_generators=16)
 
@@ -2685,6 +2687,9 @@ def build_irrep_decomposition(
             fallback_notes.append(f"Using ambient representation for {disc.hilbert_kind}; use SectorDecomposition for canonical fermion Green's functions.")
 
         pos_o, _, _ = _extract_lattice_geometry(sp, disc.num_sites)
+        vac_set_o = set(int(v) for v in (sp.vacancy_sites or ()))
+        if vac_set_o and pos_o.shape[0] > disc.num_sites:
+            pos_o = np.asarray([pos_o[i] for i in range(pos_o.shape[0]) if i not in vac_set_o], dtype=np.float64)
         b_dims = [b.dim for b in blocks_other]
         max_b = max(b_dims) if b_dims else disc.total_hilbert_dim
         w_sum = sum(b.degeneracy * b.dim for b in blocks_other)
@@ -2760,6 +2765,8 @@ def build_irrep_decomposition(
         if vac_set_pos and pos_full.shape[0] > n_sites:
             pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
         pos = pos_full.reshape(n_sites, -1)
+    elif vac_set_pos and pos.shape[0] > n_sites:
+        pos = np.asarray([pos[i] for i in range(pos.shape[0]) if i not in vac_set_pos], dtype=np.float64)
 
     base_aligned_dict = _transform_pauli_table_by_perm_and_so3(
         h_tab, site_perm=None, r_so3=None, mode="active_conjugation", weight_scale=e_scale
@@ -3895,7 +3902,10 @@ class SymmetryReducedSolver:
             for b_i in range(len(dyn_dec.blocks))
         ]
 
-        gw_ten_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128)
+        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+        need_local_t1 = bool(has_nmr_req and hyperfine_bonds is None)
+        n_q_eff = n_q + (n_s if need_local_t1 else 0)
+        gw_ten_all = np.zeros((n_t, 3, 3, n_q_eff, n_steps + 1), dtype=np.complex128)
         evaluated_block_pairs = 0
         total_possible_pairs = n_q * len(dyn_dec.blocks) * len(dyn_dec.blocks)
 
@@ -3949,7 +3959,7 @@ class SymmetryReducedSolver:
                         km_partner[iq, kid] = k_to_id.get(k_m_tup, -2)
 
             stm_check_stopped()
-            gw_ten_qt, eval_pairs_i64 = cpp_mod.compute_symmetry_dynamical_gt_cpp(
+            gw_ten_qt_cpp, eval_pairs_i64 = cpp_mod.compute_symmetry_dynamical_gt_cpp(
                 mode_id=mode_id,
                 num_sites=n_s,
                 n_t=n_t,
@@ -3970,6 +3980,32 @@ class SymmetryReducedSolver:
                 ph_pos=ph_pos_mat,
                 g_al=np.ascontiguousarray(g_al, dtype=np.float64),
             )
+            gw_ten_all[:, :, :, :n_q, :] = gw_ten_qt_cpp
+            if need_local_t1:
+                ph_loc = np.eye(n_s, dtype=np.complex128)
+                km_loc = np.full((n_s, n_k_sec), -1, dtype=np.int32)
+                gw_loc_cpp, _ = cpp_mod.compute_symmetry_dynamical_gt_cpp(
+                    mode_id=mode_id,
+                    num_sites=n_s,
+                    n_t=n_t,
+                    n_q=n_s,
+                    n_steps=n_steps,
+                    dt_meV_inv=float(dt_meV_inv),
+                    n_k_sectors=n_k_sec,
+                    ambient_states=amb_states_list,
+                    nd_to_amb=nd_to_amb,
+                    block_evals=b_evals,
+                    block_veig=v_eig_in_amb,
+                    block_p_by_temp=b_pt,
+                    block_amb_id=b_amb_id,
+                    block_two_s=b_two_s,
+                    block_nd=b_nd,
+                    block_k_id=b_k_id,
+                    km_partner=km_loc,
+                    ph_pos=ph_loc,
+                    g_al=np.ascontiguousarray(g_al, dtype=np.float64),
+                )
+                gw_ten_all[:, :, :, n_q:, :] = gw_loc_cpp
             evaluated_block_pairs = int(eval_pairs_i64)
             used_cpp_dyn = True
 
@@ -4089,7 +4125,7 @@ class SymmetryReducedSolver:
                                             czz_t[ti] += np.einsum("nm,tnm->t", w_nm, osc)
 
                 # Under SU(2), C^{(mu)}_{ab}(q, t; T) = (g_al @ g_al^T)_{ab} * C_{zz}^{(S)}(q, t; T)!
-                gw_ten_qt[:, :, :, iq, :] = ggt[None, :, :, None] * czz_t[:, None, None, :]
+                gw_ten_all[:, :, :, iq, :] = ggt[None, :, :, None] * czz_t[:, None, None, :]
 
         elif (
             not used_cpp_dyn
@@ -4217,7 +4253,7 @@ class SymmetryReducedSolver:
                 c_sp[:, 2, 2, :] = czz_t
                 c_sp[:, 0, 1, :] = c_xy
                 c_sp[:, 1, 0, :] = -c_xy
-                gw_ten_qt[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
+                gw_ten_all[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
 
         elif not used_cpp_dyn:
             # ---- General Anisotropic / SOC Spin-1/2 Path with Momentum + Z2 Parity Selection Rules ----
@@ -4306,8 +4342,10 @@ class SymmetryReducedSolver:
                                     cross = p_by_temp[ti][b_n][None, None, :, None] * (st_3[:, None, :, :] * np.conj(st_3[None, :, :, :]))
                                     c_sp[ti] += np.einsum("abnm,tnm->abt", cross, osc)
 
-                gw_ten_qt[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
+                gw_ten_all[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
 
+        gw_ten_qt = gw_ten_all[:, :, :, :n_q, :]
+        gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q:, :], axis=3) if (need_local_t1 and used_cpp_dyn) else None
         # Convert real-time greater correlation tensor C_{ab}(q, t; T) into S_{ab}(q, w; T), chi''_{ab}, and Moriya 1/T1!
         gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax, :, :] for ax in comp_idxs], axis=1)
         gw_loc_sel = np.mean(gw_qt_sel, axis=2)  # (1 / N_q) sum_q C(q, t)
@@ -4336,7 +4374,6 @@ class SymmetryReducedSolver:
         )
 
         w3_full = np.stack([gw_ten_qt[:, a, a, :, :] for a in (0, 1, 2)], axis=1)
-        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
         nmr_iso_out: str | None = None
         nmr_ff: np.ndarray | None = None
         nmr_t1: np.ndarray | None = None
@@ -4351,6 +4388,7 @@ class SymmetryReducedSolver:
                 components=("x", "y", "z"),
                 wightman_qt_3=w3_full,
                 wightman_tensor_qt_33=gw_ten_qt,
+                wightman_loc_tensor_33=gw_loc_ten,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
                 eta_meV=eta_val,

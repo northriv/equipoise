@@ -2186,6 +2186,13 @@ def fit_landau_soft_mode_pressure(
             dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_eff * (q_eq ** 4)
             is_hs = False
         else:
+            if b_val < 0.0:
+                q_max_p = max(q for q, _ in nonzero_probes) if nonzero_probes else 0.0
+                warnings_list.append(
+                    f"Fitted quartic coefficient B = {b_val:.3f} < 0 meV/atom at P={p} GPa makes the "
+                    f"quartic Landau expansion unbounded below outside [0, Q_max={q_max_p:.3g}]; "
+                    "a first-order transition may occur at larger amplitude Q (probe larger Q or include C Q^6)."
+                )
             q_eq = 0.0
             dh_min = 0.0
             is_hs = True

@@ -624,6 +624,7 @@ class SpinModelSpec:
     metadata: Dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self.metadata = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
         fam_key = str(self.family).strip().lower().replace("-", "_")
         if fam_key not in MODEL_ALIASES:
             raise ValueError(f"Unknown model family {self.family!r}. Supported: {sorted(set(MODEL_ALIASES.values()))}")
@@ -974,7 +975,9 @@ class SpinModelSpec:
         return int(self.l1), int(self.l2), nl
 
     def to_tj_model(self) -> TJLatticeModel:
-        bx, _, bz = self.resolved_b_cubic()
+        bx, by, bz = self.resolved_b_cubic()
+        # t-J is U(1)_z spin-rotation invariant; rotating (Bx, By, Bz) around z maps By into Bx_eff = hypot(Bx, By).
+        bx_eff = math.hypot(bx, by)
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         exp = set(meta.get("explicit_keys", []))
         has_exp = "explicit_keys" in meta
@@ -983,10 +986,13 @@ class SpinModelSpec:
         alpha_v = float(meta.get("alpha_nn", self.alpha_nn))
         u_par = meta.get("U_parent", self.U_parent)
         u_par_f = None if u_par is None else float(u_par)
-        nh_arg = meta.get("n_holes", self.n_holes)
+        nh_arg = self.n_holes if self.n_holes is not None else meta.get("n_holes")
         nh_i = None if nh_arg is None else int(nh_arg)
 
         init_exp = getattr(self, "_init_explicit_keys", frozenset())
+        # When explicit_keys is recorded in metadata (e.g. from_dict / with_param / to_spec / dataclasses.replace),
+        # trust metadata['explicit_keys'] rather than __init__ kwargs (which receive all default fields).
+        eff_exp = exp if has_exp else init_exp
         custom_tj = bool(meta.get("custom_tj_mode", False)) or self.custom_hoppings is not None or self.custom_bonds is not None
         if custom_tj:
             hops_t: List[Tuple[int, int, float]] = []
@@ -1028,8 +1034,9 @@ class SpinModelSpec:
                 three_site_scale=scale3,
                 alpha_nn=alpha_v,
                 site_potentials=meta.get("onsite_potentials"),
+                mu=self.mu,
                 hz=bz,
-                hx=bx,
+                hx=bx_eff,
                 n_up=self.n_up,
                 n_down=self.n_down,
                 n_elec=self.n_elec,
@@ -1039,7 +1046,7 @@ class SpinModelSpec:
             )
 
         lx, ly, nl = self.resolved_tj_dims()
-        if "J" in exp or "J" in init_exp or abs(self.J) > 1.0e-15 or bool(meta.get("allow_zero_J", False)):
+        if "J" in eff_exp or abs(self.J) > 1.0e-15 or bool(meta.get("allow_zero_J", False)):
             j_val = float(self.J)
         elif has_exp and "U" in exp and self.U > 0.0:
             j_val = 4.0 * (float(self.t) ** 2) / float(self.U)
@@ -1055,17 +1062,17 @@ class SpinModelSpec:
         else:
             tp_val = (
                 float(self.t_perp)
-                if (self.t_perp is not None and ("t_perp" in exp or "t_perp" in init_exp or bool(meta.get("explicit_t_perp", False)) or abs(float(self.t_perp)) > 1.0e-15))
+                if (self.t_perp is not None and ("t_perp" in eff_exp or bool(meta.get("explicit_t_perp", False)) or abs(float(self.t_perp)) > 1.0e-15))
                 else (0.0 if bool(meta.get("explicit_t_perp", False)) else None)
             )
             jp_perp_val = (
                 float(self.J_perp)
-                if ("J_perp" in exp or "J_perp" in init_exp or bool(meta.get("explicit_J_perp", False)) or abs(float(self.J_perp)) > 1.0e-15)
+                if ("J_perp" in eff_exp or bool(meta.get("explicit_J_perp", False)) or abs(float(self.J_perp)) > 1.0e-15)
                 else None
             )
             vp_val = (
                 float(self.V_perp)
-                if ("V_perp" in exp or "V_perp" in init_exp or bool(meta.get("explicit_V_perp", False)) or abs(float(self.V_perp)) > 1.0e-15)
+                if ("V_perp" in eff_exp or bool(meta.get("explicit_V_perp", False)) or abs(float(self.V_perp)) > 1.0e-15)
                 else None
             )
         bcy = self.bc_y
@@ -1091,10 +1098,11 @@ class SpinModelSpec:
             three_site_scale=scale3,
             delta_eps_inner=self.delta_eps_inner,
             layer_potentials=self.layer_potentials,
+            layer_fields=meta.get("layer_fields"),
             site_potentials=meta.get("onsite_potentials"),
             mu=self.mu,
             hz=bz,
-            hx=bx,
+            hx=bx_eff,
             n_up=self.n_up,
             n_down=self.n_down,
             n_elec=self.n_elec,
@@ -1356,6 +1364,8 @@ class SpinModelSpec:
         return (bx, by, bz)
 
     def resolved_g_tensor(self) -> np.ndarray:
+        if isinstance(self.metadata, Mapping) and self.metadata.get("g_tensor_override") is not None:
+            return np.asarray(self.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
         if abs(self.g_ab - 1.0) < 1e-15 and abs(self.g_c - 1.0) < 1e-15:
             return np.eye(3, dtype=np.float64)
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
@@ -2031,15 +2041,12 @@ class SpinModelSpec:
                 kw["B_cubic"] = (bx_v, 0.0, bz_v)
         if "boundary" in data and data["boundary"] is not None:
             b = str(data["boundary"]).strip().lower()
-            if b == "torus":
+            if b in ("torus", "periodic", "ring", "pbc"):
                 kw["bc_x"], kw["bc_y"] = "periodic", "periodic"
             elif b == "cylinder":
                 kw["bc_x"], kw["bc_y"] = "open", "periodic"
-            elif b == "open":
+            elif b in ("open", "obc"):
                 kw["bc_x"], kw["bc_y"] = "open", "open"
-            elif b in ("periodic", "ring", "pbc"):
-                kw["bc_x"] = "periodic"
-                kw.setdefault("bc_y", "open")
             else:
                 raise ValueError(
                     f"Unknown boundary={data['boundary']!r}; expected one of "
@@ -2107,6 +2114,13 @@ class SpinModelSpec:
                 d["metadata"] = meta
         elif p in ("n_elec", "n_up", "n_down", "n_holes", "sz_target", "two_sz", "n_bosons", "n_max"):
             d[p] = int(round(value))
+            if p == "n_holes":
+                d["n_up"] = None
+                d["n_down"] = None
+                d["n_elec"] = None
+                meta_h = dict(d.get("metadata") or {})
+                meta_h.pop("n_holes", None)
+                d["metadata"] = meta_h
             if p == "n_elec" and self.is_kondo_lattice and "two_sz" not in set((d.get("metadata") or {}).get("explicit_keys", [])):
                 d["two_sz"] = None
         elif p in ("Bx", "By", "Bz", "hx", "hz"):
@@ -2307,6 +2321,42 @@ def check_time_reversal_invariance(h_tab: PauliSumTable, tol: float = 1e-14) -> 
     return odd_norm <= tol, odd_norm
 
 
+def _compact_pauli_table_vacancies(
+    h_tab: PauliSumTable,
+    plaquettes: Sequence[Sequence[Tuple[int, str]]],
+    vacancy_sites: Sequence[int],
+) -> Tuple[PauliSumTable, List[List[Tuple[int, str]]], List[int]]:
+    """Removes all Pauli terms and plaquettes touching `vacancy_sites` and compacts remaining qubits to 0..P_act-1."""
+    p_full = int(h_tab.num_qubits)
+    vac_set = {int(v) for v in vacancy_sites if 0 <= int(v) < p_full}
+    act_sites = [i for i in range(p_full) if i not in vac_set]
+    if not vac_set:
+        return h_tab, [list(pl) for pl in plaquettes], act_sites
+    p_act = len(act_sites)
+    if p_act < 1:
+        raise ValueError(f"All {p_full} sites were removed by vacancy_sites={sorted(vac_set)}")
+    vac_idx = sorted(vac_set)
+    if h_tab.num_terms > 0:
+        touches_vac = np.any((h_tab.x_bits[:, vac_idx] != 0) | (h_tab.z_bits[:, vac_idx] != 0), axis=1)
+        keep = ~touches_vac
+        h_comp = PauliSumTable(
+            num_qubits=p_act,
+            x_bits=np.ascontiguousarray(h_tab.x_bits[keep][:, act_sites]),
+            z_bits=np.ascontiguousarray(h_tab.z_bits[keep][:, act_sites]),
+            signs=np.ascontiguousarray(h_tab.signs[keep]),
+            weights=np.ascontiguousarray(h_tab.weights[keep]),
+        )
+    else:
+        h_comp = PauliSumTable.from_terms(p_act, [])
+    s_map = {orig: idx for idx, orig in enumerate(act_sites)}
+    plaqs_comp: List[List[Tuple[int, str]]] = []
+    for pl in plaquettes:
+        if any(int(q) in vac_set for q, _ in pl):
+            continue
+        plaqs_comp.append([(s_map[int(q)], ch) for q, ch in pl])
+    return h_comp, plaqs_comp, act_sites
+
+
 def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSumTable, Any]:
     """
     Constructs `(hamiltonian_pauli_table, conserved_plaquette_table, native_model)` for `spec`.
@@ -2337,12 +2387,18 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
             bc_x=spec.bc_x,
             bc_y=spec.bc_y,
         )
+        if spec.vacancy_sites:
+            h_c, pl_c, _ = _compact_pauli_table_vacancies(
+                model.hamiltonian_pauli_table(), model.plaquettes, spec.vacancy_sites
+            )
+            p_c = PauliSumTable.from_terms(h_c.num_qubits, [(1.0, ops) for ops in pl_c])
+            return h_c, p_c, GenericPauliSpinModel(h_c.num_qubits, h_c, pl_c, l1=spec.l1, l2=spec.l2)
         return model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model
 
     if fam == "kitaev_honeycomb":
         kx, ky, kz = spec.resolved_kitaev_couplings()
         isotropic_k = abs(kx - ky) < 1e-14 and abs(ky - kz) < 1e-14
-        if isotropic_k and abs(spec.kappa) < 1e-15:
+        if isotropic_k and abs(spec.kappa) < 1e-15 and not spec.vacancy_sites:
             model = JKGammaJ3Honeycomb(
                 spec.l1,
                 spec.l2,
@@ -2358,7 +2414,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
             )
             return model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model
 
-        # Anisotropic Kx, Ky, Kz or 3-spin kappa term on honeycomb lattice
+        # Anisotropic Kx, Ky, Kz, 3-spin kappa term, or vacancies on honeycomb lattice
         base = JKGammaJ3Honeycomb(
             spec.l1,
             spec.l2,
@@ -2393,6 +2449,11 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
                 if abs(eff_b[ax_i]) > 1e-15:
                     terms.append((-0.5 * float(eff_b[ax_i]), [(q, ch)]))
         h_tab = deduplicate_pauli_terms(base.P, terms)
+        if spec.vacancy_sites:
+            h_tab, pl_c, _ = _compact_pauli_table_vacancies(h_tab, base.plaquettes, spec.vacancy_sites)
+            p_tab = PauliSumTable.from_terms(h_tab.num_qubits, [(1.0, ops) for ops in pl_c])
+            gen = GenericPauliSpinModel(h_tab.num_qubits, h_tab, pl_c, l1=spec.l1, l2=spec.l2)
+            return h_tab, p_tab, gen
         p_tab = base.plaquette_pauli_table()
         gen = GenericPauliSpinModel(base.P, h_tab, base.plaquettes, l1=spec.l1, l2=spec.l2)
         return h_tab, p_tab, gen
@@ -3404,28 +3465,39 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 )
 
     # Algebraic solver eligibility predicates
+    _kx_el, _ky_el, _kz_el = spec.resolved_kitaev_couplings()
+    _k_scale_el = max(1.0, abs(_kx_el), abs(_ky_el), abs(_kz_el))
+    _k_tol_el = 1e-12 * _k_scale_el
     pure_kitaev_bilinear = (
         spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d")
         and flux_conserved
-        and abs(spec.J) <= 1e-14
-        and abs(spec.Gamma) <= 1e-14
-        and abs(spec.J3) <= 1e-14
-        and b_norm <= 1e-14
+        and not spec.vacancy_sites
+        and abs(spec.J) <= _k_tol_el
+        and abs(spec.Gamma) <= _k_tol_el
+        and abs(spec.J3) <= _k_tol_el
+        and b_norm <= _k_tol_el
+    )
+    _toric_zero_field = (
+        spec.family == "toric_code_2d"
+        and abs(spec.hx_toric) <= 1e-15
+        and abs(spec.hz_toric) <= 1e-15
+        and b_norm <= 1e-15
+        and not spec.vacancy_sites
     )
     stabilizer_eligible = bool(
         all_comm
         and (
-            (spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15)
+            _toric_zero_field
             or (b_norm <= 1e-15 and h_tab.num_terms <= 2 * p)
         )
     )
 
     solvers: Dict[str, Dict[str, Any]] = {
         "stabilizer": {
-            "eligible": bool(spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15),
+            "eligible": bool(_toric_zero_field),
             "reason": (
                 "All star A_v and plaquette B_p operators pairwise commute ([P_m, P_n] = 0); polynomial O(P^3) / O(P alpha(P)) exact stabilizer simulation applies."
-                if (spec.family == "toric_code_2d" and abs(spec.hx_toric) <= 1e-15 and abs(spec.hz_toric) <= 1e-15)
+                if _toric_zero_field
                 else f"Inapplicable: Hamiltonian has {anti_pairs} anticommuting Pauli term pairs (non-stabilizer eigenstates)."
             ),
         },
@@ -4506,7 +4578,12 @@ def _run_experiment_impl(
                     "numerical_eigenstate_residual_norm"
                 )
         elif isinstance(native, JKGammaJ3Honeycomb):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
+            _k_scale_jk = max(1.0, abs(native.Kx), abs(native.Ky), abs(native.Kz))
+            _iso_k_jk = (
+                abs(native.Kx - native.Ky) <= 1e-12 * _k_scale_jk
+                and abs(native.Ky - native.Kz) <= 1e-12 * _k_scale_jk
+            )
+            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp") and _iso_k_jk:
                 backend_used = "cpp20_eigen_lanczos"
                 t0 = time.perf_counter()
                 eng = _cpp.JKGammaJ3CampsCpp(
@@ -4857,7 +4934,12 @@ def _run_experiment_impl(
                     )
                 )
         elif isinstance(native, JKGammaJ3Honeycomb):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp"):
+            _k_scale_jk = max(1.0, abs(native.Kx), abs(native.Ky), abs(native.Kz))
+            _iso_k_jk = (
+                abs(native.Kx - native.Ky) <= 1e-12 * _k_scale_jk
+                and abs(native.Ky - native.Kz) <= 1e-12 * _k_scale_jk
+            )
+            if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaJ3CampsCpp") and _iso_k_jk:
                 backend_used = "cpp20_eigen_camps"
                 t0 = time.perf_counter()
                 eng = _cpp.JKGammaJ3CampsCpp(
@@ -4887,7 +4969,24 @@ def _run_experiment_impl(
                         compute_variance=True, compute_gap=compute_gap, compute_magic=compute_magic,
                     )
                     raw = r_flx if float(r_flx["energy"]) <= float(r_id["energy"]) else r_id
-                    raw["dual_frame_selected"] = "C_flux" if float(r_flx["energy"]) <= float(r_id["energy"]) else "I"
+                    other = r_id if raw is r_flx else r_flx
+                    raw["dual_frame_selected"] = "C_flux" if raw is r_flx else "I"
+                    if compute_gap and raw.get("first_excited_energy") is not None and other.get("first_excited_energy") is not None:
+                        e0_r = float(raw["energy"])
+                        e0_o = float(other["energy"])
+                        e1_r = float(raw["first_excited_energy"])
+                        e1_o = float(other["first_excited_energy"])
+                        e_sc = max(1.0, abs(e0_r))
+                        if abs(e0_o - e0_r) <= 1e-4 * e_sc and e1_o < e1_r:
+                            raw["first_excited_energy"] = e1_o
+                            raw["gap"] = (e1_o - e0_r) if (e1_o - e0_r) < -1e-7 * e_sc else max(0.0, e1_o - e0_r)
+                if compute_gap and raw.get("gap") is not None:
+                    raw["gap_is_upper_bound"] = True
+                    e0_v = float(raw["energy"])
+                    e1_v = raw.get("first_excited_energy")
+                    if e1_v is not None and math.isfinite(float(e1_v)) and float(e1_v) < e0_v - 1e-7 * max(1.0, abs(e0_v)):
+                        raw["gap"] = float(e1_v) - e0_v
+                        raw["ground_state_missed"] = True
                 raw["elapsed_s"] = time.perf_counter() - t0
                 obs = _clean_json_scalars(raw)
             else:
@@ -4919,18 +5018,28 @@ def _run_experiment_impl(
                 cross_checks["abs_diff_vs_free_majorana_per_spin"] = abs(float(obs["energy_per_spin"]) - e_maj / p)
         else:
             t0 = time.perf_counter()
-            gen_mod = native if isinstance(native, GenericPauliSpinModel) else GenericPauliSpinModel(p, h_tab, (), l1=p, l2=1)
+            h_work = h_tab
+            plaqs_work = list(native.plaquettes) if isinstance(native, GenericPauliSpinModel) else []
+            # Compact active spins if vacancy_sites are present and h_work has not already been compacted.
+            if spec.vacancy_sites and h_work.num_qubits == p:
+                h_work, plaqs_work, _ = _compact_pauli_table_vacancies(h_work, plaqs_work, spec.vacancy_sites)
+            p_eff = int(h_work.num_qubits)
+            gen_mod = (
+                native
+                if (isinstance(native, GenericPauliSpinModel) and native.P == p_eff)
+                else GenericPauliSpinModel(p_eff, h_work, plaqs_work, l1=p_eff, l2=1)
+            )
             use_flx = (chosen == "camps") and (len(gen_mod.plaquettes) > 0)
-            if use_cpp and HAS_CPP and hasattr(_cpp, "GenericSpinGraphCampsCpp") and p <= 256:
+            if use_cpp and HAS_CPP and hasattr(_cpp, "GenericSpinGraphCampsCpp") and p_eff <= 256:
                 cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_id" else 2)
                 backend_used = "cpp20_eigen_spin_graph_dmrg" if cpp_mode == 0 else "cpp20_eigen_20coset_spin_graph_camps"
                 p_tab_cpp = gen_mod.plaquette_pauli_table() if len(gen_mod.plaquettes) > 0 else None
                 eng_g = _cpp.GenericSpinGraphCampsCpp(
-                    p,
-                    h_tab.x_bits,
-                    h_tab.z_bits,
-                    h_tab.signs,
-                    h_tab.weights,
+                    p_eff,
+                    h_work.x_bits,
+                    h_work.z_bits,
+                    h_work.signs,
+                    h_work.weights,
                     0.0,
                     None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.x_bits,
                     None if (p_tab_cpp is None or p_tab_cpp.num_terms == 0) else p_tab_cpp.z_bits,
@@ -4964,22 +5073,22 @@ def _run_experiment_impl(
                         best_r = rr
                         best_s = slv
                 assert best_s is not None and best_r is not None
-                c0_sq, h2_tab = build_pauli_table_squared(h_tab)
+                c0_sq, h2_tab = build_pauli_table_squared(h_work)
                 h2_exp = c0_sq + float(np.sum(best_s.measure_pauli_table(h2_tab)))
                 e0 = float(best_r["energy"])
                 var_v = max(0.0, h2_exp - e0 * e0)
                 m2_v = (
-                    stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), p)
-                    if (compute_magic and p <= 10)
+                    stabilizer_renyi_entropy_exact_statevector(best_s.to_statevector(), p_eff)
+                    if (compute_magic and p_eff <= 10)
                     else (stabilizer_renyi_entropy_mps_markov(best_s.tensors, seed=seed + 3333) if compute_magic else float("nan"))
                 )
                 # Evaluate single-site spin expectations <S_q^alpha> = 0.5 * <sigma_q^alpha>
-                single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(p) for ax_c in ("x", "y", "z")]
-                single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(p, single_terms)).reshape(p, 3)
+                single_terms = [(0.5, [(q_i, ax_c)]) for q_i in range(p_eff) for ax_c in ("x", "y", "z")]
+                single_vals = best_s.measure_pauli_table(PauliSumTable.from_terms(p_eff, single_terms)).reshape(p_eff, 3)
                 obs = _clean_json_scalars(
                     {
                         "energy": e0,
-                        "energy_per_spin": e0 / p,
+                        "energy_per_spin": e0 / p_eff,
                         "energy_variance": var_v,
                         "mx": float(np.mean(single_vals[:, 0])),
                         "my": float(np.mean(single_vals[:, 1])),
@@ -5505,17 +5614,6 @@ def _classify_variational_eigenstate_quality(
                     f"S(S+1)={s2_quant:.3f}; increase chi_max / n_sweeps)"
                 )
 
-    # Guard Shastry-Sutherland metastable dimer-singlet trapping above J'/J > 0.66:
-    # The exact dimer-singlet product state has sigma_H^2 == 0 identically even when it is an
-    # excited state above the plaquette/Neel ground state (J'/J > 0.675).
-    e_ps = observables.get("energy_per_spin")
-    if spec.family == "shastry_sutherland_2d" and e_ps is not None:
-        j_dim = float(spec.J if spec.J is not None else 1.0)
-        j_int = float(spec.J_prime if spec.J_prime is not None else 0.5)
-        if abs(j_dim) > 1.0e-12 and abs(j_int) > 0.66 * abs(j_dim):
-            if abs(float(e_ps) + 0.375 * j_dim) <= 1.0e-4 * abs(j_dim):
-                return "metastable_dimer_singlet_eigenstate (trapped on dimer-singlet branch for J'/J > 0.66)"
-
     # Scale-invariant relative variance: sigma_H^2 / E_scale^2, strictly homogeneous of degree 0
     # under multiplying all couplings by any positive constant.
     energy_val = observables.get("energy")
@@ -5529,6 +5627,31 @@ def _classify_variational_eigenstate_quality(
     else:
         h_scale_sq = e_ref * e_ref
     rel_var = float(var_v) / max(1.0e-30, h_scale_sq)
+    # Guard against exact excited eigenstates (e.g., product/dimer-singlet states with sigma_H^2 == 0)
+    # that are NOT the global ground state, without relying on hardcoded family/coupling heuristics.
+    if (
+        rel_var < 1.0e-7
+        and energy_val is not None
+        and chosen_solver in ("mps", "camps", "camps_id", "camps_u1")
+        and (spec.is_frustrated_2d_spin or spec.is_custom_spin_lattice)
+    ):
+        try:
+            fm2_chk = spec.to_frustrated_2d_model()
+            if fm2_chk.u1_sz_conserved and fm2_chk.P <= 18:
+                ed_chk = fm2_chk.exact_ground_ed_across_sectors(compute_gap=False, seed=42)
+                e_exact = float(ed_chk["energy"])
+                if float(energy_val) > e_exact + 1.0e-4 * max(1.0, abs(e_exact)):
+                    return (
+                        f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
+                        f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; trapped on excited eigenstate branch)"
+                    )
+            elif fm2_chk.P > 18:
+                return (
+                    f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                    f"verify against higher chi_max / alternative seeds to rule out trapped eigenstate branches)"
+                )
+        except Exception:
+            pass
     if rel_var < 1.0e-4:
         return f"high (sigma_H^2 / E^2 = {rel_var:.2e} < 1e-4)"
     return f"moderate (sigma_H^2 / E^2 = {rel_var:.2e}; increase chi_max / n_sweeps for tighter convergence)"
@@ -5659,6 +5782,14 @@ def _scan_parameter_impl(
             if param_name in ("D", "D_aniso")
             else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
         )
+        # Convert Tesla field scan values to meV via g * mu_B matching to_spin1_model().
+        if param_name in ("Bx", "hx"):
+            g_field_scale = float(base_spec.mu_b) * float(base_spec.g_ab)
+        elif param_name in ("Bz", "hz"):
+            g_field_scale = float(base_spec.mu_b) * float(base_spec.g_c)
+        else:
+            g_field_scale = 1.0
+        cpp_vals = np.asarray(vals, dtype=np.float64) * g_field_scale
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s == "mps":
@@ -5666,7 +5797,7 @@ def _scan_parameter_impl(
                     n_sites=s1_base.n_sites,
                     periodic=s1_base.periodic,
                     param_name=cpp_p_name,
-                    values=np.asarray(vals, dtype=np.float64),
+                    values=cpp_vals,
                     base_J=s1_base.J,
                     base_beta_bq=s1_base.beta_bq,
                     base_D=s1_base.D,

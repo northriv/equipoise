@@ -472,6 +472,7 @@ def single_ion_cef_lehmann_response(
     pref_gauss = math.sqrt(2.0 * math.pi) / eta
 
     exact_m0 = np.zeros((n_t, 3), dtype=np.float64)
+    sqw_neg_comp = np.zeros_like(sqw_comp)
     kms_num = 0.0
     kms_den = 0.0
 
@@ -523,13 +524,14 @@ def single_ion_cef_lehmann_response(
                 poles_f = de_mat[nz]
                 wf_nz = w_poles[nz]
                 g_mat_w = pref_gauss * np.exp(-0.5 * (((omegas[None, :] - poles_f[:, None]) / eta) ** 2))
+                g_mat_neg_w = pref_gauss * np.exp(-0.5 * (((-omegas[None, :] - poles_f[:, None]) / eta) ** 2))
                 sqw_comp[ti, a] = wf_nz @ g_mat_w
+                sqw_neg_comp[ti, a] = wf_nz @ g_mat_neg_w
 
     chi_tot = chi_curie + chi_vv
     chi_iso = np.trace(chi_tot, axis1=1, axis2=2) / 3.0
     sqw_tot = np.sum(sqw_comp, axis=1)
-    neg_w_idx = np.array([int(np.argmin(np.abs(omegas + wv))) for wv in omegas], dtype=np.int64)
-    chi_im = 0.5 * (sqw_comp - sqw_comp[:, :, neg_w_idx])
+    chi_im = 0.5 * (sqw_comp - sqw_neg_comp)
 
     # Discrete multiplet-to-multiplet inelastic CEF transitions (g_src < g_dst)
     tr_list: List[Dict[str, Any]] = []
@@ -1879,6 +1881,8 @@ class LocalMultipletExpansion:
                 )
                 sqw_w0_33 = np.zeros((n_t, 3, 3, n_q), dtype=np.complex128) if need_t1 else None
                 sqw_w0_3 = np.zeros((n_t, 3, n_q), dtype=np.float64) if need_t1 else None
+                sqw_comp_neg_w = np.zeros_like(sqw_comp)
+                sqw_ten_neg_w = np.zeros_like(sqw_ten)
 
                 for iq in range(n_q):
                     phases_q = np.exp(-1j * (self.site_positions @ qs_out[iq])) / math.sqrt(float(n_sites))
@@ -1919,9 +1923,15 @@ class LocalMultipletExpansion:
                                 g_mat_w = pref_gauss * np.exp(
                                     -0.5 * (((omegas_out[None, :] - poles_f[:, None]) / eta) ** 2)
                                 )
+                                g_mat_neg_w = pref_gauss * np.exp(
+                                    -0.5 * (((-omegas_out[None, :] - poles_f[:, None]) / eta) ** 2)
+                                )
                                 s_aa_w = wf_nz @ g_mat_w
+                                s_aa_neg = wf_nz @ g_mat_neg_w
                                 sqw_comp[ti, a, iq] = s_aa_w
                                 sqw_ten[ti, a, a, iq] = s_aa_w
+                                sqw_comp_neg_w[ti, a, iq] = s_aa_neg
+                                sqw_ten_neg_w[ti, a, a, iq] = s_aa_neg
                             if sqw_w0_3 is not None and sqw_w0_33 is not None and g_w0_mat is not None:
                                 v_aa_0 = float(np.sum(w_poles * g_w0_mat))
                                 sqw_w0_3[ti, a, iq] = v_aa_0
@@ -1938,15 +1948,22 @@ class LocalMultipletExpansion:
                                     g_ab_w = pref_gauss * np.exp(
                                         -0.5 * (((omegas_out[None, :] - poles_ab[:, None]) / eta) ** 2)
                                     )
+                                    g_ab_neg = pref_gauss * np.exp(
+                                        -0.5 * (((-omegas_out[None, :] - poles_ab[:, None]) / eta) ** 2)
+                                    )
                                     s_ab_w = wf_ab @ g_ab_w
+                                    s_ab_neg = wf_ab @ g_ab_neg
                                     sqw_ten[ti, a, b, iq] = s_ab_w
                                     sqw_ten[ti, b, a, iq] = np.conj(s_ab_w)
+                                    sqw_ten_neg_w[ti, a, b, iq] = s_ab_neg
+                                    sqw_ten_neg_w[ti, b, a, iq] = np.conj(s_ab_neg)
                                 if sqw_w0_33 is not None and g_w0_mat is not None:
                                     v_ab_0 = complex(np.sum(w_ab * g_w0_mat))
                                     sqw_w0_33[ti, a, b, iq] = v_ab_0
                                     sqw_w0_33[ti, b, a, iq] = np.conj(v_ab_0)
 
                 sqw_ten = _project_hermitian_3x3_psd(sqw_ten.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
+                sqw_ten_neg_w = _project_hermitian_3x3_psd(sqw_ten_neg_w.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_tot = np.sum(sqw_comp, axis=1)
                 neg_q_idx = np.arange(n_q, dtype=np.int64)
                 for iq in range(n_q):
@@ -1954,10 +1971,9 @@ class LocalMultipletExpansion:
                     bj = int(np.argmin(diffs))
                     if diffs[bj] <= 1.0e-7:
                         neg_q_idx[iq] = bj
-                neg_w_idx = np.array([int(np.argmin(np.abs(omegas_out + wv))) for wv in omegas_out], dtype=np.int64)
-                sqw_neg = sqw_comp[:, :, neg_q_idx, :][:, :, :, neg_w_idx]
+                sqw_neg = sqw_comp_neg_w[:, :, neg_q_idx, :]
                 chi_im = 0.5 * (sqw_comp - sqw_neg)
-                sqw_ba_neg = np.swapaxes(sqw_ten, 1, 2)[:, :, :, neg_q_idx, :][:, :, :, :, neg_w_idx]
+                sqw_ba_neg = np.swapaxes(sqw_ten_neg_w, 1, 2)[:, :, :, neg_q_idx, :]
                 chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg)
 
                 dw = np.gradient(omegas_out)

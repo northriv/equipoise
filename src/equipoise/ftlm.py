@@ -1266,9 +1266,14 @@ def run_ftlm_thermodynamics(
                 chi_m = CHI_ION_MEV_TO_EMU_PER_MOL * chi_sym + vv_molar[None, :, :]
                 out_o[:, 6:15] = chi_m.reshape(n_t, 9)
                 out_o[:, 15] = (chi_m[:, 0, 0] + chi_m[:, 1, 1] + chi_m[:, 2, 2]) / 3.0
+            else:
+                out_o[:, 6:16] = np.nan
             return out_o
 
         obs_est, obs_err = _jackknife_mean_and_se(packed_samples, _estimate_obs)
+        if not compute_susceptibility:
+            obs_est[:, 6:16] = np.nan
+            obs_err[:, 6:16] = np.nan
 
         res_ftlm = FTLMResult(
             method_used="ftlm",

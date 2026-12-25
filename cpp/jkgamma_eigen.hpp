@@ -1907,7 +1907,7 @@ private:
             auto [best_e1, best_ov] = solve_excited_in_fixed_frame_(
                 h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter, seed
             );
-            // Also probe single-qubit X/Z Pauli-flipped seeds in the Clifford frame (directly entering
+            // Also probe single-qubit X and Z Pauli-flipped seeds in the Clifford frame (directly entering
             // orthogonal 1-vison flux sectors & matter excitation sectors where random seeds get trapped!)
             std::vector<std::pair<double, std::vector<SiteTensor>>> cand_seeds;
             for (int q = 0; q < P_; ++q) {
@@ -1915,23 +1915,41 @@ private:
                 std::swap(t_x[static_cast<size_t>(q)][0], t_x[static_cast<size_t>(q)][1]);
                 const double ex_x = measure_table_mps_(h_eff, {}, t_x).sum();
                 cand_seeds.push_back({ex_x, std::move(t_x)});
+                std::vector<SiteTensor> t_z = inc.tensors;
+                t_z[static_cast<size_t>(q)][1] = -t_z[static_cast<size_t>(q)][1];
+                const double ex_z = measure_table_mps_(h_eff, {}, t_z).sum();
+                cand_seeds.push_back({ex_z, std::move(t_z)});
             }
             std::sort(cand_seeds.begin(), cand_seeds.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
-            const int n_probe = std::min(static_cast<int>(cand_seeds.size()), (P_ <= 12) ? P_ : 4);
+            const double e_scale = std::max(1.0, std::abs(inc.obs.energy));
+            const int n_probe = std::min(static_cast<int>(cand_seeds.size()), (P_ <= 12) ? (2 * P_) : 6);
             for (int pi = 0; pi < n_probe; ++pi) {
                 auto [e1_p, ov_p] = solve_excited_in_fixed_frame_(
                     h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter,
                     seed + 1009ULL * static_cast<uint64_t>(pi + 1), &cand_seeds[static_cast<size_t>(pi)].second
                 );
-                if (ov_p < 0.05 && e1_p >= inc.obs.energy - 1e-7 &&
-                    (best_ov >= 0.05 || e1_p < best_e1)) {
+                if (ov_p < 0.05 && (best_ov >= 0.05 || e1_p < best_e1)) {
                     best_e1 = e1_p;
                     best_ov = ov_p;
                 }
             }
+            // Extra deterministic random seed orthogonalized against |psi_0>
+            {
+                auto [e1_r, ov_r] = solve_excited_in_fixed_frame_(
+                    h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter,
+                    seed ^ 0xA5A5A5A5ULL
+                );
+                if (ov_r < 0.05 && (best_ov >= 0.05 || e1_r < best_e1)) {
+                    best_e1 = e1_r;
+                    best_ov = ov_r;
+                }
+            }
             inc.obs.first_excited_energy = best_e1;
-            inc.obs.gap = std::max(0.0, best_e1 - inc.obs.energy);
+            const double raw_gap = best_e1 - inc.obs.energy;
+            // Never clamp a genuinely negative gap (which signals that the ground state was missed) to 0.0;
+            // only clamp tiny numerical roundoff within [-1e-7 * e_scale, 0).
+            inc.obs.gap = (raw_gap < -1e-7 * e_scale) ? raw_gap : std::max(0.0, raw_gap);
             inc.obs.excited_overlap = best_ov;
         }
         if (compute_magic) {
