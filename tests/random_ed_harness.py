@@ -101,9 +101,8 @@ def draw_cases(
     Yields `count * EQUIPOISE_RANDOM_ED_CASES` cases. Each has its own random stream, so a case does not change when
     the number of cases or the order of the generators does.
     """
-    for index in range(count * CASE_FACTOR):
-        if ONLY and ONLY != f"{generator}:{index}":
-            continue
+    only, _, one = ONLY.rpartition(":")
+    for index in ([int(one)] if only == generator else []) if ONLY else range(count * CASE_FACTOR):
         rng = np.random.default_rng([BASE_SEED, zlib.crc32(generator.encode()), index])
         params, features = draw(rng, index)
         yield Case(generator, index, dict(params), frozenset(features))
