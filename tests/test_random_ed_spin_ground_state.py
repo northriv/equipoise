@@ -121,6 +121,8 @@ def exact_cluster(p: Mapping[str, Any]) -> ref.SpinCluster:
     elif fam == "custom_spin_lattice":
         n = p["n"]
         bonds = [(i, j, np.asarray(m)) for i, j, m in p["bonds"]]
+        if "local_fields" in p:  # energies as in `CrystalSpinGraph`: - sum_i h_i . S_i, not scaled by g or mu_b
+            field = np.asarray(field, float) + np.asarray(p["local_fields"])
 
     else:
         raise AssertionError(fam)
@@ -320,6 +322,19 @@ def draw_graph(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any], Li
     return p, tags
 
 
+def draw_site_fields(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any], List[str]]:
+    """A graph with a field on every site, along z for index 0, 1 (XXZ bonds, S^z conserved), else in any direction."""
+    p, _ = draw_graph(rng, 1 if index % 3 < 2 else 0)
+    for key in ("B_cubic", "g_ab", "g_c", "mu_b", "vacancy_sites"):
+        p.pop(key, None)
+    fields = rng.uniform(-1.0, 1.0, (p["n"], 3))
+    if index % 3 < 2:
+        fields[:, :2] = 0.0
+        fields[:, 2] -= (2 * (index % 3) - 1) * 0.6  # mostly up for index 0, mostly down for index 1
+    p["local_fields"] = tuple(tuple(float(x) for x in row) for row in fields)
+    return p, ["site_fields"] + ([] if index % 3 == 2 else ["axial"])
+
+
 def draw_kitaev_torus(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any], List[str]]:
     l1, l2 = [(2, 2), (3, 2), (2, 3)][index % 3]
     p: Dict[str, Any] = dict(family="kitaev_honeycomb", l1=l1, l2=l2, bc_x="periodic", bc_y="periodic", K=1.0)
@@ -339,6 +354,7 @@ GENERATORS = {
     "planar": (draw_planar, 9),
     "toric": (draw_toric, 2),
     "graph": (draw_graph, 6),
+    "site_fields": (draw_site_fields, 3),
     "kappa_torus": (draw_kappa_torus, 2),
 }
 
@@ -348,6 +364,8 @@ def make_spec(p: Mapping[str, Any]) -> Any:
     if p["family"] == "custom_spin_lattice":
         kw["num_spins"] = kw["n_sites"] = kw.pop("n")
         kw["custom_bonds"] = [(i, j, np.asarray(m)) for i, j, m in kw.pop("bonds")]
+        if "local_fields" in kw:
+            kw["metadata"] = {"local_fields": np.asarray(kw.pop("local_fields"))}  # as `CrystalSpinGraph.to_spec` does
     return eq.SpinModelSpec(**kw)
 
 
@@ -420,6 +438,11 @@ KNOWN: Sequence[h.KnownDefect] = (
     h.KnownDefect(
         "RE-2", "[ea][du]*", "[gm]*", lambda c: "vacancy" in c.features and c.generator in ("planar", "graph"),
         "full-space ED keeps a vacancy as a free spin: the gap is 0 and the mean spin counts it",
+    ),
+    h.KnownDefect(
+        "RE-9", "[ea][du]*", "*", lambda c: {"site_fields", "axial"} <= c.features,
+        "with fields on single sites the ED assumes E(-S^z) = E(S^z): S^z < 0 is not searched and every level counts "
+        "twice, so the energy can be too high and the gap 0 (plateaus.py, exact_ground_ed_across_sectors, symmetric_sz)",
     ),
     h.KnownDefect(
         "RE-3", "[ea][du]*", "gap", lambda c: "saturated" in c.features and c.generator in ("planar", "graph"),
