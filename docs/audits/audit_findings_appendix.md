@@ -12142,6 +12142,8 @@ Regressed: HC-2, HD-3, HD-5, HD-6. Of the 170 that are not completely fixed, 80 
 
 Repeated by the editor of this section at v0.17.0 with separate scripts and references: W28-1, W30-1, W30-3, W30-4, W35-6, W36B-2, W36B-3, W36C-1, W36C-5, W36C-M1, W36D-1, W36D-3, W36D-5, W36D-M1, W36F-1, W37-1, W37-2, W37-5, W37-M1, W37-M3, W37-M4, W37-M5. For W36F-1 the cause is the bath radius, not the pair cutoff named in the title: with a pair cutoff of 26 A, bath radii of 40, 60, 80 and 95 A give T2 = 25, 11.2, 10.2 and 10.1 ms (13C 0.1 %, 5 T, 16 baths).
 
+**Acceptance checks and state at v0.17.1**: the findings that change a result or a verdict are turned into the checks V16-1 to V16-286 (`audit_repro_wp38.py`; table of causes and repairs in `AUDIT_HANDOFF_WP38.md`). They were written and run against `dc8a5ff` (v0.17.1). Its computing code differs from v0.17.0 only in `sse_qmc.py` and `tpq.py`; both README files also got a note on the Kitaev figure. v0.17.1 repairs FQ-12 (`use_u1_sectors` given as 1, `np.True_`, "true" or "on") and one part of W36B-M3 (`scan_sse_thermodynamic_map` now returns an entropy error); the rest of W36B-M3 holds. Corrections found on the way are listed at the end of this section.
+
 The table below counts all status entries, including the older ones and the work packages as a whole, so its totals are larger than 285.
 
 | Scope | Entries | Fixed | Partly fixed | Not fixed | Regressed | Other |
@@ -15081,3 +15083,72 @@ v9_handover.py, 4 T, default against R 48 rp 16: diamond 1.177 / 1.117 ms, 4H-Si
 
 - Found correct: Reference is own exact diagonalisation (ED) unless stated. Scripts are in  and run with run.sh. - Spin-1: energies and flags for 3 to 6 sites (rings, open, vacancies, J of both signs, D, biquadratic term, hz), C++ ed and mps, Python ed. No false MPS alarm for AKLT, ferromagnetic, Neel and near-AKLT chains of even length. Fields along x, y and tilted: ed and mps energies and ed gaps right. scan_parameter with default compute_gap flags correctly. - Kondo: constructor, with_param, replace, JSON round trip and scans for two_sz and sz_target, except the cases listed. - from_dict: 24 families and graphs from four older versions, all 72 MCP keys, specs in docs/*.json, CLI --spec. - lswt: T=0, one temperature, refusal of several (own magnon sum). Majorana QMC: scalar equals list. - Fermion graphs: spin_gap without extension and in a field; pair matrix of ED, MPS, CAMPS and camps_u1. - SymmetryReducedSolver: full spectra of Hubbard, impurity, Anderson-lattice, Kondo and t-V chains. - 1/T1 after the run: exact_lehmann, barthel_tfd, TPQ, symmetry with q=0 only, two points and a cut; inequivalent sites, vacancy, tensor g, tilted field, spin and moment observable (own Lehmann sum, same time window). - Energy scales: purification, METTS, TPQ and FTLM at two or more scales between 4.1e-6 and 1000 meV; H=0; pure field; field 240 times larger than J. The new Chebyshev window contained the spectrum in 17 spectra with 20 seeds each, smallest margin 20 % of the span. - t-J dynamics, spin_z and charge channels: connected structure factor. - g tensor: ratio 4 and tr(GG^T)/3. - Changed random-test harness, read only: lower minimum counts and skipped keys apply only to non-default seeds; the reference diagonal of the pair matrix is now computed.
 - Not checked: - The model has no transverse single-ion (E) term, so there was nothing to test there. - Spin-1 MPS beyond 14 sites, and MPS in pure Python for more than small chains (run time). - The Majorana QMC energy against exact values; only scalar against list was compared. - hubbard_2d and multilayer_hubbard_2d in SymmetryReducedSolver: both refuse without site positions. - Runs above 1000 meV and TPQ for more than 6 sites at GHz scale. TPQ does not accept a LocalMultipletExpansion. - v_scanpen.py: the 'kondo' and 'tesla' cases stopped at the 40 s limit after the camps points, so the mps points there are not confirmed at v0.17.0. - W36C-2, 3, 4, 11 and M2 to M6 and W30-2, M3 were rerun with the scripts of the earlier waves and their own references, not with new inputs. - The complete test suite, audit_repro.py and cross_check were not run; only tests/test_wp37_audit_regressions.py (12 tests, 1 skipped, OK on a private copy). It was not run whether the randomized suite catches the mutants of W37-13. - The known false alarm for odd open spin-1 chains with MPS was not examined again, as instructed.
+
+### Corrections made while the acceptance checks were written
+
+The findings above were repeated at v0.17.1 when the checks V16-1 to V16-286 (`audit_repro_wp38.py`) were written, by one agent per area and then by a second one, who also ran the checks on repaired code (for some of them the repair was only a warning or a refusal, or was run only without the C++ extension) and against false repairs (always warn, always refuse). The following statements of this section or of its evidence are corrected. No finding that has a check disappeared at v0.17.1.
+
+**BdG (WP27)**
+- NR-4 is wider than stated: the default broadening already gives the false verdict (T_inst = 0.1 t, 24x24 mesh).
+- W27-4: the error of the stiffness is 6 % on one oblique two-site lattice and up to 49 % on kagome, not 10 to 27 %. At this order only the bond phases matter, not the amplitudes.
+- W27-2: the collapse needs both changes since v0.13.0, the larger limit for the coefficients and the retry with shorter histories.
+- M-5: the smoothing error of `lifted_bdg` is up to 17 %, not 13 %.
+- W27-7: the published phase stiffness of the d wave was right within 4 % at v0.13.0.
+
+**Pairing, NMR, SDW, effective models (WP28, WP32)**
+- EL-7: with `n_matsubara=6` 36 % of the vertex is left on a 32x32 mesh (without the constant part), not 94 %. The defect holds.
+- W28-7, EL-6: not every problem above 1024 unknowns loses a state; 1440, 1536 and 1664 unknowns fail, random cases with 1400 to 2000 came out right.
+- EL-4: the full-zone eigenvalue for t' = -0.22, n = 0.85 is 0.2166, not 0.21.
+- EL-10: the Korringa ratio of the oxygen site at U = 0 is 0.46 to 0.55 for three band structures, not 0.48 in general.
+- RP-8: the eigenvalue also depends on the stored cell (0.0511 and 0.0483), not only the weight.
+
+**Fermions and Kondo (WP29 to WP31)**
+- W30-M5 is repaired at v0.17.0. W37-M1: only the route with one temperature is new; short lists of low temperatures gave the wrong entropy before too.
+- W37-6 is a regression only for editing `two_sz` in a dictionary made with `sz_target`.
+- W30-7, FC-6 and KM-16 have the same gap in the C++ code (`cpp/thermo_eigen.hpp`, `cpp/fermion_camps_eigen.hpp`, `cpp/multilayer_hubbard_eigen.hpp`).
+- New: `ed` stops with KeyError for Hubbard lattices with a missing site from 8 sites on, and for `tv_chain_1d` from 19 sites on (`V16-19`). At v0.16.0 too.
+- New: `camps` and `mps` on a chain cut in two by a missing site can stop in an excited state with the label 'high' (`V16-17`; 2 of 12 seeds in one example). Repairing the scans (`V16-12`) by single runs does not remove this.
+- New: `n_sites` changes in a round trip through `to_dict` and `from_dict` for models that do not state `l1` and `l2` (`V16-9`). `tj_1d` accepts impossible or contradictory `n_elec` and `two_sz` (`V16-15`).
+- Open question, no check: a specification with both `B_cubic` and `hz` uses `B_cubic` only and gives no message. The documentation does not define this case.
+- New: spin-1 scans with `compute_gap=False` lose `vacancy_sites`; `dataclasses.replace` of J, J_prime or eta has no effect on models made with J_dimer, J_inter or eta.
+
+**Relaxometry, NMR/ODMR, open systems, KMC (WP33, WP34)**
+- SR-20 is a wrong result, not cosmetic: a line in the middle of a 101-point window gets twice its intensity.
+- W33-4, OS-2: the intensity ratios N1/R and N2/R are 11 to 25 times too large with default rates and up to 29 times with others.
+- OS-27: new preset numbers alone cannot give both published lines, because the model counts only transitions that keep the total spin.
+- SR-16: 23 of 72 random fields (32 %) are fitted wrongly; the share depends strongly on the nucleus.
+- W33-6: the spin-ice NMR is about 5 times slower at 6 T. The factor grows with the field: 4 at 2 T and 10 at 8 T in the first check.
+- New: with an explicit coil direction the ODMR contrast changes by a factor of 0.83 or 1.24 between 1 and 10 uT in the plane, because levels more than 1e-6 MHz apart are treated as separate.
+
+**Downfolding, fits, pages (WP35, WP36)**
+- DF-12 is not completely fixed: the certified gap of d8 pairs is 2 to 4 % too large at hoppings of 320 to 430 meV.
+- DF-6: the zero-field gap of an open spin-1 chain is, by its documentation, the gap to S^z = 2. In the Haldane phase that is not a defect. For large D it is one, see W37-M4 (`V16-44`).
+- W35-M4: the fitted values of the starts that count as converged spread by 1.1 in that example.
+- DF-22: the misspelled key is a wrong result, not only documentation.
+- W36B-M1: making the page again with the present code is not enough; that code still misses the data by 2.2e-4.
+
+**Lattices, Raman, RIXS, t-J, spin-1 chains (WP36, WP37)**
+- W37-M6: the false alarm also occurs for a ring of 9 sites, not only for even rings.
+- W36C-M1: v0.14.0 gave the right energies but a wrong gap for these sizes, so it was not right either.
+- W36C-13 was not introduced by the repair.
+- V13-72: for a 2x2x3 hyperhoneycomb only 1 of 64 default momenta is allowed (16 of 64 at v0.14.0).
+
+**Finite-temperature dynamics, CAMPS, CCE (WP36)**
+- CA-7 is more frequent than stated: with unequal couplings on the 3x3 torus 4 of 12 seeds are trapped and labelled 'high'. It is not limited to the C++ extension: in pure Python 2 of 24 seeds are trapped.
+- W36F-1: the same wrong T2 results when the dilution is given as the 12C content.
+- W36D-M1: for spins 0 and 2 of the kagome example the rate is right within 0.2 % at 6 K if the source site is spin 0 or 2 (the form of `V16-82`). With source_sites='all', as in the entry, it is 9 times too large, as stated.
+- W36D-6, W36D-M2: v0.14.0 was right only on the exact Lehmann route with the default source sites. TPQ and Barthel used the centre site by default and were already wrong by 27 to 28 %.
+
+**Growth, containers, Wannier import, SSE, continuation, DMFT (WP36)**
+- New: `strip_plus` or `auto` with k points wrapped to -1/2...1/2 gives band errors of 0.07 to 0.23 eV. It came in with the repair of HC-2 and V13-20; v0.14.0 refused such meshes. W36A-1 is therefore a loss only for k points listed by hand in 0...1.
+- W36B-9 is worse than reported: a window of 0 to 2 meV gives 1/T1 = 1.7e-86 instead of 4059 1/s.
+- W36B-6: the modes are exact for the finite torus. The defect is the missing warning, or the missing cell shift of each bond, at momenta that the torus does not contain.
+- W36B-1: T_N is not always 0; it can also come out too low.
+- W36A-2: a lower limit than 1e-13 in the solver does not repair it (1e-22 is still wrong and takes 17 to 56 s).
+- TB-1, WAN-1: without a structure, another order of the k points adds no error on a hexagonal mesh; the error there is the missing cell shape. On a rectangular layer (3.3 x 4.1 A) the order itself gives 0.52 eV.
+- SF-4: in the example of `V16-177` the function that LASSO minimises ends 4.2 times above its value for the interactions that reproduce the energies.
+- IO-6: `Mn-h`, used in section K, is not a valid `pw.x` label (three characters at most). `V-h` and `W-2` show the defect.
+- W36B-2, W36B-7: v0.14.0 is not a model for the repair. It was right for a uniform field but dropped pinning fields, and it used a fixed window of 600 meV.
+- ANC-10: v0.14.0 was not right either; its message about the minimizer also appears for exact data.
+- V12-33, FH-2: the eigenvalue solver converges. The B2g mode (0.053) is missing because only the 12 largest eigenvalues are returned and it is the 18th.
+- HS-12: -9.50 is the Cromer-Liberman value.
