@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance checks V16-1 to V16-286 (work package WP38, see AUDIT_HANDOFF_WP38.md), written against v0.17.1 (dc8a5ff).
+"""Acceptance checks V16-1 to V16-292 (work package WP38, see AUDIT_HANDOFF_WP38.md), written against v0.17.1 (dc8a5ff).
 
 Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro_wp38.py [ID ...]
 Every check states its reference (own calculation, closed formula, conservation law, definition or published value); none comes from the package.
@@ -5291,6 +5291,172 @@ def _():
         r, w, why = _vfitp_try(lambda: avg(f, d, base_params=base)); right = (b*b+s*s)*((j*j+t*t) if "and" in nm else 1); told = r is None or bool(w) or not r.converged
         if ex is None: ok &= told; out.append(f"{nm}: "+("refused" if r is None else f"{float(r.mean):.3f}, "+("reported" if told else "converged True, no warning")+f" (with the spread {right:.3f})"))
         else: ok &= bool(r is not None and not told and abs(float(r.mean)/ex-1) < 1e-3); out.append(f"{nm}: "+(why if r is None else f"{float(r.mean):.3f} (exact {ex:.3f})"))
+    return ok, "; ".join(out)
+
+# ==================== V16-287 to V16-292: ruby pairs, lines with a change of the total spin
+
+_vruby_KB, _vruby_MUB = .695034800, .466864478   # 1/cm per K, 1/cm per T
+
+_vruby_P3 = dict(J_cm_inv=11.6, j_cm_inv=.12, D1_cm_inv=-.19, E0_cm_inv=14257.21, Delta_2E_cm_inv=29., J_a_cm_inv=-53.97, J_c_cm_inv=-6.27, V_res_cm_inv=7.01, V_res_x_cm_inv=-28.48, Dg_exc_cm_inv=-.19)
+
+_vruby_P4 = dict(J_cm_inv=-6.95, j_cm_inv=.1, D1_cm_inv=-.19, E0_cm_inv=14398.99, Delta_2E_cm_inv=29., J_a_cm_inv=27.99, J_c_cm_inv=-58.49, V_res_cm_inv=55.56, V_res_x_cm_inv=33.65, Dg_exc_cm_inv=-.19)
+
+def _vruby_rng(k): return np.random.default_rng([int(os.environ.get("AUDIT_SEED", "16")), k])
+
+def _vruby_try(f):
+    """(result or None, readable reason): a missing field, key or function fails the check, it does not stop it"""
+    try: return f(), ""
+    except Exception as e: t = str(e); return None, "no field single_ion_strength" if "single_ion_strength" in t and ("unexpected" in t or "Unknown" in t) else f"no key {t}" if isinstance(e, KeyError) and len(t) < 40 else f"{type(e).__name__} ({t[:75]})"
+
+def _vruby_draw(rng, J=None, D=True):
+    """random pair of the kind of the third and fourth neighbours (1/cm), time reversal respected (no tau_z in exchange and transfer)"""
+    u = lambda a, b: round(float(rng.uniform(a, b)), 2); d = -u(.1, .3) if D else 0.
+    return dict(J_cm_inv=J or u(6, 13)*(1 if rng.random() < .5 else -1), j_cm_inv=-9.7 if J == 83.6 else u(-.2, .2), D1_cm_inv=d, E0_cm_inv=u(14200, 14400), Delta_2E_cm_inv=u(20, 38) if D else 0., J_a_cm_inv=u(-60, 60), J_c_cm_inv=u(-60, 60), V_res_cm_inv=u(-60, 60), V_res_x_cm_inv=u(-60, 60), Dg_exc_cm_inv=d)
+
+def _vruby_own(p, w=(1., 1.), B=0., two=True, ge=1.98, gg=1.984, go=.46):
+    """own pair in a field B (number: along c; or three components, T): ground energies and total spins, excited energies and exciton parities (+1, -1; 0: one ion only), strengths [ground, excited] of the exchange-induced part and of the single-ion part (R = 1).
+    V_q: spin tensor of rank 1 from spin 1/2 to 3/2, <3/2 M|V_q|1/2 m> = CG(1/2 m; 1 q|3/2 M) = [C(2, q+1)/C(3, M+3/2)]^(1/2). Exchange part V.S(partner), single-ion part V_q of the excited ion.
+    The transition on the other ion is the same one with the ions swapped (P); for exciton parity e the weight w[0] goes with the final states of swap parity e, w[1] with -e"""
+    k = np.kron; b = (0., 0., B) if np.isscalar(B) else B
+    def sp(s): m = np.arange(s, -s-.1, -1); u = np.diag(np.sqrt(s*(s+1)-m[1:]*(m[1:]+1)), 1); return [(u+u.T)/2+0j, (u-u.T)/2j, np.diag(m)+0j]
+    G, E, I2, I4 = sp(1.5), sp(.5), np.eye(2), np.eye(4); D = G[2]@G[2]-1.25*I4; T = lambda a, b, c: k(k(a, b), c); P = np.eye(16).reshape(4, 4, 16).transpose(1, 0, 2).reshape(16, 16)
+    x = sum(k(a, a) for a in G); eg, vg = np.linalg.eigh(p["J_cm_inv"]*x+p["j_cm_inv"]*x@x+p["D1_cm_inv"]*(k(D, I4)+k(I4, D))+_vruby_MUB*gg*sum(c*(k(a, I4)+k(I4, a)) for c, a in zip(b, G)))
+    S = np.rint(np.sqrt(np.real(np.einsum("in,ij,jn->n", vg.conj(), 2*x+7.5*np.eye(16), vg))+.25)-.5).astype(int)
+    y = sum(T(I2, a, b) for a, b in zip(E, G)); tx, one = T(E[0], I2, I4), np.eye(16)
+    h = p["E0_cm_inv"]*one+2*p["Delta_2E_cm_inv"]*T(E[2], E[2], I4)+(p["J_a_cm_inv"]*one+p["J_c_cm_inv"]*tx)@y+p["Dg_exc_cm_inv"]*T(I2, I2, D)+_vruby_MUB*(sum(c*(ge*T(I2, a, I4)+gg*T(I2, I2, g)) for c, a, g in zip(b, E, G))+2*go*b[2]*T(E[2], I2, I4))
+    V = {q: np.array([[math.sqrt(math.comb(2, q+1)/math.comb(3, i)) if q == 1-i+j else 0. for j in range(2)] for i in range(4)]) for q in (-1, 0, 1)}; up = G[0]+1j*G[1]; Sq = {1: -up/2**.5, 0: G[2], -1: up.conj().T/2**.5}
+    X = [k(t[None], sum((-1)**q*k(V[q], Sq[-q]) for q in V)) for t in I2]; N = [k(t[None], k(V[q], I4)) for t in I2 for q in V]; ee, pr, W = [], [], [[], []]
+    for e in ((1, -1) if two else (0,)):
+        a, v = np.linalg.eigh(h+e*(p["V_res_cm_inv"]*one+p["V_res_x_cm_inv"]*tx)); ee.append(a); pr += [e]*16
+        for l, O in zip(W, (X, N)): l.append(sum(f*abs(vg.conj().T@Q@o@v)**2 for o in O for f, Q in (((w[0], (one+e*P)/2), (w[1], (one-e*P)/2)) if two else ((1., one),))))
+    ee = np.concatenate(ee); o = np.argsort(ee, kind="stable"); return eg, S, ee[o], np.array(pr)[o], *(np.hstack(l)[:, o] for l in W)
+
+# limits of the checks below: 3e-4 of the total strength (n_transitions drops lines below 1e-6), 0.01 1/cm for energies (fine structure of the lines: 0.2 to 6 1/cm)
+
+def _vruby_int(own, R, T):
+    """total strengths W = exchange part + 1.25 R single-ion part, emission and absorption of all [ground, excited] pairs at the temperature T"""
+    eg, S, ee, pr, WT, WS = own; W = WT+1.25*R*WS; b = lambda e: (lambda x: x/x.sum())(np.exp(-(e-e[0])/_vruby_KB/T)); return W, W*b(ee), W*b(eg)[:, None]
+
+def _vruby_model(nm, p, R=0., preset=False, **kw):
+    """package model with the single-ion strength R (a control with R = 0 also runs without this field). preset: only the levels p are replaced, the dipole weights stay, with R = None also the strength"""
+    from equipoise import ruby_pair as rp
+    kw = {**p, **kw, **({"single_ion_strength": R} if R or R == 0 and "single_ion_strength" in rp.RubyPairSpec.__dataclass_fields__ else {})}; return rp.RubyPairModel(rp.RubyPairRegistry.get_spec(nm, **kw) if preset else rp.RubyPairSpec(pair_type=nm, **kw))
+
+def _vruby_top(own, R, T, s=None, low=False):
+    """energies of the brightest line, or of the brightest one to total spin s (all within 1 % if two are equal); low: line of the lowest excited level with the largest strength"""
+    W, em, _ab = _vruby_int(own, R, T); m = own[1] == s if s is not None else own[1] >= 0; e = (own[2]-own[0][m][:, None])[:, :1 if low else 32].ravel(); I = (W if low else em)[m][:, :1 if low else 32].ravel(); o = np.argsort(e); g = np.cumsum(np.r_[0, np.diff(e[o]) > 1e-4]); y = np.bincount(g, I[o]); return (np.bincount(g, e[o])/np.bincount(g))[y > .99*y.max()]
+
+@check("V16-287", "second neighbours in ruby, Kisliuk, Chang, Scott and Pryce, Phys. Rev. 184, 367 (1969), Table III: at 4 K two emission lines, 7452 A to S = 3 and 7214 A to S = 1, from one upper level (each at least 2 % of the total, all the rest below 2 %; their ratio is not checked); absorption lines "
+       "7092 A and 6994 A present at 4 K, both from S = 0; ground levels J x + j x^2. The excited parameters may be chosen on this table, so this is a check of the inputs and of the selection rule. Control, Table I: strongest line N1 7041 A to S = 2, N2 7009 A to S = 1, nothing to S = 0 or 3")
+def _():
+    from equipoise import ruby_pair as rp
+    out = []; ok = True; T = 4.2; lam = lambda d: d["wavelength_nm"]; Eg = lambda s: 83.6*(x := s*(s+1)/2-3.75)-9.7*x*x   # ref: Kisliuk 1969, J and j of the second neighbours
+    for nm, line, s in (("3nn", 704.1, 2), ("4nn", 700.9, 1)):   # ref: Kisliuk 1969, Table I
+        L = rp.RubyPairModel(nm).n_transitions(temperature_K=T); t = sum(d["emission_intensity"] for d in L); m = max(L, key=lambda d: d["emission_intensity"]); far = sum(d["emission_intensity"] for d in L if d["ground_S"] in (0, 3))/t
+        good = abs(lam(m)-line) < .15 and m["ground_S"] == s and far < 1e-3; ok &= good; out.append(f"control {nm} "+("ok" if good else "WRONG")+f": {lam(m):.2f} nm to S = {m['ground_S']}, share to S = 0 and 3 {far:.1e}")
+    L = rp.RubyPairModel("2nn").n_transitions(temperature_K=T)
+    for key, want, rest in (("emission_intensity", ((745.2, 3), (721.4, 1)), .02), ("absorption_intensity", ((709.2, 0), (699.4, 0)), 1.)):   # ref: Kisliuk 1969, Table III
+        # calibrated: the excited parameters of the preset may be chosen on this table. Limit 0.13 nm: 1 A of the table and the fine structure of a line, up to 1.5 1/cm
+        t = sum(d[key] for d in L) or 1.; I = [sum(d[key] for d in L if abs(lam(d)-l) < .13 and d["ground_S"] == s)/t for l, s in want]; up = [sum(d[key]*(d["energy_cm_inv"]+Eg(s)-Eg(0)) for d in L if abs(lam(d)-l) < .13 and d["ground_S"] == s)/t/max(i, 1e-30) for (l, s), i in zip(want, I)]
+        ok &= min(I) > .02 and 1-sum(I) < rest and (rest == 1 or abs(up[0]-up[1]) < 3); other = {}
+        for d in L:
+            if d[key] > .02*t and not any(abs(lam(d)-l) < .13 and d["ground_S"] == s for l, s in want): other[f"{lam(d):.1f} (S {d['ground_S']})"] = d[key]/t
+        out.append(f"2nn {key[:-10]}: "+", ".join(f"{l} nm (S {s}) {i:.3f}" for (l, s), i in zip(want, I))+f", all the rest {1-sum(I):.3f}"+(f" with {', '.join(f'{k} {v:.2f}' for k, v in other.items())}" if other else "")+(f", upper levels {up[0]:.1f} and {up[1]:.1f} 1/cm" if min(I) > 0 else ""))
+    return ok, "; ".join(out)
+
+@check("V16-288", "parity rule of a pair with an inversion centre (second neighbours): the electric dipole operator is odd under the swap of the two ions, so a level of exciton parity -1 (antisym) emits only to S = 3, 1 and one of parity +1 (sym) only to S = 2, 0; intensities of my own pair Hamiltonian and "
+       "operators for random excited parameters that respect time reversal, strength R of the single-ion part 0 and above; the presets of the other pairs have no inversion centre and no single-ion part (R = 0), their levels are replaced as well; control: pair without inversion centre, each parity emits to both kinds")
+def _():
+    rng = _vruby_rng(287); out = []; ok = True; r = [round(float(rng.uniform(.2, 5)), 2) for _ in range(3)]
+    for nm, tag, R, w in (("4nn", "control, no centre, R = 0", 0., (1, 1)), ("2nn", "2nn, R = 0", 0., (0, 2)), ("2nn", f"2nn, R = {r[0]}", r[0], (0, 2)), ("2nn", f"2nn, R = {r[1]}", r[1], (0, 2)), ("4nn", f"no centre, R = {r[2]}", r[2], (1, 1)), *((x, f"control, preset {x}", None, (1, 1)) for x in ("1nn", "3nn", "4nn"))):
+        pre = nm == "2nn" or R is None; p = _vruby_draw(rng, 83.6 if nm == "2nn" else None); T = round(float(rng.uniform(60, 300)), 1); own = _vruby_own(p, w); em = _vruby_int(own, R or 0., T)[1]; ex = {(b, s): em[own[1] == s][:, own[3] == e].sum() for b, e in (("sym", 1), ("antisym", -1)) for s in range(4)}
+        L, why = _vruby_try(lambda: _vruby_model(nm, p, R, pre, **({"J_b_cm_inv": 0., "V_res_z_cm_inv": 0.} if pre else {})).n_transitions(temperature_K=T))
+        if L is None: ok = False; out.append(f"{tag}: {why}"); continue
+        x = {k: sum(d["emission_intensity"] for d in L if (d["exciton_branch"], d["ground_S"]) == k) for k in ex}; t = sum(ex.values()); bad = [k for k in ex if not abs(x[k]-ex[k]) < 3e-4*t]; no = sum(x[b, s] for b, s in x if (s % 2 == 1) == (b == "sym"))/sum(x.values()); ok &= not bad and (nm != "2nn" or no < 1e-6)
+        out.append(f"{tag}, {T} K: "+("ok" if not bad else "WRONG "+", ".join(f"{b} to S = {s} {x[b, s]:.4f} (exact {ex[b, s]:.4f})" for b, s in bad))+f", share against the rule {no:.1e}")
+    return ok, "; ".join(out)
+
+@check("V16-289", "emission and absorption of a pair without inversion centre, summed for each total spin of the ground level, at two temperatures: W = exchange part + 1.25 R x single-ion part from my own operators, random pairs with random weights w1, w2 of the two dipole operators, also in a tilted field and for a single excited ion (no weights there); the sum of all strengths is "
+       "40 (w1 + w2) (1 + R), or 40 (1 + R) for a single excited ion; the lines carry it as transition_weight, its parts as single_ion_weight and delta_s0_weight; control: R = 0")
+def _():
+    rng = _vruby_rng(288); out = []; ok = True; u = lambda a, b: round(float(rng.uniform(a, b)), 2); O = (0., 0., 0.); F = lambda: (u(2, 6), u(2, 6), u(2, 6))   # in a tilted field one line has all three components q
+    for nm, R, B, two in (("control", 0., O, True), ("control, field", 0., F(), True), ("control, one ion", 0., F(), False), ("two ions", u(.2, 1), O, True), ("two ions", u(1, 6), O, True), ("two ions, field", u(.3, 4), F(), True), ("one ion", u(.3, 4), O, False), ("one ion, field", u(.3, 4), F(), False)):
+        p = _vruby_draw(rng); w = (u(.2, 1.8), u(.2, 1.8)); own = _vruby_own(p, w, B, two); tag = f"{nm}, R = {R}, w = {w}"+(f", {B} T" if any(B) else ""); n = 40*sum(w) if two else 40; Ts = (u(6, 25), u(80, 250))
+        def run():
+            m = _vruby_model("4nn", p, R, b_ext_T=B, homonuclear_resonance=two, dipole_weight_sym=w[0], dipole_weight_antisym=w[1]); res = []
+            for T in Ts:
+                L = m.n_transitions(temperature_K=T, min_weight=1e-12); _w, em, ab = _vruby_int(own, R, T)
+                for k, M in (("emission", em), ("absorption", ab)): res.append((k, T, np.array([sum(d[k+"_intensity"] for d in L if d["ground_S"] == s) for s in range(4)]), np.array([M[own[1] == s].sum() for s in range(4)])))
+            sol = m.solve(); tot = {} if not R else {**{f"sum of {k}": (sol[k].sum(), v) for k, v in (("transition_weight_matrix", n*(1+R)), ("single_ion_weight_matrix", n*R)) if k in sol}, **{f"sum of the line key {k}": (sum(d[k] for d in L), v) for k, v in (("transition_weight", n*(1+R)), ("single_ion_weight", n*R), ("delta_s0_weight", n))}}
+            return res, tot
+        r, why = _vruby_try(run)
+        if r is None: ok = False; out.append(f"{tag}: {why}"); continue
+        msg = [f"{k} at {T} K to S = 0..3 {x.round(4)} (exact {e.round(4)})" for k, T, x, e in r[0] if not np.abs(x-e).max() < 3e-4*e.sum()]+[f"{k} {x:.3f} (exact {e:.3f})" for k, (x, e) in r[1].items() if not abs(x/e-1) < 3e-4]
+        ok &= not msg; out.append(f"{tag}: "+("ok" if not msg else f"WRONG in {len(msg)} values, "+msg[0]))
+    return ok, "; ".join(out)
+
+@check("V16-290", "quantities derived from the line strengths follow the total strength: mean energy of grouped lines, share of the lines from the lowest emitting level and its table, export to the rate engine, emission centroid, and the labels N(S=0) to N(S=3) of predict_for_fit (brightest line to that total spin at 4.2 K; "
+       "with exc:lowest the strongest line of the lowest level) against my own levels and operators, also for a lowest level without any exchange strength (pure S* = 2, parity -1, inversion centre); control: R = 0")
+def _():
+    rng = _vruby_rng(289); out = []; ok = True; u = lambda a, b: round(float(rng.uniform(a, b)), 2)
+    def draw(dark):   # J > 0, one parity in the group of levels below a gap; dark: the lowest five states have no exchange strength
+        while True:
+            p = _vruby_draw(rng, u(6, 13), not dark); o = _vruby_own(p, (0, 2) if dark else (1, 1)); a = o[2]-o[2][0]; n = int(np.sum(a < 7))
+            if 25 < a[n] < 90 and a[n-1] < 5 and abs(o[3][:n].sum()) == n and (not dark or (n == 5 and o[4][:, :5].sum() < 1e-12)): return p, n
+    for nm, R, w, p, n in (("control", 0., (1, 1), *draw(False)), ("third neighbours", u(.5, 3), (1, 1), _vruby_P3, 5), ("random", u(.5, 5), (1, 1), *draw(False)), ("dark lowest level", u(.3, 3), (0, 2), *draw(True))):
+        own = _vruby_own(p, w); eg, S, ee, *_x = own; T = u(60, 200); W, em, _ab = _vruby_int(own, R, T); m, why = _vruby_try(lambda: _vruby_model("3nn", p, R, dipole_weight_sym=float(w[0]), dipole_weight_antisym=float(w[1]))); tag = f"{nm}, R = {R}"
+        if m is None: ok = False; out.append(f"{tag}: {why}"); continue
+        gap = (ee[n-1]+ee[n])/2-ee[0]; share = em[:, :n].sum()/em.sum(); E = ee-eg[:, None]; key = "transition_weight" if R else "delta_s0_weight"; res = []; ss = (3, 1) if w[0] == 0 else (0, 1, 2, 3) if R else (1, 2)
+        def mean(s):   # mean energy of the lines from the lowest n levels to total spin s, grouped within 3 1/cm
+            L = [d for d in m.n_transitions(temperature_K=T, group_tol_cm_inv=3.) if d["ground_S"] == s and d["energy_cm_inv"] < ee[0]+gap-eg[S == s].mean()]; return sum(d[key]*d["energy_cm_inv"] for d in L)/sum(d[key] for d in L)
+        def near(label, *a): x = float(m.predict_for_fit(None, {}, labels=[label])[0]); return min(_vruby_top(own, R, 4.2, *a), key=lambda e: abs(e-x)), x
+        def table(s): L = m.excited_zpl_transition_table(temperature_K=T, window_cm_inv=gap); return sum(d["emission_intensity"] for d in L if d["ground_S"] == s)
+        def hot(): L = m.to_rate_engine_excited_manifold(zpl_channel="Z", hot_channel="H", zpl_window_cm_inv=gap); return sum(d["degeneracy"] for d in L.values() if d["emits"] == "Z")
+        for q, f, e, tol in [("share of the lowest level", lambda: m.excited_zpl_branching_callable(window_cm_inv=gap)(T, {}), share, 1e-4), ("share in the table", lambda: float(np.mean([d["zpl_branching_fraction"] for d in m.excited_zpl_transition_table(temperature_K=T, window_cm_inv=gap)])), share, 1e-4), ("states in the emitting channel", hot, n, .1),
+                ("centroid", lambda: float(m.predict_for_fit([T], {}, observable="emission_centroid_cm_inv")[0]), (em*E).sum()/em.sum(), .01)]+[(f"table, emission to S = {s}", lambda s=s: table(s), em[S == s][:, :n].sum(), 3e-4*em.sum()) for s in range(4)]+[(f"mean energy to S = {s}", lambda s=s: mean(s), (W*E)[S == s][:, :n].sum()/W[S == s][:, :n].sum(), .01) for s in ss]:
+            x, why = _vruby_try(f); res += [] if x is not None and abs(x-e) < tol else [f"{q} "+(why if x is None else f"{x:.4f} (exact {e:.4f})")]
+        for q, a in [(f"N(S={s})", (s,)) for s in ss]+[("N_main", ())]:
+            x, why = _vruby_try(lambda: near(q, *a)); res += [] if x is not None and abs(x[0]-x[1]) < .01 else [f"label {q} "+(why if x is None else f"{x[1]:.2f} (exact {x[0]:.2f})")]
+        ok &= not res; out.append(f"{tag}: "+("ok" if not res else f"WRONG in {len(res)} values, "+", ".join(res[:4])))
+    B = u(4, 9)
+    for nm, R in (("control, field", 0.), ("field", u(1.5, 4))):   # a field along c lifts all degeneracies of the lowest level
+        own = _vruby_own(_vruby_P4, B=B); res = []
+        for s in range(4) if R else (1, 2):
+            x, why = _vruby_try(lambda: float(_vruby_model("4nn", _vruby_P4, R, b_ext_T=(0., 0., B)).predict_for_fit(None, {}, labels=[f"N(exc:lowest -> gnd:S={s})"])[0])); e = _vruby_top(own, R, 4.2, s, True); res += [] if x is not None and np.abs(e-x).min() < .01 else [f"S = {s} "+(why if x is None else f"{x:.2f} (exact {e[0]:.2f})")]
+        ok &= not res; out.append(f"{nm}, {B} T, R = {R}, strongest line of the lowest level: "+("ok" if not res else "WRONG, "+", ".join(res) if "no field" not in res[0] else res[0][6:]))
+    return ok, "; ".join(out)
+
+@check("V16-291", "a strength cannot be negative, infinite or nan: single_ion_strength and both dipole weights are refused with ValueError on every way into the model (specification, preset with changes, dictionary, fit parameters); control: valid values are accepted and give the total emission of my own operators")
+def _():
+    from equipoise import ruby_pair as rp
+    rng = _vruby_rng(290); out = []; ok = True; u = lambda a, b: round(float(rng.uniform(a, b)), 2); a = u(0, 2); p = _vruby_P4; T = 77.
+    ways = {"specification": lambda k: rp.RubyPairModel(rp.RubyPairSpec(pair_type="4nn", **p, **k)).n_transitions(temperature_K=T), "preset": lambda k: rp.RubyPairRegistry.get_model("4nn", **p, **k).n_transitions(temperature_K=T),
+            "dictionary": lambda k: rp.RubyPairModel({"pair_type": "4nn", **p, **k}).n_transitions(temperature_K=T), "fit parameters": lambda k: rp.RubyPairModel({"pair_type": "4nn", **p}).predict_for_fit([T], k, observable="emission_centroid_cm_inv")}
+    for w, R in (((1., 1.), 0.), ((a, round(2-a, 2)), 0.), ((0, 2), 0.), ((1., 1.), 1), ((a, round(2-a, 2)), u(.1, 5))):
+        own = _vruby_own(p, w); _w, em, _ab = _vruby_int(own, R, T); E = own[2]-own[0][:, None]; k = {"dipole_weight_sym": w[0], "dipole_weight_antisym": w[1], **({"single_ion_strength": R} if R else {})}; bad = []
+        for nm, f in ways.items(): r, why = _vruby_try(lambda: f(k)); x, e, tol = (0, 0, 0) if r is None else (float(r[0]), (em*E).sum()/em.sum(), .01) if nm[0] == "f" else (sum(d["emission_intensity"] for d in r), em.sum(), 3e-4*em.sum()); bad += [] if r is not None and abs(x-e) < tol else [f"{nm} "+(why if r is None else f"{x:.4f} (exact {e:.4f})")]
+        ok &= not bad; out.append(("control" if not R else "valid")+f" weights {w}, R = {R}: "+("ok" if not bad else "WRONG, "+bad[0]))
+    known = "single_ion_strength" in rp.RubyPairSpec.__dataclass_fields__
+    for q in ("single_ion_strength", "dipole_weight_sym", "dipole_weight_antisym"):
+        if q[0] == "s" and not known: ok = False; out.append("no field single_ion_strength"); continue
+        bad = []
+        for v, (nm, f) in itertools.product((-u(.01, 2), math.nan, math.inf, -math.inf), ways.items()):
+            try: f({q: v}); bad.append(f"{v} ({nm}) accepted")
+            except ValueError: pass
+            except Exception as e: bad.append(f"{v} ({nm}) {type(e).__name__}")
+        ok &= not bad; out.append(f"{q}: "+("all refused" if not bad else f"{len(bad)} of 16 not refused, "+", ".join(bad[:3])))
+    return ok, "; ".join(out)
+
+@check("V16-292", "share of the pair emission inside a window above the lowest level, from the levels exported to the rate engine, when the pair also has single-ion lines: Boltzmann average of my own levels with the total strength (the exchange-induced part alone gives another value; it is printed). Repair together with V16-222; control: R = 0 at 5 K")
+def _():
+    from equipoise import open_system as osy
+    rng = _vruby_rng(291); out = []; ok = True; u = lambda a, b: round(float(rng.uniform(a, b)), 2); P2 = dict(J_cm_inv=83.6, j_cm_inv=-9.7, D1_cm_inv=-.19, E0_cm_inv=13686.5, Delta_2E_cm_inv=29., J_a_cm_inv=-26., J_c_cm_inv=-52., V_res_cm_inv=26.6, V_res_x_cm_inv=130., Dg_exc_cm_inv=-.19)
+    for tag, nm, p, w, R, win, Ts in (("control", "4nn", _vruby_P4, (1, 1), 0., 2., (5.,)), ("fourth neighbours", "4nn", _vruby_P4, (1, 1), u(.5, 4), 2., (77., 200.)), ("third neighbours", "3nn", _vruby_P3, (1, 1), u(.5, 4), 60., (77., 200.)), ("inversion centre", "2nn", P2, (0, 2), u(.3, 3), 40., (77., 200.))):
+        def run():
+            lv = _vruby_model(nm, p, R, dipole_weight_sym=float(w[0]), dipole_weight_antisym=float(w[1])).to_rate_engine_excited_manifold(base_energy_expr="0", A_rad_per_s=900., zpl_channel="Z", hot_channel="H", zpl_window_cm_inv=win, energy_unit="K")
+            I = osy.RateEquationEngine({"unit": "K", "levels": {"P": {"manifold": lv}}, "pump": {"P": 1.}, "observables": {"Z/P": "I(Z)/P(P)", "H/P": "I(H)/P(P)"}}).solve_steady_state(np.array(Ts))["observables"]; return np.asarray(I["Z/P"])/(np.asarray(I["Z/P"])+np.asarray(I["H/P"]))
+        x, why = _vruby_try(run); own = _vruby_own(p, w); f = lambda q, T: (lambda e: e[:, own[2]-own[2][0] <= win].sum()/e.sum())(_vruby_int(own, q, T)[1]); ex = np.array([f(R, T) for T in Ts])
+        good = x is not None and np.abs(x/ex-1).max() < .02; ok &= good; out.append(f"{tag}, R = {R}, window {win} 1/cm, {Ts} K: "+(why if x is None else f"{x.round(4)}")+f" (exact {ex.round(4)}; exchange part alone {np.array([f(0., T) for T in Ts]).round(4)})")
     return ok, "; ".join(out)
 
 if __name__ == "__main__":
