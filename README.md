@@ -125,7 +125,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 suites, 199 checks (29/29 suites passed, 16 weak checks). Of 85 modules, 85 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 145 s (cpp backend, `v0.11.0-42-g1fd4ed0`, 2026-12-26).*
+*29 suites, 199 checks (29/29 suites passed, 16 weak checks). Of 85 modules, 85 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 133 s (cpp backend, `v0.11.0-44-g26a873c`, 2026-12-26).*
 
 | Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
 | :--- | :--- | :--- | :---: | :---: |
@@ -145,7 +145,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics` (ED) | independent 3 (3 exact) | 0.024 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ analytic; `fluctuation_pairing` ↔ self-consistency; `fluctuation_pairing` ↔ literature; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model` (ED) | analytic 1 · independent 2 (1 exact) · literature 1 · self-consistency 2 (2 weak) | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm` (ED); `tpq` ↔ `thermo_dynamics` (ED); `mps_dynamics`, `camps` ↔ `mps_dynamics` (ED); `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ analytic | analytic 1 · independent 5 (4 exact) | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft` (ED); `analytic_continuation` ↔ analytic; `fluctuation_flex` ↔ `fluctuation_dynamic` (free-fermion exact); `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 2 · independent 4 (4 exact, 3 weak) | 0.78 (`nevanlinna_l1_over_wrong_model_l1`) | ✅ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft` (ED); `analytic_continuation` ↔ analytic; `fluctuation_flex` ↔ `fluctuation_dynamic` (free-fermion exact); `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 2 · independent 4 (4 exact, 3 weak) | 0.55 (`flex_weak_coupling_sigma_vs_direct_second_order`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman` (ED); `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 · independent 2 (1 exact) | 0.26 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ analytic; `broken_symmetry_rpa` ↔ self-consistency; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm` (ED); `sse_qmc` ↔ in-suite ED; `sse_qmc` ↔ literature; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 (5 exact) · literature 1 · self-consistency 1 (1 weak) | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |
