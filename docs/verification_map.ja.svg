@@ -47,7 +47,7 @@
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 681.0 612.5 Q 521.5 524.2 598.6 689.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
 [analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
-[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.2 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.52 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 522.4 247.5 Q 488.1 422.9 490.1 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
 [kitaev_representations] free_majorana_e0_vs_ed vs Lanczos ED of the spin model: 2.0e-11 / 1.0e-06
@@ -98,7 +98,7 @@
 <path d="M 716.5 441.6 Q 538.2 464.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.8" opacity="0.75"><title>purification → ftlm
 [finite_t_four_way] purification_u_vs_exact_full vs full-2^L Lehmann Gibbs: 4.0e-06 / 4.9e-04
 [finite_t_four_way] purification_chi_zz_vs_exact_full vs full-2^L Lehmann Gibbs: 2.2e-06 / 2.6e-05
-[purification_2d_rcm_and_tj] spin_2d_rcm_purification_u_vs_exact_full vs full-2^8 Lehmann Gibbs: 2.6e-05 / 0.015
+[purification_2d_rcm_and_tj] spin_2d_rcm_purification_u_vs_exact_full vs full-2^8 Lehmann Gibbs: 2.7e-05 / 0.015
 [purification_2d_rcm_and_tj] spin_2d_rcm_purification_chi_vs_exact_full vs full-2^8 Kubo 3x3 susceptibility: 1.3e-04 / 0.06</title></path>
 <path d="M 718.8 457.7 Q 538.5 466.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>metts → ftlm
 [finite_t_four_way] metts_u_vs_exact_full vs full-2^L Lehmann Gibbs: 0.65 / 5
@@ -111,7 +111,7 @@
 [finite_t_four_way] heisenberg_chain_c_max_klumper_johnston_2000 vs Klumper, EPJB 5, 677 (1998) / Johnston et al., PRB 61, 9558 (2000): C_max/(N k_B) = 0.3497121: 1.3e-03 / 2.5e-03</title></path>
 <circle cx="689.1" cy="575.0" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>thermo_dynamics → thermo_dynamics
 [dynamics_barthel_vs_lehmann] barthel_tfd_wightman_vs_lehmann vs exact full-spectrum Lehmann (separate code path): 1.0e-03 / 6.0e-03
-[dynamics_barthel_vs_lehmann] barthel_tfd_moriya_t1_vs_lehmann vs exact full-spectrum Lehmann (separate code path): 9.9e-05 / 0.06</title></circle>
+[dynamics_barthel_vs_lehmann] barthel_tfd_moriya_t1_vs_lehmann vs exact full-spectrum Lehmann (separate code path): 9.6e-05 / 0.06</title></circle>
 <path d="M 379.8 696.9 Q 451.3 533.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" opacity="0.75"><title>downfolding → analytic
 [cef_downfolding_multilevel] fock_sw_vs_rau_lee_kee vs Rau-Lee-Kee closed form: 2.3e-03 / 0.01
 [cef_downfolding_multilevel] effective_model_t2g5_fock_to_spin_quadratic_order vs 2nd-order SW energy residual O((t/U)^2) exponent = 2: 4.6e-03 / 0.05
@@ -134,7 +134,7 @@
 <path d="M 598.6 689.5 Q 512.9 532.8 612.5 681.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>dmft → impurity
 [impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 1.3e-14 / 5.0e-03</title></path>
 <path d="M 598.6 689.5 Q 517.0 531.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>dmft → analytic
-[impurity_and_dmft] u0_greens_vs_resolvent vs independent closed-form non-interacting resolvent (G_0^-1 = i w_n + mu - eps_f - Delta): 2.5e-16 / 3.4e-12</title></path>
+[impurity_and_dmft] u0_greens_vs_resolvent vs independent closed-form non-interacting resolvent (G_0^-1 = i w_n + mu - eps_f - Delta): 2.4e-16 / 3.4e-12</title></path>
 <path d="M 650.3 650.3 Q 532.4 508.1 716.5 522.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>lswt → plateaus
 [plateaus_lswt_classical] bernu12_1magnon_ed_vs_colpa_lswt vs 1-magnon sector ED (LSWT is exact above saturation): 1.1e-13 / 1.0e-11</title></path>
 <path d="M 490.1 244.1 Q 484.4 397.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lab → analytic
@@ -549,5 +549,5 @@
 <text x="1017" y="516" font-size="12.5" fill="#1e293b">参照としてのみ使用 (0)</text>
 <circle cx="992" cy="533" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="538" font-size="12.5" fill="#1e293b">相互検証スイートなし（単体テストのみ） (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-39-gce5d44b · 2026-12-26T02:17:08Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-42-g1fd4ed0 · 2026-12-26T05:57:13Z</text>
 </svg>

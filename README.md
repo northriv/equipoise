@@ -123,7 +123,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 suites, 199 checks (29/29 suites passed, 16 weak checks). Of 85 modules, 85 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 123 s (cpp backend, `v0.11.0-39-gce5d44b`, 2026-12-26).*
+*29 suites, 199 checks (29/29 suites passed, 16 weak checks). Of 85 modules, 85 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 145 s (cpp backend, `v0.11.0-42-g1fd4ed0`, 2026-12-26).*
 
 | Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
 | :--- | :--- | :--- | :---: | :---: |
