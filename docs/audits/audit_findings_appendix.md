@@ -1,6 +1,6 @@
 # Appendix: all audit findings (base commit 6c83ea9)
 
-Generated from the audit records. *Claim* is the wording after an independent agent tried to refute the finding; *Evidence* quotes that agent's own runs. Script names refer to the audit container and are not included. Findings marked **not independently verified** were reported by one agent only. Line numbers are for 6c83ea9, except in sections H, I and J (e4946f7, v0.12.0) and K (4fdcdbd, v0.13.0).
+Generated from the audit records. *Claim* is the wording after an independent agent tried to refute the finding; *Evidence* quotes that agent's own runs. Script names refer to the audit container and are not included. Findings marked **not independently verified** were reported by one agent only. Line numbers are for 6c83ea9, except in sections H, I and J (e4946f7, v0.12.0), K (4fdcdbd, v0.13.0), and L and M (549aaba, v0.16.0; the W37 entries of M: 2e6c476, v0.17.0).
 
 ## A. Commit 6c83ea9: vapor growth, synthesis and PXRD modules
 
@@ -12120,3 +12120,2964 @@ silent_ignore, priority 2.
 - **Scope**: from_dict and all routes that use it (dictionaries in run_experiment, the MCP server). The constructor refuses unknown names.
 - **Fix**: Refuse unknown keys, with the list of names in the message. Keep the keys that to_dict writes for information (P, local_hilbert_dim, B_cubic_resolved).
 - **Trial**: Tried in Python on v0.16.0: all three inputs are refused.
+
+## M. Verification of the v0.14.0 and v0.15.0 fixes (WP27-WP36), with the state at v0.17.0
+
+Checked commit: `549aaba` (v0.16.0). The scope "v0.17.0 (WP37)" was checked at `2e6c476` (v0.17.0). Line numbers in this section refer to the checked commit. Twelve agents compared every finding of sections J and K, and the older entries that section K calls open, with the new code, using inputs other than those of the acceptance checks and their own references (exact diagonalisation, closed formulas, published tables). They also looked for new defects. Twelve other agents then tried to refute each report. Their corrections are applied to the status words and counts below; the evidence text of a corrected entry is still that of the first check, and the correction follows under "Corrections by the second check".
+
+IDs of new findings: W27 (BdG), W28 (pairing, SDW, effective models), W30 (purification, fermions, Kondo), W33 (relaxometry, open systems, KMC), W35 (downfolding, fits), W36A (synthesis, cluster expansion, Wannier), W36B (SSE, classical Monte Carlo, continuation, DMFT), W36C (lattices, Raman, RIXS, t-J), W36D (finite-temperature dynamics, CAMPS), W36F (CCE), W36E (published pages, tests), W37 (v0.17.0). An "M" in the number (W27-M1) marks a finding of the second check, seen by one agent only. W36D-9 is FD-9, still open.
+
+**State of the 285 numbered findings of J and K.** A finding counts as fixed only if it held for the other inputs too.
+
+| Section | Findings | Fixed | Partly fixed | Not fixed | Regressed | Documented only | Not tested |
+|---|---|---|---|---|---|---|---|
+| J (WP27-WP35) | 170 | 56 | 94 | 18 | 0 | 2 | 0 |
+| K (WP36) | 115 | 59 | 38 | 12 | 4 | 1 | 1 |
+
+Regressed: HC-2, HD-3, HD-5, HD-6. Of the 170 that are not completely fixed, 80 can still give a wrong result.
+
+**New findings**: 139, of which 126 were confirmed and 13 confirmed in part by the second check; none was refuted. 82 of the 139 were introduced by a fix. The second check added 49 more.
+
+**State at v0.17.0**: 169 of these 188 findings were made at v0.16.0. One of them (W30-M5) is repaired in v0.17.0. For 128 no file in `src` or `cpp` named under "Location" changed. Of the other 41, 38 were repeated at v0.17.0 and still hold; W30-10 and W30-11 (run time and docstrings) were not repeated.
+
+Repeated by the editor of this section at v0.17.0 with separate scripts and references: W28-1, W30-1, W30-3, W30-4, W35-6, W36B-2, W36B-3, W36C-1, W36C-5, W36C-M1, W36D-1, W36D-3, W36D-5, W36D-M1, W36F-1, W37-1, W37-2, W37-5, W37-M1, W37-M3, W37-M4, W37-M5. For W36F-1 the cause is the bath radius, not the pair cutoff named in the title: with a pair cutoff of 26 A, bath radii of 40, 60, 80 and 95 A give T2 = 25, 11.2, 10.2 and 10.1 ms (13C 0.1 %, 5 T, 16 baths).
+
+The table below counts all status entries, including the older ones and the work packages as a whole, so its totals are larger than 285.
+
+| Scope | Entries | Fixed | Partly fixed | Not fixed | Regressed | Other |
+|---|---|---|---|---|---|---|
+| BdG superconductivity and its observables (WP27) | 43 | 9 | 15 | 16 | 2 | 1 |
+| fluctuation pairing, NMR, SDW and dimer RPA, effective models (WP28, WP32) | 49 | 12 | 23 | 13 | 1 | 0 |
+| purification, fermion chains, Kondo, Anderson and multilayer models (WP29-WP31) | 48 | 25 | 16 | 5 | 1 | 1 |
+| relaxometry, NMR/ODMR fits, open systems, ruby pairs, excitation KMC (WP33, WP34) | 66 | 23 | 36 | 7 | 0 | 0 |
+| downfolding, declarative fits, distribution averages (WP35) | 29 | 7 | 22 | 0 | 0 | 0 |
+| synthesis, growth, containers, cluster expansion, Wannier import (WP36) | 53 | 21 | 13 | 18 | 1 | 0 |
+| SSE quantum Monte Carlo, classical Monte Carlo, continuation, ED-DMFT (WP36) | 66 | 10 | 26 | 25 | 4 | 1 |
+| lattice assembly, Raman, RIXS, S(q,w), t-J model (WP36) | 63 | 29 | 23 | 9 | 0 | 2 |
+| FTLM/TPQ, finite-temperature dynamics, CAMPS (WP36) | 46 | 15 | 17 | 13 | 0 | 1 |
+| CCE (WP36) | 23 | 5 | 13 | 4 | 0 | 1 |
+| published pages, documents and tests (WP36) | 29 | 16 | 5 | 6 | 0 | 2 |
+| v0.17.0 (WP37) and earlier items repeated at v0.17.0 | 28 | 6 | 7 | 14 | 1 | 0 |
+
+Together 543 entries: 178 fixed, 216 partly fixed, 130 not fixed, 10 regressed, 9 documented only or not tested.
+
+### Status: BdG superconductivity and its observables (WP27)
+
+Fixed: NB-6, NB-8, NB-12, NR-2, NR-3, NR-6, NR-16, M-1, V-1.
+
+- **NB-1** partly fixed. Converged RPA gaps equal my own solver to 6 digits (1 and 2 layers, U 1.3-2.2, e.g. 0.166391, 0.294881, 0.323349). No spurious 1.5-1.7 t gaps any more. Random survey: 7 of 124 cold solves unconverged (0.13.0: 78 of 335), some far below T_inst (T/T_inst 0.436, lambda 1.62; 0.538, lambda 1.10). Remaining: Near T_inst 9 of 23 default RPA solves still fail after 600 iterations. U=1.3, T/T_inst=0.95 needs 4045. The result then reads superconducting=False, gap 0 (W27-3).
+- **NB-2** partly fixed. Published 0.95 T_inst gaps are now 0.66999, 0.84859, 0.69756 and right. Bare-kernel solves converge up to 0.985 T_inst with gap errors of 1e-7 to 1e-5 against my BCS equation. At 0.99 T_inst the attractive Hubbard model with defaults still fails (own gap 0.037735 t). Remaining: 0.99-0.995 T_inst for bare kernels and 0.95-0.98 for RPA. Iterations at identical converged points rose from 29 to 48, 48 to 93 and 95 to 158; scans take 3-8 times longer.
+- **NB-3** not fixed. J=4, t'=0, kT=0.05: at n=0.40 the default gives F=-0.005116 (A1g), an s+id start gives -0.006671. At n=0.42: -0.004061 against -0.007434. warnings [] both times. Symmetry-degenerate chiral states (triangular d+id, square p+ip) are found. Remaining: The accidental near-degeneracy is missed without a warning or a note.
+- **NB-4** partly fixed. Mutation test on a private copy. The new BCS record kills the dropped Delta*Phi term. Still passing the Nambu tests, the wp27 test and the nambu suite: spin factor 1.5->1.0, charge sign flipped, triplet spin factor sign, Eliashberg Z-kernel sign. Remaining: RPA vertex coefficients and the Z equation are not compared with anything external (W27-11).
+- **NB-5** partly fixed. Spin (GG+FF) and charge (GG-FF) bubbles of a bilayer with general gap agree with my Kubo sums to 6e-16 at every q, also with a global gap phase. Run time 2.3 s at nk=32. Remaining: feedback_chi=True is still ignored silently for the bare kernel and triplet (gaps 0.627193 and 0.313018 unchanged, warnings []). The free energy with a gap-dependent kernel is still reported.
+- **NB-7** partly fixed. FLEX at another kT (0.13), density (0.7) or U (1.2) now warns. No warning with extra J=0.25 in the BdG kernel only (lambda 0.272 -> 1.541, SC True), another t', a BdG call with mu instead of density (n=0.407 against 0.85), or calibrate_to_kT_inst=0.2 with a kT=0.1 FLEX. Remaining: Inter-site interaction, band structure, mu route and calibration route are not compared. The temperature scan still offers flex_static but always raises ValueError.
+- **NB-9** partly fixed. condensation_energy is now NaN for a fixed gap. Self-consistent Omega -0.97084 against -1.15063 for the same gap passed as fixed. An unconverged Eliashberg run (residual 6.5e-2) still gives lifted_bdg converged=True, residual 0.0, warnings []. Remaining: grand_potential_sc has two meanings; converged and residual of lifted states are invented. F could be computed when a kernel is given. to_dict() is no longer strict JSON (NaN).
+- **NB-10** not fixed. Default is still energy_unit='eV' (superconducting_nambu.py:719, 844, 2472, 2951). A meV Hamiltonian without the argument gives T=232090 K and a Pearl length of 195.96 A instead of 1.9596e5 A, warnings []. Remaining: Remove the default or use 'meV' as normal_state does. The handoff names this change explicitly.
+- **NB-11** not fixed. _resize_delta_fourier (superconducting_nambu.py:178-190) is unchanged. Error of a cos kx - cos ky + 0.3 gap: 16->24 1.2e-15, 15->24 4.6, 24->15 4.5. Remaining: Off by one lattice vector between odd and even meshes. It affects only starting guesses.
+- **NB-13** partly fixed. The d-wave label now reads 'd-wave BCS: 4.28' (own integral 4.2795). The mesh statement for the stiffness became true because the data were recomputed on nk=32, which is a worse mesh (see M-2). Remaining: Page line 201 and the table state nk=32 for the tab, while spectra and Yosida use 256 and Raman 96.
+- **NR-1** partly fixed. On-site pairing: package equals my second derivative of the twisted, fully relaxed free energy to 1.0000 for 2x1, 2x2, r2xr2, honeycomb, kagome, Lieb and oblique cells (0.13.0: 1.17-1.38). Bond pairing on kagome: 0.06556 against 0.05175, and 0.06821 against 0.05561. Remaining: Only site phases relax, not bond amplitudes and phases (W27-4).
+- **NR-4** not fixed. Same attractive model, scan with eta_nmr None, 0.05, 0.1, 0.2, 0.4: peak ratio 1.560, 1.749, 1.655, 1.362, 1.040; verdict True, True, True, True, False. The scan result has no warnings key and calls the NMR routine with check_broadening=False (:2552). Remaining: The verdict (threshold 1.15) still depends on broadening, without a warning.
+- **NR-5** partly fixed. Against 2048x2048 integrals, d wave, even meshes: 142 of 180 cases are off by more than 10 %, 52 of them without a warning (worst +156 %). Odd meshes are never checked: 102 of 102 wrong cases silent. s wave, even meshes: 0 silent. Remaining: See W27-5. The value itself is unchanged; only a warning was added.
+- **NR-7** partly fixed. The same state in eV, meV, K and THz gives identical T (232.09 K), K_spin (7.0311e-07) and 1/T1T (0.00037602). Remaining: Units that the converter does not know are treated as eV without a warning (W27-9). An energy_unit_eV that contradicts energy_unit is accepted silently.
+- **NR-8** partly fixed. Published d-wave Yosida 0.0531, 0.0923, 0.1712 equals my 1200x1200 integral to 4 digits. Published 1/T1 ratio at 0.16 T_inst is 0.0136, own 0.0063 with the same broadening; at 0.95 T_inst 0.889 against 1.000. Remaining: The 1/T1 curves still come from the 32x32 mesh; the low-T d-wave point is 2.2 times too large.
+- **NR-9** not fixed. Full gap 0.3 t, eta 0.1: lorentzian 1/T1T ratio 0.0546 at kT=0.02 and 0.0540 at 0.01; gaussian 6e-06 and 2e-12. warnings []. Remaining: No refusal, warning or docstring note.
+- **NR-10** partly fixed. Triangular lattice, 60 and 120 degree axes: A1g 0.03198, B1g = B2g = 0.23329, equal to my Cartesian sums. Honeycomb: A1g 1.098 against own 0.098. Kagome 0.863 against 0.003. 2x1 square cell and mesh 24x12 also wrong. Remaining: Multi-site cells, supercells, rectangular cells and unequal meshes give wrong channels without a note (W27-8).
+- **NR-11** documented only. The omega^3/omega claim was replaced by 'stronger sub-gap suppression in B1g than B2g'. Log slopes at 0.1-0.6 Delta_0: published 1.29 and 1.03, own 1.31 and 1.21. Own 1024x1024 Raman agrees with the published curves within 5 % (L1). Remaining: The B2g maximum is still mesh-dependent (0.549 against 0.651 of 2 Delta_0).
+- **NR-12** partly fixed. Isotropic gaps 0.05-0.4 t on nk 16-64 are all full_gap_u_shaped. A pure d-wave gap of 0.1 t at nk=16, 20, 24 is still 'anisotropic_nodeless' (ratio 0.168, 0.183, 0.173); d_xy even at nk=28. Remaining: Coarse-mesh d wave is called nodeless. coherence_peak_omega is 0.0 for an s gap of 0.05 t.
+- **NR-13** partly fixed. A crossing above the window now gives NaN plus a warning. For d wave with kT_inst=0.03 (own T_BKT/T_inst 0.898, inside the window) nk=28, 32, 33 return NaN with the text '(pi/2) J_s remained above k_B T', which is wrong; nk=48 returns 0.303, warnings []. Remaining: NaN or wrong numbers where a right answer exists (W27-5).
+- **NR-14** partly fixed. The new record raman_b1g_pair_breaking_vs_tsuneto_sum is an independent inline sum and kills the hole-block sign mutant. The constant-vertex record is still declared 'analytic' (cross_check.py:3917). Remaining: Removing the lattice metric (the NR-10 fix) passes all tests and the suite.
+- **NR-15** not fixed. q_indices=[(8,8)] gives chi(4,4)=0j against 0.2542+0.0723j in the full run. For omega=-0.3 the audits return min_imag 0.0, 0.0 and alpha 0.0 although nothing was tested. Index (24,-8) is wrapped silently. Remaining: Same as before; NaN would be right.
+- **NR-17** not fixed. Multiplying all Matsubara values except the lowest by -3 changes eliashberg_pade_dos by exactly 0.0. The code still uses Delta(i omega_0) in the BCS formula and Delta**2 instead of |Delta|^2. Remaining: Name and comment still promise a Pade continuation.
+- **M-2** **regressed**. Published d-wave J_s/T_inst at T/T_inst 0.12-0.53: 0.5549, 0.5758, 0.5563, 0.5042, 0.4283; own 1200x1200 integral 0.8223, 0.7298, 0.6351, 0.5384, 0.4419. Error -32.5 % at the lowest point; 0.13.0 published 0.8484 (+3 %). T_BKT 0.5934 against 0.5986 is fine. Remaining: See W27-7.
+- **M-3** **regressed**. Einstein phonon, 56 runs at 0.7-0.98 T_c: 0.16.0 returns a gap below 10 % of the solution in 10 runs, 0.13.0 in none. With a larger max_iter, 8 of the 11 bad runs end converged=True with gap 0 although lambda>1. At 0.97-0.99 T_c convergence improved. Remaining: See W27-2.
+- **M-4** not fixed. Scan with U=1.8, n=0.9, kT 0.12, 0.09, 0.05: 'FluctuationPairingRefusal Normal state Stoner-unstable (alpha_S=1.0615, alpha_C=-0.3551)'. All finished points are lost. Remaining: Return the finished points and mark the refused one.
+- **M-5** not fixed. RPA gap, U=1.75, nk_fs=16: Eliashberg maximum 0.38662, lifted max_gap 0.34544 (-11 %). Remaining: The smoothing is still not documented.
+- **M-6** not fixed. vertex_scale 1 and 2 with calibrate_to_kT_inst=0.1 both give max_gap 0.17808, without a warning (:974, :2506). Remaining: Refuse or warn when both are given.
+- **V-2** not fixed. d wave, kT_inst=0.05, own converged T_BKT/T_inst 0.846: nk=28 gives 0.977 with warnings [], nk=32 and 33 NaN, nk=48 0.686 with warnings []. Points with superconducting=False are still used. Remaining: estimate_bkt_temperature drops the new stiffness warnings (W27-5).
+- **V-3** not fixed. Same model (t=20 meV, d gap 1.5 meV) with defaults: in eV the window is 66.7 gaps, eta/gap 0.741, maximum B1g*t 1.765; in meV 3.2 gaps, 0.060, 9.768. The absolute 0.1 is still at :3126. Remaining: The default Raman and spectroscopy (+0.5) windows depend on the energy unit.
+- **V-4** not fixed. max_iter=3: superconducting=False, converged=False with lambda 2.33. Then the stiffness is 0.0532 with warnings [], morphology 'normal_ungapped', NMR ratio 1.0000 with warnings [], Pearl 2.02e5 A with warnings []. Remaining: Downstream results now look like a clean normal state. No converged field on the spectroscopy or Raman results.
+- **V-5** not fixed. zero_t_stiffness_extrapolated (:3055) is still the value at the lowest grid point (0.12 T_inst). Remaining: Rename or extrapolate.
+- **V-6** not fixed. Two nuclei labelled 'Cu': peak ratio 0.9738 or 0.9659 depending on their order; the true maximum is 0.9738. Remaining: Key by index, or refuse duplicate labels.
+- **V-7** not fixed. docs/cross_verification_matrix.md:31 still says '< 10^-3' and 'Exact Sum Rules' for nambu. Line 152 of the same file records 0.53 of a 4e-2 tolerance for the BCS ratio, i.e. 2.1e-2. Remaining: Correct the row.
+
+Notes on fixed entries:
+
+- **NB-6**: None found.
+- **NB-8**: No odd-parity seed name exists; superconducting stays False, but with a warning.
+- **NB-12**: Thresholds are still absolute energies. In meV units at 1.0005 T_inst a gap of 1e-7 t is still True (contrived).
+- **NR-2**: The formula breaks for a negative-definite tensor (W27-1). Pearl x/y are still in reduced coordinates.
+- **NR-3**: Default-window dI/dV of the function itself is unusable outside the band (W27-10).
+- **NR-6**: None found.
+- **NR-16**: It drops the stiffness warnings that it triggers.
+- **M-1**: None found.
+- **V-1**: None, apart from the 'eV' default (NB-10).
+
+### Status: fluctuation pairing, NMR, SDW and dimer RPA, effective models (WP28, WP32)
+
+Fixed: RP-3 / PR-10, EL-1 / PR-3, EM-2 / EF-2, EM-3 / EF-3, EM-4 / EF-4, EM-6 / EF-6, EM-8 / EF-9, EM-10 / EF-11, EM-11 / EF-12, EM-12 / EF-14, EM-15 / EF-17, EM verifier NEW-1 / EF-18.
+
+- **WP28 (PR-1..PR-13) overall** partly fixed. Correct with my inputs: PR-3, PR-6, PR-7, PR-10, PR-12, PR-13, and the published tab 1 (within 1-4 % of a converged mesh). Not complete: PR-1/2 (default mesh), PR-4, PR-5 (defaults), PR-8 (V_intra), PR-9 (V, layer potentials), PR-11 (Eliashberg, FLEX, search). See the RP and EL rows. Remaining: Several repairs cover only the route or the problem size used by the acceptance check.
+- **WP32 (EF-1..EF-19) overall** partly fixed. Correct with my inputs: EF-2, EF-3, EF-4, EF-6, EF-9, EF-11, EF-12, EF-13, EF-17. EF-1 and EF-8 are largely repaired. Not complete: EF-5 (bilayer default), EF-7 (labels), EF-10, EF-14, EF-15, EF-16. EF-8/EF-19 made correct t-J limits fail (W28-3, W28-4). Remaining: New errors in the cluster RPA (W28-1, W28-2) and in the t-J certificate (W28-3, W28-4).
+- **RP-1 / PR-8** partly fixed. pr8_compare_routes.py: J_perp, V_perp and layer potentials now reach RPA, Eliashberg and FTLM. The FTLM spin correlations equal exact_sector_ed of the same model to 5 digits (J_perp=0.8: rung -0.35614 both). V_intra=2 changes nothing: RPA 0.338451, FTLM nn -0.20095, model ED -0.15049. Remaining: The code reads getattr(model,'V',0.0), but the attribute is V_intra (W28-5). layer_fields and hz are dropped too: FTLM nn -0.20095, model +0.11442. No caveat is given; extra_caveats is never filled.
+- **RP-2 / PR-9** partly fixed. pr9_wannier_tj.py: t, t', t_perp, U and J_perp of the Wannier model are used; hubbard_ed nn -0.01040, rung -0.33722 equal a direct ED. With a layer potential of 1.5t, hubbard_ed stays at -0.01040/-0.33722 while the right values are -0.24260/+0.01434. Remaining: V, V_perp, layer potentials, t_x != t_y and different U per layer are dropped or averaged silently, and this wrong cluster decides strong_dominant_regime. A single-layer model raises ValueError (also in v0.13).
+- **RP-4 / PR-1, PR-2** partly fixed. Published value repaired: 1.026 -> 0.8121 (converged 0.792). Default mesh: own chi0 and own Fermi contour on 50 parameter points show 30 errors above 5 % (up to +23.5 %), all with passed=True. t'=-0.15, n=0.9, kT=0.06, U=1.4: package 0.4648, own 0.3800, no warning. Remaining: Only a warning was added, and it can stay silent (W28-6). The eigenvalue, the default nk_fs=24 and certificate.passed are unchanged.
+- **RP-5 / PR-12, PR-13** partly fixed. Two unlabelled or 'A' levels no longer agree by name; the Eliashberg route uses a gap overlap instead. Triangular bilayer t_perp=1.6, n=2.3: lambda 1.1955, sheet_sign_reversal True, but is_s_plus_minus False and 'unlabelled'. Triangular E doublet 0.0764/0.0734 is given as two levels of degeneracy 1. Remaining: No character tables beyond C4v and its subgroups. s+- is still reported as False there. The orthorhombic d wave is 'Ag' and regimes_consistent is always False.
+- **RP-6** not fixed. pr9b_single_layer.py: single layer on a 2x1 cluster (no plaquette) returns mean_intralayer_parallel_pair_conn 0.0, strong regime 'd_wave_intralayer', regimes_consistent True. The code of the final else branch is unchanged. Remaining: The single-layer strong verdict is still a constant, and values that were not computed are still 0.0.
+- **RP-7** not fixed. rp7_map.py: rows with certificate_passed False (DOS mismatch 79 % and 68 %) and lambda 1.1e-19 or 4e-18 have status 'ok'; robustness reports n_ok 3 and majority_channel 'Eu x4'. The function has no change since v0.13. Remaining: Failed certificates and zero eigenvalues still count as ok.
+- **RP-8** not fixed. Same bilayer (t_perp=0.9) with layer 2 stored in cell (0,0), (1,0), (2,1): alpha_S 0.63855 and A1g in all cases, inter_site_pair_weight 0.874, 0.793, 0.387 (pr_misc_rp7_rp8_speed.py). The code is unchanged. Remaining: The weight depends on the home cell; no note in the output.
+- **RP-9 / PR-11** partly fixed. run_fluctuation_pairing now raises for a wrong orbital count. run_linearized_eliashberg accepts a one-orbital kernel for a bilayer: lambda 0.0695 (right 0.1366), no warning. run_flex: alpha_S 0.5836 against 0.6504. Instability search: below_threshold_at_kT_min against kT=0.1145 (pr11_other_routes.py). Remaining: Eliashberg, FLEX and the search are unchecked. A surplus U list entry is accepted, a missing site gets U=0, np.int64 U raises TypeError.
+- **RP-10** not fixed. Code unchanged: Eliashberg at 1.25 kT with 0.95 x the scaled kernel, FLEX at 1.5 kT. The output blocks printed in pr8_compare_routes.py contain no temperature or scale for them. Remaining: The settings are not disclosed in the result.
+- **RP verifier M1, M2** not fixed. 2x2x2, U=8, t_perp=0.12: plaquette d 0.0620, extended s 0.1873, yet the strong regime is d_wave_intralayer and consistent True, while compare_rpa_with_cluster_ed says cluster 'other', agree False. t_perp=2.5: rung -0.0033 and d -0.0088, both negative, verdict s_pm_interlayer. Remaining: The two public functions still contradict each other at the package's own benchmark point.
+- **RP verifier M3 (PR-12)** partly fixed. Default tolerance 1e-9 -> 1e-6. Random hopping noise 1e-8 and 3e-7 keeps B1g/A1g/B2g. Noise 3e-6, 1e-5, 1e-4 and 1e-3 gives only 'A', and the triplet Eu doublet becomes two 'B' levels, with unchanged eigenvalues and no warning. Remaining: run_fluctuation_pairing does not expose the tolerance, and no message says that the symmetry was lost. Unsymmetrised Wannier90 input is usually above 1e-6.
+- **RP verifier M4 and minor (mapping error)** not fixed. compare_rpa_with_cluster_ed has no code for hz or layer_fields. nk_fs=(28,20): irrep purity 0.833, mapping error 0.0089, passed True, no warnings (rp_minor_mapping.py). Remaining: Fields are dropped without a note; fs_symmetry_mapping_error is not used.
+- **EL-2 / PR-4 (default broadening)** partly fixed. Own FFT spectral reference, checked against a 1D DOS integral. t'=-0.2, n=0.86, kT=0.1: rates -16/-14/-14 % at nk=64 and -15/-13/-13.5 % at nk=128 (v0.13 -26 to -33 %). t'=-0.15, n=0.9: -27 % (64), -19 % (128). No warning. Remaining: The error near van Hove fillings is only halved and still does not vanish with the mesh. Away from them it grew, and the warning became silent (W28-8).
+- **EL-3 / PR-4 (published tab 2)** partly fixed. pr4_published_tab2.py: M site at 85 K, U=0: 1.2553 against own 1.3427 (-6.5 %); U=1.6: 41.14 against 47.20 (-12.9 %), at 460 K -11.4 %; O site -5.7 to -7.8 %. alpha_S is right. Before, the values were 1.7 to 4.8 times too small. Remaining: All rates are 6-13 % too small; the 'known errors' note was removed and the page does not state the error (W28-13).
+- **EL-4** partly fixed. The search now adds 'Fermi-surface-only' to its warnings. run_linearized_eliashberg itself is unchanged: t'=-0.22, n=0.85, U=1.8, kT=0.08, nk=32, nk_fs=48 gives lambda 0.4404 and mean Z 2.265 (full zone 0.21 and 1.69 in the audit) with warnings []. Remaining: The direct solver gives no hint, and the size of the error is not documented.
+- **EL-5** not fixed. The suite is unchanged and still declared 'independent_implementation', 'free_fermion'. el5_mutants.py: normal vertex x3 and pairing vertex x0.7 -> suite passed, instability_root 4.2e-4/7.1e-4; eta x1.8 -> suite passed, Korringa 1.1e-2/3e-2. Remaining: The suite cannot see a wrong Eliashberg vertex or a wrong NMR broadening.
+- **EL-6 / PR-5** partly fixed. Right only for dim <= 1024. All defaults (n_matsubara=16, nk_fs=16, dim 1536-1664): triplet [0.015145, 0.015145, 0.005956, 0.003869] labelled (Eu,2),(Eu,1),(Eu,1); dense gives 0.005956 twice. Same in C++ and Python. The acceptance check uses 10 frequencies and nk_fs=12. Remaining: At the default size the second copy is still missed, without a flag (W28-7).
+- **EL-7 / PR-6** partly fixed. static_limit_error_rel is None when not computed. pairing_tail_fraction is still 0.0 and gives no warning at n_matsubara=6, where the vertex tail is 0.94 of its static value and mean Z is 1.080 against 1.160 at 64 frequencies (el7_tail.py). Remaining: The cutoff warning still cannot fire with default arguments.
+- **EL-8 / PR-7** partly fixed. hf_mode='full' raises ValueError; gap_max_iter, gap_tol and seed reach the solver. With gap_max_iter=1 and gap_tol=0.9 the search returns 'below_threshold_at_kT_min' with converged=True at every point; the right answer is kT=0.1164 (el7_tail.py). Remaining: There is no convergence flag for the eigen solver (W28-11, contrived settings).
+- **EL-9** not fixed. fluctuation_dynamic.py has no change. matsubara_rpa with m_start=2 returns alpha_spin 0.196 instead of 0.578 without an error (pr_misc_rp7_el9.py). Remaining: Partial windows are still accepted. This is a contrived use.
+- **EL-10** partly fixed. The option label is now 'Hyperfine Form-Factor Baseline'. Unchanged: the page text 'K >> 1 signals antiferromagnetic fluctuations ... its Korringa ratio stays near unity' (O site is 0.48 at U=0), physics_validation.md:51 with both '<= 0.05 %' and '1.3e-4 to 1.7e-3', CHANGELOG:196 '1/omega^2 decay'. Remaining: Three wrong statements remain.
+- **EL verifier M1 (PR-2, search and Eliashberg)** not fixed. t'=-0.15, n=0.89, U=1.55, target 0.3: kT 0.1563 (default nk_fs=20), 0.1528 (32), 0.1311 (48), status instability_found, no mesh warning. run_linearized_eliashberg lambda for nk_fs 16/20/32/48/64: 0.4297, 0.4520, 0.4616, 0.4053, 0.4273, warnings []. Remaining: The two-mesh comparison exists only in run_fluctuation_pairing. The default search temperature is 19 % too high here.
+- **EL verifier M2, M3, M4** not fixed. omega_cutoff=10 gives actual cutoffs 36.9, 12.8, 11.8 without a warning. Band insulator with gap 2t: finite 1/T1 0.0108 per s, Korringa ratio 1.2e5, no warning. field_direction=(0,0,0): rate 19.71 against 13.14, ratio inf, accepted. The hf_mode part of M2 is fixed. Remaining: All three behaviours remain; the band-insulator run now has no warning at all.
+- **EM-1 / EF-1** partly fixed. 180 own cases against my Hartree-Fock functional: v0.13 stripes were up to 0.62t too high in 19 of 60. Now 5 of 180 are too high, by at most 0.0099t. Example: t'=0, U=6, n=0.75, double stripe m 0.3206 against 0.6514, converged=True. Run time 0.04 -> 0.2 s. Remaining: A few doped stripes still end in a slightly higher state (< 0.01t) with converged=True.
+- **EM-5 / EF-5** partly fixed. Real-space HF+RPA on my own cluster: with prim_site_positions_frac given, all values agree to 4 digits. Without it, the bilayer AFM at q=(1/2,1/2,1) gives 0.0166 where the Goldstone mode is 133.67; both layers get position 0. That is the originally reported case. Remaining: Positions are guessed from hopping sizes (W28-9). The new argument is not in the docstring and no warning is given.
+- **EM-7 / EF-8** partly fixed. Each coupling scaled in 23 set-ups. J_K +-2 % and more is refused in nearly all; boson V refused at 10-30 %, hopping at 1 %; CEF exchange at 5 %. Still certified: default bilayer t-J with J +5 % and +10 %, boson V +-5 %. One-point sequences are refused. Remaining: The t-J certificate accepts J +10 % at all defaults. The stricter test also refuses correct limits (W28-3).
+- **EM-9 / EF-10** partly fixed. Default bilayer t-J at U=128-1024 is certified. Still refused: the default include_three_site=False (while J x0.7 and x0.9 pass the asymptotic test), and exact Jackeli-Khaliullin cancellation at J_H=0 (dE 1.7e-13, SOC 140 and 400). Remaining: The rounding floor is relative to e_scale, which is itself rounding noise (1.5e-11) in that case. Newly refused: half-filled Hubbard to Heisenberg (W28-3).
+- **EM-13 / EF-15, EF-16** partly fixed. Repaired only for a 2-site SectorResolvedThermalSolver result at q=0, pi/2, pi. Same dimer, six bonds: sector T_N 9.70 K (own 9.71); FTLM, TPQ and a raw array say stable, lambda 0.36. 4-site clusters: own T_N 13.1 K, package stable, chi(pi) 0.356 against exact 1.913. Remaining: Other solvers, larger clusters and the dynamical route are still one moment. With documented delta=+-2 the dynamical route lowers chi(pi) (1.82 against exact 3.42, J'=0.6, 5 K). See W28-1, W28-2, W28-12.
+- **EM-14 / EF-14** partly fixed. q lists without q=0 are right within 3 % (J=2.2; [pi] and [2.5, 1.0]). On an omega >= 0 grid the used chi0 is about half the exact one at every q, 0.49-0.60, for all four clusters tested, with no warning. Remaining: The omega >= 0 grid still gives half the susceptibility silently.
+- **EM-16 / EF-13** partly fixed (corrected, see below). Boson chains with L=6 and L=5, all energies times 0.001, 1 and 1000: identical verdicts and exponents. Remaining: energy_tol is now a fraction of the largest |E| in the sequence, but docstring, warning text and to_summary_dict still print it as before.
+- **EM-17** not fixed. compare_hubbard_and_tj_strong_coupling with (256,128,64,32): energy order 2.2040 +- 0.064, pair binding 2.763 +- 0.252, against 2.0017 and 1.985 ascending; the same numbers as in the finding. The '2nd-order observable pullback' wording is unchanged. Remaining: The U list is neither sorted nor checked; the name O_eff^(2) is still wrong.
+- **EM verifier NEW-2 / EF-7** partly fixed. 'neel' in (1,1,1) and 'double_stripe' in the default cell are refused; a stripe seed that ends in the Neel state is labelled 'neel'. 'neel' in (2,1,1) still gives the x stripe (F -0.25011, true Neel -0.46588), and the label is still 'neel'. Remaining: In small cells the requested name is returned whenever the pattern coincides in the cell. (3,2,1) with 'neel' is accepted and labelled 'neel'.
+- **EM verifier NEW-3 / EF-19** **regressed**. 2x2: a correlation observable was added and J x1.1 is refused. For 3x2, 4x2 and 3x3 clusters the added pair compares different quantities (3x2 half filling: -0.3964 against -0.4471), so correct limits certified by v0.13 are now breakdown_refused (ef19b_triplet_gs.py). Remaining: See W28-4. gap_abs_error still compares different gaps (3x2, two holes: 0.0152 against 0.0).
+- **EM verifier NEW-4** not fixed. Dimer solved with g=3.5, then dressed with the default g=2: change of chi -5.4/-7.6 % against -1.8/-2.6 % with the matching g; no warning (ef17_misc.py). Remaining: The g factor is neither checked nor mentioned, although a sector result could carry it.
+- **EM verifier NEW-5** not fixed. The code still scans upward in T and stops at the first crossing of 1. My coupled-dimer examples no longer cross twice, because the staggered mode is now included; so no numerical failure was found. Remaining: Contrived; read from the code only.
+
+Notes on fixed entries:
+
+- **RP-3 / PR-10**: None found.
+- **EL-1 / PR-3**: None found.
+- **EM-2 / EF-2**: None found.
+- **EM-3 / EF-3**: None found.
+- **EM-4 / EF-4**: None found.
+- **EM-6 / EF-6**: None. The pairing routes already refused spinor input.
+- **EM-8 / EF-9**: The same kind of mismatch was introduced in hubbard_to_tj (W28-4).
+- **EM-10 / EF-11**: None found.
+- **EM-11 / EF-12**: None found.
+- **EM-12 / EF-14**: A residual of 5-20 % at q=pi for excitations within 5 eta of zero; no note.
+- **EM-15 / EF-17**: None found.
+- **EM verifier NEW-1 / EF-18**: At J' != 0 and q != 0 the weight inherits the one-moment form of EM-13.
+
+Corrections by the second check:
+
+- **EM-16 / EF-13**: reported as "fixed"; correct: partly_fixed. v5_units.py, v5b_units_flip.py: the boson and t-J routes are unit invariant, the Kondo route is not. L=3, J_K=1.0, U=24: at t=1 'asymptotic_converging_but_large_finite_residual' (error 0.1637); all energies times 0.001: 'certified_within_tol' (0.1113). One flip in 135 cases.
+
+### Status: purification, fermion chains, Kondo, Anderson and multilayer models (WP29-WP31)
+
+Fixed: PF-2 (published finite-T data), PU-2 (PF-3), PU-3 (PF-4), PU-4 (PF-5), PU-5 (PF-6), PU-6 (PF-7), PU-7 (PF-11), Verifier PU M1 (tests of C), Verifier PU M2, M3 (PF-8, PF-9), Verifier PU M4, M5 (PF-4, PF-10), FC-1 (FK-1), FC-4 (FK-5), FC-7 (FK-9), Verifier FC M1, Verifier FC M3, KM-1, KM-3 (FK-12), KM-5 (FK-13), KM-6 (FK-14), KM-7, KM-9 (page texts), KM-10 (FK-15), KM-15 (FK-21), KM-17 (FK-17), Verifier KM M1 (FK-22), Verifier KM M4.
+
+- **WP29 (PF-1 to PF-11)** partly fixed. PF-2 to PF-5 and PF-7 to PF-11 agree with own exact diagonalisation on new inputs. PF-6 is a refusal. PF-1 has a flag, but the flag is silent on truncated open chains and three callers drop it. See the PU rows. Remaining: False converged=True; lost flag; run time 2-9 times longer.
+- **WP30 (FK-1 to FK-10, FK-12)** partly fixed. FK-1, 3, 5, 6, 9 and 10 hold on new inputs. FK-2 (scans), FK-4 (impurity engine), FK-7 (hz scans) and FK-8 (degenerate U=0) are repaired only in part. See the FC rows. Remaining: The C++ batch scan ignores vacancy_sites and uses hz without g mu_B; the C++ impurity Lanczos still stops at 160 steps.
+- **WP31 (FK-11 to FK-22)** partly fixed. FK-11, 13, 14, 15, 17, 21 and 22 hold on new inputs. FK-16 leaves out the impurity chain, FK-18 changes only the flag, FK-19 leaves out the multilayer model, FK-20 leaves out J<0 and one vacancy in an open chain. Remaining: See KM-2, KM-13, KM-14, KM-16 and verifier KM M3.
+- **PU-1 (PF-1)** partly fixed. Triangular 4x3, chi 24, 2 K: C 34.2 (exact 1.89), now converged=False with warnings; kagome 12 also flagged. But the open XX chain with 32 sites, default chi 24, 0.7 K gives C 0.6988 (exact 0.5570) with converged=True and no warning (pu1_tebd.py). Remaining: Flag silent for TEBD chains and mild 2D truncation; dropped by compare_finite_t_solvers, LocalMultipletExpansion.solve and the NMR pipeline.
+- **FC-2 (FK-2, FK-3)** partly fixed. V_imp, V_prime and omitted t_perp scans agree with single runs. A scan with vacancy_sites=(2,) and mps or camps gives -5.01747, -4.22863; own ED and single run -3.51552, -2.61481. fc2_scan.py, fc2_ref.py. Remaining: vacancy_sites is still dropped by the C++ batch route (W30-1).
+- **FC-3 (FK-4)** partly fixed. 7-ring U=250, 4x2 U=150, 8-ring U=1000: energy within 5e-11 and gap to 8 digits of own ED, converged after 458-1526 steps. The C++ impurity engine still runs one 160-step pass: L=60, U=8, V=0.1 gives S2 0.594 (exact 0), 'exact'. Remaining: cpp/impurity_eigen.hpp:1125 (W30-6).
+- **FC-5, KM-12 (FK-6)** partly fixed (corrected, see below). 20 count specifications in 7 families: partial or inconsistent counts are refused, n_elec is honoured by the impurity chain, n_up on kondo_lattice_1d is refused. A transverse field is refused in all 6 families tried. fc5678.py 5, km6_pam.py. Remaining: none
+- **FC-6 (FK-8)** partly fixed. U=0 now always gives 'none_free_fermion ... vanish identically'. On an 8-ring with (2,2) at U=0, ED returns connected pair correlations up to 0.0217 and a sum of 0.0487, seed dependent, beside that text. CAMPS on a 6-ring at U=0.02 still says onsite_singlet_s_wave. fc6_deg.py. Remaining: The label depends on U==0, not on the computed values; the certificate sentence is unchanged.
+- **FC-8 (FK-7)** partly fixed. V' in a 7-site chain, a 4-ring and a 3x2 ladder agrees with own ED to 1e-9; g mu_B is applied in single runs; transverse fields are refused. In C++ batch scans of 'hz' the factor g mu_B is missing: -3.37161 against -3.85161. Remaining: hz scans with mps/camps in four families (W30-3).
+- **FC-9, KM-11 (FK-10)** partly fixed (corrected, see below). 16 cases with fields of 15-30, levels to -40, mu 25 and U_bath -14 in all families: MPS and CAMPS (C++, Python) stay in the requested sector and never fall below the ED energy. fc9_sector.py. Remaining: none
+- **FC-10** partly fixed. The C++ class returns None when the variance was not computed, and ED variances are measured. The Python spinless ED still omits density_corr_conn and density_distances at 21 sites; C++ returns them. km6_pam.py. Remaining: Missing Python keys above 18 sites.
+- **Verifier FC M2** not fixed. SpinModelSpec(family='hubbard_2d', n_sites=8, n_up=2, n_down=2) still solves the default 3x3 cluster (E -9.60734). l1=4, l2=2 with n_sites=12 is accepted without a message. fc5678.py 5. Remaining: n_sites is ignored for hubbard_2d.
+- **Verifier FC M4, M5** not fixed. C++ CAMPS magic on 5 sites: 2.1360, 2.1698, 2.1426 for three seeds, without an error bar (exact 2.1580). The ED certificate states max_iter 220 while lanczos_iterations is 810. km_misc.py cert, fc10_cert.py. Remaining: Sampled magic has no error; wrong max_iter text (lab.py:5955).
+- **KM-2 (FK-16)** partly fixed. Kondo chain L=6, N=4, J_K=4: S2 1.043, now 'unconverged_spin_symmetry'; also for the Anderson lattice and multilayer. The impurity chain is left out: L=8, U=10, V=0.2 gives S2 0.98 (exact 0), labelled 'high'. km2_siam_s2.py. Remaining: anderson_impurity_1d (W30-5).
+- **KM-4 (FK-11)** partly fixed (corrected, see below). Three Kondo chains, every allowed 2Sz, C++ and Python: charge gap equals own ED to 1e-9 (2.57427759, 0.08573583, 0.35259108). Multilayer 2x1x2, N=2, 3, 4, six sectors: 1.606502, 0.283481, 3.447430, as own ED. km_klm.py 4, km_misc.py 4. Remaining: none
+- **KM-8** documented only. L=3, U=6, V=0.1: quasiparticle_pole_gap_c is still 2.8097; charge_gap is None. The page now calls the value 'Local 1-cell pole spacing'. km6_pam.py. Remaining: The key name still says quasiparticle.
+- **KM-13 (FK-20)** partly fixed. Two vacancies, Delta 3 and -2, polarised sector and field now give domain_valid=False. Still True: open 13-site chain cut in two by a vacancy, Delta=-1 (K = 35124, curve -2811), and J<0 with K 0.75 instead of 1.5. km13_tll.py. Remaining: W30-8.
+- **KM-14 (FK-18, verifier KM M2, M5)** partly fixed. Page statements now agree with the data. s_pm_sign_reversal_verified is False for 3 and 4 layers. dominant_pairing_regime is still 'interlayer_singlet_spm_wave_dominant' there, although the band sums are None. km_misc.py 18. Remaining: multilayer_hubbard.py:1449 gives the s+- name when p_ba is None.
+- **KM-16 (FK-19)** partly fixed. Anderson lattice L=3 and impurity L=5, 7: ED equals converged MPS. Multilayer 3x1x2 (2,2), equal energies -5.4237317: ED 1.767525, MPS 1.378261, as in v0.13. Own ED gives both numbers for two different cuts. km16_own.py. Remaining: cpp/multilayer_hubbard_eigen.hpp:2220 and the Python copy cut after 6 modes, which is not a set of whole sites.
+- **Verifier KM M3 (uniform field, impurity chain)** **regressed**. The single-run energy now has the uniform field (4 sites, B=0.8: -5.2047929737, own ED the same). The field is lost in camps/mps scans, sector thermodynamics and the finite-T impurity solver: U(5 K) -4.773464 as at B=0, own -5.060957. sectors_fermion.py. Remaining: W30-2.
+- **Verifier KM M6, M7** not fixed. M6: Kondo chain L=4, J_K=1.5, hz=0.01: 'gap' stays 0.4447319, spin_gap None. M7: a delta_eps_inner scan on a 2x1x3 spec with layer_potentials gives -4.973568, -4.459918; single runs -4.874490 at both points; no message. km6_pam.py, fc2_scan.py. Remaining: Silent change of meaning of 'gap'; dropped layer_potentials (lab.py with_param).
+- **Verifier KM M8** not fixed (corrected, see below). Degenerate rings of the Kondo chain were not run with several seeds. Remaining: unknown
+- **Verifier KM M9** not fixed. docs/haldane_tll_kondo_s2_explorer.html: the mousemove handler still uses offsets 62 and 82, the plot uses padL=78 and padR=24. Code read. Remaining: Hover readout shifted by up to 16 px.
+
+Notes on fixed entries:
+
+- **PF-2 (published finite-T data)**: none
+- **PU-2 (PF-3)**: none
+- **PU-3 (PF-4)**: Run time 4.9 to 23.9 s (open) and 4.0 to 37.9 s (ring).
+- **PU-4 (PF-5)**: none
+- **PU-5 (PF-6)**: Two docstrings still promise tdvp2 for arbitrary range (W30-11).
+- **PU-6 (PF-7)**: none
+- **PU-7 (PF-11)**: none
+- **Verifier PU M1 (tests of C)**: No test covers the flag on an open (TEBD) chain.
+- **Verifier PU M2, M3 (PF-8, PF-9)**: none
+- **Verifier PU M4, M5 (PF-4, PF-10)**: none
+- **FC-1 (FK-1)**: The 62-orbital limit also applies to MPS/CAMPS models.
+- **FC-4 (FK-5)**: none
+- **FC-7 (FK-9)**: A 3-leg cluster is still called a rung-singlet insulator, though three spins cannot form a singlet.
+- **Verifier FC M1**: none
+- **Verifier FC M3**: none seen
+- **KM-1**: none
+- **KM-3 (FK-12)**: none
+- **KM-5 (FK-13)**: none
+- **KM-6 (FK-14)**: Asymmetric level with n_f 0.85 is still called local-moment.
+- **KM-7, KM-9 (page texts)**: none
+- **KM-10 (FK-15)**: none
+- **KM-15 (FK-21)**: none
+- **KM-17 (FK-17)**: Run time (W30-10).
+- **Verifier KM M1 (FK-22)**: none
+- **Verifier KM M4**: none
+
+Corrections by the second check:
+
+- **FC-9, KM-11 (FK-10)**: reported as "fixed"; correct: partly_fixed. Single runs hold. C++ batch scans still use the old penalty. Kondo L=4, 2Sz=0, hz=8: scan -12.909, own ED -5.06857. Anderson lattice L=3, hz=20: -29.968, own -10.10912, 'high'. Multilayer 2x1x2, hz=18: -20.3147, own -3.1325, 'high'. v_scanpen.py.
+- **KM-4 (FK-11)**: reported as "fixed"; correct: partly_fixed. Right at hz=0 (own ED, C++ and Python). In a field the multilayer charge gap is wrong: 2x1x2 (2,2), hz=1.5: 2.7356, own 3.9000; 2x1x3, hz=2: -0.9620, own +0.5780. The Kondo class returns None in a field. v_mlgap.py.
+- **FC-5, KM-12 (FK-6)**: reported as "fixed"; correct: partly_fixed. n_up, n_down and n_elec are refused or honoured in seven families. But two_sz=2 or sz_target=1 with n_elec=4 returns the (2,2) result without a message in Hubbard, impurity, Anderson-lattice, multilayer and custom_fermion_lattice; the last also fills in a missing n_down. v_counts.py.
+- **Verifier KM M8**: reported as "not_tested"; correct: not_fixed. Kondo ring L=3, N=2, J_K=1: intra-sector gap 1.9e-14, f-f bond correlations -0.7012, 0.0027, 0.0027 although the three bonds are equivalent. The certificate says 'exact' and has no word on degeneracy. Same for three seeds. v_m8.py.
+
+### Status: relaxometry, NMR/ODMR fits, open systems, ruby pairs, excitation KMC (WP33, WP34)
+
+Fixed: SR-2, SR-10, SR-12, SR-13, SR-14, SR-17, SR-19, SR-verifier item 1 (NV-17), SR-verifier item 2 (NV-23), SR-verifier item 3 (NV-18), SR-verifier item 6 (NV-25), SR-verifier item 7 (NV-21), OS-3, OS-4, OS-5, OS-7, OS-13, OS-17, OS-23, OS-24, OS-26, OS-verifier M3 (OP-2), OS-verifier M4 (OP-28).
+
+- **SR-1** partly fixed. nv01_bridge_lattices.py, uncorrelated spins vs own real-space dipole sum: 12x12 sites 0.9998, 14x10 0.9989 of exact. 24x24 at 25 A: 0.887; 16x16 at 15 A: 0.923. A 'mesh too coarse' warning is given in both. v0.13 fell by orders of magnitude in silence. Remaining: Too coarse meshes are warned about, not refined; the rate stays 8-11 % low in the cases tested.
+- **SR-3** partly fixed. nv12/nv03, ferromagnetic layer vs own q integral, a = 5 A: 1.0048 (8 A), 1.0002 (50 A), 0.9997 (100 A), 1.0095 (400 A). With a = 3 A: 1.10 at 60 nm, 0.73 at 100 nm, 0.20 at 150 nm, warnings []. Remaining: The refinement is capped at 512 points per axis (resonance.py ~2228). Beyond about 50-100 nm the rate is again wrong by up to 5x without a warning.
+- **SR-4** partly fixed. nv04: single-exponential T2 pulls have std 1.11-1.18 and agree with own Gauss-Newton to 1.5e-7. The stretched fit still returns grid points: noise 0.02, |z|>3 in 41 % and error exactly 0 in 30/80; noise 0.005, |z|>3 in 96 %, error 0 in 77/80. Own fit: 0-1 %. Remaining: fit_nmr_t2_decay with stretching (resonance.py ~4783-4806) still has the original defect for T2 and beta.
+- **SR-5** partly fixed (corrected, see below). nv05_q_area.py, rate/exact with the area omitted: square 0.9996, oblique disc 0.9997, mesh with rounding noise 0.9995 (v0.13: 34.8) are fixed. Log-spaced tensor mesh 0.0068 (v0.13: 1.026), polar mesh 0.0034 (v0.13: 139.7), random points 0.455. No warning. Remaining: Non-uniform meshes give a silent factor 150-300 too small; the log-spaced tensor mesh was right before. See W33-2.
+- **SR-6** partly fixed. nv01/nv06: triangular lattices 0.942-0.9997 of the own dipole sum. With the package's default q mesh: honeycomb 1.460 (periodic) and 1.498 (open), kagome 1.314, no warning; with the true site area passed 0.973-0.999. Triangular mesh folded into the hexagonal zone 1.159, tilted torus 1.143. Remaining: Default site area is wrong for honeycomb and kagome; folded or tilted triangular meshes use square reciprocal vectors. See W33-3.
+- **SR-7** partly fixed. nv07_t1_fits.py: pulls of the T1 rate have std 1.02-1.10 for I=5/2 central line, 63Cu NQR, I=9/2 and I=5/2 2nuQ. The quoted width error is always 0.050, own covariance 0.128/0.320/0.178; |sigma-true|>3 errors in 25/60/50 % of fits. Remaining: The error of the log-normal width is capped by the fine scan window (resonance.py ~4620-4634). See W33-9.
+- **SR-8** partly fixed. nv08_19_20.py, I=3/2, 5/2, 7/2, eta 0-0.4, vs own Redfield matrix: exact at 0, 0.1 and 2 uT, factor 2 gone. From 20-100 uT the recovery at 0.2 T1 changes 0.8607 to 0.8073 (I=3/2, eta 0.4) because only one member of the Kramers doublet counts as saturated. Remaining: A splitting of 0.1 kHz switches the grouping, so the initial rate jumps by up to 1.4. See W33-8.
+- **SR-9** partly fixed. nv09_22_inputs.py, 27Al at 9 T: tensor values are now passed on, but a rotated EFG gives plateau lines at 83.84-115.835 MHz, while the probe itself has 98.39-103.45 MHz; gamma x0.9 gives 99.845 instead of 89.934; K = diag(0,0,0.02) gives 100.51 instead of 101.844. Remaining: simulate_plateau_spectrum (resonance.py ~3281-3306) still drops EFG orientation, custom gamma and anisotropic Knight shift in silence.
+- **SR-11** partly fixed. The depth now depends on the width: 0.191/0.0459/0.0054/0.0015 at fwhm 0.05/0.5/5/20 MHz (was 10 % throughout). The curve is 1+0.05 dip/(1+(0.05/0.30)|dip|) with two unexplained constants at resonance.py:1382; no comment, docstring or key says that it is a display scaling. Remaining: Still not a photoluminescence ratio, and still named and exported by downfolding.py:2547 as one.
+- **SR-15** not fixed. No WP33 test was added and the four named test files are unchanged. nv21_mutate_tests.py: bridge rates x10, T2 errors x1e-6, T1 errors /10 together: 29 tests, 0 failures. test_p1_p2_lattice_kmc_cce_and_screening.py:382 still asserts only '> 0'. No cross-check of the bridge exists. Remaining: All of SR-1 to SR-7, SR-12 can come back unnoticed.
+- **SR-16** partly fixed. nv16_fit_field.py: fixed-direction fit misses 1 of 120 cases (v0.13: 10). The 3D inversion is byte-identical to v0.13: 4 of 9 noise-free cases wrong, e.g. 63Cu 2.0 T returned as 1.4137 T with rms 0, 75As 2.0 as 1.0705 T with rms 0, 139La 0.6 as 0.4433 T. Remaining: Three-dimensional search unchanged; no ambiguity flag when a different field fits exactly.
+- **SR-18** not fixed. The docstrings of _pearl_screening_transmission (resonance.py:1970) and stray_field_singlet_triplet_gradient_rate are unchanged: nothing says that the factor is wrong for in-plane moments inside the film. Remaining: Documentation of the valid geometry.
+- **SR-20** not fixed. nv20_node.py: the test 'product <= 0.0' is unchanged (resonance.py:1446). One S=1/2 line placed on coarse nodes (i/79 of the window) is found twice in 153 of 180 cases; at 234 other round positions once. Remaining: Double intensity for a resonance on a coarse node.
+- **SR-verifier item 4 (NV-19)** partly fixed (corrected, see below). nv19_bridge_cycle_with_nucleus.py: without a nucleus the dark-wait populations are right. With NV + 15N the rows are [0.2141,0.1217,0.6642] ... [0.19,0.1433,0.1901], sums 1.00 to 0.52, instead of [0.1914,0.6171,0.1914] relaxing to 1/3. v0.13 returned traced populations. Remaining: Nuclear partial trace is missing, see W33-1.
+- **SR-verifier item 5 (NV-20)** partly fixed. nv09_22_inputs.py: lineshape 'gauss', resonance_type 'nmr_satellite' and unknown presets are refused. Still accepted in silence: no spin and no isotope (spin 1/2 assumed), 'nqr' for spin 1/2, 'nqr_3nuQ' for I = 3/2 (last harmonic used). Remaining: Impossible NQR lines and a missing spin are replaced by defaults.
+- **SR-verifier item 8 (NV-22)** partly fixed. nv09_22_inputs.py: efg_rotation now rotates the tensor, transitions equal the scalar input. eta_sigma is still ignored for tensors. canonicalize_efg returns the axis [0,0,1] while the Hamiltonian axis is [0.72,-0.27,0.64]. Remaining: eta_sigma dropped; canonicalize_efg inconsistent (W33-10); from_efg still puts the axial shift along crystal z (code unchanged).
+- **SR-verifier item 9 (preset overrides)** not fixed. nv_item9.py: PyrochloreSpinIceModel(material_preset='Dy2Ti2O7', J_global_K=-1, D_dipolar_K=0, mu_eff_muB=5) keeps -3.72, 1.41 and 10 without a message. Remaining: Explicit parameters are dropped when a preset is named.
+- **WP33** partly fixed. NV-2, 10, 12-15, 17, 18, 21, 23, 24 (layers), 25 fixed. NV-1, 3, 4, 6, 7, 8, 9, 11, 16, 20, 22 partly. NV-5 and NV-19 are worse in some cases. No regression test was added for WP33. Remaining: See the single items and W33-1, 2, 3, 6, 8, 9, 10.
+- **OS-1** partly fixed. op01_04_matched_engine.py: KMC master equation with excited hooks equals own master equation with Z_exc/Z_gnd at 10-300 K (N2/R 75.5846, 0.8985, 0.2985, 0.1730, 0.1341). In build_jamison_imbusch_ruby_spec the pair/ion constant divided by Z_exc/Z_gnd is 6.9, 10.3, 12.3, 13.9, 14.9: it must not depend on T. Remaining: open_system.py:2068-2095 still omits the ground-pair partition function (factor 2.2 between 10 and 300 K).
+- **OS-2** partly fixed. op_kmc_interacting.py, 60 K, 2 cm^-1 window: interacting KMC 0.176+-0.027, exact 0.167 (v0.13: 3.36 against 0.207). The acceptor gate now reaches the mean-field engine. With f7_excited_models the engine gives N2/R 1.836 at 77 K, exact 0.2985. Remaining: build_matched_mean_field_f9_engine is now wrong by 5-11x with excited models, see W33-4.
+- **OS-6** partly fixed. Linear transients agree with own extended-precision exponential to 5e-13 (v0.13: 0.155). Nonlinear, own implicit reference, 1 ms grid: capture 1e4 and 3e6 /s right to 1.5e-4; 3e7 /s gives pair population 0.1057, own 0.0858 (op_rate_engine2.py). Remaining: Substeps are capped at 4096 without a warning (open_system.py _advance), so capture above about 1e7 /s on a 1 ms grid is again wrong.
+- **OS-8** partly fixed. Direct propagate_pulse_sequence is exact, also for 14N with 441 states (43.18929, own Simpson 43.18943). Public protocols are unchanged from v0.13 (op09_readout.py): laser 50 /us, 3 us window: contrast 0.0367, converged 0.0515; 10 /us, 3 us: 0.0892, converged 0.0993. Remaining: pulsed_odmr.py:187 still passes readout_substeps = 16, which selects the old trapezoid. CHANGELOG claims exact readout.
+- **OS-9** partly fixed. op10_transitions.py: rates_by_ms pumps scale with the laser; unknown keys, kinds, laws and relaxation names are refused. ISC with law='arrhenius', Ea_K=500 at 30 K, with reverse=True or with rate_multiplier=5 still gives exactly the reference 0.84679. Remaining: law, Ea_K, reverse and rate_multiplier are still ignored in silence with rates_by_ms or channel_rates; a missing sublevel counts as rate 0.
+- **OS-10** partly fixed. op12_distributions.py: lognormal mean is now the arithmetic mean (2.026+-0.011 for 2), Gauss-Hermite refuses non-Gaussian input, misspelt keys are refused. {'lognormal', 'std':0.7}, {'uniform','mean','sigma'} and {'gaussian','sigma_log'} still give the undistributed value with error 0. Remaining: Accepted but unread width keys; average_callable_over_distributions ignores an unknown parameter name.
+- **OS-11** partly fixed. op_rate_engine2.py: degeneracy_ratio = density_ratio (0.56817), rate_per_s 500 gives 2.0 (own 2.0), a manual reverse rate is used. Still silent: level with E and manifold loses E (6.27 instead of 8.78), level keys 'Arad' and 'g', misspelt top-level keys and channel_weight sublevels. Remaining: Level keys and top-level keys are not checked; solve_steady_state ignores nonlinear_terms without a message.
+- **OS-12** partly fixed. op12_13_23_24_misc.py: E0_N1 on 3nn and J_N2 on 4nn work; J_cm and J_4nn on 3nn are refused, also by the dict route. acceptor_thermal_factor_callable(floor='c0') without c0 still uses 0 (0.165 instead of 0.416). Remaining: Missing floor name and unknown names in dynamic_params routes are ignored.
+- **OS-14** partly fixed. Own Clebsch-Gordan construction of V(1/2->3/2).S gives strengths 1.6667 and 3.0000 per state; the package gives 1.6667 and 3.0000, ratio 1.8. Remaining: to_rate_engine_excited_manifold still gives every level the same rate. It now differs from the zero-phonon callable with default weights too: 0.369 against 0.300 at 77 K. See W33-7.
+- **OS-15** partly fixed. No R photon now gives inf or nan with error nan. With n_realizations=1 the result is N1/R [1.958, 0.370] with standard error [0, 0], still labelled leave-one-out jackknife. Remaining: Error 0 for one realisation (_jackknife_ratio_of_means, _jackknife_mean_and_se, excitation_kmc.py:1286-1327).
+- **OS-16** partly fixed. Closed system with 60 steps: 400 of 400 walkers are now reported as truncated. Interacting KMC with a cap of 8 excitations, pump 1e6 /s: mean 7.98, no key and no warning. Remaining: max_simultaneous_excitations is still reached in silence.
+- **OS-18** partly fixed. op22_mutation.py, tolerance 0.03: original 0.006 passes; rates x1.3 0.054, x30 1.40, zero 0.826, uphill without Boltzmann factor 0.188, one-way gate 0.071 all fail. README row 155 now names the inline reference. Remaining: The ruby_pair record is still only the Lande rule; no preset, line strength or partition function is checked. Network and distance law come from the package.
+- **OS-19** partly fixed. Without a pump the rate engine returns zeros and a warning. Two disconnected closed blocks still give one arbitrary mixture (N/R 3.21), warnings []. The Lindblad solver at laser 0 and 1/T1 = 0 returns 1/3 each without a message. Remaining: Non-unique steady states are still returned as ordinary results.
+- **OS-20** partly fixed. op23_coil.py, NV contrast: B = 0 0.33719, 2 nT along z 0.33719, along [111] 0.33852. Along x: 0.33719 at 0.5 nT and 0.16859 at 2 nT. Remaining: A field exactly perpendicular to the axis still halves the contrast at 1 nT (open_system.py:2885, 2901-2907). CHANGELOG claims a continuous B to 0 limit.
+- **OS-21** not fixed. The ruby preset still has a contrast span of 3.6e-12, and the comment above the transitions still promises optically detected EPR. Remaining: Comment or preset.
+- **OS-22** partly fixed. multipole_8 without C8 and an unknown pump_mode are refused. A 3x3x1 cell with cutoff 14 A (minimum-image error found before: 0.72) builds without a warning. Remaining: Cutoff above half the cell is not reported.
+- **OS-25** partly fixed. Own 32x32 Hamiltonian agrees with the package. 4nn: S*=1 within 0.6 cm^-1 of Table I, Z(77 K) = 8.1 (allowed 7.6-15.6), zero-phonon fraction 0.30. 3nn: S*=1 within 0.9, but the lowest five states span 5.7 cm^-1; Table I: 1.1. Z(4.2 K) = 2.7, minimum 4.1. Remaining: 3nn lowest quintet is off by up to 4 cm^-1, not stated in the notes; own fit of the same Hamiltonian gives rms 0.73 instead of 1.48 (op32_refit_3nn.py).
+- **OS-27** partly fixed. 2nn: lowest excited level 14004.9 cm^-1 (paper lines: 14004.4 and 14004.8), strongest 4 K line 721.40 nm. The lowest level still has S* = 1.02, so the second 4 K line of Table III (745.2 nm, to S = 3) is absent. The notes mention only 721.4 nm. Remaining: Wrong lowest spin; S* = 2 is needed for both lines.
+- **OS-verifier M1 (OP-26)** partly fixed. op26_27_adiabatic.py: elimination is refused for pulsed sequences. For hBN with three 14N the full solver still says 'Re-run with adiabatic_elimination=True', which then says 'Re-run with adiabatic_elimination=False'. Remaining: The two messages send the user in a circle.
+- **OS-verifier M2 (OP-27)** partly fixed. Excited-state relaxation is kept: contrast 0.12395/0.12395, 0.20970/0.20970, 0.22396/0.22396 (full/eliminated) at 4 and 300 K. Excited-state hyperfine (-65,-65,-62 MHz) is still dropped: 15N polarisation at 50.5 mT 0.974 full, 0.143 eliminated; nothing in approximations_used. Remaining: Excited-state hyperfine coupling dropped without a message (op27_esr_hf.py).
+- **OS-verifier M5** not fixed. average_over_distribution still says that it averages 'steady-state intensities and observables', but returns only averages of ratios. Remaining: Docstring and missing intensities.
+- **OS-verifier M6** not fixed. The docstring still says 'exact corresponding F9'. Without hooks, zero strain, fast migration: N2/R at 40, 77, 150 K: engine 0.879, 0.226, 0.108; own and package master equation 1.868, 0.448, 0.179. Remaining: The claim of exactness.
+- **OS-verifier M7** partly fixed. Manifold keys D_GHz and g, and nucleus key A_MHz are refused. solve_pulse_response with initial_populations {'s': 1} for level 'S' still returns zeros at all times. reverse with both detailed_balance True and rate ignores the rate. Remaining: initial_populations names are not checked.
+- **OS-verifier M8 (OP-29)** partly fixed. op29_pi_pulse.py: NV with D: a pi pulse inverts to 1.000, Hahn 0.998, XY8 0.982, T1 with inversion 0.999. Isolated S=1 with D = 0: [0.039, 0.317, 0.645], v0.13 gave [0, 0, 1]. S=3/2 +3/2 to +1/2: 0.973. Remaining: Regression for S=1 without D, see W33-5; Hahn, Ramsey and DD builders still report pi_us for factor 1.
+- **WP34** partly fixed. OP-2, 3, 4 (gate), 5, 6, 8, 17, 21, 25, 28, 30, 31, 33 fixed. OP-1, 4 (excited), 7, 9-16, 18-20, 22-24, 26, 27, 29, 32, 34 partly. Remaining: See the single items and W33-4, 5, 7, 11, 12.
+
+Notes on fixed entries:
+
+- **SR-12**: Docstring does not mention the sublattice heights.
+- **SR-14**: The simulate docstring still does not mention rf_direction or the normalisation.
+- **SR-17**: Cost rises 4-10x and memory to more than 4.8 GB for a narrow line at 14 T, see W33-6.
+- **SR-verifier item 1 (NV-17)**: A chain given as a two-column list with q_y = 0 is still 8.5-34x too large, but with a mesh warning.
+- **SR-verifier item 6 (NV-25)**: For gapless antiferromagnets the text also claims a 'gap' (0.40 and 0.06 meV) that is a mesh artefact.
+- **OS-3**: For S=3/2 the function that promises 'exact T1, T2' gives T1 = 60 for 20 and T2 = 15-20 for 30 us, see W33-11.
+- **OS-23**: The new test checks only lengths and types.
+- **OS-verifier M4 (OP-28)**: A RubyPairSpec object in f7_excited_models is written as its repr and gives KeyError when read back.
+
+Corrections by the second check:
+
+- **SR-5**: reported as "regressed"; correct: partly_fixed. v02, package/own, v0.13.0 -> v0.16.0: hexagonal disc 98.5 -> .999, Gauss-Legendre .544 -> 1.037, coarse+refined 219 -> .945, polar 265 -> .0021, log-spaced 1.31 -> .018. Three of the five wrong mesh types are now good to 6 %. Only the log-spaced mesh became worse.
+- **SR-verifier item 4 (NV-19)**: reported as "regressed"; correct: partly_fixed. s07_shelf.py: for both presets without a nucleus the reported populations now follow my own dark propagation (NV: .9132 / .8927 / .8100 against .9070 / .8867 / .8049 at 20 / 200 / 1000 us). The original defect, populations after the readout laser, is gone on the default path.
+
+### Status: downfolding, declarative fits, distribution averages (WP35)
+
+Fixed: DF-3, DF-13, DF-14, DF-20, M2, M3, M4.
+
+- **WP35** partly fixed. Every reported example passes. With other inputs, 7 of the 28 items are fully fixed (DF-3, 12, 13, 14, M2, M3, M4), DF-16 and DF-20 are fixed for normal inputs, and the other 19 keep a silent or only-warned error on another route or input. Remaining: See the individual items and W35-1 to W35-13.
+- **DF-1** partly fixed. Own closed-form WLS: shifts in MHz, and in Hz with a nonzero start, agree to all digits. With 'min': 0 and tau0=1e-13 (start 5e-13) v0.16 returns tau0=5e-13, U=968.73, converged True; exact 1.049e-13, 1097.17. Remaining: The at-bound test uses an absolute 1e-12 (fitting.py:~929), so a parameter below 1e-12 with min 0 is pinned at its start value (W35-7).
+- **DF-2** partly fixed. Arrhenius fit against exact log-linear regression: tau0=1e-9 and 1e-10 give U error 4.38 and 4.28 K, exact. For tau0 of about 1e-11 s or less: U error inf (exact 4.07) and tau0 relative error 0.0102 (exact 0.0483). Remaining: The covariance drops columns by unscaled norm ratio 1e-12 (fitting.py:1964); see W35-6.
+- **DF-4** partly fixed. Linear residual with a prior: k=0.80117+-0.0037 for y units 1e-4, 1 and 1e4. Log residual: k=0.9+-0.05, 0.80381+-0.0037 and 0.80329+-3.7e-07 for the same data; own MAP 0.79875+-0.0021. Remaining: Log residuals (W35-5). Two data sets with sigma on only one still depend on the unit: a/unit = 1.5897, 1.2225, 1.0004 for units 1e-3, 1, 1e3, no warning, same as v0.13.
+- **DF-5** partly fixed. Spin-1/2 pair with ED against own Fock-space ED including the Zeeman term: t2g5 at 12 T along x, y, z 1.1642, 1.1642, 0.6375 (own 1.164, 1.1643, 0.6376) mu_B; tilted field and honeycomb torus also agree. Remaining: Spin-1 chains (even ED) and all MPS runs return None, although own ED gives 0.827 mu_B; NMR then uses internal field 0 without a warning (W35-10).
+- **DF-6** partly fixed. Spin-1 chain, tetragonal D, L=4, 20 T along z, x and [111]: gaps 0.30551, 0.33438, 0.24968 meV equal own ED. Specific heat agrees for all directions with exact and purification solvers. Remaining: A trigonal D is still put on cubic z, now with a warning: C(5 K) 0.3087 against 0.3429 kB, gap 0.3033 against 0.2739 meV.
+- **DF-7** partly fixed. The dropped terms are now warned about. The result is still computed without them: 6-site chain with J=-0.239, K=0.586, Gamma=0.445 gives gap 0.0824 meV, own full-tensor ED 0.00213. Honeycomb with Gamma'=0.039: gap 0.1123, own 0.0135. Remaining: Warning only; the spin-1/2 chain could take the full tensor.
+- **DF-8** partly fixed. The ground-pair shift is now subtracted (own two-site ED: centre 352.8706 against 352.8710 meV). E0 is still too high by half the 2E splitting: 14378.90 against 14368.51 cm-1 (splitting 20.78), 14286.14 against 14253.82 (splitting 64.65). Remaining: downfolding.py:4007 adds 0.5*delta_2E to a trace that already contains the 2E centre: +14.5 cm-1 for ruby.
+- **DF-9** partly fixed. Axes lie on the M-O bonds for perovskite, rocksalt, honeycomb and rutile; hoppings equal own Slater-Koster to 1e-5 meV. La2CuO4-like cell (apical 2.40 A) still gets the corundum frame: J=1.949 meV against 91.725 in the Cu-O frame. Remaining: Without exactly six ligands inside 2.25 A the code silently uses the corundum frame (W35-4).
+- **DF-10** partly fixed. Unknown keys, geometries, axes and angles such as 150 are refused. {'geometry':'edge_90','t_pi':50}, {'geometry':'corner_180','t2':50} and {'geometry':'edge_90','angle':180,'t2':50} return an all-zero matrix; {'geometry':'corner_180','angle':95} is accepted. No warnings. Remaining: Keys of the other geometry and contradictory angles are silent.
+- **DF-11** partly fixed. Ordinary boolean columns work for bool, string, == and !=, include and exclude. Remaining: For a column named 'saturated', exclude '== false' or '!= true' still removes every row (special case, fitting.py:~540). Rules such as '>2,000', '=> 2' and '>= 2 and < 4' still silently match nothing.
+- **DF-12** partly fixed (corrected, see below). Four t2g3 pairs without spin-orbit coupling and with random hoppings: levels equal own dense ED within 1.6e-10 meV, none refused (v0.13 up to 3.5e-2). Twelve d8 pairs keep SU(2) multiplets within 7e-3 meV up to 300 meV hopping, 4e-2 at 600.
+- **DF-15** partly fixed. Gaussian line at 200 random positions against the analytic mean: with 'sigma' and zero background nothing false is certified. Certified and wrong: sigma_rel 161/200, background 1e-3 197/200, amplitude 1e-9 164/200, two distributions 71/100. Remaining: The guard covers only the reported situation (W35-8).
+- **DF-16** partly fixed (corrected, see below). 200 random convex quadratics per dimension in boxes of size 1 and 1e-3: 0 wrong for n=1 to 3, 1 of 181 marginal for n=4 (v0.13: 3, 16, 17 wrong). Remaining: The probe step 1e-5 is absolute, so a box half-width of 1e-6 still gives 21-23 of 200 wrong with converged True (rare in practice).
+- **DF-17** partly fixed. Misspelled sigma_col, unknown parameter keys, priors on unknown names and non-positive inline sigma are refused. One zero or blank sigma in a CSV now warns but still drops all weights: a=1.1406+-0.25, own WLS 0.9904. Remaining: Still silent: misspelled group_col (two sweeps with slopes 1 and 2 give 1.5), dataset key 'sigam', residual 'logg', unknown top-level keys, prior_mean without prior_sigma.
+- **DF-18** partly fixed. Unknown stage names, unknown keys of the spin lattice stage and an absent R with site1_orbitals are refused. Remaining: No key check in project, exchange, observe, multilevel_cef, corundum or Wannier bonds. An absent R through site_u/site_v still gives J=0 with no warning (W35-11).
+- **DF-19** partly fixed. dof=0 now warns with NaN errors; chi2_red 15.6 and 5.2e5 warn when sigma is given. Remaining: A single start still reports dispersion 0.0, and 8 starts with max_iter=1 report n_starts_converged 2 while converged is False.
+- **DF-21** partly fixed. Own <Sz^2> analysis: Cr3+ with tetragonal 300 has 2D=-0.07734 cm-1; the label returns +0.07729. d5: 2D=-0.0961, label +0.1878. Remaining: Sign lost, 4|D| for d5 with D<0, and a number instead of an error for ions without a 4A2 ground state (W35-9).
+- **DF-22** partly fixed. scale_cov is accepted and works. Remaining: distribution_average.py:22-23 still says 100 nodes (code 45, line 78). fitting.py:58-60 still labels the 1993 constants (8342.54, 2406147, 15998) as Edlen 1966; only the cross_check reference changed. A distribution named 'feild' is still certified without effect (25.0, converged True).
+- **M1** partly fixed. Own global-frame ED, d1 (spin-orbit 300 meV) and d9, corundum shells 1-4: levels agree within 6e-10 meV (v0.13 off by up to 32 meV). Remaining: 3-orbital t2g shells are silently not rotated: shell 1 levels 0, 176.4, 176.4, 182.4 against 0, 9.3, 45.9, 45.9 meV. multilevel_cef and the excited pair are not repaired either (W35-3, W35-12).
+- **M5** partly fixed. Small nonzero parameters are no longer called inactive. A parameter whose start is 0 still is: NMR shift in Hz with A init 0 is refused, 'Inactive parameters: [A]'; exact fit 21001+-63 Hz. Remaining: The new |x| scaling also refuses parameters whose best value is near 0, which v0.13 fitted correctly (W35-1).
+- **M6** partly fixed. Inequivalent bonds now give a warning. A chain with J=1.246 and 4.978 still uses only the first bond (E=-2.0428, the same as without the second bond). Remaining: The warning says 'inequivalent_bonds_averaged', which is untrue for the chain (downfolding.py:1711 takes rep_bonds[0]).
+
+Notes on fixed entries:
+
+- **DF-14**: A 'discrete' distribution with a NaN output still reports True, but the mean is visibly NaN.
+- **DF-20**: Noise-free data with zero off-diagonals now list K_yz, K_xz and two nu_Q terms as unidentifiable and take 12.4 s (v0.13: 2.0 s, none listed); same cause as W35-1.
+- **M3**: Only the error bars are wrong there (DF-2).
+
+Corrections by the second check:
+
+- **DF-16**: reported as "fixed"; correct: partly_fixed. v14_nm_boxes.py, default tol, 200 random convex quadratics per case. Box +-1: 0 wrong. Box +-100 or +-1000: 27 of 200 (2D) and 27-28 of 200 (3D) stop more than 1e-3 above the exact box minimum with converged=True, the same counts as v0.13. 1D: 4 and 11 of 200.
+- **DF-12**: reported as "fixed"; correct: partly_fixed. v17_t2g3_d8.py, own dense ED. t2g3 pairs are now exact (1e-10 meV, gap exact). d8 pairs are digit-for-digit as in v0.13: t_sigma 430 gives certified gap 931.70 against 897.10 meV (3.9 % high) and a triplet split by 0.005 meV; t_sigma 250 gives 1031.72 against 1022.99.
+
+### Status: synthesis, growth, containers, cluster expansion, Wannier import (WP36)
+
+Fixed: HS-2 / V13-3 (crash when two solids share a depleted element), HS-8 / V13-10 / FV-4 (CVD run time), V12-17 (amounts with a depleted element), HS-3 / V13-4 (stoichiometric melt, DFT zeros), HS-4 / V13-5 / V13-6 / V13-16 / V13-18 / V12-21 / FM-2 (mass balance with mixed sites), V13-17 / V12-20 / FM-1 (0-mol flux), HS-15 / V13-15 (max_crystallized_fraction with competitors), HS-5 / V13-7 / V12-5 / FS-5 (XRD unmixing with different strains), HS-13 / V13-13 / V12-12 / FS-10 (leaching with lead, beryllium), HS-11 / V13-12 (Landau fit below the barrier), HC-1 / V13-19 / TB-2 (image search with atoms outside the home cell), V13-29 / second check of ce-tpq-abinitio, item 2 (order of k-points), HC-9 / V13-26 (rounded hexagonal cells), V13-28 / TB-4 (WAN-3) / second check of ce-tpq-abinitio, item 1 (supercell unfolding), HC-3 / V13-21 (fermion FTLM on multilayer Hubbard), HC-5 / V13-23 / second check of ce-tpq-abinitio, item 3 (connected pairing), HC-8 / V13-25 (full or empty shell), HC-4 / V13-22 / second check of ce-tpq-abinitio, item 4 (alpha='auto'), HC-10 / V13-27 / CE-11 (noisy cells), CE-8 / V13-30 / second check of ce-tpq-abinitio, item 5 (unequal vacancy sites), CE-5 / TI-1 / V13-31 (entropy on coarse ladders).
+
+- **WP36 (vapour, melt, XRD/containers/leaching/transitions, cluster expansion/Wannier/fermion FTLM; V13-1..V13-32)** partly fixed. Of 32 acceptance items, 26 hold on my own inputs. V13-1, V13-8, V13-9, V13-11 and V13-14 are partly repaired; V13-24 lacks the warning without a structure. The fixes added two silent wrong-result regressions: fcc/bcc K-POINT units (W36A-1) and strongly bound alloys (W36A-2). Remaining: W36A-1 to W36A-10, HS-1, HS-6, HS-7, HS-10, HS-12, HS-14, HS-16, HC-7, HC-11, HC-12.
+- **HS-1 / V13-1 / V13-2 / FV-2 (driving forces of depleted elements)** partly fixed. Trace elements in the plain gas solve are right (Al 1e-6 to 1e-25: 1.5e-6 eV; stoichiometric SiCl4, WF6: 1e-4 eV). For deposits, dG is off by more than 10 meV at 40 of 113 one-phase and 111 of 209 two-phase points; MgO -1.523 eV instead of 0. v0.14: +169 eV. Remaining: See W36A-3. Margins and the optimal point of a map stay unreliable.
+- **HS-6 / V13-8 / V12-15 / FV-1 (alloy amount and composition)** partly fixed (corrected, see below). Anion-limited (Ga,In)As, (Zn,Cd)S and (Zn,Cd)O are now right. (Mg,Zn)O at 800 K: 1.0008e-3 mol, y_Zn 0.0008; exact 2.0e-3 and 0.5, which v0.14 gave. Own survey of 60 random alloys: 13 wrong amounts or compositions, 1 time-out. Remaining: W36A-2.
+- **HS-7 / V13-9 (ideal alloys flagged as phase-separated)** partly fixed. No false two-phase flag for any ideal alloy in my survey. The opposite error is new: (Ga,In)As, omega 0.22 eV, 850 K, feed y=0.2 or 0.8 (binodal 0.0704/0.9296) gives is_single_phase_deposition True. Remaining: W36A-5.
+- **HS-14 / V13-14 (solver stops far from equilibrium without saying so)** partly fixed. Unlikely extra solids no longer spoil pure-solid amounts (Zn(l) 4.9936e-2 mol, own value the same). The solver still stops early for strongly bound alloys and for total-energy inputs, and CVDPhasePointResult has no convergence field, although the hand-off asked for one. Remaining: Residual test and status field; W36A-2, W36A-4.
+- **V12-16 / FV-3, FV-9, FV-11 (leftover vapour items)** not fixed. Only the mean composition is returned inside a gap, not the two phases. No vapor_growth test exists: tests/test_wp36_audit_regressions.py names the module but has no test for it. The CVDPhasePointResult docstring is still one sentence. Remaining: Two compositions, tests, docstring.
+- **V12-23 / FM-6, FM-9, FM-10, FM-12, FM-13, FM-14 (leftover melt items)** not fixed. 3200 K crystal in a 371 K flux ends at 493.6 K without a phase (own value 371.0; contrived). There is still no melt_growth test. The code of FM-12, FM-13 and FM-14 is unchanged; FM-10 was not timed again. Remaining: Mass-balance test; the rest has low impact.
+- **HS-12 / V12-2 / FT-2 / FS-3 (f', f'' table and its label)** not fixed. Against gemmi (Cromer-Liberman), |delta f'| exceeds 0.3 e for 16 elements at Cu, 24 at Co, 4 at Mo; U at Mo -4.539 against -9.495. powder_xrd.py:6, 137 and 274 still name International Tables / Cromer & Liberman. Remaining: Replace the f' values or state their real source.
+- **HS-9 / V13-11 (enthalpy_298)** partly fixed. Closed reactions are right at 300, 900 and 1500 K: Li2O/ZrO2 -102.25 (hand -102.3), BaO/Al2O3 -150.64 (hand -150.7) meV/atom. With O2 exchange the entropy of O2 is now missing, and a pool with mixed entropies still gives a false 'safe'. Remaining: W36A-7, W36A-8. The option is not described in the docs.
+- **V12-10 / FS-9 (energy convention 'auto')** not fixed. Code unchanged. Closed reactions of enthalpy-only pools are still judged too severe under 'auto' because the container alone carries entropy; pools with enthalpy and entropy equal my hand values (BaO/Al2O3 -161.7, -183.9, -206.1 meV/atom at 300, 900, 1500 K). Remaining: Too severe verdict for enthalpy-only pools without O2 exchange.
+- **FS-13, FS-14, FS-15 (leaching temperature, records, annealing text)** not fixed. find_selective_leaching_window still has no water-energy argument. post_growth_annealing.py:6, 320, 413 and 445 still say Crank-Nicolson with Rannacher steps, while the code uses TR-BDF2. The file is unchanged. Remaining: Documentation and the missing argument.
+- **V12-28 / FH-7 (false first-order points from noise)** not fixed. Continuous transition, noise 0.05 meV: 429 of 1000 points are called first order with probes 0.1 to 0.4, 202 of 1000 with probes (0.1, 0.4), 10 of 1000 with probes 0.3 to 0.9. Only the new warning was added. Remaining: Judge the sixth-order term against its uncertainty.
+- **HS-16 (host check at zero pressure)** not fixed. NaCl:K at P = 0: identical host 0.2 eV. The same host with K0 25 instead of 24 GPa, or without a volume, raises 'host_entry NaCl conflicts with existing entry', although neither quantity enters at P = 0. Remaining: Compare volume and bulk modulus only when P is not 0.
+- **V12-33 / FH-2, FH-5, FH-8, FH-9, hull-flex items 1, 2, 4, 5, 6 (FLEX retry, tests)** not fixed. fluctuation_flex.py is unchanged. t'=0.15, U=3.2, n=0.85 at kT 0.055: target_irrep_not_found with 40 and with 600 gap iterations, no convergence warning. cross_check.py:4872, 4896 and 4912 still use the module's own constant EV_PER_GPA_ANGSTROM3 as reference. Remaining: Report convergence of the retry; independent constant; tests.
+- **HS-10, FT-4, FT-6, FT-7 (tests, CHANGELOG and counts for WP21)** not fixed. No test was added for vapour or melt growth, XRD unmixing, containers, leaching or Landau fits. physics_validation.md:194 still says 75/75. The 0.15.0 CHANGELOG lists the WP36 fixes, but energy_convention is described nowhere else. Remaining: W36A-9.
+- **WP21 (synthesis, melt, vapour, XRD, containers)** partly fixed. v0.15.0 repaired HS-2, HS-3, HS-4, HS-5, HS-8, HS-11, HS-13 and HS-15. HS-1, HS-7, HS-9 and HS-14 are partly repaired, HS-6 regressed for oxides, HS-10, HS-12 and HS-16 are open. v0.16.0 changed nothing further in these modules that I could see. Remaining: Vapour growth is the main remaining risk.
+- **Found by the second check of synthesis (items 1 to 6)** partly fixed. Item 1 (ionic names) and 2 (crash without a shared element) fixed. Item 3 (alloy amounts) regressed: (Mg,Zn)O now 50 to 64 % short. Item 4 (map margins and flags) open. Item 5: PbO flux on SrTiO3 gives pH 11 to 14, fixed. Item 6 (FLEX retry) unchanged. Remaining: Items 3, 4 and 6.
+- **Second-check items of synthesis-xrd (2, 3, 4), melt (item 5) and vapor (items 4, 5)** not fixed. Graphite and Ta with trace O2, the coverage flag that accepts one irrelevant phase, and the mixed normalisation are in unchanged code; I did not run them again. Vapour item 4 (total energies): still slow and now also loses phases (W36A-4). Item 5 (Fuller temperature) not checked. Remaining: As listed.
+- **HC-2 / V13-20 / TB-3 (wrapped pw.x meshes)** **regressed**. Wrapped and shifted meshes (4,4,4), (4,4,3), (5,4,2), (4,4,1), (2,4,4) are right to 1e-15 when celldm(1) = |a1|. For fcc and bcc primitive cells with a structure, even meshes are now refused and odd ones give wrong bands; v0.14 was right. Remaining: W36A-1.
+- **HC-6 / V13-24 / TB-9 (kz_average advice)** partly fixed. The warning no longer recommends kz_average for a body-centred cell, and kz_average itself warns on tilted cells (band width there 1600 or 400 against 3200 meV for the plane). Without a structure no warning is given. Remaining: Warning when no structure is passed.
+- **TB-1 (WAN-1) (no structure given)** not fixed. With a structure the error is 0.0000 eV. Without one, a hexagonal model with first and second neighbours gives 0.5498 eV on 3x3 and 0.2107 eV on 4x4, silently. A cubic cell is still assumed. Remaining: Take the cell from the K-POINT data or warn.
+- **WAN-4, 5, 7 to 13, WAN C, D, E, IO-4 to IO-8** not fixed. The functions are not in the diff since v0.13.0. Run again: the energy window (50, 60) eV, far from every band, is still accepted silently. The others are judged from the unchanged code. Remaining: All of it.
+- **TP-3 / GCTA-1 / second check of ce-tpq-abinitio, item 6 (wrapped bonds of multi-site cells)** not fixed. The same 4-site ring as one-site, 2-site or 4-site cells must agree. bond(0,3)_(1,2) is -0.00343 for one-site cells but 0.11021 for the others at U=0, and 0.04798 (raw) at U=500 against -0.00436. Remaining: Same as at v0.13.0.
+- **FTLM-3 to FTLM-9, GCTA-3, 5, 7, TV-1 to TV-5** not fixed. Run: a canonical target of 2.5 electrons gives <N> = 2 while the result repeats n_elec_target 2.5, without a warning. The estimators, tests and cross-checks of the other items are not in the diff. Remaining: All of it.
+- **MC-7 / CEV-14 / TI-4 / V13-32 (cyclic sublattices)** partly fixed (corrected, see below). Interacting {Li,Mn}, {Mn,Ni}, {Ni,Li} sublattices with three compositions at 400 and 1500 K: occupations equal my enumeration (0.594 against 0.59 to 0.594), energy z rms 0.78 to 1.11 over 16 seeds. Remaining: Tiny cells with extreme compositions stay non-ergodic in 372 of 56,532 random cases. Slower: W36A-10.
+- **HC-7 (SRO averaging slows Monte Carlo)** not fixed. bcc, 512 atoms, 8 temperatures, 2000 sweeps: 10.71 s with the default, 0.71 s with sro_cutoff 0 (v0.14: 9.85 and 0.94 s). With 216 atoms 4.31 and 0.70 s. Remaining: Average SRO in C++ or make it optional.
+- **SF-4, 5, 7, 9, MC-5, 6, 8, 9, 10, CEV-1, 2, 3, 10, 12, 13, SGC-1, TI-2, 3, SRO-3, 4, DEF-4, 5** not fixed. The code is unchanged since v0.13.0. Run again: the default one-cell-thick cell gives a Warren-Cowley value of 0.2895 for a random alloy without a warning (SRO-3), and to_dict holds no chemical potential (SGC-1). The others are judged from the diff. Remaining: All of it.
+- **HC-11 (no tests for WP11 and WP12)** not fixed. The only test change in scope corrects one sign of R in tests/test_projected_wannier_landau_and_threads.py, which is right. No test covers V13-19 to V13-32. The script audit_repro is not named in the workflow files, tools, tests or pyproject.toml. Remaining: Tests for these fixes.
+- **HC-12 (CHANGELOG 0.13.0)** not fixed. The 0.13.0 section still does not mention the behaviour changes in cluster_expansion, Wannier parsing and fermion FTLM. The 0.15.0 section does list the V13-19 to V13-32 fixes. Remaining: Entries for the WP11 and WP12 changes, such as the renamed orbit labels.
+- **WP11 (cluster expansion)** partly fixed. All 13 acceptance defects CE-1 to CE-13 now hold; the two that were open, CE-5 and CE-8, were repaired in v0.15.0. The extra items without acceptance checks and HC-7 are untouched. Remaining: SF, MC, SRO, DEF and TI items listed above.
+- **WP12 (Wannier import, fermion FTLM)** partly fixed. TB-2 and TB-4 are repaired in v0.15.0. TB-3 is repaired for most cells but broken for fcc and bcc primitive cells. TB-1, TB-9 without a structure and TP-3 stay open. Remaining: W36A-1, TB-1, TP-3, WAN and IO items.
+- **Found by the second check of ce-tpq-abinitio (items 1 to 8)** partly fixed. Items 1 to 5 and 7 are fixed in v0.15.0 (item 2 only when a structure is given; numbers under V13-28, V13-29, HC-5, HC-4 and CE-8). Item 6 (TP-3) is open. Item 8: the acceptance check compares only bands; the code itself is right now. Remaining: Item 6; item 2 without a structure.
+
+Notes on fixed entries:
+
+- **HS-2 / V13-3 (crash when two solids share a depleted element)**: none
+- **HS-8 / V13-10 / FV-4 (CVD run time)**: Total-energy inputs take up to 13 to 15 s per point; one (Sr,Ba)O alloy point ran longer than 10 s.
+- **V12-17 (amounts with a depleted element)**: Margins: see HS-1.
+- **HS-3 / V13-4 (stoichiometric melt, DFT zeros)**: none
+- **HS-4 / V13-5 / V13-6 / V13-16 / V13-18 / V12-21 / FM-2 (mass balance with mixed sites)**: none
+- **V13-17 / V12-20 / FM-1 (0-mol flux)**: none
+- **HS-15 / V13-15 (max_crystallized_fraction with competitors)**: The default 0.98 now hides eutectics beyond 98 % (W36A-6).
+- **HS-5 / V13-7 / V12-5 / FS-5 (XRD unmixing with different strains)**: none
+- **HS-13 / V13-13 / V12-12 / FS-10 (leaching with lead, beryllium)**: Be still has no anion; missing coverage of the flux element is never reported.
+- **HS-11 / V13-12 (Landau fit below the barrier)**: The warning also appears for continuous transitions with small probes and 0.05 meV noise (192 of 200 runs).
+- **HC-1 / V13-19 / TB-2 (image search with atoms outside the home cell)**: none
+- **V13-29 / second check of ce-tpq-abinitio, item 2 (order of k-points)**: The case without a structure.
+- **HC-9 / V13-26 (rounded hexagonal cells)**: none
+- **V13-28 / TB-4 (WAN-3) / second check of ce-tpq-abinitio, item 1 (supercell unfolding)**: Gamma-only runs with atoms two or more cells away give 0.05 to 0.72 eV (contrived).
+- **HC-3 / V13-21 (fermion FTLM on multilayer Hubbard)**: none
+- **HC-5 / V13-23 / second check of ce-tpq-abinitio, item 3 (connected pairing)**: none
+- **HC-8 / V13-25 (full or empty shell)**: none
+- **HC-4 / V13-22 / second check of ce-tpq-abinitio, item 4 (alpha='auto')**: The LOOCV error of the certificate is NaN with one dopant.
+- **HC-10 / V13-27 / CE-11 (noisy cells)**: none
+- **CE-8 / V13-30 / second check of ce-tpq-abinitio, item 5 (unequal vacancy sites)**: none
+- **CE-5 / TI-1 / V13-31 (entropy on coarse ladders)**: No numerical error estimate is returned.
+
+Corrections by the second check:
+
+- **HS-6/V13-8/V12-15/FV-1**: reported as "regressed"; correct: partly_fixed. (Al,Ga)As, (Ga,In)As, (Zn,Cd)Se, (Zn,Cd)O, (Ca,Sr)O, (Ni,Co)O amounts and compositions are now right. (Mg,Zn)O and (Al,Ga)N fail at 7 of 8 constructed points. v0.14.0 was no better there: 6 ValueErrors and 2 wrong results. Only some points, such as the auditor's two, were right before.
+- **MC-7/CEV-14/TI-4/V13-32**: reported as "fixed"; correct: partly_fixed. {Li,Mn},{Mn,Ni},{Ni,Li} is right. If Va or Co is also allowed on the three sublattices but absent from the composition, v0.16 stays at the start state as v0.14 did: Li on site 0 is 1.0 or 0.0 by seed, exact 0.567, SEM 0, no warning.
+
+### Status: SSE quantum Monte Carlo, classical Monte Carlo, continuation, ED-DMFT (WP36)
+
+Fixed: HQ-2, QM-16, V13-35, HQ-3, CL-7/CM-9, V13-36, HQ-4, V13-37, HQ-6, QM-10/SSD-2, V13-39, second-check sse item 5, V13-41 (second-check sse item 1), V13-44, V13-45, V13-46 (second-check sse items 3 and 4), HP-8, V13-128, HD-9, V13-56, V13-129 (HP-9), V13-64.
+
+- **WP13 (SSE)** partly fixed. v0.15.0 repaired HQ-1, 2, 4, 5, 6 and the stale-bond and vacancy items on my inputs, in both backends. SSE-10, SSE-13, SSD-4, 5, 6, 10-16, QM-12, SSD-12 behave as before. The new staggered signs broke the XY T_N estimate. Remaining: See the single entries, W36B-1 and W36B-9.
+- **HQ-1, QM-9/SSE-9, V13-33, V13-34** partly fixed. 8-site ladder AF/FM bonds, 3.7 K, 4 seeds: S_stag C++ .8316(16), Python .8291(57), own ED .8315. 6-ring Jxy=-.7, Jz=.5: S .5315(22)/.5365(74) vs .5307; uniform chi_xx 1.614 vs 1.618. Repaired in v0.15.0. Remaining: transverse_staggered now uses the Ising signs: AF XY ring with Jz=-.4 returns .198 where the XY Neel value is 1.997 (W36B-1). Frustrated lattices get an arbitrary local sign pattern without a flag.
+- **HQ-5, QM-11/SSD-3, V13-38** partly fixed (corrected, see below). Exact u, C put in for four own models (J=.35-.8 meV): entropy error at most .036 J/mol K. With 12 SSE seeds the rms pull of the new entropy error is .3-1.7 at all temperatures. Repaired in v0.15.0. Remaining: Only for J far below the 12 K constants, see SSD-9.
+- **HQ-7, CM-2 note, V13-40** partly fixed. K and M coordinates are right for honeycomb and kagome; honeycomb K carries weight 1.000 on the true modes. Repaired in v0.15.0 for the labels. Remaining: At M on a 3x3 torus the weight on the true modes is 0.000 (W36B-6). Shastry-Sutherland and square lattices still get triangular K, M points. V13-40 checks only K. SSE keeps lattice constant 1 against sqrt(3).
+- **HQ-8** not fixed. tests/test_stage7_audit_regressions.py still asserts max w(pi) - min w(0) = 2 for the folded 6-ring spectrum, which holds also without the Bloch phase. The test diff since v0.14 does not touch it. Remaining: Use an incommensurate q.
+- **HQ-9, HD-10** partly fixed. The 0.15 and 0.16 sections now name V13 numbers and entropy_err. tests/test_wp36_audit_regressions.py was added, but it has no test for DMFT, MaxEnt, stiffness, vacancies or the LSWT path. The 0.13 claim that all findings are remediated still stands. Remaining: Changed meaning of spin_stiffness_axes and of field_tesla on lattice objects is not listed; tests missing.
+- **QM-1, QM-2/SSE-2, QM-3, V13-42, V13-43, second-check sse items 2 and 6** partly fixed. Against own twisted-boundary ED: bernu_12 .4623(40)/.4618, kagome 2x2 .2070(7)/.2070, triangular 3x3 .4672(25)/.4684, cylinders .3525/.3547 and .4080/.4091; from_unit_cell also right on 1x3. Specs without l1, l2 now work. Remaining: Built-in families on tori at most two cells wide are silently wrong: triangular 2x4 .396/.479, 2x2 0.0000/.531, kagome 1x3 .131/.197, honeycomb J-J3 2x2 .196/.242.
+- **QM-5** not fixed. One layer as a 3D cell with all axes periodic: .1897(18) against own ED .2821; layer in the bc plane, all periodic: 6.19(6) against .2611; no warning. With the third axis open it is right (.2845/.2821, .2655/.2611). Remaining: Same as at v0.13.0.
+- **QM-12/SSD-7** not fixed. J_perp=.05 J, grid .2-.28 J: T_N=.7275+-.0000 (above_grid_extrapolation); full grid .5092(25). J_perp=.001: .2897(34) vs .3903(51). No warning. Remaining: J_perp>0 branch unchanged since v0.13.0.
+- **SSD-6** not fixed. Easy-axis antiferromagnet Jz=1, Jxy=.4, J_perp=.01 and .1: T_N=0, 'disordered_gapped_paramagnet', although S_stag=33. No warning. Remaining: Whole finding.
+- **SSD-4** not fixed. Exact input, J=.6 meV, grid from 2.5 K: reconstructed C(2.5 K)=4.204, exact 2.930 J/mol K. S is 2.102 (error .069) against 2.250. Remaining: Missing entropy below the grid still becomes C at the first points.
+- **SSD-9** partly fixed. Ring with J=.03 meV, .0067-3.2 K: exact input gives an entropy error of +.334 (quoted .215); SSE input up to +.70 with rms pull 2.1-2.5. An error bar now exists, but 12 K and 4.5 K are still not scaled. Remaining: Constants in kelvin; error bar too small for small J.
+- **SSD-12** not fixed. Simple cubic L=4/6, step .01 J, 12 seeds: scatter .0098 J, median reported error .0049 J, rms pull 2.29. J_perp=.3: single pulls 1.5 and 1.27. Remaining: Error bar about two times too small.
+- **SSD-5, SSD-13, SSD-14, SSD-15, SSD-16** not fixed. By reading: the 50/50 dM/dT blend (sse_qmc.py:3208), M(H) without Van Vleck part, alpha_rpa .80, 4 meV window floor and S(q=0)=0 are unchanged. Not run again. Remaining: All five.
+- **SSD-10, SSD-11, QS-10** not fixed. method='nevanlinna' still raises ValueError while the docstring (sse_qmc.py:2114) offers it. mcp_server.py:102 still passes hyperfine_T_per_muB, which the function does not accept. No extended-zone note found. Remaining: All three texts.
+- **SSE-10** not fixed. Jxy=1e-4, Jz=.7, field .7 meV, and J=3e-6 meV both raise RuntimeError 'Directed-loop probability row sum violated.' Jxy=.0015-.003 works. Remaining: Tolerance still absolute.
+- **SSE-12, SSE-13** not fixed. SSE-13: J=1e-3 meV gives expansion order 247 against 21 after rescaling, C error 4.3 against .37. SSE-12: I could not reproduce a wrong energy (n_therm=10: u=-.3756(12), exact -.375), but no cutoff check exists in the code. Remaining: Shift floor .01 meV; no cutoff check.
+- **QS-1 to QS-5, QS-8, QS-9, QS-11, QS-12** partly fixed. tests/test_sse_qmc.py is unchanged. The new tests/test_random_ed_spin_thermal.py compares SSE u, C, M and chi with ED in error-bar units, in both backends. This closes the gaps for C and chi with ferromagnetic bonds. Remaining: No test of S_stag values, S(q), S(q,w), 1/T1, stiffness, T_N or N>=200.
+- **second-check sse item 7** not fixed (corrected, see below). Meaning of spin_stiffness_axes when the stacking vector is not the last lattice vector was not run. Remaining: Open question.
+- **WP24 (classical MC and LSWT), CL-10** partly fixed. Hyperhoneycomb geometry, K/M coordinates and the chain-family phase are right. A ring built with from_unit_cell still gives .5436 (exact .2475) at q=.55. Remaining: Minimum-image phase only for two chain families (W36B-6); uniform field of lattice objects now counted twice (W36B-2).
+- **CM-8, CM-10, CM-11, CM-12, CM-13** not fixed. By diff and spot check: classical MC tests are unchanged, luttinger_tisza_lower_bound still returns no wavevector although the module text promises Q_LT, and run_experiment(solver='classical_mc') raises 'Unknown solver'. CM-8 and CM-11 only by diff. Remaining: All, low impact.
+- **WP14 (continuation)** partly fixed. v0.15.0 repaired HP-8, HD-7, HD-9 and mostly HD-1 and HD-2. In the same step MaxEnt convergence and the causal projection became worse. ANC-7, 15, 17-20, 22, 23 are unchanged. Remaining: See single entries, W36B-3, W36B-4, W36B-7.
+- **HD-1, V13-47** partly fixed. Default Pade on random exact pole sets (12 each, two unit scales), T=.02, N=256: 8 poles median L1 4e-5, 10 poles 6e-3 (v0.14: .068, .34). Continua .001-.004. With noise as good as v0.14. Cost .3-.9 s per call. Remaining: 13-16 poles: 2-19 % median, up to 29 %, 0 warnings.
+- **HD-2, ANC-9, V13-48** partly fixed. Skewed exact self-energies through the FLEX helper with maxent: L1 .010-.023 for N=64-128 (v0.14 .14-.78). Repaired in v0.15.0 when the last frequencies lie above about three times the spectral width. Remaining: N=32 or low T: .07-.19; spectrum up to 1800 meV with w_max 3000: .62-.68, no warning. Inner audit still discarded.
+- **HD-4** not fixed. The record maxent_l1_over_wrong_model_l1 is unchanged and now gives .52. It passes although the v0.16 minimiser stops far from the minimum. The comment at cross_check.py:2626-2634 still says MaxEnt 1.6 and Pade .84-.87; the values are .52 and .225. Remaining: Fixed-alpha comparison with an independent minimiser; negative control.
+- **HD-5, V13-51** **regressed** (corrected, see below). Own Lindhard function, default window: bare t=250 meV L1 .104 (v0.14 1.55), t=180 .186 (1.75). An edge warning exists. Remaining: RPA-enhanced input: Stoner factor .9 gives L1 .95 with the peak at the window edge (880 meV, exact 128), no warning (W36B-7).
+- **HD-6, V13-52** **regressed**. The false alarm is gone and calls take .1 s instead of 2-5 s, because the stop test was loosened. Exact DMFT self-energy, U=6, t=1: chi2/dof 40 and A(w) error .584; v0.14 .007 and .083; own converged solver .082. No warning. Remaining: See W36B-3.
+- **HD-7, ANC-11 (causality test), V13-53, V13-54, second-check continuation item 4** partly fixed (corrected, see below). chi=900/(900+W^2) at scales 1e-9 to 1e3: raised point and rising data always flagged, exact data never. With declared errors 20/20 noisy sets are causal; a 6-sigma outlier is caught in 12/20. Remaining: Undeclared noise is always called non-causal. Step 1 to 0 passes as causal (only the edge warning). Inner solver warnings still dropped.
+- **V13-137** partly fixed. Page now says .1637. The same calculation at v0.16.0 gives .272, and .12-.30 under 1e-16 to 1e-14 input rounding. The solver now warns, but it warned in every Nevanlinna call I made, also for results right to .4 %. Remaining: Page shows one draw without a range or note.
+- **HD-11** not fixed. cross_check.py:1723 still reads spectral_A_max_value; dmft.py:1403 still returns only spectral_A_max_abs_diff and no such key. Remaining: Whole finding.
+- **ANC-7, ANC-18, ANC-20** not fixed. k-path instead of mesh: DC conductivity [1047, 90] against 3814, no warning or key. kT=3 meV: 20226, 21736, 35588 for steps 2, 10, 20 meV, no warning. FLEX with converged=False is continued, no key, no warning. Remaining: All three.
+- **ANC-10** **regressed**. Undeclared noise 1e-3: chi2/dof 7.4e5, L1 .45, and now no message at all; in v0.14 a similar case at least gave the convergence warning. A window of +-1 that cuts the spectrum: no message from Pade or MaxEnt (integral .305 from Pade). Remaining: Misfit check without sigma_err; window check.
+- **ANC-13, second-check continuation item 3** partly fixed. Bosonic data without the zero frequency, T=.3: MaxEnt warns but reports target .339, measured .840, error 1.47; Pade reports 1.07 with no warning. Remaining: Target is still a poor extrapolation for Pade and MaxEnt.
+- **ANC-14** partly fixed. By reading and one run: dyson_vs_direct_l1_diff still compares a broadened Dyson curve with the unbroadened MaxEnt density. The comparison functions broaden both. Remaining: DMFT audit number.
+- **ANC-15** not tested. No calibration of the posterior width was measured. No calibration statement was found in the README or physics_validation text. Remaining: Open.
+- **ANC-17** partly fixed. Nevanlinna with noise 1e-6, project_noisy=True: L1 median .27, projected 0/5, but now warned 5/5. Pade with noise 1e-4: L1 .37, projected 0/5, warned 0/5. Remaining: Pade got worse than v0.14 (W36B-4).
+- **ANC-19** not fixed. DMFT U=2.4, Nevanlinna: real-axis slope +1.63 is unphysical; quasiparticle_weight_z_real_freq silently returns the Matsubara value .6706, no flag. Remaining: Whole finding.
+- **ANC-21** not fixed. continue_maxent with sigma_err of length 1 still raises 'must be 1, 32, or 64 (got 1)'; length 2N fails in compare_analytic_continuation_methods. A scalar sigma_err is dropped for Pade: median L1 .467 against .106 with an array. Remaining: Whole finding.
+- **ANC-22** not fixed. The same noisy data in units times 30 or more: projection decision and result change (median L1 .104 to .467). Pade warning thresholds still add 1 to the spectrum: causal flag 4/8 to 7/8 by unit alone. Remaining: More important than before, see W36B-4.
+- **ANC-23, QD-13** not fixed. physics_validation.md:181 still gives a Pick matrix from Im G only; analytic_continuation.py:1715 still says e^2/h per layer while the code uses e^2/hbar; mcp_server.py:99 and the cross-check comment are unchanged. Remaining: Texts only.
+- **second-check continuation item 2** not fixed. No release note says that noise-free MaxEnt results changed. They changed again: impurity benchmark ratio .49 to .52, DMFT spectra up to seven times larger errors (W36B-3). Remaining: Release note.
+- **WP15 (DMFT)** partly fixed. dmft.py changed only in the band-insulator rule and the branch key since v0.13.0. Six single-site solutions checked with own ED of the bath: Z, n, d to 1e-5, G to 3e-12. Remaining: See single entries, W36B-5, W36B-8.
+- **HD-3, DMFT-9, V13-49, V13-50, second-check continuation item 1** **regressed**. Localised dimers and doped metals now get right labels. But real band insulators lost theirs: U=0, t=120, t_perp=600 meV (gap 720 meV) at 80 K is 'noninteracting_bilayer_metal'; v0.14 was right. Remaining: See W36B-5.
+- **HD-8, DMFT-6, V13-55** partly fixed. kT/D=.008, U=4.8 and 5: C++ 'insulating' Z .0021/.0012, Python .1123/.0782 for the same call, as before. The new key names the branch, right at low T. Remaining: Backends still differ, and the label is wrong for Mott insulators at higher T (W36B-8).
+- **DMFT-4** partly fixed. U/D=2.4, kT/D=.008: coexistence flag True with max_iter=300, still False with the default 35 iterations, where 6 of 8 runs are unconverged although Z spans .001-.116. Remaining: Report undecided.
+- **DMFT-5** partly fixed. T=2 K, t=300, U=1200: run_ed_dmft warns that the fit window is too short. The scan returns the same Z=.084 without any warning key. Remaining: Scan and bilayer results.
+- **DMFT-7** partly fixed. Bilayer cost for the same solution: 4.27e-4, 1.07e-4, 1.71e-5 at mixing 1, .5, .2, still proportional to mixing squared. Remaining: Bilayer route.
+- **DMFT-8** partly fixed. U/D=6, T=8 K, t=1 (U/kT=17), d=.0037: still 'correlated_fermi_liquid' because Z=.123. At 5 K the label is mott_insulator. Remaining: Z<0.12 rule at high temperature.
+- **DMFT-10, second-check continuation item 5** partly fixed. No code change since v0.13.0 (diff), so the clusters still use a rounded electron number. One J_perp value takes 3.9-4.9 s. Records not compared again. Remaining: Cluster and impurity fillings differ without a note.
+- **DMFT-12** not fixed. U=4, mu=1, forced symmetry: ph_raw_re_sigma_max_dev_meV is None on C++, .9818 on Python. Remaining: Whole finding.
+- **DMFT-13** partly fixed. run_bilayer_rung_cdmft with J_perp=nan still returns converged=True and 'correlated_bilayer_fermi_liquid'. Remaining: Finite check for J_perp.
+- **DMFT-14** not fixed. Impurity in a field of .6 meV: C++ chi_xx=.02756 (copy of chi_zz), Python .03009; log Z 6.051 against 1.324. Particle-hole symmetric zero-field case agrees. Remaining: Whole finding.
+- **DMFT-15** not fixed. Bilayer with n_bath=0, t=1, U=6: converged True, residual 0.0, no message. Remaining: Whole finding.
+- **DMFT-16** partly fixed. initial_guess='insulator' raises ValueError. method='foo' is still accepted by solve_finite_t_anderson_impurity on C++. Remaining: Method string.
+- **DMFT-17** not fixed. eps_f=.5, U=2: occupancy difference .710 (L=3) and .453 (L=5), spectrum difference 1.10 and .64, no particle-number key or note. Remaining: Whole finding.
+- **QD-1 to QD-12** not fixed. By diff: the DMFT, continuation and C++ test files are unchanged since v0.14.0, and the new random-ED tests contain no DMFT or continuation call. Mutation runs not repeated. Remaining: All gaps as listed at v0.13.0.
+
+Notes on fixed entries:
+
+- **HQ-2, QM-16, V13-35**: none
+- **HQ-3, CL-7/CM-9, V13-36**: none
+- **HQ-4, V13-37**: none
+- **HQ-6, QM-10/SSD-2, V13-39, second-check sse item 5**: A window that cuts the spectrum still distorts result and 1/T1 silently (W36B-9).
+- **V13-41 (second-check sse item 1)**: none
+- **V13-44, V13-45, V13-46 (second-check sse items 3 and 4)**: none
+- **HP-8, V13-128**: Fixed by hardly ever projecting, which breaks noisy input (W36B-4).
+- **HD-9, V13-56**: Linear averaging assumes fully correlated errors, so the band is an upper bound; not stated.
+- **V13-129 (HP-9)**: Two of six points are still unconverged and labelled so.
+- **V13-64**: none
+
+Corrections by the second check:
+
+- **HD-5 / V13-51**: reported as "partly_fixed"; correct: regressed. v7_rpa_window.py: own RPA bubble of a 540 meV wide band, default window. Stoner .8/.9/.95: L1 .596/.903/.796 in v0.16, .015/.031/.094 in v0.14. Bands wider than about 600 meV improved for weak coupling only.
+- **HQ-5 / QM-11 / SSD-3 / V13-38**: reported as "fixed"; correct: partly_fixed. m1_entropy_err.py: with a grid from .4 K the reported error covers the difference. AF ring J=.25 meV with a grid from 2 K: S is .346 J/mol K low, reported error .053. SSEThermodynamicMapResult still has no error field.
+- **HD-7 / ANC-11 / V13-53 / V13-54**: reported as "fixed"; correct: partly_fixed. s8_causal.py: unit scale and declared noise are repaired (30/30 correct data accepted, 27 to 30 of 30 eight-sigma outliers flagged). But chi=exp(-W/100) and a step 1 to 0, both impossible for a causal response and named in HD-7, are still 'causal' without a warning.
+- **second-check sse-classical item 7 (stacking axis of the 3D crossing)**: reported as "not_tested"; correct: not_fixed. b1_stack_axis.py: decoupled Heisenberg layers, exact T_N=0. Stacking vector last: NaN and a warning. Stacking vector first: T_N=.491(10) and .498(8) J, crossed=True, no warning. Same in v0.14.
+
+### Status: lattice assembly, Raman, RIXS, S(q,w), t-J model (WP36)
+
+Fixed: V13-57 / HR-1 (RR-3, RM-3), V13-58 / HR-2 (RR-7), V13-59 / HR-3 / HT-4 (CP-4), V13-60 / HR-4 (chains), V13-62 / HR-5 (RR-2, ZT-2, MD-4, RM-9), V13-63 / HR-9 (RR-12, RX-6), V13-65 / HR-11 (RR-10, RX-5), V13-66, V13-67 / HR-12 (RR-11), V13-69 (RR-5, RM-5), V13-71, V13-73, V13-75 (MD-9, MD-11), HR-6 (ZT-1, MD-1, RX-1), HR-7 / HT-11 / V13-88, V13-89, V13-94 (TM-15, TJ/TT-4), ZT-4, MD-3, RX-3, V13-77, V13-78 / HT-1, HT-2 (TM-8, TM-9, TJ-8, TJ-10), V13-80 / HT-5, V13-81, V13-82 / HT-6 (FL-6), V13-83 / HT-7 (FL-11), V13-84 / HT-8 (FL-4, CL-6), V13-86, V13-87, V13-95 / HT-10 (FL-5), V13-90, V13-92, V13-93 / HT-14, HT-15, V13-96, V13-97 (CL-1), V13-98 (DY-13), V13-101, TM-4 note, TM-10 (TJ-11), TJ-15, TT verifier M2.
+
+- **V13-61 / HR-4 (2D)** partly fixed. T=0 S(q) with vacancies: Kitaev-type honeycomb, triangular, kagome, Shastry-Sutherland equal own ED within 3e-15. T>0: triangular, kagome and SS run. Remaining: Finite-T dynamics of the three honeycomb families with a vacancy raises ValueError (W36C-11).
+- **V13-68 / HR-13 (ZT-6)** partly fixed. t13: tdvp2 with all defaults: integral/own static S = 1.000 for J from 0.004 to 75 meV. chebyshev_mps, the default method, gives 0.83 at J=0.004 and 0.959 at 0.01. Remaining: chebyshev_mps keeps a 1 meV floor in its energy window (W36C-10).
+- **V13-70** partly fixed. t12: majorana vs lanczos and majorana vs lehmann now give True; a wrong reference in exact_lanczos_ed is caught. Remaining: all_consistent is True when no line shape was compared at all, also for a deliberately shifted spectrum (W36C-8). channel='RL' with default methods raises ValueError.
+- **V13-72** partly fixed. bernu_12 and bernu_21 default q: all allowed. kagome_36: only 8 of 48 allowed. Hyperhoneycomb: only 2 of 64 allowed (t19, t20, x3). Remaining: The same fault for the kagome_36 preset and hyperhoneycomb; no warning.
+- **V13-74** partly fixed. Triangular 3x2 open, Jx=Jy=0.4, Jz=0.7: S(q,w) gives E0 -1.363568 (own the same). run_experiment ed, camps, mps give -2.441857; FTLM u(20 K) -0.121325 (own -0.041235). No warning. Remaining: Only mps_dynamics and rixs_raman use the new normalisation; all other solvers still take J=1 (W36C-5).
+- **V13-76 (ZT-5, MD-6)** partly fixed (corrected, see below). t33: periodic 9-site graph with three inequivalent sites, hz=0.7, tdvp2, source_sites 'auto' and 'unit_cell': all 9 sites used; S(q) 0.9028347, 1.3155344 equals own ED. Remaining: None found.
+- **HR-8** partly fixed. t18, reduced settings, v0.13 / v0.14 / v0.16: ring 8 1.45/1.48/0.59 s, ring 10 6.38/6.07/2.66 s, open 10 40.4/41.3/18.8 s. Full defaults on an 8-site J-K-Gamma cluster still take 70 s. Remaining: 2.3 times faster than v0.13; the finding was 20 to 50 times slower than v0.12.
+- **HR-10 (V13-64), RX-2, MD-2, ZT-8, RM-13** not tested. Published pages; V13-64 was excluded from my scope. Remaining: Not checked here.
+- **HR-14** partly fixed. CHANGELOG 0.15 and 0.16 now describe these fixes and tests exist. The Raman test asserts chi'' >= 0 on an identically zero spectrum, and the energy-scale test gives the same numbers with v0.14.0 (t36, t37). Remaining: The tests do not test V13-57, V13-58 or V13-68 (W36C-6).
+- **RR-13, RM-10, RX-10 (vacancies in Raman/RIXS)** partly fixed. Chains and custom graphs are right in Raman (1e-12). Triangular, kagome, Shastry-Sutherland and now also the honeycomb families raise 'x_bits and z_bits must have shape (M, num_qubits)' for Raman (T=0 and T>0), KH and UCL. v0.14 returned the clean value for honeycomb. Remaining: All 2D families still fail (rixs_raman.py:1313), while S(q,w) of the same spec works (-3.95116).
+- **RR-6** not tested. Not run: flux search above 12 cells. Remaining: Unknown.
+- **RR-8, RM-11** partly fixed. A wrong method name is now refused. scan_raman_polarization_angle still returns is_angle_isotropic True for a spectrum that is zero everywhere. Remaining: Verdict on zero spectra.
+- **RM-6** not fixed. t41: Kitaev 4x3 torus, K=-1, method='auto' (CAMPS): E0 -4.691907; free_majorana -4.772946. 1.7 % off, no warning, no convergence flag. Remaining: auto still prefers CAMPS where free_majorana is exact, and says nothing about convergence.
+- **RM-7** not fixed. The hyperhoneycomb still has one fixed direction per bond type (z = (1,1,0)/sqrt2). The new positions give z = (0,0,1) and two orientations each for x and y (12 bonds each). Remaining: Raman vertices of the hyperhoneycomb are wrong and contradict the positions.
+- **RM-8, RM-14, RM-15, RM-16** not fixed. 2x2 torus J3: xx 0.2283, xy 0.24156, one image used. Graph without positions: zero xy spectrum, no warning. B1g preset 1.28758 vs 0.64379 by vectors. J=90 default grid: step 2.7, eta 0.15, integral 1085 vs sum rule 2488. Remaining: All four unchanged.
+- **RM-12, RM-17, RM-18** partly fixed. At T=0 the KMS key is gone, but at 20 K on a positive grid kms_pole_max_rel_error is still 0.0 although not evaluated. auto works for T>0 at P=12. The tpq refusal still recommends free_majorana for T>0, which is refused. RM-18 read only. Remaining: The two wrong statements; memory use.
+- **ZT-10, MD-12** partly fixed. chebyshev_mps warns for 7- and 9-rings. exact_lanczos_ed does not warn: 11-ring S(q) 1.8915, 1.9304, 1.9135 for seeds 1, 2, 3; 13-ring 2.0600, 2.0554. No audit key. Remaining: The exact solver and P >= 13 return a seed-dependent single state without a message.
+- **RX-4, RX-7, RX-8** not fixed. UCL 7-ring (4-fold): spin flip 0.40679, own 0.40157. DM chain, Gamma=50: elastic 8.286e-5 at both +q and -q, own 7.78e-5 and 8.97e-5. ucl_camps_chebyshev gives identical maxima for eta 0.1 and 0.9. Remaining: One ground state in UCL, missing interference, eta ignored by the CAMPS route. ucl_ed now separates +q and -q.
+- **RX-9, RX-13** not fixed. The RIXS cross-check is unchanged in the diff. gamma_core_meV=-3 is accepted and used as 1e-4; q_vectors=[1.0, 0.7] on a 2D lattice becomes two q points. Remaining: Unchanged.
+- **MD-7, MD-8, MD-13, MD-14** not fixed. Chebyshev with eta 0.02 and 2.0: difference 0.0, no width in the audit. tdvp_window='Lorentz' accepted and echoed; one omega raises in np.gradient. mps_dynamics.py has no publish call and mcp_server.py is unchanged. MD-8 read only. Remaining: Unchanged.
+- **V13-79 / HT-3 (CL-8), TJ verifier 3** partly fixed. t27: boundary = periodic, torus, cylinder, open: constructor, from_dict, bc_x/bc_y and round trip agree for 9 of 10 families; the multilayer count was not informative. Remaining: tj_lattice without boundary: constructor is a cylinder (15 bonds), from_dict is open (12). 3x2 with 2 holes: -3.572416 vs -4.244948.
+- **V13-85 / HT-9** partly fixed (corrected, see below). 7-site XYZ+DM chain, vacancy 3, tilted field: -2.150818 for ed, camps, mps, auto in C++ and Python = own. 22 sites, vacancy 9, hx=0.3: auto -9.047470, own sum of 9- and 12-chains -9.047470. Remaining: None found.
+- **HT-12 (TT-6)** partly fixed. A 2-hole case was added, but at 40 K, where the exact signal is 2.4e-5 (1.6e-3 at 10 K). The error is divided by a floor of 1e-4: reported 0.0238, real relative error 0.0986 against a limit of 0.08. Remaining: The check passes only because of the floor (W36C-7).
+- **V13-91, V13-100 / HT-13 (TM-17)** partly fixed. 2x2 object: default q (0,0), (0,pi), (pi,0), (pi,pi); 4-site chain and object run with defaults and match own grand-canonical sums within 1 to 2.5 %. Remaining: A custom t-J graph with 2D site_positions still gets 1D default q, and a 2D q raises a matmul error. The requested filling is ignored (W36C-2).
+- **V13-99, TM-13** partly fixed. compare_finite_t_solvers now labels METTS 'grand_canonical' (-0.38398; own -0.38167) and sector_exact 'canonical_n' (-0.39918; own the same). Remaining: run_purification_thermodynamics gives no warning with mu=0.8 or with n_holes in metadata; run_metts_thermodynamics alone never warns.
+- **HT-16** partly fixed. CHANGELOG 0.15 and 0.16 now have t-J entries. The default purification chi_max of 72 is not mentioned in them. Remaining: That default change.
+- **HT-17** not fixed. cross_check.py:721 still contains chi_max=(72 if int(chi_max) < 72 else int(chi_max)). Remaining: A smaller chi_max is replaced without a message.
+- **tj-handoff second check, item 9 (kitaev_flux frame with a vacancy)** not fixed. Still ValueError 'Table num_qubits (7) != CliffordFrame (8)'. The default frame works (-0.04039). Remaining: Loud and rare.
+- **TJ-9, TJ-12, TJ-14, TJ-16, TJ verifier 2, TJ verifier 5** not fixed. fluctuation_pairing.py unchanged. 3x1x2: gap 1.45278, intra_sector_gap 0.94104. Variance 0.0 with compute_variance=False. 4x4 memory still 31.421 MiB. Graph pairing 0.016296/0.0, lattice 0.031810/-0.010855. Degenerate entropy 1.5570 (C++), 1.1051 (Python). Remaining: All unchanged.
+- **TJ-13** partly fixed. SpinModelSpec refuses bc_x='peridoic' and run_experiment refuses solver='foo'. TJLatticeModel(bc_x='peridoic') is still 'open', and compute_tj_pair_binding(solver='foo') runs DMRG. Remaining: The two direct entry points.
+- **TT-7, TT-8, TT-9, TT-10, TT verifier M3, M4** partly fixed. Purification now refuses T=NaN. run_tj_thermodynamics returns entropy 0.0 at T=NaN. No pair error fields. compute_susceptibility=False still gives chi 0.0 in purification. 4-ring at k=0.3: removal weight 0.892 beside expected 0.25, no flag. M3: graph positions None in the spec. Remaining: All except the purification temperature check and M3.
+- **CL-11** partly fixed. Spin-1 chains now refuse Dm. kitaev_heisenberg with Gamma=0.3, J3=0.3 or Dm=0.3: energy unchanged (-1.25), classical bonds unchanged, no message. Gamma and J3 are also ignored on triangular, kagome and chains; Dm on jkgamma_j3 and Hubbard. Remaining: Unsupported couplings are still dropped silently.
+- **WP16, WP17, WP18, WP19** partly fixed. The main formulas (S(q), Raman, KH RIXS, tdvp2) now agree with own ED in every case that runs. See the single items above. Remaining: 2D vacancies in Raman/RIXS, RM-6 to RM-8, RM-14 to RM-16, UCL items, ZT-10.
+- **WP20, WP22** partly fixed. Round trips, scans, vacancies, fields, V', spin-1 By and boundary keywords agree with own ED. See the single items above. Remaining: CL-11, TJ verifier 3, TM-17 (custom graph), and the new t-J findings W36C-1 to W36C-4.
+
+Notes on fixed entries:
+
+- **V13-57 / HR-1 (RR-3, RM-3)**: The regression test named after this item cannot detect the swap (W36C-6).
+- **V13-58 / HR-2 (RR-7)**: None in the code. The new test uses T = 0.05 K and a zero spectrum (W36C-6).
+- **V13-59 / HR-3 / HT-4 (CP-4)**: None found.
+- **V13-60 / HR-4 (chains)**: None found.
+- **V13-62 / HR-5 (RR-2, ZT-2, MD-4, RM-9)**: None found.
+- **V13-63 / HR-9 (RR-12, RX-6)**: The new normalisation is not invariant under rotation of the spin axes (W36C-13).
+- **V13-65 / HR-11 (RR-10, RX-5)**: None of importance.
+- **V13-66, V13-67 / HR-12 (RR-11)**: None found.
+- **V13-69 (RR-5, RM-5)**: The manifold is cut at 12 states (W36C-12).
+- **V13-71**: None found.
+- **V13-73**: tdvp2 with defaults on a 9-site DM ring with a vacancy did not finish in 50 s, so that case was not compared.
+- **V13-75 (MD-9, MD-11)**: None found.
+- **HR-6 (ZT-1, MD-1, RX-1)**: Raman bond directions were not adapted, see RM-7.
+- **HR-7 / HT-11 / V13-88, V13-89, V13-94 (TM-15, TJ/TT-4)**: Subtraction of the mean is the known RE-45.
+- **ZT-4, MD-3**: The Python path is about 10 times slower.
+- **RX-3**: More than 12 states: W36C-12.
+- **V13-77, V13-78 / HT-1, HT-2 (TM-8, TM-9, TJ-8, TJ-10)**: None found.
+- **V13-80 / HT-5**: None found.
+- **V13-81, V13-82 / HT-6 (FL-6)**: None found.
+- **V13-83 / HT-7 (FL-11)**: The printed formula still shows only A_v and B_p, without the field.
+- **V13-84 / HT-8 (FL-4, CL-6)**: None found.
+- **V13-86, V13-87, V13-95 / HT-10 (FL-5)**: None found.
+- **V13-90**: No error estimate for the pairing; at chi 40 the energy is still 4.5 % off, with the same warning.
+- **V13-92, V13-93 / HT-14, HT-15**: None found.
+- **V13-96**: None found.
+- **V13-97 (CL-1)**: The same orientation error is now in the new t-J DM code (W36C-1).
+- **V13-98 (DY-13)**: None found.
+- **V13-101**: None found.
+- **TM-4 note, TM-10 (TJ-11), TJ-15, TT verifier M2**: A 1x4 chain laid along y still has no t' bond.
+
+Corrections by the second check:
+
+- **V13-76 (ZT-5, MD-6)**: reported as "fixed"; correct: partly_fixed. T=0 function repaired. ZT-5 also names thermo_dynamics.py, where custom graphs above 6 sites still use two sites. 8-site graph, 6 K, S(q) default 0.3508, 1.0332, 0.8286; own 0.2329, 1.2202, 0.5267; source_sites='all' is right. v0.14 returned my values by default (v10_ft_sources.py).
+- **V13-85 (HT-9)**: reported as "fixed"; correct: partly_fixed. CAMPS and MPS with vacancies are right. But the default solver still stops for large systems: XXZ ring of 20 or 21 sites with one vacancy gives AttributeError 'SpinHalfXXZChain' object has no attribute 'sector_dim' (v38_last.py). v0.14 'ed' answered the 20-site case.
+
+### Status: FTLM/TPQ, finite-temperature dynamics, CAMPS (WP36)
+
+Fixed: HF-2 (V13-59), HF-5 / DY-4 / FD-4 (V13-103), HF-6 (V13-104, V13-105), HF-7 and second-check item 4 (V13-106), HF-10 (V13-110), HF-11 / CP-3 / CA-3 (V13-111), HF-13 / DY-11 (V13-113), HF-14 / FQ-6 (V13-80, V13-81, V13-82), HF-15 (V13-114, V13-115), HF-17, FD-12, FQ-10, V13-118 and second-check item 1, Second-check item 2 (heisenberg_xyz_chain with vacancy), CA-7.
+
+- **WP36 (subsections FTLM/TPQ, finite-T dynamics, CAMPS; V13-102 to V13-121)** partly fixed. Checked with own dense ED, Lehmann sums, own Lanczos and free-Majorana energies. Fixed: V13-102 to 106, 110, 111, 113 to 115, 118 to 120. Partly: V13-107, 108, 109, 112, 116, 117, 121. Remaining: Scan routes, CAMPS gaps from 12 spins on, hyperfine_bonds 1/T1 on custom graphs, chi'' without -q in TPQ and the multiplet solver, new error in FTLM with layer fields.
+- **WP23 (overall)** partly fixed. HF-1, 3, 5, 7, 13, 14, 15 are repaired and on-site 1/T1 agrees with own ED within 0.3 % (Lehmann, Barthel). Remaining: DY-2, DY-5, DY-6, FL-8, FQ-9, FQ-12, FD-7, FD-9 to FD-11, FD-13, FD-14.
+- **WP25 (overall)** partly fixed. Majorana energies, anisotropic K, vacancies in single runs and the graph scan are right. Gaps are right for 8 spins (0 wrong of 12 seeds in each case). Remaining: CP-2 from 12 spins on, CP-1 label, scans with vacancies, CA-6, CA-10, CA-11, CA-14, CA-15.
+- **HF-1 / FD-3 (V13-21)** partly fixed. No crash any more. Without fields canonical_n and grand_canonical equal own free-fermion sums (-0.5842, -0.26607) and own Fock ED; fixed sectors with fields agree too. Remaining: canonical_n and grand_canonical with layer_fields are wrong, see W36D-2.
+- **HF-3 (V13-102)** partly fixed (corrected, see below). 5-ring XXZ, J = 1 to 100 meV, own ED: Lehmann chi/own 0.996 to 1.018, tensor route the same, TPQ zz 0.97 to 1.02. Remaining: The opposite limit (small J at T near J) is FD-10/FD-11. Barthel at J = 100 meV, T = J gives 0.80.
+- **HF-4 / FQ-5 (V13-86, V13-87)** partly fixed. Single runs with B_y, D and biquadratic term: ED and MPS, C++ and Python, equal own ED to 1e-6 (-3.513552, -9.842166, -9.500125). Remaining: scan_parameter(compute_gap=False) still drops B_y in its C++ engine: -7.69268 'high', own -9.84217 (W36D-4).
+- **HF-8 / DY-5 (V13-107, V13-108)** partly fixed. On-site hyperfine_T_per_muB now uses C_jj(t) directly: Lehmann 0.998, TPQ 0.92 to 1.02, Barthel 0.997 to 0.999 of own ED, also for vacancy rings and graphs. Remaining: With hyperfine_bonds the old aliased q mesh is still used on custom graphs and vacancy chains: 0.68 to 5.5 times own ED (W36D-8).
+- **HF-9 / CP-2 / CA-2 / second-check item 6 (V13-109)** partly fixed. Own spectra. 8 spins: 0 wrong of 12 seeds each. 12-spin torus K=-1: 6/24 wrong; 16-spin 4x2 cylinder 8/12, 2x4 torus 11/12 (v0.14: 11/12, 11/12). Python 2/5 wrong. Always 'high'. Remaining: Gap still seed dependent from 12 spins on; only a flag gap_is_upper_bound was added, and it is not always true (W36D-7). Runs are 2 to 2.6 times slower.
+- **HF-12 / CA-4 (V13-112)** partly fixed. run_experiment and compare_solvers are right: random graph with two vacancies m/msat 0.147054 = own; honeycomb 0.18335 = own. Remaining: scan_parameter for custom and planar lattices still counts vacancies as free spins (0.3333, own 0.2 and 0.6; W36D-3). vacancy_sites with optimize_1d_ordering=True removes the wrong sites (W36D-5).
+- **HF-16 / DY-6 / FD-6 (V13-116)** partly fixed. Runs without metadata or with only material_name are refused. Remaining: With lattice_vectors_angstrom in the metadata, a = 3.9 and a = 39 give the same rate 3.538e-20 (20 A) and 6.054e-93 (100 A): q is still used in 1/site, not 1/A.
+- **HF-18 / DY-1 / FD-1 (docstrings)** partly fixed. Read: resonance.py:1825 and thermo_dynamics.py:46 still say exp(-i q.delta); the code uses +i (resonance.py:1850, thermo_dynamics.py:941), which is right. Remaining: Correct the two signs and the module texts on deconvolution and P_conn = 0.
+- **FL-8 / FQ-8 (V13-117)** partly fixed. Python FTLM and cTPQ now return NaN when chi is not computed. Remaining: C++ ensemble='mtpq' custom observables are still 0 +- 0. Python ensemble='mtpq' returns chi 0 +- 0 and M = 0.
+- **DY-2 / FD-2** partly fixed. Exact Lehmann without -q in the list: error 0; Barthel at most 0.7 %. Remaining: TPQ route 17 to 32 % wrong, even with its default 2D mesh; LocalMultipletExpansion 81 % (W36D-1).
+- **DY-9 and second-check item 3 (V13-119)** partly fixed (corrected, see below). 1/T1 of source-centred spectra equals own ED. Negative static site chi is no longer clipped to 0. Remaining: S(q,w) of one source is still clipped at 0 without a message (own minimum -0.79, package 0), see W36D-6.
+- **FD-7** not fixed. FiniteTDynamicsResult has no field for a sample count or a statistical error; only detailed_balance_max_rel_error and tensor_kms_antisym_error. Remaining: Store n_samples and a jackknife error of 1/T1 for TPQ.
+- **FD-9** not fixed. run_tpq_dynamical_correlations: source_sites=[-1] gives 1/T1 267.7 (site 0: 2703.2), [99] ends in a segmentation fault, NaN temperature gives LinAlgError. The Lehmann route raises a clear ValueError. Remaining: Range and finiteness checks (W36D-9).
+- **FD-10** not fixed. 6-ring, J = 0.1 meV, defaults, own ED: chi/own Lehmann 1022 (0.5 K), 57.8 (1 K), 2.13 (2 K); TPQ 2022, 252, 4.9. Same in v0.13 and v0.14. No warning. Remaining: dt, t_max and broadening are fixed numbers. Set them from the bandwidth and T, or warn.
+- **FD-11** not fixed. thermo_dynamics.py:36 still promises a deconvolved chi, _GL16 (lines 92-94) is unused, and chi is still broadened (numbers under FD-10). Remaining: Take the static chi from the Lehmann sum, or state the broadening error.
+- **FD-13** not fixed. 6-site Hubbard ring, ensemble='mtpq', use_cpp=False: method_used 'mtpq', all mTPQ fields None, no message. C++ fills them. Remaining: Refuse, or label the result as cTPQ.
+- **FD-14** not fixed. Read: tpq.py:36-47 still claims P_conn = 0 identically and a symmetric Wightman correlator; the code uses the one-sided one. Remaining: Correct the module docstring.
+- **FQ-9** not fixed. J = 0.005 meV, 4 mTPQ steps: consistent True although dC is 0.399 J/mol K. tpq.py:277 still has the 5e-3 meV floor. Remaining: Scale the floor with the spectral width and also judge C.
+- **FQ-11** not fixed. Read: CHANGELOG.md:322 and tests/test_sse_qmc.py:596 still say chi_zz is 'biased low'. Remaining: Correct both texts.
+- **FQ-12** not fixed. use_u1_sectors=1, np.True_, 'true', 'on' (8 sites) and True with use_cpp=False run the full space without a message. ensemble='both' returns u1_sector_exact without a message. Remaining: Warn or raise when the request cannot be honoured.
+- **CP-1 / CA-1 / second-check item 5 (V13-120, V13-121)** partly fixed. 16 sites, own Lanczos. J'/J 0.662: -0.375 'high', right. 0.685: -0.375 (own -0.387017) now 'metastable' for family and graph. 0.72: -0.4065/-0.4076 (own -0.410172) 'moderate'. Remaining: The energy is still trapped. With 2 % XY anisotropy the trapped state is again 'high' (W36D-10).
+- **Second-check item 7 (custom_observables with a vacancy)** not fixed. 6-chain, vacancy 2, observable in original numbers: C++ 'Pauli table arrays ... mismatched shapes', Python 'cannot reshape array of size 32'. Compact numbers work. Not documented. Remaining: Accept original site numbers, or say in the message that compact numbers are needed.
+- **CA-6** not fixed. 18-spin Kitaev cylinder at h = 0.73, run_experiment(solver='ed'): E/N -0.8528570, gap 0.002480, variance 7.29e-5, quality 'exact'. Reference -0.85286859, gap 0.002537. Remaining: The jkgamma branch (lab.py:5225-5243) passes no 'converged' key, so the new 'unconverged_lanczos' label can never appear there.
+- **CA-10** not fixed. Read: examples/kitaev_jkgamma_magnetic_response.py is not in the diff. Remaining: State the truncation caveat for small chi.
+- **CA-11** not fixed. 12-site chain, compute_magic=True: only key magic_m2 (1.8051 C++, 1.7679 Python), no error and no sample count. Remaining: Return the standard error and the number of samples.
+- **CA-12** not tested. Read only: no text on thread dependence in lattice_graph_camps_eigen.hpp or lattice_graph.py. All my runs used one thread. Remaining: Document it, or make the exchange deterministic.
+- **CA-14** partly fixed. Unknown method names are refused. run_camps(compute_spin_corr=True, use_cpp=False) returns no spin_corr and no message; C++ returns it. Remaining: Compute it in Python or raise.
+- **CA-15** partly fixed. PauliSumTable.from_terms(3, site -1) still gives x_bits [0,0,1] and one spin in Python still raises IndexError. chi = 1 was repaired earlier (not repeated). Remaining: Check site indices.
+
+Notes on fixed entries:
+
+- **HF-5 / DY-4 / FD-4 (V13-103)**: The same change turned the default S(q,w) of the Lehmann route into a clipped single-site spectrum (W36D-6).
+- **HF-6 (V13-104, V13-105)**: A scan over K is ignored when Kx, Ky, Kz are set (W36D-11).
+- **HF-10 (V13-110)**: Published values belong to another scope.
+- **HF-15 (V13-114, V13-115)**: Missing -q in LocalMultipletExpansion, see DY-2.
+- **HF-17**: The second test compares two q meshes of the same code (self-consistency).
+- **FD-12**: No case with hyperfine_bonds on custom graphs, and TPQ chi'' without -q is not covered.
+- **V13-118 and second-check item 1**: The same combination through SpinModelSpec is wrong (W36D-5).
+- **CA-7**: That failed run (3x3 torus, seed 3, 1.5 % too high) is still labelled 'high'.
+
+Corrections by the second check:
+
+- **HF-3**: reported as "fixed"; correct: partly_fixed. v26, v27, default Lehmann settings, scalar chi over own chi. Total spin conserved: 1.000 up to 60 meV. Not conserved, J=60 meV: 6-ring with Dz=0.15J 0.975; XYZ ring 1.032; 2x3 torus with Dz=0.3J and field 0.4J 0.854 at 0.8J (scalar and tensor). No warning; dt=0.01 gives 1.000.
+- **DY-9 and second-check item 3**: reported as "fixed"; correct: partly_fixed. v34, open 7-chain J=2, 4 K, eta 0.4: chi_kubo is now negative as it should be (-0.0270 and -0.0294, own -0.0212 and -0.0231). S(q,w) is still off by 4.87 of 9.21 (source 1) and 1.54 of 12.43 (source 3); chi'' by 2.27 of 4.58 and 0.61 of 6.18; no warning.
+
+### Status: CCE (WP36)
+
+Fixed: HP-2, HP-7, HP-10, HP-16, CO-9.
+
+- **WP36-CCE (V13-122..127, V13-130, V13-135)** partly fixed. HP-2, HP-5 (name detection), HP-10 and HP-16 hold with my own inputs. HP-1, HP-3, HP-4, HP-6 and HP-7 are repaired for the reported route or only by a warning. HP-17 is untouched. Order-N CCE of 2-4 mixed nuclei against my own exact propagation: 80 cases, 1 mT-1 T, tilted fields, quadrupole, largest error 1.1e-5. Remaining: See the entries below and W36F-1 to W36F-5.
+- **HP-1** partly fixed. compute_cce_hahn_echo_t2 now warns: NV 5 mT, max|L| 4.5e5; 7 mT, 6e24; Si 3 mT, 1.3e33. T2 is still returned as an ordinary number: 7 mT 0.596 +- 0.052 ms. The same baths sampled at the 13C revivals give 0.865 +- 0.037 ms. Remaining: No near-node treatment and no flag in the result dict. evaluate_cce_realization returns |L| = 2.2e25 without a warning. The message recommends gCCE, which the package does not have.
+- **HP-3** partly fixed. Dict specs: float, int, np.float16/32, np.int64 and Fraction all put B along the defect axis (0.0 deg). The preset route does not: silicon_defect, 5 T, quantization_axis=(1,1,1) keeps B along [001] (54.7 deg off), T2 2.170 +- 0.025 ms. With B along [111] it is 1.184 +- 0.061 ms. Remaining: Preset plus quantization_axis override (W36F-2). A 0-d array still raises TypeError in both routes.
+- **HP-4** partly fixed. Enriched diamond, 13C 5e-5 to 3e-3, 0.05-5 T, 2-20 baths, 31 runs: no T2 at the 1e4 ms bound and no zero error. When a leave-one-out fit is infinite, the error is inf with a warning. One realization still gives '0.7322 +- 0' without a message; eight other seeds scatter from 0.77 to 1.09 ms. Remaining: n_realizations=1 returns T2_se = 0.0 (cce.py:1253). T2 of enriched samples is itself 2-3 times too long (W36F-1).
+- **HP-5** partly fixed. 'hbn' and 'h-bn' now give identical T2: 25.26, 25.03 and 0.314 us at 5, 0.3 and 0.05 T. Al2O3 at 5 T gives 16.4 us, converged 15.2 us (v0.14.0: 20.5). A model Y lattice with the 89Y density of Y2SiO5 is converged too (4.17 against 4.27 ms). Remaining: Quadrupole couplings are still not passed and nothing says so: V_B at 5 T, R = 9.5 A, 25.3 us against 42.7 us with them. Al2O3 at 1 and 3 T is silently wrong (W36F-3).
+- **HP-6** partly fixed. 0.47-0.49 T is repaired by the longer window: 34.4 us against 31.5 us on a 0.2 us grid; 0.47 T gives 21.0 us (v0.14.0: 77). From 0.15 to 0.35 T the numbers equal v0.14.0: 0.043, 0.41 and 1.43 us. The envelope stays above 1/e until about 30 us. A warning is given there. Remaining: 0.1-0.4 T is still not resolved (warned). The bound exponent n = 0.30 is never flagged: V_B via to_cce_spec at 0.35 T gives 20.5 us, n 0.30, rmse 0.24, no message.
+- **HP-17, CC-4** not fixed. compare_host_coherence_kanai2022 (cce.py:1306-1309) still says 'reproducing the multi-host coherence ordering Si (~2.1 ms) > 4H-SiC (~1.2 ms) > diamond' and cites Kanai et al. The paper has SiC 1.35 > Si 1.24 > diamond 0.97 ms. The test asserts the wrong order under a comment that gives the right one. Remaining: Docstring. The CHANGELOG 0.13.0 statement that it was corrected is still untrue.
+- **WP26 (CCE)** partly fixed. The regressions of v0.13.0 (CO-1, CO-9) are repaired or at least reported in v0.15.0. CO-2, CO-3, CO-5 and CO-7 are improved but not complete. CC-8, CC-10 and CO-11 are unchanged. v0.16.0 did not touch CCE. Remaining: See the single entries.
+- **CO-1** partly fixed. v0.15.0 added only a warning, see HP-1. Small baths are exact: 80 random cases, largest error 1.1e-5, where CCE-1 is off by up to 0.6 or more. C++ and Python agree to 5e-9 or better through the whole T2 routine. Remaining: See HP-1.
+- **CO-2** partly fixed. Spin-free and very dilute baths give inf with a warning. No fit-bound value and no zero error with 2 to 20 baths (see HP-4). Remaining: One realization still gives +- 0.
+- **CO-3** partly fixed. See HP-6. The window is still a step function of B; v0.15.0 added an extension by 3 or 9 with the same 49 points, so the step grows to 2.8 us. Remaining: 0.1-0.4 T.
+- **CO-5** partly fixed. See HP-5. Decided by nuclear density since v0.15.0. Remaining: Quadrupole couplings are not passed; Al2O3 at 1-3 T.
+- **CO-7** partly fixed. np.float32 and the field direction in dict specs are repaired in v0.15.0. A dict with preset_name='hbn_vb_minus' and structure_or_cif='hbn' still drops the preset (axis [111], R 22 A, no vacancy site excluded, no quadrupole). The result is still labelled hbn_vb_minus. Remaining: Preset label on a spec that is not the preset; only a pair-cap or time-step warning.
+- **CO-11** documented only. No contact hyperfine term. The warning is still given when custom_site_hyperfine_Hz is supplied, which is what the warning asks for. Remaining: Contact term; condition of the warning.
+- **CC-8** not fixed. Synthetic echo with envelope exp(-(t/0.9)^2) and revivals every 37 us: T2 0.651 ms with 49 points, 0.034 with 201, 0.815 with 801, 0.896 with 3201 (exact 0.9). NV at 10 mT: 0.877, 0.750 and 0.735 ms with 49, 201 and 1601 points; at revivals 0.909. Remaining: All local maxima are taken as the envelope, including small ones in the collapsed regions. See W36F-3 and W36F-5.
+- **CC-9** partly fixed. The suite now sees the CCE-2 factor (HP-10). It still passes with the quadrupole prefactor doubled, the CCE-4 factor dropped, or the jackknife error divided by 10. Remaining: No independent check of quadrupole, CCE-4 or error bars.
+- **CC-10** not fixed. NV at 50 mT with the field 3.3 deg off the axis, and at 0.1024 T: no message about the fixed m_s states. Remaining: Warning or range of validity.
+- **Notes on CO-4 and CO-6; second check of cce-pages-docs, items 8, 9 and 10** not fixed. The triple cap (max_triples=50, 50 used) is hit without a message. hbn n_realizations 20 becomes 8 silently. Both CCE records have tolerance 1e-5 with 9e-13 measured, and the negative control is still 0.25. The 4H-SiC and Si presets still warn about their own pair cap. Item 10 was no defect. Remaining: As listed; T2 at 5 T is not affected (SiC 1.368 +- 0.021 ms).
+
+Notes on fixed entries:
+
+- **HP-2**: Spin-0 isotopes of 29 elements (120Sn, 98Mo, 138Ba, 184W, 174Yb, 166Er) are refused as 'Unknown isotope'. This is a refusal, not a wrong value.
+- **HP-7**: Curves that stay above 0.995 on 2 ms are not extended: 13C 5e-4 gives inf for one seed and 36-49 ms for three others (warned). A user-set default_max_time_ms of 0.3 ms is silently replaced by 2.7 ms.
+- **HP-10**: The unit test added for the same purpose cannot fail (W36F-4). Quadrupole x2 and a dropped CCE-4 factor still pass the suite.
+- **HP-16**: The docstring still shows only {'C': 0.0}. It does not say that a non-zero value means the total fraction of spin-carrying isotopes.
+- **CO-9**: None.
+
+### Status: published pages, documents and tests (WP36)
+
+Fixed: V13-64, V13-128, V13-129, V13-132, V13-134, V13-136, HP-8, HP-9, HP-12, HP-14, HP-18, HD-9, HR-10, second-check cce-pages-docs item 1 (M1), second-check cce-pages-docs item 3 (DMFT notice), second-check cce-pages-docs item 10 (CC-12 label).
+
+- **V13-131** documented only. 24 spins, h = .73: page still flux .4059, E/N -.854854; own 2^24 Lanczos .2212, -.855354. Only a JSON flag and note were added. README figure is unchanged since v0.13.0 and has no mark. h = .76 and .80 have larger energy errors and no flag. Remaining: Wrong flux in the README figure; unmarked neighbours; note says chi = 64, the run used 56 (W36E-3).
+- **V13-133** partly fixed. Code: h = .55, seed 4106 now returns gap -.05009 instead of 0; seeds 11 and 2 give .0343 (exact .0318). Data: the gaps in the JSON are unchanged (.00008, .00000, .00558). Three are flagged false, but h = 0 is flagged converged with .3751 against exact 0. Remaining: One wrong flag (W36E-4), numbers not recomputed. The compiled class gives a negative gap but no flag; the Python wrapper flags it.
+- **V13-137** partly fixed. The page shows a Nevanlinna error of .1637. The same calculation gives .272 at v0.16.0, and .12 to .30 under input rounding (other agent). My rerun: the published curve differs from the present one by 58 % of its maximum. Remaining: One random draw is shown without its range; no text says that rounding decides it.
+- **HP-11** documented only. See V13-131. No code writes the new flag or note: 'Unconverged near' is in no Python file, so a rerun of the generator loses it. Remaining: Figure and README unchanged, warning in README not restored.
+- **HP-13** partly fixed. See V13-133: run_camps reports the missed ground state as a negative gap; the published gaps were only flagged, and the flag at h = 0 is wrong. Remaining: h = 0 flag; numbers.
+- **HP-15** not fixed. CHANGELOG 0.13.0 still says chi = 64 for 24 spins, converged figures and default n_pade_points=16 (code: 14). chi_p24 = 56 covers chi = 48 rows too. The two refresh options restamp the whole file (generator :1182, :1190). Stamps: 5 of 7 files dirty or older than their data. Remaining: All five points, except that the banners are gone since v0.14.0.
+- **second-check cce-pages-docs item 2 (Nevanlinna)** partly fixed. See V13-137: page .1637 now, v0.16.0 .272, range .12 to .30. Remaining: One draw without range.
+- **second-check cce-pages-docs item 4 (n_pade_points)** not fixed. The 0.13.0 entry still says 16, and the new 0.15.0 entry repeats it ('previous fixed 16-point default'). v0.13.0 and v0.14.0 both have n_pade_points: int = 14 (analytic_continuation.py:1127). Remaining: Two wrong statements.
+- **second-check cce-pages-docs item 5 (colour bar, title)** not fixed. drawGapColorbar occurs 0 times in the page at v0.13.0, v0.14.0 and v0.16.0; title and heading still omit 'Ordered Nambu Superconductivity', which docs/index.html shows. The builder does contain tab 4 now. Remaining: Lost colour bar and title.
+- **second-check cce-pages-docs item 6 (data not from release code)** partly fixed. YbCl3 1/T1 now reproduced exactly. Fluctuation tabs 1, 2 and 4: 222 entries, none differs by more than .2 %. Spectroscopy tab 1 still differs: 39 of 202 entries, C4 residual 9e-4 against 7e-16. Remaining: Spectroscopy tab 1 (W36E-9).
+- **second-check cce-pages-docs item 7 (h = 0 curve of panel d)** not fixed. The PNG and dynamical_sqw_18 are identical to v0.13.0; no text mentions the degenerate ground state. Remaining: One arbitrary state of a degenerate level is shown as 'Exact'.
+- **second-check cce-pages-docs item 8 (CCE tolerances)** not fixed. cross_check.py:4478-4482 still uses 1e-5 with 8.7e-13 measured; the new CCE-2 check also has 1e-5 (8.1e-13); the control is still > 0.25 (:4511). Without the extension, a removed pair division gives .32 and is caught. Remaining: Loose, but large errors are seen.
+- **second-check cce-pages-docs item 9 (preset caps)** not fixed. Default calls at v0.16.0: 4h_sic_divacancy warns 'hit max_pairs=5000', silicon_defect and silicon_donor 'hit max_pairs=6000'; diamond and hBN do not warn (pg22_cce_presets.py). Remaining: Small effect (below 1 %).
+
+Notes on fixed entries:
+
+- **V13-64**: The label 'M1' is harmless.
+- **V13-128**: Page data are not exactly the output of the release code (W36E-9).
+- **V13-129**: none
+- **V13-132**: No error bars on the 1/T1 points (W36E-11).
+- **V13-134**: none
+- **V13-136**: Only 3 of about 9 data generators use allow_nan=False, unlike the CHANGELOG says.
+- **HP-8**: The repair is that the projection hardly ever runs (W36B-4, known).
+- **HP-9**: none
+- **HP-12**: The large change of 1/T1 is still not explained; no error bars (W36E-11).
+- **HP-14**: none
+- **HP-18**: generate_fluctuation_sc_dmft_data.py:629 writes NaN if it occurs, and the package now returns NaN for unconverged condensation energy and T_BKT.
+- **HD-9**: v0.16.0 gives another MaxEnt curve (14 % of the maximum) and error (23 %) than the page (W36B-M1, known).
+- **HR-10**: none
+- **second-check cce-pages-docs item 1 (M1)**: none
+- **second-check cce-pages-docs item 3 (DMFT notice)**: none
+- **second-check cce-pages-docs item 10 (CC-12 label)**: none
+
+### Status: v0.17.0 (WP37) and earlier items repeated at v0.17.0
+
+Fixed: RE-40, RE-42, RE-44, RE-45, RE-47, W30-M5.
+
+- **WP37** partly fixed. 12 findings: 7 fixed (RE-40, 41, 42, 44, 45, 46, 47), 5 partly (RE-8, 22, 43, 48, 49), none untouched. All tested with own exact diagonalisation or closed formulas, C++ and Python. The CHANGELOG sentence 'remediates all 12' is too strong. Remaining: Batch scans, long spin-1 chains, edited dictionaries, custom fermion graphs and 1/T1 from q cuts.
+- **RE-8** partly fixed. Own sector ED, random rings and open chains with J, beta, D, hz, vacancies: C++ ed, 45 cases, 36 flagged, 9 ok; mps, 30 cases, 19 flagged, 11 ok; Python ed, 12 cases. No missed case, no false alarm, energies exact. A field along x or y is right too. Remaining: From L=14 on the check is skipped silently; for L=9 to 13 it names a wrong sector; batch scans with compute_gap=False have no flag; runs are much slower.
+- **RE-22** partly fixed. Own Kondo ED (L=3, J_K=1.3). Constructor, with_param, ed/mps/camps scans and JSON round trips are right; of 14 routes wrong in v0.16, 4 remain. from_dict({**d,'sz_target':1.5}) gives -3.383986 instead of -2.952504. CLI --spec with --sz-target 1: -4.042723 instead of -3.696446. Remaining: from_dict works only if the base had an explicit sz_target. replace(sz_target=0) keeps two_sz=4: -2.559606 instead of -4.042723. two_sz=2 with sz_target=2 is accepted silently. One route got worse (W37-6).
+- **RE-41** **regressed** (corrected, see below). 2x2 Kitaev honeycomb, T=2.3: temperature=2.3 and temperatures=[2.3] return identical arrays of shape (1,) at 2.3, C++ and Python.
+- **RE-43** partly fixed. Full Fock spectrum equals own ED within 2e-13 (C++ and Python) for Hubbard, impurity, periodic Anderson, Kondo and t-V chains with field, V, t', impurity. custom_fermion_lattice still lacks the constant: 3 orbitals -4.169961 instead of -3.569961; 2 sites U=4: -3.0 instead of -1.0. Remaining: custom_fermion_lattice is classified as spin_half with 2L sites. hubbard_2d and multilayer_hubbard_2d refuse with a ValueError about site_positions.
+- **RE-46** partly fixed (corrected, see below). Same T/J from 4.1e-6 to 1000 meV: purification, METTS, TPQ and FTLM values scale correctly and agree with own ED. CPU independent of J: purification 0.96, 0.82, 0.84 s; v0.16 needed 9.75 s at 0.05 meV against 1.17 s at 1 meV. TPQ at 1 GHz: 0.58 to 0.02 s. Remaining: LocalMultipletExpansion keeps a floor of 0.5 meV: 8 doublets take 0.27 s at J=0.5 and 1.49 s at 0.01 meV; METTS entropy there is NaN at 0.01 meV but 3.34 at 0.5 meV.
+- **RE-48** partly fixed. Own on-site Lehmann rate, q=0 only: exact_lehmann and symmetry (C++ and Python) ratio 1.0000, barthel_tfd 0.9994, TPQ 1.009 (sampling). Inequivalent sites, vacancy and tensor g also right. With components=('x','y') and a 12-point q cut, exact_lehmann gives 5572 instead of 4888 s^-1. Remaining: If only two components were computed, the tensor is not stored, and any list of at least N q points counts as complete (exact_lehmann, barthel_tfd). hyperfine_bonds never checks the q list.
+- **RE-49** partly fixed. Specs of 24 families and graphs written by v0.13, 0.14, 0.16 and 0.17 load and round-trip identically; all 72 MCP schema keys accepted; misspelt keys refused. layer_fields reach single runs: bilayer -3.334839 = own ED with ed, mps, camps, camps_u1. Remaining: layer_fields are lost in C++ mps and camps scans: -2.4186 instead of -3.334839, labelled 'high'.
+- **W30-2** not fixed. Impurity chain in a uniform field: sector thermodynamics gives the B=0 values U=-4.773464, -2.782978 (own -5.060957, -2.924998). Scans at B=1 with camps and mps give -6.6098, single run -7.6098. Finite-T double occupancy is the same with and without field. Remaining: As in v0.16.0.
+- **W30-7** not fixed. Open XX chain, n=32, default chi 24, T=0.7 K, exact free fermions: C 0.7096 instead of 0.5570 (+27.4 %), converged=True, no warning. n=24, chi 16, 1 K: C 0.9197 instead of 0.8325, chi_zz +2.2 %, converged=True. Remaining: The dU/dT check still does not run on the TEBD route.
+- **W30-M1** not fixed. v_scanpen.py, own ED. Anderson lattice, hz=20 scan: -29.968 (own -10.109), 'high'. Bilayer, hz=18, U scan: -20.3147 (own -3.1325), 'high'. Kondo at 5 T: -7.0329 (own -4.82232), 'high'. Single runs are right. Remaining: Same numbers as in v0.16.0.
+- **W30-M3** not fixed. n_elec=4 with two_sz=2 or sz_target=1 returns the default sector without a message: multilayer -2.102748, custom graph -2.347427. n_up alone is still accepted for a custom graph. Remaining: As in v0.16.0.
+- **W36C-2** not fixed. 2x2 t-J, 15 K, S(pi,pi)=0.1926 for both n_holes=0 and 2. Own canonical values are 0.3208 and 0.1320. No warning. Remaining: As in v0.16.0.
+- **W36C-3** not fixed. 5-ring with D=(0.3,0,0.8): pair binding 0.794676 (own 0.814630), thermodynamics -0.577548 (own -0.600262), response ground energy -3.451427 (own -3.791018). Remaining: As in v0.16.0.
+- **W36C-4** not fixed. t-J trilayer with layer_fields and one vacancy: -3.120790, own ED -3.843643. Remaining: As in v0.16.0.
+- **W36C-10** not fixed. t14_cheb_scale.py, chebyshev_mps: line width 0.273 J for J at or above 0.2 meV, 0.531 J at 0.05 and 1.289 J at 0.01 meV; integral/S(q) 0.959 at 0.01. Same digits as v0.16.0; tdvp2 stays constant. Remaining: The window of at least 1 meV is unchanged (mps_dynamics.py:927).
+- **W36C-11** not fixed. Finite-temperature dynamics still raises a ValueError for kitaev_honeycomb, kitaev_heisenberg and jkgamma_j3 with a vacancy, for source_sites auto, all and center. Remaining: As in v0.16.0.
+- **W36C-M2** not fixed. t-J multilayer with a vacancy: JSON reload, with_param and scan all raise 'layer_potentials length 1 != n_layers 2'. Remaining: As in v0.16.0.
+- **W36C-M3** not fixed. D=(0,0,0.5), B=(0.4,0,0): solver='auto' picks mps and returns -2.536726, own ED -2.588095. Remaining: As in v0.16.0.
+- **W36C-M4** not fixed. 8-ring with vacancy 3, default sources (0,): S(q)=0.2771, 1.0690, 1.7620; own mean over all sites 0.2455, 0.5916, 1.6433. Remaining: As in v0.16.0.
+- **W36C-M5** not fixed. Triangular 3x3 with one vacancy: energy per spin -0.369994 (ed) and -0.416244 (mps); compare_solvers reports an error of 0.04625. Kagome 0.0583, Shastry-Sutherland 0.0456. Remaining: As in v0.16.0.
+- **W36C-M6** not fixed. Scans over J, t, V and t_prime on custom lattices return constant curves (-0.875; -2.36846; -2.62494) without a message. Remaining: As in v0.16.0.
+
+Notes on fixed entries:
+
+- **RE-40**: None. Solver 'ed' refuses temperature=4 but accepts temperatures=[4]; this is an old, loud refusal.
+- **W30-M5**: The multiplet route keeps its own 0.5 meV floor (see RE-46).
+
+Corrections by the second check:
+
+- **RE-41**: reported as "fixed"; correct: regressed. The requested T is now returned, but the entropy is wrong. v15_qmc_S.py, 2x2, own 8-spin ED, K=1: T=0.05 S=-0.5043 (own 0.1339), T=0.2 0.3899 (0.4415). In v0.16 temperature=T gave a 12-point grid with entropy errors up to 0.018. Energy and specific heat are right.
+- **RE-46**: reported as "fixed"; correct: partly_fixed. v23b.py, t-J 3-chain, purification, same T/t: CPU 0.1, 0.6, 1.5, 7.3 s at t=1, 0.1, 0.02, 0.004 meV, equal values. The spin routes are scale-invariant in my runs. The CHANGELOG says the hard-coded meV floors were removed.
+
+### W27-1: A negative stiffness tensor is now returned as a positive isotropic stiffness
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/superconducting_nambu.py:2786-2795, 2824; Pearl :2908-2918
+- Description: js_iso = sqrt(max(0, det J)). When both eigenvalues are negative the determinant is positive, so J_xx = J_yy = -a gives +a. The 'non-positive determinant' warning then does not fire, and the Pearl warning (js_iso <= 0) can never fire in this case. On default meshes (24-33) small d-wave gaps and normal states give such tensors through finite-mesh error. Version 0.13.0 returned 0, an infinite Pearl length and a warning.
+- Evidence of the first check: t21, 0.16.0: 'd gap 0.05, nk 33, n 0.75, kT 0.01: J_xx -0.0533 J_yy -0.0533 J_xy +0.0000 -> isotropic +0.0533, BKT bound 0.0837, warnings []; Pearl 201900.0, x inf, y inf, warnings []'. 0.13.0: 'isotropic +0.0000, BKT bound 0.0000 ... Pearl inf ... warnings [Superconducting state has non-positive discrete phase stiffness J_s <= 0 ...]'. Own dense-mesh stiffness: 0.0950. nk=32, n=0.85: -0.1017 -> +0.1017. t02: 10 of 168 d-wave cases negative definite, 2 without any warning. Normal state, nk=32, kT=0.02: J_xx=-0.1457 -> J_s=0.1457, BKT bound 11.4 kT, warnings [].
+- Claim after the second check: js_iso = sqrt(max(0, det J)) turns a negative-definite tensor into a positive isotropic stiffness. In my superconducting cases the stiffness function itself did give the two-mesh 'under-resolved' warning (even meshes). Pearl, BKT, odd meshes and normal states give none.
+- Evidence of the second check: v02 (self-consistent d wave from an exchange kernel, t'=-0.25, kT=0.4 T_inst, own dense integral): 3 of 24 states have a negative-definite tensor, all at nk=24, n=0.8. J_xx=J_yy=-0.1393 gives isotropic +0.1393 (dense 0.0954), -0.1418 gives +0.1418 (0.1010), -0.0673 gives +0.0673 (0.1044). Pearl then returns 7.72e4, 7.59e4 and 1.6e5 A with warnings []. 0.13.0 returned 0, infinite Pearl length and a warning. Normal-state kagome J=5, n=2.6: -0.0481 gives +0.0416.
+- Impact: Limited to under-resolved meshes and normal states, which are common in default BKT scans of weak-coupling d wave. The number looks plausible and has the wrong sign.
+- Suggested repair: Use the eigenvalues of J: if the smaller one is <= 0, return 0 or NaN and always warn. Do the same in Pearl and BKT.
+
+### W27-2: solve_nonlinear_eliashberg collapses to the normal state below T_c, partly with converged=True
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/superconducting_nambu.py:193-227 (coefficient cap 25 -> 100, history subsets), :1370 (accepts steps that shrink the gap by a factor of 4)
+- Description: The new DIIS routine accepts large extrapolations. In the Eliashberg solver with Z the pairing field can then shrink by up to 4 per step and run into the trivial solution, although the linearized eigenvalue exceeds 1. With the default 200 iterations the result is superconducting=True with a gap of 1e-5 (converged=False). Raising max_iter, the natural remedy, gives superconducting=False, converged=True. There is no warnings field. In 0.13.0 all these runs approach the right gap.
+- Evidence of the first check: t22, 0.16.0: 'lam_ph 2.0 T/Tc 0.95 n_matsubara 8 nf 4 max_iter 200: eigenvalue 1.0260 superconducting True converged False it 200 Delta 0.000002 (own 0.212425)'; 'max_iter 1000: ... superconducting False converged True it 393 Delta 0.000000 (own 0.212425)'. 0.13.0: 'max_iter 200 ... Delta 0.201026', 'max_iter 1000 ... converged True it 428 Delta 0.212425'. t14, 56 runs at 0.7-0.98 T_c, lambda 0.6-3: gap below 10 % of the solution in 10 runs (0.13.0: 0); 8 runs end as converged normal state with max_iter 4000 (0.13.0: 0). Other Matsubara numbers and 40 Fermi points with an anisotropic kernel behave the same.
+- Claim after the second check: The collapse is more frequent than reported. For lambda >= 1.8 it occurred at nearly every point I tried between 0.93 and 0.97 T_c. At lower T (T/Omega 0.08-0.118) and for a two-band kernel the solver was right and faster than 0.13.0. My RPA cases with Z had eigenvalue < 1, and those without Z converged.
+- Evidence of the second check: v05/v18, own full-axis Eliashberg solver, Einstein-phonon kernel with Z. lambda_ph=1.6, T/Omega=0.168: max_iter 200 gives SC True, converged False, gap 0; max_iter 3000 gives SC False, converged True after 286 iterations, gap 0, although the linear eigenvalue is 1.0347 and the own gap is 0.191197. 0.13.0: 0.189237 and 0.191197. Grid of 40 runs (lambda 0.9-2.5, anisotropy 0 and 0.35, T/T_c 0.90-0.97): 17 end as 'converged' normal state with max_iter 3000 (20 have collapsed gaps at the default 200). 0.13.0 on the same grid: 0 and 0.
+- Impact: Gap(T) curves near T_c for electron-phonon kernels with Z. The usual remedy, a larger max_iter, produces a wrong result marked converged.
+- Suggested repair: Reject steps that reduce the norm while lambda > 1, restart from linear mixing, and never report converged with gap 0 when lambda > 1 without a warning. Extrapolate phi and Z together.
+
+### W27-3: A solve that fails to converge just below T_inst is reported as 'not superconducting, gap 0'
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/superconducting_nambu.py:1143-1152; scan :2457-2580
+- Description: After 600 iterations without convergence the code sets superconducting=False, delta=0 and max_gap=0, although lambda > 1 is known. The audit asked not to return these values; False and 0 are values. Free energy NaN, converged=False and a text warning remain, but plots of gap(T), NMR, stiffness and spectroscopy use the zero gap and return clean normal-state results without a warning. The default run fails for the plain attractive Hubbard model at 0.99 T_inst and for repulsive RPA at 0.95.
+- Evidence of the first check: t21: 'repulsive U=1.3, rpa T/T_inst 0.95: superconducting False converged False it 600 max_gap 0.000000 F nan lambda 1.0542'; own gap 0.080377. 'attractive U T/T_inst 0.99: superconducting False converged False it 600 max_gap 0.000000 F nan lambda 1.0039'; own 0.037735. 'scan (T/T_inst, gap, superconducting, converged): [(0.9, 0.0952, True, True), (0.98, 0.0441, True, True), (0.99, 0.0, False, False), (1.02, 0.0, False, True)]'. 0.13.0 returned 0.0303 marked unconverged. t05: 9 of 23 RPA solves; t15: 7 of 124 random models, two at 0.44 and 0.54 T_inst.
+- Claim after the second check: The problem is wider than 'just below T_inst'. RPA kernels can fail at any temperature when the calibrated vertex_scale is large. run_nambu_bdg does give converged=False, F=NaN and a warning; the silent wrong numbers appear downstream (scan, stiffness, NMR, morphology, BKT). 0.13.0 was not better for RPA: superconducting=True with spurious gaps of 2.3 to 11 t.
+- Evidence of the second check: v06, defaults: attractive Hubbard 10 of 24 runs at 0.9-0.995 T_inst fail, the lowest at 0.98 (own gap 0.021768). RPA: 10 of 18 fail, e.g. U=1.2 at 0.9, 0.95, 0.98 (true gaps 0.1085, 0.0777, 0.0495) and the bilayer U=1.8 already at 0.7 T_inst (lambda 1.1185, true gap 0.1872). v22: U=1.1, n=0.6, calibrated vertex_scale 47: every run from 0.12 to 0.85 T_inst fails (lambda up to 1.73); mixing 0.12 with 3000 iterations gives 0.1718 at 0.7. v20 scan: 0.95 and 0.98 T_inst return gap 0; longer runs give 0.0880 and 0.0559.
+- Impact: Gap(T), NMR and T_BKT scans show a false transition or a normal state. The user must inspect the converged flag of each scan point; BKT points do not even have one.
+- Suggested repair: Return superconducting=None and NaN gaps when lambda > 1 and the run is unconverged, and make downstream functions refuse or warn. Fix convergence: do not lower the mixing to 0.05 permanently, or use a Newton/Anderson step.
+
+### W27-4: 'Exact' stiffness is 10-27 % too large for bond pairing on kagome and oblique two-site lattices
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:2725-2763 (comment :2726), docstring :2766-2779
+- Description: The new Schur complement relaxes only one U(1) phase per orbital. For inter-site pairing the gap has one complex amplitude per bond. Where a bond has no inversion centre, these amplitudes and phases also respond linearly to the phase twist, and the fixed-gap curvature is too high. The docstring says 'exact multi-orbital' and the comment says it 'guarantees exact invariance'; neither names the restriction. Gaps and chemical potentials agree with my solver, so only the response is wrong.
+- Evidence of the first check: t01b, own value = second derivative of my twisted, self-consistently relaxed free energy on the same mesh: 'kagome J=5.0 n=1.6 gap pkg 0.710467 own 0.710467 | iso: pkg 0.06556 own relaxed 0.05175 own fixed-gap 0.06913 ratio 1.2669 warn 0'; 'kagome J=6.0 n=1.0 pkg 0.06821 own relaxed 0.05561 ratio 1.2264 warn 0'; 'oblique J=4 pkg 0.04693 own relaxed 0.04266 ratio 1.1000 warn 0'. Honeycomb J=4.5 and 6, dimerised chains, square 1x1, 2x1 and r2xr2 cells and all on-site cases: 1.0000.
+- Claim after the second check: The Schur complement lacks the relative phases between bonds. In a time-reversal-invariant state the bond amplitudes are even in the twist and do not respond, so 'amplitudes also respond' is not needed. The error is 0-27 %, depending on filling and lattice; the RPA vertex is affected too.
+- Evidence of the second check: v01/v01b, own numerical Hessian of the free energy in the phase twist and all bond amplitudes, gaps equal to 6 digits. Kagome J=5, n=1.6: package 0.06556, own 0.05175 (ratio 1.267; 18x18 mesh 1.266), warnings 0. J=4.5, n=0.8: 1.079. V=-2.2, n=1.3: 1.049. Rice-Mele J=5: 1.0023. Ratio 1.0000 for all on-site cases (kagome, honeycomb, staggered honeycomb, Rice-Mele, triangle), honeycomb V and the 2x1 square cell with d wave. An independent linear-response version for the RPA vertex (v13) gives 1.0000 for the square 1x1 and 2x1 cells and 1.26 for kagome n=2.2.
+- Impact: Inter-site or RPA pairing on kagome-like and low-symmetry multi-site lattices: J_s and the BKT bound are too high. Square, honeycomb and all published states are right.
+- Suggested repair: Include all gap components of the pairing kernel in the Schur complement, or do a finite difference of the relaxed free energy. Otherwise state the restriction and warn when off-site pairing occurs in a multi-orbital cell.
+
+### W27-5: The new under-resolution warning misses odd meshes, normal states and all BKT and Pearl results
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:2790-2813, 2869-2935, 2939-3058
+- Description: The two-mesh comparison runs only for superconducting states with n1 and n2 even. It compares nk with nk/2, so two equally wrong values pass. compute_pearl_and_london_lengths and estimate_bkt_temperature call the stiffness and drop its warnings. The BKT scan also uses normal-state points, whose finite-mesh J_s is not zero, so the crossing can be missed. It then returns NaN and states that J_s stayed above kT.
+- Evidence of the first check: t03/t03b against 2048x2048 integrals: d wave, even meshes: 142 of 180 cases more than 10 % off, 52 silent (worst +156 %, nk=24, gap 0.1, kT 0.05); odd meshes: 102 of 102 silent (-98 % at nk=25, +121 % at nk=29). Normal state: 'nk=28 kT=0.02 superconducting=False J_s=0.0855 ... BKT bound 0.1343 (6.7 kT) Pearl 1.26e+05 A warnings []'. t04: kT_inst=0.05, own 0.846: nk 28 -> 0.977, warnings []; 32, 33 -> NaN; 48 -> 0.686, warnings []. kT_inst=0.03, own 0.898: nk 28, 32, 33 -> NaN, 48 -> 0.303, warnings [].
+- Claim after the second check: Also true for s wave at T_inst=0.05, and the returned ratio can exceed 1 (1.006), which is impossible for T_BKT <= T_inst. The defect is older than these fixes; 0.13.0 gives the same first values.
+- Evidence of the second check: v03, own crossing from dense-mesh stiffness. d wave n=0.9, T_inst=0.04, own T_BKT/T_inst 0.881: nk 28, 32, 33, 48 give 0.757, 0.607, 1.006, 0.793, warnings [] for all. d wave n=0.8, T_inst=0.03, own 0.894: 0.852, NaN with the text 'remained above k_B T', 0.742, 0.357. s wave n=0.7, T_inst=0.05, own 0.909: 0.984, 0.839, 0.959, 0.925, warnings []. v19, odd meshes 23-35, d gaps 0.1 and 0.25: errors up to -90 % (0.0124 against 0.1295 at nk=33), warnings [] in all 14 cases. At T_inst 0.1-0.12 results are within 1-7 %.
+- Impact: T_BKT for T_inst of a few per cent of t is unusable at the default nk=28, and nothing in the result says so.
+- Suggested repair: Interpolate the converged gap onto a dense mesh for the stiffness, as the tab 4 generator does for the Yosida function. Set J_s=0 for a zero gap, and pass warnings and converged flags on.
+
+### W27-6: Published bilayer s+- panel now shows a Hebel-Slichter peak while the text says it is suppressed
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: examples/generate_fluctuation_sc_dmft_data.py:397; docs/fluctuation_sc_dmft_explorer.html:654, 658, 710; docs/fluctuation_sc_dmft_results.json tab4_nambu_sc
+- Description: The new generator couples the probe nucleus equally to both layers. Equal coupling sees only the bonding and antibonding bands separately, so the sign change between them drops out. The peak ratio rose from 1.0414 to 1.379 and has_hebel_slichter_peak turned from False to True. The page text still says that sign-changing s+- '(1.38x)' suppresses the peak, and the tile now reads '1.379x - Coherence Peak'. The CHANGELOG does not mention the changed nucleus.
+- Evidence of the first check: JSON: bilayer_spm hebel_slichter_peak_ratio 1.379, has_hebel_slichter_peak true. t16, own 1200x1200 integral at T/T_inst=0.88: 'published 1/T1 ratio 1.3790, 1/T1 own: nucleus on one layer 1.0192, equal coupling to both layers 1.5294'. HTML line 710: 'while sign-changing s_+- (<ratio>x) and d ... suppress it'. HTML line 654 maps the flag to 'Coherence Peak' or 'Suppressed (Sign-Changing)'. The packaged cross-check uses a nucleus on one layer and demands a ratio below 1.08, opposite to the page.
+- Claim after the second check: As stated. The published number is legitimate for the new nucleus (it is lower than the unbroadened ideal because of eta and mesh); the text and tag contradict it.
+- Evidence of the second check: v04, own integrals at T/T_inst=0.88 for the bilayer: nucleus on one layer 1.0185, equal coupling to both layers 1.5306. Published now 1.379 with flag True; 0.13.0 published 1.0414 with flag False. The generator now couples 5.0/5.0 to both layers. HTML lines 654-660 and 710 still say that s+- suppresses the peak, next to '1.38x' and 'Coherence Peak'.
+- Impact: The panel is meant to teach the s++/s+- contrast, and a reader now gets a self-contradictory statement.
+- Suggested repair: Couple the nucleus to one layer as before, or explain the symmetric-site selection rule and change the text.
+
+### W27-7: Regenerated d-wave stiffness curve is 32 % too low at low temperature; it was within 3 % before
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: examples/generate_fluctuation_sc_dmft_data.py (estimate_bkt_temperature with nk=nk_scf=32); docs/fluctuation_sc_dmft_results.json phase_stiffness_over_kBTinst; explorer HTML tile 'J_s(0)'
+- Description: The wrong mesh statement (NB-13) was resolved by recomputing on 32x32 instead of correcting the caption. For the nodal state this mesh is much worse than the previous 28x28. The curve now rises with temperature between the first two points, which a d-wave stiffness cannot do. The package raises an under-resolution warning for these points, but estimate_bkt_temperature discards it.
+- Evidence of the first check: t16, own 1200x1200 integral with the published gaps: 'J_s(T/Ti=0.12)/T_inst published 0.5549 own 0.8223 (-32.5%)', '0.2233: 0.5758 own 0.7298 (-21.1%)', '0.3267: 0.5563 own 0.6351 (-12.4%)', '0.43: 0.5042 own 0.5384 (-6.3%)', '0.5333: 0.4283 own 0.4419 (-3.1%)'. 0.13.0 published 0.8484, 0.7308, 0.6425, 0.5496. s++ agrees within 0.1 %. T_BKT/T_inst 0.5934 against 0.5986 converged.
+- Evidence of the second check: v04, own gap equation and stiffness integral on a 1400x1400 mesh. d-wave J_s/T_inst published 0.5549, 0.5758, 0.5563, 0.5042, 0.4283; own 0.8172, 0.7249, 0.6312, 0.5359, 0.4394 (-32.1, -20.6, -11.9, -5.9, -2.5 %). 0.13.0 published 0.8484, 0.7308, 0.6425, 0.5496, 0.4508 (within 3.8 %). The s-wave curve agrees within 0.6 %. The published curve rises between the first two temperatures.
+- Impact: The d-wave stiffness curve and the low-temperature J_s tile on the page are wrong by a third at low T. T_BKT near 0.59 T_inst is hardly affected.
+- Suggested repair: Resize the converged gap to 256x256 as is done for the Yosida data and compute the stiffness there; state the mesh per panel.
+
+### W27-8: Raman channels are silently wrong for multi-site, rectangular and supercell models, and on many unequal meshes
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:3083-3120
+- Description: The metric is guessed from the point group of the band energies on the mesh. The guess fails without a message when the mesh lacks the rotation (n1 != n2, for example 24x12), when the lattice is rectangular or oblique, and in supercells; the identity metric is then used under the names A1g, B1g, B2g. Orbital positions are ignored, so honeycomb, kagome and Lieb vertices contain cell-choice artefacts. WannierTightBinding stores neither lattice vectors nor positions, so the function cannot know them. The docstring says nothing, and the CHANGELOG claims 'metric-invariant Raman vertices'.
+- Evidence of the first check: t10, integrated unscreened spectra, own Cartesian vertices at true positions: 'honeycomb A1g pkg 1.09843 own 0.09814 B1g pkg 1.25979 own 0.17646 B2g pkg 0.60300 own 0.17646'; 'kagome A1g pkg 0.86332 own 0.00341 B1g pkg 0.09811 own 0.01265'; 'square, cell vectors (1,1),(0,1): B1g pkg 0.92518 own 1.75381 B2g pkg 1.75381 own 0.27423'. t10b: 'triangular 60 deg, mesh 24x12 A1g pkg 0.15713 own 0.04504 B1g pkg 0.26319 own 0.25955 B2g pkg 0.37164 own 0.26319'; 'rectangular b/a=1.6 A1g pkg 0.15949 own 0.11428'. Correct: square and triangular one-site cells on equal meshes, 24x30, 48x36, 32x30.
+- Claim after the second check: As stated. For rectangular lattices the function cannot know b/a, so that part is a missing input and an undocumented convention. The identity fallback also occurs for slightly asymmetric triangular input (W27-M2).
+- Evidence of the second check: v09, integrated unscreened spectra against own vertices from the Hamiltonian with true positions (package / own). Honeycomb n=1.5: A1g 1.220/0.136, B1g 1.215/0.169, B2g 0.608/0.169. Kagome n=2.4: A1g 1.309/0.0088, B1g 0.226/0.024. Square 2x1 cell: A1g 0.338/0.034, B1g 1.519/0.624. Triangular on a 20x10 mesh: A1g 0.184/0.088, B1g 0.126/0.133, B2g 0.230/0.126. Orthorhombic b/a=1.3: A1g 0.119/0.103. Square and exact 60-degree triangular one-site cells on equal meshes agree to 4 digits. The result has no warnings field.
+- Impact: Any honeycomb, kagome or supercell model: A1g 9 to 150 times too large in my cases, and E2g partners split.
+- Suggested repair: Accept lattice vectors and in-plane orbital positions. Without them, refuse the named channels when num_wann > 1 with different sites or when the detected group does not fix the metric. Detect the group on an equal mesh.
+
+### W27-9: Unknown energy units are treated as eV in NMR and temperature scans
+
+- Status: **confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:2235-2249 (except Exception: return 1.0)
+- Description: The new unit resolver swallows the ValueError of the converter and returns 1 eV. A misspelled or unsupported unit gives a wrong temperature, 1/T1T and Knight shift without a warning, while compute_pearl_and_london_lengths raises for the same string. The scan and the NMR function also accept an energy_unit_eV that contradicts energy_unit. The numbers equal those of 0.13.0, which ignored the unit altogether.
+- Evidence of the first check: t21: "energy_unit 'mev' -> T 0.23209036243491174 K, warnings []"; "energy_unit 'millielectronvolt' -> T 232.09036243491173 K, warnings [] | Pearl: ValueError Unsupported energy unit 'millielectronvolt'"; "energy_unit 'Ry' -> T 232.09036243491173 K, warnings [] | Pearl: ValueError Unsupported energy unit 'Ry'"; 'bananas' the same. For Ry the right value is 13.6 times larger.
+- Claim after the second check: As stated. 'mev' in lower case is understood correctly; only names that the converter does not know fall back to 1 eV.
+- Evidence of the second check: v08: 'Ha' gives T=0.2132 K where 5.802 K is right (factor 27.2), 'Ry' gives 0.4265 K (factor 13.6), without a unit warning. compute_pearl_and_london_lengths raises ValueError for the same strings. eV, meV, K, Kelvin and cm-1 all give 5.80226 K with identical K and 1/T1T.
+- Impact: Hartree or Rydberg input: temperature, 1/T1T and Knight shift are silently wrong by 27.2 or 13.6.
+- Suggested repair: Let the ValueError through; allow only '', 't' and 'dimensionless' as unitless names; refuse contradictory arguments.
+
+### W27-10: Default didv_normalized reaches 1e10 to 1e30 outside the band
+
+- Status: **confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:1561-1562, 1600-1608
+- Description: The default window extends to the largest quasiparticle energy plus 0.5 on both sides. Bands are not symmetric about mu, so on one side the normal-state dI/dV is an underflowing Gaussian tail while the superconducting one holds the mirrored weight. Their ratio is returned as normalised conductance; the floor of 1e-300 does not help. Inside about 2.5 gaps the curve is right. The offset 0.5 is an absolute energy, so in eV units a 20 meV band gets a window of 30 t and a broadening of 0.38 t. The code is unchanged since 0.13.0.
+- Evidence of the first check: t23, all defaults, attractive Hubbard model: 'kT 0.05 nk 32: gap 0.683, window +-6.08, max of didv_normalized for |w|<2.5 gap 2.62, overall max 3.92e+24 at w=-5.99; points above 10: 111 of 401, band edges -2.46 5.54'; 'kT 0.1 nk 24 ... overall max 7.39e+10'; 'kT 0.02 nk 32 ... overall max 6.90e+29'. Same numbers in 0.13.0. t11, same model in eV and meV: 'eV window 30.6 t, eta 0.382 t, N(0)/N_n 0.860, peak at 0.00 gap'; 'meV window 5.6 t, eta 0.070 t, N(0)/N_n 0.169, peak at 1.12 gap'.
+- Claim after the second check: The size depends strongly on kT: at higher kT the maximum is only about 60. The published curves use their own window and agree with my dense integrals within 0.2 % (v16).
+- Evidence of the second check: v08, all defaults, attractive U=-2.2, n=0.7: maximum of didv_normalized 1.08e29 at kT=0.04 (107 of 401 points above 10), 3.9e13 in a second case and 61 at kT=0.08; 2.4e41 for a model in eV with a narrow band. Inside 2.5 gaps the curve is right.
+- Impact: Default spectroscopy calls away from half filling. Obvious in a plot, harmful in automatic scaling or peak search.
+- Suggested repair: Return NaN where the normal conductance is below a relative floor, and scale the default window with the gap and bandwidth.
+
+### W27-11: Most WP27 fixes have no test: removing them, or a wrong BKT factor, passes all tests and the suite
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: tests/test_superconducting_nambu.py (unchanged since 0.13.0); tests/test_stage8_audit_regressions.py:24-35; src/equipoise/cross_check.py:3712-3940
+- Description: Only one new unit test covers WP27 (NaN energy and morphology of a uniform gap). The nambu suite got two good independent records, both for a one-site square cell. Orbital relaxation, det J, the Raman metric, the feedback charge bubble and unit handling can each be undone without a failure. The three Hebel-Slichter limits (:3934-3936) are bare comparisons without a '# tuned:' tag, are not CheckRecords, and the docstring (:3719) states 1.25 instead of 1.20. CLAUDE.md requires the tag if a threshold was set on this case.
+- Evidence of the first check: t17, private copy; 'tests: 8 passed | suite passed True' for each of: singlet spin factor 1.5->1.0; charge factor sign; triplet spin factor sign; stiffness without orbital relaxation; isotropic = trace/2 instead of sqrt(det); Raman without lattice metric; Eliashberg Z kernel sign; feedback charge bubble GG+FF; energy unit ignored in NMR/scan; BKT factor pi/2 -> 2/pi (in the grid condition). Caught: condensation energy without Delta*Phi (suite), paramagnetic stiffness x0.5 (test and suite), Raman hole-block sign (test and suite). 10 of 13 mutants survive.
+- Claim after the second check: As stated, and also for the unconverged-state handling (NB-1, V-4) and the two-mesh warning (NR-5), which have no test either.
+- Evidence of the second check: v11 on a private copy, seven mutants of my own, each run with test_superconducting_nambu, test_feedback_enhancements, test_stage8_audit_regressions and the nambu suite. All seven pass everything: orbital-phase relaxation removed; J_xy dropped from det J; Raman metric set to identity; NMR/scan unit always eV; BKT 2/pi for pi/2 everywhere; an unconverged zero state returned as superconducting=True; two-mesh warning disabled. The unmodified code passes too. The bare Hebel-Slichter thresholds and the docstring value 1.25 against 1.20 are as described (read).
+- Impact: No number is wrong today because of this, but the main WP27 corrections can be undone and still be released as verified.
+- Suggested repair: Turn SC-1, 3, 4, 7, 8, 9, 11 and 19 into repository tests with the independent values, add one Eliashberg record with Z, and tag the thresholds.
+
+### W27-M1: estimate_bkt_temperature returns a T_BKT for systems with no superconducting state at all
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:2985-3058
+- Description: The function never checks that any scanned point is superconducting or converged, or that kT_inst belongs to the kernel. The finite-mesh stiffness of the normal state is compared with (2/pi) kT, and an accidental crossing is returned as T_BKT with warnings []. The points carry no converged key. W27-5 mentions normal-state points only as a cause of missed crossings. Taking sqrt(det J) of a negative-definite tensor (W27-1) makes invented crossings more frequent: two of my cases gave 0 in 0.13.0.
+- Evidence: v23, 0.16.0: 'bare U=+0.0 t' 0.0 n 0.6 kT_inst 0.04 nk 28: superconducting points 0 of 10, T_BKT/T_inst 0.5911, warnings []' (0.13.0: 0.0000). Repulsive bare U=+2, n=0.85, kT_inst=0.05: nk 28 0.3105, nk 33 0.9153 (0.13.0: 0.3105, 0.0000), warnings []. v21, RPA U=1.1, n=0.6, nk=24, vertex_scale calibrated to kT_inst=0.08: all 10 grid points have gap 0 because the solver failed, yet T_BKT/T_inst=0.7950 with warnings []; with converged gaps on the same mesh the crossing is at 0.886. Attractive U=-2 with kT_inst passed 3 times too large: ratio 0.2638 instead of 0.7913, no warning.
+- Impact: A non-interacting metal gets T_BKT = 0.59 T_inst. A failed solver run looks like a normal answer, and a wrong kT_inst gives a false 'phase fluctuation suppression'.
+- Suggested repair: Set J_s=0 for a zero gap; return NaN with a warning when no point is superconducting or when points next to the crossing are unconverged; store converged per point; compare kT_inst with the linear eigenvalue.
+
+### W27-M2: The Raman lattice metric vanishes when the input breaks C6 symmetry by about 1e-5, so the NR-10 fix does not act on real Wannier models
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:3083-3098; tolerance in src/equipoise/fluctuation_pairing.py:789
+- Description: The metric is averaged over the operations found by detect_point_group, whose default relative tolerance is 1e-6. If one hopping of a triangular lattice differs by 1e-5 of t, only the identity-like operations remain and the metric becomes the unit matrix. The channels then jump back to the uncorrected 0.13.0 values without a message. The result object has no warnings field. Wannier90 output is rarely symmetric to 1e-6, and any strain has the same effect. W27-8 lists meshes and lattice types, not this case, and counts one-site triangular cells as right.
+- Evidence: v09, triangular lattice, 60-degree axes, own Cartesian vertices. Exact or 1e-7 asymmetry: A1g 0.0611 (own 0.0611), B1g=B2g=0.1130. One hopping changed by 1e-5: A1g 0.0727 (own 0.0611), B1g 0.1246 (own 0.1130). v14, 1e-4 (0.01 meV for t=100 meV), n=1.3: A1g 1.7815 (own 0.9729), B2g 2.2613 (own 1.4527). All defaults, maximum of the screened A1g spectrum: 0.1112 with exact symmetry, 1.4414 with 1e-4 noise; n=0.6: 0.0025 against 0.4812. 0.13.0 gives 1.4407 and 0.481 for the exact lattice, that is, the noisy input gets the old wrong numbers.
+- Impact: Raman spectra of hexagonal materials from DFT-derived one-site models: screened A1g 13 to 190 times too large, and E2g partners split, although the CHANGELOG claims metric-invariant vertices.
+- Suggested repair: Accept the lattice vectors as input. Until then use a tolerance suited to Wannier input (about 1e-2), and warn whenever the detected operations do not fix the metric.
+
+### W27-M3: An unconverged FLEX result is accepted as pairing kernel without a warning
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/superconducting_nambu.py:936-956
+- Description: The new FLEX consistency check compares kT, density and the on-site interaction matrices, but not flex_result.converged. A FLEX run that was stopped early therefore gives a superconducting state marked converged, with warnings [].
+- Evidence: v17, U=1.6, t'=-0.2, kT=0.1, n=0.85, nk=12, vertex_scale 5: 'FLEX converged False -> lam 1.8846 SC True gap 0.6307 warnings []'; 'FLEX converged True -> lam 1.3601 SC True gap 0.3519 warnings []'. The unconverged run was stopped at max_iter=2.
+- Impact: FLEX near a magnetic instability often stops unconverged. The BdG gap can then be wrong by tens of per cent without a sign; my example is an extreme case.
+- Suggested repair: Warn or refuse when flex_result.converged is False, in the same block as the kT and density checks.
+
+### Found correct and not checked: bdg
+
+- Found correct: Each item was checked against my own code, not the package. - **Gap equation, chemical potential, free energy, RPA vertex:** own self-consistent solver (own_bdg.py). Converged gaps agree to 6 digits or better for 1 and 2 layers, U 1.3-2.2, attractive U, and J bonds on square, honeycomb, kagome and oblique cells. - **Stiffness tensor:** second derivative of my twisted, fully relaxed free energy. Ratio 1.0000 for on-site pairing in every cell tried (1x1, 2x1, 2x2, r2xr2, triangular, honeycomb, kagome, Lieb, oblique) and for d-wave bonds on square cells, honeycomb and dimerised chains. - **feedback_chi bubbles:** own Nambu Kubo sums, 6e-16. - **Raman:** square and triangular one-site cells (60 and 120 degree axes, several meshes) agree to 5 digits with own Cartesian sums. - **Published tab 4:** DOS, dI/dV, Yosida, gaps, Raman and the s++ stiffness agree with own integrals on 1024x1024 to 1600x1600 meshes. T_BKT values agree within 1 %. - **Nonlinear Eliashberg:** where it converges to a finite gap it equals my full-axis solver (relative error 1e-9 to 2e-7). RPA kernels without Z converge right at the edge (lambda 1.003), where 0.13.0 failed. - **Units:** eV, meV, K and THz give identical NMR and Pearl results. - **Morphology:** right for uniform, anisotropic s, s+0.35d, d+0.5s and d+is gaps on meshes of 28 and finer. - **Chiral states:** triangular d+id and square p+ip are found by the default start (42-65 iterations). - **Python against C++:** three models (RPA bilayer, d-wave J on 12x14, three layers) agree to 2e-7 in gap, energy, stiffness, DOS, Raman and NMR. BdG eigenvectors are unitary to 3e-15; the DOS integrates to 0.99994-0.99997. - **New cross-check records:** nambu_bdg_vs_independent_bcs_gap_and_condensation and raman_b1g_pair_breaking_vs_tsuneto_sum are truly independent and can fail. - **Run time:** Nambu tests 18-20 s, nambu suite 8-10 s.
+- Not checked: - examples/generate_fluctuation_sc_dmft_data.py was read, not re-run. - Triplet NMR, spinor models and more than three layers. - C++ thread-count invariance (all runs with one thread). - Eliashberg with Z from RPA vertices in the superconducting phase: my cases were either below lambda=1 or refused as Stoner-unstable. W27-2 is shown only for phonon-type kernels. - Free energy with feedback_chi against a functional. - The stiffness with pair_cutoff_energy. - Rate of silent errors of the two-mesh warning for multi-orbital cells. - London length in anisotropic cells, and Pearl x/y in rectangular cells (derived in the appendix, not run). - Speed of feedback_chi against 0.13.0. - The mutation test used only the two Nambu test files and the nambu suite, not the whole test collection. tests/test_feedback_enhancements.py also calls run_nambu_bdg (one resonance case); it does not test the mutated functions as far as I read. - The own value for the published 1/T1 (0.0063) uses the published gap and broadening. The appendix gives 0.0053 as converged, so the factor is 2.2 to 2.6.
+
+### W28-1: The new 2x2 dimer RPA has the wrong sign of the inter-cluster phase: chi(q) is wrong at every q except 0, pi/2 and pi
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:1409 (ph = exp(-1j q.dv)), :1423-1428, :1519-1521 (ph_d = exp(+1j q.a))
+- Description: J_10(q) for the bond site 1 -> site 0 of cluster R+2 is built with exp(-2iq), while the projection vector uses exp(+iq). The product corresponds to a displacement of 3 sites instead of 1. The two agree only where exp(4iq)=1, that is q = 0, pi/2, pi. The acceptance check uses only q = pi. The default q list has 17 points from 0 to pi, so 14 of them are wrong. Between the special points the correction can have the wrong sign.
+- Evidence of the first check: ef16b_phase_cause.py, dimers J=1.5, J'=0.6 meV, 10 K, q/pi = 0, 1/8, ..., 1:
+pkg, documented bonds [0.4939 0.591 0.761 0.8527 0.8823 0.9771 1.248 1.6361 1.838]
+own 2x2 RPA [0.4939 0.5206 0.5951 0.7131 0.8823 1.1167 1.4139 1.7065 1.838]
+pkg with both displacement signs reversed (4-element bond form): identical to my RPA in all nine numbers.
+Exact 8-site ring at q/pi = 0, 1/4, 1/2, 3/4, 1: 0.4877 0.5803 0.8489 1.3542 1.7607; isolated dimer at pi/4: 0.6663. So the package moves chi(pi/4) up to 0.761 where it must go down.
+J'=1.2 (ef16_cpt_generic_q.py), 5 K, q=pi/4: pkg 0.7423, own RPA 0.4643.
+- Claim after the second check: As claimed. The error is up to 18 % here at general q and vanishes at q=0, pi/2 and pi.
+- Evidence of the second check: Own derivation: with M_a(R)~exp(iqR), the inter-cluster matrix is J_bc(q)=sum J exp(+iq.delta) for vertices exp(+iq.r_b). The code uses exp(-iq.delta) (effective_models.py:1409) with ph_d=exp(+iq.a) (:1519), so the inter-dimer distance becomes 3 instead of 1. v1_cpt.py, J=2.2, J'=0.5, 12 K, chi per site in 1/meV: q/pi=0.2: package 0.4527, own site RPA 0.3945; q/pi=1/3: 0.5731 against 0.5014; q/pi=0.7: 0.9346 against 1.0096. Exact 8-site ring at pi/4 and 3pi/4: 0.4264 and 1.0799, package 0.5011 and 1.0278. Ferromagnetic J'=-0.5 at pi/4: package 0.4299, ring 0.4971. Right at q=0, pi/2 and pi (0.3257, 0.6914, 1.384), where the sign of the phase does not matter.
+- Impact: Wrong q dependence of S(q) and chi(q) for alternating chains and dimer magnets at general q. The ordering temperature is right when the order sits at 0 or pi.
+- Suggested repair: Use exp(+1j q.dv) for J_ab(q) together with v_b = exp(+1j q r_b), or conjugate ph_d. Test at q=pi/4 and pi/3 against a small ring.
+
+### W28-2: Staggered susceptibility of the dimer branch is wrong for ferromagnetic and for anisotropic dimers
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:1296-1322, :1497-1507
+- Description: The singlet-triplet gap is taken as E0(2Sz=0) against E0(2Sz=2). For J<0 both sectors start with the triplet, so the 'gap' is 0 and the code uses the free-spin value g^2/(4kT) for the staggered response; the right value is (w0-wt)/(Z J). For XXZ dimers one isotropic value is used for all components. No check restricts the branch to antiferromagnetic Heisenberg dimers.
+- Evidence of the first check: ef16_cpt_generic_q.py, J=-1.5, J'=0.2 meV, 8-site ring, 5 K, q/pi = 0, 1/4, 1/2, 3/4, 1:
+pkg [2.6563 3.2638 2.8483 2.2177 2.6256]
+exact ring [2.5911 2.6057 2.182 1.2666 0.8892]
+bare pkg at pi 2.3209, own 0.8528.
+XXZ dimer Jx=Jy=1, Jz=2.5 (ef15_other_clusters.py), bare chi(pi) at 3 K: pkg zz 2.2752 xx 2.2752; own ED zz 3.8276 xx 2.2313.
+- Claim after the second check: As claimed. The formula holds only for an isotropic antiferromagnetic dimer in zero field; see also W28-M2.
+- Evidence of the second check: The staggered response is built from the difference of sector minima as if it were a singlet-triplet gap. Own two-site ED (v1_cpt.py), staggered chi per site, package against own: J=-2.2, 12 K: 0.967 against 0.5135; dressed with J'=0.3: 1.0427 against 0.534 (exact ring 0.5327). J=-0.8, 2 K: 5.80 against 1.645. XXZ (1,1,1.8), 2 K: package 2.854 for both components, own xx 2.846 and zz 3.974. Ising Jz=1.5, 2 K: package 5.07, own xx 2.60 and zz 11.46. Isotropic AFM dimers are right (1.1799 both).
+- Impact: Factor of 2 to 3.5 for ferromagnetic dimers, factor of about 2 for Ising-like dimers. No warning.
+- Suggested repair: Take the site-resolved chi_ab from the dimer eigenstates (4x4), per component, or refuse unless the sector energies are those of an antiferromagnetic Heisenberg pair.
+
+### W28-3: The Richardson test refuses the correct Hubbard-to-Heisenberg limit at half filling
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:334-345, :607 (err_order=2 for nh=0)
+- Description: The extrapolation assumes that the energy error falls as eps^2. At half filling the third-order term is the leading one: per site dE ~ t^4/U^3. With a ratio of 2 the extrapolated value is then -4/3 of the last error, always above the limit of 0.30, however deep the limit. So a better limit is refused. v0.13 certified all of these.
+- Evidence of the first check: ef9_correct_limits.py; own Fock-space ED of the 4-site chain: dE 0.005152, 0.000667, 8.41e-05, 1.05e-05, orders 2.95, 2.99, 3.00.
+v0.16: 'tJ 4x1x1 nh=0 (12..96) breakdown_refused pE 2.99 pO 1.99'; (128..1024) 'breakdown_refused pE 3.00 pO 2.00', dE down to 8.7e-09.
+Also refused: 2x2x1, 2x1x2 and 2x2x2 with J_perp_bare=0, 6-ring, 4-chain with t'=0.3. strict=True raises ProjectionRefusalError.
+v0.13: certified_within_tol in every one of these cases.
+The default J_perp_bare=0.4 bilayer at n_holes=0 (pE 2.37) is still certified.
+- Claim after the second check: As claimed.
+- Evidence of the second check: Analytic two-site check: E=U/2-sqrt(U^2/4+4t^2) against -4t^2/U leaves 8t^4/U^3 per site, a correct limit of order 3. v3_tj_cert.py: chain L=2 without holes gives verdict breakdown_refused, although pE=2.99, pO=1.99 and the energy error at the operating point is 9.03e-6. Also refused: L=6 open and periodic, 2x2, and 2x1x2 and 2x2x2 with J_perp_bare=0. v0.13 returned certified_within_tol for all of these. The cause is the requirement of an order close to the claimed one (lines 334-345 and 607), which rejects convergence that is too fast.
+- Impact: The standard half-filled Hubbard to Heisenberg reduction is reported as a breakdown. The effective model itself is right; only the verdict is wrong, in the conservative direction.
+- Suggested repair: Extrapolate with the fitted exponent (or the larger of fitted and theoretical), or set err_order=3 for nh=0 without J_perp_bare.
+
+### W28-4: hubbard_to_tj compares the Hubbard correlation along x with the t-J average over all neighbours: correct limits on 3x2, 4x2 and 3x3 clusters are refused
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:735-739
+- Description: To give single-layer 2D clusters an informative observable, 3 x spin_zz_corr[1] of the Hubbard result was paired with mean_intralayer_nn_spin_corr of the t-J result. The first is the average over bonds along x only, the second over all nearest-neighbour bonds. They agree only when x and y are equivalent, as in the 2x2 cluster of the acceptance check. The factor 3 is also valid only for a singlet ground state.
+- Evidence of the first check: ef19b_triplet_gs.py, J_perp_bare=0, U=12-96:
+(3,2) half filled: 'breakdown_refused pE 2.97 pO 0.03', mean_nn_spin_corr parent -0.3964, effective -0.4471.
+(4,2) four holes: refused, pE 2.00, pO -0.03, -0.0479 against -0.0712.
+Also refused: (3,2) two holes, (4,2) two holes, (3,3) one hole.
+v0.13 certified all five.
+Own 3x2 Heisenberg ED (ef19c_own_heis.py): mean over 7 nn bonds -0.4471; along x -0.3966; along y -0.5144.
+- Claim after the second check: As claimed, with a second cause for doped clusters: the parent uses 3 Sz.Sz, which differs from S.S when the ground state is not a singlet.
+- Evidence of the second check: Own Hubbard ED at U=96 on 3x2: mean S.S on x bonds -0.39640, on y bonds -0.51360, over all bonds -0.44663. The package compares the parent's x-bond mean (-0.3964) with the t-J mean over all bonds (-0.4471), so pO=0.03 and the limit is refused. 2x3: -0.5136 against -0.4471. 3x2 with two holes: parent -0.233, effective -0.0594; own x -0.1140, y +0.0136, all -0.0593, so there the parent number also comes from 3 Sz.Sz in a state that is not a singlet. v0.13 certified all three (it did not use this observable for the verdict). Code :735-739.
+- Impact: Correct t-J limits on clusters with Lx different from Ly are refused, and the residual table shows a false deviation of 10 % or more.
+- Suggested repair: Compute the same bond average of S.S in both models, for example from the Hubbard ground state over the t-J bond list.
+
+### W28-5: compare_weak_and_strong_pairing reads the attribute 'V', which does not exist, so V_intra is still dropped; the Wannier t-J branch drops V and layer potentials
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/fluctuation_pairing.py:2799; :3042-3072
+- Description: The line added for PR-8 is getattr(mh_ref_model, 'V', 0.0), but MultilayerHubbardModel stores V_intra. The default 0.0 hides the error, and the CHANGELOG claims the propagation. In the include_tj branch for Wannier input, only |t|, t', |t_perp|, the mean U and one J_perp are passed on; V, V_perp, layer potentials and t_y are lost, and this cluster then decides strong_dominant_regime. layer_fields are lost as well.
+- Evidence of the first check: pr8_compare_routes.py (2x2x2, U=5, 6 electrons):
+base: RPA 0.338451, FTLM nn -0.20095
+V_intra=2: RPA 0.338451, FTLM nn -0.20095, rung 0.03500; exact_sector_ed of that model nn -0.15049, rung 0.03166; no caveat.
+pr9_wannier_tj.py, bilayer with layer potential 1.5t: hubbard_ed nn -0.01040, rung -0.33722 (as without the potential), FTLM and direct ED nn -0.24260, rung +0.01434; verdict s_pm_interlayer.
+- Claim after the second check: As claimed. The Wannier part affects only include_tj=True, which is not the default.
+- Evidence of the second check: v9_compare.py, 2x2x2, U=6.5, t_perp=0.45, 3+2 electrons. V_intra=1.7 leaves RPA at 0.234420 and FTLM nn at -0.12069, both equal to V=0, while the model's own ED and my ED give -0.10710. V_perp does propagate. Cause: getattr(model,'V',0.0) at fluctuation_pairing.py:2799, but the attribute is V_intra. v9b_wannier.py with include_tj=True: hubbard_ed stays at -0.20377/0.03396 (nn/rung) for a layer potential 2t (own ED and FTLM -0.25255/0.00433), for t_y=0.5 t_x (own -0.17411/-0.01295) and for V=1.5t (own -0.16553/0.03364).
+- Impact: The comparison describes a model without V and gives no caveat. Anyone who scans V_intra sees constant weak-coupling and FTLM results.
+- Suggested repair: Read mh_ref_model.V_intra; pass V_intra, V_perp and layer_potentials to MultilayerHubbardModel; refuse or add a caveat for terms that cannot be mapped.
+
+### W28-6: The new Fermi-surface mesh check can stay silent, and the certificate passes with an eigenvalue 22 % too large
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/fluctuation_pairing.py:2207-2223
+- Description: The check compares nk_fs with 3/4 nk_fs and only appends a warning above 5 %. Near van Hove fillings the two coarse meshes can agree by accident while both are far off. certificate.passed never depends on the result, and any exception in the check is swallowed ('except Exception: pass').
+- Evidence of the first check: pr1_survey.py: 50 one-band points (t' 0 to -0.3, n 0.75-0.95, kT 0.05-0.08, U=0.8/max chi0), own chi0 and own angular Fermi contour (reference converged: 0.3775, 0.3800, 0.3801). 30 points are off by more than 5 % (up to +23.5 %), all with passed=True.
+pr1_rpa_mesh.py: t'=-0.15, n=0.9, kT=0.06, U=1.4: package 0.4648, own 0.3800, warnings [].
+t'=-0.3, n=0.75, kT=0.05: +11.3 %, no warning.
+The package with nk=64, nk_fs=96 agrees with my values (0.4697/0.4675, 0.4094/0.4088).
+- Claim after the second check: As claimed. The check compares two coarse meshes, so it is silent when both are wrong by a similar amount, and it can flag a right value.
+- Evidence of the second check: Own Lindhard function plus own Fermi contour in cyclotron time, converged (240 and 480 points agree). t'=-0.15, n=0.90, kT=0.06, U=1.4: own 0.3799, package default 0.4648 (+22.3 %), no warning, passed=True. t'=-0.12, n=0.93, kT=0.055, U=1.3: 0.3047 against 0.3619 (+18.8 %), no warning, passed=True. In the first case nk_fs=48 gives 0.3798, which is right, and this run does get the warning. Four further points: errors -8.5, -6.3 and +9.4 % with a warning, +1.7 % without one. passed is True in all six. Code :2207-2223.
+- Impact: Default eigenvalues can be about 20 % too large for a small |t'| near the van Hove filling, with a passed certificate and no message.
+- Suggested repair: Raise the default nk_fs (48 costs little), compare with a finer mesh and with the thermal DOS, and set passed=False or 'not converged' when the change exceeds the tolerance.
+
+### W28-7: Degenerate Eliashberg states are repaired only below dimension 1024, and the new unit test has dimension 24
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/fluctuation_eliashberg.py:310; tests/test_stage8_audit_regressions.py (test_wp28_eliashberg_dense_preserves_doublet_multiplicity)
+- Description: The Lanczos code was not changed. Problems with n_matsubara x n_FS <= 1024 are solved densely instead. The defaults (16 frequencies, nk_fs=16) already give 1536 to 1664. The unit test uses 6 Fermi points and 4 frequencies, the acceptance check 10 frequencies and nk_fs=12, so both stay below the threshold. solution.method still says 'lanczos' when the dense solver was used.
+- Evidence of the first check: t_wp28_unittest_on_old.py, the unit test's own kernel in v0.16:
+6 points, 4 frequencies: [1.676 1.676 5.7e-16 2.0e-16]
+200 points, 8 frequencies (dim 1600): [2.02180042e+00 3.4e-19], the second state of the doublet is missing, C++ and Python alike.
+el6_degeneracy.py, one band, all defaults: [0.015145 0.015145 0.005956 0.003869] labelled (Eu,2),(Eu,1),(Eu,1); dense fourth value 0.005956.
+Decoupled bilayer singlet (dim 4096): [0.24644 0.24644 0.05651 0.03303], second pair wrong. No warning.
+- Claim after the second check: The second member of a subleading doublet is missed at the default size. The leading eigenvalue is right. There is no warning, but static_limit_error_rel is raised.
+- Evidence of the second check: v7_deg.py, t'=-0.1, n=0.55, triplet, default sizes (dimension 1536): eigenvalues 0.003881, 0.003881, 0.001413, 0.000999 labelled (Eu,2), (Eu,1), (Eu,1). My dense solution has 0.001413 twice. The same with the C++ extension, in pure Python and in v0.13. Dimension 768 is right in v0.16. Singlet case right. No warning; the only hint is static_limit_error_rel=0.089, against 5e-16 when the level is complete. The acceptance test uses dimension 24, below the 1024 limit (fluctuation_eliashberg.py:310).
+- Impact: Subleading triplet levels get the wrong degeneracy and the levels below them shift up. The leading channel and Tc are not affected in my cases.
+- Suggested repair: Use block Lanczos, or restart with deflation of converged vectors, in both backends; test at a dimension above the threshold.
+
+### W28-8: The new NMR default broadening is less accurate away from van Hove fillings and silences the mesh warning
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/fluctuation_nmr.py:185-188 (warning condition eta > kT near :388)
+- Description: The default changed to max(0.5 kT, 0.35 W/min(nk)). The smaller width roughly halves the error near a van Hove filling, but it is below the level spacing of coarse meshes. Because it is now below kT, the only warning (eta > kT) no longer appears on these meshes, although the result is worse than before in some cases.
+- Evidence of the first check: el2_nmr.py, 1/(T1 T) against my FFT spectral reference (checked with a DOS integral):
+t'=-0.3, n=1.2, U=2: nk=32 -7.8 % (v0.13 -1.3 %), nk=64 -3.9 % (-0.5 %), nk=128 -1.1 % (+0.1 %).
+n=0.6, kT=0.1, nk=32: -14.7 %, broadening_sensitivity 0.03, no warning; v0.13 warned.
+n=0.86, t'=-0.2, kT=0.1, nk=32: -25/-23/-23 % for three sites, eta/kT 0.87, no warning; v0.13 warned.
+- Claim after the second check: As claimed: about half the old error near van Hove fillings, no convergence with the mesh, larger errors elsewhere, and the warning is now silent.
+- Evidence of the second check: v8_nmr.py, own broadening-free reference converged to 1e-3, sites M/C/O. t'=-0.12, n=0.90, U=1.2: nk=64 -26/-22/-18 % without a warning (v0.13: -45/-39/-35 % with one), nk=128 -22/-18/-15 %. t'=-0.25, n=0.84, U=0: nk=32 -25/-22/-22 %, no warning at eta/kT=0.97; nk=64 -15/-13/-13 %; nk=128 -14.7/-12.8/-12.8 %, so the error stays. Away from the van Hove filling, t'=-0.25, n=1.15, U=1.8, nk=64: -5.5/-4.3/-3.6 % against -2.5/-1.9/-1.9 % in v0.13. At nk=160, eta/kT 0.5, 0.25, 0.15 gives 0.1897, 0.2011, 0.2059, moving towards my 0.2172.
+- Impact: 1/T1 is 13 to 26 % too small near van Hove fillings by default, with no message.
+- Suggested repair: Extrapolate eta to 0 from two or three widths, or integrate the delta functions linearly on triangles; warn when eta is below the level spacing as well as when it is above kT.
+
+### W28-9: Site positions for the unfolded RPA are guessed from hopping strengths: wrong chi(q) for dimerised or strained cells, and no message
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/broken_symmetry_rpa.py:529 (_infer_prim_site_positions_frac), used in compute_sdw_generalized_rpa (:1238)
+- Description: The Wannier model has no site positions, so the fix places each site at the hopping-weighted mean of its neighbours. This is right only when symmetry fixes the position and all bonds are equal. For alternating or strained bonds the position is wrong, which moves intensity between zones. For t_perp bilayers both layers get position 0. The override prim_site_positions_frac is not in the docstring, and the result has no warning field.
+- Evidence of the first check: ef5_positions.py, own 24-site real-space HF+RPA, equally spaced chain with t2/t1=0.6 (inferred tau 0.375, true 0.5), Im chi_xx per site at w=0.05:
+q=0.5: own 0.0047, pkg 0.0036; q=1: own 121.0, pkg 103.3; q=2: own 0, pkg 60.5.
+With the explicit position all values agree.
+Bilayer, q=(1/2,1/2,1): own 133.671, pkg 0.0166.
+ef5b_honeycomb.py: honeycomb with one bond 0.6: tau 0.385 instead of 1/3; CuO2 with one bond 1.2: 0.4545 instead of 0.5.
+- Claim after the second check: As claimed. Compared with v0.13 the default is better for equal bonds, but at q=2 of a dimerised chain v0.13 gave the right 0 and v0.16 does not.
+- Evidence of the second check: Symmetry reference: with sites at 0 and 1/2, q=2 couples to the total spin, so the transverse response must vanish. v10_positions.py, dimerised chain, Im chi_xx per site at w=0.06: t2=0.5: guessed position 1/3, q=2 gives 69.8 (0 with explicit positions), q=1 gives 69.8 (93.1 explicit). t2=0.8: q=2 gives 11.3. t2=1: right. Bilayer at (1/2,1/2,1): default 0.0059, explicit z=1/2 gives 120.04. No warning is issued and the argument is not in the docstring. Code broken_symmetry_rpa.py:529 and :1238.
+- Impact: Neutron or RIXS intensities at q outside the first zone are wrong for dimerised chains and bilayers unless the caller passes positions. Mode energies are not affected.
+- Suggested repair: Require positions for cells with more than one site (or read the Wannier centres), document the argument, and warn when positions were guessed.
+
+### W28-10: Only two of the 32 fixes in this scope have a test in the repository that fails without them
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_stage8_audit_regressions.py (test_wp28_..., test_wp32_...); src/equipoise/cross_check.py (fluctuation, SDW and effective-model suites unchanged)
+- Description: I ran the v0.16 tests of this scope against the v0.13 sources. Of the tests for WP28 and WP32 only two fail: the dense doublet (dimension 24) and the refusal of 'neel' in a (1,1,1) cell. The other test files and the cross-check suites for these modules have no change. test_wp32_sdw_hf_refuses_incommensurate_supercell_and_spinor contains no spinor test. Nothing in the repository protects the mesh check, NMR width, SDW energies, chemical potential, Goldstone audit, certificates or cluster RPA.
+- Evidence of the first check: tests_new_on_old.sh the v0.13.0 checkout (test_broken_symmetry_rpa, test_tensor_dynamics_multilevel_and_limits, test_weak_strong_and_hubbard_tj_pairing, test_stage8_audit_regressions): '6 failed, 10 passed'; four of the six belong to WP27, WP34 and WP35.
+git diff 4fdcdbd 549aaba --stat -- tests: no change in test_broken_symmetry_rpa.py, test_fluctuation_eliashberg.py, test_fluctuation_nmr.py, test_tensor_dynamics_multilevel_and_limits.py or test_weak_strong_and_hubbard_tj_pairing.py.
+The regressions W28-1 to W28-4 pass all repository tests.
+- Claim after the second check: As claimed.
+- Evidence of the second check: I ran the v0.16 acceptance tests on the v0.13 sources: 6 failed, 16 passed. Only two of the failing tests belong to this scope (Eliashberg dense doublet, and Hartree-Fock refusing an incommensurate supercell). git numstat shows no change in the other test files that use these modules, and the cross_check.py changes are in other suites. The test named '..._and_spinor' contains no spinor case. The cluster RPA, NMR, comparison, certificate, position and mesh-warning repairs have no test that fails on the old code, which is how W28-1 to W28-5 passed.
+- Impact: Most WP28 and WP32 repairs can be undone, or be wrong, without any test failing.
+- Suggested repair: Add tests with inputs outside the acceptance set: generic q for the cluster RPA, half-filled and 3x2 t-J limits, chemical potential at U >= 5, stripe audit, dimension above 1024.
+
+### W28-11: An unconverged gap solver in the instability search returns the verdict 'below threshold' with converged=True
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/fluctuation_instability.py (eliashberg branch; PairingInstabilityPoint.converged keeps its default)
+- Description: gap_max_iter and gap_tol are now passed to the Lanczos solver, but its convergence is not returned. A point whose eigenvalue is far from converged is marked converged=True and enters the verdict.
+- Evidence of the first check: el7_tail.py: gap_max_iter=1, gap_tol=0.9: status 'below_threshold_at_kT_min', every point converged=True, no warning about it. With the default settings the same model gives kT=0.11640.
+With gap_max_iter=8 and 4 the search still finds the right temperature (0.1563 in a second model, pr2_instability_mesh.py).
+- Claim after the second check: The converged flag does not report the eigen solver, but I needed deliberately bad settings to get a wrong answer; the defaults converge.
+- Evidence of the second check: v11_search.py, t'=-0.12, n=0.92, U=1.4, target 0.3: default search 0.11606; gap_max_iter=2000, gap_tol=1e-13 without warm start: 0.11606; gap_max_iter=6: still 0.11606. Only gap_max_iter=1 with gap_tol=0.9 changes the answer, to 'below_threshold_at_kT_min' with converged=True at every point. The defaults are 40 iterations and 1e-5.
+- Impact: Contrived. No effect at default settings.
+- Suggested repair: Return the residuals and a flag from solve_linearized_eliashberg, copy it to PairingInstabilityPoint.converged, and refuse a verdict from unconverged points.
+
+### W28-12: The magnetic order found for coupled dimers depends on which solver produced the same cluster susceptibility
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:1300-1322 (hasattr sector_labels), :1545-1575
+- Description: The sublattice matrix is used only if the object has sector_labels, two sites and Hilbert dimension 4. The same dimer from run_ftlm_thermodynamics, run_tpq_thermodynamics or as an array takes the old one-moment route and is reported as stable without a warning. The docstring lists all these inputs as equivalent.
+- Evidence of the first check: ef15_other_clusters.py, J=1.5, six bonds 0.9 meV, own site-resolved T_N 9.715 K:
+sector exact: stable False, lambda 1.799, T_N 9.6997
+run_ftlm (exact): stable True, lambda 0.360, T_N None, warnings 0
+run_tpq: stable True, 0.383, None, 0
+raw array: stable True, 0.360, None, 0
+4-site clusters (J=2, bonds 2 meV) from the sector solver: stable True, 0.276; own T_N 13.09 K.
+Dynamical input, delta=+-2, J'=0.6, 5 K: chi(pi) 1.816 against exact 3.417.
+- Claim after the second check: As claimed: the staggered mode is included only for a two-site S=1/2 dimer from the sector solver, without any note for the other inputs.
+- Evidence of the second check: v1b_modes.py: cubic lattice of dimers J=2, six bonds 1.1: SectorResolvedThermalSolver gives T_N=11.776 K (own 11.795), but run_ftlm and the raw array of the same susceptibility give stable=True, T_N=None, lambda=0.332 and no warning. v14_dyn.py, J=2.6, J'=0.7, 6 K, q=0, pi/4, pi/2, pi: dynamical route 0.0493, 0.2667, 0.9187, 1.2137; own site RPA 0.0493, 0.2533, 0.6188, 2.032; exact ring 0.0571, 0.2548, 0.5983, 1.9924. A grid with only w>=0 gives 0.50 to 0.56 of chi0 with no warning.
+- Impact: The same physical system is reported as ordering below 11.8 K or as stable, depending on which solver produced the susceptibility.
+- Suggested repair: Have the solvers return the site-resolved chi_ab, use it for any cluster, and warn or refuse when only the uniform chi is available for a cluster with more than one site.
+
+### W28-13: The published NMR rates are still 6-13 % too small, and the note about known errors was removed
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: docs/fluctuation_sc_dmft_explorer.html (tab 2); examples/generate_fluctuation_sc_dmft_data.py (nk=128, eta = max(0.20 kT, 0.008), check_broadening=False)
+- Description: The data were recomputed with a finer mesh and a smaller width, which removes most of the old error. A systematic deficit remains in all curves. The page and the generator do not mention it, and the check that would show it is switched off.
+- Evidence of the first check: pr4_published_tab2.py, published against own reference:
+M site, U=0, 85 K: 1.2553 / 1.3427 (-6.5 %)
+M site, U=1.3: -8 to -10.5 %
+M site, U=1.6: 41.137 / 47.20 at 85 K (-12.9 %), -11.4 % at 460 K
+O site: -5.7 to -7.8 %
+Korringa at U=0, 85 K: M 120.3 (true about 130), O 0.482 (0.52). alpha_S 0.9330 is right.
+- Claim after the second check: The published rates are 7 to 13 % too small, up to 18 % for the M site at U=1.6 and 85 K, not 6 to 13 %. The page says nothing about it.
+- Evidence of the second check: v13_published.py, own broadening-free rates on nk=128 against the published tab 2. 85 K: M site at U=0, 1.3, 1.6: -7.6, -11.6, -17.8 % (own 1.3591, 9.555, 50.04; published 1.2553, 8.445, 41.14); O site -6.7, -6.9, -7.2 %. 165 K: M -7.9, -10.6, -12.7 %; O about -7 %. 460 K: M -9.9, -12.0, -13.1 %; O -8.5 %. alpha_S is right. The note 'Known errors (noted 24 December 2026)' was removed and the page does not mention the width. The generator sets eta=max(0.20 kT, 0.008) and check_broadening=False.
+- Impact: Trends and ratios between sites remain. Absolute values and the enhancement near the instability are too small.
+- Suggested repair: Extrapolate the width to 0 for the published data, or state the error on the page.
+
+### W28-M1: New dimer branch is wrong for exchange_acts_on='moment' and for bonds_normalization='per_ion'
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:1383 and :1489-1501 (moment); :1411-1431 (per_ion)
+- Description: The three documented input conventions describe the same coupling and must give the same answer; in v0.13 they agreed at q=0. In 'moment' mode the code sets g to the identity, and the new staggered response uses that g squared, so it is 4 times too small for g=2. In 'per_ion' mode the end-to-end bonds are taken as given instead of being multiplied by the cluster size, so they act with half their strength. No warning in either case.
+- Evidence: v1b_modes.py. J=2.2, J'=0.5, 12 K, bare chi(pi): spin mode 1.1799 (own ED 1.1799), moment mode 0.295; dressed 1.384 against 0.3063. Cubic lattice of dimers J=2 with six bonds 1.1: spin mode T_N=11.776 K (own 11.795), moment mode stable=True, T_N=None. per_ion mode, dressed chi at q=0, pi/2, pi: 0.3324, 0.7229, 1.2738; per_cluster mode: 0.3257, 0.6914, 1.3840. At q=0 v0.13 gave 0.3257 for all three conventions. Transverse bonds in per_ion mode are right (T_N 11.776). The result is the same in v0.14, v0.16 and pure Python.
+- Impact: A user who enters couplings between moments, or couplings already divided per ion, gets a different physical result from the default convention. In moment mode an ordered dimer magnet is reported as stable. The default convention is not affected.
+- Suggested repair: Keep the real g tensor for the staggered part in moment mode, and multiply the end-to-end bond matrix by the cluster size in per_ion mode. Add a test that all three conventions agree at several q.
+
+### W28-M2: Dimers in a Zeeman field: the field shift is read as part of the singlet-triplet gap
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/effective_models.py:1296-1322 and :1497-1507
+- Description: The gap for the staggered response is E(2Sz=+2)-E(0), because the last matching label wins. In a field this is J-h, not J. The zero-field formula is then used with this number for all components. The longitudinal and transverse responses, which differ strongly in a field, become equal. No warning. This is the same formula as in W28-2 but a different and more common use: isotropic antiferromagnetic dimers. v0.13 was also wrong here, because it had no staggered mode at all.
+- Evidence: v19_field_dimer.py, J=1, three-dimensional coupling, lambda(1 K) and T_N, package against own site RPA with the full field-dependent response. h=0: 6.45 K, own 6.48 K. h=0.6: 6.09 against 6.36 K, lambda 4.33 against 2.76. h=1.1: 4.91 against 5.91 K. h=1.6: None (lambda 0.999) against 4.65 K (1.497). Staggered chi at 2 K, h=1.6: package 2.132 for xx and zz, own xx 3.157 and zz 0.119. v15_xxz_field.py, h=1.5, 2 K: 2.475 against xx 3.624 and zz 0.208. Sector energies at h=1.5: 1.75, -0.75, -1.25.
+- Impact: Field-induced order in dimer magnets is a standard use. T_N is 17 % too low near the critical field and the order is missed above it; the longitudinal staggered response is up to 18 times too large.
+- Suggested repair: Compute the staggered susceptibility tensor of the cluster from its eigenstates instead of from sector minima, or use the formula only for an isotropic antiferromagnetic dimer in zero field and refuse or warn otherwise.
+
+### W28-M3: The verdict of the Kondo certificate depends on the energy unit
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/effective_models.py:522-524
+- Description: The spin gap is an energy, but its relative error uses the absolute floor rel_floor=0.02. If all energies are small numbers (t=0.001, for example meV-size hoppings entered in eV), the spin-gap error is divided by 0.02 instead of the gap and practically disappears. EM-16/EF-13 was meant to remove such unit dependence and was marked fixed after a test of the boson route only.
+- Evidence: v5_units.py, n=4, J_K=1.6: relative spin-gap error 0.1287 at t=1, 0.0033 after scaling all energies by 0.001; largest observable error 0.1287 against 0.0912. v5b_units_flip.py, L=3, J_K=1.0, operating U=24: 'asymptotic_converging_but_large_finite_residual' (0.1637) at t=1 and 'certified_within_tol' (0.1113) at t=0.001. This is the only flip in 135 scanned cases. The t-J and boson certificates do not change with the unit.
+- Impact: Small. The certificate is too lenient for small energy units, and the verdict changes only close to the tolerance.
+- Suggested repair: Scale the floor for energy observables by an energy of the model, as line 1117 does with 0.05*j_scale.
+
+### Found correct and not checked: pairing-sdw
+
+- Found correct: Scripts are in . All references are my own code unless stated. PAIRING - RPA eigenvalue on fine meshes (nk=64, nk_fs=96) against own chi0 and own angular Fermi contour: 0.4697/0.4675, 0.4094/0.4088, 0.0616/0.0616. - Published tab 1: the bilayer presets and the crossover scan are within 1-3 % of nk=48, nk_fs=96. Single layer: RPA 0.8121 (converged 0.792), Eliashberg 0.4422 (0.435), Z^-1 minimum 0.380. - Kernel scaling of U, V and J in metadata and cluster bonds. - J_perp, V_perp and layer potentials in the FTLM cluster equal exact_sector_ed of the same model. - A gap search with gap_max_iter=8 or 4 still gives the right temperature. - Speed of run_fluctuation_pairing: +12 to +17 %. SDW - Chemical potential of insulators against electron-hole counting: within 5e-5 in ten cases. - Free energies of 180 states against my HF functional: 175 are the lowest state for the pattern, the other five within 0.01t. - Moments of the chain and the bilayer equal my real-space HF. chi''_xx(q,w) equals my real-space RPA to 4 digits when the positions are given (1- and 2-site cells, bilayer), in C++ and in Python (chain). - Goldstone audit: right in both directions (Neel passes, stripes and unconverged states fail). - Spinor models are refused. EFFECTIVE MODELS - Kondo limits: even and odd electron number, U up to 768. - Boson limits: scale invariance over 6 decades; multiple occupancy against own ED to 6 digits. - Hubbard energy differences of the half-filled 4-chain equal my Fock-space ED. - CEF limits with SOC for Ru3+ and Ir4+; Fock-to-exchange limit with 3 % sensitivity. - T_N by 1/lambda interpolation is exact. - Dynamical CPT keeps the elastic weight; the static dimer branch is right at q=0, pi/2 and pi against an exact 6- and 8-site ring and my RPA. - Python and C++ copies gave the same output for four of my scripts, apart from rounding.
+- Not checked: - FLEX values of the published page; Eliashberg against an own imaginary-axis solver (I used the package's dense solver and fine meshes, plus the numbers in the audit appendix). - Three-orbital and Kanamori kernels in the changed code paths; kernels with q-dependent terms in C++ against Python. - Published values of tabs 3 and 4 (outside this scope). - hz in compare_weak_and_strong_pairing (I tested layer_fields only); layer_fields in compare_rpa_with_cluster_ed was read from the code only. - The minor size of the FM-dimer and XXZ errors in the dynamical route; CPT with a cluster axis not along x, and 2D or 3D lattices of dimers with bonds between unlike sites. - PAM to KLM against an own Anderson-chain ED (the package energies were checked by the earlier audit). - multilevel CEF limits for rare earths other than Yb3+, and certificates with t2g ions other than d5. - EM-17: the O_eff^(2) order was not recomputed; only the text and the U-list behaviour were checked. - NEW-5 was read from the code only. - Certificates with J or V wrong by less than 1 %. - Thread dependence; memory use; the full pytest and cross-check runs (only the tests named in W28-10 and one suite with two mutants were run).
+
+### W30-1: scan_parameter with CAMPS/MPS ignores vacancy_sites: energies of the full lattice, labelled 'high'
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:6596-6636 (guard at 6604 tests only V_imp)
+- Description: For hubbard_1d, hubbard_2d and tv_chain_1d a scan with two or more values goes to FermionicCampsCpp.scan_interaction_stm, which has no vacancy argument. The guard added for FK-2 tests V_imp but not vacancy_sites. v0.13 ignored vacancies in single runs as well. v0.16 repaired the single run (run_experiment uses the Python path), so now a scan and a single run of the same spec disagree. 'auto' selects camps already for 14 sites, so default scans are affected. ED scans, one-value scans and use_cpp=False are right.
+- Evidence of the first check: fc2_scan.py: 'vac mps scan [-5.01746846, -4.2286293] single [-3.51552029, -2.61480631]' (6 sites, site 2 removed, 2+2 electrons, U=2, 5). Own ED (fc2_ref.py): site removed -3.51552029, -2.61480631; full chain -5.01746846, -4.2286293. 3x2 ladder, U=2, 5: scan [-5.77697215, -4.97356819], single [-4.22424375, -3.20564353]. t-V chain, V=0.5, 2: scan [-4.75320084, -5.96448098], single [-4.07673585, -5.33952531]. fk18_mag.py: scan certificate 'high (sigma_H^2 / E^2 = 1.37e-09 < 1e-4)'. fc2_auto.py, 14 sites, solver 'auto' (camps), U=8: scan -7.3314, single -4.9177.
+- Claim after the second check: As stated for Hubbard and t-V CAMPS/MPS scans with two or more values. For the t-V chain the single run is not a clean reference either, because it keeps the V bonds to the removed site (W30-M4).
+- Evidence of the second check: v_scan.py vac tv (own sector ED). Hubbard ring of 7, site 3 removed, 3+2 electrons, U=3, V=0.3 and 1.2: own -3.572365, -1.333731. The camps scan gives -5.100655, -2.814273 and the mps scan -5.101382, -2.814922; the full ring is -5.102779, -2.8177. Single camps, mps and ed runs and the ed scan are right. t-V chain of 9 sites, vacancy 5, N=4, V=0.7 and 1.5: camps and mps scans return the full-chain values -5.992236, -6.870320 labelled 'high (0.00e+00)'. The guard at lab.py:6604 tests only V_imp.
+- Impact: High for this input: every camps, mps or auto scan of a chain or ladder with a missing site returns the lattice without the vacancy, and nothing in the result says so.
+- Suggested repair: Add 'and not base_spec.vacancy_sites' to the guard. Better: one helper that lists the terms a batch engine cannot represent and sends every other spec to the point-by-point route. Add a test scan == single run for each field of the spec.
+
+### W30-2: Uniform field on anderson_impurity_1d is lost in scans, sector thermodynamics and the finite-T impurity solver; stale spectra and spin gap in ED
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:1351 (im._uniform_hz), 5144, 5597, 6730; sectors.py:1269-1271; dmft.py:880-885
+- Description: To apply B_cubic to all sites, to_impurity_model stores the field in a private attribute _uniform_hz instead of the constructor argument hz. Only build_pauli_hamiltonian and two energy shifts in run_experiment read it. The C++ batch scan, SectorDecomposition and solve_finite_t_anderson_impurity do not, so they return the B=0 result. v0.13 and v0.14 at least applied the field to the impurity. In the ED single run only the energy is shifted: spin_gap and A_f(omega) are those of B=0. The printed Hamiltonian no longer shows the field.
+- Evidence of the first check: sectors_fermion.py, 4 sites, B=0.7, U_total(5, 20 K): v0.16 -4.773464, -2.782978 (the B=0 values); v0.13 -4.983059, -2.841589; own ED -5.060957, -2.924998. w30_siam_gate.py, scan at U=4, B=1, g=2: camps and mps -6.6098 (as B=0), ed and single run -7.6098. w30_siam_routes.py: solve_finite_t_anderson_impurity gives the same double occupancy 0.03548, 0.123601 for B=0.7 and B=0 (v0.13: 0.030499, 0.121774). km_siam_field.py, B=0.8, sector (2,2): spin_gap 0.3209, but own E(3,1)-E(2,2) = -0.4791; max|A_up(B)-A_up(0)| = 0.0; the class called with hz=0.8 moves the peak from -0.246 to -0.639.
+- Claim after the second check: The field is dropped completely in sector thermodynamics, in the finite-T impurity solver and in C++ camps/mps scans. v0.13 was wrong in another way: it put the field on the impurity only and left out g mu_B. So the silent zero is new, but these routes were not right before.
+- Evidence of the second check: v_siamfield.py, own ED, impurity chain L=5, U=3, eps_f=-1.3, V=0.7, g=2, mu_B=0.05788, B=9, T=8 and 40 K. Own U with a uniform field -5.16234, -1.903952 (double occupancy 0.057515, 0.184753). Sector thermodynamics and solve_finite_t_anderson_impurity return the B=0 values -4.656753, -1.70647 (0.068194, 0.18601). The single (3,2) ground-state run is right (-6.530447), but the camps and mps V_hyb scans give -6.009527, the B=0 energy. The ed scan is right. The printed Hamiltonian shows no field.
+- Impact: High for finite-temperature impurity work in a field: magnetisation, U and C are those of zero field, without a message. Ground-state single runs are right.
+- Suggested repair: Pass hz=bz to SingleImpurityAndersonChain and delete _uniform_hz and the energy shifts. Pass base_hz and native.hz to the C++ constructor and scan (they already accept it), and include im.hz in dmft.py and in the printed formula.
+
+### W30-3: CAMPS/MPS scans over 'hz' use the raw value; single runs and ED scans multiply by g mu_B
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:6603-6612 (fermions), 6765 (Kondo), multilayer and periodic Anderson batch calls
+- Description: FK-7 introduced g and mu_B for longitudinal fields of the fermion families. The batch scan passes the values of 'hz' to C++ without this factor. Single runs, ED scans and scans over 'Bz' apply it. The spin-1 branch a few lines below converts correctly ('Convert Tesla field scan values to meV via g * mu_B'), so the convention is clear. In v0.13 scan and single run agreed, both without g.
+- Evidence of the first check: fc2_scan.py, g_c=2.2, hz = 0 and 0.4, scan against single run: Hubbard chain -3.37161306 / -3.85161306 (own ED -3.85161306); Kondo chain -3.86518856 / -4.34518856; Anderson lattice -13.10115521 / -13.58115521; multilayer -2.80292329 / -3.04292329. fk18_mag.py: hz scan with ed -3.8516130611, with camps -3.3716130611; the Bz scan is right with both.
+- Claim after the second check: As stated, and it holds for Hubbard, Kondo, Anderson-lattice and multilayer specs: a scan over hz passes the raw number to C++ without g mu_B, while a scan over Bz and single runs apply it.
+- Evidence of the second check: v_scan.py g and v_scan2.py, own ED. Hubbard 5 sites (3,1), g=2, mu_B=0.0578838, hz=0.6: own -2.860616, camps/mps scan -3.391155. At hz=6: -3.485761 against -8.791155. Kondo L=4, N=3, 2Sz=3, g=3.1, hz=2: -5.199827 against -7.661543. Anderson lattice L=3 (4,2): -10.326829 against -11.967973. Multilayer 2x1x2 (2,1): -2.316136 against -3.136708. Bz scans of Hubbard, all ed scans and all single runs are right.
+- Impact: High when fields are given in tesla with g and mu_B: the Zeeman energy is too large by 1/(g mu_B), about 9 for g=2. No effect with the default g mu_B = 1.
+- Suggested repair: Scale the values by the effective g_c mu_B before the batch call, as in the spin-1 branch, for all four families.
+
+### W30-4: CAMPS/MPS U scans reset an explicit eps_f to -U/2 when the spec was made with the constructor
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:6725 and 6836 (sym_eps)
+- Description: The batch scan reads metadata['explicit_keys'], which exists only after from_dict. For SpinModelSpec(..., eps_f=-2) it assumes a symmetric level and sets eps_f = -U/2 at every point. v0.16 repaired with_param by using the constructor's own list of explicit keys (_effective_explicit_keys), so ED, single and Python runs are right. The two batch branches were not changed. In v0.13 all routes were wrong for constructor specs.
+- Evidence of the first check: w30_eps_scan.py, U = 4, 6 with eps_f = -2. Impurity chain, 5 sites: own ED -6.6098, -6.580212; ed the same; camps and mps -6.6098, -7.572342; from_dict and use_cpp=False right. Periodic Anderson chain, 2 cells: own ED -6.300183, -6.227854; ed the same; camps and mps -6.300183, -8.211521.
+- Claim after the second check: As stated, for both the impurity chain and the periodic Anderson lattice: a user-given eps_f is replaced by -U/2 in C++ U scans (lab.py:6725 and 6836 decide from the metadata only).
+- Evidence of the second check: v_scan.py eps, own ED. Impurity chain L=6 (3,3), eps_f=-1, V=0.4, U=3 and 8: own -6.656, -6.612164. The camps and mps U scans give -7.141687, -9.539441, which are the energies for eps_f=-U/2, labelled 'high'. ed scan and single runs are right. v_scan2.py, Anderson lattice L=3 (3,3), eps_f=-1.2, V=0.8, U=3 and 9: own -7.986645, -7.50688; scan -8.8676, -16.9948.
+- Impact: High: a U scan at fixed level is a standard calculation, and the energy error is several t. The label says 'high'.
+- Suggested repair: Use base_spec._effective_explicit_keys() in both places. Search lab.py for other direct reads of metadata['explicit_keys'].
+
+### W30-5: Impurity-chain CAMPS/MPS ground states with the wrong total spin are certified 'high'
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/lab.py:6431-6433 (_classify_variational_eigenstate_quality)
+- Description: The S(S+1) test added for FK-16 covers the Kondo lattice, the periodic Anderson chain and the multilayer model. anderson_impurity_1d returns total_spin_s2 too, but is left out. In the local-moment regime the singlet-triplet gap is 0.002 to 0.02 t, so a triplet or a mixture passes the variance test. This is KM-2 in the model where it matters most: the impurity-bath singlet correlation is wrong by a factor 2 to 3.
+- Evidence of the first check: km2_siam_s2.py, default chi and sweeps. L=8, U=10, V=0.2, ED: S2 0, impurity-bath S.S -0.7482, gap 0.0081. camps seed 1: S2 0.9806, S.S -0.2592, 'high'; seed 2: 0.9857, -0.2566, 'high'; default seed 42 is right (0.0275); mps seed 42: 0.8849, -0.3068, 'high'. L=10, U=8, V=0.3, ED S.S -0.7443: camps seed 42 gives S2 0.8705, S.S -0.312, 'high (sigma_H^2 / E^2 = 1.75e-05 < 1e-4)'. All 9 runs at L=8, 12 with other seeds or mps, and all 6 at L=10, are 'high'; 16 of 18 have S2 > 0.6.
+- Claim after the second check: The defect depends on seed and method: mps was wrong in most runs with a small spin gap, camps in one of four. The cause is the variance label, which cannot see singlet-triplet mixing when the gap is about 0.01 to 0.03 t. The SU(2) audit list leaves the impurity family out.
+- Evidence of the second check: v_siams2.py, lab defaults, own ED. L=8, U=12, V=0.3 (S2 0, S.S -0.7470, gap 0.01524): camps with seeds 42 and 7 right; mps gives S2 0.7713 and 0.8265 and S.S -0.3628 and -0.3353, both 'high'. L=10, U=6, V=0.3 (S.S -0.7403, gap 0.0247): camps seed 42 S2 0.5976, S.S -0.4455 'high', seed 3 right; mps seed 42 S2 0.8289 'high', seed 3 S2 0.262 'moderate'.
+- Impact: Moderate to high in the Kondo regime (large U, small V), where users look at S.S and S2. Energies are right to about the spin gap.
+- Suggested repair: Add spec.is_impurity to the condition when no field acts, and fermion families when S2 is available. Consider a restart when S2 is not S(S+1).
+
+### W30-6: C++ impurity ED still stops after 160 Lanczos steps and reports converged=True, 'exact', with a mixed-spin state
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: cpp/impurity_eigen.hpp:1089-1195 (m_max = min(max_iter, dim)) and :390 (converged test)
+- Description: The thick-restart Lanczos of FK-4 and FK-12 went into the fermion, Kondo, Anderson-lattice and multilayer engines, but not into AndersonImpurityCpp. It got a converged field with the test variance <= 1e-8 E^2. That test cannot see states closer than about 1e-4 in energy, which is the situation of a weakly coupled moment. Lengths of 32 to 62 sites were enabled by FK-1, so this input is newly possible. The Python solver is right.
+- Evidence of the first check: fc3_siam_s2.py, one up and one down electron, own two-body matrix. L=60, V=0.1, U=8: own gap 1.217e-06, S2 0. cpp: gap 7.030e-05, S2 0.594443, impurity-bath S.S -0.4524, conv True 'exact', var 1.7e-09. Python: gap 1.217e-06, S2 0.000000, S.S -0.7494. L=60, V=0.05, U=4: cpp dE +1.9e-05, gap 5.045e-03 (own 8.720e-05), S2 0.422181, S.S -0.5214, conv True. L=40 is right; L=50 has S2 0.0003. L=20 and 24 with 2+2 electrons and L=8, 10 at half filling are right.
+- Claim after the second check: The single pass of at most 160 Lanczos steps in cpp/impurity_eigen.hpp:1089-1195 fails only for a very small gap in a wide spectrum. I saw it only for long, almost empty chains (L about 55 and above). The step limit is old; new are the wrong converged=True (variance limit 1e-8 E^2) and access to L > 31.
+- Evidence of the second check: v_siamcap.py, 1+1 electrons, own two-body ED. L=60, V=0.2, U=10: singlet-triplet gap 3.496e-06, S2 0. C++ gives S2 0.597026, gap 2.24e-04, S.S -0.4507, converged True, variance 4.66e-09; Python is right (S2 0, gap 3.4957e-06). L=55, V=0.08, U=6: C++ S2 0.0007. L=45 right. Half-filled L=8, 10 and 14 with gaps from 6e-6 to 3e-4: C++ right.
+- Impact: Low to moderate: half-filled chains of normal ED size are right. Two electrons on a long chain with weak hybridisation is a rare input, but it is marked 'exact'.
+- Suggested repair: Use the shared thick-restart helper in AndersonImpurityCpp and define converged by the residual relative to the computed gap, not by variance / E^2.
+
+### W30-7: Purification reports converged=True with C 22-46 % wrong on open chains, because the dU/dT check never runs on the TEBD route
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/purification.py:3006-3040, 2289, 2443-2461
+- Description: The new flag uses two tests: discarded weight (limits 1e-4 and 5e-3) and C from Var(H) against dU/dT. On the TEBD route, the default for nearest-neighbour open chains, du_dbeta stays NaN and the second test is skipped without a note. The weight limits alone do not bound the error of C. The numbers are the same as in v0.13; new is the statement converged=True. On the TDVP/W1 routes the dU/dT check works well: 8 sites at chi 8 are flagged for four evolvers. Mild 2D truncation also passes (U -3.5 %, chi +5 %).
+- Evidence of the first check: pu1_tebd.py 32 24 0.7 2 (exact free fermions): 'XX n=32 chi=24 converged=True max_disc=7.12e-05 cum=6.59e-04 () T=0.7 C 0.6988 (0.5570, +25.5%)'. v0.13, T=0.7 only: C 0.6818. n=32, chi 12, 1 K: C 1.2054 (0.8241, +46 %), converged=True. T=0.5 K at chi 24 is flagged (+121 %). pu1_silent.py, open 4x3 square, default chi 24, 10 K: U -0.31552 (-0.32698), chi +5.3 %, converged=True. pu1_lme.py, frustrated Yb 8-ring, chi 2 at 2.5 K: C 5.33 (3.58), S -0.0078 at 1 K, converged=True.
+- Claim after the second check: The flag misses the dU/dT check on the TEBD route, as stated. At the default chi 24 the error of C stays below about 2 % down to T = 0.09 J and grows quickly only below about 0.07 J; at smaller chi it is large earlier. The auditor's 25 % is at T about 0.06 J.
+- Evidence of the second check: v_tebd.py, open XX chain, J=1 meV, exact free fermions. n=40, default chi 24: error of C at most 0.1 % at 8, 3 and 1.5 K, +2.1 % at 1.0 K, +9.9 % at 0.8 K, converged=True and no warning. T=0.65 K: +39.7 %, converged=False. chi 16: +11.7 % at 1.0 K, +45.2 % at 0.8 K, converged=True. n=24, chi 10, 1 K: +131 %, converged=True (discarded 8.98e-06, cumulative 3.68e-03). v_tebdchi.py: n=24, chi 16, 1 K: chi_zz +2.1 %, C +10.6 %. du_dbeta is filled only when use_tebd is False (purification.py:2443-2461).
+- Impact: Moderate: it concerns low temperatures or reduced chi on open chains. There converged=True stands next to a C that is wrong by 10 % to more than 100 %.
+- Suggested repair: Fill du_dbeta on the TEBD route, or set the flag to None with a message when the check did not run. Calibrate the limits on held-out models, make the flag per temperature, and offer a second run at larger chi.
+
+### W30-8: Luttinger parameter wrong for J < 0, and tll_cft_domain_valid=True for a severed open chain and at Delta = -1
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/impurity.py:114-115 and 1685-1703
+- Description: K = pi/[2(pi - arccos Delta)] holds for J > 0. For J < 0 the sublattice rotation changes the sign of Delta, but tll_cft_block_s2_reference never sees J. The domain test added for FK-20 ignores the sign of J, accepts Delta = -1, where K diverges, and accepts one vacancy also in an open chain, where it leaves two separate pieces. The new key tll_cft_domain_valid therefore certifies curves that do not apply.
+- Evidence of the first check: km13_tll.py. Ring of 16 sites, J=-1, Delta=0.5: K 0.75, analytic slope 0.0760, slope fitted to the ED data 0.1551, domain_valid True; the right K is 1.5 with slope 0.1520. J=-1, Delta=-0.3: K 1.2407, slope 0.1257, fitted 0.0802; right 0.8375, 0.0849. Control J=+1, Delta=-0.5: analytic 0.1520, fitted 0.1546. Open chain of 13 sites with a vacancy at site 6: domain_valid True, analytic slope 0.0253, fitted -0.0266, block variance 0 at R=6. Delta=-1: K 35124.07, curve from -2811.8 to 606.6, domain_valid True, overflow warning.
+- Claim after the second check: As stated. For J<0 the code uses Delta where the sublattice rotation requires -Delta. It can be reached from the lab: heisenberg_xyz_chain with Jx<0.
+- Evidence of the second check: v_tll.py, own ED block variances. Rings of 14 and 18 sites, J=-1, Delta=0.3: own slope of the block Sz variance times pi^2 is 1.25, the right K is 1.2407, the code gives 0.8375 with valid=True. J=-2, Delta=-0.6: own 0.867, right 0.7094, code 1.694, valid=True. The control J=+1 is right. Open chain of 11 sites with vacancy 3: valid=True, analytic slope 0.0253, fitted 0.161. Delta=-1: K=35124, valid=True, overflow warning.
+- Impact: Moderate: K and the analytic curves are wrong for ferromagnetic XY exchange although marked valid. The ED data beside them are right, and published curves use J>0.
+- Suggested repair: Pass sign(J)*Delta, require -1 < sign(J)*Delta <= 1 with a margin at -1, and allow one vacancy only for a ring or at the end of an open chain. Test the analytic slope against the fitted one for J < 0.
+
+### W30-9: The purification converged flag is dropped by compare_finite_t_solvers, LocalMultipletExpansion.solve and the ab-initio NMR pipeline
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/cross_check.py:742; multiplet_lattice.py:2394-2415; abinitio.py:4942-4955
+- Description: PF-1 named these callers. compare_finite_t_solvers still judges only u in absolute meV and does not record converged or warnings, so a run that the solver itself calls unconverged gives all_consistent=True, status ok. LocalMultipletExpansion.solve returns a result without converged or warnings. The NMR pipeline takes chi from the purification run and passes on neither. I ran the first; for the second I confirmed that the fields are missing; the third is from reading.
+- Evidence of the first check: pu1_compare_half.py, open 3x3 Heisenberg cluster, J=0.5 meV, 1 and 2 K, default chi 16: 'Verdict: PASS (max |du| = 1.956e-02 meV <= tol 2.50e-02 meV)', purification C 7.6846, 6.8760 against exact 0.3288, 2.2996; S 0.0295 against 0.7029. pu1_half_direct.py, the same run called directly: converged False, 'SVD truncation exceeded threshold ... max_discarded_weight=4.605e-04', '... disagrees with finite-difference dU/dT by 345.5%'. With J=1 the same relative error fails the absolute tolerance. pu1_lme.py: 'fields: []' for converged, warnings, certificate.
+- Claim after the second check: As stated for compare_finite_t_solvers. The report does name the judged quantity, checked_quantities=('u',), so the PASS is limited to u, but the absolute tolerance is not tied to J and the solver's own failure message is lost.
+- Evidence of the second check: v_compare.py, triangular strip 5x2, J=0.4 meV, 1 and 2.5 K, chi 8. compare_finite_t_solvers returns all_consistent=True with max dU 0.02302 below the absolute 0.025 meV, while the purification C is 13.24 against 2.8936 from its own exact run and my ED. The recorded run has no converged and no warnings key. The same run called directly: converged=False with two warnings (discarded weight 5.9e-04; C differs from dU/dT by 153.5 %). For LocalMultipletExpansion.solve and the NMR pipeline I only read the code.
+- Impact: Moderate to high: the tool that should show solver errors passes a run which the solver itself reports as unconverged. It is worst for small J, where 0.025 meV is a large part of the energy.
+- Suggested repair: Record converged and warnings for each run, set all_consistent to False (or 'inconclusive') if any solver reports converged=False, compare C and chi by default, and scale the tolerance with the energy. Pass both fields through in the other two callers.
+
+### W30-10: Default runs are 2 to 9 times slower for purification and 2 to 5 times slower for Kondo and Anderson-lattice CAMPS, with the same accuracy
+
+- Status: **partly confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/kondo.py:1485-1520, 2603; purification.py (verify_kubo_linearity=True, beta step); multiplet_lattice.py (beta step)
+- Description: The Kondo and Anderson-lattice wrappers loop over n_trials, call a C++ routine that itself runs two trials, and repeat the best run for the variance. The default n_trials=2 thus means six internal runs instead of two. For n_trials=2 the second pair of trials changed nothing in my tests. In purification the halved beta step, the 1.5 growth limit and the extra field trajectories cost most on 2D, spin-1 and crystal-field models, where truncation dominates the error.
+- Evidence of the first check: camps_speed.py, v0.13 against v0.16: Kondo L=5 J_K=1.6 seed 1: 3.98 s, dE 0.0015 against 22.1 s, dE 0.0021. Kondo L=6 N=4: 8.7, 13.4 s against 29.0, 24.4 s, same dE 0.0048. Anderson lattice L=4: 4.7, 5.9 s against 9.4, 9.8 s, same energies. km17_runs.py: 0.33 s against 0.99 s. Purification: triangular 4x3, chi 24, four temperatures 28.5 s against 133 s with the same values; three Er ions in a ring 4.0 s against 37.9 s. Other agents shared the machine, so single times can vary; the ratios are too large for that.
+- Claim after the second check: CAMPS for the Kondo and Anderson lattices is 2.5 to 4 times slower without better energies. Purification is 8 to 13 times slower on small clusters, but 'the same accuracy' is wrong in general: S, chi and U improve by about a factor of ten or more where truncation is small. Only truncation-limited runs gain nothing.
+- Evidence of the second check: v_speed.py, CPU time v0.13 to v0.16: Kondo L=5, N=4, J_K=1.2, two seeds: 7.57, 7.39 s to 24.2, 22.6 s, dE 5.1e-3, 5.7e-3 to 5.2e-3, 5.6e-3. Anderson lattice L=3: 1.44, 1.50 s to 3.81, 6.09 s, same dE. Purification: 4-site graph with chi 0.44 s to 3.71 s; 5-site graph 1.9 s to 25.3 s, 3-site spin-1 ring 1.0 s to 9.2 s (wall time). For the 5-site graph S at 2 K changed from 0.1926 to 0.2042 (own ED 0.2042).
+- Impact: Moderate: jobs of one minute take several minutes to ten minutes. For small J the cost grows further (W30-M5).
+- Suggested repair: Pass n_trials to C++ (the binding accepts it) in one call with compute_variance, and remove the outer loop. Stop refining the beta step when truncation dominates, and make the linearity check optional or single-axis at high T.
+
+### W30-11: Docstrings still offer tdvp2 for arbitrary-range models, and no test compares a CAMPS/MPS scan with a single run for vacancies or fields
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: src/equipoise/purification.py:43-45, 1689; tests/test_random_ed_fermion.py; tests/test_stage8_audit_regressions.py:3
+- Description: The module docstring describes tdvp2 as the method for frustrated 2D cylinders and 'arbitrary-range' operators, and the sweep docstring says 'starting cleanly even from chi = 1'. The code now refuses tdvp2 there. The new stage-8 test file says that it covers WP27-WP35, but it has no test for WP29, WP30, WP31 or WP33. The randomised fermion tests never call scan_parameter, which is why W30-1 to W30-4 passed.
+- Evidence of the first check: purification.py:43 '`"tdvp2"`: Symmetric 2-site imaginary-time TDVP on exact arbitrary-range / arbitrary-weight LocalOperatorMPOs for frustrated 2D cylinders'. pu4567.py 5: tdvp2 raises ValueError on a graph and on a ring. grep 'scan_parameter' in tests/test_random_ed_fermion.py: no match; it is used only in the seven family and interface test files, and no test line combines 'vacancy' with 'scan'.
+- Claim after the second check: As stated. The WP29 tests are in tests/test_purification.py and WP30/31 are partly covered by the randomised ED tests, so the wrong part is the header of the stage-8 file; the missing scan-against-single-run comparison is the real gap.
+- Evidence of the second check: Read purification.py:43-45 (tdvp2 for 'exact arbitrary-range' operators on frustrated 2D cylinders) and 1686-1691 ('starting cleanly even from chi = 1'). v_tdvp2.py: tdvp2 raises ValueError for a 5-ring and for a chain with one far bond, and is right for an open chain. tests/test_stage8_audit_regressions.py says WP27-WP35 but has tests only for WP27, 28, 32, 34 and 35. grep finds no scan_parameter in tests/test_random_ed_fermion.py and no test line with both vacancy and scan.
+- Impact: Low for users. It explains why W30-1 to W30-4 and W30-M1 were not found by the tests.
+- Suggested repair: Correct the two docstrings and the test header. In the randomised fermion tests, draw a scan parameter and compare scan (camps, mps, ed) with single runs and with exact energies, for every optional term.
+
+### W30-M1: C++ batch scans of Kondo, Anderson-lattice and multilayer models still use a sector penalty without field, level or layer potentials
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: cpp/kondo_eigen.hpp:716 and 2527; cpp/multilayer_hubbard_eigen.hpp:486-487; src/equipoise/lab.py:6765 ff.
+- Description: FK-10 was repaired in the single-run code only. The batch scans compute lambda from t, V, U and J and leave out hz, eps_f, t_f, V_perp, V_intra and the layer potentials. With a strong field or a deep level, scan_parameter with camps or mps returns the energy of another particle or spin sector. Kondo scans then mostly carry the label 'wrong_sector' but still return the energy. Anderson-lattice and multilayer scans check only the total electron number, so a wrong S_z is labelled 'high'. FK-10 asked that no result be returned in this case. Together with W30-3 (g mu_B missing) ordinary fields in tesla are enough. Hubbard and impurity scans are right.
+- Evidence: v_scanpen.py, own ED. Kondo L=4, N=4, 2Sz=0, J=1, hz scan 8 and 20: -12.909, -44.596 (own -5.06857), 'wrong_sector'. Anderson lattice L=3 (3,3), U=4, V=0.8, hz=20: -29.968 (own -10.10912), 'high (0.00e+00)'. Multilayer 2x1x2 (2,2), U=1, hz=18, U scan: -20.3147 (own -3.1325), 'high'. Layer potentials (0,-15), (1,1): -58.07 (own -31.596). Anderson lattice eps_f=-14, U=0.5, V scan: -82.61 (own -55.575), 'wrong_sector'. Realistic: Kondo N=3, 2Sz=1, g=2, field scan 5 and 14 T: -7.0329 (own -4.82232, 'high'), -25.4354 (own -5.34324). All single runs are right.
+- Impact: Moderate: strong bare fields or levels of 10 t are rare, but a field scan in tesla with g and mu_B reaches the problem at about 5 T.
+- Suggested repair: Use one shared penalty function that sums all terms, for single runs and scans. Return N_up and N_down for every family, and return no observables when the measured sector differs from the requested one.
+
+### W30-M2: Charge gap of the multilayer Hubbard model is wrong, and can be negative, in a magnetic field
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/multilayer_hubbard.py:849-887; cpp/multilayer_hubbard_eigen.hpp:294-335
+- Description: FK-11 asked that E0(N) be taken in the lowest S_z sector. The multilayer code does this for hz=0 only. With hz the sector of smallest |S_z| is no longer the ground state, and E(N+1)+E(N-1)-2E(N) mixes levels with different Zeeman energy. The Kondo class returns None in a field; the multilayer class returns a number without a message. v0.13 gave the same values.
+- Evidence: v_mlgap.py, own ED over all S_z sectors, C++ and Python give the same: 2x1x2 (2,2), U=6, t_perp=0.8, hz=1.5: 2.7356311 (own 3.9000000). (2,1), hz=2.5: 2.7444428 (own 1.6000000). 2x1x3 (2,2), U=5, layer potentials (0, 0.6, -0.3), hz=2: -0.9620146 (own +0.5779599). At hz=0: 4.2356311 and 1.0379854, equal to own ED.
+- Impact: Low to moderate: only direct class calls with compute_charge_gap=True and a field; the lab interface does not request the gap by default.
+- Suggested repair: Search all S_z sectors for each N when hz is not zero, or return None as the Kondo class does. Correct the docstring at kondo.py:977.
+
+### W30-M3: two_sz and sz_target are silently ignored by all fermion families except the Kondo lattice, and custom_fermion_lattice still completes partial counts
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:585-592 (fields) and the to_*_model methods; src/equipoise/lattice_graph.py:1664-1669
+- Description: The new count checks look at n_up, n_down and n_elec. A spin sector requested by two_sz or sz_target is dropped without a message by hubbard_1d, hubbard_2d, anderson_impurity_1d, periodic_anderson_1d, multilayer_hubbard_2d and custom_fermion_lattice. The section comment in lab.py names periodic_anderson_1d for these parameters. custom_fermion_lattice, given only n_up, sets n_down = n_up, and the reverse, which FK-6 made an error in the other families. It also ignores V_imp.
+- Evidence: v_counts.py. n_elec=4 with two_sz=2 or sz_target=1 gives the energy of the (2,2) sector: Hubbard -3.423451, Anderson lattice -6.194867 (reported n_up 2, n_down 2), multilayer -2.102748, custom lattice -2.347427, all equal to the default sector. The Kondo lattice refuses the same input as impossible. custom_fermion_lattice accepts n_up=2 alone and n_down=1 alone and runs (2,2) and (1,1).
+- Impact: Moderate: a scan of the magnetisation through two_sz gives a flat curve labelled 'exact'. Using n_up and n_down avoids it.
+- Suggested repair: Convert two_sz and n_elec into n_up and n_down in one shared function, and refuse two_sz where it has no meaning. Use the same rule for partial counts in FermionGraphModel.
+
+### W30-M4: A vacancy in the t-V chain keeps its interaction bonds: a ring with one vacancy is not an open chain
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/fermion.py:793-803 and 805-814
+- Description: v0.16.0 added vacancy_sites to the fermion models (RE-23). For the spinless chain the interaction is V (n_i - 1/2)(n_j - 1/2). The hopping to the removed site is dropped, but the V and V' bonds are not. With n = 0 on the vacancy they become a static level -V/2 on each neighbour. So the site is treated as a frozen empty site, not as a missing one. Spin chains drop these bonds. Hubbard models use V n_i n_j and are not affected. ED and CAMPS agree with each other, because both use the same Hamiltonian; neither docstring nor certificate mentions the extra term.
+- Evidence: v_tvvac.py, own ED of both conventions. Ring of 8, vacancy 0, N=3, V=1.5: package -5.061974 (ed and camps); own with bonds kept -5.061974, with bonds removed -5.214808; the package's own open 7-chain gives -5.214808. V=3: -6.320095 against -6.676644. Ring of 9, N=4, V=0.7: -5.425166 against -5.392901. v0.13 ignored the vacancy (-5.865441).
+- Impact: Moderate for t-V chains with vacancies: energies are off by up to 0.36 t here, and the density next to the vacancy is pulled up by a term the user did not give.
+- Suggested repair: Skip V and V' bonds that touch a vacancy, or state the frozen-site convention in the docstring and certificate. Test: a ring with one vacancy equals the open chain with one site less.
+
+### W30-M5: Purification step limit is absolute (0.03 per meV), so models with small exchange become very slow
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/purification.py:2253-2256 and 2316-2322
+- Description: The step is min(0.03, 0.03/E_typ) in 1/meV. For E_typ below 1 meV the first number wins, so the step does not grow when all energies and temperatures are scaled down, and the number of steps grows as 1/J. The cap of 0.06 and the pattern are old. v0.16 halved the cap, multiplies it by 0.75 and limits growth to 1.5 times the cap (12 times before), and it adds field trajectories, so the cost of small-J models rose most. The results are right.
+- Evidence: v_scale.py, CPU time, 4 sites, same J/T. Energy only, J = 1, 0.1, 0.03 meV: v0.16 0.59, 3.98, 9.85 s; v0.13 0.11, 0.38, 0.73 s. With chi, J = 1, 0.3, 0.1 meV: v0.16 3.71, 10.40, 21.60 s; v0.13 0.44, 1.11, 1.37 s. u/J is the same to 7 digits. v_purif.py: a 5-site graph takes 25 s at energy scale 1 meV and did not finish in 110 s at 0.01 meV.
+- Impact: Moderate: rare-earth magnets with exchange of 0.01 to 0.1 meV are a main use. A run for a few sites takes minutes, larger clusters hours.
+- Suggested repair: Use a step proportional to 1/E_typ only, with E_typ including the Zeeman energy, and choose the growth limit from the measured quadrature error.
+
+### Found correct and not checked: purif-fermion-kondo
+
+- Found correct: All references are my own code unless stated (Fock-space and spin ED in myed.py, a two-body matrix for one up and one down electron, free fermions). Purification with enough bond dimension: - U, C, S, F and chi for spin-1/2 and spin-1 chains and rings with D, biquadratic term and fields, both backends. - Multi-level Er3+ and Pr3+ chains and rings with own Stevens operators. - Non-symmetric g tensors, large g at 0.05-0.1 K, and crystal graphs in tilted fields. - S and F at low temperature without clipping. - The dU/dT check on the TDVP and W1 routes: it flags 8 sites at chi 8 for four evolvers and accepts chi 16, where the error is below 1 %. Fermion chains and ladders: - ED for 32 to 62 sites; strong coupling U = 150 to 1000 with one or more holes (energy, gap, convergence flag). - V', t' and V on a chain, a 4-ring and a 3x2 ladder. - g mu_B in single runs and Bz scans; V_imp, t_perp, V_prime and hz_imp scans. - Sector thermodynamics of the Hubbard chain with V' and with a field. - Refusal of partial or inconsistent particle numbers and of transverse fields. - Particle and spin sector kept by MPS and CAMPS in 16 extreme cases. Kondo, Anderson lattice and multilayer: - Weak-coupling Kondo ED, agreement of both backends. - Charge gaps in every S_z sector. - Staggered structure factor for odd lengths; half cuts of the Anderson lattice, Kondo, Hubbard and impurity chains. - Phase labels of 16 Kondo and 10 Anderson-lattice points. - The S(S+1) test for the three families that it covers. - Refusal of unknown boundary conditions. Read and found consistent: - The thick-restart Lanczos in kondo_eigen.hpp and fermion_camps_eigen.hpp. - The 64-bit masks in fermion, impurity, Kondo and multilayer code. - The new tests in tests/test_purification.py, which compare with exact values and have a negative case. - The corrected page texts. - The change of sectors.py (backward channel evaluated at -omega instead of the nearest grid point): formula read only.
+- Not checked: - The ab-initio NMR route with more than 16 sites was read, not run; the same holds for downfolding.py. - The 4-coset CAMPS variants, the cooperative C++ rounds, and scans with more than two values or several threads. - Whether the energy of a scan point depends on the other values in the list (second half of verifier FC M3). - Degenerate Kondo rings with several seeds (verifier KM M8). - The 3-ring with t' and V' against my own ED: I only saw that both backends agree. - The frames.py and symmetry-reduction routes for the impurity chain in a field: they call the same to_impurity_model, so they probably lose the field too. - Half cuts of the 3x3 Hubbard and 7-site t-V cases: the run hit my time limit. - The Ce3+ chain at v0.16, the 6-ring at low temperature with chi 64, and spin-1 rings at chi 40 or more did not finish within one to two minutes, so only their run times are known. - The published HTML pages were read for the texts named in the findings; I did not recompute their data. - The pure-Python copy without the extension was not used for the fermion models; I used use_cpp=False with the main copy instead. - The randomised test files were searched, not read line by line. - Timings were measured on a machine shared with other agents.
+
+### W33-1: Bridge T1 curve: ground populations are wrong when the optical cycle contains a nuclear spin
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/resonance.py:~2890-2925 (_pre_readout_ground_pops)
+- Description: The new code for the populations after the dark wait reads the first d_g diagonal elements of the density matrix. With a nucleus the basis is electron x nucleus, so these are three nuclear sublevels, not the three m_s states. No partial trace is taken and the sum is not 1.
+- Evidence of the first check: nv19_bridge_cycle_with_nucleus.py, NV with 15N, five wait times: [[0.2141,0.1217,0.6642],[0.2983,0.0933,0.4001],[0.2972,0.0774,0.2841],[0.24,0.0956,0.2387],[0.19,0.1433,0.1901]]. The same cycle without nucleus starts at [0.1914,0.6171,0.1914] and relaxes to 1/3 each. Row sums fall from 1.00 to 0.52; m_s = 0 starts at 0.12. v0.13.0 returned traced (but post-readout) populations with sum 1.
+- Claim after the second check: As stated, but only for a user-supplied optical_cycle with a nucleus. The two sensor presets of the bridge have no nucleus and are not affected.
+- Evidence of the second check: v01_bridge_pops.py: bridge with a user-supplied nv_minus_preset cycle containing 14N, waits 0/2/20/200 us: reported ground populations are equal in all three columns (.3333, .2537, .1173, .1111), row sums 1.0, .761, .352, .333. Bare NV gives .1228/.7545/.1228 decaying to 1/3. v0.13.0 with the nucleus gave .057/.787/.057. _pre_readout_ground_pops reads the first d_g diagonal elements of the full electron x nuclear matrix, so it reads nuclear sublevels of one electron level. s07_shelf.py: the bare-cycle path agrees with my own dark propagation within 0.6 % at laser 2/us, but is 5 % too high at 20/us because the singlet shelf is dropped at tau = 0.
+- Impact: Limited: ground_populations_* are wrong when a cycle with a host nitrogen is passed. The rates, signal curves and CW contrast do not use these numbers.
+- Suggested repair: Reshape the ground block to (d_g, d_nuc, d_g, d_nuc), trace over the nucleus, project on the m_s axis, and normalise by the ground population. Add a test with 15N against the no-nucleus result.
+
+### W33-2: Omitted q-cell area: rate 150-300 times too small for log-spaced and polar q meshes
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/resonance.py:~1883-1936 (_infer_2d_lattice_basis, _infer_2d_q_cell_area)
+- Description: The new inference looks for the shortest lattice vectors in the point set and takes their cell for every point. For a mesh that is not a Bravais lattice this is the smallest spacing of the mesh, so the integral is far too small. There is no check that the points form a lattice and no warning.
+- Evidence of the first check: nv05_q_area.py, uncorrelated sheet, rate divided by the exact d^-4 value: square 0.9996, oblique disc 0.9997, rounding noise 0.9995. Log-spaced tensor mesh 0.0068 (v0.13.0: 1.026). Polar mesh 30x24 0.0034 (v0.13.0: 139.7). Random points 0.455 (v0.13.0: 37.5). Warnings [] in all cases.
+- Claim after the second check: For log-spaced and polar meshes the rate is 56 to 480 times too small. The new rule takes the cell of the two smallest steps near the centroid for every point. Uniform, hexagonal and masked meshes are now right.
+- Evidence of the second check: v02_q_area.py, d = 90 A, a = 4 A, reference = my own real-space dipole sum, dq area omitted. Package/own: uniform .9993, rectangular .9997, hexagonal disc .9990, Gauss-Legendre 24x24 1.037, coarse+refined .945, log-spaced tensor mesh 32x32 .0179, polar 24x32 .0021. No warning in any case. v0.13.0: hexagonal disc 98.5, Gauss-Legendre .544, refined 219, log 1.31, polar 265.
+- Impact: Affects direct calls of nv_stray_field_t1_rate or the singlet-triplet function with non-uniform q points and no dq_area_inv_angstrom2. The remedy (passing the area) exists, but the function gives no warning.
+- Suggested repair: Verify that all points are integer combinations of the inferred basis and fill the window; otherwise raise and ask for dq_area_inv_angstrom2 (or per-point weights).
+
+### W33-3: Bridge default site area is 31-50 % wrong for kagome and honeycomb; folded or tilted triangular meshes 14-16 % too large
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/resonance.py:~2755-2790 (evaluate_defect_relaxometry_and_nmr_bridge, default site area and reciprocal basis)
+- Description: The default area per site is (2 pi)^2 divided by the area covered by the q mesh. The default meshes of the honeycomb and kagome models cover an extended zone, not one site density, so the sheet density is wrong. When no triangular basis is recognised (mesh folded into the hexagonal zone, tilted torus) the code uses square reciprocal vectors for the image sum. No warning is given.
+- Evidence of the first check: nv06_kagome_honeycomb2.py, own dipole sum as reference, default q mesh: honeycomb 1.460 (periodic), 1.498 (open); kagome 1.314 (open). With the true site_area_angstrom2: 0.973, 0.999 and 0.986. nv01_bridge_lattices.py: triangular parallelogram 0.9997, but the same points folded into the hexagonal zone 1.1593 and tilted N = 133 torus 1.1426. Square and rectangular lattices 0.9989-0.9998.
+- Claim after the second check: As stated: +50 % for honeycomb and +33 % for kagome from the default site area. The 12-14 % for tilted cells is a mesh error that the true site area does not remove.
+- Evidence of the second check: v03_site_area.py, package default q meshes with S(q) = 1, own dipole sum. Honeycomb 9x9: 1.5009 / 1.4985 at two standoffs, 1.0006 with the true site area. Kagome: 1.3331 / 1.3165, .9998 with the true area. Triangular 12x10: .9999. Shastry-Sutherland 1.005. Tilted cells bernu_21 / bernu_12: 1.12 / 1.14, also with the true area. Analytic reason: the default mesh covers 3 zones for 2 sites (3/2, honeycomb) and 4 zones for 3 sites (4/3, kagome). No warning.
+- Impact: Every honeycomb or kagome model passed to the bridge without site_area_angstrom2 gets a rate 1.33 to 1.5 times too high. v0.13.0 was also wrong (0.29 to 1.38).
+- Suggested repair: Take the area per site from the lattice of the spin model (cell area / sites per cell), and the reciprocal vectors from the same lattice; require them when the model is not known.
+
+### W33-4: Mean-field engine matched to the KMC is wrong by up to 19x with f7_excited_models and ignores the user's pair decay rates
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/excitation_kmc.py:1684-1702 (build_matched_mean_field_f9_engine); src/equipoise/open_system.py:2068-2095
+- Description: The engine now takes f7_excited_models from the spec, but the Jamison-Imbusch builder expands the pair with its full excited partition function: not normalised to the lowest level and without the ground-pair one. The KMC uses Z_exc/Z_gnd normalised at T = 0. In addition A_rad_N1_per_s and A_rad_N2_per_s are skipped when a manifold is present, so 770 and 900 /s are always used.
+- Evidence of the first check: op01_04_matched_engine.py, zero strain, N2/R at 40, 77, 150, 300 K. Excited hooks: own and package master equation 0.8985 0.2985 0.1730 0.1341; engine 4.3402 1.8360 1.4389 1.4210. N1/R at 300 K: 0.0914, engine 1.7152. Without hooks the engine gives 0.879 0.226 0.108 0.073 (master equation 1.868 0.448 0.179 0.103), so the hook moves it the wrong way. A_rad_N2 = 1800: master equation 1.7893 0.5885 0.3342 0.2554; engine unchanged 4.3402 1.8360 1.4389 1.4210. v0.13.0 ignored the hook but honoured the rate (0.879 to 1.757).
+- Claim after the second check: As stated. In my cases the error reaches 25 times, and 29 times with changed radiative rates.
+- Evidence of the second check: v04_matched_engine.py, fast exchange, own analytic equilibrium, T = 15, 50, 120, 250 K. The package master equation equals the analytic result, with and without f7_excited_models. build_matched_mean_field_f9_engine is right without hooks (1.000). With hooks engine/analytic is 7.6, 11.0, 13.4, 14.6 for N2/R and 4.6, 12.2, 20.1, 25.3 for N1/R. With A_N1 = 1540 and A_N2 = 450 the engine output does not change, so N2/R is up to 29 times too high. v0.13.0 gave .28 to .72 and used the A_rad values.
+- Impact: The function exists to give a mean-field reference that matches the KMC. With f7_excited_models the comparison is wrong by an order of magnitude and no message is given. The KMC and master equation are not affected.
+- Suggested repair: Divide the pair manifold by g0 and by Z_gnd(T)/g0_gnd in build_jamison_imbusch_ruby_spec, and pass A_rad_N1/N2 into it.
+
+### W33-5: Default pi pulse is now wrong for S = 1 without zero-field splitting
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/pulsed_odmr.py:355-368 (run_pulsed_protocol, _auto_transition_factor)
+- Description: The automatic factor depends only on S: sqrt(2) for S = 1 and sqrt(S(S+1)) for S > 1. Sqrt(2) holds only when one of the two transitions is driven. With D = 0, or D smaller than the Rabi frequency, all levels are resonant and a pi pulse has factor 1. For S = 3/2 the factor should be sqrt(3) or 2, not 1.936. defaults['pi_us'] in the returned protocol still shows the factor-1 value (0.1 us) while 0.0707 us is used, and a user's change of this entry is overwritten.
+- Evidence of the first check: op29_pi_pulse.py: S = 1, D = 0, start +1, default pi pulse: populations [0.039 0.317 0.645]; with transition_factor=1.0 [0 0 1]; v0.13.0 default [0 0 1]. S = 3/2, D = 300 MHz, +3/2 to +1/2: [0.027 0.973 0 0] with the default, [0 1 0 0] with sqrt(3). NV with D: 1.000, correct.
+- Claim after the second check: As stated for D = 0. The statement that NV and V_B- work is true only for a finite axial field: at B = 0, which is the default field, both presets also get a wrong pi pulse (see W33-M3).
+- Evidence of the second check: v05_pi_pulse.py, Rabi 8 MHz, populations after the default pi pulse. S=1, D=0, 2500 MHz Larmor: .039/.317/.645 instead of 0/0/1 (exact with transition_factor=1). S=3/2, D=0: .107/.355/.393/.145. S=2, D=0: .17/.379/.317/.118/.016. v0.13.0 defaults were exact for D=0. m05_coil_m2.py: a coil at 45 degrees gives NV contrast .390 instead of .477.
+- Impact: build_isolated_spin_cycle with S >= 1 and default D = 0 no longer gets a pi pulse from the protocol builders. Explicit pi_us or transition_factor avoids it.
+- Suggested repair: Compute the factor from the drive matrix element of the addressed transition (2|<a|S_x|b>|), or 1 when the levels are equidistant within the Rabi frequency. Write the value used into the returned defaults.
+
+### W33-6: 17O spin-ice NMR became 4-10 times slower and can need several GB in a field
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/spin_ice.py:~1693-1760 (automatic frequency grid and line summation)
+- Description: The grid step now follows the line width (correct), but the range still extends to the largest level difference, the forbidden line at five times the Larmor frequency. All lines are added on the full grid at once. Time and memory grow with field/width, and nothing warns before a very large allocation.
+- Evidence of the first check: nv15_default_time.py, default options, two temperatures: 2 T 30.1 s and 0.47 GB (v0.13.0: 7.1 s, 0.14 GB, integral already 0.997); 8 T 60.3 s and 0.91 GB (6.2 s, 0.14 GB). nv15_time.py, one temperature, 160 measurements: 14 T 48.5 s, 1.43 GB, 10629 points. 14 T with fwhm 0.1 MHz: not finished after 98 s, 4.8 GB resident, stopped.
+- Claim after the second check: As stated: 4.5 times slower and 5 times more memory at 6 T. The several-GB figure applies to 14 T with a narrow line; the point count grows linearly with field / line width.
+- Evidence of the second check: v06_spinice_time.py, Ho2Ti2O7, 6 T along [110], one temperature, default options: 23.7 s, 0.74 GB and 4695 frequency points in v0.16.0; 5.3 s, 0.15 GB and 361 points in v0.13.0.
+- Impact: The finer grid is needed for a correct spectrum. The cost is the full site x frequency array; evaluating it in chunks would remove the memory problem.
+- Suggested repair: Limit the range to lines with non-negligible weight, bin the lines into a histogram on the grid and convolve once with the line shape (FFT).
+
+### W33-7: Zero-phonon fraction differs between rate engine and KMC with default settings since the 1 : 1.8 line strengths
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/ruby_pair.py:~928-960 (to_rate_engine_excited_manifold) against 872-908 (excited_zpl_branching_callable)
+- Description: The Tanabe-Moriya-Sugano strengths are now 5/3 and 3 for S* = 1 and 2. The callable used by the KMC weights the levels with them. The export to the rate engine still gives each excited level the same radiative rate and ignores dipole_weight_sym/antisym. Before the change the two agreed for default weights.
+- Evidence of the first check: op12_13_23_24_misc.py, 4nn, window 2 cm^-1, 77 K, default weights: fraction from the export 0.3687, from the callable 0.2998. With dipole_weight_sym = 0 at 20 K: 0.887 against 0.950.
+- Claim after the second check: As stated. The callable follows the new 1:1.8 strengths; to_rate_engine_excited_manifold still uses one strength for all levels.
+- Evidence of the second check: v07_zpl.py, own Boltzmann average of the package level weights, window 2 cm^-1. 4nn: KMC callable = own average (.2998 at 77 K, .1420 at 200 K), rate-engine export .3687 and .1884, i.e. 23 to 33 % higher. 3nn: 3.5 % different at 77 K (.1446 / .1396) and 10 % at 200 K (.1033 / .0933). In v0.13.0 both paths were identical.
+- Impact: The same pair preset gives a different N2 zero-phonon fraction in the KMC and in the rate engine: up to 1/3 at 200 K for N2, a few percent for N1.
+- Suggested repair: Scale A_rad of each exported level with its share of delta_s0_weight_matrix (normalised so that the thermal mean at low T is A_rad).
+
+### W33-8: NQR recovery law still jumps at a Zeeman splitting of 0.1 kHz
+
+- Status: **partly confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/resonance.py:1673, 1732-1740 (degeneracy_tol_MHz = 1e-4 in spin_lattice_relaxation_modes)
+- Description: Kramers partners are treated as one saturated group only when they are closer than 1e-4 MHz. Above that, only one pair of levels is saturated and detected. Real NQR lines are kHz to MHz wide, so in a field of 10 uT to some mT the pulse saturates the whole doublet. The mode weights therefore change by a finite amount at about 10 uT. The docstring does not mention the tolerance, and NMRProbe.relaxation_modes has no argument for it.
+- Evidence of the first check: nv08_19_20.py, recovery (1-M/M0) at t = 0.05, 0.2, 0.6 T1, own Redfield matrix with the whole line saturated. I = 3/2, eta 0.4, field perpendicular to V_zz: 0 to 2 uT [0.8607 0.5488 0.1653] in both; 20 uT [0.8368 0.4952 0.1298]; 100 uT and 1 mT [0.8073 0.4368 0.1006], own unchanged. I = 5/2, eta 0.2: [0.6443 0.1906 0.0217] to [0.5982 0.1418 0.0112].
+- Claim after the second check: The mode weights change discontinuously when the Zeeman splitting passes degeneracy_tol_MHz (default 0.1 kHz, far below an NQR line width). Only modes requested in a finite field are concerned. The remedy exists on the system object, but NMRProbe.relaxation_modes does not expose it.
+- Evidence of the second check: v08_nqr_modes.py. The jump exists: package = own up to 3 uT, then from 20 uT the recovery at three times changes for 35Cl from .741/.407/.091 to .724/.394/.105, and for 139La (eta .3) from .274 to .192. My whole-line calculation does not change. But fit_nmr_t1_recovery uses zero-field modes, so default T1 fits are not affected. LocalSpinResonanceSystem.spin_lattice_relaxation_modes accepts degeneracy_tol_MHz; with 0.02 it gives the right curve.
+- Impact: Small: a 2 to 30 % change of the predicted recovery at given times for a user who computes modes in a weak internal field, plus the T1 summary in downfolding.py:2414.
+- Suggested repair: Replace the tolerance by a line-width or bandwidth argument (default some 10 kHz), group all transitions inside it, and document it.
+
+### W33-9: Error of the log-normal width in fit_nmr_t1_recovery is always 0.05
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/resonance.py:~4620-4634 (lognormal_sigma_err_asym)
+- Description: The asymmetric error of the distribution width comes from a scan limited to +-sigma_max/24 = 0.05 around the best point. When chi2 does not rise by one inside this window the window edge is returned as the error. The full covariance that is now used for the rate is not used for the width.
+- Evidence of the first check: nv07_t1_fits.py: quoted error 0.050 for every case; own covariance 0.128 (I = 5/2 central), 0.320 (63Cu NQR) and 0.178 (I = 9/2). |sigma - true| > 3 quoted errors in 25, 60 and 50 % of the synthetic data sets. The rate errors of the same fits are right (pull std 1.02-1.10).
+- Claim after the second check: As stated. The value is a constant, not an estimate. It was already so in v0.13.0.
+- Evidence of the second check: v09_t1_t2_fits.py t1, simulated recoveries with known noise. The quoted width error is .0500 in every fit. My own covariance gives .267 (I=7/2, width .4, noise .03): true width more than 3 quoted errors away in 68 % of the fits. For I=3/2, width .8: .103, 20 %. The rate errors are right (pull standard deviation 1.07 and 1.05).
+- Impact: The width error of a log-normal T1 fit is not usable; the rate and its error are.
+- Suggested repair: Take the error from the joint covariance, or extend the profile until chi2 rises by one and report a bound when it does not.
+
+### W33-10: canonicalize_efg returns the unrotated axis although the Hamiltonian now uses the rotated tensor
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/resonance.py:~3194-3215 (NMRProbe.canonicalize_efg)
+- Description: efg_rotation is now applied to nu_Q_tensor_MHz when the Hamiltonian is built. canonicalize_efg still diagonalises the tensor as entered, so the principal axes it returns do not belong to the system that is simulated. The plateau simulation uses the same function.
+- Evidence of the first check: nv09_22_inputs.py: tensor plus rotation: the Hamiltonian equals the scalar input plus rotation (transitions equal), principal axis [0.72, -0.27, 0.64]. canonicalize_efg() of the same probe returns V_zz axis [0, 0, 1].
+- Claim after the second check: As stated. The magnitude and eta_Q returned are right; only the orientation is wrong, and only when both a tensor and a rotation are given.
+- Evidence of the second check: v10_efg_plateau.py, 23Na, own Euler rotation. NMRProbe with nu_Q_tensor_MHz plus efg_rotation now has the same line frequencies as scalar plus rotation (NV-22 fixed there). canonicalize_efg returns V_zz along (0,0,1); my axis and the other two constructions give (.821,.347,.454). self.nu_Q_tensor_MHz stores the unrotated tensor, while the Hamiltonian uses the rotated one.
+- Impact: Small: the reported EFG axis disagrees with the simulated lines. In v0.13.0 both ignored the rotation.
+- Suggested repair: Rotate the tensor before the canonicalisation, in one shared helper used by the Hamiltonian, K_ax, plateau and canonicalisation routes.
+
+### W33-11: build_isolated_spin_cycle does not give the requested T1 for S >= 1 and T2 for S = 3/2
+
+- Status: **partly confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/pulsed_odmr.py:211-236; src/equipoise/open_system.py:3177
+- Description: The fix sets the jump weight to 1/T1 for S = 1/2 and keeps 1/(3 T1) for every other spin. This is the relaxation of p(m_s=0) for S = 1. The magnetisation <S_z> of any S >= 1 then relaxes with 3 T1. For S = 3/2 no quantity decays with T1, and the dephasing rate 2/T2 - 1/T1 is also wrong. The docstring promises exact T1 and T2 and gives the formula only for S = 1/2.
+- Evidence of the first check: op05_t1_t2.py, asked T1 = 20 us: 1/rate of <S_z> = 19.98 (S = 1/2), 59.97 (S = 1), 59.97 (S = 3/2). op05_t2.py, S = 3/2, asked T2 = 30 us with T1 = 20 us: 20.0, 15.0, 20.0 us; asked 39: 23.6, 17.0, 23.6; asked 8: 7.06, 6.32, 7.06. S = 1/2 and S = 1 give the asked T2.
+- Claim after the second check: For S=1 the realised T1 is the documented NV convention (decay of p0, i.e. of <Sz^2>), so <Sz> decaying with 3 T1 is not a defect. For S >= 3/2 T2 is too short by 12 to 60 %. The docstring gives its formula only for S=1/2 and refuses nothing.
+- Evidence of the second check: v11_isolated.py, own observables. S=1/2: T1 and T2 exact. S=1, asked 50/20: <Sz^2> relaxes with 50.0, <Sz> with 150, both coherences with 20.0. S=3/2, asked 50/20: coherence times 17.65, 15.79, 17.65; asked 50/60: 42.9, 33.3, 42.9. S=2, asked 50/60: 33.3 and 23.1.
+- Impact: Small: a benchmark helper used with S >= 3/2 and t2_us gives a wrong coherence time. The convention for S >= 1 should be written down.
+- Suggested repair: Define T1 in the docstring for S >= 1 (rank-1 or rank-2), use the matching weight, and compute the dephasing rate from the actual coherence decay; or refuse S > 1.
+
+### W33-12: A network without R photons makes extract_effective_ji_rates_from_kmc fail
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/excitation_kmc.py:1300-1327 and 1757-1758
+- Description: The jackknife now returns nan as standard error when leaving out one network leaves no R photon, although the ratio itself is finite. The coarse-graining fit passes this through np.maximum and stops with a message about non-finite sigma. The KMC result has no warning. scan_concentration_universality returns nan for all collapse measures in the same situation, also without a message.
+- Evidence of the first check: op_kmc_interacting.py, 8x8x3 cell, 4 networks, 300 walkers, C6 = 6e11: N1/R at 10 K = 71.7, standard error nan; fit: 'ValueError: Inline dataset kmc_N1_R contains non-positive or non-finite sigma values.' Scan at C6 = 2e12: {'N1/R': nan, 'N2/R': nan, 'N2/N1': nan}, warnings [].
+- Claim after the second check: As stated. nan is a fair standard error when a jackknife sample has no R photon; what is missing is a message or masking of such points in the fit and in the concentration scan. It needs C6 about 1000 times the default 2e8.
+- Evidence of the second check: v12_nan_se.py, 9x9x3 cells, 5 networks of 400 walkers, C6 = 3e11 and 1e12, three seeds. In all six runs one or more temperatures have se = nan, and extract_effective_ji_rates_from_kmc raises ValueError ('Inline dataset kmc_N1_R contains non-positive or non-finite sigma values'). v0.13.0 completed some of these fits and refused others as rank deficient.
+- Impact: Only fast-transfer runs with few photons. The user gets an error that does not name the cause, not a wrong number.
+- Suggested repair: Drop such temperatures from the fit with a warning that names them, and state in the KMC result that more walkers are needed.
+
+### W33-13: New field entry of SingleIonSpec is lost by to_dict and by every method that takes a field
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/single_ion.py:1813-1814, 1860-1870 (to_dict), 2395, 2442, 2598-2615
+- Description: b_field_T and b_field_c3_spherical enter only the levels computed in solve_single_ion. to_dict does not write them. magnetization_vs_field, and thermodynamics_vs_T with a non-zero field argument, start again from the Hamiltonian without the spec field. When both entries are given, the spherical one wins in silence.
+- Evidence of the first check: op_single_ion_field.py: levels with the field agree with own diagonalisation to 4e-11 meV; to_dict keeps the field: False. op12_13_23_24_misc.py, d1 ion, spec field 9 T, C(1 K): 1.449 J/mol K with the default field argument, 2.3e-20 with an extra 1e-9 T, 1.4e-23 after a to_dict round trip.
+- Claim after the second check: to_dict loses the field, and an explicit non-zero field argument replaces the spec field instead of adding to it. magnetization_vs_field using its own field argument is a defensible convention, but it is not documented.
+- Evidence of the second check: v13_single_ion.py, d9 ion, field (2,1,4) T in the spec, own diagonalisation: C(2.5 K) = 5.374 in the field, 2.286 without. thermodynamics_vs_T with default arguments gives 5.374. With b_field_T=(0,0,1e-9) it gives 2.286. After solve_single_ion(result.spec.to_dict()) it gives 2.286. to_dict has neither field key. v0.13.0 ignored the spec field on every path.
+- Impact: A saved or re-sent spec (JSON, analyze()['spec']) silently describes a zero-field ion.
+- Suggested repair: Write both entries in to_dict, add the spec field to the field argument (or refuse the combination), and refuse both entries together.
+
+### W33-14: CHANGELOG 0.14.0 claims for WP33/WP34 that the code does not honour
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: CHANGELOG.md:38-57
+- Description: The entry says that all audit findings of WP27-WP35 are remediated and lists 'exact block-expm readout photons', 'continuous B to 0 coil averaging' and multi-parameter T1/T2 covariance. The public pulsed protocols still use the 16-step trapezoid. The coil average still halves the contrast at 1 nT for a perpendicular field. The stretched T2 fit still returns error 0. SR-15, SR-18, SR-20, OS-21, M5 and M6 have no change at all.
+- Evidence of the first check: op09_readout.py: contrast 0.0367 (default) against 0.0515 (converged), digit for digit equal to v0.13.0. op23_coil.py: 0.33719 at 0.5 nT, 0.16859 at 2 nT along x. nv04_t2_t1_fits.py: error exactly 0 in 77 of 80 stretched fits at noise 0.005. git diff 4fdcdbd..549aaba shows no change in the tests named in SR-15 and no test for any NV item in tests/test_stage8_audit_regressions.py.
+- Claim after the second check: As stated. CHANGELOG.md:53-54 lists NV-1 to NV-25 and OP-1 to OP-30 as fixed; several items are fixed only on part of the paths or not at all.
+- Evidence of the second check: v14_readout_coil.py: 'exact block-expm readout photons' is not what the pulsed protocols use (compile_pulse_elements passes readout_substeps=16, pulsed_odmr.py:187): contrast .1229 instead of .1062 at laser 20/us, window 2 us. 'Continuous B->0 coil averaging': NV contrast .3343 at 0.9 nT and .1672 at 1.1 nT perpendicular. 'T1/T2 covariance': W33-9 and the stretched T2 error. The Pearl factor (SR-18) is unchanged against v0.13.0. tests/test_stage8_audit_regressions.py has no WP33 test.
+- Impact: Readers take open items for closed ones.
+- Suggested repair: Fix the items or list them as open in the CHANGELOG.
+
+### W33-M1: Bridge multiplies the sensor rate by up to N_z^2 when the q mesh has a q_z axis (default for bilayers and 3D families)
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/resonance.py:2737-2764 (a_site, dq_bz_A2), 1883-1936 (_infer_2d_q_cell_area)
+- Description: The bridge keeps only (q_x, q_y) of a 3-component mesh. Points that differ only in q_z then repeat the same in-plane point. The new code takes the q-cell area from the distinct in-plane points but still sums over all points, and it derives the site area from n_q0 x cell area. Both errors multiply the rate by N_z. nv_stray_field_t1_rate without dq_area_inv_angstrom2 has the first error only (factor N_z). The package's own default meshes have a q_z axis for custom 3D spin lattices and hyperhoneycomb (4 values) and for bilayer t-J (2 values). No warning names the problem.
+- Evidence: m07_bilayer_end_to_end.py: custom_spin_lattice 2x2x2 through run_finite_t_spin_dynamics with the default mesh, 15 K, d = 8 A. Bridge 1.2382e7 /s, own kernel sum 7.7391e5 /s, ratio 16.000. One layer: ratio 1.000. v0.13.0: 1.000 for both. m08_repeated_q.py, uncorrelated spins, 16x16 in-plane mesh: 1, 2, 4 q_z values give bridge/own dipole sum .994, 1.975, 15.90 (v0.13.0 .994 for all) with no warning. m06: 12x12x2 gives 3.75, 12x12x12 gives 141. nv_stray_field_t1_rate with the area omitted: 1, 2, 4 times the v0.13.0 value.
+- Impact: Every bilayer or 3D model with 3-component q vectors passed to evaluate_defect_relaxometry_and_nmr_bridge gets a T1 rate 2 to 16 times too high (default meshes), and the T1 curve and ODMR contrast follow it. The regression came with v0.14.0.
+- Suggested repair: Merge points with equal (q_x, q_y) and average S over them before the basis is inferred, or divide by the multiplicity. Add a test with a bilayer mesh against the single-sheet law.
+
+### W33-M2: Bridge takes the site area from the extent of the q mesh, so a mesh refined around q = 0 gives rates 6 to 100 times too small
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/resonance.py:2741-2764
+- Description: When site_area_angstrom2 is omitted, the bridge sets a_site = 4 pi^2 / (area covered by the mesh). For a mesh that covers only a window around q = 0 this is the zone area divided by the window area times too large, and the rate is too small by the same factor, although lattice_constant_angstrom is given. A finer mesh near q = 0 is the natural answer to the new warning that the mesh is too coarse, so the warning leads users into this case. The docstring does not mention the site area. W33-3 has the same root.
+- Evidence: m10_window_mesh.py, uncorrelated spins, a = 4 A, 28x28 midpoint mesh, own real-space dipole sum. d = 40 A, |q| < .4 pi/a: bridge/own .161 (window/zone .16). d = 100 A, |q| < .2 pi/a: .0406. d = 100 A, |q| < .1 pi/a: .0100. With site_area_angstrom2 = 16: 1.007, 1.016, 1.001. No warning. v0.13.0 was wrong in the other direction (6.3, 25, 100 times too large), also with the site area given. m09_inclusive_mesh.py: a mesh linspace(-pi, pi, N) with both zone edges gives +7 to +11 %.
+- Impact: Affects any user who computes S(q, omega) on a small-q mesh for standoffs above a few nm, which is the normal NV range.
+- Suggested repair: Use lattice_constant_angstrom (or the lattice of the model) for the default site area. Refuse or warn if the mesh area is not a whole number of zones and no site area is given.
+
+### W33-M3: Default pi pulse is wrong for the shipped NV and V_B- presets at zero field, the default field of the pulsed protocols
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/pulsed_odmr.py:355-368, 300-306
+- Description: The new automatic factor is sqrt(2) for every S = 1 defect. At B = 0 a linear drive couples m_s = 0 to one combination of +1 and -1, and the factor is 2. The same holds for V_B- while the Zeeman shift is small against E. run_pulsed_protocol uses B = 0 when no field is given. The factor also ignores the coil direction. The auditor reports that NV and V_B- work; that is true only with an axial field that separates the two lines.
+- Evidence: v05b_pi_pulse_zero_field.py, Rabi 5 MHz, population left in m_s = 0 after the default pi pulse, with my own lab-frame integration in brackets. NV at 0 / .2 / .5 / 1 mT: .346 (.366), .080 (.063), .016 (.004), .012 (.001). V_B- (D = 3470, E = 50 MHz) at 0 / .5 / 1 / 3 mT: .367 (.366), .348 (.347), .306 (.298), .186 (.124). With transition_factor = 2 at B = 0: .000 and .001. Full NV pulsed ODMR protocol without b_ext_T: contrast .3346 by default, .4866 with factor 2 (v0.13.0 .0712). Hahn echo at B = 0 and T -> 0: p0 = .726 instead of .955.
+- Impact: A user who runs the pulsed ODMR or echo builder on a preset without a field gets about 30 % too little contrast, and for V_B- also at fields up to a few mT.
+- Suggested repair: Compute the factor from the driven transition: 2 |<e|n.S|g>| for the eigenstates at the given field, coil and frequency, summed over lines closer than the Rabi frequency.
+
+### W33-M4: Plateau NMR spectrum is now wrong for fixed-frame quadrupole parameters with eta > 1
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/resonance.py:3281-3288 (NMRProbe.simulate_plateau_spectrum)
+- Description: The probe documents fixed-frame (nu_Q_MHz, eta) in which eta may exceed 1. The fix for SR-9 replaces them by the canonical values because nu_Q_tensor_MHz is now always set. It drops the change of axis that belongs to them, so the largest principal value is applied along the field axis instead of the fixed z axis. v0.13.0 passed the given values and was right.
+- Evidence: v10_efg_plateau.py, 23Na, nu_Q = .3 MHz, eta = 2, 9 T along z, zero hyperfine field. The probe's own lines: 101.060, 101.361, 101.660 MHz. Plateau spectrum in v0.16.0: 100.910, 101.360, 101.810. In v0.13.0: 101.060, 101.361, 101.660. The satellite splitting is 1.5 times too large (.45 instead of .30 MHz). eta = -.4 is still right, because only x and y are exchanged.
+- Impact: Only for scans or fits that use the fixed-frame parametrisation with eta > 1. The satellite positions are then wrong and no message is given.
+- Suggested repair: Pass the full 3x3 quadrupole tensor to the plateau function. This also closes the open part of SR-9.
+
+### W33-M5: fit_nmr_t1_recovery refuses 'nqr_4nuQ', the highest NQR line of spin 9/2 nuclei
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/resonance.py:4548 (valid_rtypes)
+- Description: The new list of allowed resonance types ends at nqr_3nuq. Spin 9/2 nuclei (93Nb, 115In, 209Bi) have four NQR lines. The option nqr_4nuQ worked in v0.13.0 and now raises ValueError. The message lists only the other names and does not say that 'nqr' selects the same highest line.
+- Evidence: v09b_t2_flat.py: for 93Nb, 209Bi and 115In v0.16.0 raises ValueError ('expected one of nmr_central, nmr, nqr, nqr_1nuq, nqr_2nuq, nqr_3nuq'). v0.13.0 returned the modes (rate multiplier, weight) = (3, .121), (10, .559), (21, .297), (36, .022). resonance_type='nqr' gives these modes in v0.16.0.
+- Impact: Scripts for spin 9/2 NQR stop with an error. The workaround is 'nqr'.
+- Suggested repair: Accept nqr_<n>nuq for n up to I - 1/2 and refuse larger n for the given spin.
+
+### W33-M6: fit_nmr_t2_decay reports T2 = inf with error 0 when the decay is not resolved
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/resonance.py:4756, 4819-4820
+- Description: The new Gauss-Newton step limits the rate to at least 1e-15. If noise makes the fitted rate zero or negative, the function returns single_exp_T2 = inf and sets single_exp_T2_err to 0.0, which reads as an exact result. An infinite T2 needs an infinite or nan error, or a lower bound. v0.13.0 could not return inf because its grid was limited.
+- Evidence: v09b_t2_flat.py: true T2 = 1 ms, window 40 us, 10 points, noise 2 %: 7 of 200 traces give T2 = inf with error 0.0. With noise .3 it happens in 3 of 150 traces. v0.13.0: none.
+- Impact: Rare, and only for traces much shorter than T2. A weighted mean that uses these errors would give the point infinite weight.
+- Suggested repair: Return inf or nan as the T2 error in this branch, keep the rate and its error, and set a flag that T2 is only bounded from below.
+
+### W33-M7: Coarse-mesh warning of the bridge does not see a coarse direction of an elongated cluster
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/resonance.py:2781-2784
+- Description: The warning added for SR-1 tests sqrt(dq area) x d > 1.2. For cylinders and ladders with L1 much larger than L2 the geometric mean is small although the step along the short direction is far too large, so wrong rates are returned without the warning. For chains and square clusters the test works.
+- Evidence: m04_anisotropic_mesh.py, uncorrelated spins, a = 4 A, own dipole sum, no warning in these cases. 16x4, d = 6 A: .887. 100x6, d = 10 A: .874. 48x2, d = 7 A: 1.178. 100x4, d = 15 A: 1.256. 200x3, d = 18 A: 2.00. 256x2, d = 16 A: 2.67. The step along the short side times d is 2.4 to 12.6 there, while the package measure stays below 1.2.
+- Impact: Small for typical 16x4 cylinders (11 % low). A factor 2 needs very long and narrow clusters or fine user meshes in one direction.
+- Suggested repair: Test the larger of the two reduced basis steps |v1|, |v2| instead of the square root of the cell area.
+
+### Found correct and not checked: relax-open-kmc
+
+- Found correct: All ratios are package / own reference. - Stray field: d^-4 sheet and bridge rates on square, rectangular, triangular lattices and chains against own real-space dipole sums (0.997-1.000 for fine meshes); LSWT ferromagnetic layer and bilayer against own q integral (0.999-1.01 up to 40 nm for a = 5 A); factor 3 between Gamma and 1/T1 from the decay of p0; coherent two-layer sum in the gradient kernel (1.0000000000000002). - NMR/NQR: Redfield modes for I = 3/2, 5/2, 7/2 at 0-2 uT against own matrix (4 digits); T1 rate errors (pull std 1.02-1.10) and single-exponential T2 errors (1.11-1.18) on synthetic data; powder average with field distribution (1e-9). - 17O spin ice: J_nn override in a field, coil selection sin^2 for both sites, 48f frequencies and weights against own 6x6 diagonalisation with random frames (1e-15), spectral integrals 1.000 at 0-8 T. - Rate engine: pulse response and linear transients against extended-precision exponentials (1e-13 to 5e-13) at 0.8-150 K; degeneracy ratio, rate_per_s, zero pump. - Lindblad: S = 1/2 T1 and T2, S = 1 T2; elimination with excited-state relaxation at 4 and 300 K (5 digits, one tilted-field case 0.0394 against 0.0424); exact readout with 49 and 441 states against own Simpson integral; default pi, Hahn, XY8 pulses for NV with D. - KMC: steady state with excited hooks and acceptor gate against own master equation at 10-300 K (all printed digits); pulsed solution at 1.5-6 K (4e-14); interacting KMC with zero-phonon window; normalisation at a temperature outside the grid; JSON round trip. The cross-check fails for rates x1.3, x30, zero, uphill factor and one-way gate. - Ruby pairs: ground and excited levels against own 16x16 and 32x32 matrices (1e-11); time reversal; line strengths 5/3 and 3 from own Clebsch-Gordan coefficients; 2nn ground levels; 4nn levels and partition function against Table I; thermodynamics against own finite differences. - Single-ion levels in a field against own diagonalisation (4e-11 meV). - The five unit-test modules run for this area pass (test_p1_fit_pair_and_pulsed_odmr, test_p1_p2_lattice_kmc_cce_and_screening, test_stage8_audit_regressions, test_fixed_efg_and_nqr_workflow, test_spin_ice_cmc). The pure-Python copy gives the same smoke values; these modules have no C++ route.
+- Not checked: - NV-18, NV-21 and NV-23 were judged from the code and a short run, not with a full independent simulation. - Kisliuk et al. (1969) was not read again; the Table I and III values are those quoted in the audit appendix. 1nn constants were not compared with a paper. - The hBN and NV optical rates against the cited papers; ENDOR; ESR intensities; the RWA against a Floquet solution. - NMRProbe.from_efg with an axial Knight shift was not run again (code unchanged). - extract_effective_ji_rates_from_kmc as a method was not validated beyond the failure in W33-12. - 17O spectra at 14 T with a 0.1 MHz line were stopped because of memory; the integral there is not confirmed. - The error of the normalisation point in the KMC (a separate Monte Carlo run) is not propagated by the package; its size was not studied. - Coverage of the jackknife error with 8 networks (0.63 / 0.88 in the audit) was not repeated; the formula is unchanged. - The Japanese README, the published pages and the verification map were not checked beyond the excitation_kmc row.
+
+### W35-1: Fit refuses parameters whose best value is zero or very small
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/fitting.py:1064 (_audit_jacobian_identifiability)
+- Description: The identifiability audit scales each Jacobian column by |x| for any |x| > 1e-30 (v0.13 used 1e-4 as the limit). A well-determined parameter that is close to zero then looks inactive, and the whole fit is refused with advice to fix it. v0.13 returned the right answer.
+- Evidence of the first check: y=2x with a free offset a. v0.16: 'FitRefusalError Refusing rank-deficient fit at converged point: Jacobian rank 1 < n_free=2. Suggested parameter(s) to fix: ['a']'. Same with noise 1e-8, and with noise 1e-7 and sigma given (exact a=3.0e-08+-3.9e-08, b=2). v0.13 (no-sigma cases): a=3.97e-12, b=2. With noise 1e-3 the fit is exact. The same scaling lists K_yz, K_xz and two nu_Q terms as unidentifiable for a noise-free three-axis rotation with zero off-diagonals.
+- Claim after the second check: The refusal is real and caused by the |x| scaling. 'v0.13 fitted correctly' holds only for part of the cases: for the NMR rotation with sigma given, v0.13 returned the start values (A=0.01, B=0.005, converged True) in MHz and also refused in Hz. Ordinary noisy data (relative noise 1e-5 or more) are fitted exactly by v0.16.
+- Evidence of the second check: v01_fit_near_zero.py. Noise-free chi=C/T+chi0 with chi0=0: v0.16 raises FitRefusalError 'Suggested parameter(s) to fix: chi0'; v0.13 returns C=0.375. y=2x with a free offset: refused in 5, 48 and 60 of 60 runs at noise 1e-6, 1e-7 and 1e-8 of full scale, 0 of 60 at 1e-5 and above. NMR rotation, f0=144.2 MHz, amplitude B zero by symmetry, 10 Hz accuracy: v0.16 refuses 'B' in MHz and in Hz, while an exact fit gives B=-0.8+-2.4 Hz.
+- Impact: Hits synthetic noise-free tests and high-precision frequency data with a symmetry-forbidden term. The refusal is loud, but it advises fixing a parameter that is well determined.
+- Suggested repair: Scale each column by its own norm or by the parameter's error bar, not by |x|. Judge activity by the change of the residual over a natural step (init, bounds or standard error).
+
+### W35-2: keep={'label':'2E'} on a rotated corundum pair puts the ground multiplet on site 2
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/downfolding.py:1418-1421
+- Description: The new corundum rotation solves site 2 again and selects its states by the number of states of site 1 when keep is a label, or when an already projected multiplet is passed (as the pipeline does). Site 2 then gets the lowest states instead of the excited multiplet. The docstring itself gives keep={'label': '2E'} as an example. No warning in the second-order route.
+- Evidence of the first check: d3 (10Dq 2230, trigonal -60, spin-orbit 25 meV), keep={'label':'2E'}. v0.16 shell 3: 'site 1 states (4, 5, 6, 7) site 2 states (0, 1, 2, 3) J 2.31269 meV []'; shell 4: J -0.27781. v0.13: both sites (4, 5, 6, 7), J -1.78869 and 1.27726. Shell 2 (no rotation) 1.96006 in both. d1 pair with a projected excited doublet, shell 3: levels 0, 0.277, 0.286, 0.479 against own ED 0, 0.737, 0.738, 0.883 meV; the window selector on the raw ion is right.
+- Claim after the second check: As stated: a regression. After the rotation, site 2 is reprojected by dimension only (downfolding.py:1364-1422), so any non-ground multiplet given by a label or as a ProjectedMultipletResult becomes the ground multiplet of site 2. An energy window applied to the raw ion still works.
+- Evidence of the second check: v06_corundum_pairs.py, own second-order code in one global frame. Cr3+ with keep={'label':'2E'}, corundum shell 3: levels selected on the two sites (4,5,6,7) and (0,1,2,3); J=2.6416; levels 0, 0.034, 16.8 ... 35.9 against own 0, 19.889, 34.798, 37.854, 52.272, 78.66. v0.13: J=-1.9515, 0, 19.915, 34.689 ... 78.631. Shell 4: J=-0.243, top level 30.81 against own 42.276 (v0.13 42.292). No warnings. Shell 2 (not rotated) and keep '4A2' are right.
+- Impact: This is the documented ruby 2E call. Shells 3 and 4 give a J of the wrong sign with no sign of trouble.
+- Suggested repair: Pass the original selection unchanged, or select site 2 by the same state indices as site 1.
+
+### W35-3: Rotation of site 2 is silently skipped for t2g shells, also in tilted perovskites
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/downfolding.py:1391-1393
+- Description: The rotation is applied only for 5-orbital shells, or if it does not mix t2g and eg. For 3-orbital ions it is skipped without a warning, so the two spin axes stay different. General CIFs now give site frames that differ by up to 80 degrees, because the axes are assigned to the nearest cell axis. A small octahedral tilt therefore gives a completely wrong exchange tensor.
+- Evidence of the first check: t2g5 (U 2000, J_H 300, spin-orbit 400 meV) from the CIF of a rotated perovskite, against own ED with the spin rotation. Tilt 0: 7.217, 7.512, 7.512 in both. Tilt 11 (M-O-M 158): 'rel. rot. 68.0 code levels [0. 2.473 2.982 2.997] own [0. 5.738 6.036 6.042] | J -0.355 ... DM [-0. 0. -2.961] | warnings []'. Tilt 5: 3.159 to 3.706 against 6.881 to 7.178. Corundum shell 3: 31.8 to 38.1 against 46.9 to 52.0.
+- Claim after the second check: As stated, but the fix itself contributes for tilted perovskites: the new assignment of local axes to the nearest cell axis gives the two sites frames that differ by 62-82 degrees, and the spin quantization axis is not rotated with them. In v0.13 the relative rotation was zero, and the result was wrong for another reason (35.6 meV). For Cr3+-like t2g3 with spin-orbit coupling 40 meV the error is only about 0.01 meV.
+- Evidence of the second check: v07_frames.py, own ED in one spin frame. t2g5 in Sr2IrO4 geometry: tilt 4 degrees (Ir-O-Ir 172): code 0, 9.51, 10.53, 10.54 meV, own 0, 19.66, 20.18, 20.18. Tilt 11.5 degrees (157): code 0, 6.99, 7.86, 7.87, own 0, 14.86, 15.33, 15.35. The code equals own ED when the spin rotation is left out. Tilt 0 is exact. Corundum shell 3 t2g5: 27.18, 30.81, 30.86 against 39.53, 41.72, 42.53. No warnings.
+- Impact: Strong-SOC t2g iridates and ruthenates from a CIF: exchange off by a factor of about 2, plus a spurious Dzyaloshinskii-Moriya term. This is the main use of this route.
+- Suggested repair: Rotate the spin part for t2g shells (hopping times the relative SU(2) matrix, which is exact inside the t2g model). Otherwise refuse and advise a 5-orbital shell. Choose site 2 axes closest to those of site 1.
+
+### W35-4: Elongated octahedra still get the corundum frame: cuprate J is 47 times too small
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/downfolding.py:3283-3284, cut-off 2.25 A at ~3305
+- Description: The remaining part of DF-9. The local frame is fitted only if exactly six ligands lie within 2.25 A. Otherwise the ideal corundum frame with [111] along c is returned, without a warning or flag. The pair function offers no way to change the cut-off.
+- Evidence of the first check: La2CuO4-like cell (Cu-O 1.89 A in plane, 2.40 A apical), Cu d9: 'CIF route: J 1.9494 warnings []'; 'same global hopping in the Cu-O frame: J 91.7251'; with the apical distance set to 2.24 A the CIF route gives 91.7251. The cosines between the axes and the bonds are 0.707, 0.707, 0.816. A KCuF3-like cell with one 2.26 A bond behaves the same.
+- Claim after the second check: As stated. The value is not introduced by the fix, which repairs the frame only when all anions lie within 2.25 A (downfolding.py:3303). A key 'anion_bond_cutoff_A' in the bond dictionary is silently ignored, so the bond specification offers no way out.
+- Evidence of the second check: v07_frames.py. Cuprate geometry, in-plane Cu-O 1.90 A: apical 2.00 or 2.24 A gives J=30.026 meV, equal to the same hopping entered in the Cu-O frame. Apical 2.26 or 2.42 A gives J=0.655 meV (46 times smaller); the frame axes then have cosines 0.707, 0.707 and 0.816 to the bonds. No warning. v0.13 gave 0.655 for all.
+- Impact: Jahn-Teller elongated Cu2+ and Mn3+ octahedra have apical distances of 2.2-2.5 A as a rule, so cuprates and manganites from a CIF get a wrong J silently.
+- Suggested repair: Fit axes from four, five or six nearest ligands (three mutually perpendicular directions). Refuse when that fails instead of using the corundum frame. Expose the cut-off.
+
+### W35-5: Prior with logarithmic residual and no sigma: result depends on the unit of y
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/fitting.py:1789-1817 with 1741
+- Description: The noise estimated from the preliminary fit is already in logarithmic units. It is stored as the data sigma, and the logarithmic residual divides it by y again. The balance between data and prior then depends on the unit of y. v0.13 ignored the noise, but gave the same value for every unit.
+- Evidence of the first check: y=3 exp(-0.8 x), log noise 0.012, prior k=0.9+-0.05; own MAP k=0.79875+-0.0021. v0.16: unit 1e-4 'k 0.9+-0.05 chi2r 3.1e-07'; unit 1 'k 0.80381+-0.0037 chi2r 2.36'; unit 1e4 'k 0.80329+-3.7e-07 chi2r 2.21e+08', all converged True. v0.13: 0.89236+-0.048 for all units.
+- Claim after the second check: As stated: the estimated scale is in data units, and the log residual then divides it by y (fitting.py about 1741 and 1789-1817). For large units a poor_goodness_of_fit warning does appear (chi2_red about 1e5); for small units only the note about the estimated noise scale. v0.13 was also wrong, but independent of the unit.
+- Evidence of the second check: v03_priors_loader.py. 1/T1=A T^n, log residual, no sigma, scatter 0.053, prior n=5.0+-0.1; own MAP n=4.6275+-0.0175. v0.16 for data units 1e-6, 1e-3, 1, 1e3, 1e6: n=5+-0.1, 5+-0.1, 5.0147+-0.08, 5.0416+-0.00014, 5.0416+-1.4e-07; all converged. v0.13: 4.9686+-0.096 for every unit. With a linear residual the result is unit-invariant and right.
+- Impact: A log-residual fit with a literature prior and no error bars is a normal use. The answer depends on the unit of y and can carry an error 1e5 times too small.
+- Suggested repair: For logarithmic residuals store sigma_hat * |y|, or apply the estimated noise after the log transform.
+
+### W35-6: Arrhenius fits with tau0 of about 1e-11 s or less: error of U is inf, error of tau0 is 5 times too small
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/fitting.py:1964 (act_col)
+- Description: The remaining part of DF-2. Active columns are chosen by comparing unscaled column norms with 1e-12 of the largest. A small tau0 has a huge column, so the well-measured activation energy is declared unmeasured and removed. The error of tau0 is then computed as if U were known. This also happens with log_scale.
+- Evidence of the first check: Seven temperatures, U=1100 K, 5% noise. tau0=1e-11: 'tau0 9.376e-12 rel.se 0.0102 U 1104.99 se inf', exact rel.se 0.0483, se 4.07, warning "['U'] are unconstrained by the data". tau0=1e-13: rel.se 0.0107 against 0.0507. tau0=1e-10 and 1e-9: exact.
+- Claim after the second check: As stated. The covariance step compares unscaled column norms (fitting.py:1964). It is the unrepaired part of DF-2; the wrong value changed from about 0 to infinity. log_scale does not avoid it. The best-fit values themselves are right when no bound is set.
+- Evidence of the second check: v02_small_params.py. Orbach fit, U=210 K, 4 % noise. tau0 of 3e-10 s and larger: errors exact. tau0=1e-11, 2e-12, 4e-13 s: error of U infinite with the warning "['U'] are unconstrained", relative error of tau0 0.0131, 0.0118, 0.0086 against exact 0.0457, 0.0414, 0.0301. The same with min 0, with log_scale, and with or without sigma. v0.13: error of U about 1e-16.
+- Impact: tau0 of 1e-11 s or less is normal for Orbach and thermally activated relaxation. The user is told that the barrier is undetermined although it is known to 1-2 %.
+- Suggested repair: Normalize every column by its own norm before any threshold, and decide rank on the correlation matrix.
+
+### W35-7: Lower bound 0 pins parameters smaller than 1e-12 at the start value, converged=True
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/fitting.py:~929-930 (at_lo, at_hi)
+- Description: The remaining part of DF-1. The active-bound test is x <= lo + 1e-12*max(1,|lo|). With lo=0, every parameter below 1e-12 counts as sitting on the bound and is frozen when the gradient points down. The fit returns the start value and reports convergence.
+- Evidence of the first check: tau0=1e-13, start 5e-13, min 0: 'tau0 5e-13 U 968.73 conv True it 4', exact 1.049e-13 and 1097.17. tau0=1e-14: 5e-14 and 967.86, exact 1.066e-14 and 1094.95. Without min, or with log_scale, the values are exact. With a linear residual and sigma it stays at 8e-13 (exact 3.07e-13), chi2_red 205, warned. An energy in joule with min 0 also stays at the start.
+- Claim after the second check: As stated: the at-bound test is an absolute 1e-12 (fitting.py about 929). It is a remainder of DF-1, not a new error: in v0.13 a bound of 0 returned the start values for every tau0. The size of the error depends on the start value.
+- Evidence of the second check: v02_small_params.py: tau0=4e-13 s with min 0, start 3 times too large: tau0 4.156e-13 and U 209.485, converged True; exact 3.917e-13 and 210.186 (reached without min or with log_scale). v13_lm_nm.py: 150 random linear problems with lower bound 0 against exact active-set solutions: 0 wrong for parameters of size 1e-9, 17 at 1e-11, 141 at 1e-13, all converged True.
+- Impact: 'min: 0' on an attempt time in seconds is a natural choice. The fit freezes at a point that looks reasonable and reports convergence.
+- Suggested repair: Test the bound relative to the parameter's scale (x_scale or current step), or treat only x == lo as active.
+
+### W35-8: Narrow-peak guard works only for the reported case; it also fails good averages and multiplies the cost
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/distribution_average.py:333-352 and _probe_points_1d ~242-272
+- Description: The guard runs only for one distribution, |mean| <= 1e-5 and probe values > 1e-8, all absolute limits. The probe reads 'sigma' but not 'sigma_rel', and 'mean' (default 1) but not 'median'. Missed lines are still certified in most other settings. Correct averages of small-valued outputs cost 401 extra calls, and a lognormal given by its median is probed around 1. The CHANGELOG claims that unresolved narrow features are flagged.
+- Evidence of the first check: Line width 0.005 of the spread, 200 random positions, certified and wrong: sigma_rel 161, background 1e-3 197, amplitude 1e-9 164; two distributions 71 of 100. With 'sigma' and zero background: 0. Smooth function: 20 evaluations in unit 1, 421 in unit 1e-6 (v0.13: 20). f=1e-7 (150/J)^3, lognormal with median 150: 'mean 1.1972173631218113e-07 exact 1.1972173631218102e-07 conv False', because J was evaluated from 0.449.
+- Claim after the second check: As stated. In addition, the absolute thresholds produce false negatives: a lognormal average in unit 3e-7 equals the exact mean 6.1633e-07 but is reported converged False (v0.13: True). Inside the package only cross_check calls this function.
+- Evidence of the second check: v04_average.py, analytic means, line width 0.004 of the spread, 150 random positions. Certified and more than 20 % wrong: 'sigma' with zero background 0; sigma_rel 133; background of 1 % 148; peak height 1e-9 138; two distributions 37 of 40. A line of 0.04 of the spread on a 1 % background: 76 of 150. Except for the first case, v0.13 gives the same counts. Smooth function in unit 1e-6 or 1e-9: 421 evaluations against 20 in unit 1.
+- Impact: Inhomogeneous broadening of sharp lines on a background, the main use of the function, is still certified at a wrong value.
+- Suggested repair: Remove the absolute limits. Compare the quadrature with a second independent grid over the real support, for each dimension, and read sigma_rel and median.
+
+### W35-9: Zero-field splitting label loses the sign of D and returns 4|D| for d5
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/fitting.py:~1194-1197
+- Description: For ions without a threefold axis the new fallback returns E[2]-E[0]. That is |2D| for S=3/2, so an easy axis is reported as positive while the trigonal route is signed. For d5 with D<0 it is 4|D|. It also returns numbers for Ni2+, V3+ and Co2+, where the label has no meaning; the audit asked for an exception.
+- Evidence of the first check: Cr3+ tetragonal 300: own 2D -0.07734 cm-1, label 0.07729; -300: -0.02631 against 0.02630; -500: -0.10948 against 0.10941. d5 tetragonal 300: own 2D -0.09608, label 0.18779; 150: -0.04341 against 0.08163. Ni2+ 1.198, V3+ 17.07, Co2+ 197 cm-1 returned.
+- Claim after the second check: As stated. The code comment describes the number as the splitting E_2-E_0 of the lowest quartet, which is |2D| for spin 3/2, but nothing in the output says that the sign is lost or that other spins need another formula.
+- Evidence of the second check: v05_zfs.py, own D tensor from the projected spin Hamiltonian, in cm-1. Cr3+ tetragonal 200: 2D=-0.04388, label +0.04388; tetragonal -200: -0.00144, label +0.00144; tetragonal 100 with eg -250: -0.27967, label +0.27967. Trigonal cases have the right sign. d5 tetragonal 200: 2D=-0.1603, label 0.29915; d5 400: -0.367, label 0.719. Ni2+ returns 0.279 instead of an error. v0.13 returned 0.0.
+- Impact: The sign of D decides between easy axis and easy plane and is compared with EPR data. Tetragonal Cr3+ sites and all d5 ions are affected.
+- Suggested repair: Get D and E from the projected spin Hamiltonian and return signed 2D (2 sqrt(D^2+3E^2) for rhombic). Raise an error for other spins or ground terms.
+
+### W35-10: NMR and ODMR stages use zero internal field when the moment was not computed
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/downfolding.py:2346-2352, 2392, 2526
+- Description: DF-5 was solved for spin-1 chains and MPS runs by returning None for the moment. The observe stage still turns None into a zero vector, so the hyperfine field is 0 and the line positions are wrong, with no warning. Exact diagonalization has the state and could give the moment.
+- Evidence of the first check: Spin-1 (d8) 4-site chain, ED, 20 T, hyperfine -8 T/mu_B: 'moment None, b_int [0.0, 0.0, 0.0], solver ed | warnings []'. Own ED: 0.8271 mu_B per site, so the internal field is about -6.6 T. The spin-1/2 chain with ED gives 1.1694 T correctly. With solver 'mps' the spin-1/2 chain also returns None although its results contain local_sz.
+- Claim after the second check: As stated. Not introduced by the fix: v0.13 reported moment 0 and the same unshifted line. The spin-1/2 ED route is right for all field directions (L=5 and 6, open and periodic).
+- Evidence of the second check: v10_pipeline.py. Spin-1 chain, L=4, 15 T along z, 61Ni hyperfine -8 T/muB: moment None, internal field [0,0,0], NMR line at the bare value, warnings empty. Own chain ED: 1.6713 muB per site, so the internal field is about -13.4 T and nearly cancels the applied field. Spin-1/2 chain with method mps: moment and gap None; own ED moment [0.2989,-0.3517,0.5048].
+- Impact: NMR of a spin-1 chain in a field, or any chain solved by MPS, gets a line shifted by many tesla of missing hyperfine field, without a warning.
+- Suggested repair: Compute total S for spin-1 ED and for MPS. Until then, refuse or warn when a hyperfine coupling is given and the moment is None.
+
+### W35-11: Pipeline still ignores misspelled keys in most stages; multilevel_cef ignores the field keys B_T and B_cryst_T
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/downfolding.py:2741-2800, 2854, 2047-2688, 3461; abinitio.py:1043
+- Description: Only the spin lattice stage and analytic octahedral bonds check their keys. The CHANGELOG says run_downfolding_pipeline refuses unknown keys. project, exchange, observe, corundum and Wannier bonds, and the multilevel_cef lattice accept anything. multilevel_cef reads only B_cubic_T and B_cubic, so a field given as B_T or B_cryst_T is dropped, although both are valid in the other families. A cell vector absent from the Wannier file still gives J=0 through site_u/site_v.
+- Evidence of the first check: No warnings in any case: project {'keeep':4} gives d=2; observe {'temperature_K':[3,4]} uses 2, 10, 50, 150, 300 K; 'field_temperature':20 runs at 2 K; corundum 'V_pds' ignored. multilevel_cef, 10 T: B_cubic_T gives M 0.6099, B_T and B_cryst_T give B [0,0,0], M 0. Wannier site_u/site_v with R=(3,0,0): J K G 0 0 0; the same R through orbital lists raises KeyError; 'cell_shift' instead of R uses the home cell.
+- Claim after the second check: As stated. Two more cases: a lower-case 'r' in a Wannier bond uses the home cell, and crystal_field={'tetragnal':200} in the single-ion stage is accepted and ignored, although a misspelled top-level key of the same stage is refused.
+- Evidence of the second check: v12_keys.py, no warning in any case: project 'keap'=4 gives dimension 2; exchange 'methd' ignored; observe 'temperatures_k' gives the default 2, 10, 50, 150, 300 K; multilevel_cef field keys 'B_T' and 'B_cryst_T' give field 0 and moment 0 (right key: 0.6697); Wannier absent R=(0,2,0) with site_u/site_v gives J=K=Gamma=0, passed True, while orbital lists raise KeyError. Corundum 'V_pds', 'pressure' and 'shell' are ignored.
+- Impact: One typing error gives a field, temperature list or crystal field that was not asked for. The refusal in some stages makes users trust that the others check too.
+- Suggested repair: One key check per stage and bond type. Share the field parser between both lattice routes. Raise for an absent R in hopping_block_meV or its caller.
+
+### W35-12: multilevel_cef and excited-pair routes were not given the corundum rotation, so two routes now disagree
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/multiplet_lattice.py:1263-1267; src/equipoise/downfolding.py:3730 (downfold_excited_pair_exchange)
+- Description: The remaining part of M1. LocalMultipletExpansion.from_fock_downfolding and downfold_excited_pair_exchange take the hopping in the two local frames but use one crystal field and one spin axis. The repaired pair function agrees with exact diagonalization; these two do not.
+- Evidence of the first check: d1, spin-orbit 300 meV, shell 3: own and downfold_two_site_exchange 0, 0.5368, 0.5665, 0.6088 meV; multilevel route 0, 0.3139, 0.3774, 0.4177. Shell 4: 0.2264 to 0.2772 against 0.4235 to 0.4618. d9 shell 3: 0.0303 against 0.0179. Shell 2 (no rotation): all equal. Excited pair d1, shell 3, exact route: 0, 0.021, 0.803, 5.452 against own 0, 0.596, 1.291, 5.68 meV; shell 2 identical.
+- Claim after the second check: As stated; not introduced by the fix. For the ruby case (Cr3+ 2E with 4A2, shell 3) the largest level error is 0.196 meV of a span of 57.2, about 0.3 %, somewhat larger than the auditor's 'order 1e-4'. A third route has the same gap, see W35-M1.
+- Evidence of the second check: v09_lme_excited.py. d1 with spin-orbit 250 meV, corundum shell 3: own ED and the two-site route 0, 1.442, 1.532, 1.650; multilevel lattice 0, 0.805, 0.996, 1.116. Shell 4: 0.619-0.759 against 1.139-1.244. Shell 2 agrees. Ti3+ (19 meV) 2-5 % off, d9 about 5 %. Excited pair d1, shell 3 (v08): 0, 12.33, 19.46 against own 0, 1.56, 16.4. No warnings.
+- Impact: Two routes of one package give different levels for the same bond. Matters for ions with strong spin-orbit coupling or an orbital moment, little for Cr3+.
+- Suggested repair: Move the rotation of site 2 into one helper that returns both ion models and the common-frame hopping, and use it in all three routes.
+
+### W35-13: Almost none of the WP35 fixes has a permanent test
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_stage8_audit_regressions.py (WP35 method), tests/test_wp36_audit_regressions.py:140, .github/workflows/ci.yml:46,75
+- Description: The unit tests cover one rescaled fit parameter, one NaN average and the 2e-15 rounding of J. Frames, corundum rotation, orbital reduction, spin-1 fields, moments along x and y, the pair origin E0, key checks, error bars, priors, bounds and the new warnings have no test. cross_check.py does not mention them either. Only docs/audits/audit_repro.py covers them, and CI does not run it. The new checks also have no negative control.
+- Evidence of the first check: In tests/ and cross_check.py, a search for zfs_axis_mismatch, dropped_exchange_terms, inequivalent_bonds, local_cubic_frame, mean_energy_shift, 'Unknown pipeline stage', 'Unknown key', poor_goodness, zero_degrees, unweighted_data_with_priors, non_positive_or_missing and unmeasured_or_rank finds nothing. ci.yml runs only 'python -m unittest discover -s tests'.
+- Claim after the second check: As stated. corundum_sk, excited_pair and orbital_reduction_k do occur in tests, but only in tests older than the repair that both versions pass. The new random-ED tests cover the moment keys of the spin solver itself, not the pipeline.
+- Evidence of the second check: Search in tests/, cross_check.py, tools/ and .github: none of the 12 strings listed by the auditor occurs. The test files for downfolding, pair exchange, abinitio, fitting and distribution averages are byte-identical to v0.13, so they passed before the repairs. audit_repro.py appears in no workflow; ci.yml runs only unittest discover. The WP35 test does fail on v0.13 (FitRefusalError), so the part it covers is a real test.
+- Impact: The regression W35-2 passed CI. Undoing the frame, rotation or key-check repairs would also pass.
+- Suggested repair: Add small two-site Fock-space ED tests (d1 and d9 are 190-dimensional), an own chain ED for fields along x, y and z, and closed-form least-squares cases. Run audit_repro.py in CI.
+
+### W35-M1: Corundum pair of two ions is not rotated when the second projection is given explicitly
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/downfolding.py:1368 (condition 'if proj2 is None and (...)')
+- Description: The repair of M1 rotates the crystal field and spin-orbit term of site 2 into its own octahedral frame only when proj2 is not passed. If proj2 is passed, which is the only way to describe two different ions, site 2 keeps the frame of site 1. Passing the same ion as proj2 changes the answer. No warning is given. The auditor's remainder for M1 names the t2g shells, the multilevel lattice and the excited pair, but not this route.
+- Evidence: v25_hetero.py, two d1 ions with different crystal fields (spin-orbit 180 meV), own two-site ED in one frame. Shell 3: own 0, 20.246, 24.08, 31.304 meV; code 0, 16.459, 20.798, 28.597; warnings empty. Shell 4: own 0, 19.823, 22.126, 23.112; code 0, 23.749, 26.079, 27.034; warnings empty. Shell 2, where no rotation is needed, agrees in all digits. v09_lme_excited.py, same ion on both sites, shell 3: without proj2 0, 1.442, 1.532, 1.650 (equal to own ED); with proj2 set to the same projection 0, 0.805, 0.996, 1.116. v0.13 gives the unrotated values in both forms.
+- Impact: Every heteronuclear corundum or ilmenite pair (V-Cr, Fe-Cr, Ti-Fe) in shells 3 and 4 is computed in the wrong frame. Large for ions with an orbital moment, small for Cr3+.
+- Suggested repair: Rotate site 2 whatever way it was supplied (rebuild the ion model from proj2 and keep the same level selection). Test that passing the same ion as proj2 changes nothing, and test one heteronuclear pair against ED.
+
+### W35-M2: Error bars below 1e-15 are replaced by 1e-15, so the weights are lost without a warning
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/fitting.py:1743 (np.maximum(1.0e-15, sig)); same floor at 1741 for log residuals
+- Description: For linear residuals each sigma is raised to at least 1e-15 in the unit of the data. If the data are small numbers (energies in J, moment per ion in emu or A m2, currents in A), different error bars become equal. The fit is then unweighted, chi2_red is meaningless and the standard errors are too large by orders of magnitude. converged is True and warnings is empty. The work package promised results that do not depend on the unit, and v0.16 now returns such fits as normal results.
+- Evidence: v21_floor_loader.py, straight line, error bars 0.3 and 0.01, closed-form weighted fit a=1.99840+-0.0084, b=0.69893+-0.00164. Code: exact for units from 1 to 1e-13; unit 1e-14: a=2.01892+-0.078; unit 1e-15: 2.10318+-0.54; unit 1e-21: a=2.10318+-5.4e5 with chi2_red 1.3e-13; all converged True, warnings empty. v16_missed_fit.py, m0 tanh(B/B0) with the moment in emu per ion: B0=3.01776 with infinite error and the warning 'B0 unconstrained'; right value 3.03451+-0.016. v0.13 refused this second case and returned the start values in the first.
+- Impact: Data in J, or per-ion moments in SI or cgs units, with measured error bars. Rare among solid-state users, who mostly work in meV and muB, but silent.
+- Suggested repair: Remove the floor (sigma <= 0 is already refused) or make it relative to the largest sigma or to the data. Test the same data in units 1 and 1e-20.
+
+### W35-M3: NMR rotation fit stops in a wrong minimum for about one random crystal in four, with converged=True and no warning when no sigma is given
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/fitting.py:2125-2150 (single start) and the run_declarative_fit call in fit_rotation_pattern_tensors, about 2250
+- Description: fit_rotation_pattern_tensors starts from one guess and has no option for several starts. For general K and nu_Q tensors with complete three-axis data the fit often ends in a local minimum with a residual 100 times the noise. If sigma_MHz is given, the new poor_goodness_of_fit warning shows it. If not, the errors are scaled by the bad residual, warnings is empty and the tensors look like a normal result.
+- Evidence: v23_rot_rate.py, random tensors, rotations about x, y and z, 1 kHz noise, no sigma. v0.16: 63Cu 8 of 30 wrong, 27Al 2 of 10, all converged True with no warning. v0.13: 9 of 30 and 3 of 10. Example: residual 0.136 MHz, nu_Q wrong by 0.433 MHz, quoted error 0.023 MHz. v20_rot_minima.py: started at the true tensors, the same data give chi2_red 0.96-1.14, so the data determine the answer. The published check uses one tensor for which the single start works.
+- Impact: This is the ordinary use of the function: single-crystal Knight shift and quadrupole tensors from three rotations. A user who does not look at the residual takes a wrong tensor.
+- Suggested repair: Start from several orientations of nu_Q (for example 12-24 rotations of the first guess), keep the best, and report how many starts agree. Warn when the residual is large against the line spacing.
+
+### W35-M4: Multi-start agreement count uses an absolute cost of 1e-12: for small data every start counts as converged
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/fitting.py:about 2027-2031 (near_best threshold '+ 1.0e-12')
+- Description: n_starts_converged and multistart_dispersion count the starts whose cost lies within 5 % of the best cost plus an absolute 1e-12. Without error bars the cost has the unit of the data squared, so for data of size 1e-7 or less every start passes, including those stuck in wrong minima. The certificate then reports full agreement of all starts, while the dispersion mixes different minima. The best solution itself is chosen correctly.
+- Evidence: v21_floor_loader.py, y=A sin(w x) with 5 % noise, 12 starts. Unit 1: n_starts_converged 2, dispersion of w 1.4e-13. Units 1e-5 and 1e-6: 2, about 1e-13. Unit 1e-8, same data: n_starts_converged 12, dispersion 0.488. warnings empty. The best w is 2.0046 in every case. v0.13 refused the unit 1e-8 fit, so the wrong count could not appear there.
+- Impact: Small: only the certificate is wrong, and only for unweighted data below about 1e-6 (susceptibility in emu/g, for example). A user would read 12 of 12 starts as proof of a global minimum.
+- Suggested repair: Use only the relative threshold (1.05 times the best cost), with a floor scaled by the sum of squares of the data.
+
+### Found correct and not checked: downfold-fit
+
+- Found correct: All scripts are in . The reference refed.py is my own Fock-space ED; its d2 multiplets equal the Racah formulas. - Pair levels: d8 pairs (dimension 4845) without spin-orbit coupling or with 80 meV against own sparse ED: levels within 3.3e-4 meV. t2g2, t2g3 and t2g4 without spin-orbit coupling: 2e-10 meV, 0.15-0.96 s per pair. Corundum d1 and d9, shells 1-4: 6e-10 meV. - orbital_reduction_k in the exact, second-order and excited-pair routes (d1, k=0.6). - Slater-Koster hoppings and frames for perovskite, rocksalt (90 and 180 degrees), edge-shared honeycomb, 150 and 165 degree perovskites, and rutile against own Slater-Koster code. - Pipeline: spin-1/2 two-site moments and gaps along x, y, z and tilted, against full Fock ED with the Zeeman term (t2g5, d9, d1). Honeycomb jkgamma torus of 8 sites: energy, moment and gap equal own ED for 10 fields. Spin-1 gaps for tetragonal D at 20 T. - Finite temperature: specific heat and M(H) of spin-1/2 (L=6) and spin-1 (L=4) chains for four field directions agree with own full diagonalization for exact_full and purification. FTLM agrees within its sampling noise. - Pure Kitaev bonds: 192 runs without failure. - Wannier hopping by orbital lists and by sites agrees with the explicit matrix, including the sign. - Fits: values, errors and convergence for bounded problems, log_scale parameters, the NV inverse problem and three-axis rotation tensors against own solvers. Errors at dof=0 with sigma are right (0.141, 0.224). - NaN and infinity handling in averages, and the lognormal mean.
+- Not checked: - The abinitio.py changes since v0.13 are all in the Quantum ESPRESSO atomic_proj.xml reader (k-point ordering, Wigner-Seitz ties, kz averaging). They belong to WP36; I read the diff but ran nothing. - src/equipoise/sources.py does not exist in this version. - METTS, sector solvers, dynamics, T1, ESR and ODMR spectra of the pipeline. For ODMR I only read that a missing moment becomes 0. - Default 'auto' solver for chains above 16 spins: 17 sites did not finish in 95 s, and v0.13 did not finish in 60 s either, so there is no evidence of a regression. - kitaev_honeycomb with different x, y and z couplings, 3D lattices, and pressure scaling. - Pairs above dimension 4845 (d3-d3, d5-d5) against own ED. For d3 I checked only the one-site part and E0. - Coverage of standard errors by repeated simulation; I compared them with exact covariance formulas instead. - Optical-air refractive index values; only the wrong citation in the docstring was noted. - The pure Python copy was not run separately: downfolding.py, fitting.py and distribution_average.py are pure Python, but the lattice solvers they call were tested only with the compiled extension. - I did not run the repository's own test suite or audit_repro.py; the task states that they pass.
+
+### W36A-1: parse_qe_atomic_proj_wannier with a structure gives wrong bands or refuses the file for fcc and bcc primitive cells
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/abinitio.py:7825-7836
+- Description: The new code turns the K-POINT values into crystal coordinates with 2 pi/|a1|. Quantum ESPRESSO writes them in units of 2 pi/celldm(1), and for ibrav = 2, 3, 7, 9 the length of a1 is not celldm(1). The first attempt then fails, and the code silently takes the Cartesian values as crystal coordinates. For odd meshes these numbers happen to form a valid, but permuted, mesh, so wrong bands are returned without a warning. Even meshes stop with ValueError. v0.14.0 handled all of them correctly.
+- Evidence of the first check: One s orbital, nearest-neighbour hopping -1 eV, exact band known.
+v0.16.0, structure given:
+fcc 5x5x5: E(.5,.5,0) -4.000 (exact 4.000); max band error 11.843 eV
+fcc 7x7x7: 13.541; 9x9x9: 14.113
+bcc 5x5x5: 10.523; 7x7x7: 10.314; 9x9x9: 11.192; warnings 0
+fcc and bcc 4x4x4 and 6x6x6: ValueError: <K-POINT> entries in atomic_proj.xml do not form a uniform (4,4,4) grid
+Body-centred tetragonal (ibrav=7) and base-centred (ibrav=9): refused on every mesh.
+v0.14.0, the same files: max band error 0.000 on every mesh.
+v0.16.0 without a structure, or with kpoints_crystal: 0.000.
+Gamma energies are right in all cases, so a check at Gamma does not show the error.
+- Claim after the second check: True for ibrav 2, 3, 7, 9 or any file whose alat differs from |a1|; ibrav 0 with CELL_PARAMETERS in angstrom is right. The comparison 'v0.14.0 handled all of them correctly' holds only for hand-listed k points in [0,1). Files from pw.x automatic meshes (wrapped k) were refused by v0.14.0 for every mesh I tried, unless kpoints_crystal was given.
+- Evidence of the second check: Own XML files (K-POINT Cartesian in 2 pi/celldm(1), wrapped as pw.x does), closed-form bands, error taken at the mesh points themselves. v0.16 with structure: fcc a=4.05 3x3x3/5x5x5/7x7x7: 4.170/7.177/9.000 eV; bcc 6.088/11.879/13.902; NaCl-type 8.226/11.500/13.529; no warnings. Even meshes and (3,3,5): ValueError; ibrav 7 and 9 refused on every mesh. The parser's own max_grid_fourier_eigenvalue_error_eV is 1e-15 in the wrong cases. Without structure, or with kpoints_crystal: 0.000. The same fcc cell written with alat=|a1| (ibrav 0, CELL_PARAMETERS in angstrom): 0.000 on 3, 4 and 5 point meshes. Scale taken at abinitio.py:7828. Scripts a1_qe_units.py, a1c_workaround.py.
+- Impact: High. For fcc and bcc inputs with ibrav=2 or 3 the former refusal became silently wrong bands on odd meshes, and even meshes are still refused. Passing kpoints_crystal avoids both. No real projwfc.x file was used.
+- Suggested repair: Read alat from the file or accept it as an argument; otherwise determine the scale from the mesh spacing and accept it only if the mesh matches the reciprocal lattice of the structure. Do not fall back to the raw values when a structure is given, unless they form the expected mesh and a warning is issued. Test fcc and bcc with odd and even meshes.
+
+### W36A-2: CVD deposit of strongly bound alloys such as (Mg,Zn)O is up to 64 % too small with a wrong composition; v0.14.0 was right
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/vapor_growth.py:1765
+- Description: The inner loop now stops when the expected gain of one step is below 1e-13*max(1,|f|). For an alloy whose metals condense almost completely, the gain of one step becomes that small long before the minimum is reached. The function returns a wrong amount and composition, in one case with is_single_phase_deposition True, and gives no message. Only the large driving force of the deposit hints at the error. Ideal and regular alloys of (Mg,Zn)O and (Sr,Ba)O are affected; (Ga,In)As, (Zn,Cd)S and (Zn,Cd)O had right amounts.
+- Evidence of the first check: Excess O2 in Ar, so all metal must condense (atom counting).
+v0.16.0:
+800 K, 0.1 bar, Mg = Zn = 1e-3: moles 1.0008e-03 (exact 2.0000e-03) y_Zn 0.0008 (exact 0.5000) dG -2.285 (exact 0)
+900 K, 1 bar, Mg 3e-3, Zn 7e-3: moles 3.5786e-03 (exact 1.0000e-02) y_Zn 0.1617 (exact 0.7000)
+v0.14.0: 2.0000e-03, 0.5000 and 1.0000e-02, 0.7000.
+With omega 0.25 eV, 900 K: 2.00e-3 instead of 5e-3 mol, single-phase flag True.
+Survey of 60 random alloys: 13 of 59 finished points have a wrong amount or composition, 36 have a deposit driving force off by more than 10 meV, 1 time-out (own Gibbs solver as reference).
+Replacing the constant by 1e-30 in a private copy repairs most of these points.
+- Claim after the second check: Real, and wider: alloys whose end members differ strongly in stability, including (Al,Ga)N, not only oxides. 'v0.14.0 was right' holds for the auditor's points only; elsewhere v0.14.0 stopped or was wrong too. The 1e-13 stop constant is only part of the cause: with 1e-30 most of my points stay wrong, some others become wrong, and one point takes up to 29 s.
+- Evidence of the second check: Exact equilibria by construction (element potentials and amounts chosen, feed computed). v0.16, exact 1.0000e-3 mol: (Mg,Zn)O wrong at 4 of 4 points (5.0e-4 mol y 0.000; 7.0e-4 y 0; 2.5e-4 y 0; 5.29e-4 y 0.0545); (Al,Ga)N at 3 of 4 (750 K 5.0e-4 y 0.000, exact 0.5; 950 K 0.1 bar 7.17e-4 y 0.024, exact 0.3; 950 K 1 bar 2.79e-4 y 0.104, exact 0.75). Always is_single_phase True, no message. (Mg,Zn)O with spinel: 10 of 10 wrong. (Al,Ga)As, (Ca,Sr)O, (Ni,Co)O, (Zn,Cd)Se, (Ga,In)As right. The auditor's two points reproduce; v0.14 is right there. At my points v0.14 gave ValueError 6 times and 2 wrong results. With the constant at 1e-30, 3 of 4 (Mg,Zn)O points stay wrong. Scripts a2_alloys.py, a2_alloys_patched.py, a6_mixed.py.
+- Impact: High. (Mg,Zn)O with excess oxygen and (Al,Ga)N are ordinary film systems. The result loses the less stable component almost entirely and looks normal apart from the deposit's driving force.
+- Suggested repair: Stop on the equilibrium residual (dG of every deposited phase and column near 0, others not negative), scaled by kT and not by |f|. Return a convergence status and the residual, and warn when it is not met. Add this case and an anion-limited one as tests.
+
+### W36A-3: Driving forces of deposited phases and parasitic margins are still wrong by up to 10 eV, sometimes with the wrong sign
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/vapor_growth.py:1765, 1900, 1950
+- Description: Remaining part of HS-1. Element potentials are taken from the solids only for elements whose gas content is below 1e-10 of the feed, and only if that lowers the potential. The early stop of W36A-2 leaves 1e-9 to 1e-5 of the feed in the gas, so the correction is skipped and the potentials of a gas that is far from equilibrium are reported. The amounts are right. The margin against parasitic phases uses these numbers, and map_cvd_deposition_field picks optimal_target_point from it.
+- Evidence of the first check: Mg 8e-4, Al 1e-4, O2 4e-3 in Ar, 1100 K, 0.01 bar: dG MgO -1.523, Al2O3 +1.872, MgAl2O4 0.0; exact 0, +0.349, 0.
+Survey against my own solver: deposit dG off by more than 10 meV at 40 of 113 one-phase and 111 of 209 two-phase points, worst -10.1 eV.
+TiCl4/NH3/H2O/H2, one phase deposited: at 779 K TiO2 dG -1.128 and margin -0.122 eV/atom (own +0.442); at 906 K margin -0.093 (own +0.273). Mean |dG| 0.20 eV, largest margin error 0.56 eV/atom.
+At 1204 K v0.14.0 gave margin 0.0308 (own 0.0307), v0.16.0 gives 0.0630.
+Most points were worse in v0.14.0 (100 to 500 eV).
+- Claim after the second check: As stated, with a limit: the error needs two competing metals or two deposited phases. Points without a deposit and maps of a single binary oxide are right in nearly all cases. Not introduced by the fix; v0.14.0 was mostly much worse.
+- Evidence of the second check: 109 constructed two-phase points, 8 oxide systems (a3_margins.py): amounts wrong at 0; driving force off by more than 10 meV at 91; worst 8.78 eV (MgO +9.113, exact +0.333, 955 K); SrTiO3 -6.025 and HfO2 -3.712, exact 0 because both are deposited. One oxide of one metal (HfO2, ZrO2, MgO, Al2O3, TiO2; 25 points, a3b_map.py): margin, driving force and optimal point of the map exact at 24, TiO2 at 1300 K 6.040 instead of 6.354. The same margins in v0.14 were 110 to 205 eV. Undersaturated points (40, a7_undersat.py): exact.
+- Impact: High for multi-metal oxides: the parasitic margin and the best point of a map are wrong by a plausible-looking amount, while the deposited amounts are right.
+- Suggested repair: After convergence compute the potentials from all phases present, by least squares on the solid equations plus the gas balance, whenever dG of a deposited phase is not 0 within a few meV. Test that dG of every deposited phase is 0.
+
+### W36A-4: With pseudopotential total energies as input a deposited phase disappears from the CVD result
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/vapor_growth.py:1765
+- Description: The stop criterion scales with |f|, the total free energy. If the energies are DFT total energies of Quantum ESPRESSO type (hundreds of eV per atom), |f| is large and the loop ends before a second phase has formed. A shift of the element zeros must not change any amount. PAW-type energies, a few eV per atom, are not affected.
+- Evidence of the first check: Mg 3.9e-5, Al 3.7e-5, O2 4.3e-3 in Ar, 1486 K, 0.1 bar. The two runs differ only in the element zeros (Mg -200, Al -55, O -430, Ar -580 eV).
+v0.16.0 elements = 0: MgO 2.050e-05, MgAl2O4 1.850e-05 (exact)
+v0.16.0 total energies: MgAl2O4 1.850e-05, no MgO
+v0.14.0 total energies: MgO 2.045e-05, MgAl2O4 1.850e-05
+Random Mg-Al-O feeds: 5 of 25 points lose a phase or most of it, for example Al2O3 0 instead of 4.06e-6 mol at 1304 K (v0.14.0 right).
+Such inputs also take up to 13 to 15 s per point.
+- Claim after the second check: As stated for lost phases; the share is about 10 to 20 % of points in Mg-Al-O and 0 of 8 in Hf-Si-O. I did not see the 13 to 15 s per point.
+- Evidence of the second check: The auditor's case reproduces (v0.16 loses MgO with total energies, v0.14 gives 2.045e-5). Own constructed Mg-Al-O points (a4_zero.py): with element zeros of pseudopotential size v0.16 returns MgO 0 instead of 1.316e-5 mol at 894 K, 0.0107 bar, in 1 of 8 points. With PAW-like zeros (a few eV per atom) or no shift: 0 wrong. HfO2 + HfSiO4 with the same shifts: 0 of 8 wrong. Highest CPU time 0.19 to 0.39 s per point.
+- Impact: Medium. It needs Quantum ESPRESSO type total energies as direct input; a missing phase then looks like a normal result.
+- Suggested repair: Subtract element reference energies at the start, for example from a least-squares fit over all species, and use an absolute criterion in units of kT times the amounts. Test that a shift of the zeros leaves the amounts unchanged.
+
+### W36A-5: Alloys inside a miscibility gap are reported as single-phase deposition
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/vapor_growth.py, single-phase decision of evaluate_cvd_deposition_point (V13-9 fix)
+- Description: The repair of the false two-phase flag now errs in the other direction. For regular alloys with a feed inside the gap, away from its middle, the solver stays at one homogeneous composition and reports is_single_phase_deposition True. The equilibrium is a mixture of the two binodal compositions. CHANGELOG 0.15.0 announces 'convexity-based single-phase detection', which is not honoured here.
+- Evidence of the first check: (Ga,In)As, omega = 0.22 eV, 850 K. Binodal from my own common tangent: y_In = 0.0704 and 0.9296.
+feed y_In = 0.2: y 0.2000, is_single_phase_deposition True (exact: two phases, False)
+feed y_In = 0.8: y 0.8000, is_single_phase_deposition True (exact: two phases, False)
+dG of the deposit +0.0013 and -0.0041 eV.
+The same happens for (Mg,Zn)O with omega 0.25 eV at 900 K and for one (Sr,Ba)O point at 1007 K. In my survey of 60 random alloys 7 flags were wrong; none of them at omega = 0.
+- Claim after the second check: Stronger than stated. For shallow gaps the middle of the gap fails too, even where the homogeneous alloy is unstable. Only deep gaps are right away from the binodal.
+- Evidence of the second check: Own common tangent as reference (a5_gap.py). Amounts and mean composition right, flag wrong at 19 of 32 two-phase points. (Ga,In)As omega 0.17 eV, 850 K (binodal 0.1962): all 5 feeds including y=0.5, inside the spinodal, give is_single_phase True. (Ca,Sr)O omega 0.22 eV, 1100 K: all 5. (Zn,Cd)Se omega 0.16 eV, 800 K: 4 of 5. Deeper gaps fail only near the binodal (omega 0.22: y=0.8; omega 0.28: 0.12, 0.2, 0.8). v0.14 flagged 10 of 10 two-phase (Zn,Cd)Se points correctly. No false two-phase flag in v0.16.
+- Impact: Medium. Phase separation of III-V, II-VI and oxide alloys is the reason to read this flag, and the map statistics count it. Amounts and mean composition stay right.
+- Suggested repair: Compute the common tangent of g(y) at the given temperature and set the flag to False when the converged composition lies between the binodal points. Return both compositions and amounts.
+
+### W36A-6: The default max_crystallized_fraction = 0.98 hides the eutectic of melts with less than 2 % solvent or impurity
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/melt_growth.py:1134, 1216, 1314-1322
+- Description: Since the V13-15 repair the limit also applies when competing solids are given. The default of 0.98 therefore ends the path before the eutectic when the melt is rich in the target. The temperature at 98 % crystallisation is returned in the field coprecipitation_temperature_K. The phase is None, but no warning says that the limit was reached. v0.14.0 returned the eutectic. The default and its effect are not described in the documents or the CHANGELOG.
+- Evidence of the first check: Ge with In, ideal melt, solid In as competitor. Own eutectic by bisection: 429.1 K, In_s.
+v0.16.0:
+5 % In: 429.1 K, In_s, f 0.9499
+1.9 % In: 664.4 K, phase None, f 0.9800
+1 % In: 1017.3 K, phase None, f 0.9800
+0.2 % In: 1176.9 K, phase None, f 0.9800
+v0.14.0: 429.1 K, In_s in all four cases (f 0.9810, 0.9900, 0.9980).
+- Claim after the second check: As stated. The end of the path is recognisable from coprecipitating_phase None together with f = 0.98; only the temperature field is misleading.
+- Evidence of the second check: Reproduced for Ge with In: 1.9 % In 664.4 K, 1 % 1017.3 K, 0.2 % 1176.9 K, phase None, f 0.98; v0.14 429.1 K, In_s. Code read (melt_growth.py:1134, 1216, 1314): the limit now acts with competitors, as V13-15 asked. The docstring does not mention the limit and no warning is given. My own test of the limit with competitors (d3_cap.py) shows that the cap itself works for line compounds and solid solutions.
+- Impact: Low to medium: users of nearly pure melts who read only coprecipitation_temperature_K.
+- Suggested repair: Return a reason for the end of the path ('limit reached' or 'coprecipitation') and None as coprecipitation temperature when no phase precipitates. Alternatively set the default limit to 1.
+
+### W36A-7: Container audit with energy_convention='enthalpy_298' leaves out the entropy of O2 and calls stable oxides unstable
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/container_compatibility.py:200-232 and 283-288
+- Description: For a pool without entropies the repaired option uses bare enthalpies for all solids, which is right for closed reactions. For reactions that take up or release O2, the oxygen potential is now only 0.5 kT ln p. The entropy term 0.5 T S(O2), about 1.6 eV per O at 1500 K, is missing; v0.14.0 contained it. Oxides that are stable at low oxygen pressure are then reported as unstable, and the attack on the container is evaluated from the same wrong potential.
+- Evidence of the first check: 3 CoO + 1/2 O2 -> Co3O4 at 1500 K, 1e-6 bar.
+Hand: dG = +147.5 kJ/mol with all entropies, +62.7 with S(O2) only, -91.1 without any. CoO is stable.
+v0.16.0: "Sample 'CoO' itself is unstable by 157.4 meV/atom at p_O2=1.00e-06 bar." (157 meV/atom is -91.1 kJ/mol)
+v0.14.0: 11.0 meV/atom.
+MnO, same method: 265.5 meV/atom (hand +7.8 kJ/mol with S(O2)); v0.14.0 no message.
+Cu2O at 1200 K, 1e-3 bar: 385.3 meV/atom (hand +11.6 kJ/mol); v0.14.0 no message.
+One case got better: CoO on Pt at 1800 K, 1e-9 bar, 527.6 to 38.4 meV/atom.
+- Claim after the second check: As stated; it also condemns noble-metal crucibles (Ag to Ag2O), not only samples.
+- Evidence of the second check: Own cases (b1_containers.py), enthalpy_298. Ag crucible in air at 900 and 1100 K: 'incompatible' -130.6 and -123.9 meV/atom, attack to Ag2O; hand dG of 2 Ag + 1/2 O2 = Ag2O is +34.5 and +49.1 kJ/mol, silver does not oxidise; v0.14 reported no such attack. MnO 1400 K, 1e-7 bar: 'unstable by 239.1 meV/atom', hand +38.1 kJ/mol with all entropies, +5.2 with S(O2) only; v0.14 no message. Fe3O4 1700 K, 1e-3 bar: 138.4 against 9.3 in v0.14. The CoO case reproduces, hand numbers checked (+147.5, +62.7, -91.1). Closed reactions are right: Al2O3+SrO -104.0, SiO2+Li2O -240.9, equal to hand values.
+- Impact: Medium. The option must be chosen, but false 'incompatible' verdicts then appear for ordinary oxides and metal crucibles.
+- Suggested repair: In the enthalpy_298 branch keep mu_O = 0.5*(-T*S(O2) + kT ln p) and state the neglect of solid entropies in the docstring. Test CoO, MnO and Cu2O against their known decomposition pressures.
+
+### W36A-8: A phase pool in which only some phases have an entropy gives a false 'safe' for a reactive container
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/container_compatibility.py:200-202 and 376
+- Description: If any phase of the pool has an entropy, the whole pool is treated as enthalpy minus T times entropy, and phases without an entropy enter with S = 0. Their free energy is then too high by T*S, 2.3 eV per BaAl2O4 at 1500 K, so the reaction product never forms. The existing guard against ambiguous input acts only when no phase has an entropy and O2 is exchanged. Both 'auto' and 'enthalpy_298' return 'safe' without a warning. This is a remaining case of HS-9 and was the same in v0.14.0.
+- Evidence of the first check: BaO (H = -548.0 kJ/mol, S = 72.1 J/mol K) on built-in Al2O3 at 1500 K, product BaAl2O4 given with H = -2325.5 kJ/mol and no entropy.
+v0.16.0 and v0.14.0:
+auto: safe 0.0 meV/atom, warnings ()
+enthalpy_298: safe 0.0 meV/atom, warnings ()
+Hand: -150.7 meV/atom from the enthalpies, -206 with S(BaAl2O4) = 148.0. With both entropies given the code returns -206.1.
+- Claim after the second check: As stated; older than the fix.
+- Evidence of the second check: Own case: SrO (H and S given) on built-in Al2O3 at 1300 K, product SrAl2O4 given without entropy: 'safe', 0.0 meV/atom, warnings empty, with 'auto' and 'enthalpy_298', in v0.14 and v0.16. By hand the reaction is -104 meV/atom from enthalpies alone. The BaO/BaAl2O4 case reproduces.
+- Impact: Medium. Tabulated entropies are often missing for the ternary product only, and the error is on the unsafe side.
+- Suggested repair: When some but not all phases of a pool have entropies, refuse or warn and name the phases without one. For those phases a sum of the oxide or element entropies could serve as an estimate.
+
+### W36A-9: The new WP36 regression test file names vapor_growth and melt_growth but tests neither; no item of V13-1 to V13-32 has a test
+
+- Status: **partly confirmed**, documentation; introduced by a fix: true
+- Location: tests/test_wp36_audit_regressions.py:4-14; CHANGELOG.md section 0.15.0
+- Description: The docstring lists vapor_growth and melt_growth among the covered modules, and the CHANGELOG presents the file as the WP36 regression tests. Its five tests concern Raman/RIXS, MPS dynamics, CCE-2, Pade with t-J, and SSE with the Kitaev tolerance. Nothing tests vapour or melt growth, XRD unmixing, containers, leaching, Landau fits, cluster expansion, Wannier import, unfolding or fermion FTLM. The cross-check suites also received no record for them.
+- Evidence of the first check: tests/test_wp36_audit_regressions.py has 147 lines and 5 test functions; vapor_growth and melt_growth appear only in the docstring.
+The only other test change in this scope is the sign of R in tests/test_projected_wannier_landau_and_threads.py.
+The word audit_repro does not occur in .github, tools, tests or pyproject.toml, so the acceptance checks do not run in CI either.
+Three regressions of this review (W36A-1, W36A-2, W36A-4) are in code changed by the same commit. A test with one fcc cell, one with atom counting, or one with a shifted energy zero would have found them.
+- Claim after the second check: The docstring names two modules that the file does not test, and the repaired vapour, melt, XRD, container, leaching, Landau and cluster-expansion code got no new test. Wannier import and fermion FTLM have partial tests; vapour and melt growth keep their older ones.
+- Evidence of the second check: Confirmed: tests/test_wp36_audit_regressions.py has 147 lines and 5 tests, vapor_growth and melt_growth appear only in its docstring; audit_repro is not used in .github, tools, tests or pyproject.toml; no new cross-check record for these modules. Not confirmed: 'no item of V13-1 to V13-32 has a test'. tests/test_projected_wannier_landau_and_threads.py asserts the corrected R=(0,0,-1) of V13-19, and tests/test_random_ed_fermion.py runs run_fermion_ftlm_thermodynamics (lines 1790, 1892) and MultilayerHubbardModel (1528 to 1537). tests/test_vapor_growth.py and tests/test_melt_growth.py hold 10 tests each from earlier versions. The CHANGELOG speaks of WP36 regression tests without naming the file or its modules.
+- Impact: Low for users, relevant for maintainers: W36A-1, -2, -4 and -5 passed unnoticed because the changed branches have no exact-reference test.
+- Suggested repair: Correct the docstring now. Add tests with exact references: deposit dG = 0, atom counting for alloys, invariance under a shift of the energy zero, fcc and bcc meshes with a known band, small-system diagonalisation for FTLM, enumeration for Monte Carlo.
+
+### W36A-10: Canonical Monte Carlo with cyclic sublattices silently uses the slower Python code although use_cpp=True
+
+- Status: **partly confirmed**, cosmetic; introduced by a fix: true
+- Location: src/equipoise/cluster_expansion.py:2795 (_canonical_cyclic3_channels) and its caller
+- Description: The three-site moves that repair V13-32 exist only in Python. When the sublattices form such a cycle, the run switches to the Python backend even if use_cpp=True was requested. The results are right, but neither a warning nor the CHANGELOG mentions the switch.
+- Evidence of the first check: Three sublattices {Li,Mn}, {Mn,Ni}, {Ni,Li}, C++ extension loaded, use_cpp=True:
+108 sites: 1.6 s against 0.3 s in v0.14.0
+432 sites: 6.2 s against 1.0 s in v0.14.0
+(v0.14.0 results were wrong for this case, so the comparison concerns only the run time. Shared machine, one run each.)
+- Claim after the second check: The run falls back to Python without a warning, about 7 to 20 times slower. It is not fully silent: the returned object says backend='python'.
+- Evidence of the second check: Own timing (e2_speed.py), {Li,Mn},{Mn,Ni},{Ni,Li}, 500 sweeps, one temperature: v0.16 0.29 s (108 sites) and 0.82 s (300 sites); v0.14 0.02 and 0.04 s; the same lattice on the C++ path in v0.16 0.04 and 0.11 s. The branch is `if use_cpp and not cyclic3_channels` (cluster_expansion.py:3648). No warning. But the result records it: result.backend is 'python' (cluster_expansion.py:3979). Sublattice occupancies agree with my exact sums.
+- Impact: Very low. Only canonical runs with cyclic site occupations; still seconds for ordinary cells.
+- Suggested repair: Add the three-site move to cluster_expansion_eigen.hpp, or say in a warning and in the result which backend was used.
+
+### W36A-M1: Canonical Monte Carlo stays stuck in its start state when a vacancy or another species is allowed on cyclic sublattices but absent
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/cluster_expansion.py:2817-2861 (_canonical_cyclic3_channels)
+- Description: The V13-32 repair adds three-site moves only if sublattices share fewer than two allowed species. It counts the allowed species, not those present in the composition. For {Li,Mn,Va},{Mn,Ni,Va},{Ni,Li,Va} without a vacancy each pair shares two allowed species, one of them Va, so the function returns early. Pair swaps still cannot move anything between the sublattices. The occupancies stay at the random start value, the error bar is about 0, and no warning appears. This is the original MC-7 defect with one more allowed species.
+- Evidence: Own exact combinatorial sum, 48 sites, 16 Li, 16 Mn, 16 Ni, 600 K. Exact Li occupancy on site 0: 0.567, energy 0.0173 eV per cell.
+v0.16.0, no Va allowed: 0.568, 0.564, 0.569, 0.569 (seeds 0 to 3).
+v0.16.0, Va allowed on all three, none present: 1.0, 1.0, 1.0, 0.0; energy -0.0 or 0.04, sem 0, no warnings.
+The same with Co instead of Va, and with 18/16/14 atoms (1.0 or 0.125, exact 0.608).
+v0.14.0: same wrong values.
+Va allowed on two sublattices only: right. One real vacancy among 48 sites: right (0.551 to 0.572, exact 0.560).
+- Impact: Low to medium. Cyclic site occupations are unusual, but where they occur, allowing vacancies and then running the full composition is the normal reference point. The occupancies are then meaningless with a zero error bar.
+- Suggested repair: Intersect every sublattice's allowed set with the species present in occ before counting overlaps. Warn when the move set does not connect the sublattices. Test this case against an exact sum with several seeds.
+
+### W36A-M2: The new check for a too large sublattice multiplicity stops with AttributeError instead of its message
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/melt_growth.py:2226-2230
+- Description: The repair of the element balance refuses a sublattice whose multiplicity exceeds the host's cation count. The error text uses active_sub.site_name, but SublatticePartitionSpec has the field name, not site_name. The user therefore gets an AttributeError about an internal attribute and does not learn which input is wrong. A test of this branch would have shown it.
+- Evidence: YAlO3 with a (Y,Eu) sublattice of multiplicity 3 through simulate_flux_evaporation_and_cooling:
+v0.16.0: AttributeError: 'SublatticePartitionSpec' object has no attribute 'site_name'.
+Intended: ValueError 'Sublattice ... multiplicity (3.0) exceeds host cation count (1.0) in ...'.
+The name site_name occurs once in melt_growth.py in v0.16.0 and not at all in v0.14.0.
+- Impact: Low. The input is wrong anyway and the run stops either way; only the explanation is lost.
+- Suggested repair: Replace site_name by name and add a test that expects the ValueError.
+
+### W36A-M3: Wannier import refuses every file whose alat differs slightly from |a1|, for example after vc-relax, for all lattices
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/abinitio.py:7826-7836
+- Description: Same cause as W36A-1, but another and common situation. After a variable-cell relaxation Quantum ESPRESSO keeps the original alat as unit, so |a1| of the relaxed structure differs from it by about 1 %. The code scales K-POINT with |a1| of the given structure, the mesh check then fails, and the file is refused also for simple cubic and hexagonal cells. The message blames the mesh and does not mention the length unit. Leaving out the structure or giving kpoints_crystal avoids the stop.
+- Evidence: Own XML files, exact model bands, structure given.
+v0.16.0: cubic 4x4x4 with alat = 1.010, 1.031 and 0.980 |a1|, and hexagonal 5x5x5 with alat = 1.01 |a1|: all ValueError '<K-POINT> entries in atomic_proj.xml do not form a uniform (4,4,4) grid modulo reciprocal lattice vectors'.
+With alat = |a1| the same cells give error 0.0000 eV.
+v0.14.0 refused these files too, as it refused all wrapped meshes.
+- Impact: Medium. Bands on a relaxed cell are a normal step. The stop is loud, but the message sends the user to the mesh. The files were written by my script, not by projwfc.x.
+- Suggested repair: Find the scale from the K-POINT values themselves (least squares of k against the mesh), or accept alat as an argument. Say in the error message that the length unit may not match the structure.
+
+### Found correct and not checked: materials-ce
+
+- Found correct: Checked and found correct at v0.16.0, with the reference used: - Vapour growth: amounts of pure solids in nine gas/solid systems, 40 random feeds each (own dual Gibbs minimiser); driving forces in the plain gas for traces down to 1e-25; exactly stoichiometric halide gases; alloy amounts for (Ga,In)As, (Zn,Cd)S, (Zn,Cd)O, also with a limiting anion. - Melt growth: flash of A(Ti,Zr)O3 with three energy zeros (own flash), 60 mixed-site compounds (atom counting), 80 ideal alloys with a 0-mol flux (own lever rule), crystallisation limit and eutectics (own bisection). - XRD unmixing: 60 noise-free and 50 noisy random mixtures with independent strains (known input weights). - Containers: closed reactions from enthalpies and from enthalpies with entropies (hand thermochemistry, tabulated 298 K data). - Leaching: Pb, Al, Zn, Sn, Cu windows (hand values), coverage warning for Be. - Wannier import: seven lattices with atoms outside the home cell, wrapped, shifted, reordered and rounded k lists, unfolding of four supercell shapes on several meshes (own tight-binding models and own XML writer), as long as celldm(1) = |a1|. - Fermion FTLM/TPQ: three ensembles, multilayer model, complex hops, site permutations, extreme fillings (own Fock-space diagonalisation). The site-ordering repair gives the right densities. The pure-Python copy agrees with C++. - Cluster expansion: ridge parameter (own leave-one-out), space groups of about 500 noisy cells, per-site vacancy sums, entropy integration (exact Ising enumeration), three-site moves (enumeration, detailed balance by reading). - The corrected sign of R in tests/test_projected_wannier_landau_and_threads.py is legitimate. - cluster_expansion_eigen.hpp, post_growth_annealing.py, solid_state_synthesis.py and fluctuation_flex.py did not change between v0.14.0 and v0.16.0.
+- Not checked: - No file written by a real pw.x or projwfc.x run was available. W36A-1 rests on my own XML writer and the documented unit 2 pi/celldm(1). - Items judged only from unchanged code and not run: FM-12, FM-14, FS-13, FS-14, FT-6, FH-5, most of WAN and IO, SF-7, SF-9, MC-5, 6, 8, 9, 10, CEV, TI-2, TI-3, SRO-4, DEF-4, FTLM-5 to 9, GCTA-5, 7, TV-1 to 5, hull-flex items 1, 2, 4, 6, and items 2 to 4 of the second check of synthesis-xrd. - FLEX: one system at one temperature only; whether a B2g mode exists there at kT = 0.055 was not established independently. - The Fuller diffusion temperature (vapor item 5) and FM-10 run times were not checked. - reservoir_offset_fn appears to be ignored for solid solutions in vapor_growth.py:1530-1555; this was only read, not run. - Runs with several threads were not made. Times come from a machine shared with other agents. - W36A-9 rests on reading the test files and a text search, not on a script. - Thermochemical data in my scripts are rounded 298 K values with constant enthalpy and entropy. The same numbers went to the package and to the reference, so comparisons are unaffected, but the absolute conditions are approximate.
+
+### W36B-1: Quasi-2D T_N of XY magnets drops to zero as soon as Jz has the sign opposite to |Jxy| antiferromagnetism
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/sse_qmc.py:1059-1103, 1500, 1544; cpp/sse_qmc_eigen.hpp:204-258, 521, 563; used at sse_qmc.py:2562-2567
+- Description: The fix for HQ-1 took the staggered signs from the Ising part of the bonds. The transverse staggered susceptibility, an XY quantity, now uses them too. For Jxy=1 with a small negative Jz, or Jxy=-1 with a small positive Jz, the Ising pattern is not the XY order, so the field returns the uniform response instead. estimate_quasi2d_neel_temperature feeds on it and reports a disordered paramagnet with T_N=0 and T_BKT=0. No warning is given. The older release was right.
+- Evidence of the first check: Square lattice L=8/12, J_perp=.1, both versions, same call:
+Jxy=1, Jz=0: T_N=0.590+-0.003 J, T_BKT=0.336.
+Jxy=1, Jz=-1e-6: v0.16 `T_N=0.000+-0.000 J, T_BKT=0.000 J regime=disordered_gapped_paramagnet warnings=0`; v0.14 .587(2), .331.
+Jz=-.2: 0.000; v0.14 .584(2).
+Jxy=-1, Jz=.2: 0.000; v0.14 .591(2).
+chi_perp_stag(L=12) at the lowest temperature .077 against 29.6.
+Own ED, 6-ring Jxy=.9, Jz=-.4: response at the XY Neel vector 1.9973, code .1980 (uniform value .1958).
+- Claim after the second check: T_N does not always drop to zero. It becomes 0 when the temperature grid lies above T_BKT; otherwise it falls to about T_BKT, 6 to 28 % low with a small error bar. Frustrated Jz is also affected: triangular Jxy=-2, Jz=.5 gives chi_perp_stag .08 where 24.5 is the XY order, and T_N 3 % lower.
+- Evidence of the second check: v1_perp_stag.py, own ED of a 2x4 ladder at 4 K: Jxy=1, Jz=-.3 gives chi_perp_stag .134(4) (C++) and .137 (Python), exact 2.504 for the XY Neel pattern and .128 for the uniform one. Cases with equal signs are right. v1c_square.py, square L=8/12, |Jxy|=2 meV, J_perp=.05 meV: Jxy=2, Jz=-.1 gives T_N=8.67(8) K, while its sublattice-rotated partner Jxy=-2, Jz=-.1 gives 11.08(37) K; v0.14 gives 11.08 for both. v1d_single.py, one lattice with grid from 9.5 K: T_N=0.00(0) and 'disordered_gapped_paramagnet', v0.14 8.99(15). Honeycomb L=6/9: 5.27(5) K against 7.37(30) K. No warning. Code: sse_qmc.py:1500-1544, 1846; sse_qmc_eigen.hpp:510-565.
+- Impact: High for easy-plane magnets whose Jz has the opposite sign to Jxy, or a frustrating Jz, for example cobaltate honeycomb models. Heisenberg and same-sign XXZ models are not affected.
+- Suggested repair: Use the XY gauge (sub_sgn / marshall_sgn) for transverse_staggered in both backends and keep the Ising signs for S_stag^zz only. Add a test that T_N is continuous through Jz=0.
+
+### W36B-2: run_classical_spin_mc(lattice, field_tesla=B) adds B to the field already in the lattice object
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/classical_mc.py:889-897
+- Description: To keep pinning fields, the code now sets new_h = ratio * lat.eff_field_meV + h_zeeman. eff_field_meV also contains the uniform Zeeman field with which the lattice object was built. A lattice built at 20 T and run at 5 T is therefore simulated at 25 T, and field_tesla=0 no longer switches the field off. The spec route still replaces the field, so the same model gives two answers. Neither the docstring nor the CHANGELOG says so, and there is no warning.
+- Evidence of the first check: Free classical spins, 5 K, exact Langevin function:
+`lattice built at 20 T, run at 20 T: M/Msat=0.8137; exact for 20.0 T: 0.6371; for sum: 0.8140`
+`lattice built at 20 T, run at 5 T: M/Msat=0.7043; exact for 5.0 T: 0.2174`
+`lattice built at 20 T, run at 0 T: M/Msat=0.6368; exact for 0.0 T: 0.0000`
+`spec with field 20 T, run at 5 T: M/Msat=0.2174`.
+v0.14.0 gave .6368, .2174 and .0001 on the lattice route.
+- Claim after the second check: As stated. The fix was meant to keep pinning fields (V13-97/V13-101), but eff_field_meV of a lattice from from_spec already contains the Zeeman term.
+- Evidence of the second check: v2_classical_field.py, classical dimers J=.8 meV at 6 K, own quadrature. Lattice built at 12 T, then run with field_tesla=0: M=.3642, exact 0 (the exact 12 T value is .3631). Run at 4 T: .4602, exact .1291 (the sum 16 T gives .4593). Run at 12 T: .6057, exact .3631. Run at -12 T: about 0. No warning. v0.14 gave -.0014, .1296 and .3642. Code: classical_mc.py:889-897, new_h = ratio*lat.eff_field_meV + h_zeeman.
+- Impact: High for a field scan that reuses one ClassicalSpinLattice built from a spec with a field. A lattice built at zero field, or a new lattice per field, is right.
+- Suggested repair: Store the uniform Zeeman part and the pinning part separately; replace the first and scale the second.
+
+### W36B-3: MaxEnt now stops far from the minimum and reports no warning; default DMFT spectra got up to seven times worse
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/analytic_continuation.py:908-909, 930, 954, 966
+- Description: To silence the false convergence warning (HD-6), the stop test was made relative to the norm of B V^T y. That norm scales as 1/sigma^2 and is of order 1e12 for noise-free input, so 1e-9 times it is no longer small. The Newton loop ends early and is marked converged. The fit then misses the data by many assumed errors: chi2/dof is 10 to 1e4 where the true minimum is far below 1. This is the default method of dmft_real_frequency_spectrum. Declared errors of 1e-6 now also give a false 'does not fit the data' warning. Noise of 1e-3 and above is not affected.
+- Evidence of the first check: dmft_real_frequency_spectrum, default maxent, relative L1 of A(w) to own ED plus Bethe Dyson; code v0.16 / v0.14 / own converged Bryan solver:
+t=1, U=6, 1.5 K: .584 / .083 / .082; chi2/dof 40.4 / .0069.
+t=1, U=8, 3 K: .805 / .308 / .234; 17.8 / .33.
+t=250, U=1100, 45 K: .146 / .044 / .060; 9650 / .047.
+Warnings in v0.16: [] in all cases.
+Page parameters (maxent_v16, v14): U/D=1.6 .152, .097; 2.2 .119, .044; 2.8 .185, .023; 3.4 .505, .164.
+continue_maxent, 3 Gaussians, exact data: distance to own solver .0286 (v0.14 0.0000), chi2/dof 8.3; bosonic .0424 (0.0000).
+Exact data, declared error 1e-6: `chi2/dof 9.1 W:MaxEnt solution does not fit`.
+- Claim after the second check: As stated. The error reached a factor 17 in one of my DMFT cases. The published continuation panel is affected too, see W36B-M1.
+- Evidence of the second check: v3_maxent.py, exact data, L1 of A for v0.16 / v0.14 / own Bryan solver: two bands 3 K .171/.117/.117 (chi2/dof 73 against 3e-5); asymmetric metal .388/.154/.158; semicircle .110/.060/.060; Mott self-energy 1.525/.953/1.022. v3b_dmft_route.py, default DMFT route against own impurity ED: U=460 meV .103/.041 (chi2/dof 1.2e4); U=1000 meV .154/.009. No warning in v0.16. With a declared sigma of 1e-3 or 1e-4 the result equals my solver. Declared 1e-6: chi2/dof 1.7 to 3.0, own .69 to .85. Code: analytic_continuation.py:908-968; the stop limits scale with |B^T y|, which is huge for small sigma.
+- Impact: High. Noise-free input without sigma_err is the default for the ED, DMFT and FLEX routes, and maxent is the default DMFT method. Declared Monte Carlo noise of 1e-4 or more is safe.
+- Suggested repair: Stop on the Newton decrement (expected decrease of the objective below about 1e-3) and keep that as the convergence flag. Warn when chi2/dof exceeds 1 for undeclared errors too. Test against an independent fixed-alpha minimiser over the full alpha ladder, not at one alpha.
+
+### W36B-4: project_noisy=True no longer projects noisy data for Pade; whether it does depends on the energy unit
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/analytic_continuation.py:1181-1194 (threshold), 1455-1465 (scalar sigma_err dropped)
+- Description: For HP-8 the causal projection is now applied only if the smallest Pick eigenvalue is below -1e-3 * max(1, max|G|). The Pick matrix is built from G in 1/meV, so this eigenvalue shrinks with the energy unit. For band widths of 30 meV and more the test hardly ever fires, and noise of 1e-4 is ignored in every unit. The user asked for the projection (it is the default of continue_matsubara) and gets an unprojected Pade spectrum without a message. A scalar sigma_err does not help, because continue_matsubara passes None to Pade in that case.
+- Evidence of the first check: Three Gaussians, N=32, 8 seeds, continue_matsubara(method='pade'), relative L1 median/max:
+noise 1e-3, unit x1: .104/.111, projected 8/8. Unit x30, x300, x3000: .467/.629, projected 0/8, warned at most 1/8. v0.14: .102/.151, projected 8/8 in all units.
+noise 1e-4: .352/.420, projected 0/8, warned 0/8 in all units; v0.14 .096/.107.
+Semicircle, 1e-3, x30: .105 against .040.
+Unit x100, noise 1e-3: `sigma_err scalar: median L1 0.467 projected 0 /8`, `array: 0.106 projected 8 /8`.
+- Evidence of the second check: v4_pade_units.py, two semicircles, 40 frequencies, continue_matsubara(method='pade') with default arguments, 8 seeds. Noise 1e-3: energy unit x1 gives L1 .071 and projects in 8/8; the same data in units x20 or x200 give .392 (max .48) with 0/8 projected and 0/8 warned. Noise 1e-4: .140 (max .395) in all units. Noise 1e-5: .125 (max .256). v0.14: .057 to .069 for all three noise levels and all units, 8/8 warned. Code: analytic_continuation.py:1188-1194, limit 1e-3*max(1, max|G|) in absolute units.
+- Impact: Medium to high for noisy Matsubara data in meV with a band of hundreds of meV: there |G| is far below 1, so the noise gate practically never opens. For exact ED or DMFT data the new depth choice is better than v0.14.
+- Suggested repair: Make the Pick matrix dimensionless (scale G by the first frequency or by |G(iw0)|). Decide with the declared error, or with a noise estimate from the tail. Weight the projection by the errors so that it cannot distort nearly exact data. Pass scalar errors on, and warn when a violation is ignored.
+
+### W36B-5: Bilayer band insulators are now labelled metal or Fermi liquid unless kT is below about 1 % of the gap
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/dmft.py:2801-2809
+- Description: The new rule demands -Im G00(i pi T) < 0.05/(D+t_perp). In a band insulator this quantity is about pi kT <1/e^2>, so it is linear in T and passes only at very low temperature. It does not measure the density of states at the Fermi level. Half-filled bilayers with t_perp > D, which v0.14 named correctly, are now called noninteracting_bilayer_metal (U=0) or correlated_bilayer_fermi_liquid. The limits 0.015, 0.05, 0.12, -0.45 and 0.5 have no derivation or tag.
+- Evidence of the first check: run_bilayer_rung_cdmft, half filling, converged, exact U=0 gap 2(t_perp-D):
+t=120, t_perp=600 meV, U=0, gap 720 meV: 20 K band insulator; `80 K noninteracting_bilayer_metal; 300 K noninteracting_bilayer_metal`.
+t_perp=300, gap 120 meV: metal already at 20 K.
+U=200, t_perp=600: 80 and 300 K correlated_bilayer_fermi_liquid.
+t=1, t_perp=2.5, default T=1.5 K: metal, with -Im G00*(D+t_perp)=.532 against the limit .05; gap 1 meV; label right only up to .1 K.
+v0.14.0: bonding_antibonding_band_insulator in all these cases.
+- Claim after the second check: As stated. The limit .05/(D+t_perp) does not depend on temperature, but -Im G(i pi kT) of an insulator grows with T. Numbers are right, only regime_diagnosis is wrong.
+- Evidence of the second check: v5_bilayer.py, U=0, D=160 meV: t_perp=400 (gap 480 meV) is a band insulator at 20 K, but 'noninteracting_bilayer_metal' at 77 and 290 K. t_perp=200 (gap 80 meV) is called a metal at 20 K. t=1, t_perp=6 (gap 8 meV) is called a metal at 1.5 K, the default temperature. U=60, t_perp=400 at 290 K: 'correlated_bilayer_fermi_liquid'. My quadrature gives -Im G00(iw0)=1.48e-4, equal to the code; the limit is 8.9e-5 and a metal has about 1e-2. v0.14 labelled these cases and an overlapping-band metal correctly. Code: dmft.py:2801-2809.
+- Impact: Medium: label only, but at ordinary temperatures it is wrong for most half-filled band insulators. The original HD-3 cases (doped metals, strong dimers) are now right.
+- Suggested repair: Extrapolate -Im G(iw_n) to zero frequency from the first two or three points, or test the renormalised band edges eps +- t_perp + Re Sigma(0) - mu against the band width. Keep the conditions on double occupancy and rung correlation for the correlated cases.
+
+### W36B-6: Spin-wave energies on 2D tori and custom lattices are wrong at every momentum that the cluster does not contain
+
+- Status: **partly confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/lswt.py:313-320
+- Description: The Bloch phase of a bond across the periodic boundary needs the minimum-image vector. The CL-10 fix sets minimum_image_lengths only for heisenberg_xyz_chain and spin1_haldane_chain. All 2D torus families and from_unit_cell lattices, even a plain ring, still use the long vector. The default path has 27 points and most are not cluster momenta, so the plotted dispersion is wrong there. Nothing is reported. V13-40 tests only the K point, where a 3x3 torus happens to be exact.
+- Evidence of the first check: Ferromagnets on the default path, against own spin-wave energies:
+`triangular_2d 3x3: q points with mean-energy error >2%: 22/27, max error 1.549 of bandwidth 4.60 meV; warnings []`
+`triangular_2d 6x6: 18/27, max error 1.106`
+`jkgamma_j3 J only 3x3: 22/27, max error 0.375 of bandwidth 1.60 meV`
+`square from_unit_cell 6x6: 16/27, max error 0.497 of 3.34`
+`ring from_unit_cell 6 sites q=.55,1.7: mean energy [0.5436 1.3077] exact [0.2475 1.2288]`.
+At M on 3x3 tori the intensity on the true modes is 0.000.
+- Claim after the second check: The output is the exact S(q,w) of the finite torus, as the docstring of from_classical_lattice says; it is not an error of the solver. The defect is that run_lswt_experiment and the README promise magnon dispersions, the default Gamma-K-M path is mostly incommensurate with the cluster, chains use the other convention, and nothing warns.
+- Evidence of the second check: v6_lswt.py. Mode energies are the same at every q (spread 7e-15) and their mean equals the exact spin waves of the finite torus to 6e-15. Against the infinite lattice: triangular 3x3 up to 2.02 of 5.85 meV off, 25 of 33 path points off by more than 2 %; 6x6 up to 1.47 meV; square from_unit_cell 6x6 up to .64 of 4.21 meV. The chain family follows the infinite dispersion exactly. Identical in v0.14. No warning.
+- Impact: Medium. A user who reads branches or velocities from the default 3x3 or 6x6 path gets wrong dispersions; at cluster momenta the result is right. Pre-existing.
+- Suggested repair: Use the lattice translation stored for each bond, as SSE does for from_unit_cell, for all periodic families. Test one incommensurate q per family against the analytic dispersion.
+
+### W36B-7: Automatic window of continue_dynamic_susceptibility is too small for RPA-enhanced susceptibilities; the main peak sits at the edge without a warning
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/analytic_continuation.py:2315-2340 (window), 2438-2456 (edge test)
+- Description: The new default window is 3.5*sqrt(C2/chi0), or a half-decay estimate. Near a magnetic instability chi0 grows while C2 and the band width stay fixed, so the window shrinks below the band width. MaxEnt then presses the missing weight into the last grid points and Im chi peaks there. The edge test looks at the share of chi''/w in the outer 10 %, which is small when chi0 is large, so it stays silent. This is the remainder of HD-5: the old fixed 600 meV window failed too.
+- Evidence of the first check: Own Lindhard/RPA function, t=180 meV, kT=40, q=(pi,pi), band width 1440, relative L1 after 43 meV broadening:
+U chi0=.7: window 1101, L1 .528, peak 1095 (exact 195), warnings 0.
+U chi0=.9: `window 880 L1 0.953 peak 880 exact 130; warnings 0`.
+U chi0=.97: window 880, L1 1.005, peak 880 (exact 115), warnings 0.
+With tail_c2 given: windows 638 and 349, L1 1.43 and 1.59, one edge warning each.
+Explicit window 1800, U chi0=.9: L1 .292.
+all_dissipative_causal True and max_static_sum_rule_rel_error 0.0 in every case.
+- Claim after the second check: introduced_by_fix should be true: for bands up to about 600 meV wide v0.14 was right by default. In two of my three failing cases one edge warning appears; at Stoner .95 there is none.
+- Evidence of the second check: v7_rpa_window.py, own triangular-band bubble, t=60 meV (width 540 meV), kT=12 meV, default window. Stoner .8: window 353 meV, L1 .596, peak at 352 (exact 60). Stoner .9: window 264, L1 .903, peak at 265 (exact 40). Stoner .95: L1 .796, peak at 265 (exact 30), and no warning. Stoner .6 and the bare bubble are fine. With explicit +-900 meV: L1 .016 to .15. all_dissipative_causal is True in all cases. v0.14 with its default window of 600 meV gave .015, .031 and .094. Code: analytic_continuation.py:2320-2341.
+- Impact: High for RPA near a magnetic instability, the main use of this route: a false peak at the window edge replaces the paramagnon. An explicit omegas_meV covering the band avoids it.
+- Suggested repair: Take the window from the band width (or from the decay of the bare bubble) and never below it. Test the edge on Im chi or on the second moment instead of chi''/w, and pass on the inner solver warnings.
+
+### W36B-8: New 'branch' key of ED-DMFT scans calls Mott insulators metallic above kT of about U/35
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/dmft.py:3106, 3167
+- Description: The key that was added for V13-55 is just 'insulating' if Z < 0.03 else 'metallic'. Z here is taken from the first Matsubara frequency, and in a Mott insulator it grows as (2 pi kT/U)^2. At moderate temperature it passes 0.03 while the state is still an insulator. The same solution is called mott_insulator by run_ed_dmft, whose limit is 0.12. The limit has no comment or tag.
+- Evidence of the first check: scan_ed_dmft_stm and run_ed_dmft, t=1, n_bath=3, insulating start:
+`U/D=6.0 U/kT=28 T=5.0: scan Z 0.0525 branch metallic | run_ed_dmft mott_insulator d 0.00355`
+`U/D=10.0 U/kT=29 T=8.0: scan Z 0.0461 branch metallic | run_ed_dmft mott_insulator d 0.00126`
+`U/D=6.0 U/kT=46 T=3.0: scan Z 0.0196 branch insulating`.
+In the coexistence region at kT/D=.008 the label is right.
+- Claim after the second check: As stated. Z=1/(1-Im Sigma(iw0)/w0) of an insulator grows as T^2/U^2, so a fixed Z cannot separate the branches. The V13-55 acceptance only asks for a key containing 'branch'.
+- Evidence of the second check: v8_branch.py. t=200 meV, U/D=4, 500 K: scan_ed_dmft_stm says branch 'metallic' (Z=.0342), while run_ed_dmft for the same point says 'mott_insulator'. Own impurity ED: -Im Sigma at the first two frequencies 3819 and 1344 meV, a diverging Mott self-energy. t=60 meV, U/D=7.5, 290 K: Z=.0311, the same contradiction. At lower temperature the tag is right. Code: dmft.py:3106, 3167 (Z<.03).
+- Impact: Low to medium: needs U/kT below about 40. At the usual few kelvin the tag is right. Reusing the phase_diagnosis logic would repair it.
+- Suggested repair: Judge by the slope of Im Sigma between the first two frequencies (diverging or vanishing), or use the same rule as phase_diagnosis.
+
+### W36B-9: SSE S(q,w) and 1/T1 depend silently on the requested frequency window
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/sse_qmc.py:2101-2330 (continue_sse_dynamical_structure_factor)
+- Description: The internal MaxEnt grid is the symmetrised user grid. If the user asks only for low energies, all spectral weight must fit into that window, because the static sum rule is imposed. A peak appears at the edge and 1/T1 changes. If the grid has no point at zero, 1/T1 is taken at the smallest positive frequency. Neither case gives a warning. Since v0.15 the result is interpolated from an internal grid, so the fix is now easy.
+- Evidence of the first check: 8-site ladder, 14 K, same SSE run:
+grids -10..10, 0..10, -3..10: `S(q1; 0,1,2,4)=[0.742 0.927 0.785 0.175] 1/T1=7.05e+04`.
+`0..2 (narrow): S(q1; 0,1,2)=[0.636 0.196 37.286] 1/T1=4.892e+04 c2err=0.10 warn=0`, i.e. S at 2 meV is 47 times too large and 1/T1 is 31 % low.
+`0.5..10: 1/T1=8.245e+04`, 17 % high, warn=0.
+Own ED weights 2.849/.895/.556, code on wide grids 2.79/.88/.57.
+- Claim after the second check: Worse than reported: for windows below the band edge 1/T1 becomes zero to machine precision, not merely inaccurate. The internal grid is symmetric now, but it still ends at the requested maximum.
+- Evidence of the second check: v9_sqw_window.py, SSE for a 10-site ring, J=2 meV, 20 K, reference broadened own ED. Default grid: S(pi; 0,1,2,4)=.434, .522, .507, .253 and 1/T1=4335 (ED .37, .47, .50, .31). Window 0..4: S(4)=.998, 1/T1=3349. Window 0..2: S(0)=S(1)=0, S(2)=128, 1/T1=1.8e-86. Window 0..1: 1/T1=1.4e-80. Symmetric -2..2: 1/T1=8.6e-83. No warnings; only the f-sum audit value shows it (.84).
+- Impact: Medium to high. Zooming into the low-energy part, natural for NMR 1/T1 or a gap, silently gives zero. Pre-existing for symmetric windows; the V13-39 fix did not cover it.
+- Suggested repair: Always continue on an internal grid that covers the default width (and contains zero), then interpolate to the requested points. Warn if c2 is missed by more than a few per cent.
+
+### W36B-10: Regression test for the SSE staggered signs passes on the unfixed code
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_wp36_audit_regressions.py, test_wp36_sse_staggered_signs...
+- Description: The test for HQ-1 asserts only S_stag > 0.1. The defect did not give zero; it gave about .27 where the exact value is .69. The test therefore passes on v0.14.0, which has the defect. Its docstring also claims coverage of the entropy uncertainty, but no such assertion exists. There is no regression test for the DMFT labels, the MaxEnt minimiser, the stiffness geometry, vacancies or the LSWT path, although three of these broke again in v0.15.
+- Evidence of the first check: Body of the test on both versions (8-ring, bonds -1/+.8, 3 K):
+v0.14.0: `S_stag = 0.2765836495494889 assertGreater(.,0.1) -> True ; exact 0.689569942935933`
+v0.16.0: `S_stag = 0.6281710420574276 assertGreater(.,0.1) -> True ; exact 0.689569942935933`.
+- Claim after the second check: As stated. The gap is wider than this one test, see W36B-M4.
+- Evidence of the second check: v10_test_body.py, the test body with its seed 7: S_stag=.628 (v0.16), .277 (v0.14), .277 (v0.13), exact .6896. assertGreater(.,0.1) is True in all three. The module docstring claims a test of the 'entropy uncertainty', but no assertion on it exists. m3_mutation.sh: tests/test_wp36_audit_regressions.py passes 5/5 with sse_qmc.py replaced by its v0.14.0 version.
+- Impact: Medium: the defect the test is named after can return unnoticed. Comparing with the exact .6896 in units of the error bar would catch it.
+- Suggested repair: Compare with the exact value in units of the standard error (batch_zscore) and add the old sign choice as a negative control.
+
+### W36B-M1: The published MaxEnt continuation curve was regenerated with the solver that stops too early
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: docs/spectroscopy_arpes_rixs_results.json, tab1.continuation (maxent, l1_maxent); docs/spectroscopy_arpes_rixs_explorer.html:351, 574; cause analytic_continuation.py:908-968
+- Description: The page compares Nevanlinna, MaxEnt and Pade with the exact impurity spectrum and prints the L1 distances. The MaxEnt curve shipped with v0.14.0 was the converged Bryan result. The one shipped with v0.16.0 is not converged (W36B-3): it is farther from the exact spectrum and from the MaxEnt solution, and the printed number (.209) understates the method. The code under test does not reproduce the shipped curve either; the page was made from a modified tree (git_dirty true). The V13-56 repair of the error band is itself correct.
+- Evidence: b3_page.py, own impurity ED (chain bath, U=3.2 meV, 15 K) and own Bryan solver. The exact curve on the page equals my ED (L1 .0003). MaxEnt L1 to exact: page v0.14.0 .1694, page v0.16.0 .2090, code v0.16.0 .178, code v0.14.0 .1694, own converged solution .1701. Distance of the page curve from my converged MaxEnt: v0.14.0 .0015, v0.16.0 .165. chi2/dof of the v0.16.0 code for these data: 72.8 without a warning; own 1.2e-4. The page's Nevanlinna value .1637 is again not what the code gives for my G (.213), as V13-137 describes.
+- Impact: Medium: one public figure and one printed number are wrong, though the qualitative message (three peaks) survives. It shows W36B-3 at the project's own default settings.
+- Suggested repair: Repair the MaxEnt stop rule (W36B-3), regenerate the panel from a clean checkout, and let a test compare the shipped l1_maxent and chi2/dof with a fresh run.
+
+### W36B-M2: 3D winding crossing reports a Neel temperature for decoupled layers when the stacking vector is not the last lattice vector
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/sse_qmc.py:2424-2447 (estimate_3d_sse_winding_crossing, guard on rl[:, 2]), 396-424
+- Description: The guard against decoupled layers looks only at stiffness column 2, which is the third orthonormalised lattice vector and not the weakly coupled direction. If the user puts the stacking vector first, column 2 is an in-plane direction, the guard passes, and the finite-size crossing of the 2D stiffness is returned as a 3D transition with crossed=True. This was item 7 of the second check in the handoff (read only, not run); the auditor marked it not tested. Separately, a temperature grid that misses the crossing returns T_N=0.0 +- 0.0 without a warning; only the key crossed=False shows it.
+- Evidence: b1_stack_axis.py, L=4/8, J=1 meV, J_perp=0, exact T_N=0 for Heisenberg layers. Stacking last: NaN with a warning (4 of 4 runs). Stacking first: Heisenberg T_N=.491(10) and .498(8) J; XY .561(10) and .548(6) J, where T_BKT=.343 J; crossed=True and no warning in all four. v0.14.0 gives the same numbers. s1_3dcross.py: for J_perp=.3 J both axis orders give the same T_N (.647 to .661), so real 3D transitions do not suffer. b5_grid_out.py: cubic antiferromagnet, grid .6 to .8 J or 1.1 to 1.3 J: T_N=0.0 +- 0.0, no warning (literature .946 J).
+- Impact: Low to medium. Crystals are usually set with c as the stacking axis; a monoclinic or reordered cell, or a chain or layer stacked along a, triggers it. The result is a plausible number with a small error bar.
+- Suggested repair: Apply the guard to the smallest of the three stiffness columns (every direction must be nonzero in units of its error), and return NaN with a warning when no crossing lies on the grid.
+
+### W36B-M3: New entropy error bar leaves out the entropy below the lowest temperature, and the phase-map function drops the error
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/sse_qmc.py:3056-3065 (s_err), 2965-2977 (gamma(0)=0 start); 2860-2877 and 3197-3246 (scan_sse_thermodynamic_map)
+- Description: entropy_err_J_per_mol_K combines the fit covariance with the change under weaker smoothing. The assumption that C/T rises linearly from zero up to the first temperature is not varied, although it dominates when the grid starts above the specific-heat maximum. The bar is then several times too small. The sum rule at high temperature cannot repair it, since it also distorts C at the first point. In addition scan_sse_thermodynamic_map, the function HQ-5 was about, computes the reconstruction but returns no entropy error.
+- Evidence: m1_entropy_err.py, 8-site clusters, own full ED, 5 seeds, grid 2 to 48 K. AF ring J=.25 meV: S(2 K) is -.346 off with reported error .053, and C(2 K) is 7.62 instead of 2.50 J/mol K. AF ring J=.42 meV: -.163, error .051. FM ring J=-.42 meV: -.405, error .066. s3_entropy.py, J=.15 meV from 1.5 K: rms pull 8.4. Negative control, grid from .4 K: AF rings +.063 with error .088 and +.118 with error .116; honeycomb +.026 with error .061. dataclasses.fields(SSEThermodynamicMapResult) has no field with 'err'.
+- Impact: Medium. Many rare-earth magnets have J of 1 to 5 K, and measurements often start at 1.8 or 2 K. The user now sees an error bar and will trust it.
+- Suggested repair: Add the change of S under a second low-temperature assumption (for example C constant or gapped below T_min) to the error, warn when C/T is largest at the first temperature, and return the error from the map.
+
+### W36B-M4: Most fixes of this area have no regression test: five modules can be put back to v0.14.0 without a failure in the related tests
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: false
+- Location: tests/test_wp36_audit_regressions.py:113-143; tests/test_sse_qmc.py, test_lswt.py, test_classical_mc.py, test_fermion_sectors_impurity_and_dmft.py, test_analytic_continuation_and_mps_dynamics.py
+- Description: I replaced one module at a time by its v0.14.0 version in a private copy of v0.16.0 and ran the related v0.16.0 tests. Only two fixes are noticed: the automatic Pade depth (V13-47) and the direction of the SSE susceptibility (V13-37, by the random ED harness). Nothing notices the old staggered signs, the 3D-crossing limit, the entropy bias, the frequency grid, the LSWT path, the hyperhoneycomb coordinates, the classical-field change, the band-insulator label, the branch tag, the MaxEnt stop rule, the causality test or the RPA window. This explains why W36B-1 to W36B-5 and W36B-7 passed.
+- Evidence: m3_mutation.sh. lswt.py: test_lswt 4/4 and test_stage7 6/6 pass. dmft.py: test_fermion_sectors_impurity_and_dmft 4/4 pass. classical_mc.py: 5/5 pass. kitaev3d.py: test_wp36 5/5 and random_ed_spin_ground_state 10/10 pass. analytic_continuation.py: the three continuation tests pass, only test_wp36_pade_auto fails. sse_qmc.py (C++ part unchanged): test_wp36 5/5 and seven tests of test_sse_qmc pass; random_ed_spin_thermal.TestSamplingRoutes fails on chi, and passes with the original file (baseline run). Not run: the full suite, the slow tests and the cross-check suites. audit_repro.py ships in docs/audits, but no CI workflow, tool or test calls it.
+- Impact: Medium to high for the project: regressions in these fixes stay invisible, and this version already contains several.
+- Suggested repair: Turn the V13-33 to V13-56 acceptance checks into unit tests against analytic or own ED references in error-bar units, with one negative control each, or run audit_repro.py in CI.
+
+### W36B-M5: Default Pade result at a fixed frequency depends on the output window that the user asks for
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/analytic_continuation.py:1274-1318 (depth score uses the negative weight on the requested grid w_real)
+- Description: With n_pade_points='auto' the depth of the continued fraction is chosen from the negative spectral weight summed over the user's output frequencies. For noisy input another window can select another depth, so A at the same frequency changes between a zoomed plot and a full plot. No warning is given and the candidate spread is not reported. v0.14.0 used a fixed depth and had no such dependence. Exact data are not affected.
+- Evidence: m2_pade_window.py, two three-band model spectra, 64 frequencies, eta .06, 6 seeds, windows +-1, 3, 6, 12. Largest relative L1 change of A for |w|<1. Noise 0: .000. Noise 1e-5: .132. Noise 1e-4: .356 and .109. Noise 1e-3: .000 and .349. The median is 0 to .056, so only some seeds are affected. The error against the exact spectrum is of similar size (.17 to .42) for either window. v0.14.0: .000 in all 12 cases.
+- Impact: Low to medium: needs noise of about 1e-5 or more, where Pade is unreliable anyway. It is confusing, because two plots of the same data disagree.
+- Suggested repair: Choose the depth on a fixed internal grid that covers the spectrum (from the moments of the data), and report the spread over the acceptable depths.
+
+### Found correct and not checked: sse-cont-dmft
+
+- Found correct: References are mine unless noted. SSE (C++ and Python): S_stag, uniform chi_zz and chi_xx, M, u on 6-8 site rings, chains and ladders with mixed-sign XXZ bonds, full g tensors and tilted field directions, against dense ED with standard errors over seeds. Stiffness of bernu_12, kagome 2x2, triangular 3x3, cylinders and from_unit_cell cells against twisted-boundary ED. T_N of square stacks J_perp/J=.06-.3 against the Yasuda formula. Entropy reconstruction for J=.35-.8 meV. Edited custom_bonds and honeycomb vacancies in SSE, ED, MPS, CAMPS and SymmetryReducedSolver. Classical/LSWT: hyperhoneycomb geometry and S(q) (high-T series); honeycomb K point; free-spin magnetisation on the spec route (Langevin function). Continuation: default Pade on random poles (up to 10), semicircle, gapped and three-Gaussian spectra, noise 0-1e-3, bosonic data with at least 24 frequencies, unit scales 1-240, 5 different output windows: at least as good as v0.14. FLEX route with Pade against my own long-double Thiele code. MaxEnt with declared noise 1e-3 against my own dual Newton Bryan solver (.004). Causality flag of susceptibilities at scales 1e-9 to 1e3. Published data: FLEX maps (1 %), DMFT tab 3 spectra (0.1-3.8 %) and the MaxEnt error band agree with my recomputation. DMFT: Z, n, d and G(iw) of single-site solutions (metal, insulator, doped; 2, 3 and 4 bath levels; also the pure-Python copy) against my own ED of the returned bath, and the Bethe self-consistency recomputed. C++ scans follow initial_guess at each point. Speed: default Pade .3-.9 s per call (v0.14 .03-.5 s); MaxEnt .1 s (v0.14 2-5 s, but see W36B-3).
+- Not checked: Not run: coverage of the MaxEnt error bars (ANC-15); second-check SSE item 7 (stacking vector that is not the last lattice vector); filling records of compare_bilayer_cdmft_and_clusters (DMFT-10); SSD-5, SSD-13 to SSD-16, CM-8 and CM-11 (by reading or diff only); mutation runs for the QS and QD groups; Shastry-Sutherland and bernu_21 stiffness against ED (cluster too large, only run for plausibility); honeycomb J-J3 stiffness on 3x2; multi-orbital and bilayer FLEX continuation with off-diagonal self-energies; optical conductivity magnitude; continuation_target='greens_function'; square_2d DMFT against my own lattice sum; DMFT with more than 4 bath levels. SSE-12 could not be reproduced and is reported from the code only. My own Bryan reference is not converged for the case t=250, U=1700 meV, so that line of maxent_dmft_route.py is not used. For W36B-3 the exact self-energy is that of the finite-bath impurity, which is the quantity the package continues. MaxEnt accuracy in SSE S(q,w) was tested only at the SSE noise level, where the early stop has no effect. impurity.py and impurity_eigen.hpp changes outside the DMFT calls were left to the other agents. I ran no tests or acceptance checks of the package, apart from the body of one unit test.
+
+### W36C-1: t-J with Dm on 2D clusters: DM vectors of some bonds point the wrong way
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:3204-3212 (_solve_tj_with_dm_exact_ed)
+- Description: The new exact solver for t-J with Dm (v0.16.0) decodes a site index as x + lx*y. The model numbers its sites as (x*ly + y)*n_layers + layer. For ladders and planes the rule that turns the periodic wrap bond therefore acts on wrong bonds. The energy is wrong without a message. Chains and rings are right, and the tests cover only those.
+- Evidence of the first check: 3x2 open, 4 electrons, Dz=0.35: code -4.456093, own ED -4.474738. The same cluster given as 2x3: code -4.474738. 6 electrons, Dz=1.2: -3.817592 vs own -4.198339. 3x2 periodic in x: -5.444908 vs -5.413924 and -4.292888 vs -5.091124. 2x3 periodic in y: -4.661666 vs -5.091124. My ED with exactly the bonds reversed that the wrong decoding selects reproduces every code value.
+- Claim after the second check: As claimed. The error appears when lx differs from ly, or with more than one layer and lx > 2. The orientation of some bonds is then reversed. 1D chains and rings, 2x2 and 2x1x2 are right.
+- Evidence of the second check: v01_tj_dm.py, own Jordan-Wigner ED, open clusters, t=1. 3x2, 5 electrons, J=0.4, Dz=0.4: code -3.332486, own -3.410001. 3x2, 4 electrons, Dz=0.1: -4.249550 against -4.251401. 3x2, 3 electrons, J=0.7, D=(0.25,-0.4,0.6), hz=0.5: -5.108786 against -5.089036, while the same cluster entered as 2x3 gives -5.089036. 3x1x2 bilayer: -4.775222 against -4.840067. Chains, 1x5, 2x2 and 2x1x2 agree. The routine decodes a site as x + lx*y, but the model numbers sites as (x*ly + y)*n_layers + layer.
+- Impact: Any t-J ladder or bilayer with Dm gets a wrong energy, and the energy depends on which axis is called x. In v0.14 Dm was ignored completely.
+- Suggested repair: Take x, y and layer from native.site_coords() (or the lattice formula of TJLatticeModel). Add a test that a 3x2 and a 2x3 cluster have the same energy.
+
+### W36C-2: Finite-temperature spin dynamics of a t-J model ignores the number of electrons, without a message
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py:1988 (run_finite_t_spin_dynamics, barthel_tfd route for t-J); also run_metts_thermodynamics alone
+- Description: The TFD state is grand canonical at mu = 0 for every t-J input. n_holes, n_up and n_down do not enter. The docstring does not say it, there is no warning and no ensemble key. run_purification_thermodynamics does warn. The gap is old for larger models; the V13-100 fix opens it for models with 5 sites or fewer, which used to stop.
+- Evidence of the first check: Open 4-site chain, J=0.8, 20 K, equal-time S(pi) (integral / 2 pi). n_holes = 0, 1, 2, 3: code 0.1915 four times. Own canonical values: 0.3013, 0.2107, 0.1318, 0.0625. Own grand-canonical value at mu = 0: 0.1915, with 2.71 electrons. Warnings: none. METTS alone on 3 sites with one hole: also no warning.
+- Claim after the second check: As claimed. The function returns the grand canonical ensemble at the given mu (default 0) and ignores n_holes, n_up, n_down and n_elec without a message.
+- Evidence of the second check: v02_tj_fill.py, 2x2 open, J=0.6, 15 K, static S(pi,pi). The code gives 0.1926 for n_holes=0, 2 and 3 (spec) and for an object with n_holes=2. Own canonical values: 0.3208, 0.1320, 0.0625. Own grand canonical value at mu=0: 0.1925 with <N>=2.666. No warning, nothing in the audit field, nothing in the docstring.
+- Impact: S(q,w) and 1/T1 of a doped t-J cluster belong to an unrelated filling. A doping scan gives a flat line.
+- Suggested repair: Refuse a stated filling, or project to N as run_tj_thermodynamics(ensemble='canonical_n') does. At least warn and write the ensemble and mean N into the result.
+
+### W36C-3: Dm of a t-J spec is used by run_experiment('ed') only; other t-J functions drop it silently
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py to_tj_model (975-1110); tj_model.py compute_tj_pair_binding, run_tj_thermodynamics, compute_tj_dynamical_response; purification.py; thermo_dynamics.py
+- Description: RE-29 added Dm to run_experiment with ed; DMRG refuses it. Pair binding, thermodynamics, T=0 and T>0 dynamics and purification convert the spec with to_tj_model(), which has no Dm, and return the result without DM. Earlier versions ignored Dm everywhere; now two functions of the package treat one spec as different models.
+- Evidence of the first check: Open 4-site chain, J=0.5, Dz=1. Pair binding 0.656504, the same as with Dz=0; own 0.474249. run_tj_thermodynamics u(8 K) -0.487162; own -0.496605. Ground energy in compute_tj_dynamical_response -2.405646; own -2.531593. Purification -0.404116 with and without Dm. No warning in any of them.
+- Claim after the second check: As claimed: to_tj_model() drops Dm without a message. Pair binding, thermodynamics and dynamical response therefore use the model without DM.
+- Evidence of the second check: v03_tj_dm_routes.py, 5-ring, J=0.7, D=(0.3,0,0.8), 2 holes. run_experiment 'ed' gives -3.791018, equal to my value. Pair binding: 0.794676 (the D=0 value), own 0.814630. Thermodynamics u(9 K): -0.577548, own -0.600262. Ground energy of the dynamical response: -3.451427, own -3.791018. No warnings. 'mps' in run_experiment refuses correctly. See also W36C-M3: 'auto' drops Dm when a transverse field is present.
+- Impact: Energy and response of the same spec belong to two different Hamiltonians.
+- Suggested repair: Raise in to_tj_model() when Dm is non-zero, and let only the exact solver with DM opt out.
+
+### W36C-4: Layer fields of a t-J multilayer disappear when the spec has a vacancy
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:1047-1097 (_compact_tj_vacancies)
+- Description: The new code that removes vacant sites rebuilds the model as a custom graph. It passes hops, exchange, density bonds and potentials, but only the uniform hz=bz_eff. Site-dependent fields (layer_fields) are lost without a message.
+- Evidence of the first check: 3x1x2 bilayer, layer_fields (0.5, -0.3), vacancy at site 2: code -3.851030, own ED -4.175491. -3.851030 is exactly my value for zero field. Without the vacancy the layer fields are right (-5.697902, own the same); without the fields the vacancy is right (-3.851030).
+- Claim after the second check: As claimed.
+- Evidence of the second check: v03, 2x1x3 trilayer, layer_fields (0.6,-0.4,0.9), vacancy at site 1: code -3.120790, which is the value without fields; own -3.843643. Without the vacancy the code gives -4.885442, equal to mine. Adding a vacancy to a spec made by to_spec() loses the fields as well. _compact_tj_vacancies passes only the uniform hz.
+- Impact: Narrow combination: layer-resolved fields together with a vacancy in a t-J multilayer. The result is silently that of zero layer field.
+- Suggested repair: Pass base_m.site_hz[act_sites] to from_custom_graph, or refuse the combination.
+
+### W36C-5: Triangular and kagome lattices with Jx = Jy: spectra and energies now use different models
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/mps_dynamics.py:199 (_normalize_frustrated_jx_jy) used only there and in rixs_raman.py; missing in lab.py
+- Description: The V13-74 fix translates equal Jx and Jy into J only inside S(q,w), Raman and RIXS. run_experiment, FTLM and the plateau model still take the default J = 1 and ignore Jx and Jy. The acceptance check calls only S(q,w). When J is also given and Jz is not, the two paths also choose different Jz.
+- Evidence of the first check: Triangular 3x2 open, Jx=Jy=0.4, Jz=0.7. Own ED -1.363568; S(q,w) ground energy -1.363568. run_experiment ed, camps, mps -2.441857. FTLM u(20 K) -0.121325, own -0.041235. to_frustrated_2d_model() gives J=1.0, Jz=0.7. Kagome: -1.125 vs -2.025. J=1.4 with Jx=Jy=0.8: Jz is 0.8 in S(q,w) and 1.4 in run_experiment. No warning.
+- Claim after the second check: As claimed for the inconsistency between routes, which is new. The wrong energies in run_experiment and FTLM are old; only the spectra were repaired.
+- Evidence of the second check: v05_jxjy.py, triangular 4x2 open, Jx=Jy=1.7, Jz=0.6, hz=0.45. S(q,w) and Raman use E0=-4.961721, equal to mine. run_experiment 'ed' and 'mps' give -3.202110, which is the J=1 value. FTLM u(25 K)=-0.117317, own -0.248328. Kagome 2x1: own -3.000000, code -1.975970. No warning. v0.14 gives the same wrong energies.
+- Impact: A user who gives Jx=Jy on a 2D frustrated lattice gets energies and thermodynamics for J=1 and spectra for the requested J.
+- Suggested repair: Do the translation once in SpinModelSpec (or to_frustrated_2d_model), or refuse Jx/Jy on these families.
+
+### W36C-6: Two new regression tests for the Raman and dynamics fixes cannot fail for the bugs they name
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_wp36_audit_regressions.py:37-45 and :61-74
+- Description: The Raman test (V13-57, V13-58) asserts chi'' >= -1e-10 on a 2x2 triangular torus in a z field. There the Raman operator gives no inelastic weight, so the spectrum is zero. At T = 0.05 K the assertion would also not see the old error. The energy-scale test (V13-68) uses exact_lanczos_ed, which never had the fault. No other test contains RL or LR.
+- Evidence of the first check: chi'' minimum and maximum for RL and LR at 0.05 K and 20 K: 0.0 and 0.0, in v0.16.0 and in v0.14.0, which has both bugs. Mean frequency / J for J = 0.05 and 5: 0.8130751751659981 and 0.8130751751659993 in v0.16.0; 0.8094388470209254 and 0.8094388470209266 in v0.14.0, so the assertion holds there too.
+- Claim after the second check: As claimed for the named assertions. The two test functions as a whole do fail on v0.14, through unrelated assertions.
+- Evidence of the second check: v06_test_mutation.py. On the test cluster, chi'' and the inelastic weight for RL, LR and xy are exactly 0.0 at 0, 0.05 and 20 K. I swapped RL and LR in memory (on a J-K-Gamma cluster this exchanges 8.0277 and 6.3484) and both tests still pass. On v0.14 the two test functions do fail, but because of other assertions (UCL warning, Kx hand-off). No other test uses RL or LR.
+- Impact: A later change can bring back the RL/LR error and the test suite stays green.
+- Suggested repair: Compare RL and LR with a small independent ED for a cluster where they differ (for example J-K-Gamma in a field) at finite T. Test V13-68 with tdvp2 and the default grid. Assert a non-zero signal first.
+
+### W36C-7: The new 2-hole t-J cross-check passes only because its error is divided by a floor four times the signal
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/cross_check.py:3620-3645 (tj2h_perp_scale = worst(1.0e-4, ...))
+- Description: HT-12 asked to restore the hard 2-hole case. The new case runs at 40 K, where the perpendicular pair correlation is almost zero. The error is divided by max(1e-4, signal), so the reported relative error is four times too small. With the real signal the check fails its own 8 % limit. The case and the floor carry no '# tuned:' tag, and the reference text calls it a perpendicular pair correlation check.
+- Evidence of the first check: Exact correlation at 40 K: 2.415e-05 (1.618e-03 at 10 K, 2.736e-04 at 20 K). Purification at chi 56: relative error 0.0986. Stored record: measured 0.02382, tolerance 0.08, signal_scale 1.0. 0.0986 x 2.415e-05 / 1e-4 = 0.0238. The energy part is fine (1.24e-4).
+- Claim after the second check: As claimed. The check passes only because the scale is a floor four times larger than the signal.
+- Evidence of the second check: v19_perp.py, own pair operators and own Wick subtraction, all S^z sectors with 4 electrons. At 40 K the exact connected perpendicular correlation is 2.415084e-05 (the exact method of the code agrees). Purification with chi 56 gives 2.176848e-05: relative error 0.0986, above the limit 0.08. The suite divides by the floor 1e-4 and reports 0.0238. No '# tuned:' tag. My 20 K and 10 K runs exceeded my time limit.
+- Impact: The page states a check of 2-hole pairing to 8 %, but the true deviation is 9.9 % at a temperature where the signal is almost zero. The purification code itself is not shown to be wrong.
+- Suggested repair: Use 10 to 20 K, divide by the exact value without a floor, give signal_scale the real signal, and set the limit from a chi series.
+
+### W36C-8: compare_raman_solvers says all_consistent = True when it compared no line shape
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/rixs_raman.py:1854
+- Description: The V13-70 fix counts a missing line-shape comparison as passed. For exact_lehmann or free_majorana together with camps_chebyshev nothing is compared (lineshape_compared False, difference nan), but the verdict is True.
+- Evidence of the first check: t12: negative control. I replaced the CAMPS spectrum by a shifted copy; the verdict stayed all_consistent True with lineshape_compared False and max difference nan. With exact_lanczos_ed in the list the same change is detected. compare_raman_solvers(channel='RL') with default methods raises ValueError because camps_chebyshev refuses complex polarisation.
+- Claim after the second check: As claimed. The default pair of methods does compare line shapes. The defect concerns pairs in which only one side has Chebyshev moments. The result does report lineshape_compared False.
+- Evidence of the second check: v12_compare.py, own negative control on a 2x2 J-K-Gamma cluster. I mirrored the CAMPS spectrum and its Chebyshev moments. With methods (exact_lehmann, camps_chebyshev): all_consistent True, lineshape_compared False, difference nan, the same as for the correct spectrum. With the default pair (exact_lanczos_ed, camps_chebyshev) the same error is found: all_consistent False, difference 1.33.
+- Impact: A caller who reads only all_consistent takes a comparison of E0 and one sum rule for an agreement of spectra.
+- Suggested repair: Compare any two available spectra on the common grid. If none can be compared, return None or False with a reason.
+
+### W36C-9: RIXS of a CrystalSpinGraph with a vacancy counts the empty site
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/rixs_raman.py:493-545 (p = cg.num_sites)
+- Description: For a custom graph with vacancy_sites the RIXS code keeps the vacant site as a free spin with a core-hole vertex and in the normalisation. Raman and S(q,w) of the same graph remove it. There is no message.
+- Evidence of the first check: t04, 7-site graph with one vacancy, against own Kramers-Heisenberg sum over the six spins: total intensity 14 % too low (factor 6/7), elastic line 0.0196 vs own 0.0013, XAS 0.28301 vs 0.28894. The graph without vacancy and chain specs with a vacancy agree within 1e-8.
+- Claim after the second check: As claimed for RIXS and XAS. One detail is not exact: the Raman function also keeps the empty site as a free spin, but there it does not change the spectrum.
+- Evidence of the second check: v07_rixs.py, 6-site graph with one vacancy, own dense resolvent. Total intensity is 0.8333 (5/6) of mine, C++ and Python alike. Elastic line for vacancy 2: [1.041, 0.427], own [0.899, 0.834]; for vacancy 0: [1.075, 0.248], own [1.111, 0.077]. XAS 0.40035, own 0.40658. Without a vacancy the deviation is 4e-12. v0.14 is the same.
+- Impact: RIXS of custom graphs with vacancies has a wrong scale and wrong elastic weights, up to a factor of 3 in my case. The 1D chain family with a vacancy is right.
+- Suggested repair: Remove vacant sites at the start, as the Raman path does, and use the number of real spins in the prefactor.
+
+### W36C-10: chebyshev_mps keeps an energy window of at least 1 meV, so spectra of models with small J are too broad
+
+- Status: **confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/mps_dynamics.py:927; cpp/mps_dynamics_eigen.hpp:1537; src/equipoise/rixs_raman.py:1115; cpp/rixs_raman_eigen.hpp:484
+- Description: The window is max(1.0, E_top - E_0) in meV. The Jackson width is a fixed part of the window, so for J well below 1 meV the lines become wide compared with J and leave the default grid. chebyshev_mps is the default method. The V13-68 fix changed only the settings of tdvp2 and the grid.
+- Evidence of the first check: t14, open/ring clusters, defaults: line width 0.273 J for J >= 0.2 meV, 0.531 J at 0.05, 1.289 J at 0.01. Integral over the default grid / own S(q): 0.959 at 0.01 and 0.83 at 0.004 meV. No warning, and the audit gives no width.
+- Claim after the second check: As claimed. The effect starts below about J = 0.02 meV.
+- Evidence of the second check: v08_cheb_vac.py, triangular 3x2 XXZ in a field. chebyshev_mps integral divided by S(q): 1.000 for J=2 and J=0.1, 0.997 for J=0.02, 0.910 for J=0.004. The line width grows from 1.65 J to 3.50 J and the peak moves from 0.54 J to 0.91 J. tdvp2 keeps 1.000 at every J.
+- Impact: Only for couplings of a few micro-eV entered in meV, for example nuclear or very dilute magnets.
+- Suggested repair: Scale the lower bound with the couplings, for example 1e-6 times the sum of |J|.
+
+### W36C-11: Finite-temperature dynamics crashes for honeycomb families with a vacancy
+
+- Status: **confirmed**, crash; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py (_extract_lattice_geometry and choice of source sites)
+- Description: run_finite_t_spin_dynamics of kitaev_honeycomb, kitaev_heisenberg or jkgamma_j3 with vacancy_sites stops with an unrelated message: the source list uses the old site numbers, the Hamiltonian the compacted ones. Triangular, kagome, Shastry-Sutherland and chains work. V13-61 names this function.
+- Evidence of the first check: t06, 2x2 honeycomb with one vacancy: ValueError "source_sites index 7 out of range [0, 7)", in v0.16.0 and v0.14.0. The T = 0 function gives the right S(q) for the same spec (3e-15 against own ED).
+- Claim after the second check: As claimed. Moreover, none of 'auto', 'all' or 'center' avoids it.
+- Evidence of the second check: v09_ft_vac.py. kitaev_honeycomb, kitaev_heisenberg and jkgamma_j3, 2x2, vacancies (1,) or (0,5), source_sites 'auto', 'all' and 'center': always ValueError ('source_sites index 7 out of range [0, 7)' or 'operands could not be broadcast'). Without vacancies the runs work and agree with my S(q) within 0.5 %.
+- Impact: Finite-temperature dynamics is not available for honeycomb families with vacancies. The failure is loud.
+- Suggested repair: Use the number of active sites for the honeycomb branch as for the other lattices, and add one test per family.
+
+### W36C-12: Average over degenerate ground states stops at 12 states but is called complete
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: cpp/rixs_raman_eigen.hpp:248 (max_deg = 12) and the Python counterpart
+- Description: The new search for degenerate ground states ends at 12. If there are more, the average depends on the start vector. The Raman warning then says '12-fold' and 'full ground manifold'. RIXS prints nothing.
+- Evidence of the first check: t07/t08: 12-site Kitaev cluster with both boundaries open has 16 ground states. Raman is right for three seeds. Kramers-Heisenberg RIXS differs from the average over all 16 by 4.7 to 8 % and changes with the seed. With 8 states (periodic) it is exact (1.5e-12).
+- Claim after the second check: The defect is not limited to special Kitaev clusters: any system with more than 12 ground states and at least 10 sites is affected, for example a plain 12-site ferromagnet. I did not rerun the auditor's 16-fold Kitaev cluster.
+- Evidence of the second check: v11_deg.py and v20_fm.py. The Heisenberg ferromagnetic 12-ring has 13 ground states. Kramers-Heisenberg RIXS reports 12. The spin-flip intensity must be equal for the three spin axes. Seed 1: 0.0082383, 0.0078871, 0.0082662. Seed 2: 0.0082227, 0.0081311, 0.0080377. No warning. The 10-ring (11 states) gives 0.0081305 for all three axes and both seeds. The limit is cpp/rixs_raman_eigen.hpp:255.
+- Impact: RIXS intensities are off by about 5 %, break spin-rotation symmetry and depend on the seed, without a message. Raman was right in the cases that I ran.
+- Suggested repair: If the last vector found is still degenerate, raise the limit or say that the manifold is incomplete.
+
+### W36C-13: Strength of core_hole_potential_meV depends on the choice of spin axes
+
+- Status: **partly confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/rixs_raman.py:2091 (normalisation by the sum of |Pauli coefficients|)
+- Description: The new normalisation uses the sum of the absolute values of the exchange matrix elements. This is continuous (V13-63 is fixed), but it changes when the same model is written in rotated spin axes, for example crystal axes instead of cubic axes.
+- Evidence of the first check: t16: XXZ ring as a custom graph, same physics in two sets of spin axes. Total intensity 2.785072e-03 and 2.429057e-03, ratio 0.872. Without core_hole_potential_meV the two agree.
+- Claim after the second check: The dependence on the spin axes is real, but it is not new. v0.14 had it in another form, so introduced_by_fix is false.
+- Evidence of the second check: v07. In v0.16 a 0.4 rotation of the spin axes of an XXZ model changes the result to 0.5215 of its value. v0.14 depends on the axes too (ratio 2.14). The jump that HR-9 described is gone: adding Gamma=1e-10 leaves 2.570599e-04 unchanged (v0.14 jumped to 3.711994e-04).
+- Impact: Low. It matters only when core_hole_potential_meV is given for an anisotropic model whose axes are rotated.
+- Suggested repair: Normalise with a rotation-invariant measure, for example the Frobenius norm of the exchange matrices.
+
+### W36C-M1: Default ED of XXZ chains with more than 18 active sites stops with AttributeError
+
+- Status: found by the second check, **seen by one agent only**, crash; introduced by a fix: true
+- Location: src/equipoise/lab.py:5340 (_run_experiment_impl, branch python_xxz_u1_sector_lanczos)
+- Description: The new loop over all S^z sectors reads xxz_s.sector_dim, but SpinHalfXXZChain has no such attribute. With the default compute_gap=True, every heisenberg_xyz_chain with Jx=Jy, no Dm, no transverse field and more than 18 active sites raises AttributeError. This affects solver='ed', solver='auto', and scan_parameter. Rings, open chains and chains with vacancies fail alike. Only compute_gap=False works. The Ising case (Jx=0) uses another branch and is right.
+- Evidence: v28_ring20.py, v29_xxz.py, v38_last.py. v0.16: ring 19, ring 20, ring 20 with hz=0.3, open chain 19 (ed and auto), ring 20 with vacancy 7 (ed and auto), and a Jz scan: all "'SpinHalfXXZChain' object has no attribute 'sector_dim'". With compute_gap=False the open 19-chain gives -6.926881. v0.14 answers the same calls: ring 19 E0=-8.330488, ring 20 E0=-8.904387 with gap 0.217946, open 19-chain -6.926881 with gap 0.197019. A search in tests/*.py shows no use of this attribute, so no test covers the branch.
+- Impact: The most common model of the package, a Heisenberg chain of 19 to 21 sites, no longer runs with default options. The failure is loud.
+- Suggested repair: Take the dimension from the solver result, or compute it from the binomial coefficient. Add a test with 19 or 20 sites and default options, compared with an independent value.
+
+### W36C-M2: Multilayer t-J spec with a vacancy cannot be scanned, changed or reloaded
+
+- Status: found by the second check, **seen by one agent only**, crash; introduced by a fix: true
+- Location: src/equipoise/lab.py:2148-2155 (to_dict) and :1047-1097 (_compact_tj_vacancies)
+- Description: to_dict writes layer_potentials from the converted model. With a vacancy the converted model is a custom graph with one layer, so the list has length 1 while n_layers stays 2 or 3. The next conversion raises ValueError. with_param, scan_parameter and a JSON round trip all go through to_dict and fail, even when the user never gave layer potentials. The user's own values are also replaced by [0.0].
+- Evidence: v25_layer.py, 2x2x2 bilayer, J=0.45, t_perp=0.6, J_perp=0.9, vacancy 3. The constructor works: -5.307667 without and -5.097988 with layer_potentials (0.3,-0.2). JSON round trip, with_param('J') and a J scan: 'ValueError: layer_potentials length 1 != n_layers 2'. to_dict gives layer_potentials [0.0] with n_layers 2 in both cases. Without the vacancy all routes agree (-6.601382, -6.403916). v24_misc.py: the constructor value -7.214560 with impurity, mu and hz equals my own ED. v0.14 did not crash, but it ignored the vacancy.
+- Impact: Parameter scans of a bilayer or trilayer t-J model with a vacancy are not possible. The failure is loud.
+- Suggested repair: In to_dict, write the layer potentials of the spec itself, or resolve them before the vacancies are removed. Test the round trip with a vacancy and n_layers of 2 and 3.
+
+### W36C-M3: solver='auto' drops Dm of a t-J model when the field has a transverse part
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:4487-4512 (select_solver)
+- Description: The new guard refuses Dm on tj_lattice only when the user names an MPS or CAMPS solver. With 'auto' it checks only the size. A transverse field makes the ED route ineligible, so 'auto' then selects MPS, which ignores Dm, and no message is given. The explicit solvers refer to each other: 'ed' says use 'mps', 'mps' says use 'ed'. The new DM routine contains the transverse field terms, but it is never reached. The repair of RE-29 (t-J specs ignore Dm) is therefore incomplete.
+- Evidence: v36_auto.py, open 4-chain, 3 electrons, t=1, J=0.7, own Jordan-Wigner ED. D=(0,0,0.5), B=(0.4,0,0): auto -2.536726 (the D=0 value), own -2.588095. D=(0.3,-0.4,0.5), B=(0.4,0,0): auto -2.536726, own -2.649215. D=(0.3,-0.4,0.5), B=(0.4,0.3,-0.2): auto -2.605985, own -2.704197. With B along z, auto selects ed and agrees (-2.617131 and -2.666421). Solver reported: 'mps'. v0.14 ignored Dm in every route.
+- Impact: The default solver returns an energy without the DM term, 2 to 4 % wrong here. DM together with a tilted field is a usual setting for weak ferromagnetism.
+- Suggested repair: Apply the refusal to the solver that 'auto' has chosen, and let 'ed' use the DM routine for transverse fields when n_sites <= 12.
+
+### W36C-M4: Finite-T S(q) of a ring with a vacancy, or of an irregular graph, now uses one or two sites by default
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/thermo_dynamics.py:326-327 and :289 (_extract_lattice_geometry)
+- Description: A periodic chain always gets source_sites=(0,), also when a vacancy breaks translation symmetry. A custom graph with more than 6 sites gets the two middle indices. In v0.14 the exact Lehmann route averaged over all sites, so the default was right. Since v0.16 it uses the listed sites, and the default changed from the cluster average to a partial sum. V13-73 and V13-76 repaired the same problem only in the T=0 function. The docstring mentions pinned source sites only for open or inhomogeneous clusters and for chi.
+- Evidence: v10_ft_sources.py, 6 K, own thermal ED. XXZ ring of 8 with vacancy 3, q=0, 1.3, pi: default 0.2771, 1.0690, 1.7620 with source (0,); own 0.2455, 0.5916, 1.6433. Irregular 8-site graph: default 0.3508, 1.0332, 0.8286 with sources (3,4); own 0.2329, 1.2202, 0.5267. source_sites='all' equals my values in both cases. v0.14 and v0.13 return my values with the default. No warning.
+- Impact: Default S(q,w) of a chain with a vacancy is up to 80 % off, and it depends on how the sites are numbered. The result does list the sources, and 'all' is a working remedy.
+- Suggested repair: Use all sites when a vacancy is present or when equivalence of the sites is not shown, as in the T=0 function. Otherwise warn.
+
+### W36C-M5: energy_per_spin with vacancies has different divisors in ED and MPS, and compare_solvers reports a false error
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/plateaus.py:1603, :1746 (n_sites) against src/equipoise/lab.py:5837 and following (p_eff)
+- Description: MPS and CAMPS now divide the energy by the number of occupied sites. ED of the triangular, kagome and Shastry-Sutherland families still divides by the full number of sites. The total energies are equal, but energy_per_spin differs. compare_solvers builds its error column from energy_per_spin and therefore reports a disagreement that does not exist. The honeycomb families and the chain divide by the occupied sites in both routes.
+- Evidence: v26_eps.py and v27_cmp.py, J=1. Triangular 3x3 open, vacancy 4: total -3.3299488514 from ED, MPS and CAMPS, but per spin -0.369994 (divided by 9) against -0.416244 (divided by 8). compare_solvers gives abs_energy_error_per_spin 0.0462 for both MPS and CAMPS. Kagome 2x1, vacancy 4: 0.0583. Shastry-Sutherland 2x1, vacancies 1 and 5: 0.0456. Without a vacancy the error is 0.0. v0.14 divides by all sites everywhere and gives 0 to 1.8e-4.
+- Impact: The solver comparison looks like a failure of MPS for every 2D frustrated lattice with a vacancy. Per-spin energies from different solvers cannot be compared.
+- Suggested repair: Divide by the number of occupied sites in every route, and compute the error in compare_solvers from total energies.
+
+### W36C-M6: Scans over J, t or V on custom lattices return a constant curve without a message
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/lab.py:2247-2292 (SpinModelSpec.with_param)
+- Description: Custom lattices take their couplings from the bond lists. with_param and scan_parameter still accept the scalar names J, t, V and t_prime, set the field, and return the unchanged energy for every value. For custom_fermion_lattice, a conflicting U is refused, so the package has a pattern for this case, but J, t and V have no such guard. The t-J custom graph, custom_spin_lattice and custom_fermion_lattice are all affected.
+- Evidence: v38_last.py. t-J custom 4-chain, scan of J, t, V or t_prime over (0.2, 0.8): -2.36846 at both points. custom_spin_lattice triangle, J scan (0.5, 1.5): -0.875 at both points. custom_fermion_lattice, t scan (0.2, 0.8): -2.62494 at both points. No warnings. alpha_nn on the same t-J graph does change the energy (-2.33993, -2.36123). v24_misc.py: v0.14 gives the same constant values for the t-J scans of J, t and V.
+- Impact: A user can read a flat curve as physics. This is easy to notice for an energy scan and less easy for a scan through an automated tool.
+- Suggested repair: Refuse these parameters when the couplings come from bond lists, or define them as a scale factor and document it.
+
+### Found correct and not checked: lattice-tj
+
+- Found correct: Reference is my own numpy ED (Pauli strings, 3^n t-J Fock space, own Hubbard and spin-1 matrices, own lattices) unless noted. - T=0 S(q) tensors: Kitaev/J-K-Gamma-J3 with Kx, Ky, Kz and full g, triangular, kagome, DM chains, random graphs, with and without vacancies, as object, spec and dict (3e-15). - Raman at T=0 and T>0 with complex polarisation; Kramers-Heisenberg RIXS (total, SC, NSC, elastic, XAS) for lattices without vacancies and chains with vacancies (1e-8). - tdvp2 in C++ and Python against the exact one-magnon matrix (1e-5, 4e-4); default grids for J from 0.004 to 75 meV. - CrystalSpinGraph.scan_parameter_stm, both backends, with a vacancy. - t-J: round trips over 10 to 12 routes, scans (n_holes, t, U, J), fields along x, y, z, three-site term, layer potentials and fields, impurity, vacancy, pair binding with an impurity (1.082126), Dm on chains and rings also with a vacancy, T=0 spin, charge, removal and addition spectra of degenerate clusters (2e-14). - Hubbard V' in ed and mps, and its scan. Spin-1 fields along all axes in ed, dmrg, purification, METTS and scans; ring gaps without a field. - Toric code with fields along x, y, z and with a vacancy. Vacancies in Kitaev families and chains for ed, camps, mps, auto. - TPQ with from_bonds, full g and local_hz. - Magnetization plateaus (plateaus.py) with local fields, ferromagnet with 9 sites, J of 4 micro-eV: M(h) at T=0 and T>0 to 5 digits, also for negative fields. - DM orientation is translation invariant on triangular, kagome and Shastry-Sutherland lattices. - Pinned classical MC against the Langevin function. - The new test file fails on v0.14.0 in 4 of 5 tests, as it should (the weak parts are in W36C-6). - Speed: t-J dynamics is about 2.5 times faster than in v0.14.0; spin-1 rings by MPS about 2.2 times slower because of the added excited state; open spin-1 chains unchanged.
+- Not checked: - HR-10/V13-64 and the published pages (RX-2, MD-2, ZT-8, RM-13); RR-6 (flux sectors above 12 cells); MD-8 and RM-18 by reading only. - tdvp2 with full defaults on a 9-site DM ring with a vacancy (longer than 50 s) and other slow default runs; the 10 K run of the 2-hole purification case at chi 56 (longer than 112 s), so the 28 to 42 % there is quoted from HT-12. - The pure-Python copy was not run in full; I used use_cpp=False where the function has it. - The randomized test files were read only in part (t-J spec inputs, list of known defects) and not run. - Diffs of tpq.py, purification.py, thermo_dynamics.py, metts.py, kitaev.py, symmetry.py and classical_mc.py were read only where my scope touched them. substitutional_lattice.py and sectors.py were read, not run. - LSWT with site-dependent g (CL-5), pairing in a transverse field by the new C++ code, multilayer Hubbard boundary keywords, and clusters above 24 sites were not checked against a reference. - FTLM does not accept a FrustratedSpin2DModel object (TypeError); I did not check whether this is intended.
+
+### W36D-1: chi''(q,w) is silently wrong when -q is not in the q list, in the TPQ route (even with its default 2D mesh) and in LocalMultipletExpansion
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/tpq.py:2324-2718; src/equipoise/multiplet_lattice.py:1967-1978
+- Description: chi'' = [S(q,w) - S(-q,-w)]/2 needs S(-q,-w). The exact Lehmann route now computes it, but run_tpq_dynamical_correlations uses q itself when -q is absent. Its default mesh for 2x3 and 3x2 triangular clusters does not contain all -q, so default calls are affected for models with DM exchange. LocalMultipletExpansion does the same and does not recognise 2pi - q as -q. No warning. The CHANGELOG of 0.16.0 lists FD-2 as fixed. Models with inversion symmetry are not affected.
+- Evidence of the first check: Own ED, maximum error relative to max|chi''|. DM ring, q list without -q: Lehmann 0, Barthel at most 0.7 %, TPQ 17 to 19 %. Triangular DM model with the DEFAULT q mesh, TPQ: 32 % (2x3 torus), 26 % (3x2 cylinder). Ce3+ DM ring in 25 T, LocalMultipletExpansion: 0.812 without -q, also 0.812 when -q is given as 2pi - q, correct when both signs are listed. Same in v0.14.
+- Claim after the second check: Correct for TPQ and for LocalMultipletExpansion. The default 2D mesh triggers it too: on the 2x3 torus 5 of 6 q points have no exact -q partner. A kagome 2x1 torus showed only noise-level errors. On cylinders with a source subset another defect adds to the error on every route (W36D-M2), so not every cylinder deviation belongs to this finding.
+- Evidence of the second check: v01: 5-ring J=1.3, Dz=1.0, h=0.9, 7 K, q list [2pi/5, 4pi/5]: TPQ chi'' error 0.169 (x), 0.174 (y) of the maximum, 0 warnings; Lehmann 0.000. With -q in the list, 0.015-0.021 (noise). Without DM (control), 0.004-0.008. v18: default mesh of a 2x3 triangular torus with Dz=0.7, h=0.8, TPQ 0.251 (x), 0.250 (y); 0.007 on the q that have a partner; Lehmann 0.000. v17: LocalMultipletExpansion, own Yb3+ 4-ring with DM, q list [pi/2]: error 0.994 of the maximum; with [-pi/2] added, 0.0000; without DM, 0.0000. No warnings.
+- Impact: Affects chi'' of models without inversion symmetry (DM or chiral terms, normally in a field) on the TPQ and multiplet routes. Inversion-symmetric models are right.
+- Suggested repair: Compute the correlator at -q for the missing points as in the Lehmann route, and compare q vectors modulo reciprocal lattice vectors. Otherwise raise.
+
+### W36D-2: Fermion FTLM with layer_fields: canonical_n and grand_canonical count (n_up, n_down) sectors twice and give wrong U, C and S
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/tpq.py:3783
+- Description: The fix for HF-1 passes the layer fields to the sector Hamiltonian, but the test for spin symmetry (spin_sym) looks only at the uniform field hz. With layer_fields it stays True, so only sectors with n_up >= n_down are solved and counted twice. This is right only if a lattice symmetry combined with a spin flip restores the spectrum, for example (h, -h) in a bilayer. For any other set of layer fields the thermodynamics is wrong without a warning. In v0.13 and v0.14 the function crashed for this model. Fixed-sector results are right.
+- Evidence of the first check: 2x1x2 bilayer, U = 0, t = 0.7, t_perp = 0.6, T = 6, 20 K, own free-fermion sum:
+(1.0, 0.0) canonical_n pkg [-0.6716 -0.34706] own [-0.64654 -0.30153]
+(1.0, 0.0) grand_canonical pkg [-0.63727 -0.3193] own [-0.6125 -0.2677]
+(0.8,-0.8) and (0,0): equal to own.
+Interacting trilayer, fields (0.6,-0.6,0.6), own Fock ED: U/site pkg (-0.3674, 0.0156), own (-0.3661, 0.0413); C 1.545/2.561, own 1.862/2.593; the fixed sectors (4,2) and (2,4) agree with own ED.
+- Claim after the second check: Correct. The Sz -> -Sz shortcut (tpq.py:3783, spin_sym) ignores the layer-resolved field hz_site_vec. Uniform and exactly antisymmetric layer fields are not affected.
+- Evidence of the second check: v02, own Fock-space ED, 2x1x2 bilayer, t=0.9, tp=0.35, T=5, 15, 60 K. U=3, layer_fields (0.7, 0.2), canonical_n, U per orbital: package -0.34659, -0.12684, 0.34467; own -0.33709, -0.07562, 0.40926. C 2.038 and 2.226 against own 2.585 and 2.443. grand_canonical: package -0.29649, 0.03146, 0.48069; own -0.28756, 0.08571, 0.54697. U=0 with fields (0, 1.2) is wrong too. Controls (0,0), (0.7,0.7), (0.7,-0.7) and ensemble fixed_sector are right. v0.14 raises ValueError.
+- Impact: Layer-dependent fields in multilayer Hubbard thermodynamics give silently wrong U and C where v0.14 stopped with an error. Narrow input, but no warning.
+- Suggested repair: Include hz_site_vec in the test: spin_sym only if all site fields are 0. Add a U = 0 test with fields (h, 0).
+
+### W36D-3: scan_parameter still treats vacancies of custom and planar lattices as free spins: wrong magnetization and energy per spin, labelled 'high'
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:6890-6940 (GenericSpinGraphCampsCpp.scan_models_stm branch)
+- Description: HF-12 named run_experiment and scan_parameter. Only run_experiment was repaired. The default C++ scan for custom_spin_lattice, triangular, kagome and Shastry-Sutherland models still solves the register with the vacant sites as decoupled spins. Their arbitrary moment enters magnetization_m_over_msat, energy_per_spin is divided by the number of all sites, and local_sz contains the vacant sites. The total energy is right. The result depends on solver and seed. With use_cpp=False the scan is right.
+- Evidence of the first check: 6-site graph, vacancy 2, field scan 0.5, 0.9, 1.6 meV; own ED m/msat 0.2, 0.2, 0.6; E/N -0.55, -0.59, -0.68:
+camps {} [(-2.75, -0.45833, 0.3333, 6), (-2.95, -0.49167, 0.3333, 6), (-3.4, -0.56667, 0.3333, 6)] cpp20_kamestm_spin_graph_camps high
+camps seed 7: 0.3333, -0.0, 0.3333
+mps {}: 0.1173, 0.2275, 0.6667
+camps use_cpp=False: 0.2, 0.2, 0.6.
+Kagome 2x2, two vacancies, Bz = 0.6: ed 0.2, scan camps 0.3333. v0.14 gives the same values.
+- Claim after the second check: Correct for per-spin values, magnetisation and correlations on the 2D families and custom graphs. The total energy of the scan stays right, because the removed spin is a free zero-energy spin.
+- Evidence of the second check: v03: triangular 3x2 XXZ, vacancy at 1, field scan 0.45 and 1.1: own m/msat 0.2, 0.2 and E/N -0.645, -0.71; scan with camps or mps gives 0.3333, 0.3333 and -0.5375, -0.5917, label 'high'. 7-site graph, vacancy 4: own m/msat 0, 0.3333, 0.6667; camps 0.1429, 0.1429, 0.7143. v35: the default scan arguments (compute_gap=True) give the same error: num_qubits 6 for 5 spins, m/msat 0.3333 against 0.2. Single runs, use_cpp=False and the XYZ chain are right.
+- Impact: Magnetisation curves of diluted 2D clusters from scan_parameter are wrong with default arguments and are labelled 'high'.
+- Suggested repair: Compact the Pauli table per scan point as run_experiment does, map local results back, or skip the batch route when vacancy_sites is set.
+
+### W36D-4: Spin-1 scan with compute_gap=False ignores the y component of the field and the vacancies, and calls the result 'high'
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:6640-6685 (Spin1HaldaneCpp.scan_parameter_stm call)
+- Description: HF-4 repaired the single runs. The batch C++ scan receives base_hx and base_hz only: there is no argument for hy and none for vacancies. It is used when solver is 'mps', compute_gap=False and the parameter is D, J, beta_bq or a field along x or z. The certificate says 'high' because the variance is measured with the same incomplete Hamiltonian. With compute_gap=True or use_cpp=False the scan is right.
+- Evidence of the first check: 5-site open chain, own ED.
+B (0,1.6,0) scan D (-0.6,0.8) compute_gap False: pkg [-7.69268, -3.86214] own [-9.84217, -5.4466] 'high' cpp20_kamestm_spin1_fsa_dmrg
+B (0.5,0.9,0.4) scan J (0.5,1.5): pkg [-3.24937, -9.05602] own [-4.18106, -9.52849]
+Same scans with compute_gap True or use_cpp False: equal to own.
+Vacancy: 6 sites, vacancy 2, D = 0.3: scan -6.26705 (own full chain without vacancy -6.26705), own with vacancy -4.20791. Same in v0.14.
+- Claim after the second check: Correct, but only for solver 'mps' together with compute_gap=False. The default compute_gap=True, solver 'auto' at these sizes and use_cpp=False are right. The batch call passes only hx and hz and drops By, the biquadratic term and vacancies.
+- Evidence of the second check: v04, own ED, 4-ring J=1.2, D=0.4, B=(0,0.7,0.3). Scan of beta_bq (0, 0.3): mps -6.19686, -2.58197; own -6.51572, -3.60153; label 'high'. Scan of Bz (0.1, 0.6): package -3.73069 twice; own -4.24481, -4.87832. Open 5 sites with vacancy 1: package -6.43853, -4.75778; own -3.31373, -2.43995. v33, D scan: with solvers=['mps'] and compute_gap=True all right; with compute_gap=False -6.68254, -5.11733 against own -6.68442, -5.14693. Same in v0.14.
+- Impact: Needs two non-default arguments. Then a scan of the biquadratic coupling or of a field with a y component is wrong by up to about 28 % in E and is labelled 'high'.
+- Suggested repair: Use the batch route only if hy = 0 and there is no vacancy, or pass both to the C++ engine.
+
+### W36D-5: vacancy_sites together with optimize_1d_ordering=True on a custom_spin_lattice spec removes the wrong spins; ED says 'exact'
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:2586 (_compact_pauli_table_vacancies), 5265, 5835
+- Description: With optimize_1d_ordering=True the Pauli table is written in the reordered internal numbering, but the compaction uses the vacancy numbers of the user. Other spins than requested are removed. In v0.14 ed, camps and mps gave the right energy, so for them this is a regression of the V13-112 fix. FTLM, TPQ, purification and dynamics had the same error already in v0.14. The default of the option is False, and the built-in planar families are not affected.
+- Evidence of the first check: 9-site random-exchange graph, vacancies (5,2), own ED -3.89708: v0.16 ed -2.5288 'exact', camps and mps -2.5288 'high'; v0.14 -3.89708.
+8-ring numbered 0 4 1 5 2 6 3 7, vacancy 2: camps and mps -1.92789, own -2.83624.
+Thermal, own U/N [-0.50699, -0.27359]: reorder False ftlm [-0.50699 -0.27359]; reorder True ftlm [-0.3291 -0.16998], tpq [-0.3296 -0.1721], purification -0.17, 1/T1 7542.3 instead of 4175.6 (the same in v0.14).
+- Claim after the second check: Correct with two limits. For models that conserve Sz the ED route stays right and the label reports 'metastable'; the wrong energy labelled 'exact' occurs only without that symmetry. The FTLM part is older than this fix (already wrong in v0.14).
+- Evidence of the second check: v05, scrambled 8-site XXZ chain, h=0.35, vacancy 6, own E0 -3.18754 and U/N(6 K) -0.33485. optimize_1d_ordering=True: camps and mps -2.32736 (label 'metastable'), ftlm -0.22958, ed -3.18754. Without a vacancy all routes are right. v0.14: camps and mps -3.18754 (right), ftlm -0.22958 (already wrong). v28: CrystalSpinGraph.scan_parameter_stm with vacancy and reordering agrees with own ED to 1e-5 on both backends.
+- Impact: Needs a vacancy together with the non-default reordering option. The CAMPS and MPS part is a regression; thermal results are silently wrong in both versions.
+- Suggested repair: Map the vacancy numbers with orig_to_mps before the compaction, in one common function for all solvers. Add a test that compares both orderings.
+
+### W36D-6: Default S(q,w) and chi'' of open clusters from exact Lehmann changed from the cluster spectrum to a clipped spectrum of the centre site
+
+- Status: **partly confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/thermo_dynamics.py:1298-1406, default source_sites='auto'
+- Description: The fix of HF-5 makes 'auto' use the centre site for everything. For 1/T1 that is right. For S(q,w) of an open cluster, sum_i exp(-iq(r_i - r_c)) S_ic(w) is not a scattering intensity: it can be negative and differs from (1/N) sum_ij. The negative parts are cut to 0 without a message. The docstring explains the choice only for chi and 1/T1. v0.14 returned the exact cluster spectrum by default. source_sites='all' still gives it. Barthel and TPQ always used the centre site by default.
+- Evidence of the first check: Open 7-chain, J = 2, 4 K, eta 0.5, own ED (own cluster max 7.071, own centre-site min -0.792):
+v0.16 auto: max|x-cluster| 2.858, max|x-centre clipped at 0| 0.000, moments [3.04 0.758 1.042], own [2.806 0.735 1.065], warnings 0
+v0.16 all: max|x-cluster| 0.000
+v0.14 auto: max|x-cluster| 0.000.
+Other settings: 4.75 of 10.05 and 3.10 of 12.13 for 7 and 8 sites, own negative lobes -1.76 and -1.43.
+- Claim after the second check: The numbers are right. On a uniform (mirror-symmetric) open chain the default is a centre-site spectrum, a common bulk estimate, and the reported source_sites now matches it. The defects there are the silent change of the default quantity, the missing statement for S(q,w), and the silent clipping (about 7 % of one moment). On clusters without mirror symmetry the default is really wrong; that is W36D-M2.
+- Evidence of the second check: v06, open 7-site XXZ chain, eta 0.4, 3 K, default source (3,): largest difference to the whole-cluster S(q,w) 3.339 on a peak of 7.53; the package output equals the centre-site spectrum clipped at 0 (own minimum -0.37); zeroth moments 2.597, 1.859, 0.809 against cluster 2.395, 1.736, 0.823. At 40 K the difference is 0.818 of 1.68. source_sites='all' equals the cluster spectrum. No warnings.
+- Impact: Comparisons of default S(q,w) between versions, or with whole-cluster sum rules, disagree by tens of percent on small open chains.
+- Suggested repair: Use all sites for S(q,w), chi'' and chi in the exact route by default and the centre site only for 1/T1. At least warn when negative weight is removed.
+
+### W36D-7: gap_is_upper_bound is always True, but the CAMPS gap can lie below the true gap
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/lab.py:5749, 5821; src/equipoise/jkgamma.py:1382
+- Description: v0.16 answers HF-9 with a flag gap_is_upper_bound: True. The gap is a difference of two variational energies. If the ground state is less converged than the excited state, the gap is too small, so the statement is not a theorem. The flag is a constant: it is also True when the gap is exact or was computed for a badly converged state.
+- Evidence of the first check: 4x2 torus, J = 0.6, K = -1, Gamma = 0.4, own gap 0.03702: default chi 24 gives 0.02147, chi 16 gives 0.01964, chi 8 gives 0.00386, all with gap_is_upper_bound True. 2x3 cylinder, J = 1, K = -0.4, chi 8: 0.27119, own 0.27485.
+- Claim after the second check: Correct. The flag is a constant. The gap is a difference of two variational energies, so an energy error in E0 lowers it. All my cases carried the label 'moderate' (or 'metastable' for negative gaps), not 'high', and at default chi the violation was 3 %.
+- Evidence of the second check: v07b, 2x3 torus J=0.7, K=-1, Gamma=0.35, own gap 0.03710: chi_max 8 gives 0.00458, 16 gives 0.03266, default 24 gives 0.03610, all with gap_is_upper_bound True. v39, 3x2 cylinder J=0.6, K=-1, Gamma=0.45, own gap 0.03240, reduced chi_max and 3 sweeps: gaps 0.0036, 0.0038, 0.0058 and even -0.0012 and -0.0020, always flag True.
+- Impact: A reader who uses the flag as a bound gets a wrong statement on any run whose ground state is not converged.
+- Suggested repair: Set the flag only when the ground-state variance is negligible against the gap, otherwise report gap +- sqrt(variance) without a direction.
+
+### W36D-8: 1/T1 with hyperfine_bonds is still wrong by aliasing on custom graphs and on chains with vacancies
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py:102-335 (q mesh), 873-1040
+- Description: HF-8 was repaired only for the on-site coupling hyperfine_T_per_muB, which no longer uses the q mesh. With hyperfine_bonds (transferred coupling to neighbours, the realistic case for ligand nuclei) the average over q is still used. Custom graphs get 4 q points per axis, chains with a vacancy as many points as active sites, so distant sites are folded onto the source. An on-site entry in hyperfine_bonds gives another rate than the same value in hyperfine_T_per_muB. No warning.
+- Evidence of the first check: 1/T1 divided by own ED. 8-ring family: on-site bond 0.998, nearest neighbour 0.998. 9-ring with vacancy 4: 0.756 and 1.294. Open 8-site graph: 1.408 and 1.359. Ring graph: 1.468 and 1.505. 2x4 ladder graph with positions in Angstrom: on-site 0.680, four neighbours 5.517 (TPQ 5.749). Periodic 3x3 triangular family: 0.998 for both.
+- Claim after the second check: Correct, with two separate causes: aliasing of the coarse 4-point mesh on custom graphs, and the form-factor formula itself, which holds only for translation-invariant Bravais lattices. A denser mesh removes only the first. The statement that built-in periodic families are right is not true for honeycomb and kagome (W36D-M1).
+- Evidence of the second check: v08, own real-space <BB>, 8 K, eta 0.5, no warnings. Open 7-site graph, source 2: on-site ratio 1.188, on-site plus neighbours 1.373, bridging 1.247; with a dense own 16-point mesh still 1.063. Built-in open 7-chain, on-site plus neighbours 1.063. 8-ring with vacancy 3: on-site 0.998, with neighbours 0.818. 2x3 graph with spacing 2.5: on-site 1.037, four neighbours 0.771.
+- Impact: Transferred-hyperfine 1/T1 on custom graphs, open chains and diluted lattices is off by 6 to 37 % without a warning.
+- Suggested repair: Compute sum_jj' A_j C_jj'(t) A_j' directly in real space for all finite clusters, as is now done for the on-site term.
+
+### W36D-9: run_tpq_dynamical_correlations with a source site outside the cluster reads foreign memory or ends in a segmentation fault
+
+- Status: **confirmed**, crash; introduced by a fix: false
+- Location: src/equipoise/tpq.py:2324-2718
+- Description: source_sites is passed to the C++ kernel without a range check. This is the open part of FD-9, which reported only the value 0 for site -1. A site number that is too large kills the Python process, a negative one returns a finite rate from invalid memory. The Lehmann route checks the same argument and raises a clear ValueError.
+- Evidence of the first check: 8-site chain: source_sites=[-1] returns 1/T1 267.7 (site 0: 2703.2). [8] raises IndexError. [99] and [100000]: 'Segmentation fault', exit code 139. Temperature NaN: LinAlgError.
+- Claim after the second check: Correct, but it is FD-9 unrepaired rather than a new finding. The new part is that moderately large positive indices also crash the interpreter. Lehmann and Barthel check the range and reject NaN and infinite temperatures.
+- Evidence of the second check: v10, one process per case, 3x2 triangular cylinder, C++: site 0 gives 584.5 and site 1 gives 576.3; source_sites [-1] gives 39.2 and [-3] gives 0.0, both without a message; [6] and [5000] raise IndexError; [40] ends in a segmentation fault (exit 139). T=NaN raises LinAlgError. Pure Python: [-1] TypeError, [6] IndexError.
+- Impact: An index mistake, or Python's -1 for 'last site', gives a plausible wrong rate or kills the process.
+- Suggested repair: Use the check of the Lehmann route in the TPQ function and add a range check in the C++ binding.
+
+### W36D-10: The trapped dimer state is again labelled 'high' when U(1) symmetry is weakly broken
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/lab.py:6376-6525 (_classify_variational_eigenstate_quality)
+- Description: V13-121 was solved by comparing with exact diagonalization inside the label function: up to 18 sites in U(1) sectors, up to 12 sites otherwise. A Hamiltonian without U(1) symmetry and 13 to 18 sites gets no comparison and no note that the check was skipped. An exception in the check is swallowed (except Exception: pass). CAMPS itself still starts in, and stays in, the dimer product state.
+- Evidence of the first check: 16-site Shastry-Sutherland graph, J'/J = 0.685, 2 % XY anisotropy: own Lanczos E/N -0.387040, package -0.375 'high'. Without anisotropy: own -0.387017, package -0.375 'metastable'. J'/J = 0.72: own -0.410172, package -0.4065 to -0.4076 'moderate'.
+- Claim after the second check: Correct, and it needs no exchange anisotropy: a field along x on a built-in family is enough. The ED comparison is skipped for 13 to 18 sites when Sz is not conserved, and the exact product eigenstate then has zero variance, which the label reads as 'high'.
+- Evidence of the second check: v12, own bit-operation Lanczos, built-in Shastry-Sutherland 2x2 torus (16 spins), isotropic exchange, transverse field Bx=0.15, seed 2, CAMPS. J'/J=0.685: own E/N -0.387017, package -0.375000 with label 'high (sigma_H^2/E^2 = 0)'. J'/J=0.70: own -0.396891, package -0.375000 'high'. J'/J=0.60 (true dimer phase): both -0.375000. Same model at 0.685 with the field along z: label 'metastable_excited_eigenstate'.
+- Impact: Relevant for Shastry-Sutherland studies near the dimer-plaquette transition with a transverse field or in-plane anisotropy: energy 3 to 6 % too high, reported as high quality.
+- Suggested repair: Start CAMPS from several product states and keep the lowest. If the ED check is skipped, say so in the label.
+
+### W36D-11: A scan over K is ignored without a message when Kx, Ky, Kz are set
+
+- Status: **confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/lab.py with_param / _scan_parameter_impl, families jkgamma_j3 and kitaev_heisenberg
+- Description: Kx, Ky and Kz have priority over K. with_param('K', v) and scan_parameter(..., 'K', ...) change only K and keep the three components, so all points of the scan are the same model. Since v0.16 honours Kx, Ky, Kz in all solvers, the scan is now flat for every solver. Nothing tells the user that the parameter has no effect.
+- Evidence of the first check: 2x2 cylinder with Kx, Ky, Kz set, scan over three K values: ed and camps [-1.91749, -1.91749, -1.91749]. Own ED with K on all bonds: [-1.25199, -2.27808, -5.69018]. Scans over Kz and J are right.
+- Claim after the second check: Correct for all three Kitaev families. Explicit components take precedence by design; the defect is that a scan or with_param of K is accepted with no effect and no message.
+- Evidence of the second check: v11, 2x2 cylinder, own block Lanczos. jkgamma_j3 with Kx, Ky, Kz = 0.5, 0.7, 0.9: with_param('K', 0.5 and 2.0) and scan_parameter over K both give -1.16726 twice (own energies for uniform K: -0.75 and -3.0), 0 warnings. kitaev_heisenberg gives -1.97479 twice; kitaev_honeycomb -1.16726 twice. With only Kz=0.9 set the scan changes only the x and y bonds (-1.05948, -2.41039).
+- Impact: A scan over K returns a flat curve. Easy to notice in a full scan, less so when only one component is set.
+- Suggested repair: Raise an error, or let an explicit change of K reset Kx, Ky and Kz.
+
+### W36D-12: CAMPS gap 0.0 with label 'high' for couplings of about 0.1 microelectronvolt and below, from an absolute energy scale
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:5728-5744 (e_sc = max(1, |E0|))
+- Description: v0.16 solves J-K models in two Klein-dual frames and merges the results. Energies count as equal within a tolerance times max(1, |E0|). If all couplings are small in the chosen unit, different levels are merged and the gap becomes 0. The label check has the same absolute floor (1e-4 max(1, |E|)).
+- Evidence of the first check: 2x2 cylinder, J = -1.3 s, K = 0.65 s, own gap 0.0207 |E0|. s = 1e-2, 1e-3 and 1e3: right for all seeds. s = 1e-4 and 1e-5: gap 0.0 in 2 of 4 seeds, 'high'. v0.14: 0 of 4 wrong.
+- Claim after the second check: Correct. The onset can already be at 3e-4, not only 1e-4. Cause: energy scales of the form max(1, |E|) used as absolute floors.
+- Evidence of the second check: v13, 2x2 cylinder, 5 seeds, own gap. J=-1, K=0.5 (own gap 0.0207|E0|) times s: s=1 and 1e-3 right in 5 of 5; s=3e-4, 1e-4 and 1e-5 give gap 0 in 3 of 5, label 'high'. J=0.8, K=-1 (own 0.0863|E0|): right down to 3e-4; at 1e-4 and 1e-5 gap 0 in 3 of 5. v0.14, first model: 0.0207 in 5 of 5 at 1e-3, 3e-4, 1e-4 and 1e-5.
+- Impact: Contrived for input in meV. Real for input in eV (exchange of 0.01 to 0.3 meV) or for very weak exchange. A regression against v0.14.
+- Suggested repair: Use |E0| or the largest coupling as the scale, without the floor of 1.
+
+### W36D-13: local_sz and local_spins of run_experiment come in compact or reordered numbering without a site map
+
+- Status: **partly confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/lab.py:2586, 5845-5900
+- Description: V13-112 asked for results in the original numbering. With vacancies, run_experiment returns lists of the active sites only, without the list of site numbers. With optimize_1d_ordering=True and no vacancy, local_sz is in the internal order (already in v0.14 for camps and mps). CrystalSpinGraph.run_camps returns the original numbering with 0 for vacant sites, so the two routes differ.
+- Evidence of the first check: Random 9-site graph with two vacancies: run_experiment gives a local_sz list of 7 values that match own ED only after the map active[i]. graph.run_camps gives 9 values in the original order, equal to own ED (maximum difference 0.0000).
+- Claim after the second check: The values are right, the site labels are missing. Only the compact numbering with vacancies comes from this fix. The reordered numbering is older (same output in v0.14).
+- Evidence of the second check: v14. Graph of 8 sites with vacancy 6: v0.16 ed and camps return local_sz of length 7 in compact order; no key in observables, certificate or result names the active sites. v0.14 camps returned length 8 in original order with -0.5 at the vacant site. optimize_1d_ordering=True without vacancy: local_sz comes in internal order (0.013, 0.001, 0.003, ...) while original order is (-0.013, 0.003, -0.016, ...), identical in v0.14.
+- Impact: Site-resolved moments are assigned to wrong sites when a user plots them by index. Energies are not affected.
+- Suggested repair: Return the original numbering with 0 or None for vacancies, or add the key active_sites.
+
+### W36D-M1: 1/T1 with hyperfine_bonds is wrong on built-in periodic honeycomb and kagome lattices
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py:873-1035 (convention stated at 60-72)
+- Description: The code forms A(q) = sum A_delta exp(i q.delta) and averages A(q) S_r0(q) A(q)^dagger over q. In real space this is the correlator between r0+delta-delta' and r0. It equals the wanted correlator between r0+delta and r0+delta' only if every magnetic site has the same neighbours (one-site cell). On honeycomb and kagome the site r0+delta-delta' often does not exist or lies on another sublattice, so its contribution is lost or replaced. The auditor states that built-in periodic families are right, but tested only ring and triangular lattices. No warning. The fault is older than the reviewed fix.
+- Evidence: v09, 17O, J=1.5, eta 0.5, source_sites='all', own real-space <BB>. Control 6-ring, bridging nucleus: own 579.6, package 579.5 at 6 K. Honeycomb 2x2 torus, nucleus on the middle of a z bond: 6 K own 209.7, package 259.6; 2 K own 1.7, package 99.6 (on-site values agree: 98.8 and 98.7). Kagome 2x1 cylinder, bond 0-2: 6 K own 267.2, package 2396.5; 2 K own 13.5, package 2327.6. Bond 0-1: own 3719.7, package 2679.5 at 6 K. Honeycomb on-site plus three neighbours, 2 K: own 6.0, package 123.5 with one sign of delta, 7.3 with both signs.
+- Impact: Bridging ligand nuclei (17O in kagome magnets, halogen or oxygen in honeycomb magnets) are a main use of transferred hyperfine couplings. The cancellation of antiferromagnetic fluctuations at the bridging site is lost, so the low-temperature rate can be wrong by factors of 60 to 170.
+- Suggested repair: Sum the real-space correlators of the actual neighbour sites: 1/T1 from sum over i, j of A_i C_ij A_j^T with i, j the sites coupled to the nucleus. Until then, refuse hyperfine_bonds for families with more than one site per cell. Test: bridging nucleus on a honeycomb torus against dense ED.
+
+### W36D-M2: S(q,w) from a subset of source sites contains dispersive tails; now the default for open clusters
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/thermo_dynamics.py:1318 and 1354-1363 (_wightman_time_to_frequency_spectra), used by exact_lehmann, barthel_tfd and TPQ
+- Description: The code computes S(q,w) as twice the real part of a half-line time integral, using C(q,-t) = C(q,t)*. That identity holds for O_q(t) O_q^dagger, that is for the average over all sources, but not for a source-centred sum over a few sites. If the sources are not mirror-symmetric in the cluster, the spectral weights are complex, and their imaginary part enters as a slowly decaying dispersive tail. Then the result is clipped at 0. In v0.14 the default 'auto' averaged over all sites and was right; the HF-5 fix makes the subset the default. Explicit subsets were wrong before. Earlier reports saw the deviation and put it down to clipping alone.
+- Evidence: v24, v32, no DM, no field, 4 K, eta 0.4, no warnings. Random open 8-chain, default sources (3,4): max|package - own| 1.539 on a peak of 12.7; difference to the whole-cluster S(q,w) 2.277 (v0.14 default: 0.000). Open 8-chain with vacancy 5, default source (3,): 2.669 on 9.62; at q=-2.36, w=1.75 package 2.912, own 5.581; whole-cluster difference 4.224 (v0.14: 0.000). At w=8, above the highest level at 4.7, the package still has 0.096 where the own value is 0. The package output equals the clipped half-line formula to 0.0000 on Lehmann, TPQ and Barthel. source_sites='all' is exact.
+- Impact: Default neutron spectra of disordered, diluted or otherwise asymmetric open clusters are wrong by 12 to 28 % of the peak, with weight outside the true spectrum, and v0.14 was right. Uniform open chains with centred sources and on-site 1/T1 are not affected.
+- Suggested repair: For S(q,w) and chi'' average over all sites by default (keep the centre site for 1/T1). For a subset, compute both half-lines, C_j(-t) = C_j(t)* per site, before the phase sum, take the real part, and do not clip silently. Test: random open chain, weight above the top level must vanish.
+
+### W36D-M3: With vacancies ED and CAMPS/MPS report different energy_per_spin for the same model
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: true
+- Location: src/equipoise/plateaus.py:1603 and 1746 (ED divides by n_sites); CAMPS and MPS in lab.py divide by the active spins
+- Description: The vacancy repair changed CAMPS and MPS to divide by the number of remaining spins. The Sz-sector ED of the 2D families and of Sz-conserving graphs still divides by the full number of lattice sites. The energies agree, the per-spin values do not. In v0.14 all solvers divided by the full number. The convention also differs between families: chain, Kitaev families and graphs without Sz conservation use the active count in ED, the spin-1 chain uses the full count.
+- Evidence: v36, E divided by energy_per_spin for (ed, camps, mps). Triangular 3x2, 1 vacancy: 6, 5, 5. Kagome, 2 vacancies: 6, 4, 4. Shastry-Sutherland, 1 vacancy: 8, 7, 7. Sz-conserving 7-site graph, 1 vacancy: 7, 6, 6; the same graph with XYZ exchange: 6, 6, 6. Jkgamma: 7, 7, 7. Spin-1 chain of 5: 5, refused, 5. Triangular example: E=-3.85 for all; ED -0.64167, CAMPS and MPS -0.77. v0.14: 6, 6, 6 and 8, 8, 8.
+- Impact: A comparison of solvers by energy_per_spin on a diluted cluster shows a false difference of 1/8 to 1/2 with one or two vacancies. Total energies are right. Low severity.
+- Suggested repair: Divide by the number of active spins everywhere, or return both counts. Add a test that all solvers give the same energy_per_spin for a spec with a vacancy.
+
+### W36D-M4: Explicit source_sites are read in compact numbering when the model has vacancies
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py:1605-1623 and 2049 (range check against the active count, no mapping)
+- Description: vacancy_sites uses original site numbers, but source_sites is applied to the list of remaining sites. The rate for another site is returned and is reported under the requested number. The vacant site itself is accepted, and the last original site is refused as out of range. The docstring does not state the numbering. Same in v0.14.
+- Evidence: v37, open 7-chain J=1.4, vacancy 2, 5 K, own on-site 1/T1 by original site: 0 and 1: 1462.9; 3 and 6: 3841.7; 4 and 5: 1438.6. Package: source_sites [3] returns 1436.4 and reports (3,), which is the value of original site 4; [2], the vacancy, returns 3835.8; [6] raises 'index 6 out of range [0, 6)'.
+- Impact: Site-resolved 1/T1 next to a defect is the reason to combine these options. The error here is a factor 2.7 for the wrong neighbour, with nothing in the result that shows it.
+- Suggested repair: Accept original site numbers, map them to active indices, raise for a vacant site and report original numbers in the result.
+
+### Found correct and not checked: dyn-camps
+
+- Found correct: Reference is my own dense ED, own Lanczos, or analytic sums, unless stated. - Static chi for J = 1 to 100 meV: Lehmann within 2 %, TPQ within 3 %. - Absolute on-site 1/T1 on rings, open chains, vacancy rings and graphs with full g in a tilted field: Lehmann 0.998, Barthel 0.997 to 0.999, TPQ 0.92 to 1.02 of own ED. Observable 'spin' equals 'moment'. - S(q,w) with source_sites='all': exact. chi'' of the exact Lehmann route without -q: exact. - chi'' of crystal-field and sector solvers on one-sided frequency grids: 9e-12. - FTLM of fermions without layer fields, with symmetric layer fields, and in fixed sectors: exact. - TPQ and FTLM for from_bonds objects with DM, full g, local field and vacancy. - C++ free-Majorana energies: tori up to 8x8, units 1e-4 to 1e4, anisotropic K; 8 to 16 spins against own ED. - jkgamma_j3 and kitaev_heisenberg with Kx, Ky, Kz, Gamma and field: ed, camps, mps, scans over Kz, J, Gamma, h111, also with a vacancy. - CAMPS gaps of 8-spin clusters (cylinder, open, torus; K, J-K, J-K-Gamma, field along z): 0 wrong in 12 seeds each. CAMPS energies are right in almost all runs. - Vacancies in single runs of all families, C++ and Python; run_camps and scan_parameter_stm of CrystalSpinGraph in original numbering. - Spin-1 single runs with B_y, D and biquadratic term. - q meshes of bernu_12, bernu_21 and all planar families are free of aliasing. - WP23 tests: pass without the extension; the positivity test fails on v0.13 and v0.14 code. - Run times of v0.16: Lehmann 8-ring 2.1 s (v0.14 6.4 s), 8-site open chain with all sources 15 s (22 s). CAMPS on Kitaev clusters is 2 to 2.6 times slower than v0.14.
+- Not checked: - Thread dependence of cooperative scans (CA-12): all runs used one thread. - Published JSON files, figures and pages, and clusters with 24 or 36 spins. - 1/T1 of honeycomb families with automatic source sites against own ED (script t03 part c was written but not run). - NV relaxation with real coordinates against an independent dipole sum; only the missing dependence on the lattice constant was shown. - FD-12 and FQ-10: the new random-ED tests were read, not run or mutated. FD-14, FQ-11, CA-10 and the docstring signs: read only. - Python CAMPS gap: 5 seeds on five clusters only; for v0.14 not repeated. - Barthel and TPQ dynamics for spin-1 and larger multiplets; run_twist_averaged_fermion_thermodynamics was read only (its models have no layer fields). - Run-time comparison with v0.14 is incomplete: its run was stopped after two of the cases. - The chi = 1 part of CA-15.
+
+### W36F-1: Isotopically enriched diamond: T2 is 2 to 3 times too long, because the preset keeps its 12 A pair cutoff when the 13C spacing is 18 A
+
+- Status: **partly confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/cce.py:153-177 (diamond_nv_minus: bath_radius_A 40, pair_cutoff_A 12), 1150-1171, 1201-1208; same in silicon_defect :211-226
+- Description: The preset geometry fits natural abundance. With abundance_overrides {'13C': 1e-3} the bath holds about 48 spins and 26 pairs, and most neighbouring pairs lie outside the cutoff. T2 is then far too long. The v0.15.0 window extension gives these values smaller relative errors. The only message asks for longer times, which does not help: with a 21 ms window T2 stays at 23-27 ms. With 13C 3e-3 there is no message at all. Nothing says that radius and cutoff must grow with the spacing.
+- Evidence of the first check: Own bath generation and own CCE-2 (s14_own_bath.py): 'own 13C 1e-3 5 T, preset geometry R 40 rp 12, 16 baths: 1/e time 23.49 +- 4.55 ms'; 'scaled geometry R 88.2 rp 26.5 ... 10.57 +- 0.31 ms'. The scaling T2 ~ 1/p from natural diamond gives 9.4-9.9 ms.
+Package, defaults, 20 baths, six seeds: 21.48 +- 2.9, 23.01 +- 3, 31.05 +- 7, 26.07 +- 3.8, 31.9 +- 8.4, 27 +- 4.2 ms.
+Package with scaled lengths (s8): '13C 0.001 scaled geometry: T2 11 +- 0.51, 9.64 +- 0.55 ms'.
+13C 3e-3: default 3.8 and 3.76 ms without a warning, scaled 3.22 and 3.25 ms.
+29Si 1e-3 (s15 si): default 308 +- 420 ms, scaled 55.8 +- 5.1 ms.
+v0.14.0, same seeds: 5.1 to 28 ms without a message.
+- Claim after the second check: T2 of enriched samples is 1.15 (13C 3e-3) to 2.5 (1e-3) times too long because the preset keeps its 40 A bath radius (42 A in Si). The pair cutoff has almost no influence (below 5 %). The proposed warning 'pair cutoff below 1.5 spin distances' would miss the cause. The bath radius must grow with (spin density)^(-1/3), or the code must warn when the bath holds too few spins (about 500 are needed; the default holds 48).
+- Evidence of the second check: The error is real; the stated cause is not. v2b_cause.py, diamond 13C 1e-3, 2 T, 20 baths, seeds 7 / 8:
+R 40 rp 12: 25.2 +- 2.5 / 21.3 +- 1.7 ms
+R 40 rp 60: 24.1 / 20.6 ms
+R 88 rp 12: 11.2 / 10.9 ms
+R 88 rp 27: 10.8 / 10.5 ms
+Own lattice, baths and CCE-2: R 40 with rp 12, 27, 60 gives 21.7, 21.2, 21.2 ms; R 90 with rp 12, 20, 27, 38 gives 11.6, 11.2, 11.2, 11.2 ms.
+Silent cases (v2_enriched.py): 13C 2e-3 gives 6.97, 7.44, 7.26 ms by default and 4.9-5.0 ms scaled. 13C 3e-3 gives 3.5-3.8 against 3.25 ms.
+29Si 1e-3: 3410 +- 6300 ms at R 42 (warned), 53.7 +- 2.7 ms at R 150 with the cutoff still 15 A.
+Natural presets are converged in R to 1.5 % (diamond, SiC) and 3.5 % (Si), see v16_natural_conv.py.
+- Impact: High for enriched diamond and 28Si. At 13C 2e-3 the value is 45 % too long without any message. Raising only the pair cutoff does not help the user. The presets are documented for natural abundance, but abundance_overrides is the documented way to describe purified samples.
+- Suggested repair: Scale bath radius and pair cutoff with (natural/actual spin density)^(1/3), or warn when the pair cutoff is below about 1.5 times the mean spin distance or when a bath has fewer pairs than spins.
+
+### W36F-2: Preset with a quantization_axis override: a scalar field stays along the old axis, 54.7 degrees off, without a message
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/cce.py:146-153, 262-263 (axis and field are set before replace(base, **overrides))
+- Description: HP-3 was repaired only for dict specs without a preset. When a preset name is given, as a string or inside a dict, the scalar b_field_T is laid along the built-in axis, and the overrides are applied afterwards. A new quantization_axis then no longer agrees with the field. No message is given. The CHANGELOG says 'scalar b_field_T orientation along quantization_axis'.
+- Evidence of the first check: s15_parity_misc.py axis:
+'silicon_defect B 5 T scalar, quantization_axis=(1,1,1) B = [0. 0. 5.] axis [1 1 1] T2 2.170 +- 0.025 ms'
+'silicon_defect B 5 T vector along [111] B = [2.89 2.89 2.89] axis [0.58 0.58 0.58] T2 1.184 +- 0.061 ms'
+s6_specs.py: 'preset string + quantization_axis 001, scalar ... |B| 0.3000 angle 54.74 axis [0 0 1]'; the same for the dict that names a preset.
+Reference: the package's own definition for dict specs, and the T2 of the same baths with the field vector given explicitly.
+- Claim after the second check: As stated. It is not a documented convention: the CHANGELOG for 0.15.0 promises 'scalar b_field_T orientation along quantization_axis', and the dict route without a preset honours it.
+- Evidence of the second check: v3_axis.py: scalar b_field_T with a quantization_axis override gives a field 54.7 degrees off (diamond, axis [100]) and 90 degrees off (4H-SiC, silicon_defect, silicon_donor, hBN), always without a message. dict(preset_name='diamond_nv_minus', quantization_axis=(1,-1,1)) is 70.5 degrees off. The same dict with a structure instead of a preset gives 0.0 degrees.
+silicon_defect, 3 T, axis [111], 16 baths: scalar 'b [0. 0. 3.] T2 2.144 +- 0.019', vector along [111] '1.183 +- 0.043'.
+Own CCE-2 on the same baths: 2.134 ms (B along [001]) and 1.168 ms (B along the axis).
+- Impact: Moderate. A factor of 1.8 in T2 for silicon along [111]. It affects only calls that change the axis of a preset and give the field as a number.
+- Suggested repair: In get_cce_host_preset, take quantization_axis out of the overrides first and pass it to _resolve_b_vec when b_field_T is a scalar.
+
+### W36F-3: Oxygen vacancy in Al2O3 through to_cce_spec: T2 = 0.55 us at 1 T (about 15 us is right) and 25 us at 3 T (16 us), now without any warning
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/defect_candidates.py:1181-1190 (window 0.12 ms, 49 points); src/equipoise/cce.py:926-945 (envelope from local maxima), 971 (exponent bounds)
+- Description: Al2O3 now gets the dense-host settings, with a time step of 2.5 us. The 27Al modulation is much faster, so the samples fall at arbitrary phases. The fit takes local maxima of these samples as the envelope and stops at its lower exponent bound, n = 0.30. No warning exists for a fit at that bound, and the first-step warning does not fire, because |L(2.5 us)| = 0.52. v0.14.0 gave 20.1 us with two warnings. On a 0.1 us grid the fit is wrong too (0.28 us), so a finer grid is no way out.
+- Evidence of the first check: s20_al2o3_defaults.py: 'V_O in Al2O3 at 1 T, every setting default: T2 0.5543 us +- 4.3e-06 us, n 0.30, warnings []'.
+s16_al2o3_truth.py, same bath on a 0.1 us grid, largest |L| in each 3 us interval: [1. 0.98 0.86 0.75 0.61 0.44 0.21 0.13 ...], 'last time above 1/e: 15.5 us'.
+At 3 T: 'default: T2 25.38 us +- 0 n 1.12 []'; 0.1 us grid 'T2 16.3 n 2.44', last above 1/e 16.3 us.
+v0.14.0 at 1 T: 'T2 20.06 ... Coherence decayed below 1/e within the first time step, pair count hit max_pairs'.
+Reference: the upper envelope of the finely sampled curve.
+- Claim after the second check: Also wrong at 0.8 T and at the standard 5 T (23.2 instead of 16.4 us, silent), so 'right within 10 % at 5 T' does not hold for the default call; the auditor's 16.4 us came from a finer grid. The cause is that a modulated curve is fitted at t = 0, its local maxima and the last point only: one sample fixes T2. A flag for n at its bound would miss 0.8, 3 and 5 T.
+- Evidence of the second check: v4_al2o3.py, 1 T: 'T2 0.5543 us n 0.30 ... []', upper envelope below 1/e at 15.5 us. Own lattice and own CCE-2 (300 spins, 1650 pairs, 36x36 blocks) agree with the package curve to 1e-5, so the curve is right and the fit is wrong.
+v4b_scan.py, all silent: 0.8 T 1.35 us (n 0.39), 3 T 25.4 us, 5 T 23.2 us; the envelope gives 16.3-16.4 us at 3 and 5 T.
+v4c_detail.py, 5 T, 20 baths, all defaults: 'T2 23.16 +- 3.8e-06 us'. The fit sees only (0, 1.0), (7.5 us, 0.905) and points beyond 90 us, because it keeps local maxima and drops the monotone decay in between.
+v0.14.0: 20.1 us (1 T) and 20.3 us (3 T), each with two warnings.
+- Impact: Real for vacancies in sapphire, a built-in host, with every setting at its default. With a 27Al quadrupole of 2.4 MHz added by hand the 5 T value is 34 us, so the number handed over is not physical in either case.
+- Suggested repair: Warn or return NaN when the exponent is at a bound or the rmse is large. Build the envelope from a running maximum over one modulation period, on a grid that resolves it, or sample at revivals.
+
+### W36F-4: The new unit test for the pair-factor division cannot fail, and none of the other CCE repairs of v0.15.0 has a test
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_wp36_audit_regressions.py:82-108 (test_wp36_cce2_offaxis_pair_division_python)
+- Description: The comment says 'exact 2-spin off-axis CCE-2 must match full 8D Hahn echo'. The test compares with nothing. It asks only that L1 differs from 1 and that L2*L1 differs from L2. Both hold also when the division is missing. The cross-check suite does catch the error (HP-10). The divergence warning, the window extension, the field direction and the infinite jackknife error can each be taken back without a failure in the suite or in the unit tests with 'cce' in their name.
+- Evidence of the first check: s11_mutants.py (private pure-Python copy; suite plus the tests selected by '-k cce' in the WP36, strength and stage-7 files):
+'no L1 division in pairs suite False ... | unit tests: 3 passed, 37 deselected failed: []'
+'no divergence warning suite True ... 3 passed'
+'no window extension suite True ... 3 passed'
+'scalar field along 001 again suite True ... 3 passed'
+'jackknife inf -> 0 again suite True ... 3 passed'
+'jackknife error x0.1 suite True ... 3 passed'.
+Positive control: 'pair factor squared suite False ... failed: test_cce2_coupled_echo_rejects_cce1_approximation'.
+The slow four-host test was read, not run: it asserts wide T2 ranges and T2_se > 0 only.
+- Claim after the second check: As stated, and wider: the repairs of HP-2, HP-5 and HP-16 have no test either. The comment 'must match full 8D Hahn echo' in the unit test is untrue. CI runs only 'unittest discover' over tests/, not docs/audits/audit_repro.py.
+- Evidence of the second check: Own private copy, v7_mutants.py, all CCE and defect tests in four files. Each of these gives '5 passed': no L1 division in the pair factor, no divergence warning, HP-3 field along [001], jackknife inf to 0, no window extension, spin-0 remainder dropped (HP-2), element override ignored (HP-16), dense host by density off (HP-5).
+With the C++ extension and the slow four-host test included, the seven mutants other than the missing pair division, applied together, give '14 passed', the same as unchanged code.
+v17_suite_mut.py: the suite record cce2_offaxis_two_spin catches the missing division (3.2e-1), a single missing factor (3.1e-1) and a 2 % coupling error (9.2e-3). It passes with the quadrupole doubled or the CCE-4 factor dropped.
+- Impact: No wrong number today. A later change can bring back any CCE repair of v0.15.0 without a failure in CI.
+- Suggested repair: Compare l2 with an exact 8D echo in the unit test and add the missing division as a negative control. Add short tests for the warning, the field direction, the infinite error and the override statistics.
+
+### W36F-5: Low field: the warning 'supply a finer/shorter times_ms grid' leads to a T2 that is up to 240 times too short, then without a warning
+
+- Status: **partly confirmed**, robustness; introduced by a fix: false
+- Location: src/equipoise/cce.py:1209-1215
+- Description: At 2-20 mT the first grid point often lies in an ESEEM collapse, and the message asks for a finer or shorter grid. On a shorter window the fit returns the collapse time of the modulation instead of the irreversible decay, and all messages disappear. The right advice at low field is to sample at the nuclear Larmor revivals, t = 2k/(gamma B). The docstring of the fit promises 'the true irreversible decoherence envelope rather than the first ESEEM dip'.
+- Evidence of the first check: s19_advice.py, NV preset, seed 5:
+'NV 7 mT: default 0.5688 +- 0.052 ms [first time step] | at revivals 0.854 +- 0.04'
+'     0-0.04 ms, 81 points: 0.003521 +- 0.0044 ms []'
+'NV 2 mT: default 0.07882 +- 0.0026 ms [first time step] | at revivals 0.722 +- 0.05'
+'     0-0.04 ms, 81 points: 0.01122 +- 0.00034 ms []'.
+Reference: the same baths sampled at the bare 13C revivals, where every single-spin factor is 1; this agrees with the 5 T value.
+- Claim after the second check: Following the message can give a T2 up to about 100 times too short in my runs without a warning, but only when the window is cut to about 0.05 ms, near the first collapse. The nearer ways to follow it (a finer grid, or 0-0.2 ms) are still warned and off by 15 % to a factor of 4. The advice is unhelpful; sampling at the nuclear revivals is the right one.
+- Evidence of the second check: v6_lowfield.py, NV preset, 20 baths:
+3 mT: default 0.755 ms (warned); 193 points 0.681 (warned); 0-0.2 ms 0.33 +- 0.38 (warned); 0-0.05 ms '0.008712 +- 0.00026 ms []'; at the 13C revivals 0.821.
+10 mT: default 0.868 (warned), 193 points 0.695 (warned), 0-0.2 ms 0.219 (warned), 0-0.05 ms '0.03795 +- 0.21 ms []', revivals 0.923.
+12 and 30 mT, 0-0.05 ms: still warned.
+Own CCE-2 on 8 baths at the revivals gives 0.90 ms at 3 mT and 1.03 ms at 2 T.
+- Impact: Low to moderate. The default call at 2-20 mT warns. A user has to shorten the window 40-fold to lose the warning.
+- Suggested repair: For spins with an m_s = 0 level, sample at revivals by default when the Larmor period is not resolved. Otherwise mention revivals in the message and flag strongly modulated fits.
+
+### W36F-M1: New density rule in to_cce_spec: Y2O3 (weak 89Y moment) gets an 11.5 A bath and a 2 us window; T2 = 2.6 us instead of a few ms at the default field, without a warning
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/defect_candidates.py:1168-1190 (rho >= 0.02 gives R 11.5 A, pair cutoff 4.5 A, 0.002 ms below 0.5 T, 0.12 ms above)
+- Description: The rule that replaced the host-name list looks only at the number of spins per volume, not at the nuclear moment. The 'dense' settings were chosen for hBN. Y2O3 has 0.027 spins/A^3, but its 89Y moment is 6.5 times smaller than that of 11B. Below 0.5 T the 2 us window (6 us after extension) ends before the first 89Y revival at 19 us, so the fit returns the first collapse and nothing is flagged. At high field the 11.5 A bath makes T2 about four times too long, with a warning. Al2O3 at the default 0.05 T gives 0.145 us silently. CaF2 (19F) is handled well. The CHANGELOG names 'physical spin-density bath warnings'; no such warning exists.
+- Evidence: v22_fulldef.py, O vacancy, every setting default:
+v0.16.0 'R 11.5 ... window ms 0.002 T2 2.6292 us +- 0.015, n 1.57 []'
+v0.14.0 'R 35.0 ... T2 5393.6 us' with two warnings.
+Reference at exact 89Y revivals: own CCE-2 (R 20 A, 899 spins) 1/e at 5842 us, package on the same geometry 5784 us. Larger baths (v20_y2o3_conv.py): R 28 3976 us, R 34 3665 us; R 11.5 14689 us.
+Er on a Y site, S = 1/2, g = 2 (v21_er.py): 0.05 T '2.964 +- 0.0031 us []', while with R 28 A the largest |L| per 0.5 ms falls below 1/e only at 2-2.5 ms. At 1 T the default returns inf (warned); with R 28 A about 3.5 ms.
+Al2O3 at 0.05 T, 20 baths: 'T2 0.1453 us ... warnings []'. Own CCE-2 at the 27Al revivals: 0.977, 0.860, 0.634, 0.386, 0.223, 1/e near 15 us; v0.14.0 gave 15.4 us with two warnings.
+- Impact: High where it applies: rare-earth-doped Y2O3 is a common spin-qubit host, and 0.05 T is the default field of to_cce_spec. The error is a factor of about 1000. The host must be given as a CIF. For real sapphire the 27Al quadrupole suppresses the revivals, so the short value there may be closer to nature than the model's own envelope.
+- Suggested repair: Set radius and window from the moments as well: scale the bath radius with (electron moment x nuclear moment)^(1/4) and the window with an estimated T2, e.g. proportional to |g_n|^-1.6 / density. Make the window cover several nuclear Larmor periods at low field. Warn when the window ends before the first revival 2/(gamma B).
+
+### W36F-M2: to_cce_spec for silicon: default bath radius 35 A and pair cutoff 7 A give T2 about 15 % too long, without a warning
+
+- Status: found by the second check, **seen by one agent only**, robustness; introduced by a fix: false
+- Location: src/equipoise/defect_candidates.py:1182-1183 (dilute defaults R 35.0, pair cutoff 7.0)
+- Description: All dilute hosts get the same lengths. In natural silicon the mean 29Si distance is about 7.5 A, longer than the 7 A pair cutoff, and the bath of 35 A is also too small. Both errors lengthen T2. The package's own silicon presets use 42 A and 15 A. The same defect therefore gets a longer T2 through the defect-candidate route than through the preset. Diamond and 4H-SiC are off by about 5 %.
+- Evidence: v15_si.py, Si vacancy, 4 T, 16 baths, same seeds:
+R 35 rp 7 (default): 2.296 +- 0.031 ms, no message
+R 35 rp 15: 2.175 +- 0.030
+R 48 rp 7: 2.144 +- 0.025
+R 48 rp 15: 2.007 +- 0.023
+At 0.05 T: 2.181 against 1.920 ms.
+Own lattice, own baths, own CCE-2, R 35: 2.295 ms (rp 7) and 2.165 ms (rp 15).
+Preset silicon_defect converges to 1.95 ms at R 70-85 (v16_natural_conv.py).
+v9_handover.py, 4 T, default against R 48 rp 16: diamond 1.177 / 1.117 ms, 4H-SiC 1.431 / 1.364 ms.
+- Impact: Low to moderate: a systematic 15 % in Si, several times the quoted error bar. It can change the ranking of close candidates. The error grows for enriched hosts (see W36F-1).
+- Suggested repair: Choose both lengths from the spin density, e.g. the bath radius for about 500-1000 spins and the pair cutoff at 1.5-2 mean spin distances.
+
+### Found correct and not checked: cce
+
+- Found correct: All runs printed 0.16.0 and the the v0.16.0 checkout path (0.14.0 and the the v0.14.0 checkout path for comparisons). - Order-N CCE of 2, 3 and 4 nuclei (13C, 29Si, 14N, 11B, 27Al, 17O; quadrupole along random axes; m_s pairs (0,-1), (1/2,-1/2), (3/2,1/2); fields 1 mT to 1 T, along and tilted) against my own exact propagation from CODATA constants: largest error 1.1e-5 in 80 cases, for C++, for Python and for the pure-Python copy. - Gyromagnetic ratios of 10 isotopes against nuclear moments typed from memory: within 1e-3, except 119Sn (4e-3, probably my moment value). - Natural abundances of the 118 table entries against periodictable: agree, except 6Li/7Li (0.0759/0.9241 against 0.0485/0.9515) and 10B (0.199 against 0.1965). Both differences are choices between published tables. - Isotope override statistics for all elements in the table: rms z 0.67. - C++ and Python through the whole T2 routine, with window extension, divergence, order 3 and infinite T2: same windows, T2, errors and warnings; largest coherence difference 5e-9. - Natural diamond at 5 T: my own baths and own CCE-2 give 0.878 +- 0.045 ms, the package 0.95 +- 0.04 and 0.88 +- 0.04 ms. 4H-SiC 1.368 +- 0.021 ms (Kanai et al.: 1.35(9)). - The hBN preset at 0.05-0.099 T and at 0.5-2 T agrees with fine grids within about 10 %. - to_cce_spec for a model lattice with the 89Y density of Y2SiO5: 4.17 ms against 4.27 ms converged, although the pair cap is hit. - The new cross-check record for the pair factor detects the missing division, a halved coupling and a squared factor. The CCE-3 record detects a squared triple factor and a wrong Zeeman sign. - Run time: calls that extend the window take up to 3 times longer (hBN 0.42 T, one bath: 5.4 s against 3.4 s); all others are unchanged.
+- Not checked: - FNV corrections, formation energies, zero-field splitting and file readers in defect_candidates.py; only the handover to CCE was tested. - C++ mutants (no extension may be built). The slow four-host unit test was read, not run with the mutants, and the full test suite was not run. - Convergence of CCE-3 and CCE-4 in large baths against another CCE code; low-field large baths were compared only with the same baths sampled at revivals. - GaN, AlN, GaAs, InP and MgO hosts from CIF files. The Y2SiO5 case used a cubic Y lattice of the same density, not the real structure. - The Si:P donor with contact hyperfine coupling, and stopping a running C++ job (CO-10). - Kanai et al. was not read again; the values quoted are those of the audit documents. - The published pages: no CCE data there according to the hand-off. - Many hBN and Al2O3 runs used 1-2 baths and a smaller radius (8.5-11.5 A) to save time. Absolute T2 values there are not converged, but comparisons are between equal baths.
+
+### W36E-1: Spin-wave page: ground-state energies and ordered moments are averages over the drawn path, not over the Brillouin zone; moments of -2807 and -22864 are shown
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: docs/spin_wave_explorer.html:385-386 (data in const DATA, lswt_models)
+- Description: The boxes 'Quantum LSWT E_GS / N' and 'Ordered Moment <S>' are wrong for all five models. solve_spectrum averages the zero-point energy and spin reduction over the q points it is given (lswt.py:949-960); the page data were made with the 68 path points, which include the Goldstone points. The drawn bands themselves are right.
+- Evidence of the first check: Own spin-wave code, page in brackets. 120-degree triangular: E -.538808 (-.645131), moment .241, literature .2387 (-2806.82). uud: -.707978 (-.768261), moments .4348/.4348/.3696 (.3642). Kagome q = 0: -.47063 (-.498635), moment (-22863.9). Canted square: -.765643, .3923 (-.861439, -1598.06). Averaging my frequencies over the page's path gives -.6451305, -.4986347 and -.5017866, the page values.
+- Claim after the second check: As stated. E_GS and ordered moment in tab 1 of the spin-wave page are averages over the drawn Gamma-K-M path, not over the Brillouin zone. The bands and the order-by-disorder tab are not affected.
+- Evidence of the second check: v_lswt_page.py: own generic Bogoliubov code on a shifted 48x48 zone mesh. Triangular 120: own E -.538808, moment .2436; page -.645131 and -2806.8. uud: -.707978 and .435/.435/.370; page -.768261 and .364. Kagome q=0: -.470636; page -.498635 and -22863.9. Canted square: -.765643 and .3929; page -.861439 and -1598.1. The classical energies agree, except in the DM panel (W36E-2). The order-by-disorder tab of the same page is correct: my zero-point energies (-.157357, -.155034, -.149528, -.137320) equal the published ones.
+- Impact: The page shows moments of -2807 and -22864 for S=1/2 and ground-state energies 9-20 % too low. The negative moments are obviously absurd, but the uud moment and all energies look plausible.
+- Suggested repair: Compute energy and moment on a separate uniform mesh (shifted, at least 96 x 96), show 'not defined' for the flat-band kagome moment, and add the generator script, which is missing.
+
+### W36E-2: Spin-wave page: the kagome + DM panel shows an old result with a staggered DM sign; the flat band stays at zero although the text says it is lifted
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: docs/spin_wave_explorer.html:253 and DATA.lswt_models.kag_dm
+- Description: The published panel equals a calculation in which D_z has opposite signs on up and down triangles, so the DM energy cancels in the classical state. The kagome builder was corrected later (uniform D_z), but the page was not made again. Text and data contradict each other: 'zero-energy flat band ... lifted by the DM interaction'.
+- Evidence of the first check: Page: E_cl -.25, lowest band 0 along the whole path, K (0, .87992, 1.2148), M (0, .8296, 1.14532); my code with staggered sign gives the same. With uniform D_z = .18 my code gives E_cl -.32794, E -.48284, moment .2779, lowest band .78323, K (.78323, 1.33509, 1.33509), M (.78323, 1.23136, 1.31177). Present package: -.327942, -.482840, .27792.
+- Claim after the second check: As stated. The panel is computed with a staggered DM term that cancels in the classical energy and leaves the flat band at zero.
+- Evidence of the second check: v_lswt_page.py: with a DM vector of opposite sign on up and down triangles, my code reproduces the page: E_cl -.25, lowest band 0, K (0, .880, 1.215), M (0, .830, 1.145). With the uniform kagome D_z=.18 the result is E_cl -.327942, E -.482841, moment .276 and bands (0, .783, .783) at Gamma, (.783, 1.335, 1.335) at K, (.783, 1.231, 1.312) at M. The page text (line 253) says that the flat band is lifted by the DM interaction, but its own data keep it at zero.
+- Impact: The DM panel shows the wrong spectrum for the model in its title, and it contradicts its own description.
+- Suggested repair: Make the panel again with v0.16.0 and check it against E_cl = -J/2 - sqrt(3)... or the values above.
+
+### W36E-3: 24-spin Kitaev data: only h = 0.73 is marked unconverged, by hand; h = 0.76 and 0.80 have larger errors and no mark
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: docs/kitaev_magnetic_field_camps_results.json scan_24; examples/kitaev_magnetic_field_camps.py:1118-1142; README.md:45
+- Description: The repair of HP-11 marks the reported point only. By the same measure (energy error against exact) three other points are as bad or worse. The mark is in no script, so the next run removes it. Its text says chi = 64, but the run used 56. The README figure, drawn before the mark, shows nothing. The exact ground state changes symmetry sector between h = .70 and .73, so the flux step in the figure is one field step too high.
+- Evidence of the first check: Own 2^24 Lanczos (variance below 1e-5) against page, energy error per spin and flux: h = .73: 5.0e-4, .2212 (.4059), converged false. h = .76: 7.2e-4, .1919 (.1670), no mark. h = .80: 6.0e-4, .1624 (.1458), no mark. h = .90: 4.3e-4, .1032 (.0986), no mark. Published variance per spin: 1.1e-3 at .73, but 3.3e-3 at .76 and 2.9e-3 at .80.
+- Claim after the second check: As stated. I did not recompute h=.90. The ground state moves from non-zero momentum at h=.70 to k=0 at h=.73. Panel (c) of the figure and the README carry no warning.
+- Evidence of the second check: v_kit24s.py: own 2^24 minimisation in the k=0, inversion-even/odd sectors, checked on 18 spins. h=.73: E/N -.855362, flux .2207; page -.854854, .4059. h=.80: -.879542, .1628; page -.878941, .1458. h=.76: at most -.865252, not fully converged; page -.864700. So the errors are 5-6e-4 per spin at all three fields, but only .73 carries converged=False. The published variance per spin is larger at .76-.90 (.0023-.0033) than at .73 (.0011). At h=.70 both k=0 sectors (-.845806, -.845559) lie above the page's variational energy -.845946, so the ground state there is not at k=0; at .73 it is.
+- Impact: The 24-spin flux curve in the README figure is too high by a factor 1.8 at h=.73. A reader of the JSON will take the neighbouring points as converged.
+- Suggested repair: Compute the mark in the generator from variance or chi scaling for all fields, draw it in the figure, and use more seeds or chi, or exact 2^24 values.
+
+### W36E-4: New gap flag calls every CAMPS gap converged when the exact gap is zero
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: examples/kitaev_magnetic_field_camps.py:328-332; docs/kitaev_magnetic_field_camps_results.json scan_18[0]
+- Description: The rule is 'ed_gap <= 1e-4 or 0.5 < ratio < 2'. For a degenerate ground state the first part is true whatever CAMPS returns. At h = 0 the published record says gap_converged true for a gap of .375 where the exact value is 0. The JSON notes also say chi = 48, while the gaps at .08, .55 and .73 were made with chi = 28.
+- Evidence of the first check: JSON scan_18[0]: h 0.0, camps_gap 0.37511, ed_gap 0.0, gap_converged True. Generator line 331: (ed_gap_v <= 1e-4 or (0.5 < camps_gap_v / ed_gap_v < 2.0)). Refresh code :1111 run_camps(chi_max=28, ...); note: 'not converged to exact Lanczos gap at chi=48'.
+- Claim after the second check: As stated. Only the h=0 point is affected.
+- Evidence of the second check: docs/kitaev_magnetic_field_camps_results.json, scan_18, h=0: camps_gap .37511, ed_gap 0.0, gap_converged true. The rule in examples/kitaev_magnetic_field_camps.py:328-332 accepts every non-negative CAMPS gap when ed_gap <= 1e-4. The other refreshed points are flagged sensibly: h=.08, .55 and .73 false, h=.16 true (.01545 against .01303).
+- Impact: One wrong flag in a results file. The figure draws only the ED gap.
+- Suggested repair: Compare |camps_gap - ed_gap| with an absolute tolerance when ed_gap is small, and write the chi that was used.
+
+### W36E-5: Regression test for the CCE-2 pair division compares nothing with the exact echo and passes when the division is removed
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_wp36_audit_regressions.py:87-113 (test_wp36_cce2_offaxis_pair_division_python)
+- Description: The comment says 'exact 2-spin off-axis CCE-2 must match full 8D Hahn echo', but no exact echo is computed. The two assertions only say that L_CCE1 differs from 1 and that L_CCE2 (1 - L_CCE1) is not small. Both hold without the division. The cross-check suite sees the fault only when the C++ extension is absent, because it asks for the C++ route.
+- Evidence of the first check: cce.py:686 'l2_grp / denom_grp' replaced by 'l2_grp': L_CCE2 changes from 1, .4067, .9862, -.9095, .9621 to 1, .1654, .9733, .828, .9295; test: OK. With the extension the suites defect_spin_decoherence_and_odmr and cpp_python_parity: passed. Without it: cce2 check .3235 > 1e-5, failed.
+- Claim after the second check: The named unit test cannot detect the error it is named after. The regression is still caught in CI, because the pure-Python job runs test_cross_check with all suites. A run with the extension does not catch it.
+- Evidence of the second check: v_mut_a.py, private copy with the denominator division of the CCE-2 pair factor removed. The test test_wp36_cce2_offaxis_pair_division_python still passes with and without the extension. test_p1_p2_lattice_kmc_cce_and_screening and test_stage7_audit_regressions also pass. The suite defect_spin_decoherence_and_odmr passes with the extension and fails without it (cce2_offaxis_two_spin_vs_exact_8d_coupled_echo .323 against 1e-5).
+- Impact: Moderate: the unit test gives false assurance, but the pure-Python CI job protects the formula.
+- Suggested repair: Add the 8-dimensional exact echo to the test (it is already in cross_check.py) and assert the difference below 1e-9.
+
+### W36E-6: The 'independent first-principles' master equation for excitation_kmc uses the package's own rates; a distance law r^-5 instead of r^-6 passes everything
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/cross_check.py:4596-4682; CHANGELOG.md 0.14.0 (Cross-checks, OP-22)
+- Description: The inline equation takes edge_base_rate_per_s, node_base_degeneracy, trap flags, energies and pump probabilities from the network under test and copies the package's rules for the trap factors. It checks the random walk only, not the rates. OP-22 asked for a reference that does not share the rates. README and map call it an exact enumeration of independent origin.
+- Evidence of the first check: excitation_kmc.py:347 'C6/(r ** 6)' changed to 'C6/(r ** 5)': suite defect_electrostatics_neutrality_and_kmc True; test_p2_p3..., test_p1_p2..., test_feedback..., test_p1_fit... all OK. Changed to '3.0 * C6/(r ** 6)': suite True. The whole v0.13.0 excitation_kmc.py also passes the suite and both test files that use it.
+- Claim after the second check: As stated. The master equation is an independent solution of the same rate matrix. It tests the event sampling, not the transfer rates.
+- Evidence of the second check: v_mut_b.py: in excitation_kmc.py I replaced r**6 by r**5, and separately multiplied the C6 rate by 3. Suite defect_electrostatics_neutrality_and_kmc passes in both cases. test_p2_p3_pair_dft_inverse_and_nonlinear passes in both cases. test_p1_p2_lattice_kmc_cce_and_screening and test_stage8_audit_regressions were run for r**5 only and pass. The reference in cross_check.py:4596-4682 reads edge_base_rate_per_s, the degeneracies and the trap flags from the network under test.
+- Impact: A wrong distance law or prefactor of the energy-transfer rate would pass all tests although the check is described as first-principles.
+- Suggested repair: Build the rates in the check from positions, C6 and energies, or compare one donor-acceptor pair with C6/r^6 and detailed balance.
+
+### W36E-7: WP33/WP34 repairs have almost no permanent test; the cross-checks stay green with 22 modules put back to old versions
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: tests/test_stage8_audit_regressions.py; .github/workflows/ci.yml:46,75; src/equipoise/cross_check.py
+- Description: I put whole modules back in a private copy. With resonance, single_ion, spin_ice, pulsed_odmr or excitation_kmc of v0.13.0 every related test file passes; for open_system and ruby_pair one test each fails. So NV-1 to NV-25, OP-20 to OP-30 and nearly all other WP34 items can return unnoticed. This adds WP33/WP34 to the gaps already reported for WP27, WP28, WP35 and WP36. CI does not run docs/audits/audit_repro.py.
+- Evidence of the first check: 18 suites of the cross-check: all pass with 12 modules of v0.14.0 (materials, cce, classical_mc, kitaev3d) and with 10 modules of v0.13.0 (WP32-WP35). Single hunks, unnoticed by the stage-8 file: open_system 25 of 27, ruby_pair 16 of 19, superconducting_nambu 45 of 48, fitting 25 of 30, broken_symmetry_rpa 12 of 14; WP36 file: analytic_continuation 24 of 26, tj_model 35 of 40. The random-ED files cover spin, fermion, t-J and boson solvers only.
+- Claim after the second check: As stated for spin_ice, pulsed_odmr, excitation_kmc and ruby_pair; for single_ion and resonance only the listed test files were run. I did not repeat the cross-check run with 22 old modules or the open_system case.
+- Evidence of the second check: v_mut_c.py, v_mut_d.py: whole v0.13.0 files put into a copy of v0.16.0. The tests using spin_ice (2 files), pulsed_odmr (1) and excitation_kmc (2) all pass. For single_ion I ran 8 of 17 files and for resonance 2 of about 10; all pass. ruby_pair fails exactly one test (test_wp34_ruby_2nn_kisliuk...). ci.yml does not run audit_repro.py. All six test_stage8 tests do fail on the full v0.13.0 package, so those tests are effective.
+- Impact: Reverting the WP33/WP34 repairs in these modules would not be noticed by CI. The only record is audit_repro.py, which must be run by hand.
+- Suggested repair: Run audit_repro.py in CI (at least nightly) or turn its checks into unit tests.
+
+### W36E-8: Thermal Hall page: the text puts the triplon band touching at 2.5 T; data and code put it at 3.6 to 3.9 T
+
+- Status: **confirmed**, documentation; introduced by a fix: false
+- Location: docs/thermal_hall_explorer.html:419
+- Description: The text says: 'Near |B_c| = 2.5 T the triplon bands touch and their Chern numbers change from (+-2, 0, -+2) to (0, 0, 0)'. The page's own data keep the nonzero Chern numbers well above that field.
+- Evidence of the first check: Page data: Chern numbers (2, 0, -2) up to 3.3 T, (2, -1, -1) at 3.6 T (mesh artefact), (0, 0, 0) above. Package v0.16.0 with nk = 48: (2, 0, -2) at 3.6 T and (0, 0, 0) from 3.9 T.
+- Claim after the second check: The bands touch near 3.6 T for the page's parameters, not at 2.5 T. I did not rerun the package scan.
+- Evidence of the second check: docs/thermal_hall_explorer.html:419 says about 2.5 T. The page's own Chern numbers stay (2, 0, -2) up to 3.3 T and change to (2, -1, -1) at 3.6 T. For the page's parameters the closed-form touching field of the triplon bands is 2 D'_perp/(g_z mu_B) = .48/(2.28 x .05788) = 3.64 T.
+- Impact: One wrong number in the text; the plotted data are right.
+- Suggested repair: Take the field from the data (gap closing on a fine mesh) and write about 3.7 T.
+
+### W36E-9: Spectroscopy tab 1 is not the output of the release code; its C4 residual of 9e-4 contradicts the caption '< 1e-9'
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: docs/spectroscopy_arpes_rixs_results.json tab1.regimes; docs/spectroscopy_arpes_rixs_explorer.html:518, :562
+- Description: The method text claims |sxx - syy|/sxx < 1e-9. The JSON made for v0.15.0 (stamp 0.14.0, dirty) holds a bilayer residual of 2.515 S/cm at a DC value of 2792.76 S/cm, ten thousand times more than the data it replaced. The present code satisfies the claim, so the file comes from an intermediate state of the code.
+- Evidence of the first check: Residual/DC, page: 2.3e-6, 9.5e-7, 9.0e-4 (U/t 1.5, U/t 3, bilayer). v0.13.0 and v0.14.0 files: 1.0e-6, 1.0e-7, 7.9e-8. Generator run with v0.16.0: 2.3e-16, 2.7e-16, 6.5e-16. 39 of 202 entries of the tab differ by more than .2 %; one ARPES cut by 6 %.
+- Claim after the second check: As stated. I reran the two single-layer cases, not the bilayer. The caption is true for the release code but not for the published data.
+- Evidence of the second check: Published C4 residual divided by the DC conductivity: 2.3e-6, 9.5e-7 and, for the bilayer, 9.0e-4; the caption says below 1e-9. v_flex.py with v0.16.0 and the generator's settings gives 2.3e-16 (U/t=1.5) and 2.7e-16 (U/t=3.0). The DC values agree with the page (3896.91 against 3897.08; 1662.18 against 1662.18).
+- Impact: The printed residual contradicts the caption on the same page. The curves themselves are right to 3 %.
+- Suggested repair: Run generate_spectroscopy_explorer_data.py on the clean release commit and build the page again.
+
+### W36E-10: CHANGELOG entries 0.14.0 to 0.16.0 contain statements that are not true
+
+- Status: **confirmed**, documentation; introduced by a fix: true
+- Location: CHANGELOG.md:7-15 (0.16.0), 21-34 (0.15.0), 40-53 (0.14.0)
+- Description: 0.15.0: 'regenerates ... the Kitaev CAMPS dataset/figure' and 'updated scan_18 gaps': figure and gaps are unchanged; 'convergence flags for ... scan_24 points': one point; 'previous fixed 16-point default': it was 14; 'Explorer data generators ... allow_nan=False': 3 generators only. 0.16.0: RE-8, RE-22, RE-40, RE-41 'fixed' and 'every fix permanently guarded': the project's appendix L lists them open. 0.14.0: 'independent first-principles' kMC equation (W36E-6); 'converged calculations' for all pages (W27-7).
+- Evidence of the first check: JSON v0.13.0 against v0.16.0: 30 entries differ, all of them new fields gap_converged, converged or note; no number. git diff 4fdcdbd 549aaba lists no change of kitaev_magnetic_field_camps.png. v0.14.0 analytic_continuation.py:1127 'n_pade_points: int = 14'. grep allow_nan: finite_t, spectroscopy and ybcl3 generators only; fluctuation, quadrupolar, kitaev, honeycomb, hyperhoneycomb and jkh have none.
+- Claim after the second check: As stated. All published JSON files do pass a strict parser.
+- Evidence of the second check: Checked against the files. (1) The Kitaev field JSON differs from v0.13.0 only by flag and note fields, and the PNG is byte-identical, yet CHANGELOG 0.15.0 says dataset and figure were regenerated. (2) The previous Pade default was 14 nodes in v0.13.0 and v0.14.0, not 16. (3) allow_nan=False is set in 3 of 5 page generators. (4) 'Unconverged scan_24 points' are flagged at one field only. (5) RE-8, RE-22, RE-40 and RE-41 are called fixed while appendix section L still lists an open remainder.
+- Impact: Readers of the release notes get a too favourable picture; no numerical effect.
+- Suggested repair: Correct the entries; name what was only marked.
+
+### W36E-11: YbCl3 page: QMC 1/T1 points have no error bars although another seed changes them by up to a factor of two at 0.5 K
+
+- Status: **confirmed**, robustness; introduced by a fix: false
+- Location: docs/ybcl3_saturation_qcp_explorer.html:947; examples/generate_ybcl3_qcp_explorer_data.py:538-575
+- Description: Each square is one Monte Carlo run followed by MaxEnt. The page gives five digits in the JSON and discusses .23 against .28 s^-1 without an uncertainty. The seed scatter is as large as that difference.
+- Evidence of the first check: v0.16.0, page settings, seeds (page seed, 17, 18), 0.5 K: 3.6 T: .0601, .1172, .0488; 4.8 T: .2776, .4289, .3669; 6.55 T: .2321, .3305, .2866. At 1.1 K the scatter is 3 to 25 %: 1.84/2.24/2.02, 8.06/8.18/8.33, 2.77/3.45/2.98. Page values equal the first column.
+- Claim after the second check: At 0.5 K and 4.80 T the seeds scatter by a factor of 3.8, not 2. At 6.55 T and at 1.1 K the scatter is about 10 % or less.
+- Evidence of the second check: v_t1seeds.py: v0.16.0 with the page's 72-site settings and five seeds, 1/T1 at 0.5 K. At 4.80 T: .276 (page seed), .138, .402, .106, .267; page .278. At 6.55 T: .224, .264, .265, .251, .288; page .232. At 1.1 K the scatter is 3-5 %. The curve has no error bars.
+- Impact: The page text compares .23 and .28 1/s at the two fields. That difference is far below the noise at 4.80 T, so the statement has no support at this sampling.
+- Suggested repair: Run 8 or more seeds and draw mean and standard error.
+
+### W36E-12: Fluctuation page: the generator never recomputes tab 3 if a JSON exists, the version stamp is older than the data, and the text gives the wrong mesh for tab 4
+
+- Status: **partly confirmed**, documentation; introduced by a fix: true
+- Location: examples/generate_fluctuation_sc_dmft_data.py:618-629; docs/fluctuation_sc_dmft_explorer.html:201, :675
+- Description: main() copies tab 3 from the old JSON, so a user who runs the script after a change of dmft or analytic_continuation publishes old spectra under a new stamp. The stamp in the file is 0.13.0, but tab 3 was made with the adaptive Pade of v0.15.0. The tab 4 text says nk = 32; the drawn density of states uses 256 x 256 and Raman 96 x 96.
+- Evidence of the first check: Lines 619-626: existing_tab3 = json.loads(...).get('tab3'); 'tab3': existing_tab3 if existing_tab3 is not None else build_tab3_mott_dmft(). Tab 3 changed in commit 6dbde36 (v0.15.0), stamp unchanged. Lines 384, 528, 550: nk_fine = 256, nk=96. The numbers are right: my rerun of all four tabs agrees within 1.1 %.
+- Claim after the second check: The reuse of tab 3 and the wrong stamp are real. They did not cause the wrong v0.13.0 spectra. The mesh statement is incomplete, not wrong.
+- Evidence of the second check: examples/generate_fluctuation_sc_dmft_data.py:618-629 does reuse tab 3 whenever the JSON exists, and the stamp (0.13.0) is older than the tab 3 data (changed in v0.15.0). nk_scf=32, nk_fine=256 and Raman 96 as claimed. Two corrections: the v0.13.0 generator always recomputed tab 3 and kept tab 4 instead, so the trap came with v0.14.0. The text nk=32 is right for the self-consistent gap; only the finer DOS and Raman meshes are unstated.
+- Impact: Someone who reruns the generator after a DMFT or Pade change gets the old spectra without a message.
+- Suggested repair: Recompute tab 3 by default, stamp each tab, state both meshes.
+
+### W36E-13: J-K-h page does not say that its 18-site cluster is open in one direction
+
+- Status: **confirmed**, documentation; introduced by a fix: false
+- Location: docs/kitaev_jkh_3d_explorer.html (phase map of the 18-site cluster)
+- Description: The grid energies equal my diagonalisation only with one open direction. The page gives the cluster size but not the boundary, while the 16-site values on the same page belong to a torus. Phase boundaries and energies of the two cannot be compared directly.
+- Evidence of the first check: Two grid points, energy per site: page and own cylinder -.272617 and -.149627; own torus -.281146 and -.151752 (3 % and 1.4 % lower). 16-site torus values -.236905 (gap .1660) and -.225253 (gap .2350) equal the page.
+- Evidence of the second check: v_jkh18.py: own 18-site diagonalisation at a grid point the auditor did not use (J=-.18, K=.05, h=.15). Open in x: -.129661; torus: -.136421; page: -.129661. The page's table and captions say '18-site cluster (3 x 3 cells)' and never mention the open edge. The generator's docstring says cylinder.
+- Impact: The energies differ by about 5 % from the periodic cluster a reader would assume.
+- Suggested repair: Add 'cylinder, open along l1' to the method table.
+
+### W36E-M1: 3D Kitaev page: published transition temperature is 1.5 times the literature value, without a remark
+
+- Status: found by the second check, **seen by one agent only**, documentation; introduced by a fix: false
+- Location: docs/hyperhoneycomb_3d_explorer.html:411, 486-491; docs/physics_validation.md:35; examples/hyperhoneycomb_3d_qmc_600s.py:5-6
+- Description: The page marks the transition at T = 0.0234 J (6x6x6 cells). The paper on this model gives T_c = 0.00519(9) for J = 1/3, that is 0.0156 J. Neither the page nor physics_validation.md mentions the difference, although references.md lists the paper. My own Monte Carlo indicates that the periodic boundary is the cause: the paper uses open edges in two directions. The code itself is not wrong for its cluster. The page calls the data numerically exact up to error bars and says that the loops proliferate at a definite temperature. The generator's docstring also cites Phys. Rev. Lett. 112, 117203, which is an unrelated paper on a magnetic nanoparticle.
+- Evidence: Literature: arXiv:1406.5415 and Table II of arXiv:2006.07386, both 0.00519(9) at J=1/3. The unit conversion is safe: the upper peak is at 0.6 in the paper and 1.73 on the page (1.73/3 = 0.58). v_hh3d.py, own lattice and Metropolis code from random starts: periodic 4x4x4 at T=.018 orders (W .99), periodic 5x5x5 at T=.0195 orders (W 1.00); 4x4x4 with open edges at T=.018 stays at W about .4, at .0145 about .55. Published peaks: .0145, .0212, .0242, .0234 for L=3-6. v_hh3d_sumrule.py: the integral of C dlnT is 1.23 +- .11 ln2 for L=6 and 1.16 +- .08 ln2 for L=5, where 1 is exact. Crossref resolves the cited PRL to Piquerel et al.
+- Impact: A reader will take 0.0234 J as the transition temperature of the hyperhoneycomb Kitaev model. It is 50 % above the accepted value.
+- Suggested repair: State the literature value next to the marker and say that the clusters are periodic with at most 6x6x6 cells, so 0.0234 J is a finite-size peak position. Correct the citation to Phys. Rev. Lett. 113, 197205. Add the literature comparison to physics_validation.md.
+
+### Found correct and not checked: pages-tests
+
+- Found correct: References are my own codes unless named. RIGHT pages: - finite_t_symmetry: 8-spin and 18-site values, own diagonalisation and classical Monte Carlo. - frustrated_plateaus_nmr: 12-site energies to 6e-4, plateau 1.3861-2.9649, classical curve, kagome-27 energies to 1e-6, Shastry-Sutherland gap .851. - honeycomb_2d_qmc, hyperhoneycomb_3d, kitaev_thermo_sqw (thermodynamics): own flux Monte Carlo with Majorana spectrum agrees within errors. - kitaev: panels c and d at 18 spins equal own 2^18 Lanczos. - kitaev_jkh_3d: energies and gaps right, boundary not stated (W36E-13). - quadrupolar_nqr_cef: all line frequencies equal own transitions to 5e-6 MHz. The generator gives the same data with v0.16.0; only the split of intensity between degenerate lines differs, sums are equal. - random_singlet_nmr: clean ring equals own diagonalisation. - spin_ice: dy16 heat capacity and entropy equal own Ewald enumeration to 5 digits; the 128-spin values agree with own Monte Carlo. - spin_wave: bands of four models, one-magnon checks and the order-by-disorder table. - thermal_hall: kagome curve and Kitaev Majorana curve within 1 %. - fluctuation_sc_dmft: tabs 1, 2, 4 reproduced by v0.16.0 (222 entries within .2 %), tab 3 within 1.1 %. - spectroscopy: tab 2 (355 entries) reproduced; tab 1 maps within 6 %. - ybcl3: 1/T1 reproduced exactly. - haldane, kondo_doniach_pam, multilayer: the changed sentences agree with the data (0.7274; exponent 1.30; gaps 1.2361/1.0347/.8733/1.0626; signs at t_perp = .25), and the three package renderers write the published HTML byte for byte. WRONG pages: spin_wave energies 8 to 20 %, moments meaningless, kagome + DM panel (flat mode 0 instead of .78 J). kitaev 24-spin flux at h = .73 by a factor 1.8, energies 4 to 7e-4 per spin at .73 to .90. thermal_hall text (2.5 T instead of about 3.7 T). fluctuation stiffness curves are the known W27-7. Other: the five build scripts give the published HTML exactly. All JSON files are strict. All eq-notice banners are gone, and none is missing for a defect that is still open, except the Kitaev figure and W27-7. README tables (29 suites, 199 checks) equal verification_map.json; the 'fnv' row and the Birch-Downs name are corrected (OP-22 label, DF-22). The policy script reports 0 violations. The random-ED tests compare with an own exact code and have negative controls. Tests that do fail when the old module returns: Pade default, t-J degeneracy, UCL warning, model handoff, fixed-gap NaN, doublet, supercell refusal, ruby J = -9.7, lognormal mean, scale-free fit, NaN average.
+- Not checked: - Curves without an own reference: alpha-RuCl3 and Shastry-Sutherland thermal Hall; S(q,w) of the kitaev_thermo_sqw page; disorder curves of random_singlet; g and chi of Co2+ (only consistency); all numbers of the Haldane, Kondo and multilayer pages (checked in an earlier audit, data unchanged); YbCl3 72-site 1/T1 against an independent method, magnetization, T_BKT and T_N maps. - 24-spin CAMPS at h = .70: my symmetric sector does not contain the ground state there, so the page value is only an upper bound I cannot judge. 30 and 36 spins: no reference; their published variances (2 to 3e-3 per spin between h = .76 and .96) are like those of the wrong 24-spin points. - Spectroscopy tab 3 and finite-T tab 1 were not generated again with v0.16.0 (the second run was stopped after five minutes). - V13-128, V13-129, HD-9 and V13-137 against exact references: numbers taken from the other agents of this check; I only repeated the generators. - Reversal of single C++ lines: not possible without building an extension. Tests that need more than 100 s (sse_qmc, metts_and_2d_thermo, tj_model, fluctuation_streaming, tensor_dynamics) and the random-ED files were not run against old modules, so sse_qmc, metts, effective_models and tj_model may be guarded better than stated. The purification suite of the cross-check was left out for time. - The pages were not opened in a browser; statements about boxes, legends and the lost colour bar come from the source. - The Japanese README was compared only for the tables and the Kitaev figure.
+
+### W37-1: Spin-1 chains of 14 or more sites: the new sector check is skipped silently and a non-ground state is labelled 'high'
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/spin1.py:2205-2228
+- Description: For more than 8 sites compare_with_other_sectors solves only the neighbouring sectors, and only when their dimension is at most 220,000. From about 14 sites on this leaves the fully polarized state as the only comparison. The result says nothing about the skipped comparison: ground_state_missed is None, exactly as after a passed check. The default sector is S^z=0, so any field that moves the ground state gives a wrong answer without a message.
+- Evidence of the first check: s1_scan_flag.py long, open chain L=14, hz=2, D=0, MPS. sz_target 0: E=-18.459699, flag None, 'high (sigma_H^2/E^2 = 3.04e-06 < 1e-4)'. sz_target 1: -20.390668, no flag. sz_target 5: -23.824859, flagged, because S^z=6 has -23.923052. The default answer is 5.5 meV above the ground state.
+- Claim after the second check: Correct. It is a gap in the coverage of the new check, not a new wrong number. The same silent gap exists already for 9 to 13 sites with easy-axis anisotropy (W37-M5).
+- Evidence of the second check: v1_long.py, MPS, open L=15, hz=1.7, D=0, chi 32. S^z=0: E=-19.826958, flag None, 'high (sigma_H^2 / E^2 = 1.21e-06 < 1e-4)'. S^z=3: -23.329452; 4: -23.780527; 5: -23.944415; none is flagged. The default answer lies 4.1 J above the energy found at S^z=5.
+- Impact: High for field studies of long spin-1 chains: the default sector gives a wrong energy labelled 'high'.
+- Suggested repair: Return 'not checked' with a reason when sectors were skipped. For long chains compare with cheap MPS runs in the neighbouring sectors.
+
+### W37-2: Spin-1 rings of 9 to 13 sites: the warning tells the user to take a sector that is not the ground state
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/spin1.py:2214-2228
+- Description: For 9 to 13 sites only the sectors sz-1, sz+1, 0, 1 and -1 and the polarized one are compared. The text and the field lowest_sz_sector nevertheless name the lowest of these few as the ground state. If the true sector is two or more steps away, the user is sent to a wrong sector.
+- Evidence of the first check: s1_scan_flag.py, ring L=10, hz=2.5, sz_target=0: 'set sz_target=1 to get the ground state', lowest_sz_sector 1. Energies: S^z=1 -16.069322, 2 -17.597051, 4 -19.277579, 5 -19.494566. The ground state is S^z=5.
+- Claim after the second check: Correct. The advice can point to the fully polarized state, not only to a neighbouring sector.
+- Evidence of the second check: v1_long.py, ED ring L=9, J=1, D=0.2, hz=2.8. For S^z=0 (E=-11.309555) the warning says 'the sector S^z = 9 has the lower energy -14.400000: set sz_target=9 to get the ground state', lowest_sz_sector 9. The ground state is S^z=5 at -17.498644. Runs at S^z=1 to 4 (-13.40597, -15.15237, -16.406112, -17.180331) each point to the next sector.
+- Impact: Moderate: the user is warned, but the sector that is named is not the ground state.
+- Suggested repair: Say 'a lower sector exists' instead of 'the ground state', or walk to the next sector until the energy rises.
+
+### W37-3: Spin-1 batch scans (mps, compute_gap=False) never report a wrong S^z sector
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/lab.py:6675-6717
+- Description: The sector comparison was added to exact_sector_ed, run_spin1_mps and run_experiment. scan_parameter with solver mps and compute_gap=False uses the C++ batch route, which was not changed. It returns the energy of the S^z=0 sector for every field, with quality 'high' and no flag. With the default compute_gap=True the scan is flagged correctly.
+- Evidence of the first check: s1_scan_nogap.py, 6-site ring. hz=1, 2.5, 4.5: E=-8.617423 each time, 'high'. Own ED: -8.896796 (S^z=1), -11.798839 (S^z=3), -21.0 (S^z=6). D scan at hz=1.7: -16.093949 and -12.318759; own -16.161706 and -12.909378.
+- Claim after the second check: Correct. The missing flag is older behaviour that the fix did not reach.
+- Evidence of the second check: v1_spin1.py, L=5, J=1.2, D=0.3, MPS scan with compute_gap=False. Ring, hz=0.5, 1.9, 3.3: -6.852825 each time, no flag, 'high'; own ED -6.852825 (S^z=0), -7.665101 (1), -10.893535 (3). Open chain: -6.171847 each time; own -6.486628, -8.169888, -11.759155. With compute_gap=True all wrong points are flagged.
+- Impact: Moderate: a fast field scan with MPS gives a flat curve without a message.
+- Suggested repair: Call the same comparison for each point of the batch route.
+
+### W37-4: Spin-1 ED became up to 270 times slower through the sector comparison
+
+- Status: **confirmed**, robustness; introduced by a fix: true
+- Location: src/equipoise/spin1.py:2188-2228; src/equipoise/lab.py:5958
+- Description: All other sectors are solved with the slow Python Lanczos code even when the main run uses C++, also with compute_gap=False. At zero field both S^z=m and -m are solved although they are equal. The pure-Python run does the comparison twice, in exact_sector_ed and in lab.py. MPS runs are slowed down in the same way.
+- Evidence of the first check: s1_time.py, rings, run_experiment 'ed' with C++, v0.16 and v0.17: L=6 0.01 and 1.70 s; L=7 0.02 and 4.60 s; L=8 0.03 and 8.02 s; L=10 0.14 and 4.92 s; L=12 1.50 and 21.48 s; L=13 6.30 and more than 33 s. MPS L=8: 6.54 and 15.04 s. Pure Python L=8: 4.39 and 20.37 s.
+- Claim after the second check: Correct. For ED at L=6 and 8 I measured factors above 100; the C++ baseline of 0.01 s is too short for an exact ratio.
+- Evidence of the second check: v8_time.py, open chains, compute_gap=False, C++, v0.16 to v0.17. ED: L=6 0.01 to 1.59 s (10 Python sector solves), L=8 0.01 to 7.96 s (14 solves), L=10 0.05 to 4.90 s (2 solves). MPS L=8: 1.46 to 9.03 s. Pure Python ED L=7: 0.89 to 8.18 s with 25 solves, so the comparison runs twice.
+- Impact: Moderate: single runs take seconds, scans of many points take minutes.
+- Suggested repair: Use the C++ sector code for the comparison, solve only m >= 0 at zero field, do it once, and allow it to be switched off.
+
+### W37-5: layer_fields act in single runs but are lost in MPS and CAMPS scans of the multilayer Hubbard model
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:974 and 6815-6860
+- Description: The RE-49 fix hands metadata['layer_fields'] to to_multilayer_hubbard_model. The C++ batch scan builds its own argument list and leaves the layer fields out. A scan point and a single run of the same spec now give different energies. In v0.16 both ignored the field.
+- Evidence of the first check: k4_layer_fields.py, bilayer 2x1x2, U=3, t_perp=0.4, layer_fields [1.3,-1.1]. Single runs with ed, mps, camps, camps_u1, auto: -3.334839 = own ED. scan_parameter('U',[1,3]) with mps and camps: -2.606159, -2.4186, labelled 'high'; own -3.386152, -3.334839. t_perp scan: -2.4186, -3.318909; own -3.334839, -3.85113. Scans with ed are right.
+- Claim after the second check: The defect is real, but introduced_by_fix=true is overstated. The v0.16.0 scans give the same wrong values. New is only that single runs are now right and therefore disagree with scans.
+- Evidence of the second check: v5_layer.py, bilayer 2x1x2, U=2.5, t_perp=0.6, layer_fields [-0.7,1.6], (2,1) electrons. Single ed, mps, camps: -3.388262 = own ED. MPS and CAMPS scans, U=1 and 2.5: -3.155934, -2.679484, 'high'; own -3.615289, -3.388262. hz=0.5: -2.929484, own -3.638262. The t_perp and V_perp scans fail in the same way; ed scans are right.
+- Impact: Moderate: few users set layer fields, but the error is large and labelled 'high'.
+- Suggested repair: Hand the layer fields to the batch code, or fall back to single runs when they are set.
+
+### W37-6: Regression: editing two_sz in the dictionary of a Kondo spec with an explicit sz_target is now ignored
+
+- Status: **confirmed**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:1297-1310
+- Description: The RE-22 fix lets an explicit sz_target win over two_sz. A dictionary written by a spec that was made with sz_target contains both keys. If the user changes two_sz in it, the old sz_target now decides, without a message. In v0.16 the changed two_sz was used.
+- Evidence of the first check: k2_kondo_sz.py, L=3, J_K=1.3, two electrons, base sz_target=0.5, from_dict({**d,'two_sz':3}): v0.17 -3.383986, v0.16 -2.952504. Own ED for 2S_z=3: -2.952504. Similar: a conflicting constructor call two_sz=2, sz_target=2 is accepted and gives one of the two sectors silently.
+- Claim after the second check: Correct, a true regression of one route. The silent conflict in the constructor is older.
+- Evidence of the second check: v4_kondo.py, L=2, J_K=0.7, t=1.1, one electron, base sz_target=0.5, from_dict({**d,'two_sz':3}): v0.17 -1.485534, v0.16 -0.925, own ED -0.925. The conflicting constructor call two_sz=1, sz_target=1.5 is accepted silently in both versions.
+- Impact: Low to moderate: needs an edited dictionary in which only two_sz was changed.
+- Suggested repair: Raise an error when two_sz and 2*sz_target disagree, and do not write a derived two_sz into to_dict().
+
+### W37-7: A field given with --hz or 'hz' is ignored silently when the saved spec already has a field
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:2228-2232; src/equipoise/cli.py:130-211
+- Description: from_dict uses hx and hz only when B_cubic is None. A saved spec that was made with hz contains B_cubic, so an override of hz or hx is dropped without a message. The CLI offers exactly this use: --spec file --hz value. The same type of stale value: a changed U in the dictionary of an Anderson impurity or lattice keeps the old derived eps_f=-U/2.
+- Evidence of the first check: s5_alias_cli.py, 6-site Heisenberg ring saved with hz=1. 'run --spec spec_hz1.json --hz 3': energy -3.1180339887, B_cubic [0,0,1]. The same model given directly with --hz 3: -7.5. s4_stale_params.py, periodic Anderson chain, U from 4 to 2 in the dictionary: -6.664547, constructor -4.506245. Same in v0.16.
+- Claim after the second check: Correct, present before v0.17.0. dataclasses.replace has the same defect (W37-M3).
+- Evidence of the second check: v6_alias.py, Heisenberg ring L=5 saved with hz=0.5. '--spec file --hz 2.5' gives -2.118034 (own -5.0); '--hx 1.2' gives -2.118034 (own -2.518034); from_dict with hz=2.5 gives -2.118034. '--B-cubic 0,0,2.5' gives -5.0, and a saved spec without a field works. Impurity, U from 5 to 1 in the dictionary: -5.266783, constructor -2.668179.
+- Impact: Moderate: a field override on a stored spec returns the old energy.
+- Suggested repair: Let hx and hz replace the components of B_cubic, or refuse when both are present. Leave derived values out of to_dict().
+
+### W37-8: dataclasses.replace(spec, D_aniso=...) and beta_bq=... have no effect on spin-1 chains
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:645-654
+- Description: The constructor copies D_aniso into the alias D, and beta_bq into beta. In replace() the copied alias is passed again and overwrites the new value. The energy of the old model is returned without a message. The constructor, from_dict and with_param are right, and replace(D=...) and replace(beta=...) work.
+- Evidence of the first check: s5_alias_cli.py, open 4-chain. replace(D_aniso=-1): -4.645751, stored D_aniso 0.0; constructor -7.835555. replace(beta_bq=1/3): -4.645751; the AKLT value is -2.0. Same in v0.16.
+- Claim after the second check: Correct, present before v0.17.0. The same happens for hz, hx and bc_x (W37-M3).
+- Evidence of the second check: v6_alias.py, spin-1 ring L=5, D=0.4. replace(D_aniso=1.3): -5.23144 = old model, own -3.138172. replace(beta_bq=-0.4): -5.23144, own -9.815751. replace(D=1.3) is right.
+- Impact: Low to moderate: silent, and D_aniso and beta_bq are the documented names.
+- Suggested repair: Do not write into the alias fields, or reset them to None after they were read.
+
+### W37-9: compute_nmr_t1 still averages silently over an incomplete q list in two cases
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/thermo_dynamics.py:1104-1190
+- Description: First case: the on-site tensor is stored only if all three components were computed. Otherwise a list with at least as many q points as sites is taken as a complete mesh, whatever the points are, so a neutron-type cut gives a wrong rate (exact_lehmann, barthel_tfd). Second case: with hyperfine_bonds the q list is never checked, neither in the solver nor afterwards. The CHANGELOG says that incomplete grids are refused.
+- Evidence of the first check: n2_t1_xy_line.py, 6-ring, J=5 meV, 20 K. components=('x','y'): full mesh 8221.28 s^-1; cut 0 to 0.5 pi with 8 points 21414.55; cut 0.8 to 1.2 pi with 9 points 6856.01; use_off_diagonal_correlations=False gives 8221.28 each time. hyperfine_bonds with neighbours: full mesh 12387.66, q=0 only 63368.93 from the solver and from compute_nmr_t1.
+- Claim after the second check: Both cases are real. The first affects only compute_nmr_t1 of a finished result. The CHANGELOG sentence is about on-site data, so the bond case is an unguarded input, not a broken promise.
+- Evidence of the second check: v3_t1.py, 5-ring, J=3, Dz=0.8, hz=0.7, 15 K; own on-site rate 2270.6956 s^-1. components=('x','y') with a 7-point cut from 0.7 to 1.3 pi: 4592.83, no warning; diagonal only: 2270.6956; q=0 only: ValueError. The rate from the solver itself is right for the same cut. With hyperfine_bonds (own 1194.758): full mesh 1194.758, q=0 only 4061.48, cut 553.78, no warning.
+- Impact: Moderate for two-component runs on q cuts and for transferred hyperfine couplings; the default of three components without bonds is right.
+- Suggested repair: Compare the q list with the mesh of the cluster, not its length. Store the available local components. Refuse or warn for hyperfine_bonds.
+
+### W37-10: SymmetryReducedSolver treats a custom fermion graph as a spin-1/2 model with 2L sites
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/symmetry.py:1616 and 2636
+- Description: discover_symmetries has no fermion branch for custom_fermion_lattice, so the family is classified as spin_half. The Jordan-Wigner constant restored for RE-43 is not added, and solve_thermodynamics, which refuses other fermion families, accepts this one and reads the qubits as spins. Energies per site are divided by 2L, and the susceptibility is not that of electrons. The result says is_exact=True.
+- Evidence of the first check: f3_graph_const.py: 3 orbitals, E0 -4.169961, own -3.569961. f4_graph_kind.py: two Hubbard sites, U=4, 10 K: U per site -0.639553, own grand-canonical value at mu=0 -0.279107; chi_xx 0.0339 and chi_zz 0.01435, own isotropic value 0.020626 emu/mol per site.
+- Claim after the second check: Correct, present before v0.17.0.
+- Evidence of the second check: v7_sym.py, 3 orbitals, U=5, t02=0.4. kind 'spin_half', num_sites 6, E0 -6.071226, own Fock ED -2.321226 (difference 3.75 = 3U/4). Thermodynamics at 20 K, is_exact True: U per site -0.71162, own at mu=0 -0.17324; chi 0.017772, own 0.011049. v0.16 gives the same.
+- Impact: Low to moderate: other routes for these graphs are right, but this one marks wrong values as exact.
+- Suggested repair: Classify custom_fermion_lattice as spinful_fermion, add the constant and refuse thermodynamics as for the other fermion families.
+
+### W37-11: SymmetryReducedSolver.solve_ground_state for fermions: energy per site is half the right value, and the requested filling is ignored without a message
+
+- Status: **partly confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/symmetry.py:3292-3332
+- Description: ground_energy_per_site is E0 divided by the number of qubits, 2L for spinful fermions. The ground state is searched in the whole Fock space; n_up, n_down and n_elec of the spec are not used, and nothing in the result says so. With the constant restored the total energies now look like physical energies, so the difference from run_experiment is easy to misread.
+- Evidence of the first check: f1_symred.py and f2_symred2.py. 3-site Hubbard ring: ground_energy_per_site -0.442772, E0/3 = -0.885545. Hubbard chain with t' and impurity, spec (2,2): -3.909514, run_experiment -3.426548. Impurity chain in a field: -4.795086 against -4.400967. Periodic Anderson chain: -4.699787 against -4.549318.
+- Claim after the second check: Energy per site is wrong by a factor 2. The search over the whole Fock space is an undocumented convention, not a wrong result: the WP37 text itself takes the lowest value over all particle numbers as reference. That half is a documentation defect.
+- Evidence of the second check: v7_sym.py, hubbard_1d L=3, U=6. E0 -1.847273 = lowest own value over all particle numbers (v0.16: -6.347273). ground_energy_per_site -0.307879, own E0/3 -0.615758. The (2,1) sector and run_experiment give -0.906733.
+- Impact: Low to moderate: direct users of the class who compare per-site energies or a fixed filling.
+- Suggested repair: Divide by the number of lattice sites. Use the requested sector, or name the sector found and warn when it differs.
+
+### W37-12: Spin-1 chain in a field: 'gap' and 'haldane_gap' are the gap inside one S^z sector, several times the true gap
+
+- Status: **confirmed**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/spin1.py:2093-2120
+- Description: In the right sector, no flag is set and the result reports the same number as gap, haldane_gap and intra_sector_gap. In a field the lowest excitation usually lies in a neighbouring sector. The new comparison already computes these energies for up to 8 sites but does not use them for the gap. At zero field on rings the value is right.
+- Evidence of the first check: s6_gap_text.py and s1_gap_field.py, 6-ring ED. hz=2.5, sz_target=3: gap = haldane_gap = 1.4831902, own gap 0.3095505. hz=0.9, sz=1: 1.435078, own 0.179373. D=1.5, hz=0.3: 2.525975, own 0.29104. No remark in the certificate.
+- Claim after the second check: Correct, present before v0.17.0. The docstring defines the gap only for hz=0 and sz_target=0. Turning the field from x to z changes the reported gap of an isotropic ring tenfold.
+- Evidence of the second check: v1_spin1.py, open L=5, J=1.2, D=0.3, hz=1.9, S^z=2: gap = haldane_gap = intra-sector gap = 1.23121, own total gap 0.28326. v25_gapxz.py, 4-ring, field 2.2: along x gap 0.2 (right), along z with sz_target=2 gap 2.0 although spectrum and E=-7.4 are identical; 6-ring, 1.3: 0.1350777 and 1.4350777. No remark in the certificate.
+- Impact: Moderate for gap-versus-field curves.
+- Suggested repair: Report the difference to the lowest level of all sectors as gap, and keep intra_sector_gap separate.
+
+### W37-13: Several of the new WP37 unit tests do not notice when their fix is removed or wrong
+
+- Status: **confirmed**, misleading_verification; introduced by a fix: true
+- Location: tests/test_wp37_audit_regressions.py:47-300
+- Description: The layer_fields test checks only that the metadata survive a round trip, not an energy. The RE-48 test asserts only 'is not None' for TFD, TPQ and symmetry. The RE-45 test looks for a substring of the docstring. The RE-22 dictionary test uses only a base with an explicit sz_target, the one case that works. The RE-46 test compares two scales of the same code in Python only.
+- Evidence of the first check: m1_mutants.py on a private copy. Mutant 1, layer_fields no longer handed over: 'OK (skipped=1)'. Mutant 2, TPQ stores 3 times the on-site tensor: OK. Mutant 3, symmetry stores 3 times the tensor: OK. By reading only: the randomized suite test_random_ed_spin_dynamics.py compares post-hoc rates with own values and should catch mutants 2 and 3; test_random_ed_fermion.py tests layer_fields on the model class, not through a spec.
+- Claim after the second check: Correct and somewhat understated. The auditor expected the randomized dynamics suite to catch a wrong TPQ tensor; in my run it did not. The abs() mutant matters only for a negative constant. I did not test a wrong tensor in the symmetry solver.
+- Evidence of the second check: m_mut.py, private pure-Python copy. test_wp37_audit_regressions gives 'OK (skipped=1)' for six mutants: layer_fields dropped, TPQ on-site tensor times -1, TFD tensor times 2, abs() on the Fermi constant, lswt at 2T, sector check cut from 8 to 4 sites. test_random_ed_fermion with layer_fields dropped: OK. TestRandomSpinDynamics: TFD mutant fails, TPQ mutant passes, although it changes 1/T1 from 1967.94 to 0 (v31_tpqmut.py).
+- Impact: Low to moderate: these fixes can be lost without a failure in the suites named here.
+- Suggested repair: Compare energies with a small independent ED, compare rates with the full-mesh value for all builders, and add dictionary bases without sz_target.
+
+### W37-M1: Majorana QMC with one temperature returns a wrong, sometimes negative, entropy
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: true
+- Location: src/equipoise/lab.py:4946-4998; src/equipoise/kitaev.py:1896-1900
+- Description: Since the RE-41 fix a scalar temperature runs the grid [T, 2T] and returns the first point. The entropy is integrated downward from the highest temperature, where a high-temperature formula fixes the start value. With 2T as the highest temperature this start value is wrong unless T is large, and the integral has a single step. No warning is given. Energy and specific heat are right.
+- Evidence: v15_qmc_S.py, 2x2 torus, own 8-spin ED: K=1, T=0.05 -0.5043 (own 0.1339); T=0.2 0.3899 (0.4415); T=0.5 0.5722 (0.5771). K=(0.6,1,1.7), T=0.05: -0.6411 (0.2077). v27_auto.py, 4x4, solver 'auto', T=0.06: S=-0.12808 for temperature=T, 0.36389 at the same T in a 30-point list; v0.16 gave 0.34988 at its nearest point 0.0527. Pure Python is wrong too (0.3322, own 0.396 at T=0.2).
+- Impact: High for anyone who asks for one temperature below about half the coupling, the usual range for Kitaev models. A negative entropy is easy to notice, a value that is 10 % too low is not.
+- Suggested repair: Always integrate the entropy on an internal grid that reaches several times the coupling and return only the requested points, or return NaN with a reason. Compare the entropy with ED in the RE-41 test.
+
+### W37-M2: The command line prints a wrong-sector spin-1 result without the new warning
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/cli.py:560-665
+- Description: The RE-8 fix writes ground_state_missed and ground_state_warning into the result, but the text output of 'equipoise run' never prints them. The energy, the string order and the phase diagnosis of the wrong state appear as a normal result. The only visible change from v0.16 is that the line 'Haldane gap' is missing.
+- Evidence: v26_misc.py, 'run --model spin1_haldane_chain --spins 5 --boundary open --J 1 --hz 2.4 --solver ed' prints 'E / P = -1.16604250', 'String order O_z= +0.160877', 'Phase diagnosis = haldane_spt' and nothing about sectors; the result object has ground_state_missed True, lowest_sz_sector 3. The same for mps. v0.16 also printed 'Haldane gap = 0.546645'. In the HTML file I found the warning only in the embedded data; I did not check what the page displays.
+- Impact: Moderate to high: a command-line user with a field gets the wrong state and phase and does not learn of it.
+- Suggested repair: Print ground_state_warning first, and leave out the phase diagnosis when the flag is set.
+
+### W37-M3: dataclasses.replace with hz, hx or bc_x returns the old model
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/lab.py:657-661
+- Description: The constructor turns hx and hz into B_cubic. In replace() the stored B_cubic is passed again, so a new hz or hx is ignored if the spec already had a field. In the same way replace(bc_x=...) is ignored on a spec that was made with boundary=. No message. This is the mechanism of W37-7 and W37-8 on a route that the report does not name; v0.16 gives the same values.
+- Evidence: v16_replace.py, Heisenberg ring L=5, hz from 0.5 to 2.5: -2.118034, constructor -5.0; on a spec without a field -5.0 is right. Spin-1 chain, S^z=2, hz from 0.5 to 3: -4.92081, constructor -9.92081. bc_x='open' on a spec with boundary='periodic': -2.118034, open chain -2.177886; replace(boundary='open') works.
+- Impact: Moderate: a field loop with replace gives a constant curve.
+- Suggested repair: Do not store derived values in input fields, or let a changed alias win over the derived field. Test replace for every alias.
+
+### W37-M4: Open spin-1 chains with large D at zero field: 'gap' is the two-magnon energy, about twice the real gap
+
+- Status: found by the second check, **seen by one agent only**, wrong_result; introduced by a fix: false
+- Location: src/equipoise/spin1.py:2146-2151
+- Description: For open chains gap and haldane_gap are E0(S^z=2) - min(E0(0), E0(1)). This is right in the Haldane phase, where the S^z=1 state belongs to the edge manifold. In the large-D phase there are no edge states and S^z=1 is the first excitation. The code itself diagnoses 'trivial_large_d_or_polarized' but keeps the formula. The right value appears only as edge_triplet_splitting.
+- Evidence: v16_replace.py, ed and mps, hz=0. L=6, D=3: gap 4.117303, own lowest excitation 1.682106. L=7, D=5: 7.416070, own 3.421119. L=8, D=1.5: 1.683479, with edge_triplet_splitting 0.535504.
+- Impact: Moderate: scans of D across the Haldane to large-D transition are a standard use, and open is the default boundary. The open-chain definition is documented, but its limit is not.
+- Suggested repair: Use E0(1)-E0(0) when the diagnosis is the trivial phase, or name the number a two-magnon gap.
+
+### W37-M5: Easy-axis spin-1 rings of 10 sites: a lower sector is missed and the result is labelled 'exact'
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: false
+- Location: src/equipoise/spin1.py:2214-2224
+- Description: For more than 8 sites only the neighbouring sectors, 0, +1, -1 and the polarized ones are compared. With negative D the energy falls in steps of two in S^z, so S^z=1 can lie above S^z=0 while S^z=2 or 4 lies below. The check then passes silently. This differs from W37-2, where at least a warning appears, and it occurs with ED on short chains, not only from 14 sites on.
+- Evidence: v30_ring10.py, own Lanczos. L=10 ring, D=-2, hz=2: E(S^z=0..5) = -31.498453, -30.592869, -32.092299, -31.379201, -32.097239, -31.35365. Package with default sz_target=0: -31.498453, flag None, 'exact', gap 0.0017697097. D=-1, hz=1.52: package -22.162422, no flag; own S^z=2 -22.431479. The 8-site ring with D=-2, hz=2 is flagged correctly.
+- Impact: Moderate: easy-axis chains in a field are common, but only a window of fields is affected.
+- Suggested repair: Compare all sectors with the C++ sector solver for the sizes that ED can treat, and otherwise report which sectors were not checked.
+
+### W37-M6: MPS rings at the default bond dimension: false 'ground_state_missed' near a level crossing
+
+- Status: found by the second check, **seen by one agent only**, misleading_verification; introduced by a fix: true
+- Location: src/equipoise/spin1.py:2199-2228
+- Description: The variational MPS energy is compared with exact Lanczos energies of the other sectors at a relative tolerance of 1e-6. On rings the default MPS error is about 0.01 J. If the next sector lies closer than that, the true ground state is called a missed one, the gap is removed and the user is sent to the wrong sector. The known false alarm concerns odd open chains; this one has another cause, the truncation error, and occurs for even rings.
+- Evidence: v32_ringfalse_own.py, J=1, default chi, own Lanczos. L=10, hz=0.52: own E(0) -14.09413, E(1) -14.089322, so S^z=0 is right; MPS -14.08562, flag True, 'lowest' 1, 'metastable_excited_eigenstate'. L=12, hz=0.475: own -16.869556 and -16.86036; MPS -16.853868, flag True, names S^z=1. With chi_max=64 at L=10: -14.094095, no flag.
+- Impact: Low to moderate: the window of fields is only about 0.01 to 0.02 J wide per crossing, but a magnetization curve gets its steps at slightly wrong fields.
+- Suggested repair: Set the tolerance from the energy variance or truncation error of the MPS run, or compare energies from the same method.
+
+### Found correct and not checked: v0170
+
+- Found correct: Reference is own exact diagonalisation (ED) unless stated. Scripts are in  and run with run.sh. - Spin-1: energies and flags for 3 to 6 sites (rings, open, vacancies, J of both signs, D, biquadratic term, hz), C++ ed and mps, Python ed. No false MPS alarm for AKLT, ferromagnetic, Neel and near-AKLT chains of even length. Fields along x, y and tilted: ed and mps energies and ed gaps right. scan_parameter with default compute_gap flags correctly. - Kondo: constructor, with_param, replace, JSON round trip and scans for two_sz and sz_target, except the cases listed. - from_dict: 24 families and graphs from four older versions, all 72 MCP keys, specs in docs/*.json, CLI --spec. - lswt: T=0, one temperature, refusal of several (own magnon sum). Majorana QMC: scalar equals list. - Fermion graphs: spin_gap without extension and in a field; pair matrix of ED, MPS, CAMPS and camps_u1. - SymmetryReducedSolver: full spectra of Hubbard, impurity, Anderson-lattice, Kondo and t-V chains. - 1/T1 after the run: exact_lehmann, barthel_tfd, TPQ, symmetry with q=0 only, two points and a cut; inequivalent sites, vacancy, tensor g, tilted field, spin and moment observable (own Lehmann sum, same time window). - Energy scales: purification, METTS, TPQ and FTLM at two or more scales between 4.1e-6 and 1000 meV; H=0; pure field; field 240 times larger than J. The new Chebyshev window contained the spectrum in 17 spectra with 20 seeds each, smallest margin 20 % of the span. - t-J dynamics, spin_z and charge channels: connected structure factor. - g tensor: ratio 4 and tr(GG^T)/3. - Changed random-test harness, read only: lower minimum counts and skipped keys apply only to non-default seeds; the reference diagonal of the pair matrix is now computed.
+- Not checked: - The model has no transverse single-ion (E) term, so there was nothing to test there. - Spin-1 MPS beyond 14 sites, and MPS in pure Python for more than small chains (run time). - The Majorana QMC energy against exact values; only scalar against list was compared. - hubbard_2d and multilayer_hubbard_2d in SymmetryReducedSolver: both refuse without site positions. - Runs above 1000 meV and TPQ for more than 6 sites at GHz scale. TPQ does not accept a LocalMultipletExpansion. - v_scanpen.py: the 'kondo' and 'tesla' cases stopped at the 40 s limit after the camps points, so the mps points there are not confirmed at v0.17.0. - W36C-2, 3, 4, 11 and M2 to M6 and W30-2, M3 were rerun with the scripts of the earlier waves and their own references, not with new inputs. - The complete test suite, audit_repro.py and cross_check were not run; only tests/test_wp37_audit_regressions.py (12 tests, 1 skipped, OK on a private copy). It was not run whether the randomized suite catches the mutants of W37-13. - The known false alarm for odd open spin-1 chains with MPS was not examined again, as instructed.
