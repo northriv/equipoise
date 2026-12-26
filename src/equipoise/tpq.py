@@ -54,6 +54,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field
 import math
 import time
+import warnings
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -638,82 +639,119 @@ def run_tpq_thermodynamics(
     mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * b_vec_T)
 
     # Optional U(1)_{S^z} multi-sector hybrid exact + cTPQ fast path (enables N = 20..26 frustrated 2D clusters!)
-    want_u1 = (
-        (use_u1_sectors is True)
-        or (str(use_u1_sectors).strip().lower() == "auto" and int(sp.P) > 16 and not custom_observables)
-    )
-    if want_u1 and not custom_observables:
-        u1_ext = _try_extract_u1_sz_bonds(sp, e_scale, frustrated_model=fmod_orig)
-        if u1_ext is not None and use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_u1_sz_sectors_cpp"):
-            n_act_u1, hz_u1, b_u1, g_mat_u1 = u1_ext
-            if g_tensor is not None:
-                g_mat_u1 = np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
-            is_su2_ham = (
-                all(abs(h) <= 1.0e-12 for h in hz_u1)
-                and all(abs(jxy - jz) <= 1.0e-12 and abs(dz) <= 1.0e-12 for _, _, jxy, jz, dz in b_u1)
-            )
-            mz_has_transverse_spin = (
-                abs(float(g_mat_u1[2, 0])) > 1.0e-12 or abs(float(g_mat_u1[2, 1])) > 1.0e-12
-            )
-            if not (compute_susceptibility and mz_has_transverse_spin and not is_su2_ham):
-                rc = _cpp.run_tpq_u1_sz_sectors_cpp(
-                    int(n_act_u1),
-                    hz_u1,
-                    b_u1,
-                    temps,
-                    1.0,
-                    0.0,
-                    0.0,
-                    int(max(2, int(n_samples))),
-                    int(exact_sector_cutoff),
-                    int(seed) & 0xFFFFFFFFFFFFFFFF,
-                )
-                sz_site = np.asarray(rc["magnetization_per_site_muB"], dtype=np.float64)[:, 2]
-                sz_site_err = np.asarray(rc["magnetization_err_muB"], dtype=np.float64)[:, 2]
-                mag_u1 = sz_site[:, None] * g_mat_u1[:, 2][None, :] + mu_vv_per_site[None, :]
-                mag_err_u1 = sz_site_err[:, None] * np.abs(g_mat_u1[:, 2])[None, :]
+    if isinstance(use_u1_sectors, str):
+        u1_mode_str = use_u1_sectors.strip().lower()
+        if u1_mode_str == "auto":
+            explicit_u1 = False
+            want_u1 = int(sp.P) > 16 and not custom_observables
+        elif u1_mode_str in ("true", "1", "yes", "on"):
+            explicit_u1 = True
+            want_u1 = True
+        elif u1_mode_str in ("false", "0", "no", "off", ""):
+            explicit_u1 = False
+            want_u1 = False
+        else:
+            raise ValueError(f"Invalid use_u1_sectors={use_u1_sectors!r}; expected bool or 'auto'.")
+    else:
+        explicit_u1 = bool(use_u1_sectors)
+        want_u1 = explicit_u1
 
-                chi_spin_zz = np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64)[:, 2, 2]
-                chi_spin_zz_err = np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64)[:, 2, 2]
-                n_t_u1 = int(temps.size)
-                chi_ten_u1 = np.full((n_t_u1, 3, 3), np.nan, dtype=np.float64)
-                chi_ten_err_u1 = np.full((n_t_u1, 3, 3), np.nan, dtype=np.float64)
-                chi_iso_u1 = np.full(n_t_u1, np.nan, dtype=np.float64)
-                chi_iso_err_u1 = np.full(n_t_u1, np.nan, dtype=np.float64)
-                if compute_susceptibility:
-                    if is_su2_ham:
-                        gg_t = g_mat_u1 @ g_mat_u1.T
-                        chi_ten_u1 = chi_spin_zz[:, None, None] * gg_t[None, :, :] + vv_molar[None, :, :]
-                        chi_ten_err_u1 = chi_spin_zz_err[:, None, None] * np.abs(gg_t)[None, :, :]
-                        chi_iso_u1 = np.trace(chi_ten_u1, axis1=1, axis2=2) / 3.0
-                        chi_iso_err_u1 = chi_spin_zz_err * (float(np.trace(gg_t)) / 3.0)
-                    else:
-                        g22_sq = float(g_mat_u1[2, 2]) ** 2
-                        chi_ten_u1[:, 2, 2] = g22_sq * chi_spin_zz + float(vv_molar[2, 2])
-                        chi_ten_err_u1[:, 2, 2] = g22_sq * chi_spin_zz_err
-                return TPQResult(
-                    method_used=str(rc["method_used"]),
-                    backend_used="cpp20_kamestm",
-                    hilbert_dim=int(rc["hilbert_dim"]),
-                    num_sites=int(rc["num_sites"]),
-                    n_samples=int(rc["n_samples"]),
-                    n_deflated=0,
-                    temperatures_K=temps,
-                    internal_energy_per_site_meV=np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64),
-                    internal_energy_err_meV=np.asarray(rc["internal_energy_err_meV"], dtype=np.float64),
-                    specific_heat_J_per_mol_K=np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64),
-                    specific_heat_err_J_per_mol_K=np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64),
-                    entropy_J_per_mol_K=np.asarray(rc["entropy_J_per_mol_K"], dtype=np.float64),
-                    entropy_err_J_per_mol_K=np.asarray(rc["entropy_err_J_per_mol_K"], dtype=np.float64),
-                    magnetization_per_site_muB=mag_u1,
-                    magnetization_err_muB=mag_err_u1,
-                    chi_kubo_tensor_emu_per_mol=chi_ten_u1,
-                    chi_kubo_tensor_err_emu_per_mol=chi_ten_err_u1,
-                    chi_iso_emu_per_mol=chi_iso_u1,
-                    chi_iso_err_emu_per_mol=chi_iso_err_u1,
-                    van_vleck_chi_added_emu_per_mol=vv_molar,
-                    elapsed_s=time.perf_counter() - t0,
+    u1_fallback_reason: str | None = None
+    if want_u1:
+        if custom_observables:
+            u1_fallback_reason = "custom_observables require full-space evaluation"
+        else:
+            u1_ext = _try_extract_u1_sz_bonds(sp, e_scale, frustrated_model=fmod_orig)
+            if u1_ext is None:
+                u1_fallback_reason = "model does not expose a conserved U(1)_{S^z} bond decomposition"
+            elif not (use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_u1_sz_sectors_cpp")):
+                u1_fallback_reason = "C++20 U(1)-sector kernel is unavailable (or use_cpp=False)"
+            else:
+                n_act_u1, hz_u1, b_u1, g_mat_u1 = u1_ext
+                if g_tensor is not None:
+                    g_mat_u1 = np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+                is_su2_ham = (
+                    all(abs(h) <= 1.0e-12 for h in hz_u1)
+                    and all(abs(jxy - jz) <= 1.0e-12 and abs(dz) <= 1.0e-12 for _, _, jxy, jz, dz in b_u1)
                 )
+                mz_has_transverse_spin = (
+                    abs(float(g_mat_u1[2, 0])) > 1.0e-12 or abs(float(g_mat_u1[2, 1])) > 1.0e-12
+                )
+                if compute_susceptibility and mz_has_transverse_spin and not is_su2_ham:
+                    u1_fallback_reason = "off-diagonal g_zx/g_zy mixes transverse spin into M_z on non-SU(2) Hamiltonian"
+                else:
+                    rc = _cpp.run_tpq_u1_sz_sectors_cpp(
+                        int(n_act_u1),
+                        hz_u1,
+                        b_u1,
+                        temps,
+                        1.0,
+                        0.0,
+                        0.0,
+                        int(max(2, int(n_samples))),
+                        int(exact_sector_cutoff),
+                        int(seed) & 0xFFFFFFFFFFFFFFFF,
+                    )
+                    if str(ensemble).strip().lower() in ("mtpq", "both"):
+                        warnings.warn(
+                            f"use_u1_sectors=True evaluates canonical U(1)_{{S^z}} sectors ({rc['method_used']}); "
+                            f"requested ensemble={ensemble!r} microcanonical mTPQ fields are not populated.",
+                            UserWarning,
+                            stacklevel=2,
+                        )
+                    sz_site = np.asarray(rc["magnetization_per_site_muB"], dtype=np.float64)[:, 2]
+                    sz_site_err = np.asarray(rc["magnetization_err_muB"], dtype=np.float64)[:, 2]
+                    mag_u1 = sz_site[:, None] * g_mat_u1[:, 2][None, :] + mu_vv_per_site[None, :]
+                    mag_err_u1 = sz_site_err[:, None] * np.abs(g_mat_u1[:, 2])[None, :]
+
+                    chi_spin_zz = np.asarray(rc["chi_kubo_tensor_emu_per_mol"], dtype=np.float64)[:, 2, 2]
+                    chi_spin_zz_err = np.asarray(rc["chi_kubo_tensor_err_emu_per_mol"], dtype=np.float64)[:, 2, 2]
+                    n_t_u1 = int(temps.size)
+                    chi_ten_u1 = np.full((n_t_u1, 3, 3), np.nan, dtype=np.float64)
+                    chi_ten_err_u1 = np.full((n_t_u1, 3, 3), np.nan, dtype=np.float64)
+                    chi_iso_u1 = np.full(n_t_u1, np.nan, dtype=np.float64)
+                    chi_iso_err_u1 = np.full(n_t_u1, np.nan, dtype=np.float64)
+                    if compute_susceptibility:
+                        if is_su2_ham:
+                            gg_t = g_mat_u1 @ g_mat_u1.T
+                            chi_ten_u1 = chi_spin_zz[:, None, None] * gg_t[None, :, :] + vv_molar[None, :, :]
+                            chi_ten_err_u1 = chi_spin_zz_err[:, None, None] * np.abs(gg_t)[None, :, :]
+                            chi_iso_u1 = np.trace(chi_ten_u1, axis1=1, axis2=2) / 3.0
+                            chi_iso_err_u1 = chi_spin_zz_err * (float(np.trace(gg_t)) / 3.0)
+                        else:
+                            g22_sq = float(g_mat_u1[2, 2]) ** 2
+                            chi_ten_u1[:, 2, 2] = g22_sq * chi_spin_zz + float(vv_molar[2, 2])
+                            chi_ten_err_u1[:, 2, 2] = g22_sq * chi_spin_zz_err
+                    return TPQResult(
+                        method_used=str(rc["method_used"]),
+                        backend_used="cpp20_kamestm",
+                        hilbert_dim=int(rc["hilbert_dim"]),
+                        num_sites=int(rc["num_sites"]),
+                        n_samples=int(rc["n_samples"]),
+                        n_deflated=0,
+                        temperatures_K=temps,
+                        internal_energy_per_site_meV=np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64),
+                        internal_energy_err_meV=np.asarray(rc["internal_energy_err_meV"], dtype=np.float64),
+                        specific_heat_J_per_mol_K=np.asarray(rc["specific_heat_J_per_mol_K"], dtype=np.float64),
+                        specific_heat_err_J_per_mol_K=np.asarray(rc["specific_heat_err_J_per_mol_K"], dtype=np.float64),
+                        entropy_J_per_mol_K=np.asarray(rc["entropy_J_per_mol_K"], dtype=np.float64),
+                        entropy_err_J_per_mol_K=np.asarray(rc["entropy_err_J_per_mol_K"], dtype=np.float64),
+                        magnetization_per_site_muB=mag_u1,
+                        magnetization_err_muB=mag_err_u1,
+                        chi_kubo_tensor_emu_per_mol=chi_ten_u1,
+                        chi_kubo_tensor_err_emu_per_mol=chi_ten_err_u1,
+                        chi_iso_emu_per_mol=chi_iso_u1,
+                        chi_iso_err_emu_per_mol=chi_iso_err_u1,
+                        van_vleck_chi_added_emu_per_mol=vv_molar,
+                        elapsed_s=time.perf_counter() - t0,
+                    )
+    if explicit_u1 and u1_fallback_reason is not None:
+        warnings.warn(
+            f"use_u1_sectors=True requested, but falling back to full-space TPQ ({u1_fallback_reason}); "
+            "full-space TPQ evaluates the complete 3x3 Kubo susceptibility tensor rather than sector-only NaN transverse entries.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     obs_dict = dict(custom_observables or {})
     all_pauli_obs = all(isinstance(v, PauliSumTable) for v in obs_dict.values())

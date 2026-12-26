@@ -359,7 +359,7 @@ def build_tab3_raman_and_camps_sqw() -> Dict[str, Any]:
             "e0_per_site_meV": round(float(r24.ground_energy_per_site_meV), 5),
             "gs_entropy": round(float(r24.gs_half_cut_entropy), 4),
             "clifford_gates": int(r24.gs_num_clifford_gates),
-            "doubling_drift": float(f"{float(r24.audit.get('chebyshev_doubling_audit_rel_error', 0.0)):.2e}"),
+            "doubling_drift": float(f"{float(r24.audit['chebyshev_doubling_audit_rel_error']):.2e}"),
             "sqw_gamma": _round_list(r24.sqw_total[0], 5),
             "sqw_M": _round_list(r24.sqw_total[1], 5),
             "sqw_K": _round_list(r24.sqw_total[2], 5),

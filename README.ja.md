@@ -44,6 +44,8 @@
 
 ![[111] 磁場付き反強磁性 Kitaev ハニカム模型の CAMPS エンタングルメント分解と相転移ベンチマーク](./docs/kitaev_magnetic_field_camps.png?v=2)
 
+> **上の図に関する既知の制限と修正状況（2026年12月26日更新）**: v0.12.0 と比べ、パネル (d) の 18 スピン Lanczos 動的スペクトル（`n_krylov = 300`、`ω ≤ 4.2` 内での最大値は `h = 0.45, 0.73, 0.90` で `0.44, 0.33, 0.52`）および 18 スピン厳密対角化の基底状態曲線は収束値に更新されています。一方、描画データ（`docs/kitaev_magnetic_field_camps_results.json`）には次の制限が残っています：(1) パネル (c) の 24 スピン CAMPS 曲線は転移近傍（`h = 0.73, 0.90, 0.96`）で未収束です（`h = 0.73` の描画値はプラケット磁束 `0.406`・`E/N = -0.85485`、厳密値は `0.220`・`-0.85536`；JSON 内で `"converged": false` と明記。30・36 スピン曲線も同程度のエネルギー分散を持ち、厳密参照値はありません）；(2) パネル (d) の周波数窓が `ω = 4.2` で切れているため、`h = 0.45`（`4.18`）と `h = 0.73`（`4.15`）の `ω_pk` 表示は窓端の値であり、真のピークは `5.30` と `5.39` にあります；(3) `h = 0` のスペクトルと静的総和則（`1.54087`）は縮退した基底状態多様体から選ばれるベクトルに依存します；(4) 網掛け磁場範囲（`0.72`〜`1.05`）は文献目安の手動設定値であり、JSON の `software_provenance`（`v0.11.0-17-gcb54702-dirty`）はタグ整備前の生成記録です。詳細は[監査の記録](./docs/audits/AUDIT_HANDOFF.md)の WP25・WP36（`V13-131`, `V13-133`）を参照してください。
+
 ![磁場付き反強磁性 J-K-Γ-J3 ハニカム模型の 7指標 CAMPS 検算・励起ギャップ軟化・30/32スピン円筒磁場応答](./docs/kitaev_jkgamma_magnetic_response.png)
 
 ![スピン1/2 Kitaev–Heisenberg ハニカム模型の直交3次元 (J, K, h_[111]) 相図・Klein 双対性・32スピン CAMPS 断面](./docs/kitaev_jkh_3d_phase_diagram.png)
@@ -123,7 +125,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 スイート・199 件の検算（合格 29/29 スイート、弱い検算 16 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 145 秒（cpp バックエンド、`v0.11.0-42-g1fd4ed0`、2026-12-26）。*
+*29 スイート・199 件の検算（合格 29/29 スイート、弱い検算 16 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 133 秒（cpp バックエンド、`v0.11.0-44-g26a873c`、2026-12-26）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -143,7 +145,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 0.024 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model`（ED） | 解析解 1 · 独立実装 2（厳密 1） · 文献値 1 · 自己整合 2（弱 2） | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm`（ED）; `tpq` ↔ `thermo_dynamics`（ED）; `mps_dynamics`, `camps` ↔ `mps_dynamics`（ED）; `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 4） | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.78 (`nevanlinna_l1_over_wrong_model_l1`) | ✅ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.55 (`flex_weak_coupling_sigma_vs_direct_second_order`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`（ED）; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2（厳密 1） | 0.26 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |

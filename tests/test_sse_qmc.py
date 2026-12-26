@@ -29,6 +29,7 @@ for _p in (os.path.join(_REPO_ROOT, "cpp"), os.path.join(_REPO_ROOT, "src")):
 
 import equipoise as eq
 from equipoise import sse_qmc as sse
+from equipoise.cross_check import within
 from equipoise.units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, MUB_MEV_PER_T, R_GAS_J_PER_MOL_K
 
 
@@ -330,9 +331,19 @@ class TestDirectedLoopSSEQMC(unittest.TestCase):
         # Exact H = 0 time-reversal enforcement
         np.testing.assert_allclose(tmap.dMdT_muB_per_K[:, 0], 0.0, atol=1.0e-12)
         # Agreement with exact 12-site entropy S(T, H) across all fields and temperatures
-        s_diff = float(np.max(np.abs(tmap.entropy_J_per_mol_K - ed["entropy_J_per_mol_K"])))
-        self.assertLess(s_diff, 0.16)
-        self.assertLess(tmap.maxwell_rms_residual_muB_per_K, 0.15)
+        self.assertEqual(tmap.entropy_err_J_per_mol_K.shape, tmap.entropy_J_per_mol_K.shape)
+        self.assertTrue(np.all(np.isfinite(tmap.entropy_err_J_per_mol_K)))
+        self.assertTrue(np.all(tmap.entropy_err_J_per_mol_K > 0.0))
+        # calibrated: 3.5 sigma statistical+regularization uncertainty plus 0.04 J/(mol K) piecewise-linear quadrature allowance on dT = 0.144 K grid across the T = 0.10 K 12-site Schottky spike
+        s_abs_diff = np.abs(tmap.entropy_J_per_mol_K - ed["entropy_J_per_mol_K"])
+        s_tol_grid = 3.5 * tmap.entropy_err_J_per_mol_K + 0.04
+        max_s_ratio = float(np.max(s_abs_diff / s_tol_grid))
+        self.assertTrue(within(max_s_ratio, 1.0), f"max |S_sse - S_ed| / tol = {max_s_ratio:.3f}")
+        # Negative control: wrong-field ED entropy (gapped H=0 vs near-QCP H=4.8 T) must violate the same tolerance
+        wrong_ratio = float(np.max(np.abs(tmap.entropy_J_per_mol_K[:, 0] - ed["entropy_J_per_mol_K"][:, 2]) / s_tol_grid[:, 0]))
+        self.assertGreater(wrong_ratio, 2.0)
+        # calibrated: Maxwell magnetocaloric consistency RMS residual across the 4-field coarse grid
+        self.assertTrue(within(float(tmap.maxwell_rms_residual_muB_per_K), 0.15))
 
 
 # =====================================================================================================================

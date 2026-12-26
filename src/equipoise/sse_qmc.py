@@ -2874,6 +2874,9 @@ class SSEThermodynamicMapResult:
     maxwell_rms_residual_muB_per_K: float
     backend_used: str
     elapsed_s: float
+    entropy_err_J_per_mol_K: np.ndarray = field(
+        default_factory=lambda: np.zeros((0, 0), dtype=np.float64)
+    )  # (N_T, N_H)
 
 
 def _nnls_lawson_hanson_partial_free(a_mat: np.ndarray, b_vec: np.ndarray, free_mask: np.ndarray) -> np.ndarray:
@@ -2934,7 +2937,7 @@ def reconstruct_sse_thermodynamic_curves(
     `C_{\mathrm{mag}}(T) = T \gamma(T)`, `S_{\mathrm{mag}}(T) = \int_0^T \gamma(T')\,\mathrm{d}T'`,
     and `(\partial M / \partial T)_H` from an `SSEQMCResult`.
 
-    Eliminates low-temperature SSE Poisson expansion-order variance noise (`\sigma_C \propto \sqrt{\bar{n}} \propto T^{-1/2}`)
+    Eliminates low-temperature SSE Poisson expansion-order variance noise (`\sigma_C \propto \sqrt{2\bar{n}^2 + \bar{n}} \propto T^{-1}`)
     by combining inverse-variance-weighted internal energy `u(T_i) \pm \sigma_{u,i}` and fluctuation
     `C_v(T_i) \pm \sigma_{C,i}` with exact piecewise-linear quadrature of `\gamma(T) = C(T)/T \ge 0`
     (`\gamma(0) = 0`) and, when high-temperature anchors `T_{\max} \ge min_sum_rule_temperature_K` are
@@ -2954,8 +2957,11 @@ def reconstruct_sse_thermodynamic_curves(
     )
 
     n_eff = max(1.0, float(n_sweeps_hint) / 8.0)
-    sc_pois = R_GAS_J_PER_MOL_K * np.sqrt(2.0 * np.maximum(1.0, sse_res.mean_expansion_order[order])) / (
-        max(1.0, float(sse_res.num_sites)) * math.sqrt(n_eff)
+    n_mean = np.maximum(1.0, np.asarray(sse_res.mean_expansion_order, dtype=np.float64)[order])
+    sc_pois = (
+        R_GAS_J_PER_MOL_K
+        * np.sqrt(2.0 * n_mean * n_mean + n_mean)
+        / (max(1.0, float(sse_res.num_sites)) * math.sqrt(n_eff))
     )
     c_obs = np.asarray(sse_res.specific_heat_J_per_mol_K, dtype=np.float64)[order]
     sc_j = np.maximum(sc_pois, np.asarray(sse_res.specific_heat_err_J_per_mol_K, dtype=np.float64)[order])
@@ -3150,6 +3156,7 @@ def scan_sse_thermodynamic_map(
     cot_map = np.zeros((n_disp, n_h), dtype=np.float64)
     c_map = np.zeros((n_disp, n_h), dtype=np.float64)
     s_map = np.zeros((n_disp, n_h), dtype=np.float64)
+    s_err_map = np.zeros((n_disp, n_h), dtype=np.float64)
     dmdt_map = np.zeros((n_disp, n_h), dtype=np.float64)
     m_map = np.zeros((n_disp, n_h), dtype=np.float64)
     dmdh_map = np.zeros((n_disp, n_h), dtype=np.float64)
@@ -3186,6 +3193,7 @@ def scan_sse_thermodynamic_map(
         cot_map[:, ih] = rec.specific_heat_over_T_J_per_mol_K2[:n_disp]
         c_map[:, ih] = rec.specific_heat_J_per_mol_K[:n_disp]
         s_map[:, ih] = rec.entropy_J_per_mol_K[:n_disp]
+        s_err_map[:, ih] = rec.entropy_err_J_per_mol_K[:n_disp]
         dmdt_map[:, ih] = rec.dMdT_muB_per_K[:n_disp]
         m_map[:, ih] = rec.magnetization_fit_muB[:n_disp]
         dmdh_map[:, ih] = res_h.chi_parallel_emu_per_mol[:n_disp] * emu_to_mub_per_t
@@ -3194,9 +3202,18 @@ def scan_sse_thermodynamic_map(
     # Gentle field-direction binomial smoothing `[1/6, 2/3, 1/6]` across interior fields to suppress
     # independent-seed field-to-field Monte Carlo grain while preserving sharp QCP gradients and H=0 symmetry
     if n_h >= 5:
+        s_unsmoothed = s_map.copy()
         for arr2d in (cot_map, c_map, s_map):
             orig = arr2d.copy()
             arr2d[:, 1:-1] = (1.0 / 6.0) * orig[:, :-2] + (2.0 / 3.0) * orig[:, 1:-1] + (1.0 / 6.0) * orig[:, 2:]
+        s_err_orig = s_err_map.copy()
+        s_stat_sm_sq = (
+            ((1.0 / 6.0) ** 2) * (s_err_orig[:, :-2] ** 2)
+            + ((2.0 / 3.0) ** 2) * (s_err_orig[:, 1:-1] ** 2)
+            + ((1.0 / 6.0) ** 2) * (s_err_orig[:, 2:] ** 2)
+        )
+        s_sm_shift = s_map[:, 1:-1] - s_unsmoothed[:, 1:-1]
+        s_err_map[:, 1:-1] = np.sqrt(s_stat_sm_sq + s_sm_shift * s_sm_shift)
 
     # Maxwell magnetocaloric consistency: `(dM/dT)_H` vs `(N_A mu_B)^{-1} (dS/dH)_T`
     na_mub_j_per_mol_t = (R_GAS_J_PER_MOL_K / KB_MEV_PER_K) * MUB_MEV_PER_T
@@ -3243,4 +3260,5 @@ def scan_sse_thermodynamic_map(
         maxwell_rms_residual_muB_per_K=maxwell_rms,
         backend_used=backend_str,
         elapsed_s=time.perf_counter() - t0,
+        entropy_err_J_per_mol_K=s_err_map,
     )
