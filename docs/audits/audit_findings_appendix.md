@@ -11911,3 +11911,212 @@ Side effect to report: importing example generators from my scripts wrote git-ig
 
 - Found correct: All runs used the v0.13.0 checkout (0.13.0) with the v0.12.0 checkout (0.12.0) for comparison; version and file path were printed. CCE: - Small baths at 3-21 mT (13C, 29Si, 14N, 11B, 10B; S = 1 and 1/2): order-N CCE equals my own exact propagation to 7e-7 or better; C++ and Python agree to 6e-13. - hBN preset at 5 T is 32.3 us (audit 32.1 us) with no cap hit. Site indices do not depend on the seed. C_B-V_N and NV exclusions remove both sites. Isotope statistics for B, N, C and Si match the binomial expectation. Stopping a C++ run raises an error. - Order 3 and 4 on default grids stay at |L| <= 1; NV at 5 T changes from 0.921 to 0.944 ms. Pages: - Embedded data equal the docs JSON for the spectroscopy, fluctuation, finite-T and YbCl3 pages. - Plateau page: classical curve equals my own energy minimisation at 22 fields. - Finite-T page: the classical 6x6-torus code agrees with my own heat-bath MC for the specific heat and for m(h) at 0.18 and 2 K; the caption h/(4.5J) is right. - Spectroscopy tab 3: K peak equals the audit value; M1 is an allowed wave vector; the new M curve fits the nearest-neighbour relation at h = 0; doubling drift is measured. The four-method L1 labels are reproduced from the curves. - Kitaev field figure: 18-spin energy, flux and spectra agree with my own 2^18 Lanczos (energy to 2e-9, spectra to 0.1-2.2 %); 36-spin h = 0 energy equals the free-Majorana value and its susceptibility the audit value. - JKH file: 12 Klein pairs, largest difference 1e-6; the text claims no more than that. - YbCl3: magnetization, stiffness, T_BKT and T_N changed within statistics. On 18 sites the new low-frequency S(q,w) agrees with my own FTLM; v0.12.0 was several times too large. C/T and S at 6.81 T agree with my 18-site FTLM within 1-10 % at 0.8-1.45 K. - DMFT tab 3 at U/D = 2.8 and 3.4 is within 0.4 % of the exact self-energy result; the drawn old errors match the audit table. Tab 4 was kept unchanged. - The notices left on five pages belong to open work packages. - cross_verification_matrix.md: the purification tolerance 1.5e-2 is the value the code uses.
 - Not checked: - 24-spin CAMPS at fields other than h = 0.73, and the 30- and 36-spin curves (no exact reference at those sizes). - The bilayer FLEX map and the regenerated DOS and conductivity against an own continuation; only the two single-layer ARPES maps were compared. - YbCl3 72-site 1/T1 against an independent method (only 18 sites, plus one extra seed), and the 288-site thermal maps in the ordered regime, where 18 sites are too small. - RIXS, XAS and the 16-site Raman data, tabs 1, 2 and 4 of the fluctuation page (unchanged data, open work packages), and the FTLM/TPQ curves of the finite-T page. - The 18-site kagome TPQ curve and the kagome classical specific heat against an own calculation. - The pages were not opened in a browser; statements about legends come from the source. - The 4x3 dynamics at h = 0.15 and 0.45 against an independent method. - CCE quadrupole tensor scaling between 10B and 11B (code reading only), CCE mutants in the C++ backend, and low-field convergence of large baths against another CCE code. - The original papers behind the Kanai values were not reread for this step. - Other entries of cross_verification_matrix.md and physics_validation.md outside CCE, purification, continuation and the Klein statement.
+
+## L. Findings of the randomized exact-diagonalization tests (v0.15.0) and their state at v0.16.0
+
+Checked commits: `772f95f` (v0.15.0) and `549aaba` (v0.16.0). Line numbers in this section refer to `549aaba`. The tests `tests/test_random_ed_*.py` draw small random models (couplings, fields, g tensors, vacancies, lattices, options), solve them with an independent exact diagonalization (`tests/exact_reference.py`) and compare every solver of the package with it.
+
+IDs: `V15-1` and `V15-2` made the CI of v0.15.0 fail. `RE-1a` to `RE-41` were found by the randomized tests; `RE-42` to `RE-46` and `KM-12g` (the open part of KM-12 and FC-8) came up while the findings were located; `RE-47` to `RE-49` while v0.16.0 was checked. For `V15-1` to `RE-46` and `KM-12g` a second check at v0.15.0 tried to refute each entry with references of its own and other conditions; none was refuted. `RE-47` to `RE-49` were checked by one person only.
+
+State at v0.16.0: the 53 acceptance checks (`audit_repro.py`, WP37) use other conditions than the randomized tests. 41 print PASS and 12 print FAIL, with the C++ extension; without it the same ones, except that RE-44 passes and RE-5 and RE-18 cannot be judged. All 535 older checks print PASS. The six files of randomized tests were run with two new seeds with the extension (101, 202) and one without (303): no comparison with the exact result failed. With seed 303 three files report failures of a different kind: too few comparisons were drawn (for example 78 instead of 80 for `s1/ed/*`), and in one test no case with an altered g tensor. The least numbers fit the default seed only.
+
+Only the listed conditions were checked. The fixes of v0.14.0 (WP27-WP35) and v0.15.0 (WP36) were not verified with other conditions than those of `audit_repro.py`.
+
+Priority: 1 = common use gives a wrong value without a message; 2 = the same for less common input; 3 = rare, visible or minor.
+
+### Open at v0.16.0
+
+| ID | Category | Priority | Title |
+|---|---|---|---|
+| RE-8 | wrong_result, rest | 2 | Spin-1 chain: when another S^z sector is lower, the energy of S^z = 0 is still returned as the ground state |
+| RE-22 | silent_ignore, rest | 2 | kondo_lattice_1d: with_param and scans still ignore sz_target |
+| RE-40 | silent_ignore, rest | 2 | run_experiment(solver='lswt') still ignores the list of temperatures |
+| RE-41 | silent_ignore, rest | 3 | Majorana QMC: a temperature given as temperature=T is still not among the returned ones |
+| RE-42 | wrong_result | 3 | Pure-Python spin_gap of a fermion graph is given in a field and clamped at 0 |
+| RE-43 | wrong_result | 2 | build_pauli_hamiltonian drops the constant term of fermion models without saying so, and SymmetryReducedSolver returns energies shifted by it |
+| RE-44 | wrong_result | 3 | The diagonal of pair_onsite_swave_conn_matrix is always 0 |
+| RE-45 | documentation | 3 | t-J spin_z spectra subtract the mean of S^z, which the docstring does not say |
+| RE-46 | run_time | 3 | Purification, METTS and TPQ do 10 to 70 times more work for couplings of 1 GHz than for the same model at 1 meV |
+| RE-47 | crash | 3 | run_zero_t_mps_dynamical_structure_factor(observable='magnetic_moment') crashes for a graph with the default g factor |
+| RE-48 | wrong_result | 2 | compute_nmr_t1() on a finished result returns the q average for an on-site coupling |
+| RE-49 | silent_ignore | 2 | SpinModelSpec.from_dict drops keys that it does not know |
+
+### Fixed at v0.16.0
+
+The titles describe the state of v0.15.0.
+
+| ID | Title |
+|---|---|
+| V15-1 | Without the C++ extension the symmetry solver still computes 1/T1 as an average over the q list, so the rate depends on the q list and is wrong by default on custom graphs with more than 4 sites |
+| V15-2 | The new default depth of the Pade continuation amplifies rounding noise: FLEX spectra and sigma(w) lose the symmetry of the lattice |
+| KM-12g | g_c, g_ab and mu_b given to the SpinModelSpec constructor are ignored by the fermion families that refuse them in from_dict |
+| RE-1a | Exact diagonalisation of a spin-1/2 XXZ chain with a vacancy, or with more than 18 sites, returns a state that is not the ground state |
+| RE-1b | Local magnetisation of the XXZ chain belongs to a different state than the energy |
+| RE-2 | Exact diagonalisation in the full space keeps a removed spin as a free spin: gap 0, wrong mean magnetisation |
+| RE-3 | Planar lattices and spin graphs: gap 0 and 'degenerate' above a fully polarised ground state |
+| RE-4 | MPS and CAMPS stop in an excited eigenstate and certify it as 'high' |
+| RE-5 | C++ MPS on the Kitaev torus crashes or returns no energy for some seeds |
+| RE-6 | Bose-Hubbard chain ignores vacancy_sites, impurity_site and V_imp |
+| RE-7 | Spin-1 rings: 'gap' from MPS misses the excited level with S^z = 0, while ED returns it under the same name |
+| RE-9 | Fields on single sites: the search over S^z sectors skips S^z < 0 and counts levels twice |
+| RE-10 | The static susceptibility tensor from the dynamics solvers loses all weight above 4 meV + 5 eta when the frequency grid is narrow |
+| RE-11 | A frequency grid with negative values only (energy gain) crashes every finite-temperature dynamics solver |
+| RE-12 | solve_magnetization_plateaus drops pinning fields and local fields without a message |
+| RE-13 | solve_magnetization_plateaus ignores the vacancies and the transverse field of a chain |
+| RE-14 | M(H, T) is computed from the scanned sectors only when max_n_down or min_m_over_msat is set, and no message says so |
+| RE-15 | solve_magnetization_plateaus ignores the g factor and the energy unit stored in the spec |
+| RE-16 | The magnetization curve starts at -m at h = 0 when the ground state is a multiplet |
+| RE-17 | Planar lattices and spin-1 chains: J = 0.0 is solved with J = 1, and an unset J becomes 0 in with_param and scan_parameter |
+| RE-18 | The C++ TDVP2 gets worse when the bond dimension is larger than needed: the added basis vectors are not orthogonal |
+| RE-19 | The symmetry solver returns an array of zeros as the space-time correlator |
+| RE-20 | TPQ and FTLM of a fermion graph with optimize_1d_ordering=True give site-resolved results in the internal orbital order |
+| RE-21 | custom_fermion_lattice and multilayer_hubbard_2d ignore g_c, g_ab, mu_b and transverse fields |
+| RE-23 | vacancy_sites is ignored by all fermion and t-J families, although the field comment names Hubbard lattices |
+| RE-24 | custom_fermion_lattice replaces a partial or inconsistent particle number by another sector |
+| RE-25 | MPS and CAMPS report conduction_momentum_nk = 0 for the Kondo lattice |
+| RE-26 | with_param on a spec from TJLatticeModel.to_spec() does not change alpha_nn, three_site_scale and U_parent |
+| RE-27 | compute_tj_pair_binding in a field along z does not use the ground states |
+| RE-28 | t-J specs ignore g_ab, g_c and mu_b |
+| RE-29 | t-J specs ignore vacancy_sites, Dm and V_imp |
+| RE-30 | t-J purification and METTS are wrong when the energy unit is not 1 meV |
+| RE-31 | t-J purification and METTS entropies have a constant offset from a placeholder identity term |
+| RE-32 | SSE returns the magnetization with the wrong sign when the strongest site field points against the measuring direction |
+| RE-33 | SSE without a field or direction: M and chi_parallel are not components of the exact moment and tensor when g is not diagonal in the returned quantization_axis, and the definition is not stated |
+| RE-34 | METTS returns about half of chi_ab when M_b is conserved and M_a is not |
+| RE-35 | METTS susceptibility is too small at low temperature, because the field step has a floor of 0.015 T and ignores g |
+| RE-36 | TPQ with use_u1_sectors=True returns M_x = M_y = 0 with error 0 although g_xz or g_yz is not zero |
+| RE-37 | TPQ with use_u1_sectors=True computes chi_zz from g_zz alone and drops g_zx and g_zy |
+| RE-38 | Purification with evolver='tdvp1' keeps the bond dimension of its first step whatever chi_max is, and reports converged=True |
+| RE-39 | Majorana QMC has no fermion-parity projection; U and C of small tori are wrong at low temperature and neither the result nor the docstring says so |
+
+### RE-8: Spin-1 chain: when another S^z sector is lower, the energy of S^z = 0 is still returned as the ground state
+
+wrong_result, priority 2. Partly fixed in v0.16.0.
+
+- **Claim**: v0.16.0 no longer cuts a negative gap to 0, so a ring without a field now shows a negative gap. The other cases are unchanged: the solvers stay in the sector sz_target, by default 0, and return the energy of an excited state. For an open chain the difference to S^z = 1 is still given as an absolute value (edge_triplet_splitting) and the gap is E(2) - min(E(0), E(1)), a positive number. In a field no other sector is looked at. No field of the result or of the certificate says that a lower sector exists.
+- **Evidence**: Own diagonalisation. Open chain of 5, J = 1, D = -1.5: ed and mps E = -10.8482, gap 2.6612 (exact -12.2858 in S^z = +1 and -1). Ring of 4, J = 1, field 3: ed E = -6.0000, gap 1.0000; mps the same energy, no gap (exact -9.0000). Ring of 4, J = -1, D = -0.5: E = -4.9245, gap -0.0608 (exact -6.0000); the negative gap is visible, but it is the distance to S^z = 1, not to the ground state.
+- **Location**: src/equipoise/spin1.py:2123-2151 (gap only for sz_target = 0 and hz = 0; abs at :2139) and :2433-2457; cpp/spin1_eigen.hpp:276-305 (std::abs at :287) and :438-457
+- **Scope**: ed and mps, C++ and pure Python, for calls of run_experiment without sz_target. With the right sz_target the energies are right.
+- **Fix**: Compare with the other S^z sectors. Either return the lowest one if the user did not set sz_target, or say in the result and in the certificate that a lower sector exists and give no gap.
+- **Trial**: Tried in Python on v0.16.0 (compare_with_other_sectors, called from lab.py): the check passes with a message and no gap.
+
+### RE-22: kondo_lattice_1d: with_param and scans still ignore sz_target
+
+silent_ignore, priority 2. Partly fixed in v0.16.0.
+
+- **Claim**: The constructor now uses sz_target. with_param('sz_target', ...) still has no effect: to_dict writes the resolved two_sz, and two_sz wins over sz_target when the copy is solved. A scan over sz_target gives one value at every point, without a message.
+- **Evidence**: 4 cells, 2 electrons, J_K = 1.2: with_param('sz_target', m) gives -3.82986 for m = 0, 1, 2 and 3; exact for m = 2: -3.36098, which the constructor returns.
+- **Location**: src/equipoise/lab.py:2307-2322 (two_sz is cleared for n_elec, not for sz_target); :2137 (to_dict writes the resolved two_sz)
+- **Scope**: kondo_lattice_1d, all solvers, with_param and scan_parameter. two_sz works from every route.
+- **Fix**: Clear two_sz in with_param when sz_target is set.
+- **Trial**: Tried in Python on v0.16.0: the check passes.
+
+### RE-40: run_experiment(solver='lswt') still ignores the list of temperatures
+
+silent_ignore, priority 2. Partly fixed in v0.16.0.
+
+- **Claim**: v0.16.0 answers every temperature with 'ed' and refuses the lists that other solvers cannot answer. The solver 'lswt' still reads only the scalar argument temperature, by default T = 0, and says nothing about the list.
+- **Evidence**: Ferromagnetic ring of 6, J = -1 meV, field 0.5 meV, temperatures=[5.0]: ordered moment 0.5000 (exact spin-wave value 0.3863; temperature=5.0 gives 0.3862). temperatures=[5.0, 20.0] is accepted as well.
+- **Location**: src/equipoise/lab.py:4986 (temperature_K=float(temperature))
+- **Scope**: Solver 'lswt', independent of the C++ extension.
+- **Fix**: Pass the requested temperature (t_eff) and refuse more than one.
+- **Trial**: Tried in Python on v0.16.0: the check passes.
+
+### RE-41: Majorana QMC: a temperature given as temperature=T is still not among the returned ones
+
+silent_ignore, priority 3. Partly fixed in v0.16.0.
+
+- **Claim**: temperatures=[T] is answered since v0.16.0. temperature=T still gives a grid of 12 points from T/4 to 4T that does not contain T. The values are right for the temperatures that are returned.
+- **Evidence**: 2x2 torus, K = 1, temperature=1.1: returned 0.275, 0.354, 0.455, 0.586, 0.754, 0.970, 1.248, 1.605, 2.066, 2.658, 3.420, 4.400.
+- **Location**: src/equipoise/lab.py:4932-4946
+- **Scope**: Solvers 'majorana_qmc' and 'auto', C++ and pure Python.
+- **Fix**: Treat temperature=T as temperatures=[T].
+- **Trial**: Tried in Python on v0.16.0: U(1.1) = -0.0787(1), exact -0.0787.
+
+### RE-42: Pure-Python spin_gap of a fermion graph is given in a field and clamped at 0
+
+wrong_result, priority 3.
+
+- **Claim**: Without the C++ extension, or with use_cpp=False, the ED of a fermion graph gives a spin_gap also in a field. Where the triplet sector is lower than the given sector, the difference is negative and is shown as 0. The C++ route returns None in a field, so the two backends disagree.
+- **Evidence**: 3 sites, U = 2, B = 3: Python 0.0, C++ None, exact difference -2.32382. 4 sites, U = 5, B = 1.8: Python 0.0, C++ None, exact -1.16623. B = 0: both 0.67618, exact.
+- **Location**: src/equipoise/lattice_graph.py:2228-2233 (no condition on hz; max(0.0, ...))
+- **Scope**: FermionGraphModel.exact_sector_ed and run_experiment(use_cpp=False) for custom_fermion_lattice in a field.
+- **Fix**: Use the condition of the C++ route (no field) in Python and do not clamp.
+- **Trial**: Tried in Python on v0.16.0: None in both backends.
+
+### RE-43: build_pauli_hamiltonian drops the constant term of fermion models without saying so, and SymmetryReducedSolver returns energies shifted by it
+
+wrong_result, priority 2.
+
+- **Claim**: For fermion families the Pauli table of build_pauli_hamiltonian lacks the constant (identity) term of the Jordan-Wigner form, for example U L / 4 for the Hubbard chain, and the docstring does not say so. SymmetryReducedSolver accepts fermion models, uses this table and does not add the constant: ground_energy and full_spectrum_meV are shifted. Energy differences are right. The solvers behind run_experiment add the constant themselves and are right.
+- **Evidence**: Own diagonalisation in Fock space (all particle numbers), t = 1. Open Hubbard chain of 2 sites, U = 4: SymmetryReducedSolver and the lowest eigenvalue of the table -3.0000 (exact -1.0000). 3 sites, U = -1.5: -3.9020 (exact -5.0270). At v0.15.0 also: periodic Anderson chain of 2 cells, U = 3: -3.6520 (-4.1520); Anderson impurity with 3 sites, U = 3: -2.8154 (-3.5654).
+- **Location**: src/equipoise/symmetry.py:2679 (the block Hamiltonian is built from the table without the constant); src/equipoise/lab.py:2622 (docstring), :2817, :2829, :2867 (constant dropped)
+- **Scope**: SymmetryReducedSolver and build_irrep_decomposition for fermion families. Spin models are not affected.
+- **Fix**: Add the constant in symmetry.py (the native model returns it together with its own table) and say in the docstring that the table does not contain it, or put it into the table.
+- **Trial**: Tried in Python on v0.16.0: -1.0000 and -5.0270.
+
+### RE-44: The diagonal of pair_onsite_swave_conn_matrix is always 0
+
+wrong_result, priority 3.
+
+- **Claim**: The matrix of connected on-site pair correlations has a zero diagonal. By its definition the diagonal is <n_up n_dn> - <n_up><n_dn>. A sum over the matrix, such as a pair structure factor, misses this part. The off-diagonal elements are right.
+- **Evidence**: 3 sites, U = 2: diagonal 0, 0, 0, exact -0.0660, -0.0544, -0.0483. 4 sites with U = 1, 3, -2, 0: 0, 0, 0, 0, exact 0.0000, -0.0114, 0.0266, 0.0194. The element (0,1) agrees in both.
+- **Location**: cpp/lattice_graph_camps_eigen.hpp:2890-2891 with :2945 (ED) and :3499-3500 with :3517 (MPS/CAMPS): only i != j is filled
+- **Scope**: C++ ED, MPS and CAMPS of FermionGraphModel with compute_pair_corr=True. The Python backend does not give the matrix, so the check passes there. The reference of tests/test_random_ed_fermion.py sets the diagonal to 0 and must change with the fix.
+- **Fix**: Set the diagonal to double occupancy minus <n_up><n_dn> in both places, or write NaN and say so.
+- **Trial**: Tried in C++ on v0.15.0 only: exact in ED and MPS.
+
+### RE-45: t-J spin_z spectra subtract the mean of S^z, which the docstring does not say
+
+documentation, priority 3.
+
+- **Claim**: The docstring defines the spin_z operator without a subtraction, and the charge operator with n_r - <n_r>. The code subtracts the mean of S^z too. For a state with a moment the elastic peak at q = 0 is therefore missing. Either form can be intended; the text and the code must agree.
+- **Evidence**: Ring of 4, 3 up 0 down, q = 0: static structure factor 0.00000, by the documented operator 0.56250. Chain of 5, 3 up 1 down, q = 1.1: 0.13473, by the documented operator 0.14743.
+- **Location**: src/equipoise/tj_model.py:4412 (docstring) against :4689 (shift = ph . mean_sz_ens is subtracted)
+- **Scope**: Only states with <S_r^z> != 0.
+- **Fix**: Write (S_r^z - <S_r^z>) in the docstring, or stop subtracting.
+- **Trial**: Tried on v0.16.0: the docstring.
+
+### RE-46: Purification, METTS and TPQ do 10 to 70 times more work for couplings of 1 GHz than for the same model at 1 meV
+
+run_time, priority 3.
+
+- **Claim**: Imaginary-time steps are capped in absolute 1/meV and the spectral window of TPQ has a least width in meV. A model with small couplings at the same T/J is computed with steps that are far too small. The results are right, only slow. One visible effect: METTS returns S = NaN for GHz models (1 GHz = 0.0041 meV).
+- **Evidence**: Same chain at the same T/J, processor time in GHz relative to 1 meV with the C++ kernels: purification 58, METTS 66, TPQ 14 times; more than 10 times the function calls in pure Python for all three. METTS entropy at k_B T/J = 0.69: NaN in GHz, 5.59 J/mol/K in meV.
+- **Location**: src/equipoise/purification.py:996 (energy scale of at least 0.25 meV, also used by METTS and by the C++ kernels), :2254, :2256, :2889, :2891; src/equipoise/metts.py:540; src/equipoise/tpq.py:177-179; cpp/ftlm_tpq_eigen.hpp:625-628; cpp/thermo_eigen.hpp:2727, :3386, :3506
+- **Scope**: Purification (auto, tdvp2), METTS and TPQ, with the C++ kernels and in pure Python. The slowdown starts below about 1 meV (2 times at 0.5 meV, 6 times at 0.1 meV at v0.15.0).
+- **Fix**: Take the energy scale from H without a floor, and write all step caps and spectral margins relative to it.
+- **Trial**: Tried in Python and C++ on v0.15.0 only: 0.9 to 1.1 times the work, and the METTS entropy is finite and the same in both units.
+
+### RE-47: run_zero_t_mps_dynamical_structure_factor(observable='magnetic_moment') crashes for a graph with the default g factor
+
+crash, priority 3.
+
+- **Claim**: CrystalSpinGraph.to_spec writes g_tensor_override = None for the default g tensor. The helper of the zero-temperature dynamics tests only whether the key exists and reshapes None to (3, 3).
+- **Evidence**: 4-spin open Heisenberg chain as a CrystalSpinGraph or its spec: ValueError 'cannot reshape array of size 1 into shape (3,3)'. With g_tensor=2*identity written out the call works. The finite-temperature dynamics of the same graph uses g = 2 (moment spectrum = 4 times the spin spectrum).
+- **Location**: src/equipoise/mps_dynamics.py:392
+- **Scope**: Graphs without an explicit g tensor. observable='spin' works.
+- **Fix**: Test for `is not None`, as ftlm.py:276 does.
+- **Trial**: Tried in Python on v0.16.0: 4 times the spin spectrum.
+
+### RE-48: compute_nmr_t1() on a finished result returns the q average for an on-site coupling
+
+wrong_result, priority 2.
+
+- **Claim**: The rate of an on-site hyperfine coupling belongs to one nucleus. The solvers use the on-site correlation for it (V15-1), but the method compute_nmr_t1 of the result object does not pass it on and averages over the q points of the result. With an incomplete list of q the rate is wrong, without a message.
+- **Evidence**: 6-ring, J = 5 meV, 63Cu, 5 T/muB, 20 K, exact 8241 1/s: default q list 8241; q = 0 only 32419; q = 0 and 1 15078. The rate that the solver itself writes into the same result is 8241 in all three cases.
+- **Location**: src/equipoise/thermo_dynamics.py:1152-1158 (wightman_loc_tensor_33 is not passed); the result object does not keep the on-site tensor
+- **Scope**: Results of run_finite_t_spin_dynamics, of SymmetryReducedSolver and of TPQ, which share the class; seen with exact_lehmann and SymmetryReducedSolver. Rates with hyperfine_bonds do need the complete q list.
+- **Fix**: Keep the on-site tensor in the result and pass it on, for every solver that builds the class (thermo_dynamics.py:1863 and :2477, symmetry.py:4641, tpq.py:2673). Without it, refuse an incomplete q list.
+- **Trial**: Tried in Python on v0.16.0 for exact_lehmann: 8241 in all three cases.
+
+### RE-49: SpinModelSpec.from_dict drops keys that it does not know
+
+silent_ignore, priority 2.
+
+- **Claim**: from_dict copies the keys of a fixed list and drops all others without a message. A misspelt coupling keeps its default or stays 0, and a term that the family has in its own model class but not in the specification disappears.
+- **Evidence**: Open Heisenberg chain of 4, J = 1: with local_fields=[2, 0, 0, 2] E = -1.61603, the value without the fields (exact -2.83114); with jz=3 instead of Jz=3 also -1.61603 (exact -2.80655). Hubbard bilayer of 2 x 1 sites with layer_fields=(1.5, -1.5): -3.00000 (exact -3.80278). layer_fields in the metadata of a multilayer Hubbard spec is ignored too; the t-J model reads it there.
+- **Location**: src/equipoise/lab.py:2217-2222; to_multilayer_hubbard_model does not read metadata['layer_fields']
+- **Scope**: from_dict and all routes that use it (dictionaries in run_experiment, the MCP server). The constructor refuses unknown names.
+- **Fix**: Refuse unknown keys, with the list of names in the message. Keep the keys that to_dict writes for information (P, local_hilbert_dim, B_cubic_resolved).
+- **Trial**: Tried in Python on v0.16.0: all three inputs are refused.
