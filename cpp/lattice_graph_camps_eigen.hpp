@@ -2822,6 +2822,7 @@ private:
             spin_corr_mps = 0.25 * (uu + dd_m - ud - ud.transpose());
             for (int i = 0; i < n_orb_; ++i) {
                 spin_corr_mps(i, i) = 0.75 * (n_up_mps(i) + n_dn_mps(i) - 2.0 * dbl_mps(i));
+                pair_sw_mps(i, i) = dbl_mps(i) - n_up_mps(i) * n_dn_mps(i);
             }
         }
 
@@ -2905,7 +2906,8 @@ private:
             if (sec_t >= 1 && sec_t <= kMaxSectorEdDim) {
                 auto op_t = build_kronecker_sector_op_<Scalar>(n_up_ + 1, n_down_ - 1);
                 auto [ev_t, _vt, _it] = solve_kronecker_lanczos_<Scalar>(op_t, 1, max_iter, tol, seed + 37ULL);
-                obs.spin_gap = std::max(0.0, ev_t(0) - e0);
+                const double diff_sg = ev_t(0) - e0;
+                obs.spin_gap = (std::abs(diff_sg) < 1.0e-12) ? 0.0 : diff_sg;
             }
         }
 
@@ -3471,6 +3473,7 @@ private:
             const double dbl_i = n2_val(2 * i, 2 * i + 1);
             rho_tot(i, i) = cd(nu_i + nd_i, 0.0);
             spin_corr_mps(i, i) = 0.75 * (nu_i + nd_i - 2.0 * dbl_i);
+            pair_sw_mps(i, i) = dbl_i - nu_i * nd_i;
         }
 
         for (int i = 0; i < n_orb_; ++i) {

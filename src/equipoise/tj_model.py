@@ -4409,7 +4409,7 @@ def compute_tj_dynamical_response(
     """
     Evaluates zero-temperature continued-fraction Lanczos dynamical response on `TJLatticeModel`:
       - `channel="spin_z"`: longitudinal dynamical spin structure factor `S^{zz}(q, omega)`
-        (`O_q = N^{-1/2} sum_r e^{-i q.R_r} S_r^z`),
+        (`O_q = N^{-1/2} sum_r e^{-i q.R_r} (S_r^z - <S_r^z>)`),
       - `channel="charge"`: dynamical hole/charge structure factor `N(q, omega)`
         (`O_q = N^{-1/2} sum_r e^{-i q.R_r} (n_r - <n_r>)`),
       - `channel="electron_removal"` (`A^-_up(k, omega)` photoemission / ARPES in `(n_up - 1, n_dn)`),

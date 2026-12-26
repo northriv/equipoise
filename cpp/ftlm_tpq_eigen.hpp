@@ -622,10 +622,12 @@ inline std::pair<double, double> estimate_spectral_bounds_3term(
     es.computeFromTridiagonal(diag_a, sub_b, Eigen::EigenvaluesOnly);
     const double l_min = es.eigenvalues()(0);
     const double l_max = es.eigenvalues()(k_act - 1);
-    const double span = std::max(1.0, l_max - l_min);
     const double b_tail = betas.empty() ? 0.0 : betas.back();
-    // Gershgorin + 15% safety margin guarantees strict containment `spec(H) \subset (e_lo, e_hi)`
-    return {l_min - b_tail - 0.15 * span - 0.25, l_max + b_tail + 0.15 * span + 0.25};
+    const double raw_span = std::max(0.0, l_max - l_min) + 2.0 * b_tail;
+    const double scale_h = std::max(raw_span, std::max(1.0e-6 * std::max(std::abs(l_min), std::abs(l_max)), 1.0e-12));
+    const double margin = 0.20 * scale_h;
+    // Gershgorin + scale-relative 20% safety margin guarantees strict containment `spec(H) \subset (e_lo, e_hi)`
+    return {l_min - b_tail - margin, l_max + b_tail + margin};
 }
 
 inline void project_out_deflated_twice(const MatCd* v_deflate, VecCd& v) {
@@ -1583,7 +1585,7 @@ inline SpinThermoOutputCpp run_tpq_spin_impl(
     auto apply_h_fn = [&](const VecCd& v, VecCd& w) { sys.apply_h(v, w); };
     const auto [e_lo_bound, e_hi_bound] = estimate_spectral_bounds_3term(apply_h_fn, dim, seed, 36);
     const double c_center = 0.5 * (e_hi_bound + e_lo_bound);
-    const double a_halfwidth = std::max(0.5, 0.5 * (e_hi_bound - e_lo_bound));
+    const double a_halfwidth = std::max(1.0e-12, 0.5 * (e_hi_bound - e_lo_bound));
     const double e_top = e_hi_bound;
 
     // Optional low-subspace deflation (pure mTPQ without cTPQ defaults to n_deflate == 0 unless requested,
@@ -2437,7 +2439,7 @@ inline SpinThermoOutputCpp run_tpq_u1_sz_sectors_impl(
                 apply_fn, d_sec, seed ^ (static_cast<uint64_t>(nd) * 0x9E37ULL), 32
             );
             const double c_c = 0.5 * (ehi + elo);
-            const double a_hw = std::max(0.5, 0.5 * (ehi - elo));
+            const double a_hw = std::max(1.0e-12, 0.5 * (ehi - elo));
             const double inv_a = 1.0 / a_hw;
 
             for (int s = 0; s < r_samples; ++s) {
@@ -3351,7 +3353,7 @@ inline FermionTpqOutputCpp run_tpq_fermion_sector_impl(
     auto apply_fn = [&](const VecCd& v, VecCd& w) { fop.apply(v, w); };
     const auto [elo, ehi] = estimate_spectral_bounds_3term(apply_fn, dim, seed, 36);
     const double c_c = 0.5 * (ehi + elo);
-    const double a_hw = std::max(0.5, 0.5 * (ehi - elo));
+    const double a_hw = std::max(1.0e-12, 0.5 * (ehi - elo));
     const double inv_a = 1.0 / a_hw;
     const double e_top = ehi;
 
@@ -3856,7 +3858,7 @@ inline TpqWightmanDynamicsOutputCpp run_tpq_realtime_dynamics_impl(
     auto apply_h_fn = [&](const VecCd& v, VecCd& w) { sys.apply_h(v, w); };
     const auto [elo, ehi] = estimate_spectral_bounds_3term(apply_h_fn, dim, seed, 36);
     const double c_center = 0.5 * (ehi + elo);
-    const double a_hw = std::max(0.5, 0.5 * (ehi - elo));
+    const double a_hw = std::max(1.0e-12, 0.5 * (ehi - elo));
     std::array<VecCd, 3> dummy_eta;
 
     const std::size_t stride_site = 1;

@@ -2180,9 +2180,52 @@ class Spin1HaldaneChain:
             res["edge_polarized_sz_profile"] = edge_sz_profile
             res["edge_spin_left_polarized"] = edge_spin_l_sz1
             res["edge_spin_right_polarized"] = edge_spin_r_sz1
+        self.compare_with_other_sectors(res, seed=seed)
         res["phase_diagnosis"] = self._classify_spin1_regime(res)
         res["elapsed_s"] = time.perf_counter() - t0
         return res
+
+    def compare_with_other_sectors(self, obs: Dict[str, Any], *, seed: int = 42) -> None:
+        """
+        The sector solvers stay in `sz_target`. Compares the reported energy against other
+        `S^z_tot` sectors (all sectors up to `L <= 8`, plus nearby and fully polarized sectors
+        for larger `L`) and flags `obs` in place when a lower sector exists.
+        """
+        if not self.u1_sz_conserved or obs.get("energy") is None or "ground_state_missed" in obs:
+            return
+        n_act = self.n_sites - len(self.vacancy_sites)
+        if n_act <= 0:
+            return
+        e0 = float(obs["energy"])
+        tol = 1.0e-6 * max(1.0, abs(e0))
+        e_pol = len(self.bonds()) * self.J * (1.0 + self.beta_bq) + n_act * self.D
+        levels: Dict[int, float] = {m: e_pol - self.hz * m for m in (-n_act, n_act)}
+        if self.n_sites <= 8:
+            for m in range(1 - n_act, n_act):
+                if m == self.sz_target:
+                    levels[m] = e0
+                else:
+                    sol_m = self._solve_bipartite_sector_lanczos(m, compute_intra_gap=False, seed=seed + 17 * abs(m))
+                    levels[m] = float(sol_m["energy"])
+        else:
+            sz0 = int(self.sz_target or 0)
+            for m in {sz0 - 1, sz0 + 1, 0, 1, -1}:
+                if 1 - n_act <= m <= n_act - 1:
+                    if m == self.sz_target:
+                        levels[m] = e0
+                    elif self.trinomial_sector_dim(self.n_sites, abs(m)) <= 220_000:
+                        sol_m = self._solve_bipartite_sector_lanczos(m, compute_intra_gap=False, seed=seed + 17 * abs(m))
+                        levels[m] = float(sol_m["energy"])
+        best = min(levels, key=lambda m: levels[m])
+        if levels[best] < e0 - tol:
+            obs["ground_state_missed"] = True
+            obs["lowest_sz_sector"] = int(best)
+            obs["ground_state_warning"] = (
+                f"The energy {e0:.6f} belongs to the sector S^z = {self.sz_target}, but the sector S^z = {best} "
+                f"has the lower energy {levels[best]:.6f}: set sz_target={best} to get the ground state. No gap is given."
+            )
+            obs["gap"] = None
+            obs["haldane_gap"] = None
 
     def exact_aklt_observables(self) -> Dict[str, Any]:
         """Evaluates exact observables on the analytical `chi = 2` (`OBC`) / `chi = 4` (`PBC`) AKLT MPS."""
@@ -2496,6 +2539,7 @@ def run_spin1_mps(
         res["edge_polarized_sz_profile"] = edge_sz_profile
         res["edge_spin_left_polarized"] = edge_spin_l_sz1
         res["edge_spin_right_polarized"] = edge_spin_r_sz1
+    model.compare_with_other_sectors(res, seed=seed)
     res["phase_diagnosis"] = model._classify_spin1_regime(res)
     res["elapsed_s"] = time.perf_counter() - t0
     return res

@@ -174,9 +174,11 @@ def _estimate_spectral_bounds_3term_py(
         t_mat += np.diag(ba, k=1) + np.diag(ba, k=-1)
     ew = np.linalg.eigvalsh(t_mat)
     lmin, lmax = float(ew[0]), float(ew[-1])
-    span = max(1.0, lmax - lmin)
     btail = float(betas[-1]) if betas else 0.0
-    return lmin - btail - 0.15 * span - 0.25, lmax + btail + 0.15 * span + 0.25
+    raw_span = max(0.0, lmax - lmin) + 2.0 * btail
+    scale_h = max(raw_span, 1.0e-6 * max(abs(lmin), abs(lmax)), 1.0e-12)
+    margin = 0.20 * scale_h
+    return lmin - btail - margin, lmax + btail + margin
 
 
 # ============================================================================
@@ -953,7 +955,7 @@ def run_tpq_thermodynamics(
 
     elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
     c_center = 0.5 * (ehi + elo)
-    a_hw = max(0.5, 0.5 * (ehi - elo))
+    a_hw = max(1.0e-12, 0.5 * (ehi - elo))
     e_top = ehi
 
     ew_low, v_low = _deflate_low_eigenstates(h_mv, dim, max(0, int(n_deflate)), rng)
@@ -1937,7 +1939,7 @@ def _run_fermion_sector_tpq_python(
     r_samples = max(2, int(n_samples))
     elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
     c_c = 0.5 * (ehi + elo)
-    a_hw = max(0.5, 0.5 * (ehi - elo))
+    a_hw = max(1.0e-12, 0.5 * (ehi - elo))
     ew_low, v_low = _deflate_low_eigenstates(h_mv, dim, max(0, int(n_deflate)), rng)
     k_def = int(v_low.shape[1])
     dim_q = dim - k_def
@@ -2532,7 +2534,7 @@ def run_tpq_dynamical_correlations(
         rng = np.random.default_rng(int(seed))
         elo, ehi = _estimate_spectral_bounds_3term_py(h_mv, dim, rng, 32)
         c_c = 0.5 * (ehi + elo)
-        a_hw = max(0.5, 0.5 * (ehi - elo))
+        a_hw = max(1.0e-12, 0.5 * (ehi - elo))
 
         log_z_s = np.zeros((r_samples, n_t), dtype=np.float64)
         st_mean_s = np.zeros((r_samples, n_t, 3, n_sites), dtype=np.float64)
@@ -2639,12 +2641,12 @@ def run_tpq_dynamical_correlations(
     g_resolved_tpq = _resolve_spin_g_tensor(
         sp, g_tensor, is_spin1=getattr(sp, "is_spin1", False)
     )
+    gw_loc_ten = np.mean(
+        np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+        axis=0,
+    )  # (n_T, 3, 3, n_steps + 1)
     nmr_iso_out = nmr_ff = nmr_t1 = nmr_t1t = nmr_t1_diag = nmr_t1_off = None
     if has_nmr_req:
-        gw_loc_ten = np.mean(
-            np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
-            axis=0,
-        )  # (n_T, 3, 3, n_steps + 1)
         t1_d = _compute_si_moriya_nmr_t1(
             temperatures_K=temps,
             omegas_meV=omegas,
@@ -2714,6 +2716,7 @@ def run_tpq_dynamical_correlations(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+        _wightman_loc_tensor33=gw_loc_ten,
         _resolved_g_tensor=g_resolved_tpq,
     )
 
@@ -3191,7 +3194,11 @@ def _solve_fermion_sector_ftlm(
         )
         m_def = min(dim, max(40, 6 * k_def_req, int(krylov_dim)))
         q_d, ew_d, ev_d = _lanczos_reorth_hermitian(h_mv, dim, v_init, m_def, is_complex=is_complex)
-        span_d = max(1.0, float(ew_d[-1] - ew_d[0])) if ew_d.size >= 2 else 1.0
+        span_d = (
+            max(float(ew_d[-1] - ew_d[0]), 1.0e-6 * max(abs(float(ew_d[0])), abs(float(ew_d[-1]))), 1.0e-12)
+            if ew_d.size >= 2
+            else 1.0
+        )
         kept: List[np.ndarray] = []
         for j_k in range(min(k_def_req, ew_d.size)):
             vj = q_d @ ev_d[:, j_k]

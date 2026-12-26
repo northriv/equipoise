@@ -537,7 +537,7 @@ def _cool_cps_to_metts(
     tensors = _cps_vectors_to_mps(cps_kets)
     n = ext.num_sites
     d = ext.local_space.dim
-    db_cap = float(dbeta_max) if dbeta_max is not None else min(0.08, 0.08 / ext.energy_scale_typical_meV)
+    db_cap = float(dbeta_max) if dbeta_max is not None else (0.08 / ext.energy_scale_typical_meV)
     use_tebd = evolver in ("tebd", "tebd2")
     bond_hs = (
         list(precomputed_bond_hs)

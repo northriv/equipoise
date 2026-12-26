@@ -2724,7 +2724,7 @@ inline void cool_pure_cps_cpp(
         mps_out[static_cast<size_t>(k)] = PureSiteTensorCpp(1, d, 1);
         mps_out[static_cast<size_t>(k)].data = cps_kets[static_cast<size_t>(k)];
     }
-    const double db_cap = (dbeta_max_in > 0.0) ? dbeta_max_in : std::min(0.08, 0.08 / energy_scale_typ_meV);
+    const double db_cap = (dbeta_max_in > 0.0) ? dbeta_max_in : (0.08 / std::max(1.0e-12, energy_scale_typ_meV));
     const bool use_tebd = (evolver == "tebd" || evolver == "tebd2");
 
     double beta_cur = 0.0;
@@ -3383,7 +3383,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
         for (auto& kv : by_q) u1_anc_sec.push_back(std::move(kv.second));
     }
 
-    const double db_cap = (dbeta_max_in > 0.0) ? dbeta_max_in : std::min(0.06, 0.06 / ham.energy_scale_typical_meV);
+    const double db_cap = (dbeta_max_in > 0.0) ? dbeta_max_in : (0.06 / std::max(1.0e-12, ham.energy_scale_typical_meV));
     const bool use_tebd = (evolver == "tebd" || evolver == "tebd2" || evolver == "tebd4");
     const bool use_w1_mpo = (evolver == "w1_mpo");
     const bool use_tdvp1_only = (evolver == "tdvp1");
@@ -3503,7 +3503,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 }
             } else {
                 if (beta_cur <= 1.0e-15 && chi_max > 1) {
-                    geom_cap = std::min(db_cap, 0.005 / std::max(0.5, ham.energy_scale_typical_meV));
+                    geom_cap = std::min(db_cap, 0.005 / std::max(1.0e-12, ham.energy_scale_typical_meV));
                 } else if (beta_cur * ham.energy_scale_typical_meV <= 2.5) {
                     geom_cap = 0.75 * db_cap;
                 } else {

@@ -2,6 +2,20 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
+## [0.17.0] - 2026-12-26
+
+Equipoise 0.17.0 remediates all 12 WP37 audit findings (`RE-8`, `RE-22`, `RE-40`–`RE-49`), passes all `588/588` acceptance checks in `docs/audits/audit_repro.py` (including all 53 new WP37 checks), and keeps randomized independent-ED suites passing across default, unseen, and pure-Python runs.
+
+### Fixed
+
+- **Spin-1 sector warning, `SpinModelSpec` strict validation & Kondo `sz_target` (`equipoise.spin1`, `equipoise.lab`, `RE-8`, `RE-22`, `RE-49`)**: added `Spin1HaldaneChain.compare_with_other_sectors` and wired it into `exact_sector_ed`, `run_spin1_mps`, and `run_experiment` so non-lowest $S^z$ sectors report `ground_state_missed` / `ground_state_warning` without overwriting `gap` in the true ground-state sector; cleared stale materialized `two_sz` when `sz_target` is updated via `with_param`, `dataclasses.replace`, `from_dict`, or `to_kondo_lattice_model`; rejected unknown keys in `SpinModelSpec.from_dict` while forwarding `metadata["layer_fields"]` to `to_multilayer_hubbard_model` and the SU(2) spin audit.
+- **Experiment temperature forwarding & `g_tensor_override=None` (`equipoise.lab`, `equipoise.mps_dynamics`, `RE-40`, `RE-41`, `RE-47`)**: forwarded scalar `temperature` in `run_experiment` to `majorana_qmc` (`temperatures=[T]`) and `lswt` (`temperature_K=T`, refusing multi-temperature grids in `lswt`), and treated `metadata["g_tensor_override"] = None` as unset rather than overriding the isotropic `g_factor`.
+- **Fermion spin gap, symmetry identity shift, diagonal pairing & `t-J` `spin_z` docstring (`equipoise.lattice_graph`, `equipoise.symmetry`, `equipoise.tj_model`, `cpp/lattice_graph_camps_eigen.hpp`, `RE-42`, `RE-43`, `RE-44`, `RE-45`)**: guarded `FermionGraphModel.exact_sector_ed` `spin_gap` with `|hz| < 1e-14` without clamping negative gaps to `0.0`; restored the Jordan-Wigner constant energy shift in `build_irrep_decomposition` and documented its omission in `build_pauli_hamiltonian`; populated the diagonal `pair_onsite_swave_conn_matrix(i, i) = d_i - n_{i,up} n_{i,dn}` in C++ `exact_sector_ed` and CAMPS; clarified `compute_tj_dynamical_response(..., channel="spin_z")` as the connected `(S_r^z - <S_r^z>)` correlator.
+- **Scale-invariant purification, METTS & TPQ stepping (`equipoise.purification`, `equipoise.metts`, `equipoise.tpq`, `cpp/thermo_eigen.hpp`, `cpp/ftlm_tpq_eigen.hpp`, `RE-46`)**: removed hardcoded `meV` floors (`0.25`, `0.5`, `1.0`) and absolute `dbeta` caps (`0.06`, `0.03`, `0.08`) in `energy_scale_typical_meV`, adaptive imaginary-time stepping, and 3-term Lanczos spectral-bound / Chebyshev half-width scaling so GHz- and eV-scale Hamiltonians converge with identical dimensionless effort.
+- **Standalone `FiniteTDynamicsResult.compute_nmr_t1` on incomplete $q$-grids (`equipoise.thermo_dynamics`, `equipoise.tpq`, `equipoise.symmetry`, `RE-48`)**: stored `_wightman_loc_tensor33` across all four `FiniteTDynamicsResult` builders (`exact_lehmann`, `barthel_tfd`, `tpq_realtime`, `symmetry`) so post-hoc `compute_nmr_t1` uses the exact on-site real-space correlator and refuses incomplete $q$-grids when on-site data is unavailable.
+
+**Full changes**: https://github.com/northriv/equipoise/compare/v0.16.0...v0.17.0
+
 ## [0.16.0] - 2026-12-26
 
 Equipoise 0.16.0 remediates all 66 `KnownDefect` entries (62 unique defect IDs: `RE-1`–`RE-41` and residual audit IDs `CL-11`, `FC-8`, `FD-2`, `HF-5`, `HF-9`, `HF-13`, `HT-1`, `HT-11`, `KM-12`, `KM-verifier-M3`, `PU-6`, `TJ-8`, `TJ-15`, `TM-4`, `TT-3`, `ZT-4`) discovered by the randomized independent-ED test suites (`tests/test_random_ed_*.py`), removes all 66 `KnownDefect` declarations so every fix is permanently guarded with `0` failures and `0` expected failures across default seed (`20261225`), unseen seeds (`1`, `2`), and pure-Python (`HAS_CPP=False`), and preserves `535/535` checks in `docs/audits/audit_repro.py`.

@@ -1600,9 +1600,8 @@ def check_object(led: h.Ledger, case: h.Case, spec: SpinModelSpec, o: Orbitals, 
             if cpp:
                 options["compute_pair_corr"] = True
                 want["spin_corr_matrix"] = g.matrix(g.ss, range(n), range(n))
-                # The package leaves the diagonal of this matrix at 0: it holds the correlations between orbitals.
                 want["pair_onsite_swave_conn_matrix"] = g.matrix(
-                    lambda i, j: g.pair_connected(i, j).real if i != j else 0.0, range(n), range(n)
+                    lambda i, j: g.pair_connected(i, j).real, range(n), range(n)
                 )
     if not want:
         return

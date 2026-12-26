@@ -2676,12 +2676,19 @@ def build_irrep_decomposition(
             fallback_notes.append("No conserved U(1) symmetry on Spin-1 model; using unreduced Hilbert space.")
         else:
             # Fermion / Boson Pauli representation fallback
-            h_tf, _, _ = build_pauli_hamiltonian(sp)
+            h_tf, _, nat_f = build_pauli_hamiltonian(sp)
+            const_f = 0.0
+            if hasattr(nat_f, "physical_hamiltonian_pauli_table"):
+                raw_f = nat_f.physical_hamiltonian_pauli_table()
+                const_f = float(next((x for x in raw_f if isinstance(x, (int, float, np.floating))), 0.0))
+            elif hasattr(nat_f, "build_pauli_hamiltonian"):
+                raw_f = nat_f.build_pauli_hamiltonian(penalty_weight=0.0)
+                const_f = float(next((x for x in raw_f if isinstance(x, (int, float, np.floating))), 0.0))
             d_f = 1 << int(h_tf.num_qubits)
             diag_f, r_f, c_f, v_f = _build_spin_half_ambient_sparse_coo(h_tf, np.arange(d_f, dtype=np.uint32), e_scale)
             iso_f = np.eye(d_f, dtype=np.complex128)
             hm = _apply_sparse_coo_to_isometry(diag_f, r_f, c_f, v_f, iso_f)
-            hm = 0.5 * (hm + hm.conj().T)
+            hm = 0.5 * (hm + hm.conj().T) + e_scale * const_f * iso_f
             amb_other["full"] = np.arange(d_f, dtype=np.uint32)
             blocks_other.append(IrrepBlock(0, "Full", d_f, 1, 1, {}, hm, "full", iso_f))
             fallback_notes.append(f"Using ambient representation for {disc.hilbert_kind}; use SectorDecomposition for canonical fermion Green's functions.")
@@ -4682,6 +4689,7 @@ class SymmetryReducedSolver:
             elapsed_s=time.perf_counter() - t_start,
             _wightman_qt_full3=w3_full,
             _wightman_tensor_qt_full33=gw_ten_qt,
+            _wightman_loc_tensor33=gw_loc_ten,
             _resolved_g_tensor=g_base_unaligned,
         )
         res.symmetry_certificate = dyn_dec.certificate.to_dict()  # type: ignore[attr-defined]

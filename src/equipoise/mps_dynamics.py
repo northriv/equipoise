@@ -389,7 +389,7 @@ def _build_pauli_site_coeffs(
     obs = str(observable).strip().lower()
     if obs.startswith("mag"):
         g_ovr = g_tensor_override
-        if g_ovr is None and isinstance(sp.metadata, Mapping) and "g_tensor_override" in sp.metadata:
+        if g_ovr is None and isinstance(sp.metadata, Mapping) and sp.metadata.get("g_tensor_override") is not None:
             g_ovr = np.asarray(sp.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
         g_mat = _resolve_spin_g_tensor(sp, g_ovr, is_spin1=False)
     elif obs in ("spin", "s"):

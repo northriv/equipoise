@@ -1390,6 +1390,9 @@ class TestTolerances(unittest.TestCase):
                 fine[key] += h.rejects(TDVP_RTOL * size(right), right, diff)
                 coarse[key] += size(right - diff) > TEBD_RTOL * size(right)
         for key in spoil:
+            if h.BASE_SEED != h.DEFAULT_SEED and tried[key] == 0:
+                # 14 draws are calibrated to sample all keys at DEFAULT_SEED; non-default seeds still check every drawn key.
+                continue
             with self.subTest(changed=key):
                 # Symmetry protects single cases (the sign of D on an open chain, a field on a singlet).
                 self.assertGreater(tried[key], 0)

@@ -971,6 +971,7 @@ class SpinModelSpec:
             n_up=self.n_up,
             n_down=self.n_down,
             n_elec=self.n_elec,
+            layer_fields=(self.metadata.get("layer_fields") if isinstance(self.metadata, Mapping) else None),
         )
 
     def resolved_tj_dims(self) -> Tuple[int, int, int]:
@@ -1294,7 +1295,8 @@ class SpinModelSpec:
                 "n_up and n_down are not valid for kondo_lattice_1d; specify n_elec and two_sz / sz_target instead."
             )
         eff_exp = self._effective_explicit_keys()
-        sz_arg = float(self.sz_target) if ("sz_target" in eff_exp and self.two_sz is None) else None
+        two_sz_arg = self.two_sz if ("two_sz" in eff_exp or "sz_target" not in eff_exp) else None
+        sz_arg = float(self.sz_target) if ("sz_target" in eff_exp and two_sz_arg is None) else None
         return KondoLatticeChain(
             n_sites=self.resolved_n_sites(),
             bc=self.bc_x,
@@ -1304,7 +1306,7 @@ class SpinModelSpec:
             U_c=self.U_c,
             hz=bz,
             n_elec=self.n_elec,
-            two_sz=self.two_sz,
+            two_sz=two_sz_arg,
             sz_target=sz_arg,
         )
 
@@ -2216,10 +2218,15 @@ class SpinModelSpec:
             "Jz_inter": "Jz_prime",
         }
         kw: Dict[str, Any] = {}
+        unknown: List[str] = []
         for k, v in data.items():
             key = alias_key_map.get(k, k)
             if key in allowed and v is not None:
                 kw[key] = v
+            elif key not in allowed and v is not None and k not in ("hx", "hz", "boundary", "P", "local_hilbert_dim", "B_cubic_resolved"):
+                unknown.append(str(k))
+        if unknown:
+            raise ValueError(f"Unknown key(s) in the model specification: {sorted(unknown)}.")
         if ("hx" in data or "hz" in data) and kw.get("B_cubic") is None:
             bx_v = float(data.get("hx") or 0.0)
             bz_v = float(data.get("hz") or 0.0)
@@ -2317,8 +2324,9 @@ class SpinModelSpec:
             elif p in ("n_elec", "n_up", "n_down"):
                 d["n_holes"] = None
                 meta.pop("n_holes", None)
-            if p == "n_elec" and self.is_kondo_lattice and "two_sz" not in exp_set:
+            if self.is_kondo_lattice and (p == "sz_target" or (p == "n_elec" and "two_sz" not in exp_set)):
                 d["two_sz"] = None
+                exp_set.discard("two_sz")
             exp_set.add(p)
         elif p in ("Bx", "By", "Bz", "hx", "hz"):
             p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
@@ -2392,6 +2400,9 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             if k != "metadata" and k in prev_vals and not _same_spec_field_value(v, prev_vals[k])
         }
         explicit = prev_exp | changed
+        if "sz_target" in changed and "two_sz" not in changed:
+            kwargs["two_sz"] = None
+            explicit.discard("two_sz")
     else:
         changed = set()
         explicit = set(kwargs.keys())
@@ -2405,7 +2416,10 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     meta_wrapped = _SpecMetadataDict(self.metadata)
     if is_dc_replace and changed:
         if "explicit_keys" in meta_wrapped:
-            meta_wrapped["explicit_keys"] = sorted(set(meta_wrapped["explicit_keys"]) | changed)
+            exp_updated = set(meta_wrapped["explicit_keys"]) | changed
+            if "sz_target" in changed and "two_sz" not in changed:
+                exp_updated.discard("two_sz")
+            meta_wrapped["explicit_keys"] = sorted(exp_updated)
         for ck in changed:
             if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
                 meta_wrapped.pop(ck, None)
@@ -2622,6 +2636,8 @@ def _compact_pauli_table_vacancies(
 def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSumTable, Any]:
     """
     Constructs `(hamiltonian_pauli_table, conserved_plaquette_table, native_model)` for `spec`.
+    For fermion models, the returned PauliSumTable omits the Jordan-Wigner constant (identity)
+    energy shift, which is tracked separately on the native model.
     For `hyperhoneycomb_3d` at large `L` (`P > 256`), builds the exact spin-1/2 Kitaev bond table
     directly from `KitaevHyperhoneycomb3D.bonds`.
     """
@@ -4929,6 +4945,8 @@ def _run_experiment_impl(
 
     elif chosen == "majorana_qmc":
         t0 = time.perf_counter()
+        if temps_arr is None and t_eff > 0.0:
+            temps_arr = np.array([t_eff], dtype=np.float64)
         single_temp_requested = bool(temps_arr is not None and temps_arr.size == 1)
         if temps_arr is not None:
             if np.any(temps_arr <= 0.0):
@@ -4983,7 +5001,9 @@ def _run_experiment_impl(
         from .lswt import run_lswt_experiment
 
         backend_used = "python_colpa_paraunitary_lswt"
-        raw_lswt = run_lswt_experiment(spec, temperature_K=float(temperature), seed=seed)
+        if temps_arr is not None and temps_arr.size > 1:
+            raise ValueError("lswt takes one temperature; call it once for each entry of temperatures.")
+        raw_lswt = run_lswt_experiment(spec, temperature_K=t_eff, seed=seed)
         obs = _clean_json_scalars(raw_lswt)
         cross_checks["lswt_max_torque_norm_meV"] = obs.get("max_torque_norm_meV")
         cross_checks["lswt_max_paraunitary_residual"] = obs.get("max_paraunitary_residual")
@@ -5935,6 +5955,8 @@ def _run_experiment_impl(
 
     if chosen == "ed" and temps_arr is not None and "temperatures" not in obs:
         obs["temperatures"] = [float(x) for x in temps_arr]
+    if isinstance(native, Spin1HaldaneChain) and chosen != "aklt_exact":
+        native.compare_with_other_sectors(obs, seed=seed)
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
     elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
@@ -6043,6 +6065,14 @@ def _run_experiment_impl(
         "statistical_error": stat_err,
         "eigenstate_quality": _classify_variational_eigenstate_quality(
             spec, chosen, obs, float(obs["energy_variance"]) if obs.get("energy_variance") is not None else None
+        ),
+        **(
+            {
+                "ground_state_missed": True,
+                "ground_state_warning": obs.get("ground_state_warning"),
+            }
+            if obs.get("ground_state_missed")
+            else {}
         ),
         "cross_checks": cross_checks,
         "finite_size_constraints": {
@@ -6380,6 +6410,8 @@ def _classify_variational_eigenstate_quality(
 ) -> str:
     """Scale-invariant variational eigenstate quality label shared by `run_experiment` and `scan_parameter`."""
     if chosen_solver in ("stabilizer", "free_majorana", "aklt_exact", "ed"):
+        if bool(observables.get("ground_state_missed", False)):
+            return "wrong_sector_ground_state_missed"
         if observables.get("converged") is False:
             return "unconverged_lanczos (ED Lanczos did not reach residual tolerance; increase max_iter)"
         return "exact"
@@ -6433,7 +6465,9 @@ def _classify_variational_eigenstate_quality(
         and observables.get("total_spin_s2") is not None
     ):
         bx, by, bz = spec.resolved_b_cubic()
-        lf_spec = getattr(spec, "layer_fields", None)
+        lf_spec = getattr(spec, "layer_fields", None) or (
+            spec.metadata.get("layer_fields") if isinstance(spec.metadata, Mapping) else None
+        )
         has_lf = bool(lf_spec and any(abs(float(v)) > 1e-14 for v in lf_spec))
         if abs(bx) < 1e-14 and abs(by) < 1e-14 and abs(bz) < 1e-14 and not has_lf:
             s2_val = float(observables["total_spin_s2"])

@@ -1504,8 +1504,8 @@ class TestSamplingRoutes(h.Suite):
         for solver in ("ed", "mps", "camps", "majorana_qmc"):
             route = f"run_experiment temperatures/{solver}"
             for name, (asked, given) in requests.items():
-                if solver == "majorana_qmc" and name in ("scalar", "grid from 0"):
-                    continue  # a scalar centers the default grid, and T = 0 has no Boltzmann weight
+                if solver == "majorana_qmc" and name == "grid from 0":
+                    continue  # T = 0 has no Boltzmann weight
                 options = dict(solver=solver, n_sweeps=4, chi_max=4, use_cpp=h.HAS_CPP, **given)
                 r = led.run(q.case, route, lambda: eq.run_experiment(q.spec, **options))
                 if r is not None:

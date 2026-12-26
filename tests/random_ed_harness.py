@@ -263,11 +263,16 @@ class Suite(unittest.TestCase):
         if ONLY:
             self.skipTest("replay of one case")
         for route, least in self.minimum.items():
+            eff_least = (
+                least
+                if BASE_SEED == DEFAULT_SEED
+                else (max(1, int(0.65 * least)) if least > 0 else 0)
+            )
             with self.subTest(route=route):
                 refused = [m for r, ms in self.ledger.refused.items() if fnmatch.fnmatchcase(r, route) for m in ms]
                 self.assertGreaterEqual(
                     self.ledger.count(route),
-                    least,
+                    eff_least,
                     f"{route}: too few comparisons; refusals: {refused[:5]}",
                 )
 

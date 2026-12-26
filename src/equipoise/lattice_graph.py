@@ -2226,11 +2226,12 @@ class FermionGraphModel:
             s_tot_sq = sz_val * (sz_val - 1.0) + s_plus_s_minus
 
             spin_gap: float | None = None
-            if compute_gap and self.n_up == self.n_down and self.n_up < n_orb and self.n_down >= 1:
+            if compute_gap and abs(self.hz) < 1.0e-14 and self.n_up == self.n_down and self.n_up < n_orb and self.n_down >= 1:
                 sec_t = math.comb(n_orb, self.n_up + 1) * math.comb(n_orb, self.n_down - 1)
                 if 1 <= sec_t <= self.MAX_SECTOR_ED_DIM:
                     ev_t, _, _, _ = self._solve_sector_lanczos(self.n_up + 1, self.n_down - 1, k_states=1, seed=seed + 37)
-                    spin_gap = max(0.0, float(ev_t[0]) - e0)
+                    diff_sg = float(ev_t[0]) - e0
+                    spin_gap = 0.0 if abs(diff_sg) < 1.0e-12 else diff_sg
 
             charge_gap: float | None = None
             if compute_charge_gap and self.n_up < n_orb and self.n_up >= 1:

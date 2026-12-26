@@ -1098,6 +1098,7 @@ class FiniteTDynamicsResult:
     elapsed_s: float = 0.0
     _wightman_qt_full3: np.ndarray | None = None  # cached 3-axis (n_T, 3, n_q, n_steps + 1)
     _wightman_tensor_qt_full33: np.ndarray | None = None  # cached 3x3 (n_T, 3, 3, n_q, n_steps + 1)
+    _wightman_loc_tensor33: np.ndarray | None = None  # cached on-site 3x3 (n_T, 3, 3, n_steps + 1), mean over sites
     _resolved_g_tensor: np.ndarray | None = None
 
     def compute_nmr_t1(
@@ -1149,6 +1150,21 @@ class FiniteTDynamicsResult:
             if self._wightman_tensor_qt_full33 is not None
             else self.wightman_tensor_qt
         )
+        loc33 = self._wightman_loc_tensor33
+        if loc33 is None and hyperfine_bonds is None:
+            if not use_off_diagonal_correlations and self.wightman_local_t is not None:
+                n_t_loc, _, n_st_loc = self.wightman_local_t.shape
+                loc33 = np.zeros((n_t_loc, 3, 3, n_st_loc), dtype=np.complex128)
+                ax_map_loc = {"x": 0, "y": 1, "z": 2}
+                for idx_c, cname in enumerate(self.components):
+                    c_ax = ax_map_loc.get(str(cname).strip().lower())
+                    if c_ax is not None:
+                        loc33[:, c_ax, c_ax, :] = self.wightman_local_t[:, idx_c, :]
+            elif int(np.asarray(self.q_vectors).shape[0]) < int(self.num_sites):
+                raise ValueError(
+                    "On-site NMR 1/T_1 requires either the cached on-site 3x3 correlation tensor "
+                    "or a complete Brillouin-zone q-mesh (len(q_vectors) >= num_sites)."
+                )
         return _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
             omegas_meV=self.omegas_meV,
@@ -1156,6 +1172,7 @@ class FiniteTDynamicsResult:
             components=("x", "y", "z"),
             wightman_qt_3=w3,
             wightman_tensor_qt_33=w33,
+            wightman_loc_tensor_33=loc33,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=self.times_meV_inv,
             eta_meV=self.eta_broadening_meV,
@@ -1795,15 +1812,15 @@ def exact_lehmann_dynamical_spin_correlations(
             else 2.0 * np.eye(3, dtype=np.float64)
         )
     )
-    if has_nmr_req and w3_full is not None:
-        gw_loc_ten_ex = (
-            np.mean(
-                np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
-                axis=0,
-            )
-            if gw_ten_st is not None
-            else None
+    gw_loc_ten_ex = (
+        np.mean(
+            np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+            axis=0,
         )
+        if gw_ten_st is not None
+        else None
+    )
+    if has_nmr_req and w3_full is not None:
         t1_d = _compute_si_moriya_nmr_t1(
             temperatures_K=temps,
             omegas_meV=omegas,
@@ -1904,6 +1921,7 @@ def exact_lehmann_dynamical_spin_correlations(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+        _wightman_loc_tensor33=gw_loc_ten_ex,
         _resolved_g_tensor=g_resolved,
     )
 
@@ -2376,15 +2394,15 @@ def run_finite_t_spin_dynamics(
                 else 2.0 * np.eye(3, dtype=np.float64)
             )
         )
-        if has_nmr_req and w3_full is not None:
-            gw_loc_ten_tfd = (
-                np.mean(
-                    np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
-                    axis=0,
-                )
-                if gw_ten_st is not None
-                else None
+        gw_loc_ten_tfd = (
+            np.mean(
+                np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+                axis=0,
             )
+            if gw_ten_st is not None
+            else None
+        )
+        if has_nmr_req and w3_full is not None:
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps_in,
                 omegas_meV=omegas,
@@ -2518,6 +2536,7 @@ def run_finite_t_spin_dynamics(
         elapsed_s=time.perf_counter() - t0,
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
+        _wightman_loc_tensor33=gw_loc_ten_tfd,
         _resolved_g_tensor=g_resolved_tfd,
     )
 

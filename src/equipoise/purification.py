@@ -993,7 +993,8 @@ def _extract_purification_hamiltonian(
     norms = [float(np.linalg.norm(m, ord=2)) for m in two_site_ops.values()] + [
         float(np.linalg.norm(m, ord=2)) for m in onsite_ops.values()
     ]
-    e_typ = max(0.25, max(norms) if norms else 1.0)
+    max_nrm = max(norms) if norms else 0.0
+    e_typ = max(1.0e-12, max_nrm) if max_nrm > 0.0 else 1.0
 
     return _ExtractedPhysicalHamiltonian(
         num_sites=n_act,
@@ -2251,9 +2252,9 @@ def _cool_single_trajectory(
     if dbeta_max is not None:
         db_cap = float(dbeta_max)
     elif use_tebd or has_custom_init:
-        db_cap = min(0.06, 0.06 / ext.energy_scale_typical_meV)
+        db_cap = 0.06 / ext.energy_scale_typical_meV
     else:
-        db_cap = min(0.03, 0.03 / ext.energy_scale_typical_meV)
+        db_cap = 0.03 / ext.energy_scale_typical_meV
     use_w1_mpo = evolver == "w1_mpo"
     use_tdvp1_only = evolver == "tdvp1"
     use_hybrid_w1_tdvp2 = evolver == "hybrid_w1_tdvp2"
@@ -2315,7 +2316,7 @@ def _cool_single_trajectory(
                 # 2-site Krylov TDVP integrates the full MPO without Trotter bond-splitting error;
                 # keep step size bounded <= 1.5 * db_cap for accurate cubic Hermite beta-quadrature.
                 if beta_cur <= 1.0e-15 and int(chi_max) > 1:
-                    geom_cap = min(db_cap, 0.005 / max(0.5, ext.energy_scale_typical_meV))
+                    geom_cap = min(db_cap, 0.005 / ext.energy_scale_typical_meV)
                 elif beta_cur * ext.energy_scale_typical_meV <= 2.5:
                     geom_cap = 0.75 * db_cap
                 else:
@@ -2886,9 +2887,9 @@ def run_purification_thermodynamics(
             float(dbeta_max)
             if dbeta_max is not None
             else (
-                min(0.06, 0.06 / ext0.energy_scale_typical_meV)
+                0.06 / ext0.energy_scale_typical_meV
                 if (ev_used.startswith("tebd") or ext0.init_tensors is not None)
-                else min(0.03, 0.03 / ext0.energy_scale_typical_meV)
+                else 0.03 / ext0.energy_scale_typical_meV
             )
         )
         traj_outputs: Dict[Tuple[str, int], Dict[str, Any]] = {}
