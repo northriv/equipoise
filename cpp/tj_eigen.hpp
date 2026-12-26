@@ -463,11 +463,15 @@ inline TJLanczosCppOut solve_tj_lanczos_ed_impl(
         auto single_pass = [&](const Eigen::VectorXd& v_init, const std::vector<Eigen::VectorXd>& orth)
             -> std::tuple<double, Eigen::VectorXd, int> {
             Eigen::VectorXd v0 = v_init;
-            for (const auto& u : orth) v0.noalias() -= u.dot(v0) * u;
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto& u : orth) v0.noalias() -= u.dot(v0) * u;
+            }
             double nrm = v0.norm();
             if (nrm < 1.0e-14) {
                 v0.setOnes();
-                for (const auto& u : orth) v0.noalias() -= u.dot(v0) * u;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const auto& u : orth) v0.noalias() -= u.dot(v0) * u;
+                }
                 nrm = v0.norm();
             }
             v0 /= nrm;
@@ -487,15 +491,21 @@ inline TJLanczosCppOut solve_tj_lanczos_ed_impl(
                     run_h->check_or_throw_stopped();
                 }
                 op.apply(V_mat.col(j).data(), w.data());
+                for (const auto& u : orth) {
+                    w.noalias() -= u.dot(w) * u;
+                }
                 if (j > 0) {
                     w.noalias() -= betas[static_cast<std::size_t>(j - 1)] * V_mat.col(j - 1);
                 }
                 const double aj = V_mat.col(j).dot(w);
                 alphas[static_cast<std::size_t>(j)] = aj;
                 w.noalias() -= aj * V_mat.col(j);
-                // Twice-is-enough Gram-Schmidt reorthogonalization
+                // Twice-is-enough Gram-Schmidt reorthogonalization against Krylov basis and `orth`
                 Eigen::VectorXd ov = V_mat.leftCols(j + 1).transpose() * w;
                 w.noalias() -= V_mat.leftCols(j + 1) * ov;
+                for (const auto& u : orth) {
+                    w.noalias() -= u.dot(w) * u;
+                }
                 Eigen::VectorXd ov2 = V_mat.leftCols(j + 1).transpose() * w;
                 w.noalias() -= V_mat.leftCols(j + 1) * ov2;
                 for (const auto& u : orth) {
@@ -522,7 +532,9 @@ inline TJLanczosCppOut solve_tj_lanczos_ed_impl(
                     if (bj < 1.0e-13 || (res_est < tol && std::abs(cur_e - prev_e) < tol) || j == m_max - 1) {
                         k_used = j + 1;
                         Eigen::VectorXd eig_v = V_mat.leftCols(k_used) * es.eigenvectors().col(0);
-                        for (const auto& u : orth) eig_v.noalias() -= u.dot(eig_v) * u;
+                        for (int pass = 0; pass < 2; ++pass) {
+                            for (const auto& u : orth) eig_v.noalias() -= u.dot(eig_v) * u;
+                        }
                         eig_v.normalize();
                         return {cur_e, std::move(eig_v), k_used};
                     }
@@ -1421,6 +1433,194 @@ inline RealFsaDmrgCppOut run_real_fsa_dmrg_impl(
         max_chi = std::max(max_chi, static_cast<int>(out.best_mps[static_cast<std::size_t>(k)][0].cols()));
     }
     out.max_bond_dim_used = max_chi;
+    return out;
+}
+
+// Connected Wick subtraction for 4-fermion singlet pair correlations `<D_ab^dag D_cd>_conn`
+// including spin-flip 1-RDM cross terms `G_ud(i, j) = <c_{i,up}^dag c_{j,dn}>` and
+// `G_du(i, j) = <c_{i,dn}^dag c_{j,up}>` when a transverse field breaks `U(1)_{Sz}`.
+inline double tj_singlet_pair_wick_subtraction(
+    int a,
+    int b,
+    int c,
+    int d,
+    const Eigen::MatrixXd& g_up,
+    const Eigen::MatrixXd& g_dn,
+    const Eigen::MatrixXd& g_ud,
+    const Eigen::MatrixXd& g_du
+) noexcept {
+    double wick = g_up(a, c) * g_dn(b, d)
+                + g_up(a, d) * g_dn(b, c)
+                + g_up(b, c) * g_dn(a, d)
+                + g_up(b, d) * g_dn(a, c);
+    if (g_ud.size() > 0 && g_du.size() > 0) {
+        wick -= g_ud(a, c) * g_du(b, d)
+              + g_ud(a, d) * g_du(b, c)
+              + g_ud(b, c) * g_du(a, d)
+              + g_ud(b, d) * g_du(a, c);
+    }
+    return 0.5 * wick;
+}
+
+struct RealMpsTjRdmAndPairsCpp {
+    Eigen::MatrixXd one_rdm_up;
+    Eigen::MatrixXd one_rdm_dn;
+    Eigen::MatrixXd one_rdm_up_dn;
+    Eigen::MatrixXd one_rdm_dn_up;
+    Eigen::MatrixXd pair_raw;
+    Eigen::MatrixXd pair_conn;
+};
+
+inline RealMpsTjRdmAndPairsCpp evaluate_real_mps_tj_rdm_and_pairs_impl(
+    const std::vector<RealSiteMps>& mps_in,
+    int n_pair_bonds,
+    const int32_t* pair_bonds
+) {
+    const int ns = static_cast<int>(mps_in.size());
+    RealMpsTjRdmAndPairsCpp out;
+    out.one_rdm_up = Eigen::MatrixXd::Zero(ns, ns);
+    out.one_rdm_dn = Eigen::MatrixXd::Zero(ns, ns);
+    out.one_rdm_up_dn = Eigen::MatrixXd::Zero(ns, ns);
+    out.one_rdm_dn_up = Eigen::MatrixXd::Zero(ns, ns);
+    out.pair_raw = Eigen::MatrixXd::Zero(n_pair_bonds, n_pair_bonds);
+    out.pair_conn = Eigen::MatrixXd::Zero(n_pair_bonds, n_pair_bonds);
+    if (ns == 0) return out;
+
+    // Identity overlap environments on `d = 3` (`0: |0>, 1: |up>, 2: |dn>`)
+    std::vector<Eigen::MatrixXd> l_id(static_cast<std::size_t>(ns + 1), Eigen::MatrixXd::Ones(1, 1));
+    for (int k = 0; k < ns; ++k) {
+        const auto& ak = mps_in[static_cast<std::size_t>(k)];
+        const int cr = static_cast<int>(ak[0].cols());
+        Eigen::MatrixXd nxt = Eigen::MatrixXd::Zero(cr, cr);
+        for (int s = 0; s < 3; ++s) {
+            nxt.noalias() += ak[static_cast<std::size_t>(s)].transpose() * l_id[static_cast<std::size_t>(k)] * ak[static_cast<std::size_t>(s)];
+        }
+        l_id[static_cast<std::size_t>(k + 1)] = std::move(nxt);
+    }
+    const double norm_sq = l_id[static_cast<std::size_t>(ns)](0, 0);
+    const double inv_norm_sq = (norm_sq > 1.0e-30) ? (1.0 / norm_sq) : 1.0;
+
+    std::vector<Eigen::MatrixXd> r_id(static_cast<std::size_t>(ns + 1), Eigen::MatrixXd::Ones(1, 1));
+    for (int k = ns - 1; k >= 0; --k) {
+        const auto& ak = mps_in[static_cast<std::size_t>(k)];
+        const int cl = static_cast<int>(ak[0].rows());
+        Eigen::MatrixXd nxt = Eigen::MatrixXd::Zero(cl, cl);
+        for (int s = 0; s < 3; ++s) {
+            nxt.noalias() += ak[static_cast<std::size_t>(s)] * r_id[static_cast<std::size_t>(k + 1)] * ak[static_cast<std::size_t>(s)].transpose();
+        }
+        r_id[static_cast<std::size_t>(k)] = std::move(nxt);
+    }
+
+    auto step_f = [&](const Eigen::MatrixXd& env, int k) -> Eigen::MatrixXd {
+        const auto& ak = mps_in[static_cast<std::size_t>(k)];
+        return ak[0].transpose() * env * ak[0]
+             - ak[1].transpose() * env * ak[1]
+             - ak[2].transpose() * env * ak[2];
+    };
+    // Single-transition step `<bra| |s_bra><s_ket| |ket>`: `ak[s_bra]^T * env * ak[s_ket]`
+    auto step_trans = [&](const Eigen::MatrixXd& env, int k, int s_bra, int s_ket) -> Eigen::MatrixXd {
+        const auto& ak = mps_in[static_cast<std::size_t>(k)];
+        return ak[static_cast<std::size_t>(s_bra)].transpose() * env * ak[static_cast<std::size_t>(s_ket)];
+    };
+
+    for (int a = 0; a < ns; ++a) {
+        const Eigen::MatrixXd& la = l_id[static_cast<std::size_t>(a)];
+        const Eigen::MatrixXd& ra = r_id[static_cast<std::size_t>(a + 1)];
+        out.one_rdm_up(a, a) = (step_trans(la, a, 1, 1).cwiseProduct(ra)).sum() * inv_norm_sq;
+        out.one_rdm_dn(a, a) = (step_trans(la, a, 2, 2).cwiseProduct(ra)).sum() * inv_norm_sq;
+        const double sp_a = (step_trans(la, a, 1, 2).cwiseProduct(ra)).sum() * inv_norm_sq;
+        const double sm_a = (step_trans(la, a, 2, 1).cwiseProduct(ra)).sum() * inv_norm_sq;
+        out.one_rdm_up_dn(a, a) = sp_a;
+        out.one_rdm_dn_up(a, a) = sm_a;
+
+        // cdu = |1><0| -> s_bra = 1, s_ket = 0; cdd = |2><0| -> s_bra = 2, s_ket = 0
+        Eigen::MatrixXd env_cdu = step_trans(la, a, 1, 0);
+        Eigen::MatrixXd env_cdd = step_trans(la, a, 2, 0);
+        for (int b = a + 1; b < ns; ++b) {
+            const Eigen::MatrixXd& rb = r_id[static_cast<std::size_t>(b + 1)];
+            // cu = |0><1| -> s_bra = 0, s_ket = 1; cd = |0><2| -> s_bra = 0, s_ket = 2
+            const double gu = (step_trans(env_cdu, b, 0, 1).cwiseProduct(rb)).sum() * inv_norm_sq;
+            const double gd = (step_trans(env_cdd, b, 0, 2).cwiseProduct(rb)).sum() * inv_norm_sq;
+            const double gud = (step_trans(env_cdu, b, 0, 2).cwiseProduct(rb)).sum() * inv_norm_sq;
+            const double gdu = (step_trans(env_cdd, b, 0, 1).cwiseProduct(rb)).sum() * inv_norm_sq;
+            out.one_rdm_up(a, b) = out.one_rdm_up(b, a) = gu;
+            out.one_rdm_dn(a, b) = out.one_rdm_dn(b, a) = gd;
+            out.one_rdm_up_dn(a, b) = gud;
+            out.one_rdm_dn_up(b, a) = gud;
+            out.one_rdm_dn_up(a, b) = gdu;
+            out.one_rdm_up_dn(b, a) = gdu;
+            if (b + 1 < ns) {
+                env_cdu = step_f(env_cdu, b);
+                env_cdd = step_f(env_cdd, b);
+            }
+        }
+    }
+
+    if (n_pair_bonds <= 0) return out;
+
+    auto apply_two_site = [&](int a_in, int b_in, int s_a, int s_b) -> std::vector<RealSiteMps> {
+        const int a = std::min(a_in, b_in);
+        const int b = std::max(a_in, b_in);
+        const int sa = (a_in < b_in) ? s_a : s_b;
+        const int sb = (a_in < b_in) ? s_b : s_a;
+        std::vector<RealSiteMps> m = mps_in;
+        auto zero_and_ann = [&](RealSiteMps& site_t, int spin_s) {
+            const int cl = static_cast<int>(site_t[0].rows());
+            const int cr = static_cast<int>(site_t[0].cols());
+            site_t[0] = site_t[static_cast<std::size_t>(spin_s)];
+            site_t[1] = Eigen::MatrixXd::Zero(cl, cr);
+            site_t[2] = Eigen::MatrixXd::Zero(cl, cr);
+        };
+        zero_and_ann(m[static_cast<std::size_t>(a)], sa);
+        for (int r = a + 1; r < b; ++r) {
+            m[static_cast<std::size_t>(r)][1] = -m[static_cast<std::size_t>(r)][1];
+            m[static_cast<std::size_t>(r)][2] = -m[static_cast<std::size_t>(r)][2];
+        }
+        zero_and_ann(m[static_cast<std::size_t>(b)], sb);
+        return m;
+    };
+
+    auto overlap_mps = [&](const std::vector<RealSiteMps>& ma, const std::vector<RealSiteMps>& mb) -> double {
+        Eigen::MatrixXd env = Eigen::MatrixXd::Ones(1, 1);
+        for (int k = 0; k < ns; ++k) {
+            const int cr_a = static_cast<int>(ma[static_cast<std::size_t>(k)][0].cols());
+            const int cr_b = static_cast<int>(mb[static_cast<std::size_t>(k)][0].cols());
+            Eigen::MatrixXd nxt = Eigen::MatrixXd::Zero(cr_a, cr_b);
+            for (int s = 0; s < 3; ++s) {
+                nxt.noalias() += ma[static_cast<std::size_t>(k)][static_cast<std::size_t>(s)].transpose()
+                               * env
+                               * mb[static_cast<std::size_t>(k)][static_cast<std::size_t>(s)];
+            }
+            env = std::move(nxt);
+        }
+        return env(0, 0) * inv_norm_sq;
+    };
+
+    std::vector<std::pair<std::vector<RealSiteMps>, std::vector<RealSiteMps>>> branches(static_cast<std::size_t>(n_pair_bonds));
+    for (int i = 0; i < n_pair_bonds; ++i) {
+        const int a = std::min(pair_bonds[2 * i], pair_bonds[2 * i + 1]);
+        const int b = std::max(pair_bonds[2 * i], pair_bonds[2 * i + 1]);
+        branches[static_cast<std::size_t>(i)] = {apply_two_site(a, b, 1, 2), apply_two_site(a, b, 2, 1)};
+    }
+    for (int i = 0; i < n_pair_bonds; ++i) {
+        const int sa = pair_bonds[2 * i];
+        const int sb = pair_bonds[2 * i + 1];
+        const auto& [m1_i, m2_i] = branches[static_cast<std::size_t>(i)];
+        for (int j = i; j < n_pair_bonds; ++j) {
+            const int sc = pair_bonds[2 * j];
+            const int sd = pair_bonds[2 * j + 1];
+            const auto& [m1_j, m2_j] = branches[static_cast<std::size_t>(j)];
+            const double raw_v = 0.5 * (
+                overlap_mps(m1_i, m1_j) - overlap_mps(m1_i, m2_j)
+                - overlap_mps(m2_i, m1_j) + overlap_mps(m2_i, m2_j)
+            );
+            const double conn_v = raw_v - tj_singlet_pair_wick_subtraction(
+                sa, sb, sc, sd, out.one_rdm_up, out.one_rdm_dn, out.one_rdm_up_dn, out.one_rdm_dn_up
+            );
+            out.pair_raw(i, j) = out.pair_raw(j, i) = raw_v;
+            out.pair_conn(i, j) = out.pair_conn(j, i) = conn_v;
+        }
+    }
     return out;
 }
 

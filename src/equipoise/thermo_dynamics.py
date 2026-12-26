@@ -1267,8 +1267,12 @@ def _broadened_kms_residual(
     trap_w[0] = dt
     trap_w[-1] = dt
     w_win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2)) * trap_w
-    v = np.asarray(omegas_meV, dtype=np.float64)
-    v = v[v >= 0.0]
+    v_raw = np.asarray(omegas_meV, dtype=np.float64)
+    if v_raw.size == 0:
+        return 0.0
+    v = v_raw[v_raw >= 0.0]
+    if v.size == 0:
+        v = np.abs(v_raw)
     exp_grid = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))
     worst_rel = 0.0
     for ti, t_k in enumerate(np.asarray(temperatures_K, dtype=np.float64)):
@@ -1301,6 +1305,7 @@ def _wightman_time_to_frequency_spectra(
     eta_meV: float,
     spectral_bandwidth_meV: float,
     vv_diag_emu_per_mol: np.ndarray,  # (n_comp,)
+    wightman_neg_qt: np.ndarray | None = None,  # optional exact C(-q, t; T) of shape (n_T, n_comp, n_q, n_steps + 1)
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """
     Transforms the physical greater real-time correlator
@@ -1350,14 +1355,18 @@ def _wightman_time_to_frequency_spectra(
     sqw_comp = np.maximum(0.0, sqw_raw)
 
     # chi''(q, w; T) = 0.5 * (S(q, w; T) - S(-q, -w; T))
-    sqw_neg_w = np.maximum(0.0, np.real(np.einsum("tcqs,sw->tcqw", w_qt_win, exp_neg)))
-    sqw_neg_qw = sqw_neg_w[:, :, neg_q_idx, :]
+    if wightman_neg_qt is not None:
+        w_neg_qt_win = wightman_neg_qt * w_win[None, None, None, :]
+        sqw_neg_qw = np.maximum(0.0, np.real(np.einsum("tcqs,sw->tcqw", w_neg_qt_win, exp_neg)))
+    else:
+        sqw_neg_w = np.maximum(0.0, np.real(np.einsum("tcqs,sw->tcqw", w_qt_win, exp_neg)))
+        sqw_neg_qw = sqw_neg_w[:, :, neg_q_idx, :]
     chi_im = 0.5 * (sqw_comp - sqw_neg_qw)
     # Symmetric Wightman spectrum G^W(q, w; T) = sqrt(S(q, +w; T) * S(-q, -w; T)) (100% overflow-free!)
     gw_sym = np.sqrt(np.maximum(0.0, sqw_comp * sqw_neg_qw))
 
     betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
-    w_cut = max(4.0, float(spectral_bandwidth_meV) + 5.0 * float(eta_meV))
+    w_cut = max(0.0, float(spectral_bandwidth_meV)) + 6.0 * float(eta_meV)
 
     # Positive-frequency FDT Kubo Static Susceptibility Sum Rule at q = 0 on an internal symmetric grid:
     # Independent of whether caller omegas_meV omits negative frequencies; NaN when q = 0 is absent!
@@ -1366,8 +1375,10 @@ def _wightman_time_to_frequency_spectra(
     chi_sum_emu = np.full((n_t, n_c), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
         w_nyq = math.pi / max(dt, 1.0e-12)
-        w_int_max = min(w_nyq, max(w_cut, float(np.max(np.abs(omegas_meV))) if n_w > 0 else w_cut))
-        w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
+        w_req = (float(np.max(np.abs(omegas_meV))) + 5.0 * float(eta_meV)) if n_w > 0 else w_cut
+        w_int_max = min(w_nyq, max(w_cut, w_req))
+        n_w_int = max(401, min(8001, 2 * int(math.ceil(4.0 * w_int_max / max(float(eta_meV), 1.0e-9))) + 1))
+        w_int = np.linspace(-w_int_max, w_int_max, n_w_int, dtype=np.float64)
         exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
         # Do NOT clamp s0_int or chi_ion_c to >= 0: on open/inhomogeneous clusters with local source_sites,
         # the local-to-total susceptibility chi_{r0, tot} can legitimately be negative!
@@ -1403,6 +1414,8 @@ def _wightman_tensor_time_to_frequency_spectra(
     q_vectors: np.ndarray,
     eta_meV: float,
     vv_tensor_emu_per_mol: np.ndarray,  # (3, 3) float64
+    spectral_bandwidth_meV: float | None = None,
+    wightman_tensor_neg_qt: np.ndarray | None = None,  # optional exact C_{ab}(-q, t; T)
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """
     Transforms the full 3x3 real-time physical greater correlation tensor
@@ -1450,9 +1463,15 @@ def _wightman_tensor_time_to_frequency_spectra(
 
     # Full 3x3 dissipative susceptibility tensor:
     # chi''_{ab}(q, +w; T) = 0.5 * [S_{ab}(q, +w; T) - S_{ba}(-q, -w; T)]
-    f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_win, exp_neg)
-    s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
-    sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)[:, :, :, neg_q_idx, :]
+    if wightman_tensor_neg_qt is not None:
+        wt_neg_win = wightman_tensor_neg_qt * w_one[None, None, None, None, :]
+        f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_neg_win, exp_neg)
+        s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
+        sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)
+    else:
+        f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_win, exp_neg)
+        s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
+        sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)[:, :, :, neg_q_idx, :]
     chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg_qw)
 
     # Real symmetric 3x3 static isothermal Kubo susceptibility sum-rule tensor at q = 0
@@ -1465,16 +1484,22 @@ def _wightman_tensor_time_to_frequency_spectra(
             np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(1, 3, 3), (n_t, 3, 3)
         ).copy()
         w_nyq_t = math.pi / max(dt, 1.0e-12)
-        w_int_max = min(w_nyq_t, max(4.0 + 5.0 * float(eta_meV), float(np.max(np.abs(omegas_meV))) if n_w > 0 else 8.0))
-        w_int = np.linspace(-w_int_max, w_int_max, 401, dtype=np.float64)
+        if spectral_bandwidth_meV is not None:
+            w_cut_t = max(0.0, float(spectral_bandwidth_meV)) + 6.0 * float(eta_meV)
+        else:
+            w_cut_t = 0.9 * w_nyq_t
+        w_req_t = (float(np.max(np.abs(omegas_meV))) + 5.0 * float(eta_meV)) if n_w > 0 else w_cut_t
+        w_int_max = min(w_nyq_t, max(w_cut_t, w_req_t))
+        n_w_int = max(401, min(8001, 2 * int(math.ceil(4.0 * w_int_max / max(float(eta_meV), 1.0e-9))) + 1))
+        w_int = np.linspace(-w_int_max, w_int_max, n_w_int, dtype=np.float64)
         exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
         f_ab_0 = np.einsum("tabs,sw->twab", wt_win[:, :, :, q0_idx, :], exp_int)
-        s0_psd = _project_hermitian_3x3_psd(f_ab_0 + np.swapaxes(f_ab_0.conj(), -1, -2)).transpose(0, 2, 3, 1)
+        s0_raw = f_ab_0 + np.swapaxes(f_ab_0.conj(), -1, -2)
+        s0_real_sym = 0.5 * np.real(s0_raw + np.swapaxes(s0_raw, -1, -2)).transpose(0, 2, 3, 1)
         dw_all = np.gradient(w_int)
         w_core = 3.5 * float(eta_meV)
         core_mask = np.abs(w_int) <= w_core
         wing_pos_mask = w_int > w_core
-        s0_real_sym = 0.5 * np.real(s0_psd + np.swapaxes(s0_psd, 1, 2))
         for ti, beta_v in enumerate(betas):
             bw_core = np.clip(-beta_v * w_int[core_mask], -12.0, 12.0)
             kern_core = 0.5 * beta_v * _expm1c(bw_core) * dw_all[core_mask]
@@ -1483,8 +1508,7 @@ def _wightman_tensor_time_to_frequency_spectra(
                 np.einsum("abw,w->ab", s0_real_sym[ti][:, :, core_mask], kern_core)
                 + np.einsum("abw,w->ab", s0_real_sym[ti][:, :, wing_pos_mask], kern_wing)
             ) / math.pi
-            chi_ion_psd = np.real(_project_hermitian_3x3_psd(chi_ion_33.astype(np.complex128)))
-            chi_ten_emu[ti] += CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_psd
+            chi_ten_emu[ti] += CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_33
 
     # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
@@ -1575,7 +1599,8 @@ def exact_lehmann_dynamical_spin_correlations(
             v_eig = u2[:dim_full, 0::2] + 1.0j * u2[dim_full:, 0::2]
     e_raw = np.asarray(w_eig + mean_d, dtype=np.float64)
     e_rel = e_raw - float(e_raw[0])
-    bandwidth = max(1.0, float(e_rel[-1] - e_rel[0]))
+    spectral_span = float(e_rel[-1] - e_rel[0])
+    bandwidth = max(1.0, spectral_span)
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
@@ -1652,11 +1677,15 @@ def exact_lehmann_dynamical_spin_correlations(
         ax: np.stack([site_ops_eig[(ax, j)] for j in range(n_sites)], axis=0) for ax in active_axes
     }
 
-    use_source_centered_q = not isinstance(source_sites, str)
-    phases_by_src = [
-        np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T))  # (n_q, N)
-        for r0 in srcs
-    ]
+    phases_pos_arr = np.stack(
+        [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs],
+        axis=0,
+    )  # (n_src, n_q, N)
+    phases_neg_arr = np.conj(phases_pos_arr)
+    gw_qt_neg_map: Dict[int, np.ndarray] = {
+        ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
+    }
+    gw_ten_neg_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128) if need_all3 else None
 
     for ti, t_k in enumerate(temps):
         stm_check_stopped()
@@ -1673,7 +1702,7 @@ def exact_lehmann_dynamical_spin_correlations(
             for ax in active_axes
         }
 
-        if need_all3 and gw_ten_st is not None and gw_ten_qt is not None:
+        if need_all3 and gw_ten_st is not None and gw_ten_qt is not None and gw_ten_neg_qt is not None:
             for b_ax in (0, 1, 2):
                 for s_i, r0 in enumerate(srcs):
                     b_mat = site_ops_eig[(b_ax, r0)]
@@ -1686,28 +1715,11 @@ def exact_lehmann_dynamical_spin_correlations(
                         if a_ax == b_ax:
                             gw_spacetime_map[a_ax][ti, s_i] = vals_tj
 
-            if use_source_centered_q:
-                for a_ax in (0, 1, 2):
-                    for b_ax in (0, 1, 2):
-                        acc_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
-                        for s_i in range(n_src):
-                            acc_ab += phases_by_src[s_i] @ gw_ten_st[ti, a_ax, b_ax, s_i].T
-                        gw_ten_qt[ti, a_ax, b_ax] = acc_ab / float(n_src)
-                for ax in (0, 1, 2):
-                    gw_qt_map[ax][ti] = gw_ten_qt[ti, ax, ax]
-            else:
-                for iq in range(n_q):
-                    phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
-                    oq_conn_list: List[np.ndarray] = []
-                    for ax in (0, 1, 2):
-                        oq_eig = np.einsum("j,jnm->nm", phases_q, a_stacks[ax])
-                        oq_mean = complex(np.sum(phases_q * exp_vals_ax[ax]))
-                        oq_conn_list.append(oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128)))
-                    oq_stack = np.stack(oq_conn_list, axis=0)  # (3, dim, dim)
-                    cross_ab = p_mat[None, None, :, :] * (oq_stack[:, None, :, :] * np.conj(oq_stack[None, :, :, :]))
-                    gw_ten_qt[ti, :, :, iq, :] = np.einsum("abnm,tnm->abt", cross_ab, exp_it_de)
-                    for ax in (0, 1, 2):
-                        gw_qt_map[ax][ti, iq] = gw_ten_qt[ti, ax, ax, iq]
+            gw_ten_qt[ti] = np.einsum("sqj,abstj->abqt", phases_pos_arr, gw_ten_st[ti]) / float(n_src)
+            gw_ten_neg_qt[ti] = np.einsum("sqj,abstj->abqt", phases_neg_arr, gw_ten_st[ti]) / float(n_src)
+            for ax in (0, 1, 2):
+                gw_qt_map[ax][ti] = gw_ten_qt[ti, ax, ax]
+                gw_qt_neg_map[ax][ti] = gw_ten_neg_qt[ti, ax, ax]
         else:
             for ax in active_axes:
                 exp_vals = exp_vals_ax[ax]
@@ -1719,19 +1731,8 @@ def exact_lehmann_dynamical_spin_correlations(
                     disc_vec = exp_vals * exp_vals[r0]
                     gw_spacetime_map[ax][ti, s_i] = np.einsum("jnm,tnm->tj", ac_prod, exp_it_de) - disc_vec[None, :]
 
-                if use_source_centered_q:
-                    acc_qt = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
-                    for s_i in range(n_src):
-                        acc_qt += phases_by_src[s_i] @ gw_spacetime_map[ax][ti, s_i].T
-                    gw_qt_map[ax][ti] = acc_qt / float(n_src)
-                else:
-                    for iq in range(n_q):
-                        phases_q = np.exp(-1j * (pos @ qs[iq])) / math.sqrt(float(n_sites))
-                        oq_eig = np.einsum("j,jnm->nm", phases_q, a_stack)
-                        oq_mean = complex(np.sum(phases_q * exp_vals))
-                        oq_conn = oq_eig - np.diag(np.full(dim_full, oq_mean, dtype=np.complex128))
-                        mod_sq = p_mat * ((oq_conn.real ** 2) + (oq_conn.imag ** 2))
-                        gw_qt_map[ax][ti, iq] = np.einsum("nm,tnm->t", mod_sq, exp_it_de)
+                gw_qt_map[ax][ti] = np.einsum("sqj,stj->qt", phases_pos_arr, gw_spacetime_map[ax][ti]) / float(n_src)
+                gw_qt_neg_map[ax][ti] = np.einsum("sqj,stj->qt", phases_neg_arr, gw_spacetime_map[ax][ti]) / float(n_src)
 
         for ax in active_axes:
             gw_loc_map[ax][ti] = np.mean(
@@ -1740,6 +1741,7 @@ def exact_lehmann_dynamical_spin_correlations(
             )
 
     gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
+    gw_qt_neg_sel = np.stack([gw_qt_neg_map[ax] for ax in comp_idxs], axis=1)
     gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
     gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
 
@@ -1753,8 +1755,9 @@ def exact_lehmann_dynamical_spin_correlations(
         omegas_meV=omegas,
         q_vectors=qs,
         eta_meV=eta_val,
-        spectral_bandwidth_meV=bandwidth,
+        spectral_bandwidth_meV=spectral_span,
         vv_diag_emu_per_mol=vv_diag,
+        wightman_neg_qt=gw_qt_neg_sel,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
 
@@ -1771,6 +1774,8 @@ def exact_lehmann_dynamical_spin_correlations(
             q_vectors=qs,
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
+            spectral_bandwidth_meV=spectral_span,
+            wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
     w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None
@@ -2057,7 +2062,8 @@ def run_finite_t_spin_dynamics(
     eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
 
     # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
-    bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
+    spectral_span_est = float(min(n_sites, 8)) * 2.5 * float(ext.energy_scale_typical_meV)
+    bandwidth_est = max(4.0, spectral_span_est)
     if omegas_meV is None:
         w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
@@ -2286,30 +2292,34 @@ def run_finite_t_spin_dynamics(
                             gw_ten_st[orig_ti, a_tgt, ax, s_i] = gw_axes_raw[a_tgt] - disc_ab
 
         # Spatial Fourier transform: C_{ab}(q, t) = (1 / N_src) sum_{s} sum_j exp(-i q . (R_j - R_{r_s})) C_{ja, r_s b}(t)
-        phases_by_src = [
-            np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T))  # (n_q, N)
-            for r0 in srcs
-        ]
+        phases_pos_tfd = np.stack(
+            [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs],
+            axis=0,
+        )  # (n_src, n_q, N)
+        phases_neg_tfd = np.conj(phases_pos_tfd)
+        gw_qt_neg_map: Dict[int, np.ndarray] = {
+            ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
+        }
+        gw_ten_neg_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128) if need_all3 else None
         for orig_ti in range(n_t):
             for ax in active_axes:
-                acc_qt = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
-                for s_i in range(n_src):
-                    acc_qt += phases_by_src[s_i] @ gw_spacetime_map[ax][orig_ti, s_i].T
-                gw_qt_map[ax][orig_ti] = acc_qt / float(n_src)
+                gw_qt_map[ax][orig_ti] = (
+                    np.einsum("sqj,stj->qt", phases_pos_tfd, gw_spacetime_map[ax][orig_ti]) / float(n_src)
+                )
+                gw_qt_neg_map[ax][orig_ti] = (
+                    np.einsum("sqj,stj->qt", phases_neg_tfd, gw_spacetime_map[ax][orig_ti]) / float(n_src)
+                )
                 gw_loc_map[ax][orig_ti] = np.mean(
                     np.stack([gw_spacetime_map[ax][orig_ti, s_i, :, srcs[s_i]] for s_i in range(n_src)], axis=0),
                     axis=0,
                 )
-            if need_all3 and gw_ten_st is not None and gw_ten_qt is not None:
-                for a_tgt in (0, 1, 2):
-                    for b_src in (0, 1, 2):
-                        acc_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
-                        for s_i in range(n_src):
-                            acc_ab += phases_by_src[s_i] @ gw_ten_st[orig_ti, a_tgt, b_src, s_i].T
-                        gw_ten_qt[orig_ti, a_tgt, b_src] = acc_ab / float(n_src)
+            if need_all3 and gw_ten_st is not None and gw_ten_qt is not None and gw_ten_neg_qt is not None:
+                gw_ten_qt[orig_ti] = np.einsum("sqj,abstj->abqt", phases_pos_tfd, gw_ten_st[orig_ti]) / float(n_src)
+                gw_ten_neg_qt[orig_ti] = np.einsum("sqj,abstj->abqt", phases_neg_tfd, gw_ten_st[orig_ti]) / float(n_src)
 
         _ = inv_order
         gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
+        gw_qt_neg_sel = np.stack([gw_qt_neg_map[ax] for ax in comp_idxs], axis=1)
         gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
         gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
 
@@ -2327,8 +2337,9 @@ def run_finite_t_spin_dynamics(
             omegas_meV=omegas,
             q_vectors=qs,
             eta_meV=eta_val,
-            spectral_bandwidth_meV=bandwidth_est,
+            spectral_bandwidth_meV=spectral_span_est,
             vv_diag_emu_per_mol=vv_diag,
+            wightman_neg_qt=gw_qt_neg_sel,
         )
         sqw_tot = np.sum(sqw_c, axis=1)
 
@@ -2345,6 +2356,8 @@ def run_finite_t_spin_dynamics(
                 q_vectors=qs,
                 eta_meV=eta_val,
                 vv_tensor_emu_per_mol=vv_full33,
+                spectral_bandwidth_meV=spectral_span_est,
+                wightman_tensor_neg_qt=gw_ten_neg_qt,
             )
 
         w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None

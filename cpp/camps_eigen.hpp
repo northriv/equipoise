@@ -1994,8 +1994,32 @@ private:
             mat_svd.bottomLeftCorner(dl, dr) = th_opt[2];
             mat_svd.bottomRightCorner(dl, dr) = th_opt[3];
 
-            Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
-            Eigen::VectorXd sv = svd.singularValues();
+            Eigen::VectorXd sv;
+            Eigen::MatrixXcd u_full, v_full;
+            if (mat_svd.allFinite()) {
+                Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                if (svd.singularValues().allFinite() && svd.matrixU().allFinite() && svd.matrixV().allFinite()) {
+                    sv = svd.singularValues();
+                    u_full = svd.matrixU();
+                    v_full = svd.matrixV();
+                } else {
+                    Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                    sv = jsvd.singularValues();
+                    u_full = jsvd.matrixU();
+                    v_full = jsvd.matrixV();
+                }
+            } else {
+                Eigen::MatrixXcd safe_mat = mat_svd.unaryExpr(
+                    [](const std::complex<double>& z) {
+                        return (std::isfinite(z.real()) && std::isfinite(z.imag())) ? z : std::complex<double>(0.0, 0.0);
+                    }
+                );
+                Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(safe_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                sv = jsvd.singularValues();
+                u_full = jsvd.matrixU();
+                v_full = jsvd.matrixV();
+            }
+            sv = sv.cwiseMax(0.0);
             double sn = sv.norm();
             if (sn > 0.0) sv /= sn;
 
@@ -2010,9 +2034,15 @@ private:
             bond_entropies(k) = s_vn;
 
             Eigen::VectorXd sk = sv.head(keep);
-            sk /= sk.norm();
-            Eigen::MatrixXcd uk = svd.matrixU().leftCols(keep);
-            Eigen::MatrixXcd vhk = svd.matrixV().adjoint().topRows(keep);
+            const double sk_n = sk.norm();
+            if (sk_n > 0.0) {
+                sk /= sk_n;
+            } else {
+                sk.setZero();
+                sk(0) = 1.0;
+            }
+            Eigen::MatrixXcd uk = u_full.leftCols(keep);
+            Eigen::MatrixXcd vhk = v_full.adjoint().topRows(keep);
 
             if (moving_right) {
                 tensors[k][0] = uk.topRows(dl);

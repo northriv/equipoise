@@ -1120,8 +1120,13 @@ inline void tdvp2_step_pauli_mps(
         tensors[static_cast<size_t>(q)][1] = Eigen::Map<const Eigen::MatrixXcd>(v_ev.data() + blk_sz, dl, dr);
     };
 
+    double sw_max = 0.0;
+    for (int r = 0; r < m_terms; ++r) {
+        sw_max = std::max(sw_max, std::abs(h_eff.signed_weight(r)));
+    }
+
     // Helper: split `th_ev` with exact zero-state-error White/CBE tangent subspace expansion
-    // whenever `k_0 < chi_dyn` and `h_eff` contains terms crossing cut `k + 1` (e.g. periodic wrap bonds).
+    // whenever `k_0 < max_cut_rank` and `h_eff` contains terms crossing cut `k + 1` (e.g. periodic wrap bonds).
     auto split_with_subspace_expansion = [&](
         int k,
         const TwoSiteBlock& th_ev,
@@ -1135,7 +1140,9 @@ inline void tdvp2_step_pauli_mps(
         const int dl = static_cast<int>(th_ev[0].rows());
         const int dr = static_cast<int>(th_ev[0].cols());
         const int k0 = static_cast<int>(ak[0].cols());
-        if (k0 >= chi_dyn) return;
+        const int n_q_cut = std::min(k + 1, p - 1 - k);
+        const int max_cut_rank = (n_q_cut < 20) ? std::min(chi_dyn, 1 << n_q_cut) : chi_dyn;
+        if (k0 >= max_cut_rank || sw_max <= 1.0e-30) return;
 
         Eigen::MatrixXcd m_mat(2 * dl, 2 * dr);
         m_mat.block(0, 0, dl, dr) = th_ev[0];
@@ -1143,10 +1150,12 @@ inline void tdvp2_step_pauli_mps(
         m_mat.block(dl, 0, dl, dr) = th_ev[2];
         m_mat.block(dl, dr, dl, dr) = th_ev[3];
         const double m_nrm = m_mat.norm();
-        if (m_nrm > 1.0e-30) m_mat /= m_nrm;
+        if (m_nrm <= 1.0e-30) return;
+        m_mat /= m_nrm;
 
         if (moving_right) {
-            if (k0 >= 2 * dl) return;
+            const int target_cap = std::min(max_cut_rank, 2 * dl);
+            if (k0 >= target_cap) return;
             Eigen::MatrixXcd u0(2 * dl, k0);
             u0.topRows(dl) = ak[0];
             u0.bottomRows(dl) = ak[1];
@@ -1158,7 +1167,8 @@ inline void tdvp2_step_pauli_mps(
             bool any_cross = false;
             for (int r = 0; r < m_terms; ++r) {
                 const double sw = h_eff.signed_weight(r);
-                if (sw == 0.0) continue;
+                const double w_rel = sw / sw_max;
+                if (std::abs(w_rel) <= 1.0e-15) continue;
                 bool has_right = false;
                 for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
                     const uint64_t supp = h_eff.x_words[static_cast<size_t>(r)][static_cast<size_t>(w)]
@@ -1184,10 +1194,12 @@ inline void tdvp2_step_pauli_mps(
                     x_r.topRows(dl).noalias() = cd(0.0, -1.0) * (lm_r * m_mat.bottomRows(dl));
                     x_r.bottomRows(dl).noalias() = cd(0.0, +1.0) * (lm_r * m_mat.topRows(dl));
                 }
+                // Two-pass orthogonal projection onto (I - u0 * u0^H)
                 x_r.noalias() -= u0 * (u0.adjoint() * x_r);
-                const double xn2 = x_r.squaredNorm();
-                if (xn2 > 1.0e-28) {
-                    g_ext.noalias() += (sw * sw) * (x_r * x_r.adjoint());
+                x_r.noalias() -= u0 * (u0.adjoint() * x_r);
+                const double wxn2 = (w_rel * w_rel) * x_r.squaredNorm();
+                if (wxn2 > 1.0e-22) {
+                    g_ext.noalias() += (w_rel * w_rel) * (x_r * x_r.adjoint());
                     any_cross = true;
                 }
             }
@@ -1196,18 +1208,25 @@ inline void tdvp2_step_pauli_mps(
             Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(g_ext);
             const auto& evals = es.eigenvalues();
             const double ev_max = evals(2 * dl - 1);
-            if (ev_max <= 1.0e-26) return;
-            const int max_add = std::min(chi_dyn - k0, 2 * dl - k0);
+            if (ev_max <= 1.0e-22) return;
+            const double ev_cut = std::max(1.0e-22, 1.0e-22 * ev_max);
+            const int max_add = target_cap - k0;
             std::vector<Eigen::VectorXcd> ext_cols;
             ext_cols.reserve(static_cast<size_t>(max_add));
             for (int i = 2 * dl - 1; i >= 0 && static_cast<int>(ext_cols.size()) < max_add; --i) {
-                if (evals(i) <= 1.0e-20 * ev_max) break;
+                if (evals(i) <= ev_cut) break;
                 Eigen::VectorXcd col = es.eigenvectors().col(i);
+                // Two-pass Gram-Schmidt against `u0` and accepted `ext_cols`
                 col.noalias() -= u0 * (u0.adjoint() * col);
                 for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
-                const double cn = col.norm();
-                if (cn > 1.0e-8) {
-                    ext_cols.push_back(col / cn);
+                const double cn1 = col.norm();
+                if (cn1 <= 1.0e-6) continue;
+                col /= cn1;
+                col.noalias() -= u0 * (u0.adjoint() * col);
+                for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
+                const double cn2 = col.norm();
+                if (cn2 > 0.5) {
+                    ext_cols.push_back(col / cn2);
                 }
             }
             if (ext_cols.empty()) return;
@@ -1217,15 +1236,17 @@ inline void tdvp2_step_pauli_mps(
             for (size_t j = 0; j < ext_cols.size(); ++j) {
                 u_full.col(k0 + static_cast<int>(j)) = ext_cols[j];
             }
-            Eigen::MatrixXcd c_mat = u_full.adjoint() * m_mat;
-            const double cnrm = c_mat.norm();
-            if (cnrm > 1.0e-30) c_mat /= cnrm;
+            Eigen::MatrixXcd b0_new = Eigen::MatrixXcd::Zero(k_new, dr);
+            Eigen::MatrixXcd b1_new = Eigen::MatrixXcd::Zero(k_new, dr);
+            b0_new.topRows(k0) = bk1[0];
+            b1_new.topRows(k0) = bk1[1];
             ak[0] = u_full.topRows(dl);
             ak[1] = u_full.bottomRows(dl);
-            bk1[0] = c_mat.leftCols(dr);
-            bk1[1] = c_mat.rightCols(dr);
+            bk1[0] = std::move(b0_new);
+            bk1[1] = std::move(b1_new);
         } else {
-            if (k0 >= 2 * dr) return;
+            const int target_cap = std::min(max_cut_rank, 2 * dr);
+            if (k0 >= target_cap) return;
             Eigen::MatrixXcd v0(2 * dr, k0);
             v0.topRows(dr) = bk1[0].adjoint();
             v0.bottomRows(dr) = bk1[1].adjoint();
@@ -1237,7 +1258,8 @@ inline void tdvp2_step_pauli_mps(
             bool any_cross = false;
             for (int r = 0; r < m_terms; ++r) {
                 const double sw = h_eff.signed_weight(r);
-                if (sw == 0.0) continue;
+                const double w_rel = sw / sw_max;
+                if (std::abs(w_rel) <= 1.0e-15) continue;
                 bool has_left = false;
                 for (int w = 0; w < BitPackedPauliSumCpp::kWords; ++w) {
                     const uint64_t supp = h_eff.x_words[static_cast<size_t>(r)][static_cast<size_t>(w)]
@@ -1263,10 +1285,12 @@ inline void tdvp2_step_pauli_mps(
                     x_r.leftCols(dr).noalias() = cd(0.0, -1.0) * (m_mat.rightCols(dr) * rm_r);
                     x_r.rightCols(dr).noalias() = cd(0.0, +1.0) * (m_mat.leftCols(dr) * rm_r);
                 }
+                // Two-pass orthogonal projection onto (I - v0 * v0^H)
                 x_r.noalias() -= (x_r * v0) * v0.adjoint();
-                const double xn2 = x_r.squaredNorm();
-                if (xn2 > 1.0e-28) {
-                    g_ext.noalias() += (sw * sw) * (x_r.adjoint() * x_r);
+                x_r.noalias() -= (x_r * v0) * v0.adjoint();
+                const double wxn2 = (w_rel * w_rel) * x_r.squaredNorm();
+                if (wxn2 > 1.0e-22) {
+                    g_ext.noalias() += (w_rel * w_rel) * (x_r.adjoint() * x_r);
                     any_cross = true;
                 }
             }
@@ -1275,18 +1299,25 @@ inline void tdvp2_step_pauli_mps(
             Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> es(g_ext);
             const auto& evals = es.eigenvalues();
             const double ev_max = evals(2 * dr - 1);
-            if (ev_max <= 1.0e-26) return;
-            const int max_add = std::min(chi_dyn - k0, 2 * dr - k0);
+            if (ev_max <= 1.0e-22) return;
+            const double ev_cut = std::max(1.0e-22, 1.0e-22 * ev_max);
+            const int max_add = target_cap - k0;
             std::vector<Eigen::VectorXcd> ext_cols;
             ext_cols.reserve(static_cast<size_t>(max_add));
             for (int i = 2 * dr - 1; i >= 0 && static_cast<int>(ext_cols.size()) < max_add; --i) {
-                if (evals(i) <= 1.0e-20 * ev_max) break;
+                if (evals(i) <= ev_cut) break;
                 Eigen::VectorXcd col = es.eigenvectors().col(i);
+                // Two-pass Gram-Schmidt against `v0` and accepted `ext_cols`
                 col.noalias() -= v0 * (v0.adjoint() * col);
                 for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
-                const double cn = col.norm();
-                if (cn > 1.0e-8) {
-                    ext_cols.push_back(col / cn);
+                const double cn1 = col.norm();
+                if (cn1 <= 1.0e-6) continue;
+                col /= cn1;
+                col.noalias() -= v0 * (v0.adjoint() * col);
+                for (const auto& prev : ext_cols) col.noalias() -= prev * prev.dot(col);
+                const double cn2 = col.norm();
+                if (cn2 > 0.5) {
+                    ext_cols.push_back(col / cn2);
                 }
             }
             if (ext_cols.empty()) return;
@@ -1296,11 +1327,12 @@ inline void tdvp2_step_pauli_mps(
             for (size_t j = 0; j < ext_cols.size(); ++j) {
                 v_full.col(k0 + static_cast<int>(j)) = ext_cols[j];
             }
-            Eigen::MatrixXcd a_mat = m_mat * v_full;
-            const double anrm = a_mat.norm();
-            if (anrm > 1.0e-30) a_mat /= anrm;
-            ak[0] = a_mat.topRows(dl);
-            ak[1] = a_mat.bottomRows(dl);
+            Eigen::MatrixXcd a0_new = Eigen::MatrixXcd::Zero(dl, k_new);
+            Eigen::MatrixXcd a1_new = Eigen::MatrixXcd::Zero(dl, k_new);
+            a0_new.leftCols(k0) = ak[0];
+            a1_new.leftCols(k0) = ak[1];
+            ak[0] = std::move(a0_new);
+            ak[1] = std::move(a1_new);
             bk1[0] = v_full.topRows(dr).adjoint();
             bk1[1] = v_full.bottomRows(dr).adjoint();
         }

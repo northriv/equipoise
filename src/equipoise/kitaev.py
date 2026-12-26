@@ -1469,6 +1469,72 @@ class KitaevHoneycombModel:
             "parity_projected": True,
         }
 
+    @staticmethod
+    def _projected_sector_moments_asc(
+        eps_asc: np.ndarray,
+        s_par: float,
+        beta: float,
+    ) -> Tuple[float, float, float, float]:
+        """
+        Exact overflow/cancellation-free physical fermion-parity-projected sector moments
+        `(log_Z_phys, <H>_u, Var_u(H), S_fermion_u)` for ascending non-negative Bogoliubov
+        mode energies `0 <= eps_asc[0] <= ... <= eps_asc[N-1]` and required parity `s_par`.
+        """
+        n_m = int(eps_asc.size)
+        if n_m == 0:
+            return 0.0, 0.0, 0.0, 0.0
+        ep0 = max(0.0, float(eps_asc[0]))
+        w0 = 2.0 * ep0
+        e_bcs = -float(np.sum(eps_asc))
+
+        e0, e1, e2 = 1.0, 0.0, 0.0
+        o0, o1, o2 = 1.0, 0.0, 0.0
+        log_scale = 0.0
+        scale_down = 2.0 ** -256
+        log_up = 256.0 * math.log(2.0)
+
+        for m in range(1, n_m):
+            ep_m = max(ep0, float(eps_asc[m]))
+            wm = 2.0 * ep_m
+            sig = wm + w0
+            dlt = max(0.0, wm - w0)
+            b_sig = beta * sig
+            b_dlt = beta * dlt
+            zm = 0.0 if b_sig > 709.0 else math.exp(-b_sig)
+            ym = 0.0 if b_dlt > 709.0 else math.exp(-b_dlt)
+
+            ne0 = e0 + zm * o0
+            ne1 = e1 + zm * (o1 + sig * o0)
+            ne2 = e2 + zm * (o2 + 2.0 * sig * o1 + sig * sig * o0)
+
+            no0 = o0 + ym * e0
+            no1 = o1 + ym * (e1 + dlt * e0)
+            no2 = o2 + ym * (e2 + 2.0 * dlt * e1 + dlt * dlt * e0)
+
+            if ne0 > 1.0e100 or no0 > 1.0e100:
+                ne0 *= scale_down
+                ne1 *= scale_down
+                ne2 *= scale_down
+                no0 *= scale_down
+                no1 *= scale_down
+                no2 *= scale_down
+                log_scale += log_up
+            e0, e1, e2 = ne0, ne1, ne2
+            o0, o1, o2 = no0, no1, no2
+
+        if s_par < -0.5:
+            log_z = -beta * (e_bcs + w0) + log_scale + math.log(max(o0, 1.0e-300))
+            dh_mean = o1 / o0
+            e_mean = (e_bcs + w0) + dh_mean
+            var_h = max(0.0, (o2 / o0) - dh_mean * dh_mean)
+        else:
+            log_z = -beta * e_bcs + log_scale + math.log(max(e0, 1.0e-300))
+            dh_mean = e1 / e0
+            e_mean = e_bcs + dh_mean
+            var_h = max(0.0, (e2 / e0) - dh_mean * dh_mean)
+        sf = max(0.0, log_z + beta * e_mean)
+        return log_z, e_mean, var_h, sf
+
     def thermodynamics_exact_sectors(
         self,
         temperatures: Sequence[float] | np.ndarray,
@@ -1478,14 +1544,12 @@ class KitaevHoneycombModel:
         """
         Exact finite-temperature thermodynamics by summing over all `2^{N_cell + 1}` gauge-inequivalent
         `Z_2` co-tree flux+homology sectors (`l1 * l2 <= 10`, up to `P = 20` spins).
-        When `parity_projection=True` (requires `kappa == 0`), applies the exact physical fermion-parity
-        projection `D_j = +1`, matching full `2^P` spin-space exact diagonalization to machine precision.
+        When `parity_projection=True`, applies the exact physical fermion-parity projection `D_j = +1`,
+        matching full `2^P` spin-space exact diagonalization to machine precision.
         """
         n_cell = self.l1 * self.l2
         if n_cell > 10:
             raise ValueError("Exact 2^{N_cell + 1} sector enumeration requires l1 * l2 <= 10")
-        if parity_projection and self.kappa != 0.0:
-            raise ValueError("Exact bipartite det(M) parity_projection=True requires kappa == 0.0")
 
         t_arr = np.asarray(temperatures, dtype=np.float64)
         if t_arr.ndim != 1 or np.any(t_arr <= 0.0):
@@ -1496,7 +1560,6 @@ class KitaevHoneycombModel:
         all_eps = np.zeros((n_sec, n_cell), dtype=np.float64)
         s_signs = np.zeros(n_sec, dtype=np.float64)
         flux_means = np.zeros(n_sec, dtype=np.float64)
-        s0 = self._parity_projection_base_sign() if parity_projection else 0.0
 
         for mask in range(n_sec):
             u = np.ones(len(self.bonds), dtype=np.float64)
@@ -1507,14 +1570,15 @@ class KitaevHoneycombModel:
             k_mat = self.majorana_matrix(u)
             if self.kappa == 0.0:
                 m_blk = k_mat[0::2, 1::2]
-                eps = np.linalg.svd(m_blk, compute_uv=False)
+                eps = np.sort(np.linalg.svd(m_blk, compute_uv=False))
                 all_eps[mask] = eps
-                if parity_projection:
-                    det_m = float(np.linalg.det(m_blk))
-                    if abs(det_m) > 1e-12 and float(np.min(eps)) > 1e-12:
-                        s_signs[mask] = s0 * float(np.prod(u)) * (1.0 if det_m > 0.0 else -1.0)
+                if parity_projection and float(eps[0]) > 1e-12:
+                    s_signs[mask] = self._sector_parity_sign(u, m_blk)
             else:
-                all_eps[mask] = np.linalg.eigvalsh(1j * k_mat)[n_cell:]
+                eps = np.sort(np.maximum(0.0, np.linalg.eigvalsh(1j * k_mat)[n_cell:]))
+                all_eps[mask] = eps
+                if parity_projection and float(eps[0]) > 1e-12:
+                    s_signs[mask] = self._sector_parity_sign(u)
 
         e_per_spin = np.zeros(len(t_arr), dtype=np.float64)
         cv_per_spin = np.zeros(len(t_arr), dtype=np.float64)
@@ -1523,35 +1587,32 @@ class KitaevHoneycombModel:
 
         for idx_t, temp in enumerate(t_arr):
             beta = 1.0 / float(temp)
-            be = beta * all_eps
-            log_zc = np.sum(be + np.log1p(np.exp(-2.0 * be)), axis=1)
-            shift = float(np.max(log_zc))
-            zc = np.exp(log_zc - shift)
-            th = np.tanh(be)
-            e1_c = -np.sum(all_eps * th, axis=1)
-            c_diag_c = np.sum((all_eps / np.cosh(np.clip(be, 0.0, 300.0))) ** 2, axis=1)
-            e2_c = e1_c**2 + c_diag_c
-
             if parity_projection:
-                nz = np.abs(s_signs) > 0.5
-                zs = np.zeros(n_sec, dtype=np.float64)
-                e1_s = np.zeros(n_sec, dtype=np.float64)
-                e2_s = np.zeros(n_sec, dtype=np.float64)
-                if np.any(nz):
-                    be_nz = be[nz]
-                    log_zs = np.sum(be_nz + np.log(-np.expm1(-2.0 * be_nz)), axis=1)
-                    zs[nz] = np.exp(log_zs - shift)
-                    coth = 1.0 / np.tanh(be_nz)
-                    e1_s[nz] = -np.sum(all_eps[nz] * coth, axis=1)
-                    csch_sq = 1.0 / (np.sinh(np.clip(be_nz, 1e-15, 300.0)) ** 2)
-                    e2_s[nz] = e1_s[nz] ** 2 - np.sum((all_eps[nz] ** 2) * csch_sq, axis=1)
-
-                w_sec = 0.5 * (zc + s_signs * zs)
-                w_e1 = 0.5 * (zc * e1_c + s_signs * zs * e1_s)
-                w_e2 = 0.5 * (zc * e2_c + s_signs * zs * e2_s)
+                lz_arr = np.zeros(n_sec, dtype=np.float64)
+                e1_arr = np.zeros(n_sec, dtype=np.float64)
+                e2_arr = np.zeros(n_sec, dtype=np.float64)
+                for mask in range(n_sec):
+                    lz_m, em_m, vh_m, _ = self._projected_sector_moments_asc(
+                        all_eps[mask], float(s_signs[mask]), beta
+                    )
+                    lz_arr[mask] = lz_m
+                    e1_arr[mask] = em_m
+                    e2_arr[mask] = em_m * em_m + vh_m
+                shift = float(np.max(lz_arr))
+                w_sec = np.exp(lz_arr - shift)
+                w_e1 = w_sec * e1_arr
+                w_e2 = w_sec * e2_arr
                 z_sum = float(np.sum(w_sec))
                 log_z_phys = shift + math.log(z_sum)
             else:
+                be = beta * all_eps
+                log_zc = np.sum(be + np.log1p(np.exp(-2.0 * be)), axis=1)
+                shift = float(np.max(log_zc))
+                zc = np.exp(log_zc - shift)
+                th = np.tanh(be)
+                e1_c = -np.sum(all_eps * th, axis=1)
+                c_diag_c = np.sum((all_eps / np.cosh(np.clip(be, 0.0, 300.0))) ** 2, axis=1)
+                e2_c = e1_c**2 + c_diag_c
                 # Divide redundant 2^{N_cell + 1} / 2^{N_cell} topological factor so S(inf)/P == ln(2)
                 w_sec = 0.5 * zc
                 w_e1 = 0.5 * zc * e1_c
@@ -1562,7 +1623,7 @@ class KitaevHoneycombModel:
             e_mean = float(np.sum(w_e1)) / z_sum
             e2_mean = float(np.sum(w_e2)) / z_sum
             e_per_spin[idx_t] = e_mean / self.P
-            cv_per_spin[idx_t] = (beta * beta * (e2_mean - e_mean * e_mean)) / self.P
+            cv_per_spin[idx_t] = (beta * beta * max(0.0, e2_mean - e_mean * e_mean)) / self.P
             s_per_spin[idx_t] = (log_z_phys + beta * e_mean) / self.P
             w_avg[idx_t] = float(np.sum(w_sec * flux_means)) / z_sum
 
@@ -1612,27 +1673,94 @@ class KitaevHoneycombModel:
         n_cell = self.P // 2
         cotree = self.co_tree_bond_indices()
         n_co = len(cotree)
+        cotree_set = {int(b) for b in cotree}
+        tree_adj: List[List[Tuple[int, int]]] = [[] for _ in range(self.P)]
+        for b_id, (a, b, _, _) in enumerate(self.bonds):
+            if b_id not in cotree_set:
+                tree_adj[a].append((b, b_id))
+                tree_adj[b].append((a, b_id))
 
-        def spectrum_pos(u_vec: np.ndarray) -> np.ndarray:
+        def gauge_fix_to_tree(u_raw: np.ndarray) -> np.ndarray:
+            tau = np.zeros(self.P, dtype=np.float64)
+            for q in range(self.P):
+                if tau[q] != 0.0:
+                    continue
+                tau[q] = 1.0
+                stk = [q]
+                while stk:
+                    cur = stk.pop()
+                    for nb, e_id in tree_adj[cur]:
+                        if tau[nb] == 0.0:
+                            tau[nb] = tau[cur] * (1.0 if u_raw[e_id] > 0.0 else -1.0)
+                            stk.append(nb)
+            out_u = u_raw.copy()
+            for b_id, (a, b, _, _) in enumerate(self.bonds):
+                out_u[b_id] = u_raw[b_id] * tau[a] * tau[b]
+            return out_u
+
+        s0_par = self._parity_projection_base_sign()
+
+        def spectrum_and_parity(u_vec: np.ndarray) -> Tuple[np.ndarray, float]:
             k_mat = self.majorana_matrix(u_vec)
             if self.kappa == 0.0:
-                return np.linalg.svd(k_mat[0::2, 1::2], compute_uv=False)
+                m_blk = k_mat[0::2, 1::2]
+                eps = np.sort(np.linalg.svd(m_blk, compute_uv=False))
+                if float(eps[0]) <= 1e-12:
+                    return eps, 0.0
+                sign_det, logabs = np.linalg.slogdet(m_blk)
+                if sign_det == 0.0 or not np.isfinite(logabs):
+                    return eps, 0.0
+                return eps, s0_par * float(np.prod(u_vec)) * float(sign_det)
             ev2 = np.linalg.eigvalsh(k_mat.T @ k_mat)
-            return np.sqrt(np.maximum(ev2[0::2], 0.0))
+            eps = np.sort(np.sqrt(np.maximum(ev2[0::2], 0.0)))
+            if float(eps[0]) <= 1e-12:
+                return eps, 0.0
+            sign_pf = self._pfaffian_sign(k_mat)
+            if sign_pf == 0.0:
+                return eps, 0.0
+            return eps, s0_par * float(np.prod(u_vec)) * float(sign_pf)
 
-        def log_zf(eps: np.ndarray, beta: float) -> float:
-            be = beta * eps
-            return float(np.sum(be + np.log1p(np.exp(-2.0 * be))))
+        def log_zf(eps: np.ndarray, s_par: float, beta: float) -> float:
+            lz, _, _, _ = self._projected_sector_moments_asc(eps, s_par, beta)
+            return lz
 
-        # Initialize low-half replicas in uniform flux and upper-half with increasing random flips
-        u_reps = np.ones((n_t, len(self.bonds)), dtype=np.float64)
+        # Precompute the 4 gauge-fixed flux-free boundary twists and non-trivial homology multipliers
+        u_twists: List[np.ndarray] = []
+        best_e0 = math.inf
+        u_gs = np.ones(len(self.bonds), dtype=np.float64)
+        for wx in (1, -1):
+            for wy in (1, -1):
+                ug = gauge_fix_to_tree(self.uniform_flux_bonds(twist=(wx, wy)))
+                u_twists.append(ug)
+                eg = self.projected_sector_ground_energy(ug)
+                if eg < best_e0:
+                    best_e0 = eg
+                    u_gs = ug.copy()
+        hom_mults = [ut for ut in u_twists[1:]]
+        if n_co <= 8:
+            for mask in range(1 << n_co):
+                u_enum = np.ones(len(self.bonds), dtype=np.float64)
+                for ci in range(n_co):
+                    if (mask >> ci) & 1:
+                        u_enum[int(cotree[ci])] = -1.0
+                eg = self.projected_sector_ground_energy(u_enum)
+                if eg < best_e0 - 1.0e-13:
+                    best_e0 = eg
+                    u_gs = u_enum.copy()
+
+        # Initialize low-T replicas in parity-projected ground twist and warmer replicas with increasing random flips
+        u_reps = np.broadcast_to(u_gs[None, :], (n_t, len(self.bonds))).copy()
         for k in range(n_t):
             flip_prob = 0.5 * (k / max(n_t - 1, 1)) ** 2
             if flip_prob > 0.0:
+                if hom_mults and rng.random() < 0.75:
+                    u_reps[k] *= hom_mults[int(rng.integers(0, len(hom_mults)))]
                 flips = rng.random(n_co) < flip_prob
                 u_reps[k, cotree[flips]] *= -1.0
-        eps_reps = [spectrum_pos(u_reps[k]) for k in range(n_t)]
-        lzf_reps = [log_zf(eps_reps[k], float(betas[k])) for k in range(n_t)]
+        sp_init = [spectrum_and_parity(u_reps[k]) for k in range(n_t)]
+        eps_reps = [ep for ep, _ in sp_init]
+        spar_reps = [sp for _, sp in sp_init]
+        lzf_reps = [log_zf(eps_reps[k], spar_reps[k], float(betas[k])) for k in range(n_t)]
 
         sum_e = np.zeros(n_t, dtype=np.float64)
         sum_e2 = np.zeros(n_t, dtype=np.float64)
@@ -1658,41 +1786,69 @@ class KitaevHoneycombModel:
                 for c_i in perm_co:
                     b_idx = int(cotree[c_i])
                     u_reps[k, b_idx] *= -1.0
-                    eps_new = spectrum_pos(u_reps[k])
-                    lzf_new = log_zf(eps_new, beta_k)
+                    eps_new, spar_new = spectrum_and_parity(u_reps[k])
+                    lzf_new = log_zf(eps_new, spar_new, beta_k)
                     d_log = lzf_new - lzf_reps[k]
                     flip_trials[k] += 1
                     if d_log >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_log:
                         eps_reps[k] = eps_new
+                        spar_reps[k] = spar_new
                         lzf_reps[k] = lzf_new
                         flip_accepts[k] += 1
                     else:
                         u_reps[k, b_idx] *= -1.0
 
+                if hom_mults:
+                    hm = hom_mults[int(rng.integers(0, len(hom_mults)))]
+                    u_cand = u_reps[k] * hm
+                    eps_hm, spar_hm = spectrum_and_parity(u_cand)
+                    lzf_hm = log_zf(eps_hm, spar_hm, beta_k)
+                    d_hm = lzf_hm - lzf_reps[k]
+                    if d_hm >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_hm:
+                        u_reps[k] = u_cand
+                        eps_reps[k] = eps_hm
+                        spar_reps[k] = spar_hm
+                        lzf_reps[k] = lzf_hm
+
+                if n_co >= 2:
+                    ci1 = int(rng.integers(0, n_co))
+                    ci2_raw = int(rng.integers(0, n_co - 1))
+                    ci2 = ci2_raw + 1 if ci2_raw >= ci1 else ci2_raw
+                    b1, b2 = int(cotree[ci1]), int(cotree[ci2])
+                    u_cand = u_reps[k].copy()
+                    u_cand[b1] *= -1.0
+                    u_cand[b2] *= -1.0
+                    eps_pr, spar_pr = spectrum_and_parity(u_cand)
+                    lzf_pr = log_zf(eps_pr, spar_pr, beta_k)
+                    d_pr = lzf_pr - lzf_reps[k]
+                    if d_pr >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_pr:
+                        u_reps[k] = u_cand
+                        eps_reps[k] = eps_pr
+                        spar_reps[k] = spar_pr
+                        lzf_reps[k] = lzf_pr
+
             if swap_interval > 0 and ((sw + 1) % int(swap_interval) == 0):
                 parity = (sw // int(swap_interval)) & 1
                 for k in range(parity, n_t - 1, 2):
                     ba, bb = float(betas[k]), float(betas[k + 1])
-                    lzf_ab = log_zf(eps_reps[k + 1], ba)
-                    lzf_ba = log_zf(eps_reps[k], bb)
+                    lzf_ab = log_zf(eps_reps[k + 1], spar_reps[k + 1], ba)
+                    lzf_ba = log_zf(eps_reps[k], spar_reps[k], bb)
                     d_swap = (lzf_ab + lzf_ba) - (lzf_reps[k] + lzf_reps[k + 1])
                     swap_trials[k] += 1
                     if d_swap >= 0.0 or math.log(max(float(rng.random()), 1e-300)) < d_swap:
                         swap_accepts[k] += 1
                         u_reps[[k, k + 1]] = u_reps[[k + 1, k]]
                         eps_reps[k], eps_reps[k + 1] = eps_reps[k + 1], eps_reps[k]
+                        spar_reps[k], spar_reps[k + 1] = spar_reps[k + 1], spar_reps[k]
                         lzf_reps[k], lzf_reps[k + 1] = lzf_ab, lzf_ba
 
             if sw >= int(n_therm):
                 for k in range(n_t):
                     beta_k = float(betas[k])
-                    eps = eps_reps[k]
-                    be = beta_k * eps
-                    th = np.tanh(be)
-                    ef = -float(np.sum(eps * th))
-                    ch = np.cosh(np.clip(be, 0.0, 300.0))
-                    cdiag = beta_k * beta_k * float(np.sum((eps / ch) ** 2))
-                    sf = float(np.sum(be + np.log1p(np.exp(-2.0 * be)) - be * th))
+                    _, ef, var_h, sf = self._projected_sector_moments_asc(
+                        eps_reps[k], spar_reps[k], beta_k
+                    )
+                    cdiag = beta_k * beta_k * var_h
                     sum_e[k] += ef
                     sum_e2[k] += ef * ef
                     sum_cdiag[k] += cdiag

@@ -1085,6 +1085,10 @@ class CliffordAugmentedMPS:
         explores the full active bond space without getting trapped in rank-1 subspaces.
         """
         flux_set = set(self.flux_qubits)
+        strict_lieb_seed = (
+            bool(getattr(self.model, "allow_lieb_warmup", True))
+            and (int(getattr(self.model, "l1", 1)) >= 3 or int(getattr(self.model, "l2", 1)) >= 3)
+        )
         chi0 = min(self.chi_max, 4)
         dims = [1]
         for k in range(1, self.P):
@@ -1095,8 +1099,8 @@ class CliffordAugmentedMPS:
         raw: List[np.ndarray] = []
         for q in range(self.P):
             dl, dr = dims[q], dims[q + 1]
-            if q in flux_set:
-                # Start strictly inside Lieb's vortex-free W_p = +1 sector (|0> on Z_{q_p});
+            if q in flux_set and strict_lieb_seed:
+                # Start strictly inside Lieb's vortex-free W_p = +1 sector (|0> on Z_{q_p}) on L >= 3 honeycombs;
                 # off-diagonal H_B terms and unpinned sweeps freely dress visons for h != 0.
                 t = np.zeros((dl, 2, dr), dtype=np.complex128)
                 for a in range(min(dl, dr)):
@@ -1615,3 +1619,175 @@ class CliffordAugmentedMPS:
             psi = psi.reshape(1, 1 << (q + 1), self.tensors[q].shape[2])
         phi_vec = psi.reshape(1 << self.P)
         return apply_clifford_gates_statevector(phi_vec, self.P, self.clifford_gates, inverse=False)
+
+
+def refine_excited_gap_with_pauli_probes(
+    model: Any,
+    clifford_gates: Sequence[CliffordGate],
+    tensors0_in: Sequence[np.ndarray],
+    e0: float,
+    *,
+    chi_max: int = 16,
+    n_sweeps: int = 6,
+    lanczos_iter: int = 24,
+    tol: float = 1e-8,
+    cur_best_e1: float = float("inf"),
+    cur_best_ov: float = 1.0,
+) -> Tuple[float, float]:
+    """
+    Probes single-qubit `X_q, Y_q, Z_q` and nearest-neighbor `X_q X_{q+1}` Pauli-flipped excitations
+    of `|Phi_0>` in the fixed Clifford frame `H_eff = C^dag H C` with rank-1 penalty `w_pen |Phi_0><Phi_0|`,
+    entering orthogonal 1-vison flux sectors, global Z_2 parity cat sectors, and magnon sectors that
+    random seeds can miss when `[H_eff, Z_{q*}] = 0`.
+    """
+    p = int(model.P)
+    if p < 2:
+        return cur_best_e1, cur_best_ov
+
+    tensors0 = [np.array(t, dtype=np.complex128, copy=True) for t in tensors0_in]
+    ov00 = np.ones((1, 1), dtype=np.complex128)
+    for q in range(p):
+        t0 = tensors0[q]
+        dl, _, dr = t0.shape
+        ov00 = t0.conj().reshape(dl * 2, dr).T @ (ov00 @ t0.reshape(dl, 2 * dr)).reshape(dl * 2, dr)
+    tensors0[0] /= math.sqrt(max(float(np.real(ov00[0, 0])), 1e-30))
+
+    h_phys_tab = model.hamiltonian_pauli_table()
+    h_eff = h_phys_tab.copy()
+    if clifford_gates:
+        h_eff.conjugate_gates_in_place(clifford_gates, adjoint=True)
+
+    def eval_seed_energy(ts: List[np.ndarray]) -> float:
+        slv_tmp = CliffordAugmentedMPS(
+            model,
+            chi_max=chi_max,
+            mode="mps",
+            use_flux_init=False,
+            init_clifford_gates=clifford_gates,
+            init_tensors=ts,
+        )
+        return float(np.sum(slv_tmp.measure_pauli_table(h_phys_tab)))
+
+    cands: List[Tuple[float, List[np.ndarray]]] = []
+    for q in range(p):
+        tx = [t.copy() for t in tensors0]
+        tx[q] = tx[q][:, [1, 0], :]
+        cands.append((eval_seed_energy(tx), tx))
+
+        ty = [t.copy() for t in tensors0]
+        ty_q = np.empty_like(ty[q])
+        ty_q[:, 0, :] = -1.0j * ty[q][:, 1, :]
+        ty_q[:, 1, :] = 1.0j * ty[q][:, 0, :]
+        ty[q] = ty_q
+        cands.append((eval_seed_energy(ty), ty))
+
+        tz = [t.copy() for t in tensors0]
+        tz[q][:, 1, :] *= -1.0
+        cands.append((eval_seed_energy(tz), tz))
+
+        if q + 1 < p:
+            txx = [t.copy() for t in tensors0]
+            txx[q] = txx[q][:, [1, 0], :]
+            txx[q + 1] = txx[q + 1][:, [1, 0], :]
+            cands.append((eval_seed_energy(txx), txx))
+
+    cands.sort(key=lambda item: item[0])
+    n_probe = min(len(cands), 3 * p if p <= 12 else 8)
+    best_e1 = float(cur_best_e1)
+    best_ov = float(cur_best_ov)
+    w_pen = max(20.0, 2.5 * abs(float(e0)))
+
+    for _, init_ts in cands[:n_probe]:
+        solver1 = CliffordAugmentedMPS(
+            model,
+            chi_max=chi_max,
+            mode="mps",
+            use_flux_init=False,
+            init_clifford_gates=clifford_gates,
+            init_tensors=init_ts,
+        )
+        solver1.h_eff = h_eff.copy()
+        m = solver1.h_eff.num_terms
+        l_envs: List[np.ndarray] = [np.ones((m, 1, 1), dtype=np.complex128)] + [
+            np.empty((0, 0, 0), dtype=np.complex128) for _ in range(p)
+        ]
+        r_envs: List[np.ndarray] = [
+            np.empty((0, 0, 0), dtype=np.complex128) for _ in range(p)
+        ] + [np.ones((m, 1, 1), dtype=np.complex128)]
+        ov_l: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+        ov_r: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(p + 1)]
+
+        def step_ov_l(ol: np.ndarray, q_idx: int) -> np.ndarray:
+            t0, t1 = tensors0[q_idx], solver1.tensors[q_idx]
+            d0l, _, d0r = t0.shape
+            d1l, _, d1r = t1.shape
+            tmp = (ol @ t1.reshape(d1l, 2 * d1r)).reshape(d0l * 2, d1r)
+            return t0.conj().reshape(d0l * 2, d0r).T @ tmp
+
+        def step_ov_r(or_nxt: np.ndarray, q_idx: int) -> np.ndarray:
+            t0, t1 = tensors0[q_idx], solver1.tensors[q_idx]
+            d0l, _, d0r = t0.shape
+            d1l, _, d1r = t1.shape
+            tmp0 = (t0.conj().reshape(d0l * 2, d0r) @ or_nxt).reshape(d0l, 2 * d1r)
+            return tmp0 @ t1.reshape(d1l, 2 * d1r).T
+
+        for q_idx in range(p - 1, 0, -1):
+            r_envs[q_idx] = solver1._contract_right_step(r_envs[q_idx + 1], solver1.tensors[q_idx], q_idx)
+        for q_idx in range(p - 1, -1, -1):
+            ov_r[q_idx] = step_ov_r(ov_r[q_idx + 1], q_idx)
+
+        if float(abs(ov_r[0][0, 0])) > 0.999999:
+            continue
+
+        cur_e1 = float("inf")
+        prev_e1 = float("inf")
+
+        def build_phi0_loc(k_idx: int) -> np.ndarray:
+            th0 = np.tensordot(tensors0[k_idx], tensors0[k_idx + 1], axes=([2], [0]))
+            tmp = np.tensordot(ov_l[k_idx].conj().T, th0, axes=([1], [0]))
+            return np.tensordot(tmp, ov_r[k_idx + 2].conj(), axes=([3], [0]))
+
+        for sw in range(max(1, int(n_sweeps))):
+            for k_idx in range(p - 1):
+                th_init = np.tensordot(solver1.tensors[k_idx], solver1.tensors[k_idx + 1], axes=([2], [0]))
+                phi0_loc = build_phi0_loc(k_idx)
+                th_init = th_init - np.vdot(phi0_loc, th_init) * phi0_loc
+                mv_base = solver1._make_2site_matvec(k_idx, l_envs[k_idx], r_envs[k_idx + 2])
+                cur_e1, th_opt = _lanczos_2site(
+                    lambda x, _mv=mv_base, _p0=phi0_loc: _mv(x) + (w_pen * np.vdot(_p0, x)) * _p0,
+                    th_init,
+                    max_iter=lanczos_iter,
+                )
+                ak, bk1, _ = solver1._split_2site_tensor(th_opt, "right")
+                solver1.tensors[k_idx] = ak
+                solver1.tensors[k_idx + 1] = bk1
+                l_envs[k_idx + 1] = solver1._contract_left_step(l_envs[k_idx], ak, k_idx)
+                ov_l[k_idx + 1] = step_ov_l(ov_l[k_idx], k_idx)
+
+            for k_idx in range(p - 2, -1, -1):
+                th_init = np.tensordot(solver1.tensors[k_idx], solver1.tensors[k_idx + 1], axes=([2], [0]))
+                phi0_loc = build_phi0_loc(k_idx)
+                th_init = th_init - np.vdot(phi0_loc, th_init) * phi0_loc
+                mv_base = solver1._make_2site_matvec(k_idx, l_envs[k_idx], r_envs[k_idx + 2])
+                cur_e1, th_opt = _lanczos_2site(
+                    lambda x, _mv=mv_base, _p0=phi0_loc: _mv(x) + (w_pen * np.vdot(_p0, x)) * _p0,
+                    th_init,
+                    max_iter=lanczos_iter,
+                )
+                ak, bk1, _ = solver1._split_2site_tensor(th_opt, "left")
+                solver1.tensors[k_idx] = ak
+                solver1.tensors[k_idx + 1] = bk1
+                r_envs[k_idx + 1] = solver1._contract_right_step(r_envs[k_idx + 2], bk1, k_idx + 1)
+                ov_r[k_idx + 1] = step_ov_r(ov_r[k_idx + 2], k_idx + 1)
+
+            if sw >= 2 and abs(cur_e1 - prev_e1) < tol:
+                break
+            prev_e1 = cur_e1
+
+        ov_final = float(abs(step_ov_r(ov_r[1], 0)[0, 0]))
+        e1_pure = float(np.sum(solver1.measure_pauli_table(h_phys_tab)))
+        if ov_final < 0.05 and (best_ov >= 0.05 or e1_pure < best_e1):
+            best_e1 = e1_pure
+            best_ov = ov_final
+
+    return best_e1, best_ov

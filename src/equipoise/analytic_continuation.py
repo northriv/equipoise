@@ -1862,39 +1862,89 @@ def flex_real_frequency_arpes(
     raw_arpes_min = 0.0
     raw_opt_min = 0.0
 
+    # Two-pass symmetry-orbit-averaged 1D continuation:
+    # Group 1D Matsubara series that agree within 1e-11 relative (e.g. C4/D4h/inversion FFT partners)
+    # and continue their exact orbit average once so point-group symmetries are preserved to machine
+    # precision even under adaptive Padé depth selection.
+    orbit_refs: List[Tuple[np.ndarray, float]] = []
+    orbit_members: List[List[np.ndarray]] = []
+
+    def _register_series(s_vec: np.ndarray) -> int:
+        s_arr = np.asarray(s_vec, dtype=np.complex128)
+        for oid, (ref_s, ref_tol) in enumerate(orbit_refs):
+            if float(np.max(np.abs(s_arr - ref_s))) <= ref_tol:
+                orbit_members[oid].append(s_arr)
+                return oid
+        oid = len(orbit_refs)
+        scale = max(1.0, float(np.max(np.abs(s_arr))))
+        orbit_refs.append((s_arr, 1.0e-11 * scale))
+        orbit_members.append([s_arr])
+        return oid
+
+    k_records: List[Dict[str, Any]] = []
     for ik, pt in enumerate(idx_list):
         hk_eff = np.asarray(st.h_k[pt], dtype=np.complex128) + hf_add
         _eb, u_band = np.linalg.eigh(0.5 * (hk_eff + hk_eff.conj().T))
-        sig_iw_k = np.asarray(flex_result.sigma[(slice(n_pos0, None),) + pt], dtype=np.complex128)  # (N, M, M)
-
+        rec: Dict[str, Any] = {"hk_eff": hk_eff, "u_band": u_band}
         if tgt == "self_energy":
-            # Transform `Sigma(k, i*w_n)` to the `H_0(k) + Sigma_HF` band basis and continue diagonal band self-energies;
-            # off-diagonal band mixing is rotated via Hermitian polarization combinations `(a +- b)/sqrt(2)`, `(a +- i b)/sqrt(2)`
-            # only when non-negligible (`> 1e-4 meV`), preserving matrix Herglotz causality!
+            sig_iw_k = np.asarray(flex_result.sigma[(slice(n_pos0, None),) + pt], dtype=np.complex128)  # (N, M, M)
             sig_band_iw = np.einsum("am,nab,bp->nmp", np.conj(u_band), sig_iw_k, u_band)
-            sig_band_ret = np.zeros((n_w, m, m), dtype=np.complex128)
-            for b_i in range(m):
-                sig_band_ret[:, b_i, b_i] = _continue_scalar_self_energy(
-                    wn_pos, sig_band_iw[:, b_i, b_i], w_real, method=method, eta_meV=eta
-                )
+            diag_oids = [_register_series(sig_band_iw[:, b_i, b_i]) for b_i in range(m)]
+            off_oids: List[Tuple[int, int, int, int, int, int]] = []
             for b_i in range(m):
                 for b_j in range(b_i + 1, m):
                     off_norm = float(np.max(np.abs(sig_band_iw[:, b_i, b_j])))
                     if off_norm <= 1.0e-4:
                         continue
-                    # Polarization decomposition into 4 diagonal Herglotz states `|+-x> = (|i> +- |j>)/sqrt(2)`, `|+-y> = (|i> +- i|j>)/sqrt(2)`
                     s_ii = sig_band_iw[:, b_i, b_i]
                     s_jj = sig_band_iw[:, b_j, b_j]
                     s_ij = sig_band_iw[:, b_i, b_j]
                     s_ji = sig_band_iw[:, b_j, b_i]
-                    p_xp = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj + s_ij + s_ji), w_real, method=method, eta_meV=eta)
-                    p_xm = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj - s_ij - s_ji), w_real, method=method, eta_meV=eta)
-                    p_yp = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj - 1j * s_ij + 1j * s_ji), w_real, method=method, eta_meV=eta)
-                    p_ym = _continue_scalar_self_energy(wn_pos, 0.5 * (s_ii + s_jj + 1j * s_ij - 1j * s_ji), w_real, method=method, eta_meV=eta)
-                    half_sym = 0.5 * (p_xp - p_xm)  # = (Sigma^R_{ij} + Sigma^R_{ji}) / 2
-                    half_anti = -0.5j * (p_ym - p_yp)  # = (Sigma^R_{ij} - Sigma^R_{ji}) / 2
-                    sig_band_ret[:, b_i, b_j] = half_sym + half_anti
-                    sig_band_ret[:, b_j, b_i] = half_sym - half_anti
+                    off_oids.append((
+                        b_i,
+                        b_j,
+                        _register_series(0.5 * (s_ii + s_jj + s_ij + s_ji)),
+                        _register_series(0.5 * (s_ii + s_jj - s_ij - s_ji)),
+                        _register_series(0.5 * (s_ii + s_jj - 1j * s_ij + 1j * s_ji)),
+                        _register_series(0.5 * (s_ii + s_jj + 1j * s_ij - 1j * s_ji)),
+                    ))
+            rec["sig_iw_k"] = sig_iw_k
+            rec["diag_oids"] = diag_oids
+            rec["off_oids"] = off_oids
+        else:
+            g_iw_k = np.asarray(flex_result.green[(slice(n_pos0, None),) + pt], dtype=np.complex128)
+            g_band_iw = np.einsum("am,nab,bp->nmp", np.conj(u_band), g_iw_k, u_band)
+            rec["diag_oids"] = [_register_series(g_band_iw[:, b_i, b_i]) for b_i in range(m)]
+        k_records.append(rec)
+
+    orbit_ret: List[np.ndarray] = []
+    for members in orbit_members:
+        s_mean = members[0] if len(members) == 1 else np.mean(np.stack(members, axis=0), axis=0)
+        if tgt == "self_energy":
+            orbit_ret.append(_continue_scalar_self_energy(wn_pos, s_mean, w_real, method=method, eta_meV=eta))
+        else:
+            rc = continue_matsubara(
+                wn_pos, s_mean, w_real, method=method, statistics="fermionic", eta_meV=eta, norm_m0=1.0
+            )
+            orbit_ret.append(rc.retarded_function)
+
+    for ik, rec in enumerate(k_records):
+        hk_eff = rec["hk_eff"]
+        u_band = rec["u_band"]
+        if tgt == "self_energy":
+            sig_iw_k = rec["sig_iw_k"]
+            sig_band_ret = np.zeros((n_w, m, m), dtype=np.complex128)
+            for b_i, oid in enumerate(rec["diag_oids"]):
+                sig_band_ret[:, b_i, b_i] = orbit_ret[oid]
+            for b_i, b_j, o_xp, o_xm, o_yp, o_ym in rec["off_oids"]:
+                p_xp = orbit_ret[o_xp]
+                p_xm = orbit_ret[o_xm]
+                p_yp = orbit_ret[o_yp]
+                p_ym = orbit_ret[o_ym]
+                half_sym = 0.5 * (p_xp - p_xm)  # = (Sigma^R_{ij} + Sigma^R_{ji}) / 2
+                half_anti = -0.5j * (p_ym - p_yp)  # = (Sigma^R_{ij} - Sigma^R_{ji}) / 2
+                sig_band_ret[:, b_i, b_j] = half_sym + half_anti
+                sig_band_ret[:, b_j, b_i] = half_sym - half_anti
 
             # Enforce causal anti-Hermitian part `(Sigma^R - Sigma^{R,dag}) / (2i) <= 0` at every `omega`
             ah = (-1.0 / (2.0j)) * (sig_band_ret - np.conj(np.swapaxes(sig_band_ret, -1, -2)))  # should be >= 0!
@@ -1914,14 +1964,9 @@ def flex_real_frequency_arpes(
             inv_g = z_vec - hk_eff[None, :, :] - sig_orb_ret
             gk_ret = np.linalg.inv(inv_g)
         else:
-            g_iw_k = np.asarray(flex_result.green[(slice(n_pos0, None),) + pt], dtype=np.complex128)
-            g_band_iw = np.einsum("am,nab,bp->nmp", np.conj(u_band), g_iw_k, u_band)
             g_band_ret = np.zeros((n_w, m, m), dtype=np.complex128)
-            for b_i in range(m):
-                rc = continue_matsubara(
-                    wn_pos, g_band_iw[:, b_i, b_i], w_real, method=method, statistics="fermionic", eta_meV=eta, norm_m0=1.0
-                )
-                g_band_ret[:, b_i, b_i] = rc.retarded_function
+            for b_i, oid in enumerate(rec["diag_oids"]):
+                g_band_ret[:, b_i, b_i] = orbit_ret[oid]
             gk_ret = np.einsum("am,wmp,bp->wab", u_band, g_band_ret, np.conj(u_band))
 
         g_ret_out[ik] = gk_ret

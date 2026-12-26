@@ -281,7 +281,7 @@ public:
                 double g = e_sz1 - sol0.energy;
                 if (obs.has_intra_gap) g = std::min(g, obs.intra_sector_gap);
                 obs.has_gap = true;
-                obs.haldane_gap = std::max(0.0, g);
+                obs.haldane_gap = g;
             } else {
                 obs.has_edge_splitting = true;
                 obs.edge_triplet_splitting = std::abs(e_sz1 - sol0.energy);
@@ -300,7 +300,7 @@ public:
                     BipartiteSectorSolution sol2 =
                         solve_bipartite_sector_lanczos_(std::optional<int>(2), false, max_iter, tol, seed + 203ULL);
                     obs.has_gap = true;
-                    obs.haldane_gap = std::max(0.0, sol2.energy - std::min(sol0.energy, e_sz1));
+                    obs.haldane_gap = sol2.energy - std::min(sol0.energy, e_sz1);
                 }
             }
         }
@@ -331,7 +331,12 @@ public:
     ) const {
         const auto t_start = std::chrono::steady_clock::now();
         const FsaMpo mpo_phys = build_fsa_mpo_(0.0, 0);
-        const double pen_w = u1_sz_conserved() ? std::max(0.0, u1_penalty_weight) : 0.0;
+        const double bw_ub =
+            2.0 * static_cast<double>(n_sites_) *
+                (std::abs(J_) * (2.0 + 4.0 * std::abs(beta_bq_)) + std::abs(D_) + std::abs(hz_) + std::abs(hx_)) +
+            2.0;
+        const double pen_w =
+            (u1_sz_conserved() && u1_penalty_weight > 0.0) ? std::max(u1_penalty_weight, 1.5 * bw_ub) : 0.0;
         const FsaMpo mpo_opt0 = (pen_w > 0.0) ? build_fsa_mpo_(pen_w, sz_target_) : mpo_phys;
 
         local_shared_ptr<IncumbentState> best0(new IncumbentState());
@@ -353,8 +358,9 @@ public:
         finalize_mps_observables_(mpo_phys, *best0, compute_variance);
 
         if (compute_gap && u1_sz_conserved() && sz_target_ == 0 && std::abs(hz_) < 1e-14 && n_sites_ >= 2) {
+            const double sec_pen = std::max({20.0, pen_w, 1.5 * bw_ub});
             auto solve_sec = [&](int sz_s, uint64_t s_off) -> local_shared_ptr<IncumbentState> {
-                const FsaMpo mpo_s = build_fsa_mpo_(std::max(20.0, pen_w), sz_s);
+                const FsaMpo mpo_s = build_fsa_mpo_(sec_pen, sz_s);
                 const auto seeds_s = build_seed_mps_list_(std::optional<int>(sz_s));
                 local_shared_ptr<IncumbentState> b_s(new IncumbentState());
                 b_s->energy = std::numeric_limits<double>::infinity();
@@ -376,8 +382,63 @@ public:
             const double e0 = best0->obs.energy;
             const double e1 = sol1->obs.energy;
             if (periodic_) {
+                const double exc_pen = std::max({40.0, 2.5 * bw_ub, 2.0 * sec_pen});
+                const FsaMpo mpo_exc0 = build_fsa_mpo_(exc_pen, 0);
+                auto exc_seeds = build_seed_mps_list_(std::optional<int>(0));
+                auto make_prod_exc = [&](const std::vector<int>& cfg) {
+                    std::vector<SiteTensor3> t(static_cast<size_t>(n_sites_));
+                    for (int i = 0; i < n_sites_; ++i) {
+                        for (int s = 0; s < 3; ++s) {
+                            t[static_cast<size_t>(i)][static_cast<size_t>(s)] = Eigen::MatrixXd::Zero(1, 1);
+                        }
+                        t[static_cast<size_t>(i)][static_cast<size_t>(cfg[static_cast<size_t>(i)])](0, 0) = 1.0;
+                    }
+                    return t;
+                };
+                std::vector<int> rev_neel(static_cast<size_t>(n_sites_), 1);
+                for (int i = 0; i + 1 < n_sites_; i += 2) {
+                    rev_neel[static_cast<size_t>(i)] = 2;
+                    rev_neel[static_cast<size_t>(i + 1)] = 0;
+                }
+                exc_seeds.push_back(make_prod_exc(rev_neel));
+                std::vector<int> pair_exc(static_cast<size_t>(n_sites_), 1);
+                pair_exc[0] = 0;
+                pair_exc[1] = 2;
+                exc_seeds.push_back(make_prod_exc(pair_exc));
+
+                local_shared_ptr<IncumbentState> best_exc(new IncumbentState());
+                best_exc->energy = std::numeric_limits<double>::infinity();
+                const int n_exc_c = static_cast<int>(exc_seeds.size()) + std::max(2, n_trials);
+                const int sw_exc = std::max(n_sweeps, 12);
+                for (int tr = 0; tr < n_exc_c; ++tr) {
+                    local_shared_ptr<IncumbentState> cand(new IncumbentState());
+                    const std::vector<SiteTensor3>* ip =
+                        (tr < static_cast<int>(exc_seeds.size())) ? &exc_seeds[static_cast<size_t>(tr)] : nullptr;
+                    run_dmrg_single_trial_(
+                        mpo_exc0, mpo_phys, chi_max, sw_exc, lanczos_iter, tol,
+                        seed + 30709ULL + 997ULL * static_cast<uint64_t>(tr), ip, *cand, false,
+                        &best0->tensors, exc_pen
+                    );
+                    if (cand->energy < best_exc->energy) best_exc = cand;
+                }
+                const double ov01 = mps_overlap_(best0->tensors, best_exc->tensors);
+                const double nrm_sq = 1.0 - ov01 * ov01;
                 best0->obs.has_gap = true;
-                best0->obs.haldane_gap = std::max(0.0, e1 - e0);
+                if (nrm_sq > 1e-8) {
+                    const double h11 = mpo_expectation_(mpo_phys, best_exc->tensors);
+                    const double h01 = mpo_matrix_element_(mpo_phys, best0->tensors, best_exc->tensors);
+                    const double e1_tilde = (h11 - 2.0 * ov01 * h01 + (ov01 * ov01) * e0) / nrm_sq;
+                    const double h01_ortho = (h01 - ov01 * e0) / std::sqrt(nrm_sq);
+                    Eigen::Matrix2d h_sub;
+                    h_sub << e0, h01_ortho, h01_ortho, e1_tilde;
+                    Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es2(h_sub);
+                    const double e1_sz0 = es2.eigenvalues()(1);
+                    best0->obs.has_intra_gap = true;
+                    best0->obs.intra_sector_gap = std::max(0.0, e1_sz0 - e0);
+                    best0->obs.haldane_gap = std::min(e1 - e0, best0->obs.intra_sector_gap);
+                } else {
+                    best0->obs.haldane_gap = e1 - e0;
+                }
             } else {
                 best0->obs.has_edge_splitting = true;
                 best0->obs.edge_triplet_splitting = std::abs(e1 - e0);
@@ -393,7 +454,7 @@ public:
                 }
                 local_shared_ptr<IncumbentState> sol2 = solve_sec(2, 20357ULL);
                 best0->obs.has_gap = true;
-                best0->obs.haldane_gap = std::max(0.0, sol2->obs.energy - std::min(e0, e1));
+                best0->obs.haldane_gap = sol2->obs.energy - std::min(e0, e1);
             }
             best0->obs.phase_diagnosis = classify_spin1_regime_(best0->obs);
         }
@@ -1062,6 +1123,37 @@ private:
         return env[0](0, 0);
     }
 
+    static double mpo_matrix_element_(
+        const FsaMpo& mpo,
+        const std::vector<SiteTensor3>& bra,
+        const std::vector<SiteTensor3>& ket
+    ) {
+        std::vector<Eigen::MatrixXd> env(1, Eigen::MatrixXd::Ones(1, 1));
+        for (size_t k = 0; k < mpo.sites.size(); ++k) {
+            const auto& bk = bra[k];
+            const auto& ak = ket[k];
+            const auto& wk = mpo.sites[k];
+            const int br = static_cast<int>(bk[0].cols());
+            const int ar = static_cast<int>(ak[0].cols());
+            std::vector<Eigen::MatrixXd> nxt(static_cast<size_t>(wk.dim_r), Eigen::MatrixXd::Zero(br, ar));
+            for (const auto& e : wk.entries) {
+                const Eigen::MatrixXd& ev = env[static_cast<size_t>(e.u_l)];
+                if (ev.size() == 0) continue;
+                for (int sout = 0; sout < 3; ++sout) {
+                    for (int sin = 0; sin < 3; ++sin) {
+                        const double c = e.op(sout, sin);
+                        if (std::abs(c) > 1e-15) {
+                            nxt[static_cast<size_t>(e.u_r)].noalias() +=
+                                c * (bk[static_cast<size_t>(sout)].transpose() * ev * ak[static_cast<size_t>(sin)]);
+                        }
+                    }
+                }
+            }
+            env.swap(nxt);
+        }
+        return env[0](0, 0);
+    }
+
     static double mpo_expectation_squared_(const FsaMpo& mpo, const std::vector<SiteTensor3>& mps) {
         // Exact O(L * D_H^2 * chi^3) contraction of <psi | H^2 | psi>
         std::vector<Eigen::MatrixXd> env(1, Eigen::MatrixXd::Ones(1, 1));
@@ -1295,7 +1387,9 @@ private:
         Eigen::VectorXd& theta_vec,
         int cl,
         int cr,
-        int max_iter
+        int max_iter,
+        const Eigen::VectorXd* ortho_phi = nullptr,
+        double ortho_weight = 0.0
     ) {
         const int dim_th = 9 * cl * cr;
         const int dm = w1.dim_r;
@@ -1418,6 +1512,9 @@ private:
                     }
                 }
             );
+            if (ortho_phi != nullptr && ortho_weight > 0.0) {
+                v_out.noalias() += (ortho_weight * ortho_phi->dot(v_in)) * (*ortho_phi);
+            }
         };
 
         if (theta_vec.norm() < 1e-14) {
@@ -1484,7 +1581,9 @@ private:
         uint64_t seed,
         const std::vector<SiteTensor3>* init_mps,
         IncumbentState& out_state,
-        bool /*unused*/
+        bool /*unused*/,
+        const std::vector<SiteTensor3>* ortho_mps = nullptr,
+        double ortho_weight = 0.0
     ) const {
         const int n = n_sites_;
         const int chi_cap = std::max(2, chi_max);
@@ -1527,6 +1626,34 @@ private:
                 push_right_mpo_(r_envs[static_cast<size_t>(k + 1)], mps[static_cast<size_t>(k)], mpo_opt.sites[static_cast<size_t>(k)]);
         }
 
+        const bool use_ortho = (ortho_mps != nullptr && ortho_weight > 0.0);
+        auto push_ov_left = [](const Eigen::MatrixXd& ov_l, const SiteTensor3& bk, const SiteTensor3& ak) -> Eigen::MatrixXd {
+            const int br = static_cast<int>(bk[0].cols());
+            const int ar = static_cast<int>(ak[0].cols());
+            Eigen::MatrixXd nxt = Eigen::MatrixXd::Zero(br, ar);
+            for (int s = 0; s < 3; ++s) {
+                nxt.noalias() += bk[static_cast<size_t>(s)].transpose() * ov_l * ak[static_cast<size_t>(s)];
+            }
+            return nxt;
+        };
+        auto push_ov_right = [](const Eigen::MatrixXd& ov_r, const SiteTensor3& bk, const SiteTensor3& ak) -> Eigen::MatrixXd {
+            const int bl = static_cast<int>(bk[0].rows());
+            const int al = static_cast<int>(ak[0].rows());
+            Eigen::MatrixXd prv = Eigen::MatrixXd::Zero(bl, al);
+            for (int s = 0; s < 3; ++s) {
+                prv.noalias() += bk[static_cast<size_t>(s)] * ov_r * ak[static_cast<size_t>(s)].transpose();
+            }
+            return prv;
+        };
+        std::vector<Eigen::MatrixXd> ov_l_envs(static_cast<size_t>(n + 1), Eigen::MatrixXd::Ones(1, 1));
+        std::vector<Eigen::MatrixXd> ov_r_envs(static_cast<size_t>(n + 1), Eigen::MatrixXd::Ones(1, 1));
+        if (use_ortho) {
+            for (int k = n - 1; k > 0; --k) {
+                ov_r_envs[static_cast<size_t>(k)] =
+                    push_ov_right(ov_r_envs[static_cast<size_t>(k + 1)], (*ortho_mps)[static_cast<size_t>(k)], mps[static_cast<size_t>(k)]);
+            }
+        }
+
         std::vector<double> sweep_hist;
         Eigen::VectorXd bond_ent = Eigen::VectorXd::Zero(n - 1);
         double prev_e = std::numeric_limits<double>::infinity();
@@ -1542,10 +1669,25 @@ private:
                         mps[static_cast<size_t>(i)][static_cast<size_t>(s1)] * mps[static_cast<size_t>(i + 1)][static_cast<size_t>(s2)];
                 }
             }
+            Eigen::VectorXd phi_vec;
+            if (use_ortho) {
+                phi_vec.resize(9 * cl * cr);
+                const Eigen::MatrixXd ov_lt = ov_l_envs[static_cast<size_t>(i)].transpose();
+                const Eigen::MatrixXd& ov_r = ov_r_envs[static_cast<size_t>(i + 2)];
+                const auto& bi = (*ortho_mps)[static_cast<size_t>(i)];
+                const auto& bip1 = (*ortho_mps)[static_cast<size_t>(i + 1)];
+                for (int s1 = 0; s1 < 3; ++s1) {
+                    const Eigen::MatrixXd lt_b1 = ov_lt * bi[static_cast<size_t>(s1)];
+                    for (int s2 = 0; s2 < 3; ++s2) {
+                        Eigen::Map<Eigen::MatrixXd> pblk(phi_vec.data() + (3 * s1 + s2) * cl * cr, cl, cr);
+                        pblk.noalias() = (lt_b1 * bip1[static_cast<size_t>(s2)]) * ov_r;
+                    }
+                }
+            }
             const double e_b = solve_two_site_lanczos_(
                 l_envs[static_cast<size_t>(i)], mpo_opt.sites[static_cast<size_t>(i)],
                 mpo_opt.sites[static_cast<size_t>(i + 1)], r_envs[static_cast<size_t>(i + 2)],
-                th, cl, cr, lanczos_iter
+                th, cl, cr, lanczos_iter, use_ortho ? &phi_vec : nullptr, ortho_weight
             );
 
             // Reshape Theta(s1, cl; s2, cr) -> (3*cl, 3*cr) for SVD
@@ -1582,6 +1724,10 @@ private:
                 }
                 l_envs[static_cast<size_t>(i + 1)] =
                     push_left_mpo_(l_envs[static_cast<size_t>(i)], mps[static_cast<size_t>(i)], mpo_opt.sites[static_cast<size_t>(i)]);
+                if (use_ortho) {
+                    ov_l_envs[static_cast<size_t>(i + 1)] =
+                        push_ov_left(ov_l_envs[static_cast<size_t>(i)], (*ortho_mps)[static_cast<size_t>(i)], mps[static_cast<size_t>(i)]);
+                }
             } else {
                 const Eigen::MatrixXd u_sv = uk * sk.asDiagonal();
                 for (int s1 = 0; s1 < 3; ++s1) {
@@ -1593,6 +1739,11 @@ private:
                 r_envs[static_cast<size_t>(i + 1)] = push_right_mpo_(
                     r_envs[static_cast<size_t>(i + 2)], mps[static_cast<size_t>(i + 1)], mpo_opt.sites[static_cast<size_t>(i + 1)]
                 );
+                if (use_ortho) {
+                    ov_r_envs[static_cast<size_t>(i + 1)] = push_ov_right(
+                        ov_r_envs[static_cast<size_t>(i + 2)], (*ortho_mps)[static_cast<size_t>(i + 1)], mps[static_cast<size_t>(i + 1)]
+                    );
+                }
             }
             return e_b;
         };
@@ -1607,7 +1758,12 @@ private:
         }
 
         canonicalize_mps_right_(mps);
-        out_state.energy = mpo_expectation_(mpo_opt, mps);  // variational penalized energy for STM comparison
+        double e_opt_final = mpo_expectation_(mpo_opt, mps);  // variational penalized energy for STM comparison
+        if (use_ortho) {
+            const double ov = mps_overlap_(*ortho_mps, mps);
+            e_opt_final += ortho_weight * ov * ov;
+        }
+        out_state.energy = e_opt_final;
         out_state.tensors = std::move(mps);
         out_state.sweep_energies = Eigen::Map<const Eigen::VectorXd>(sweep_hist.data(), sweep_hist.size());
         out_state.bond_entropies = bond_ent;

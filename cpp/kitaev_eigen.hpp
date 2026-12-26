@@ -794,14 +794,11 @@ public:
         const int n_plaq = static_cast<int>(plaq_bonds.size());
 
         const bool bipartite = (std::abs(kappa_) < 1e-15);
+        const double s0_par = parity_projection_base_sign_();
+        const double max_j_scale = std::max({1.0e-6, std::abs(jx_), std::abs(jy_), std::abs(jz_), std::abs(kappa_)});
 
         auto eval_log_zf = [](const VectorXd& eps, double beta) noexcept -> double {
-            double acc = 0.0;
-            for (Eigen::Index m = 0; m < eps.size(); ++m) {
-                const double be = beta * eps(m);
-                acc += be + std::log1p(std::exp(-2.0 * be));
-            }
-            return acc;
+            return std::get<0>(projected_sector_moments_signed_eps_(eps, beta));
         };
 
         struct ReplicaState : public QmcStmStateBase {
@@ -857,6 +854,9 @@ public:
                 for (int m = 0; m < n_cell; ++m) {
                     st.eps(m) = std::sqrt(std::max(0.0, ev(m)));
                 }
+                if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, st.u, st.M, st.eps(0)) < -0.5) {
+                    st.eps(0) = -st.eps(0);
+                }
             } else {
                 MatrixXd K = MatrixXd::Zero(P_, P_);
                 for (int b_id = 0; b_id < n_bonds; ++b_id) {
@@ -876,6 +876,9 @@ public:
                 st.eps.resize(n_cell);
                 for (int m = 0; m < n_cell; ++m) {
                     st.eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
+                }
+                if (n_cell > 0 && sector_parity_sign_general_(s0_par, st.u, K, st.eps(0)) < -0.5) {
+                    st.eps(0) = -st.eps(0);
                 }
             }
             st.w_plaq.assign(static_cast<size_t>(n_plaq), 1);
@@ -901,6 +904,7 @@ public:
             );
         }
         VectorXd u_gs = VectorXd::Ones(n_bonds);
+        std::array<VectorXd, 3> hom_mults;
         {
             double best_e0 = 1e300;
             ReplicaState probe;
@@ -938,11 +942,35 @@ public:
                     probe.u(b_id) =
                         u_raw(b_id) * static_cast<double>(tau[static_cast<size_t>(bd.a)] * tau[static_cast<size_t>(bd.b)]);
                 }
+                if (mask >= 1) {
+                    hom_mults[static_cast<size_t>(mask - 1)] = probe.u;
+                }
                 build_full_spectrum(probe, (*solvers_holder)[0]);
-                const double e0 = -probe.eps.sum();
+                const double e_bcs = -probe.eps.cwiseAbs().sum();
+                const double e0 = (probe.eps.size() > 0 && probe.eps(0) < 0.0)
+                                      ? (e_bcs + 2.0 * std::abs(probe.eps(0)))
+                                      : e_bcs;
                 if (e0 < best_e0) {
                     best_e0 = e0;
                     u_gs = probe.u;
+                }
+            }
+            if (n_co <= 8) {
+                const int n_cfg_gs = 1 << n_co;
+                for (int mask = 0; mask < n_cfg_gs; ++mask) {
+                    probe.u = VectorXd::Ones(n_bonds);
+                    for (int ci = 0; ci < n_co; ++ci) {
+                        probe.u(cotree[static_cast<size_t>(ci)]) = ((mask >> ci) & 1) ? -1.0 : 1.0;
+                    }
+                    build_full_spectrum(probe, (*solvers_holder)[0]);
+                    const double e_bcs = -probe.eps.cwiseAbs().sum();
+                    const double e0 = (probe.eps.size() > 0 && probe.eps(0) < 0.0)
+                                          ? (e_bcs + 2.0 * std::abs(probe.eps(0)))
+                                          : e_bcs;
+                    if (e0 < best_e0 - 1.0e-13) {
+                        best_e0 = e0;
+                        u_gs = probe.u;
+                    }
                 }
             }
         }
@@ -1093,6 +1121,7 @@ public:
                 const double gamma_k = gamma_ptr[k_idx];
                 std::uniform_real_distribution<double> uni(1e-300, 1.0);
                 std::uniform_int_distribution<int> bond_dist(0, n_co - 1);
+                std::uniform_int_distribution<int> hom_dist(0, 2);
                 VectorXd cand_eps(n_cell);
                 int64_t local_acc = 0;
                 int64_t local_eigs = 0;
@@ -1116,15 +1145,20 @@ public:
                                 deltas[static_cast<size_t>(d_cnt++)] = {c_col, dl};
                             }
                         }
+                        st.M(r_a, r_b) = -v_old;
+                        st.u(b_id) = -st.u(b_id);
                         solver.compute(st.G, Eigen::EigenvaluesOnly);
                         ++local_eigs;
                         const auto& ev = solver.eigenvalues();
-                        double lzf_new = 0.0;
                         for (int m = 0; m < n_cell; ++m) {
-                            const double ep = std::sqrt(std::max(0.0, ev(m)));
-                            const double be = beta_k * ep;
-                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            cand_eps(m) = std::sqrt(std::max(0.0, ev(m)));
                         }
+                        if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, st.u, st.M, cand_eps(0)) < -0.5) {
+                            cand_eps(0) = -cand_eps(0);
+                        }
+                        const double lzf_new = eval_log_zf(cand_eps, beta_k);
+                        st.M(r_a, r_b) = v_old;
+                        st.u(b_id) = -st.u(b_id);
                         for (int di = 0; di < d_cnt; ++di) {
                             const int c_col = deltas[static_cast<size_t>(di)].first;
                             const double dl = deltas[static_cast<size_t>(di)].second;
@@ -1146,17 +1180,18 @@ public:
                             K(nnn.i, nnn.k) += val;
                             K(nnn.k, nnn.i) -= val;
                         }
-                        st.u(b_id) = -st.u(b_id);
                         MatrixXd G_tmp = K.transpose() * K;
                         solver.compute(G_tmp, Eigen::EigenvaluesOnly);
                         ++local_eigs;
                         const auto& ev = solver.eigenvalues();
-                        double lzf_new = 0.0;
                         for (int m = 0; m < n_cell; ++m) {
-                            const double ep = std::sqrt(std::max(0.0, ev(2 * m)));
-                            const double be = beta_k * ep;
-                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            cand_eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
                         }
+                        if (n_cell > 0 && sector_parity_sign_general_(s0_par, st.u, K, cand_eps(0)) < -0.5) {
+                            cand_eps(0) = -cand_eps(0);
+                        }
+                        st.u(b_id) = -st.u(b_id);
+                        const double lzf_new = eval_log_zf(cand_eps, beta_k);
                         return lzf_new - st.log_zf;
                     }
                 };
@@ -1202,14 +1237,13 @@ public:
                             solver.compute(st.G, Eigen::EigenvaluesOnly);
                             ++local_eigs;
                             const auto& ev = solver.eigenvalues();
-                            double lzf_new = 0.0;
                             for (int m = 0; m < n_cell; ++m) {
-                                const double ep = std::sqrt(std::max(0.0, ev(m)));
-                                st.eps(m) = ep;
-                                const double be = beta_k * ep;
-                                lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                                st.eps(m) = std::sqrt(std::max(0.0, ev(m)));
                             }
-                            st.log_zf = lzf_new;
+                            if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, st.u, st.M, st.eps(0)) < -0.5) {
+                                st.eps(0) = -st.eps(0);
+                            }
+                            st.log_zf = eval_log_zf(st.eps, beta_k);
                         }
                     } else {
                         MatrixXd K = MatrixXd::Zero(P_, P_);
@@ -1228,14 +1262,13 @@ public:
                         solver.compute(st.G, Eigen::EigenvaluesOnly);
                         ++local_eigs;
                         const auto& ev = solver.eigenvalues();
-                        double lzf_new = 0.0;
                         for (int m = 0; m < n_cell; ++m) {
-                            const double ep = std::sqrt(std::max(0.0, ev(2 * m)));
-                            st.eps(m) = ep;
-                            const double be = beta_k * ep;
-                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            st.eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
                         }
-                        st.log_zf = lzf_new;
+                        if (n_cell > 0 && sector_parity_sign_general_(s0_par, st.u, K, st.eps(0)) < -0.5) {
+                            st.eps(0) = -st.eps(0);
+                        }
+                        st.log_zf = eval_log_zf(st.eps, beta_k);
                     }
                 };
 
@@ -1380,13 +1413,13 @@ public:
                                 solver.compute(st.G, Eigen::EigenvaluesOnly);
                                 ++local_eigs;
                                 const auto& ev = solver.eigenvalues();
-                                double lzf_new = 0.0;
                                 for (int m = 0; m < n_cell; ++m) {
-                                    const double ep = std::sqrt(std::max(0.0, ev(m)));
-                                    cand_eps(m) = ep;
-                                    const double be = beta_k * ep;
-                                    lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                                    cand_eps(m) = std::sqrt(std::max(0.0, ev(m)));
                                 }
+                                if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, st.u, st.M, cand_eps(0)) < -0.5) {
+                                    cand_eps(0) = -cand_eps(0);
+                                }
+                                const double lzf_new = eval_log_zf(cand_eps, beta_k);
                                 const double log_q2 = (lzf_new - st.log_zf) - d_surr;
                                 if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
                                     st.eps.swap(cand_eps);
@@ -1431,13 +1464,13 @@ public:
                                 solver.compute(st.G, Eigen::EigenvaluesOnly);
                                 ++local_eigs;
                                 const auto& ev = solver.eigenvalues();
-                                double lzf_new = 0.0;
                                 for (int m = 0; m < n_cell; ++m) {
-                                    const double ep = std::sqrt(std::max(0.0, ev(2 * m)));
-                                    cand_eps(m) = ep;
-                                    const double be = beta_k * ep;
-                                    lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                                    cand_eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
                                 }
+                                if (n_cell > 0 && sector_parity_sign_general_(s0_par, st.u, K, cand_eps(0)) < -0.5) {
+                                    cand_eps(0) = -cand_eps(0);
+                                }
+                                const double lzf_new = eval_log_zf(cand_eps, beta_k);
                                 const double log_q2 = (lzf_new - st.log_zf) - d_surr;
                                 if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
                                     st.eps.swap(cand_eps);
@@ -1463,23 +1496,161 @@ public:
                         }
                     }
 
+                    // 3) Zero-vison-barrier topological homology-twist proposal once per sweep (except ultra-frozen T -> 0)
+                    if (beta_k * max_j_scale < 400.0) {
+                        const VectorXd& hm = hom_mults[static_cast<size_t>(hom_dist(gen))];
+                        VectorXd u_hm = st.u.cwiseProduct(hm);
+                        MatrixXd m_hm, g_hm;
+                        if (bipartite) {
+                            m_hm = MatrixXd::Zero(n_cell, n_cell);
+                            for (int e_i = 0; e_i < n_bonds; ++e_i) {
+                                const auto& bd = bonds_ptr[e_i];
+                                m_hm(bd.a / 2, bd.b / 2) += bd.j * u_hm(e_i);
+                            }
+                            g_hm.noalias() = m_hm.transpose() * m_hm;
+                            solver.compute(g_hm, Eigen::EigenvaluesOnly);
+                            ++local_eigs;
+                            const auto& ev = solver.eigenvalues();
+                            for (int m = 0; m < n_cell; ++m) {
+                                cand_eps(m) = std::sqrt(std::max(0.0, ev(m)));
+                            }
+                            if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u_hm, m_hm, cand_eps(0)) < -0.5) {
+                                cand_eps(0) = -cand_eps(0);
+                            }
+                        } else {
+                            MatrixXd K = MatrixXd::Zero(P_, P_);
+                            for (int e_i = 0; e_i < n_bonds; ++e_i) {
+                                const auto& bd = bonds_ptr[e_i];
+                                const double val = bd.j * u_hm(e_i);
+                                K(bd.a, bd.b) += val;
+                                K(bd.b, bd.a) -= val;
+                            }
+                            for (const auto& nnn : nnn_terms_) {
+                                const double val = kappa_ * u_hm(nnn.e1) * u_hm(nnn.e2);
+                                K(nnn.i, nnn.k) += val;
+                                K(nnn.k, nnn.i) -= val;
+                            }
+                            g_hm.noalias() = K.transpose() * K;
+                            solver.compute(g_hm, Eigen::EigenvaluesOnly);
+                            ++local_eigs;
+                            const auto& ev = solver.eigenvalues();
+                            for (int m = 0; m < n_cell; ++m) {
+                                cand_eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
+                            }
+                            if (n_cell > 0 && sector_parity_sign_general_(s0_par, u_hm, K, cand_eps(0)) < -0.5) {
+                                cand_eps(0) = -cand_eps(0);
+                            }
+                        }
+                        const double lzf_hm = eval_log_zf(cand_eps, beta_k);
+                        const double d_hm = lzf_hm - st.log_zf;
+                        if (d_hm >= 0.0 || std::log(uni(gen)) < d_hm) {
+                            st.u.swap(u_hm);
+                            if (bipartite) st.M.swap(m_hm);
+                            st.G.swap(g_hm);
+                            st.eps.swap(cand_eps);
+                            st.log_zf = lzf_hm;
+                            st.flips_since_refresh = 0;
+                            st.diff_from_gs = 0;
+                            for (int ci_d = 0; ci_d < n_co; ++ci_d) {
+                                const int bid_d = cotree_ptr[ci_d];
+                                if (st.u(bid_d) * u_gs_ptr[bid_d] < 0.0) ++st.diff_from_gs;
+                            }
+                            st.cached_beta_idx = -1;
+                            st.saved_beta_idx = -1;
+                            st.saved_return_ci = -1;
+                            st.rem_wait = 0;
+                            if (st.diff_from_gs > 4) st.accel_mode = false;
+                        }
+                    }
+
+                    // 4) Symmetric 2-cotree-bond pair-flip proposal once per sweep (bridges 2-vison barriers on small tori)
+                    if (n_co >= 2 && beta_k * max_j_scale < 400.0) {
+                        std::uniform_int_distribution<int> pair_second_dist(0, n_co - 2);
+                        const int ci1 = bond_dist(gen);
+                        const int ci2_raw = pair_second_dist(gen);
+                        const int ci2 = (ci2_raw >= ci1) ? (ci2_raw + 1) : ci2_raw;
+                        const int b1 = cotree_ptr[ci1];
+                        const int b2 = cotree_ptr[ci2];
+                        VectorXd u_pr = st.u;
+                        u_pr(b1) = -u_pr(b1);
+                        u_pr(b2) = -u_pr(b2);
+                        MatrixXd m_pr, g_pr;
+                        if (bipartite) {
+                            m_pr = MatrixXd::Zero(n_cell, n_cell);
+                            for (int e_i = 0; e_i < n_bonds; ++e_i) {
+                                const auto& bd = bonds_ptr[e_i];
+                                m_pr(bd.a / 2, bd.b / 2) += bd.j * u_pr(e_i);
+                            }
+                            g_pr.noalias() = m_pr.transpose() * m_pr;
+                            solver.compute(g_pr, Eigen::EigenvaluesOnly);
+                            ++local_eigs;
+                            const auto& ev = solver.eigenvalues();
+                            for (int m = 0; m < n_cell; ++m) {
+                                cand_eps(m) = std::sqrt(std::max(0.0, ev(m)));
+                            }
+                            if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u_pr, m_pr, cand_eps(0)) < -0.5) {
+                                cand_eps(0) = -cand_eps(0);
+                            }
+                        } else {
+                            MatrixXd K = MatrixXd::Zero(P_, P_);
+                            for (int e_i = 0; e_i < n_bonds; ++e_i) {
+                                const auto& bd = bonds_ptr[e_i];
+                                const double val = bd.j * u_pr(e_i);
+                                K(bd.a, bd.b) += val;
+                                K(bd.b, bd.a) -= val;
+                            }
+                            for (const auto& nnn : nnn_terms_) {
+                                const double val = kappa_ * u_pr(nnn.e1) * u_pr(nnn.e2);
+                                K(nnn.i, nnn.k) += val;
+                                K(nnn.k, nnn.i) -= val;
+                            }
+                            g_pr.noalias() = K.transpose() * K;
+                            solver.compute(g_pr, Eigen::EigenvaluesOnly);
+                            ++local_eigs;
+                            const auto& ev = solver.eigenvalues();
+                            for (int m = 0; m < n_cell; ++m) {
+                                cand_eps(m) = std::sqrt(std::max(0.0, ev(2 * m)));
+                            }
+                            if (n_cell > 0 && sector_parity_sign_general_(s0_par, u_pr, K, cand_eps(0)) < -0.5) {
+                                cand_eps(0) = -cand_eps(0);
+                            }
+                        }
+                        const double lzf_pr = eval_log_zf(cand_eps, beta_k);
+                        const double d_pr = lzf_pr - st.log_zf;
+                        if (d_pr >= 0.0 || std::log(uni(gen)) < d_pr) {
+                            st.u.swap(u_pr);
+                            if (bipartite) st.M.swap(m_pr);
+                            st.G.swap(g_pr);
+                            st.eps.swap(cand_eps);
+                            st.log_zf = lzf_pr;
+                            st.flips_since_refresh = 0;
+                            for (int bf : {b1, b2}) {
+                                for (int p_id : b2p_ptr[bf]) {
+                                    const int8_t old_w = st.w_plaq[static_cast<size_t>(p_id)];
+                                    st.w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                                    st.sum_w -= 2 * static_cast<int>(old_w);
+                                }
+                            }
+                            st.diff_from_gs = 0;
+                            for (int ci_d = 0; ci_d < n_co; ++ci_d) {
+                                const int bid_d = cotree_ptr[ci_d];
+                                if (st.u(bid_d) * u_gs_ptr[bid_d] < 0.0) ++st.diff_from_gs;
+                            }
+                            st.cached_beta_idx = -1;
+                            st.saved_beta_idx = -1;
+                            st.saved_return_ci = -1;
+                            st.rem_wait = 0;
+                            if (st.diff_from_gs > 4) st.accel_mode = false;
+                        }
+                    }
+
                     if (sw >= n_therm) {
                         const int meas_i = sw - n_therm;
                         const int b_bin = std::min(n_bins - 1, (meas_i * n_bins) / n_sweeps);
                         const size_t idx_mat = static_cast<size_t>(b_bin) * static_cast<size_t>(n_t) + k_idx;
-                        double ef = 0.0;
-                        double cdiag = 0.0;
-                        double sf = 0.0;
-                        for (int m = 0; m < n_cell; ++m) {
-                            const double ep = st.eps(m);
-                            const double be = beta_k * ep;
-                            const double th = std::tanh(be);
-                            ef -= ep * th;
-                            const double ch = std::cosh(std::min(be, 300.0));
-                            const double ratio = ep / ch;
-                            cdiag += beta_k * beta_k * ratio * ratio;
-                            sf += be + std::log1p(std::exp(-2.0 * be)) - be * th;
-                        }
+                        auto [lz_cur, ef, var_h, sf] = projected_sector_moments_signed_eps_(st.eps, beta_k);
+                        (void)lz_cur;
+                        const double cdiag = beta_k * beta_k * var_h;
                         const double w_mean =
                             (n_plaq > 0) ? (static_cast<double>(st.sum_w) / static_cast<double>(n_plaq)) : 0.0;
                         be_ptr[idx_mat] += ef;
@@ -1705,6 +1876,7 @@ public:
         }
         const int n_plaq = static_cast<int>(plaq_bonds.size());
         const bool bipartite = (std::abs(kappa_) == 0.0);
+        const double s0_par = parity_projection_base_sign_();
         const double beta = 1.0 / temperature;
         Eigen::SelfAdjointEigenSolver<MatrixXd> solver(bipartite ? n_cell : P_);
 
@@ -1712,11 +1884,11 @@ public:
         std::vector<std::pair<int64_t, double>> raw(static_cast<size_t>(total_cfg));
         double max_lzf = -1e300;
         VectorXd u = VectorXd::Ones(n_bonds);
+        VectorXd eps_cfg(n_cell);
         for (int mask = 0; mask < total_cfg; ++mask) {
             for (int ci = 0; ci < n_co; ++ci) {
                 u(cotree[static_cast<size_t>(ci)]) = ((mask >> ci) & 1) ? -1.0 : 1.0;
             }
-            double lzf = 0.0;
             if (bipartite) {
                 MatrixXd M = MatrixXd::Zero(n_cell, n_cell);
                 for (int b_id = 0; b_id < n_bonds; ++b_id) {
@@ -1726,9 +1898,10 @@ public:
                 MatrixXd G = M.transpose() * M;
                 solver.compute(G, Eigen::EigenvaluesOnly);
                 for (int m = 0; m < n_cell; ++m) {
-                    const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
-                    const double be = beta * ep;
-                    lzf += be + std::log1p(std::exp(-2.0 * be));
+                    eps_cfg(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                }
+                if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u, M, eps_cfg(0)) < -0.5) {
+                    eps_cfg(0) = -eps_cfg(0);
                 }
             } else {
                 MatrixXd K = MatrixXd::Zero(P_, P_);
@@ -1746,11 +1919,13 @@ public:
                 MatrixXd G = K.transpose() * K;
                 solver.compute(G, Eigen::EigenvaluesOnly);
                 for (int m = 0; m < n_cell; ++m) {
-                    const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(2 * m)));
-                    const double be = beta * ep;
-                    lzf += be + std::log1p(std::exp(-2.0 * be));
+                    eps_cfg(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(2 * m)));
+                }
+                if (n_cell > 0 && sector_parity_sign_general_(s0_par, u, K, eps_cfg(0)) < -0.5) {
+                    eps_cfg(0) = -eps_cfg(0);
                 }
             }
+            const double lzf = std::get<0>(projected_sector_moments_signed_eps_(eps_cfg, beta));
             int64_t w_mask = 0;
             for (int p_id = 0; p_id < n_plaq; ++p_id) {
                 int sgn = 1;
@@ -1877,15 +2052,11 @@ public:
             }
         }
         const int n_plaq = static_cast<int>(plaq_bonds.size());
+        const double s0_par = parity_projection_base_sign_();
         Eigen::SelfAdjointEigenSolver<MatrixXd> solver(bipartite ? n_cell : P_);
 
         auto eval_log_zf = [](const VectorXd& eps, double b_val) noexcept -> double {
-            double acc = 0.0;
-            for (Eigen::Index m = 0; m < eps.size(); ++m) {
-                const double be = b_val * eps(m);
-                acc += be + std::log1p(std::exp(-2.0 * be));
-            }
-            return acc;
+            return std::get<0>(projected_sector_moments_signed_eps_(eps, b_val));
         };
 
         // Determine u_gs across the 4 boundary twists
@@ -1909,6 +2080,9 @@ public:
                 solver.compute(G_out, Eigen::EigenvaluesOnly);
                 eps_out.resize(n_cell);
                 for (int m = 0; m < n_cell; ++m) eps_out(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u_vec, M_out, eps_out(0)) < -0.5) {
+                    eps_out(0) = -eps_out(0);
+                }
             } else {
                 MatrixXd K = MatrixXd::Zero(P_, P_);
                 for (int b_id = 0; b_id < n_bonds; ++b_id) {
@@ -1926,10 +2100,15 @@ public:
                 solver.compute(G_out, Eigen::EigenvaluesOnly);
                 eps_out.resize(n_cell);
                 for (int m = 0; m < n_cell; ++m) eps_out(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(2 * m)));
+                if (n_cell > 0 && sector_parity_sign_general_(s0_par, u_vec, K, eps_out(0)) < -0.5) {
+                    eps_out(0) = -eps_out(0);
+                }
             }
         };
 
         VectorXd u_gs = VectorXd::Ones(n_bonds);
+        std::array<VectorXd, 3> hom_mults_ac;
+        int hm_ac_idx = 0;
         double best_e0 = 1e300;
         MatrixXd tmpM, tmpG;
         VectorXd tmpEps;
@@ -1962,11 +2141,31 @@ public:
                     const auto& bd = bonds_[static_cast<size_t>(b_id)];
                     ug(b_id) = u_raw(b_id) * static_cast<double>(tau[static_cast<size_t>(bd.a)] * tau[static_cast<size_t>(bd.b)]);
                 }
+                if (!(wx == 1 && wy == 1) && hm_ac_idx < 3) {
+                    hom_mults_ac[static_cast<size_t>(hm_ac_idx++)] = ug;
+                }
                 eval_spectrum(ug, tmpM, tmpG, tmpEps);
-                const double e0 = -tmpEps.sum();
+                const double e_bcs = -tmpEps.cwiseAbs().sum();
+                const double e0 = (tmpEps.size() > 0 && tmpEps(0) < 0.0) ? (e_bcs + 2.0 * std::abs(tmpEps(0))) : e_bcs;
                 if (e0 < best_e0) {
                     best_e0 = e0;
                     u_gs = ug;
+                }
+            }
+        }
+        if (n_co <= 8) {
+            VectorXd u_enum = VectorXd::Ones(n_bonds);
+            const int n_cfg_gs = 1 << n_co;
+            for (int mask = 0; mask < n_cfg_gs; ++mask) {
+                for (int ci = 0; ci < n_co; ++ci) {
+                    u_enum(cotree[static_cast<size_t>(ci)]) = ((mask >> ci) & 1) ? -1.0 : 1.0;
+                }
+                eval_spectrum(u_enum, tmpM, tmpG, tmpEps);
+                const double e_bcs = -tmpEps.cwiseAbs().sum();
+                const double e0 = (tmpEps.size() > 0 && tmpEps(0) < 0.0) ? (e_bcs + 2.0 * std::abs(tmpEps(0))) : e_bcs;
+                if (e0 < best_e0 - 1.0e-13) {
+                    best_e0 = e0;
+                    u_gs = u_enum;
                 }
             }
         }
@@ -1997,7 +2196,7 @@ public:
                 }
             }
         }
-        int64_t total_evals = 4LL + 1LL + static_cast<int64_t>(n_co);
+        int64_t total_evals = 4LL + (n_co <= 8 ? (1LL << n_co) : 0LL) + 1LL + static_cast<int64_t>(n_co);
 
         const bool allow_bkl = (mode == 3) || (mode == 1);
         const bool allow_da = (mode == 2) || (mode == 1);
@@ -2100,14 +2299,19 @@ public:
                                             deltas[static_cast<size_t>(d_cnt++)] = {c_col, dlt};
                                         }
                                     }
+                                    M(r_a, r_b) = -v_old;
+                                    u(b_id) = -u(b_id);
                                     solver.compute(G, Eigen::EigenvaluesOnly);
                                     ++total_evals;
-                                    double lzf_n = 0.0;
                                     for (int m = 0; m < n_cell; ++m) {
-                                        const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
-                                        const double be = beta * ep;
-                                        lzf_n += be + std::log1p(std::exp(-2.0 * be));
+                                        cand_eps(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
                                     }
+                                    if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u, M, cand_eps(0)) < -0.5) {
+                                        cand_eps(0) = -cand_eps(0);
+                                    }
+                                    const double lzf_n = eval_log_zf(cand_eps, beta);
+                                    M(r_a, r_b) = v_old;
+                                    u(b_id) = -u(b_id);
                                     for (int di = 0; di < d_cnt; ++di) {
                                         G(r_b, deltas[static_cast<size_t>(di)].first) -= deltas[static_cast<size_t>(di)].second;
                                         G(deltas[static_cast<size_t>(di)].first, r_b) -= deltas[static_cast<size_t>(di)].second;
@@ -2218,6 +2422,9 @@ public:
                             solver.compute(G, Eigen::EigenvaluesOnly);
                             ++total_evals;
                             for (int m = 0; m < n_cell; ++m) eps(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
+                            if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u, M, eps(0)) < -0.5) {
+                                eps(0) = -eps(0);
+                            }
                             log_zf = eval_log_zf(eps, beta);
                         }
                     } else {
@@ -2271,13 +2478,13 @@ public:
                         u(b_id) = -u(b_id);
                         solver.compute(G, Eigen::EigenvaluesOnly);
                         ++total_evals;
-                        double lzf_new = 0.0;
                         for (int m = 0; m < n_cell; ++m) {
-                            const double ep = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
-                            cand_eps(m) = ep;
-                            const double be = beta * ep;
-                            lzf_new += be + std::log1p(std::exp(-2.0 * be));
+                            cand_eps(m) = std::sqrt(std::max(0.0, solver.eigenvalues()(m)));
                         }
+                        if (n_cell > 0 && sector_parity_sign_bipartite_(s0_par, u, M, cand_eps(0)) < -0.5) {
+                            cand_eps(0) = -cand_eps(0);
+                        }
+                        const double lzf_new = eval_log_zf(cand_eps, beta);
                         const double log_q2 = (lzf_new - log_zf) - d_surr;
                         if (log_q2 >= 0.0 || std::log(uni(gen)) < log_q2) {
                             eps.swap(cand_eps);
@@ -2332,13 +2539,86 @@ public:
                 }
             }
 
+            // Symmetric homology-twist proposal once per sweep (zero vison barrier; leaves w_plaq unchanged)
+            if (hm_ac_idx > 0) {
+                std::uniform_int_distribution<int> hom_dist_ac(0, hm_ac_idx - 1);
+                const VectorXd& hm = hom_mults_ac[static_cast<size_t>(hom_dist_ac(gen))];
+                VectorXd u_cand = u.cwiseProduct(hm);
+                MatrixXd m_cand, g_cand;
+                VectorXd eps_cand;
+                eval_spectrum(u_cand, m_cand, g_cand, eps_cand);
+                ++total_evals;
+                const double lzf_cand = eval_log_zf(eps_cand, beta);
+                const double d_hm = lzf_cand - log_zf;
+                if (d_hm >= 0.0 || std::log(uni(gen)) < d_hm) {
+                    u.swap(u_cand);
+                    if (bipartite) M.swap(m_cand);
+                    G.swap(g_cand);
+                    eps.swap(eps_cand);
+                    log_zf = lzf_cand;
+                    flips_since_refresh = 0;
+                    diff_from_gs = 0;
+                    for (int ci_d = 0; ci_d < n_co; ++ci_d) {
+                        const int bid_d = cotree[static_cast<size_t>(ci_d)];
+                        if (u(bid_d) * u_gs(bid_d) < 0.0) ++diff_from_gs;
+                    }
+                    has_cached_probs = false;
+                    saved_return_ci = -1;
+                    rem_wait = 0;
+                    if (diff_from_gs > 4) accel_mode = false;
+                }
+            }
+
+            // Symmetric 2-cotree-bond pair-flip proposal once per sweep (bridges 2-vison barriers on small tori)
+            if (n_co >= 2) {
+                std::uniform_int_distribution<int> pair_second_dist(0, n_co - 2);
+                const int ci1 = bond_dist(gen);
+                const int ci2_raw = pair_second_dist(gen);
+                const int ci2 = (ci2_raw >= ci1) ? (ci2_raw + 1) : ci2_raw;
+                const int b1 = cotree[static_cast<size_t>(ci1)];
+                const int b2 = cotree[static_cast<size_t>(ci2)];
+                VectorXd u_cand = u;
+                u_cand(b1) = -u_cand(b1);
+                u_cand(b2) = -u_cand(b2);
+                MatrixXd m_cand, g_cand;
+                VectorXd eps_cand;
+                eval_spectrum(u_cand, m_cand, g_cand, eps_cand);
+                ++total_evals;
+                const double lzf_cand = eval_log_zf(eps_cand, beta);
+                const double d_pr = lzf_cand - log_zf;
+                if (d_pr >= 0.0 || std::log(uni(gen)) < d_pr) {
+                    u.swap(u_cand);
+                    if (bipartite) M.swap(m_cand);
+                    G.swap(g_cand);
+                    eps.swap(eps_cand);
+                    log_zf = lzf_cand;
+                    flips_since_refresh = 0;
+                    for (int bf : {b1, b2}) {
+                        for (int p_id : bond_to_plaqs[static_cast<size_t>(bf)]) {
+                            const int8_t old_w = w_plaq[static_cast<size_t>(p_id)];
+                            w_plaq[static_cast<size_t>(p_id)] = static_cast<int8_t>(-old_w);
+                            sum_w -= 2 * static_cast<int>(old_w);
+                        }
+                    }
+                    diff_from_gs = 0;
+                    for (int ci_d = 0; ci_d < n_co; ++ci_d) {
+                        const int bid_d = cotree[static_cast<size_t>(ci_d)];
+                        if (u(bid_d) * u_gs(bid_d) < 0.0) ++diff_from_gs;
+                    }
+                    has_cached_probs = false;
+                    saved_return_ci = -1;
+                    rem_wait = 0;
+                    if (diff_from_gs > 4) accel_mode = false;
+                }
+            }
+
             if (sw >= n_therm) {
                 const int mi = sw - n_therm;
                 sweep_masks(mi) = pack_w_mask();
-                double ef = 0.0;
-                for (int m = 0; m < n_cell; ++m) {
-                    ef -= eps(m) * std::tanh(beta * eps(m));
-                }
+                auto [lz_m, ef, var_h, sf] = projected_sector_moments_signed_eps_(eps, beta);
+                (void)lz_m;
+                (void)var_h;
+                (void)sf;
                 e_trace(mi) = ef / static_cast<double>(P_);
                 w_trace(mi) = static_cast<double>(sum_w) / static_cast<double>(std::max(1, n_plaq));
             }
@@ -2362,6 +2642,202 @@ private:
         int e1;
         int e2;
     };
+
+    double parity_projection_base_sign_() const {
+        const int n_cell = P_ / 2;
+        auto ch_slot = [](char ch) noexcept -> int { return (ch == 'x') ? 0 : ((ch == 'y') ? 1 : 2); };
+        std::vector<int> perm;
+        perm.reserve(static_cast<size_t>(4 * P_));
+        for (const auto& bd : bonds_) {
+            perm.push_back(4 * bd.a + ch_slot(bd.ch));
+            perm.push_back(4 * bd.b + ch_slot(bd.ch));
+        }
+        for (int r = 0; r < n_cell; ++r) {
+            perm.push_back(4 * (2 * r) + 3);
+        }
+        for (int r = 0; r < n_cell; ++r) {
+            perm.push_back(4 * (2 * r + 1) + 3);
+        }
+        int64_t inv = 0;
+        const size_t np = perm.size();
+        for (size_t i = 0; i < np; ++i) {
+            const int pi = perm[i];
+            for (size_t j = i + 1; j < np; ++j) {
+                if (pi > perm[j]) ++inv;
+            }
+        }
+        const int64_t pair_interleave = (static_cast<int64_t>(n_cell) * static_cast<int64_t>(n_cell - 1)) / 2;
+        return ((inv + static_cast<int64_t>(n_cell) + pair_interleave) & 1LL) ? -1.0 : 1.0;
+    }
+
+    static double prod_u_sign_(const VectorXd& u_vec) noexcept {
+        int neg = 0;
+        for (Eigen::Index i = 0; i < u_vec.size(); ++i) {
+            if (u_vec(i) < 0.0) ++neg;
+        }
+        return (neg & 1) ? -1.0 : 1.0;
+    }
+
+    static int det_sign_real_(MatrixXd a) {
+        const Eigen::Index n = a.rows();
+        if (n == 0 || a.cols() != n) return 0;
+        const double scale = a.cwiseAbs().maxCoeff();
+        if (scale <= 1.0e-300) return 0;
+        int sgn = 1;
+        for (Eigen::Index k = 0; k < n; ++k) {
+            Eigen::Index kp = k;
+            double max_v = std::abs(a(k, k));
+            for (Eigen::Index r = k + 1; r < n; ++r) {
+                const double v = std::abs(a(r, k));
+                if (v > max_v) {
+                    max_v = v;
+                    kp = r;
+                }
+            }
+            if (max_v <= 1.0e-12 * scale) return 0;
+            if (kp != k) {
+                a.row(k).swap(a.row(kp));
+                sgn = -sgn;
+            }
+            const double piv = a(k, k);
+            if (piv < 0.0) sgn = -sgn;
+            if (k + 1 < n) {
+                a.col(k).tail(n - k - 1) /= piv;
+                a.bottomRightCorner(n - k - 1, n - k - 1).noalias() -=
+                    a.col(k).tail(n - k - 1) * a.row(k).tail(n - k - 1);
+            }
+        }
+        return sgn;
+    }
+
+    static int pfaffian_sign_real_(MatrixXd a) {
+        const Eigen::Index n = a.rows();
+        if ((n & 1) != 0 || a.cols() != n) return 0;
+        const double scale = (a.size() > 0) ? a.cwiseAbs().maxCoeff() : 0.0;
+        if (scale <= 1.0e-300) return 0;
+        int sgn = 1;
+        for (Eigen::Index k = 0; k + 1 < n; k += 2) {
+            Eigen::Index kp = k + 1;
+            double max_v = std::abs(a(k + 1, k));
+            for (Eigen::Index r = k + 2; r < n; ++r) {
+                const double v = std::abs(a(r, k));
+                if (v > max_v) {
+                    max_v = v;
+                    kp = r;
+                }
+            }
+            if (kp != k + 1) {
+                a.row(k + 1).swap(a.row(kp));
+                a.col(k + 1).swap(a.col(kp));
+                sgn = -sgn;
+            }
+            const double piv = a(k, k + 1);
+            if (std::abs(piv) <= 1.0e-13 * scale) return 0;
+            if (piv < 0.0) sgn = -sgn;
+            if (k + 2 < n) {
+                const Eigen::Index rem = n - k - 2;
+                Eigen::VectorXd tau = a.row(k).tail(rem).transpose() / piv;
+                Eigen::VectorXd col_k1 = a.col(k + 1).tail(rem);
+                a.bottomRightCorner(rem, rem).noalias() += tau * col_k1.transpose() - col_k1 * tau.transpose();
+            }
+        }
+        return sgn;
+    }
+
+    double sector_parity_sign_bipartite_(
+        double s0_par,
+        const VectorXd& u_vec,
+        const MatrixXd& m_mat,
+        double ep_min
+    ) const {
+        if (ep_min <= 1.0e-12) return 0.0;
+        const int ds = det_sign_real_(m_mat);
+        if (ds == 0) return 0.0;
+        return s0_par * prod_u_sign_(u_vec) * static_cast<double>(ds);
+    }
+
+    double sector_parity_sign_general_(
+        double s0_par,
+        const VectorXd& u_vec,
+        const MatrixXd& k_mat,
+        double ep_min
+    ) const {
+        if (ep_min <= 1.0e-12) return 0.0;
+        const int ps = pfaffian_sign_real_(k_mat);
+        if (ps == 0) return 0.0;
+        return s0_par * prod_u_sign_(u_vec) * static_cast<double>(ps);
+    }
+
+    static std::tuple<double, double, double, double> projected_sector_moments_signed_eps_(
+        const VectorXd& signed_eps,
+        double beta
+    ) noexcept {
+        const Eigen::Index n_m = signed_eps.size();
+        if (n_m == 0) return {0.0, 0.0, 0.0, 0.0};
+        const bool want_odd = (signed_eps(0) < 0.0);
+        const double ep0 = std::abs(signed_eps(0));
+        const double w0 = 2.0 * ep0;
+        double e_bcs = -ep0;
+        for (Eigen::Index m = 1; m < n_m; ++m) {
+            e_bcs -= std::abs(signed_eps(m));
+        }
+
+        double e0 = 1.0, e1 = 0.0, e2 = 0.0;
+        double o0 = 1.0, o1 = 0.0, o2 = 0.0;
+        double log_scale = 0.0;
+        const double scale_down = std::ldexp(1.0, -256);
+        const double log_up = 256.0 * std::log(2.0);
+
+        for (Eigen::Index m = 1; m < n_m; ++m) {
+            const double ep_m = std::max(ep0, std::abs(signed_eps(m)));
+            const double wm = 2.0 * ep_m;
+            const double sig = wm + w0;
+            const double dlt = std::max(0.0, wm - w0);
+            const double b_sig = beta * sig;
+            const double b_dlt = beta * dlt;
+            const double zm = (b_sig > 709.0) ? 0.0 : std::exp(-b_sig);
+            const double ym = (b_dlt > 709.0) ? 0.0 : std::exp(-b_dlt);
+
+            double ne0 = e0 + zm * o0;
+            double ne1 = e1 + zm * (o1 + sig * o0);
+            double ne2 = e2 + zm * (o2 + 2.0 * sig * o1 + sig * sig * o0);
+
+            double no0 = o0 + ym * e0;
+            double no1 = o1 + ym * (e1 + dlt * e0);
+            double no2 = o2 + ym * (e2 + 2.0 * dlt * e1 + dlt * dlt * e0);
+
+            if (ne0 > 1.0e100 || no0 > 1.0e100) {
+                ne0 *= scale_down;
+                ne1 *= scale_down;
+                ne2 *= scale_down;
+                no0 *= scale_down;
+                no1 *= scale_down;
+                no2 *= scale_down;
+                log_scale += log_up;
+            }
+            e0 = ne0;
+            e1 = ne1;
+            e2 = ne2;
+            o0 = no0;
+            o1 = no1;
+            o2 = no2;
+        }
+
+        double log_z = 0.0, e_mean = 0.0, var_h = 0.0;
+        if (want_odd) {
+            log_z = -beta * (e_bcs + w0) + log_scale + std::log(std::max(o0, 1.0e-300));
+            const double dh_mean = o1 / o0;
+            e_mean = (e_bcs + w0) + dh_mean;
+            var_h = std::max(0.0, (o2 / o0) - dh_mean * dh_mean);
+        } else {
+            log_z = -beta * e_bcs + log_scale + std::log(std::max(e0, 1.0e-300));
+            const double dh_mean = e1 / e0;
+            e_mean = e_bcs + dh_mean;
+            var_h = std::max(0.0, (e2 / e0) - dh_mean * dh_mean);
+        }
+        const double sf = std::max(0.0, log_z + beta * e_mean);
+        return {log_z, e_mean, var_h, sf};
+    }
 
     static std::vector<double> bessel_j_table(double z, int max_m) {
         std::vector<double> j(static_cast<size_t>(max_m + 1), 0.0);

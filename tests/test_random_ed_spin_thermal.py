@@ -885,22 +885,7 @@ class TestExactThermodynamics(h.Suite):
         "ftlm exact_full/py": 230 if h.HAS_CPP else 500,
         "symmetry/py": 230 if h.HAS_CPP else 480,
     }
-    KNOWN: Sequence[h.KnownDefect] = (
-        h.KnownDefect(
-            "RE-36",
-            "tpq u1_sectors/cpp",
-            "M (T?) as RE-36",
-            by_value,
-            "the U(1)-sector route returns M_x = M_y = 0 although g_xz or g_yz turns <S^z> into a transverse moment",
-        ),
-        h.KnownDefect(
-            "RE-37",
-            "tpq u1_sectors/cpp",
-            "chi_22 (T?) as RE-37",
-            by_value,
-            "the U(1)-sector route returns chi_zz from g_zz alone: the parts of g_zx and g_zy are missing",
-        ),
-    )
+    KNOWN: Sequence[h.KnownDefect] = ()
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1047,26 +1032,7 @@ class TestPurification(h.Suite):
         **({"purification default/py": 21} if h.HAS_CPP and DEFAULT_RUN else {}),
         **({f"purification {name}/{h.backend_name(h.HAS_CPP)}": 21 for name in VARIANT_NAMES} if DEFAULT_RUN else {}),
     }
-    KNOWN: Sequence[h.KnownDefect] = (
-        h.KnownDefect(
-            "PU-6",
-            "purification*",
-            "chi_?? (T?) as PU-6",
-            by_value,
-            "one-sided field difference: pinning_field and B_spherical_cryst are not seen as breaking time reversal",
-        ),
-        # The middle bond of four spins needs 16 states. The first step makes 7 to 16, depending on the couplings that
-        # cross the middle. Fewer spins need 4 states at most, which the first step makes. The size of the error does
-        # not follow from the model alone, so that this entry covers all quantities of a run whose bond is too small.
-        h.KnownDefect(
-            "RE-38",
-            "purification tdvp1/*",
-            "*",
-            has("bond_too_small"),
-            "evolver='tdvp1' never uses chi_max: the bond dimension of the first step stays, without a warning",
-            always=h.HAS_CPP,
-        ),
-    )
+    KNOWN: Sequence[h.KnownDefect] = ()
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -1314,60 +1280,7 @@ class TestSamplingRoutes(h.Suite):
         **({"sse/py": 12 if h.HAS_CPP else 90} if DEFAULT_RUN else {}),  # needs small models without a sign problem
     }  # fmt: skip
     # `always=h.HAS_CPP`: the few pure-Python cases need not contain the condition.
-    KNOWN: Sequence[h.KnownDefect] = (
-        h.KnownDefect(
-            "RE-32",
-            "sse/*",
-            "M * as RE-32",
-            by_value,
-            "SSE reports M with the wrong sign if the strongest site field points against the measuring direction",
-            always=h.HAS_CPP,
-        ),
-        h.KnownDefect(
-            "RE-33",
-            "sse/*",
-            "* as RE-33",
-            by_value,
-            "without a direction SSE reports |g n| <S_n> and |g n|^2, not the components along the quantization axis n",
-            always=False,  # it needs a graph without field and direction, whose g is not symmetric
-        ),
-        h.KnownDefect(
-            "RE-34",
-            "metts/*",
-            "chi_ab * as RE-34*",
-            by_value,
-            "METTS halves chi_ab if M_b commutes with H but M_a does not (PU-4 was repaired in the purification only)",
-        ),
-        h.KnownDefect(
-            "RE-35",
-            "metts/*",
-            "chi_?? * as *RE-35",
-            by_value,
-            "METTS field step has a floor of 0.015 T, far above k_B T / mu_B for couplings of a few GHz",
-            always=h.HAS_CPP,
-        ),
-        h.KnownDefect(
-            "RE-39",
-            "majorana_qmc/*",
-            "* as RE-39",
-            by_value,
-            "Majorana QMC sums over unphysical states too: no fermion-parity projection, visible at low temperature",
-        ),
-        h.KnownDefect(
-            "RE-40",
-            "run_experiment temperatures/*",
-            "grid from 0",
-            lambda c: True,
-            "run_experiment looks at temperatures[0] only: a grid that starts at 0 gives the ground state only",
-        ),
-        h.KnownDefect(
-            "RE-41",
-            "run_experiment temperatures/majorana_qmc",
-            "one value",
-            lambda c: True,
-            "run_experiment(solver='majorana_qmc') replaces a single temperature by a grid that does not contain it",
-        ),
-    )
+    KNOWN: Sequence[h.KnownDefect] = ()
 
     @classmethod
     def setUpClass(cls) -> None:

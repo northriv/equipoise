@@ -2152,6 +2152,213 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
     }
 }
 
+inline std::vector<int> tdvp1_target_bond_dims_cpp(int n_sites, int d, int chi_max) {
+    if (n_sites <= 1) return {};
+    const int c_cap = std::max(1, chi_max);
+    const int d2 = d * d;
+    const int nb = n_sites - 1;
+    std::vector<int> l_cap(static_cast<size_t>(nb), 1), r_cap(static_cast<size_t>(nb), 1), out(static_cast<size_t>(nb), 1);
+    int cur = 1;
+    for (int i = 0; i < nb; ++i) {
+        const int64_t nxt = std::min<int64_t>(c_cap, static_cast<int64_t>(cur) * d2);
+        cur = static_cast<int>(nxt);
+        l_cap[static_cast<size_t>(i)] = cur;
+    }
+    cur = 1;
+    for (int i = nb - 1; i >= 0; --i) {
+        const int64_t nxt = std::min<int64_t>(c_cap, static_cast<int64_t>(cur) * d2);
+        cur = static_cast<int>(nxt);
+        r_cap[static_cast<size_t>(i)] = cur;
+    }
+    for (int i = 0; i < nb; ++i) {
+        out[static_cast<size_t>(i)] = std::min({c_cap, l_cap[static_cast<size_t>(i)], r_cap[static_cast<size_t>(i)]});
+    }
+    return out;
+}
+
+inline Eigen::MatrixXcd orthonormal_extend_columns_cpp(
+    const Eigen::MatrixXcd& base_cols,
+    const Eigen::MatrixXcd& cand_cols,
+    int target_k,
+    double tol = 1.0e-12
+) {
+    const int rows = static_cast<int>(base_cols.rows());
+    const int k0 = static_cast<int>(base_cols.cols());
+    const int t_k = std::min(rows, target_k);
+    if (k0 >= t_k) return base_cols.leftCols(t_k);
+    Eigen::MatrixXcd q_out = Eigen::MatrixXcd::Zero(rows, t_k);
+    if (k0 > 0) q_out.leftCols(k0) = base_cols;
+    int cur = k0;
+    for (int c_idx = 0; c_idx < static_cast<int>(cand_cols.cols()) && cur < t_k; ++c_idx) {
+        Eigen::VectorXcd v = cand_cols.col(c_idx);
+        const double n_in = v.norm();
+        if (n_in <= 1.0e-30) continue;
+        v /= n_in;
+        for (int pass = 0; pass < 2; ++pass) {
+            if (cur > 0) {
+                Eigen::VectorXcd proj = q_out.leftCols(cur).adjoint() * v;
+                v.noalias() -= q_out.leftCols(cur) * proj;
+            }
+        }
+        const double n_res = v.norm();
+        if (n_res > tol) {
+            q_out.col(cur++) = v / n_res;
+        }
+    }
+    for (int r_idx = 0; r_idx < rows && cur < t_k; ++r_idx) {
+        Eigen::VectorXcd v = Eigen::VectorXcd::Zero(rows);
+        const double ang = 0.6180339887498949 * static_cast<double>(r_idx + 1);
+        v(r_idx) = cd_t(std::cos(ang), std::sin(ang));
+        for (int pass = 0; pass < 2; ++pass) {
+            if (cur > 0) {
+                Eigen::VectorXcd proj = q_out.leftCols(cur).adjoint() * v;
+                v.noalias() -= q_out.leftCols(cur) * proj;
+            }
+        }
+        const double n_res = v.norm();
+        if (n_res > 1.0e-13) {
+            q_out.col(cur++) = v / n_res;
+        }
+    }
+    return q_out.leftCols(cur);
+}
+
+inline void expand_super_mps_for_tdvp1_cpp(
+    std::vector<SuperSiteTensorCpp>& tensors,
+    const std::vector<SparseMpoSiteCpp>& sp_mpo,
+    int chi_max
+) {
+    const int n = static_cast<int>(tensors.size());
+    if (n <= 1 || chi_max <= 1) return;
+    const int d = tensors[0].d;
+    const int d2 = d * d;
+    const auto targets = tdvp1_target_bond_dims_cpp(n, d, chi_max);
+    bool all_ok = true;
+    for (int i = 0; i < n - 1; ++i) {
+        if (tensors[static_cast<size_t>(i)].cr < targets[static_cast<size_t>(i)]) {
+            all_ok = false;
+            break;
+        }
+    }
+    if (all_ok) return;
+
+    // Pass 1 (L -> R): expand each bond i to targets[i] with left-isometric Q_ext and zero-padded R_ext
+    Env3TensorCpp l_env(1, 1, 1, cd_t(1.0, 0.0));
+    for (int i = 0; i < n - 1; ++i) {
+        const int cl = tensors[static_cast<size_t>(i)].cl;
+        const int cr = tensors[static_cast<size_t>(i)].cr;
+        const int t_chi = targets[static_cast<size_t>(i)];
+        Eigen::Map<const RowMatXcd> m_rm(tensors[static_cast<size_t>(i)].data.data(), cl * d2, cr);
+        Eigen::MatrixXcd m_col = m_rm;
+        Eigen::HouseholderQR<Eigen::MatrixXcd> qr(m_col);
+        const int k0 = static_cast<int>(std::min(m_col.rows(), m_col.cols()));
+        Eigen::MatrixXcd q_thin = qr.householderQ() * Eigen::MatrixXcd::Identity(m_col.rows(), k0);
+        Eigen::MatrixXcd r_thin = qr.matrixQR().topRows(k0).triangularView<Eigen::Upper>();
+
+        Eigen::MatrixXcd q_ext;
+        Eigen::MatrixXcd r_ext;
+        if (k0 < t_chi) {
+            const auto& sp_c = sp_mpo[static_cast<size_t>(i)];
+            const int wl = sp_c.wl, wr = sp_c.wr;
+            Eigen::Map<const RowMatXcd> l_mat(l_env.data.data(), cl * wl, cl);
+            Eigen::Map<const RowMatXcd> c_mat(tensors[static_cast<size_t>(i)].data.data(), cl, d2 * cr);
+            RowMatXcd t1_mat = l_mat * c_mat;  // (cl * wl) x (d2 * cr)
+            Eigen::MatrixXcd tang = Eigen::MatrixXcd::Zero(cl * d2, wr * cr);
+            for (const auto& e : sp_c.entries) {
+                for (int bl = 0; bl < cl; ++bl) {
+                    const int r1 = bl * wl + e.u;
+                    for (int a = 0; a < d; ++a) {
+                        const int r2 = (bl * d + e.po) * d + a;
+                        for (int ar = 0; ar < cr; ++ar) {
+                            tang(r2, e.v * cr + ar) += e.val * t1_mat(r1, (e.pi * d + a) * cr + ar);
+                        }
+                    }
+                }
+            }
+            q_ext = orthonormal_extend_columns_cpp(q_thin, tang, t_chi);
+            const int k_ext = static_cast<int>(q_ext.cols());
+            r_ext = Eigen::MatrixXcd::Zero(k_ext, cr);
+            r_ext.topRows(k0) = r_thin;
+        } else {
+            q_ext = q_thin;
+            r_ext = r_thin;
+        }
+        const int k_ext = static_cast<int>(q_ext.cols());
+        RowMatXcd q_rm(q_ext);
+        RowMatXcd r_rm(r_ext);
+        SuperSiteTensorCpp a_new(cl, d, k_ext);
+        std::memcpy(a_new.data.data(), q_rm.data(), a_new.data.size() * sizeof(cd_t));
+        tensors[static_cast<size_t>(i)] = std::move(a_new);
+        l_env = update_left_super_env_sparse(l_env, tensors[static_cast<size_t>(i)], sp_mpo[static_cast<size_t>(i)], false);
+
+        const int cr_nxt = tensors[static_cast<size_t>(i + 1)].cr;
+        Eigen::Map<const RowMatXcd> nxt_map(tensors[static_cast<size_t>(i + 1)].data.data(), cr, d2 * cr_nxt);
+        RowMatXcd nxt_prod = r_rm * nxt_map;
+        SuperSiteTensorCpp a_nxt(k_ext, d, cr_nxt);
+        std::memcpy(a_nxt.data.data(), nxt_prod.data(), a_nxt.data.size() * sizeof(cd_t));
+        tensors[static_cast<size_t>(i + 1)] = std::move(a_nxt);
+    }
+
+    // Pass 2 (R -> L): right-canonicalize while enriching zero-padded rows with right MPO tangent vectors
+    Env3TensorCpp r_env(1, 1, 1, cd_t(1.0, 0.0));
+    for (int i = n - 1; i >= 1; --i) {
+        const int cl = tensors[static_cast<size_t>(i)].cl;
+        const int cr = tensors[static_cast<size_t>(i)].cr;
+        const int t_chi = targets[static_cast<size_t>(i - 1)];
+        Eigen::Map<const RowMatXcd> m_rm(tensors[static_cast<size_t>(i)].data.data(), cl, d2 * cr);
+        RowMatXcd u_m, vh_m;
+        Eigen::VectorXd sv_m;
+        thin_svd_rowmat(m_rm, u_m, sv_m, vh_m);
+        const double sv_max = (sv_m.size() > 0) ? sv_m(0) : 0.0;
+        Eigen::MatrixXcd base_cols(d2 * cr, 0);
+        if (sv_max > 0.0) {
+            int keep_m = 0;
+            for (int r = 0; r < static_cast<int>(sv_m.size()); ++r) {
+                if (sv_m(r) > 1.0e-15 * sv_max) ++keep_m;
+            }
+            keep_m = std::max(1, std::min({keep_m, t_chi, static_cast<int>(vh_m.rows())}));
+            base_cols = Eigen::MatrixXcd(vh_m.topRows(keep_m)).adjoint();
+        }
+        Eigen::MatrixXcd q_cols;
+        if (static_cast<int>(base_cols.cols()) < t_chi) {
+            const auto& sp_c = sp_mpo[static_cast<size_t>(i)];
+            const int wl = sp_c.wl;
+            Eigen::MatrixXcd tang_r = Eigen::MatrixXcd::Zero(d2 * cr, wl * cl);
+            for (const auto& e : sp_c.entries) {
+                for (int al = 0; al < cl; ++al) {
+                    for (int anc = 0; anc < d; ++anc) {
+                        for (int ar = 0; ar < cr; ++ar) {
+                            const cd_t aval = m_rm(al, (e.pi * d + anc) * cr + ar) * e.val;
+                            if (std::norm(aval) <= 1.0e-32) continue;
+                            for (int br = 0; br < cr; ++br) {
+                                tang_r((e.po * d + anc) * cr + br, e.u * cl + al) +=
+                                    std::conj(aval * r_env.at(br, e.v, ar));
+                            }
+                        }
+                    }
+                }
+            }
+            q_cols = orthonormal_extend_columns_cpp(base_cols, tang_r, t_chi);
+        } else {
+            q_cols = base_cols.leftCols(t_chi);
+        }
+        const int k_r = static_cast<int>(q_cols.cols());
+        RowMatXcd q_rows(q_cols.adjoint());  // (k_r, d2 * cr)
+        RowMatXcd r_left = m_rm * RowMatXcd(q_cols);  // (cl, k_r)
+        SuperSiteTensorCpp a_cur(k_r, d, cr);
+        std::memcpy(a_cur.data.data(), q_rows.data(), a_cur.data.size() * sizeof(cd_t));
+        tensors[static_cast<size_t>(i)] = std::move(a_cur);
+        r_env = update_right_super_env_sparse(r_env, tensors[static_cast<size_t>(i)], sp_mpo[static_cast<size_t>(i)], false);
+
+        const int cl_prv = tensors[static_cast<size_t>(i - 1)].cl;
+        Eigen::Map<const RowMatXcd> prv_map(tensors[static_cast<size_t>(i - 1)].data.data(), cl_prv * d2, cl);
+        RowMatXcd prv_prod = prv_map * r_left;
+        SuperSiteTensorCpp a_prv(cl_prv, d, k_r);
+        std::memcpy(a_prv.data.data(), prv_prod.data(), a_prv.data.size() * sizeof(cd_t));
+        tensors[static_cast<size_t>(i - 1)] = std::move(a_prv);
+    }
+}
+
 // Physical MPO expectation <Psi | M_phys (x) I_anc | Psi>
 inline double expectation_super_physical_mpo_sparse_cpp(
     const std::vector<SuperSiteTensorCpp>& tensors,
@@ -3354,9 +3561,15 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                     log_psi_norm += dl1 + dl2;
                     out.moves += mv1 + mv2;
                 }
+                if (use_tdvp1_only && chi_max > 1) {
+                    detail_thermo::expand_super_mps_for_tdvp1_cpp(tensors, sp_mpo_sites, chi_max);
+                }
             } else if (use_tdvp1_only ||
                        (use_hybrid_tdvp && cur_max_chi >= chi_max &&
                         (tdvp_saturated_steps % 4 != 3))) {
+                if (use_tdvp1_only && chi_max > 1) {
+                    detail_thermo::expand_super_mps_for_tdvp1_cpp(tensors, sp_mpo_sites, chi_max);
+                }
                 double dl = 0.0;
                 detail_thermo::tdvp1_super_symmetric_sweep_sparse_cpp(
                     tensors, sp_mpo_sites, nullptr, dtau, false, dl, last_ents
@@ -3773,7 +3986,7 @@ inline MettsStepOutCpp run_metts_step_cpp(
         }
         for (int a = 0; a < 3; ++a) {
             for (int b = a + 1; b < 3; ++b) {
-                if (ham0.mag_commutes[static_cast<size_t>(a)] && ham0.mag_commutes[static_cast<size_t>(b)]) {
+                if (ham0.mag_commutes[static_cast<size_t>(a)] || ham0.mag_commutes[static_cast<size_t>(b)]) {
                     auto [dm, mab] = detail_thermo::expectation_pure_one_body_sum_and_cov_cpp(
                         mps0, ham0.mag_site_ops[static_cast<size_t>(a)], ham0.mag_site_ops[static_cast<size_t>(b)]
                     );

@@ -1842,84 +1842,13 @@ METADATA_WINS = "with_param has no effect on a to_spec() spec: to_tj_model() pre
 REBUILT = "a rebuilt t-J spec turns unset J, J_perp and V_perp into zeros (V13-77)"
 
 #: Ids with a comment in parentheses are the same finding, seen on another route.
-GROUND_KNOWN = (
-    h.KnownDefect("TT-3 (DMRG)", "dmrg/*", "pair_*", tagged("no_spin_flip"), WICK),
-    h.KnownDefect("TT-3 (run_experiment)", "run_experiment/auto/*", "pair_*", tagged("no_spin_flip"), WICK),
-)
+GROUND_KNOWN: Sequence[h.KnownDefect] = ()
 
-COPY_KNOWN = (
-    # "[!s]*": every rebuilt copy and `with_param`, but not `round_trip/spec/same`.
-    h.KnownDefect("HT-1", "*/spec/[!s]*", "energy", tagged("lost_rungs"), REBUILT),
-    h.KnownDefect("HT-1 (J)", "*/spec/[!s]*", "energy", tagged("lost_J"), REBUILT),
-    h.KnownDefect("RE-26", "with_param/to_spec/[aU]*", "energy", tagged("old_value"), METADATA_WINS),
-    h.KnownDefect(
-        "RE-26 (three-site)", "with_param/to_spec/three*", "energy", tagged("old_value"), METADATA_WINS
-    ),
-    h.KnownDefect(
-        "TJ-8",
-        "spec_input/constructor/*",
-        "energy",
-        tagged("U_only", "ignored"),
-        "the spec constructor ignores U when J is not given and takes J = 0.4",
-    ),
-    h.KnownDefect(
-        "RE-28",
-        "spec_input/*",
-        "energy",
-        lambda c: "ignored" in c.features and bool(c.features & {"g_factor", "mu_b"}),
-        "t-J specs ignore g_ab, g_c and mu_b without a message (other fermion families refuse them)",
-    ),
-    h.KnownDefect(
-        "RE-29",
-        "spec_input/*",
-        "energy",
-        lambda c: "ignored" in c.features and bool(c.features & {"vacancy", "dm", "dm_chain", "impurity"}),
-        "t-J specs ignore vacancy_sites, impurity_site with V_imp, and Dm without a message",
-    ),
-    h.KnownDefect(
-        "RE-27",
-        "pair_binding/*",
-        "[hp]*",  # both quantities, but neither a crash nor their combination
-        tagged("minimal_sz"),
-        "with a field along z, compute_tj_pair_binding takes the lowest |S^z| sector, not the ground state",
-    ),
-    h.KnownDefect(
-        "TM-4",
-        "pair_binding/*",
-        "hole_energies",
-        tagged("lost_mu"),
-        "hole energies of a custom graph leave out -mu N (pair-binding energy not affected)",
-    ),
-)
+COPY_KNOWN: Sequence[h.KnownDefect] = ()
 
-SPECTRA_KNOWN = (
-    # The patterns leave out `ground_energy`, `dynamic_part` and a crash.
-    h.KnownDefect(
-        "HT-11 (Lanczos)",
-        "dynamics/*",
-        "[!gn]*",
-        tagged("states_missed"),
-        "of a ground level with three or more states in a sector above 64 states, Lanczos finds two (V13-88)",
-        always=False,
-    ),
-)
+SPECTRA_KNOWN: Sequence[h.KnownDefect] = ()
 
-THERMAL_KNOWN = (
-    h.KnownDefect(
-        "RE-30",
-        "thermo/purification/*",
-        "[!npr]*",  # u, c, s, f, chi and density; not a crash and not the pair correlations
-        lambda c: "other_unit" in c.features,
-        "the W^I steps of the t-J purification are wrong when energy_scale_meV differs from 1",
-    ),
-    h.KnownDefect(
-        "RE-31",
-        "thermo/purification*/grand_canonical/*",
-        "[sf]",
-        tagged("low_ln_z"),
-        "ln Z starts from an infinite-temperature energy that is 1 meV too high (placeholder identity term)",
-    ),
-)
+THERMAL_KNOWN: Sequence[h.KnownDefect] = ()
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -2358,6 +2287,8 @@ class TestTJTolerances(unittest.TestCase):
             self.assertGreater(failures(1.0, name), 0, name)  # an error that does not depend on the step
 
     def test_known_defects_excuse_only_the_predicted_value(self) -> None:
+        if h.STRICT:
+            self.skipTest("STRICT mode ignores KnownDefect entries")
         # The right route and quantity of a declared defect, but a wrong value that its cause does not explain.
         chain = {k: v for k, v in self.CHAIN.items() if k != "site_potentials"}
         ladder = {**chain, "lx": 2, "ly": 2, "J_perp": 0.7}
@@ -2366,13 +2297,15 @@ class TestTJTolerances(unittest.TestCase):
         lost = losses(ladder, "spec")
         predicted = exact_levels({**ladder, **lost["lost_rungs"]})
         self.assertTrue(h.rejects(1e-8, want, predicted))
+        sample_copy_known = (h.KnownDefect("HT-1", "*/spec/[!s]*", "energy", tagged("lost_rungs"), REBUILT),)
         for got, excused in ((predicted, True), (0.5 * (predicted + want), False), (predicted + 1e-3, False)):
-            led = h.Ledger("copies", COPY_KNOWN)
+            led = h.Ledger("copies", sample_copy_known)
             led.compare(blame(case, got, ladder, lost, 1e-8), "round_trip/spec/dict", "energy", got, want, 1e-8)
             self.assertEqual(not led.failures, excused)
+        sample_ground_known = (h.KnownDefect("TT-3 (DMRG)", "dmrg/*", "pair_*", tagged("no_spin_flip"), WICK),)
         values = [np.array([v]) for v in (0.4, 0.3, 0.2)]  # raw, exact Wick value, value of TT-3
         for got, excused in ((0.2, True), (0.21, False)):
-            led = h.Ledger("pairs", GROUND_KNOWN)
+            led = h.Ledger("pairs", sample_ground_known)
             compare_pair(led, case, "dmrg/py", "pair_rung_conn", [got], values, 1e-6)
             self.assertEqual(not led.failures, excused)
 

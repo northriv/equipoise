@@ -808,11 +808,23 @@ def run_metts_thermodynamics(
             beta = 1.0 / (KB_MEV_PER_K * float(t_k))
             kt = 1.0 / beta
 
-            db_T = (
-                float(finite_field_delta_T)
-                if finite_field_delta_T is not None
-                else max(0.015, min(0.04, 0.035 * min(kt, ext0.energy_scale_typical_meV) / (2.0 * MUB_MEV_PER_T)))
-            )
+            m_scale_muB = [1.0, 1.0, 1.0]
+            for b_ax in range(3):
+                if len(ext0.mag_site_ops_muB[b_ax]) > 0:
+                    ms = max(float(np.linalg.norm(m_op, ord=2)) for m_op in ext0.mag_site_ops_muB[b_ax])
+                    if ms > 1.0e-12:
+                        m_scale_muB[b_ax] = ms
+            if finite_field_delta_T is not None:
+                db_T_axes = [float(finite_field_delta_T)] * 3
+            else:
+                e_ref = min(kt, ext0.energy_scale_typical_meV)
+                db_T_axes = [
+                    max(
+                        1.0e-12,
+                        min(0.04, 0.035 * e_ref / (2.0 * MUB_MEV_PER_T * max(1.0e-3, m_scale_muB[b_ax]))),
+                    )
+                    for b_ax in range(3)
+                ]
             pert_exts: Dict[Tuple[int, int], Tuple[_ExtractedPhysicalHamiltonian, str, List[np.ndarray] | None]] = {}
             pert_keys_cpp: List[Tuple[int, int]] = []
             pert_hams_cpp: List[Dict[str, Any]] = []
@@ -823,7 +835,7 @@ def run_metts_thermodynamics(
                         continue
                     for sgn in (+1, -1):
                         b_vec = [0.0, 0.0, 0.0]
-                        b_vec[b_ax] = float(sgn) * db_T
+                        b_vec[b_ax] = float(sgn) * db_T_axes[b_ax]
                         ext_b = _extract_purification_hamiltonian(
                             sp,
                             energy_scale_meV=e_scale,
@@ -851,7 +863,6 @@ def run_metts_thermodynamics(
             hs_list: List[float] = []
             ms_list: List[float] = []
             mchi_val = 1
-            denom_mev = 2.0 * MUB_MEV_PER_T * db_T * float(n_sites)
 
             def _est_fn(avg: np.ndarray) -> np.ndarray:
                 e_m = float(avg[0])
@@ -865,19 +876,23 @@ def run_metts_thermodynamics(
                 if compute_susceptibility:
                     mm_avg = avg[5:14].reshape(3, 3)
                     for b_ax in range(3):
-                        if axes_methods[b_ax] == "commuting_exact_covariance":
-                            for a_ax in range(3):
-                                if ext0.mag_commutes_with_h[a_ax]:
-                                    cov_ab = float(mm_avg[a_ax, b_ax] - m_m[a_ax] * m_m[b_ax])
-                                    if a_ax == b_ax:
-                                        cov_ab = max(0.0, cov_ab)
-                                    chi_t[a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * (beta * cov_ab / float(n_sites))
-                        else:
+                        if axes_methods[b_ax] != "commuting_exact_covariance":
+                            denom_mev_b = 2.0 * MUB_MEV_PER_T * db_T_axes[b_ax] * float(n_sites)
                             rp_m = max(1.0e-12, float(avg[14 + b_ax]))
                             rm_m = max(1.0e-12, float(avg[26 + b_ax]))
                             mp_vec = avg[17 + 3 * b_ax : 20 + 3 * b_ax] / rp_m
                             mm_vec = avg[29 + 3 * b_ax : 32 + 3 * b_ax] / rm_m
-                            chi_t[:, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_vec - mm_vec) / denom_mev)
+                            chi_t[:, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * ((mp_vec - mm_vec) / denom_mev_b)
+                    for b_ax in range(3):
+                        if axes_methods[b_ax] == "commuting_exact_covariance":
+                            for a_ax in range(3):
+                                if axes_methods[a_ax] == "commuting_exact_covariance":
+                                    cov_ab = float(mm_avg[a_ax, b_ax] - m_m[a_ax] * m_m[b_ax])
+                                    if a_ax == b_ax:
+                                        cov_ab = max(0.0, cov_ab)
+                                    chi_t[a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * (beta * cov_ab / float(n_sites))
+                                else:
+                                    chi_t[a_ax, b_ax] = chi_t[b_ax, a_ax]
                     chi_t = 0.5 * (chi_t + chi_t.T) + ext0.van_vleck_chi_emu_per_mol
                 chi_i = float(np.trace(chi_t) / 3.0)
                 return np.concatenate([[u_s, c_s, chi_i], mag_s, chi_t.reshape(9)])
@@ -938,7 +953,7 @@ def run_metts_thermodynamics(
                             mm_mat[a_i, a_i] = ma2
                         for a_i in range(3):
                             for b_i in range(a_i + 1, 3):
-                                if ext0.mag_commutes_with_h[a_i] and ext0.mag_commutes_with_h[b_i]:
+                                if ext0.mag_commutes_with_h[a_i] or ext0.mag_commutes_with_h[b_i]:
                                     _, mab = _pure_expectation_one_body_sum_and_cov(
                                         mps0, ext0.mag_site_ops_muB[a_i], ext0.mag_site_ops_muB[b_i]
                                     )

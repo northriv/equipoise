@@ -1864,6 +1864,156 @@ def _tdvp1_symmetric_sweep(
     return log_norm, entropies
 
 
+def _tdvp1_target_bond_dims(n_sites: int, d: int, chi_max: int) -> List[int]:
+    """Exact achievable bond dimensions `min(chi_max, d^{2(i+1)}, d^{2(n-1-i)})` for 1-site TDVP."""
+    if n_sites <= 1:
+        return []
+    c_cap = max(1, int(chi_max))
+    d2 = int(d) * int(d)
+    nb = n_sites - 1
+    l_cap = [1] * nb
+    r_cap = [1] * nb
+    cur = 1
+    for i in range(nb):
+        cur = min(c_cap, cur * d2)
+        l_cap[i] = cur
+    cur = 1
+    for i in range(nb - 1, -1, -1):
+        cur = min(c_cap, cur * d2)
+        r_cap[i] = cur
+    return [min(c_cap, l_cap[i], r_cap[i]) for i in range(nb)]
+
+
+def _orthonormal_extend_columns(
+    base_cols: np.ndarray,
+    cand_cols: np.ndarray,
+    target_k: int,
+    tol: float = 1.0e-12,
+) -> np.ndarray:
+    """Extends orthonormal columns `base_cols` `(rows, k0)` to `(rows, target_k)` (`target_k <= rows`)."""
+    rows, k0 = base_cols.shape
+    t_k = min(rows, int(target_k))
+    if k0 >= t_k:
+        return base_cols[:, :t_k]
+    q_out = np.zeros((rows, t_k), dtype=np.complex128)
+    if k0 > 0:
+        q_out[:, :k0] = base_cols
+    cur = k0
+    for c_idx in range(cand_cols.shape[1]):
+        if cur >= t_k:
+            break
+        v = cand_cols[:, c_idx].astype(np.complex128, copy=True)
+        n_in = float(np.linalg.norm(v))
+        if n_in <= 1.0e-30:
+            continue
+        v /= n_in
+        for _ in range(2):
+            if cur > 0:
+                proj = q_out[:, :cur].conj().T @ v
+                v = v - (q_out[:, :cur] @ proj)
+        n_res = float(np.linalg.norm(v))
+        if n_res > tol:
+            q_out[:, cur] = v / n_res
+            cur += 1
+    if cur < t_k:
+        # Deterministic orthogonal completion over standard basis rows
+        for r_idx in range(rows):
+            if cur >= t_k:
+                break
+            v = np.zeros(rows, dtype=np.complex128)
+            ang = 0.6180339887498949 * float(r_idx + 1)
+            v[r_idx] = complex(math.cos(ang), math.sin(ang))
+            for _ in range(2):
+                if cur > 0:
+                    proj = q_out[:, :cur].conj().T @ v
+                    v = v - (q_out[:, :cur] @ proj)
+            n_res = float(np.linalg.norm(v))
+            if n_res > 1.0e-13:
+                q_out[:, cur] = v / n_res
+                cur += 1
+    return q_out[:, :cur]
+
+
+def _expand_super_mps_for_tdvp1(
+    tensors: List[np.ndarray],
+    mpo: LocalOperatorMPO,
+    *,
+    chi_max: int,
+) -> None:
+    """
+    Zero-state-error (`|Psi>` invariant to machine precision) two-pass MPO-enriched isometric
+    subspace expansion so 1-site TDVP (`evolver='tdvp1'`) utilizes the full `min(chi_max, cut_rank)`
+    manifold on every bond and ends right-canonicalized.
+    """
+    n = len(tensors)
+    if n <= 1 or int(chi_max) <= 1:
+        return
+    d = int(tensors[0].shape[1])
+    d2 = d * d
+    targets = _tdvp1_target_bond_dims(n, d, int(chi_max))
+    if all(int(tensors[i].shape[3]) >= targets[i] for i in range(n - 1)):
+        return
+
+    # Pass 1 (L -> R): expand each bond i to target_chi[i] with left-isometric Q_ext and zero-padded R_ext
+    l_env = np.ones((1, 1, 1), dtype=np.complex128)
+    for i in range(n - 1):
+        cl, _, _, cr = tensors[i].shape
+        t_chi = targets[i]
+        m_mat = tensors[i].reshape(cl * d2, cr)
+        q_thin, r_thin = np.linalg.qr(m_mat, mode="reduced")
+        k0 = int(q_thin.shape[1])
+        if k0 < t_chi:
+            # MPO tangent vectors: contract l_env(bl, ul, al), A_i(al, pi, anc, ar), W_i(ul, po, pi, ur)
+            # -> (bl, po, anc; ur, ar) of shape (cl * d2, wr * cr)
+            t1 = np.tensordot(l_env, tensors[i], axes=([2], [0]))  # (bl, ul, pi, anc, ar)
+            t2 = np.tensordot(t1, mpo.tensors[i], axes=([1, 2], [0, 2]))  # (bl, anc, ar, po, ur)
+            tang = t2.transpose(0, 3, 1, 4, 2).reshape(cl * d2, -1)
+            q_ext = _orthonormal_extend_columns(q_thin, tang, t_chi)
+            k_ext = int(q_ext.shape[1])
+            r_ext = np.zeros((k_ext, cr), dtype=np.complex128)
+            r_ext[:k0, :] = r_thin
+        else:
+            q_ext = q_thin
+            k_ext = k0
+            r_ext = r_thin
+        tensors[i] = q_ext.reshape(cl, d, d, k_ext)
+        l_env = _update_left_mpo_env(l_env, tensors[i], mpo.tensors[i])
+        _, _, _, cr_nxt = tensors[i + 1].shape
+        tensors[i + 1] = (r_ext @ tensors[i + 1].reshape(cr, d2 * cr_nxt)).reshape(k_ext, d, d, cr_nxt)
+
+    # Pass 2 (R -> L): right-canonicalize while enriching any zero-padded rows with right MPO tangent vectors
+    r_env = np.ones((1, 1, 1), dtype=np.complex128)
+    for i in range(n - 1, 0, -1):
+        cl, _, _, cr = tensors[i].shape
+        t_chi = targets[i - 1]
+        m_mat = tensors[i].reshape(cl, d2 * cr)  # rows = cl, cols = d2 * cr >= t_chi
+        # Build orthonormal columns in C^{d2 * cr} starting with exact colspace(M^H)
+        u_m, sv_m, vh_m = safe_svd(m_mat)
+        sv_max = float(sv_m[0]) if sv_m.size > 0 else 0.0
+        if sv_max > 0.0:
+            keep_m = int(np.sum(sv_m > 1.0e-15 * sv_max))
+            keep_m = max(1, min(keep_m, t_chi, int(vh_m.shape[0])))
+            base_cols = vh_m[:keep_m, :].conj().T  # (d2 * cr, keep_m)
+        else:
+            base_cols = np.zeros((d2 * cr, 0), dtype=np.complex128)
+        if base_cols.shape[1] < t_chi:
+            # Right MPO tangent vectors: A_i(al, pi, anc, ar), r_env(br, ur, ar), W_i(ul, po, pi, ur)
+            # -> (po, anc, br; ul, al) of shape (d2 * cr, wl * cl)
+            t1 = np.tensordot(tensors[i], r_env, axes=([3], [2]))  # (al, pi, anc, br, ur)
+            t2 = np.tensordot(t1, mpo.tensors[i], axes=([1, 4], [2, 3]))  # (al, anc, br, ul, po)
+            tang_r = np.ascontiguousarray(t2.transpose(4, 1, 2, 3, 0).reshape(d2 * cr, -1)).conj()
+            q_cols = _orthonormal_extend_columns(base_cols, tang_r, t_chi)
+        else:
+            q_cols = base_cols[:, :t_chi]
+        q_rows = q_cols.conj().T  # (k_r, d2 * cr) right-isometric: q_rows @ q_rows^H = I
+        k_r = int(q_rows.shape[0])
+        r_left = m_mat @ q_cols   # (cl, k_r) satisfying r_left @ q_rows == m_mat identically
+        tensors[i] = q_rows.reshape(k_r, d, d, cr)
+        r_env = _update_right_mpo_env(r_env, tensors[i], mpo.tensors[i])
+        cl_prv, _, _, _ = tensors[i - 1].shape
+        tensors[i - 1] = (tensors[i - 1].reshape(cl_prv * d2, cl) @ r_left).reshape(cl_prv, d, d, k_r)
+
+
 def evaluate_super_product_strings_batch(
     states: Sequence[Sequence[np.ndarray]],
     start_sites: Sequence[int],
@@ -2248,11 +2398,15 @@ def _cool_single_trajectory(
                     )
                     log_psi_norm += dl
                     total_moves += mv
+                if use_tdvp1_only and int(chi_max) > 1:
+                    _expand_super_mps_for_tdvp1(tensors, ext.mpo_meV, chi_max=int(chi_max))
             elif use_tdvp1_only or (
                 use_hybrid_tdvp
                 and cur_max_chi >= int(chi_max)
                 and (tdvp_saturated_steps % 4 != 3)
             ):
+                if use_tdvp1_only and int(chi_max) > 1:
+                    _expand_super_mps_for_tdvp1(tensors, ext.mpo_meV, chi_max=int(chi_max))
                 dl, last_ents = _tdvp1_symmetric_sweep(
                     tensors,
                     ext.mpo_meV,
@@ -2381,35 +2535,65 @@ def _cool_single_trajectory(
     return out_d
 
 
-def _spec_is_time_reversal_symmetric(spec: Any) -> bool:
+def _spec_is_time_reversal_symmetric(spec: Any, ext: _ExtractedPhysicalHamiltonian | None = None) -> bool:
     """Returns `True` when `H_0` has zero external magnetic / chiral fields (`<M(-dB)> == -<M(+dB)>` identically)."""
     if hasattr(spec, "is_time_reversal_symmetric"):
-        return bool(spec.is_time_reversal_symmetric())
-    for fld in ("h111", "kappa", "hz", "hx", "hy", "hx_toric", "hz_toric"):
+        if not bool(spec.is_time_reversal_symmetric()):
+            return False
+    for fld in ("h111", "kappa", "hz", "hx", "hy", "hx_toric", "hz_toric", "pinning_field", "hz_imp"):
         val = getattr(spec, fld, None)
         if val is not None and abs(float(val)) > 1.0e-15:
             return False
-    for vec_fld in ("B_cubic", "B_cryst", "layer_fields"):
-        vec = getattr(spec, vec_fld, None)
-        if vec is not None and any(abs(float(x)) > 1.0e-15 for x in vec):
+    b_sph = getattr(spec, "B_spherical_cryst", None)
+    if b_sph is not None and len(b_sph) >= 1 and abs(float(b_sph[0])) > 1.0e-15:
+        return False
+    if hasattr(spec, "resolved_b_cubic") and callable(getattr(spec, "resolved_b_cubic")):
+        b_res = np.asarray(spec.resolved_b_cubic(), dtype=np.float64)
+        if b_res.size > 0 and float(np.linalg.norm(b_res)) > 1.0e-15:
             return False
+    for vec_fld in ("B_cubic", "B_cryst", "B_field", "layer_fields"):
+        vec = getattr(spec, vec_fld, None)
+        if vec is not None and any(abs(float(x)) > 1.0e-15 for x in np.asarray(vec, dtype=np.float64).reshape(-1)):
+            return False
+
+    def _has_nonzero_field_collection(lf_val: Any) -> bool:
+        if lf_val is None:
+            return False
+        if isinstance(lf_val, Mapping):
+            for v in lf_val.values():
+                if float(np.linalg.norm(np.asarray(v, dtype=np.float64))) > 1.0e-15:
+                    return True
+            return False
+        arr_lf = np.asarray(lf_val, dtype=np.float64)
+        return bool(arr_lf.size > 0 and float(np.max(np.abs(arr_lf))) > 1.0e-15)
+
+    for lf_attr in ("local_fields", "site_fields", "local_hz"):
+        if _has_nonzero_field_collection(getattr(spec, lf_attr, None)):
+            return False
+
     meta_sp = getattr(spec, "metadata", None)
     if isinstance(meta_sp, Mapping):
         if "B_cubic_T" in meta_sp:
             if float(np.linalg.norm(np.asarray(meta_sp["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
                 return False
-        for lf_key in ("local_fields", "site_fields"):
-            lf_val = meta_sp.get(lf_key)
-            if lf_val is None:
-                continue
-            if isinstance(lf_val, Mapping):
-                for v in lf_val.values():
-                    if float(np.linalg.norm(np.asarray(v, dtype=np.float64))) > 1.0e-15:
-                        return False
-            else:
-                arr_lf = np.asarray(lf_val, dtype=np.float64)
-                if arr_lf.size > 0 and float(np.max(np.abs(arr_lf))) > 1.0e-15:
-                    return False
+        for lf_key in ("local_fields", "site_fields", "local_hz"):
+            if _has_nonzero_field_collection(meta_sp.get(lf_key)):
+                return False
+
+    if (
+        ext is not None
+        and ext.local_space.kind.startswith("spin")
+        and (ext.physical_frame is None or isinstance(ext.physical_frame, IdentityFrame))
+    ):
+        d = int(ext.local_space.dim)
+        u_trs = np.zeros((d, d), dtype=np.complex128)
+        for j in range(d):
+            u_trs[j, d - 1 - j] = -1.0 if (j & 1) else 1.0
+        tol_trs = 1.0e-13 * max(1.0, float(ext.energy_scale_typical_meV))
+        for h1 in ext.onsite_ops_meV.values():
+            h1_t = u_trs @ np.conj(h1) @ u_trs.conj().T
+            if float(np.linalg.norm(h1_t - h1, ord="fro")) > tol_trs:
+                return False
     return True
 
 
@@ -2574,7 +2758,7 @@ def run_purification_thermodynamics(
                 1.0e-7,
                 min(0.055, 0.04 * e_ref / (max(1.0e-3, m_scale_muB[b_ax]) * MUB_MEV_PER_T)),
             )
-    tr_sym = _spec_is_time_reversal_symmetric(sp)
+    tr_sym = _spec_is_time_reversal_symmetric(sp, ext0)
 
     traj_plan: List[Tuple[str, int, _ExtractedPhysicalHamiltonian, str, str, bool]] = [
         ("base", -1, ext0, ev_used, gauge_norm, u1_active)

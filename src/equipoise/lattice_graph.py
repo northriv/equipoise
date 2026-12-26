@@ -1650,6 +1650,22 @@ class FermionGraphModel:
             if n_up is not None and n_down is not None:
                 self.n_up = int(n_up)
                 self.n_down = int(n_down)
+                if n_elec is not None and self.n_up + self.n_down != int(n_elec):
+                    raise ValueError(
+                        f"Inconsistent (n_up, n_down, n_elec)=({self.n_up}, {self.n_down}, {int(n_elec)})"
+                    )
+            elif n_up is not None and n_elec is not None:
+                self.n_up = int(n_up)
+                self.n_down = int(n_elec) - self.n_up
+            elif n_down is not None and n_elec is not None:
+                self.n_down = int(n_down)
+                self.n_up = int(n_elec) - self.n_down
+            elif n_up is not None:
+                self.n_up = int(n_up)
+                self.n_down = self.n_up
+            elif n_down is not None:
+                self.n_down = int(n_down)
+                self.n_up = self.n_down
             elif n_elec is not None:
                 ne = int(n_elec)
                 self.n_up = (ne + 1) // 2

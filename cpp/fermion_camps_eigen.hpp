@@ -565,7 +565,7 @@ public:
                     nnn_bonds_.push_back({0, 2});
                     nnn_bonds_.push_back({1, 3});
                 } else {
-                    const int lim2 = (periodic_ && n_sites_ >= 5) ? n_sites_ : (n_sites_ - 2);
+                    const int lim2 = (periodic_ && n_sites_ != 4) ? n_sites_ : (n_sites_ - 2);
                     for (int i = 0; i < lim2; ++i) nnn_bonds_.push_back({i, (i + 2) % n_sites_});
                 }
             }

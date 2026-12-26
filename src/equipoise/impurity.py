@@ -464,6 +464,7 @@ class SingleImpurityAndersonChain:
         U_bath: float = 0.0,
         mu_bath: float = 0.0,
         hz_imp: float = 0.0,
+        hz: float = 0.0,
         n_up: int | None = None,
         n_down: int | None = None,
         n_elec: int | None = None,
@@ -490,6 +491,7 @@ class SingleImpurityAndersonChain:
         self.U_bath = float(U_bath)
         self.mu_bath = float(mu_bath)
         self.hz_imp = float(hz_imp)
+        self.hz = float(hz)
 
         if n_up is not None and n_down is not None:
             self.n_up = int(n_up)
@@ -538,6 +540,7 @@ class SingleImpurityAndersonChain:
             and abs(self.U_bath) < 1e-12
             and abs(self.mu_bath) < 1e-12
             and abs(self.hz_imp) < 1e-12
+            and abs(self.hz) < 1e-12
             and self.n_elec == self.n_sites
         )
 
@@ -562,9 +565,9 @@ class SingleImpurityAndersonChain:
         L = self.n_sites
         h1 = np.zeros((L, L), dtype=np.float64)
         sgn_z = 1.0 if spin == "up" else -1.0
-        h1[0, 0] = self.eps_f - 0.5 * sgn_z * self.hz_imp
+        h1[0, 0] = self.eps_f - 0.5 * sgn_z * (self.hz_imp + self.hz)
         for i in range(1, L):
-            h1[i, i] = -self.mu_bath
+            h1[i, i] = -self.mu_bath - 0.5 * sgn_z * self.hz
         for i, j, amp in self.hop_bonds():
             h1[i, j] -= amp
             h1[j, i] -= amp
@@ -594,11 +597,12 @@ class SingleImpurityAndersonChain:
         d_trans = _build_weighted_1p_hop_list(d_masks, d_map, hops)
 
         # Diagonal terms: separate 1-body spin-up + 1-body spin-down + 2-body Hubbard U_i n_{i,up} n_{i,dn}
-        v_up = (self.eps_f - 0.5 * self.hz_imp) * u_occ[:, 0]
-        v_dn = (self.eps_f + 0.5 * self.hz_imp) * d_occ[:, 0]
-        if abs(self.mu_bath) > 1e-15 and L > 1:
-            v_up = v_up - self.mu_bath * np.sum(u_occ[:, 1:], axis=1)
-            v_dn = v_dn - self.mu_bath * np.sum(d_occ[:, 1:], axis=1)
+        hz0 = self.hz_imp + self.hz
+        v_up = (self.eps_f - 0.5 * hz0) * u_occ[:, 0]
+        v_dn = (self.eps_f + 0.5 * hz0) * d_occ[:, 0]
+        if (abs(self.mu_bath) > 1e-15 or abs(self.hz) > 1e-15) and L > 1:
+            v_up = v_up + (-self.mu_bath - 0.5 * self.hz) * np.sum(u_occ[:, 1:], axis=1)
+            v_dn = v_dn + (-self.mu_bath + 0.5 * self.hz) * np.sum(d_occ[:, 1:], axis=1)
 
         u_vec = np.zeros(L, dtype=np.float64)
         u_vec[0] = self.U
@@ -704,20 +708,41 @@ class SingleImpurityAndersonChain:
         w_min = (-w_bound) if (omega_min is None) else float(omega_min)
         w_max = (+w_bound) if (omega_max is None) else float(omega_max)
 
+        eng = None
         if use_cpp and HAS_CPP and hasattr(_cpp, "AndersonImpurityCpp"):
-            eng = _cpp.AndersonImpurityCpp(
-                self.n_sites,
-                self.periodic_bath,
-                self.t,
-                self.V_hyb,
-                self.U,
-                self.eps_f,
-                self.U_bath,
-                self.mu_bath,
-                self.hz_imp,
-                self.n_up,
-                self.n_down,
-            )
+            if abs(self.hz) <= 1e-15:
+                eng = _cpp.AndersonImpurityCpp(
+                    self.n_sites,
+                    self.periodic_bath,
+                    self.t,
+                    self.V_hyb,
+                    self.U,
+                    self.eps_f,
+                    self.U_bath,
+                    self.mu_bath,
+                    self.hz_imp,
+                    self.n_up,
+                    self.n_down,
+                )
+            else:
+                try:
+                    eng = _cpp.AndersonImpurityCpp(
+                        self.n_sites,
+                        self.periodic_bath,
+                        self.t,
+                        self.V_hyb,
+                        self.U,
+                        self.eps_f,
+                        self.U_bath,
+                        self.mu_bath,
+                        self.hz_imp,
+                        self.n_up,
+                        self.n_down,
+                        self.hz,
+                    )
+                except TypeError:
+                    eng = None
+        if eng is not None:
             cpp_res = dict(
                 eng.exact_sector_ed(
                     bool(compute_gap),
@@ -786,6 +811,7 @@ class SingleImpurityAndersonChain:
             and self.n_up < L
             and self.n_down > 0
             and abs(self.hz_imp) < 1e-12
+            and abs(self.hz) < 1e-12
         ):
             dim_s1 = math.comb(L, self.n_up + 1) * math.comb(L, self.n_down - 1)
             if dim_s1 <= 200_000:
@@ -938,7 +964,7 @@ class SingleImpurityAndersonChain:
             "regime_diagnosis": self._classify_impurity_regime(
                 U=self.U,
                 gamma0=self.hybridization_gamma0,
-                hz_imp=self.hz_imp,
+                hz_imp=self.hz_imp + self.hz,
                 imp_s2=imp_s2,
                 singlet_sum=singlet_sum,
                 imp_occ=float(local_density[0]),
@@ -1011,7 +1037,7 @@ class SingleImpurityAndersonChain:
                 return g_ret, w_sum, m1
 
             g_up, wsum_up, m1_up = eval_channel_gf("up")
-            if self.n_up == self.n_down and abs(self.hz_imp) < 1e-13:
+            if self.n_up == self.n_down and abs(self.hz_imp) < 1e-13 and abs(self.hz) < 1e-13:
                 g_dn, wsum_dn, m1_dn = g_up, wsum_up, m1_up
             else:
                 g_dn, wsum_dn, m1_dn = eval_channel_gf("down")
@@ -1021,8 +1047,9 @@ class SingleImpurityAndersonChain:
             a_dn = (-1.0 / math.pi) * np.imag(g_dn)
             a_avg = 0.5 * (a_up + a_dn)
 
-            m1_up_exact = (self.eps_f - 0.5 * self.hz_imp) + self.U * float(n_dn_sites[0])
-            m1_dn_exact = (self.eps_f + 0.5 * self.hz_imp) + self.U * float(n_up_sites[0])
+            hz0_eff = self.hz_imp + self.hz
+            m1_up_exact = (self.eps_f - 0.5 * hz0_eff) + self.U * float(n_dn_sites[0])
+            m1_dn_exact = (self.eps_f + 0.5 * hz0_eff) + self.U * float(n_up_sites[0])
             m1_avg = 0.5 * (m1_up + m1_dn)
             m1_avg_exact = 0.5 * (m1_up_exact + m1_dn_exact)
 
@@ -1098,17 +1125,21 @@ class SingleImpurityAndersonChain:
             raw_terms.extend(t_list)
 
         # Impurity on-site level, Zeeman, and Hubbard U
-        add_monomial([(0, True), (0, False)], self.eps_f - 0.5 * self.hz_imp)
-        add_monomial([(1, True), (1, False)], self.eps_f + 0.5 * self.hz_imp)
+        hz0 = self.hz_imp + self.hz
+        add_monomial([(0, True), (0, False)], self.eps_f - 0.5 * hz0)
+        add_monomial([(1, True), (1, False)], self.eps_f + 0.5 * hz0)
         if abs(self.U) > 1e-15:
             add_monomial([(0, True), (0, False), (1, True), (1, False)], self.U)
 
-        # Bath chemical potential & optional bath Hubbard U_bath
+        # Bath chemical potential, uniform Zeeman hz, & optional bath Hubbard U_bath
+        eb_up = -self.mu_bath - 0.5 * self.hz
+        eb_dn = -self.mu_bath + 0.5 * self.hz
         for i in range(1, self.n_sites):
             qu, qd = 2 * i, 2 * i + 1
-            if abs(self.mu_bath) > 1e-15:
-                add_monomial([(qu, True), (qu, False)], -self.mu_bath)
-                add_monomial([(qd, True), (qd, False)], -self.mu_bath)
+            if abs(eb_up) > 1e-15:
+                add_monomial([(qu, True), (qu, False)], eb_up)
+            if abs(eb_dn) > 1e-15:
+                add_monomial([(qd, True), (qd, False)], eb_dn)
             if abs(self.U_bath) > 1e-15:
                 add_monomial([(qu, True), (qu, False), (qd, True), (qd, False)], self.U_bath)
 
@@ -1181,7 +1212,8 @@ def run_anderson_impurity_camps(
         + abs(model.eps_f)
         + abs(model.mu_bath)
         + abs(model.U_bath)
-        + abs(model.hz_imp),
+        + abs(model.hz_imp)
+        + abs(model.hz),
         1.0,
     )
     lam = max(10.0, 6.0 * e_scale) if (penalty_weight is None) else float(penalty_weight)
@@ -1443,7 +1475,7 @@ def run_anderson_impurity_camps(
         "regime_diagnosis": SingleImpurityAndersonChain._classify_impurity_regime(
             U=model.U,
             gamma0=model.hybridization_gamma0,
-            hz_imp=model.hz_imp,
+            hz_imp=model.hz_imp + model.hz,
             imp_s2=imp_s2,
             singlet_sum=singlet_sum,
             imp_occ=float(local_density[0]),

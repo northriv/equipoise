@@ -61,6 +61,7 @@ import os
 from pathlib import Path
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -1065,7 +1066,9 @@ class FrustratedSpin2DModel:
         res_norm: float | None = None
         var_h: float | None = None
         if k_mag >= 1 and dim_sec <= MAX_PLATEAU_SECTOR_ED_DIM and abs(self.Dm[2]) <= 1.0e-14:
-            apply_h0, block_meta = self._build_bipartite_u1_operator(n_down=k_mag, include_zeeman=False)
+            apply_h0, block_meta = self._build_bipartite_u1_operator(
+                n_down=k_mag, include_zeeman=False, include_site_fields=False
+            )
             psi_vec = np.zeros(block_meta["dim"], dtype=np.float64)
             na = block_meta["n_a"]
             mask_a_low = (1 << na) - 1
@@ -1121,6 +1124,7 @@ class FrustratedSpin2DModel:
         n_down: int,
         *,
         include_zeeman: bool = True,
+        include_site_fields: bool = True,
         max_sector_dim: int = MAX_PLATEAU_SECTOR_ED_DIM,
     ) -> Tuple[Callable[[np.ndarray], np.ndarray], Dict[str, Any]]:
         """
@@ -1154,9 +1158,10 @@ class FrustratedSpin2DModel:
         # Local longitudinal field hz_act[a] (-hz_act[a] * S_a^z)
         hz_act = np.zeros(n_act, dtype=np.float64)
         bz_eff = float(self.eff_field[2]) if include_zeeman else 0.0
+        use_site_hz = bool(include_zeeman or include_site_fields)
         for s_orig, a_idx in site_to_act.items():
-            hv = bz_eff + (float(self.local_hz[s_orig]) if include_zeeman else 0.0)
-            if include_zeeman and abs(self.pinning_field) > 1.0e-15:
+            hv = bz_eff + (float(self.local_hz[s_orig]) if use_site_hz else 0.0)
+            if use_site_hz and abs(self.pinning_field) > 1.0e-15:
                 if int(self.three_color_labels[s_orig]) == int(self.pinning_sublattice):
                     hv += self.pinning_field
             hz_act[a_idx] = hv
@@ -1480,6 +1485,7 @@ class FrustratedSpin2DModel:
         n_down: int | None = None,
         *,
         include_zeeman: bool = True,
+        include_site_fields: bool = True,
         compute_gap: bool = False,
         compute_correlations: bool = True,
         compute_local_sz: bool = True,
@@ -1523,10 +1529,11 @@ class FrustratedSpin2DModel:
 
             site_to_act = {s: idx for idx, s in enumerate(act_sites)}
             bz_eff = float(self.eff_field[2]) if include_zeeman else 0.0
+            use_site_hz = bool(include_zeeman or include_site_fields)
             hz_act: List[float] = []
             for s_orig in act_sites:
-                hv = bz_eff + (float(self.local_hz[s_orig]) if include_zeeman else 0.0)
-                if include_zeeman and abs(self.pinning_field) > 1.0e-15:
+                hv = bz_eff + (float(self.local_hz[s_orig]) if use_site_hz else 0.0)
+                if use_site_hz and abs(self.pinning_field) > 1.0e-15:
                     if int(self.three_color_labels[s_orig]) == int(self.pinning_sublattice):
                         hv += self.pinning_field
                 hz_act.append(hv)
@@ -1563,7 +1570,7 @@ class FrustratedSpin2DModel:
             intra_gap = (
                 float(max(0.0, evals[1] - evals[0]))
                 if (compute_gap and evals.size >= 2)
-                else (0.0 if compute_gap else None)
+                else None
             )
             two_sz = n_act - 2 * nd
             local_sz = np.zeros(self.n_sites, dtype=np.float64)
@@ -1616,7 +1623,10 @@ class FrustratedSpin2DModel:
             return out_cpp
 
         apply_h, meta = self._build_bipartite_u1_operator(
-            nd, include_zeeman=include_zeeman, max_sector_dim=eff_max_dim
+            nd,
+            include_zeeman=include_zeeman,
+            include_site_fields=include_site_fields,
+            max_sector_dim=eff_max_dim,
         )
         dim = int(meta["dim"])
         dtype = meta["dtype"]
@@ -1649,7 +1659,7 @@ class FrustratedSpin2DModel:
             )
 
         e0 = float(evals[0])
-        intra_gap = float(max(0.0, evals[1] - evals[0])) if (compute_gap and evals.size >= 2) else (0.0 if compute_gap else None)
+        intra_gap = float(max(0.0, evals[1] - evals[0])) if (compute_gap and evals.size >= 2) else None
 
         # Site-resolved <S_i^z>
         local_sz = np.zeros(self.n_sites, dtype=np.float64)
@@ -1760,17 +1770,26 @@ class FrustratedSpin2DModel:
         *,
         compute_gap: bool = True,
         seed: int = 42,
+        use_cpp: bool = True,
     ) -> Dict[str, Any]:
         """
         Finds the global ground state across all `U(1)_{S^z}` sectors at the current axial field
         `B_z` (when `self.u1_sz_conserved` holds and `max_sector_dim <= MAX_PLATEAU_SECTOR_ED_DIM`).
         """
         t0 = time.perf_counter()
-        n_act = self.n_sites - len(self.vacancy_sites)
+        vac_set = set(self.vacancy_sites)
+        act_sites = [s for s in range(self.n_sites) if s not in vac_set]
+        n_act = len(act_sites)
         bz_eff = float(self.eff_field[2])
-        # At B_z == 0 and pinning_field == 0 with time-reversal invariance (or even with D_z),
-        # E_0(-S^z) == E_0(+S^z), so scanning n_down = 0 .. n_act // 2 covers every distinct E_0(|S^z|)!
-        symmetric_sz = abs(bz_eff) <= 1.0e-15 and abs(self.pinning_field) <= 1.0e-15
+        # At B_z == 0, pinning_field == 0, and local_hz == 0, E_0(-S^z) == E_0(+S^z) (including with D_z),
+        # so scanning n_down = 0 .. n_act // 2 covers every distinct E_0(|S^z|). Any site-dependent z field
+        # breaks S^z -> -S^z and requires scanning all n_down = 0 .. n_act without doubling levels.
+        has_local_hz = any(abs(float(self.local_hz[s])) > 1.0e-15 for s in act_sites)
+        symmetric_sz = (
+            abs(bz_eff) <= 1.0e-15
+            and abs(self.pinning_field) <= 1.0e-15
+            and not has_local_hz
+        )
         nd_range = range(0, n_act // 2 + 1) if symmetric_sz else range(0, n_act + 1)
 
         best_res: Dict[str, Any] | None = None
@@ -1783,16 +1802,26 @@ class FrustratedSpin2DModel:
                 compute_gap=compute_gap,
                 compute_correlations=False,
                 seed=seed,
+                use_cpp=use_cpp,
             )
             e_nd = float(r_nd["energy"])
+            dim_nd = int(r_nd.get("sector_dimension", 0))
+            intra_g_nd = r_nd.get("intra_sector_gap")
             all_e.append(e_nd)
-            if compute_gap and r_nd.get("intra_sector_gap") is not None:
-                all_e.append(e_nd + float(r_nd["intra_sector_gap"]))
+            if compute_gap and dim_nd > 1 and intra_g_nd is not None:
+                all_e.append(e_nd + float(intra_g_nd))
             if symmetric_sz and (2 * nd != n_act):
-                # Time-reversed partner sector `-S^z` has identical spectrum!
+                # Spin-flipped partner sector `-S^z` has identical spectrum!
                 all_e.append(e_nd)
-            if best_res is None or e_nd < float(best_res["energy"]) - 1.0e-12:
+                if compute_gap and dim_nd > 1 and intra_g_nd is not None:
+                    all_e.append(e_nd + float(intra_g_nd))
+            if best_res is None:
                 best_res = r_nd
+            else:
+                best_e_cur = float(best_res["energy"])
+                cmp_scale = max(1.0e-15, abs(e_nd), abs(best_e_cur))
+                if e_nd < best_e_cur - 1.0e-12 * cmp_scale:
+                    best_res = r_nd
 
         assert best_res is not None
         # Re-evaluate correlations only on the winning ground-state sector!
@@ -1802,11 +1831,13 @@ class FrustratedSpin2DModel:
             compute_gap=compute_gap,
             compute_correlations=True,
             seed=seed,
+            use_cpp=use_cpp,
         )
         all_e_sorted = sorted(all_e)
         global_gap = float(max(0.0, all_e_sorted[1] - all_e_sorted[0])) if (compute_gap and len(all_e_sorted) >= 2) else None
+        e_scale_est = max(1.0e-15, max((abs(v) for v in all_e_sorted), default=1.0))
         win["gap"] = global_gap
-        win["ground_state_degenerate"] = bool(global_gap is not None and global_gap < 1.0e-8)
+        win["ground_state_degenerate"] = bool(global_gap is not None and global_gap < 1.0e-8 * e_scale_est)
         win["szz_corr_matrix"] = None  # keep run_experiment JSON payload compact
         win["elapsed_s"] = time.perf_counter() - t0
         return win
@@ -2085,11 +2116,11 @@ def solve_magnetization_plateaus(
     field_grid_h: Sequence[float] | np.ndarray | None = None,
     field_grid_tesla: Sequence[float] | np.ndarray | None = None,
     temperatures_K: Sequence[float] | None = None,
-    energy_unit: str = "meV",
+    energy_unit: str | None = None,
     field_unit: str = "J",
     j_coupling_value: float | None = None,
     j_coupling_unit: str = "meV",
-    g_zz: float = 2.0,
+    g_zz: float | None = None,
     plateau_enhancement_threshold: float = 1.55,
     min_ordering_peak: float = 0.45,
     collinear_tol: float = 1.0e-9,
@@ -2117,12 +2148,14 @@ def solve_magnetization_plateaus(
     are not derived, so a candidate is not a thermodynamic proof of a plateau.
     """
     t0 = time.perf_counter()
+    sp_resolved: Any = None
     if isinstance(spec_or_model, FrustratedSpin2DModel):
         base_mod = spec_or_model
     else:
         from .lab import SpinModelSpec
 
         sp = spec_or_model if isinstance(spec_or_model, SpinModelSpec) else SpinModelSpec.from_dict(spec_or_model)
+        sp_resolved = sp
         if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice"):
             base_mod = sp.to_frustrated_2d_model()
         elif sp.family == "heisenberg_xyz_chain":
@@ -2136,12 +2169,63 @@ def solve_magnetization_plateaus(
                 raise SectorConservationError(
                     f"Refusing U(1)_Sz plateau solver on XYZ chain: Jx={jx} != Jy={jy} breaks [H, S_tot^z] = 0."
                 )
-            base_mod = _build_1d_chain_as_2d_graph(sp.P, periodic=(sp.bc_x == "periodic"), j_xy=jx, j_z=jz, dm=sp.Dm)
+            p_full = int(sp.resolved_n_sites())
+            vac_tup = tuple(int(v) for v in (sp.vacancy_sites or ()))
+            if p_full - len(set(vac_tup)) < 2:
+                raise ValueError("heisenberg_xyz_chain requires P >= 2 active spins")
+            base_mod = _build_1d_chain_as_2d_graph(
+                p_full,
+                periodic=(sp.bc_x == "periodic" and p_full > 2),
+                j_xy=jx,
+                j_z=jz,
+                dm=sp.Dm,
+                B_field=sp.resolved_b_cubic(),
+                g_tensor=sp.resolved_g_tensor(),
+                mu_b=sp.mu_b,
+                vacancy_sites=vac_tup,
+                pinning_field=sp.pinning_field,
+                pinning_sublattice=sp.pinning_sublattice,
+            )
         else:
             raise ValueError(
                 f"solve_magnetization_plateaus expects 'triangular_2d', 'kagome_2d', 'shastry_sutherland_2d', "
                 f"'custom_spin_lattice', or U(1) 'heisenberg_xyz_chain' (got {sp.family!r})."
             )
+
+        # Honor metadata local_fields on any SpinModelSpec (refusing non-z components that break U(1)_Sz)
+        if isinstance(sp.metadata, Mapping) and sp.metadata.get("local_fields") is not None:
+            lf_arr = np.asarray(sp.metadata["local_fields"], dtype=np.float64).reshape(base_mod.n_sites, 3)
+            vac_chk = set(base_mod.vacancy_sites)
+            act_chk = [s for s in range(base_mod.n_sites) if s not in vac_chk]
+            if act_chk and float(np.max(np.abs(lf_arr[act_chk, :2]))) > 1.0e-13:
+                from .sectors import SectorConservationError
+
+                raise SectorConservationError(
+                    f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: "
+                    "transverse local_fields (x or y) break [H_0, S_tot^z] = 0."
+                )
+            if not sp.is_custom_spin_lattice:
+                base_mod.local_hz = base_mod.local_hz.copy() + lf_arr[:, 2]
+
+    if energy_unit is None:
+        if (
+            sp_resolved is not None
+            and isinstance(sp_resolved.metadata, Mapping)
+            and sp_resolved.metadata.get("energy_unit") is not None
+        ):
+            energy_unit = str(sp_resolved.metadata["energy_unit"])
+        else:
+            energy_unit = "meV"
+
+    if g_zz is None:
+        if sp_resolved is not None:
+            from .ftlm import _resolve_spin_g_tensor
+
+            g_zz = float(_resolve_spin_g_tensor(sp_resolved, None, is_spin1=False)[2, 2])
+        elif np.allclose(base_mod.g_tensor, np.eye(3, dtype=np.float64), atol=1.0e-15):
+            g_zz = 2.0
+        else:
+            g_zz = float(base_mod.g_tensor[2, 2])
 
     if not base_mod.u1_sz_conserved_zero_field:
         from .sectors import SectorConservationError
@@ -2208,38 +2292,62 @@ def solve_magnetization_plateaus(
             )
         if nd_cap < n_act // 2:
             m_min_cov = float(n_act - 2 * nd_cap) / float(n_act)
-            warnings_list.append(
+            win_msg = (
                 f"Partial high-field sector window evaluated (n_down = 0..{nd_cap}, covering m/m_sat in [{m_min_cov:.4f}, 1.0000]); "
                 "the lowest included sector's lower critical field h_c1 is bounded only within the scanned window."
             )
+            warnings_list.append(win_msg)
+            warnings.warn(win_msg, UserWarning, stacklevel=2)
+
+        vac_set_mod = set(base_mod.vacancy_sites)
+        act_sites_mod = [s for s in range(base_mod.n_sites) if s not in vac_set_mod]
+        has_static_site_hz = (
+            abs(float(base_mod.pinning_field)) > 1.0e-15
+            or any(abs(float(base_mod.local_hz[s])) > 1.0e-15 for s in act_sites_mod)
+        )
 
         # Evaluate E_0(S^z) across n_down = nd_cap, nd_cap - 1, ..., 0 (so S^z increases strictly!)
-        need_full_spectrum = temperatures_K is not None and len(temperatures_K) > 0 and (1 << n_act) <= 65_536
+        # For finite-T M(H, T), never average over a truncated sector subset: evaluate all S^z sectors
+        # when tractable (<= 4,096 under a partial window, <= 65,536 on a full [0, 1] scan), else skip with warning.
+        ft_dim_cap = 4_096 if (nd_cap < n_act // 2) else 65_536
+        need_full_spectrum = (
+            temperatures_K is not None
+            and len(temperatures_K) > 0
+            and (1 << n_act) <= ft_dim_cap
+        )
         sector_records: List[Dict[str, Any]] = []
+        neg_sector_records: List[Dict[str, Any]] = []
         full_eigs_by_two_sz: Dict[int, np.ndarray] = {}
+
+        def _eval_full_sector_eigs(nd_val: int) -> None:
+            apply_h0, meta0 = base_mod._build_bipartite_u1_operator(
+                nd_val,
+                include_zeeman=False,
+                include_site_fields=True,
+                max_sector_dim=eff_max_dim,
+            )
+            d0 = int(meta0["dim"])
+            dt0 = meta0["dtype"]
+            hd = np.zeros((d0, d0), dtype=dt0)
+            ecol = np.zeros(d0, dtype=dt0)
+            for c_i in range(d0):
+                ecol[c_i] = 1.0
+                hd[:, c_i] = apply_h0(ecol)
+                ecol[c_i] = 0.0
+            hd = 0.5 * (hd + hd.conj().T)
+            ev_all = np.linalg.eigvalsh(hd)
+            full_eigs_by_two_sz[int(meta0["two_sz"])] = np.asarray(ev_all, dtype=np.float64)
 
         for nd in range(nd_cap, -1, -1):
             stm_check_stopped()
             if need_full_spectrum:
-                apply_h0, meta0 = base_mod._build_bipartite_u1_operator(
-                    nd, include_zeeman=False, max_sector_dim=eff_max_dim
-                )
-                d0 = int(meta0["dim"])
-                dt0 = meta0["dtype"]
-                hd = np.zeros((d0, d0), dtype=dt0)
-                ecol = np.zeros(d0, dtype=dt0)
-                for c_i in range(d0):
-                    ecol[c_i] = 1.0
-                    hd[:, c_i] = apply_h0(ecol)
-                    ecol[c_i] = 0.0
-                hd = 0.5 * (hd + hd.conj().T)
-                ev_all = np.linalg.eigvalsh(hd)
-                full_eigs_by_two_sz[int(meta0["two_sz"])] = np.asarray(ev_all, dtype=np.float64)
+                _eval_full_sector_eigs(nd)
 
             dim_nd = int(math.comb(n_act, nd))
             r_sec = base_mod.exact_u1_sector_ed(
                 n_down=nd,
                 include_zeeman=False,
+                include_site_fields=True,
                 compute_gap=False,
                 compute_correlations=False,
                 compute_local_sz=False,
@@ -2264,49 +2372,123 @@ def solve_magnetization_plateaus(
                 }
             )
 
+        # Complete un-scanned sectors needed for exact finite-T partition sums and/or S^z < 0 site-field asymmetry!
+        if need_full_spectrum:
+            extra_ft_hi = n_act if has_static_site_hz else (n_act // 2)
+            for nd_extra in range(nd_cap + 1, extra_ft_hi + 1):
+                stm_check_stopped()
+                _eval_full_sector_eigs(nd_extra)
+
+        if nd_cap == n_act // 2:
+            if has_static_site_hz:
+                # Static pinning_field / local_hz breaks E_0(-S^z) == E_0(+S^z); evaluate S^z < 0 sectors explicitly!
+                for nd_neg in range(n_act, nd_cap, -1):
+                    stm_check_stopped()
+                    tsz_neg = n_act - 2 * nd_neg
+                    if tsz_neg in full_eigs_by_two_sz:
+                        ev_neg = full_eigs_by_two_sz[tsz_neg]
+                        e0_neg = float(ev_neg[0])
+                        ig_neg = float(ev_neg[1] - ev_neg[0]) if ev_neg.size >= 2 else 0.0
+                        dim_neg = int(ev_neg.size)
+                    else:
+                        dim_neg = int(math.comb(n_act, nd_neg))
+                        r_neg = base_mod.exact_u1_sector_ed(
+                            n_down=nd_neg,
+                            include_zeeman=False,
+                            include_site_fields=True,
+                            compute_gap=False,
+                            compute_correlations=False,
+                            compute_local_sz=False,
+                            compute_variance=False,
+                            k_lowest=2 if dim_neg <= 65_536 else 1,
+                            seed=seed,
+                            max_sector_dim=eff_max_dim,
+                            use_cpp=use_cpp,
+                        )
+                        ev_low_n = r_neg["lowest_eigenvalues"]
+                        e0_neg = float(r_neg["energy"])
+                        ig_neg = float(ev_low_n[1] - ev_low_n[0]) if len(ev_low_n) >= 2 else 0.0
+                    neg_sector_records.append(
+                        {
+                            "n_down": int(nd_neg),
+                            "two_sz": int(tsz_neg),
+                            "sz": 0.5 * float(tsz_neg),
+                            "m_over_msat": float(tsz_neg) / float(max(1, n_act)),
+                            "dim": int(dim_neg),
+                            "energy_zero_field": e0_neg,
+                            "energy_per_spin_zero_field": e0_neg / float(base_mod.n_sites),
+                            "intra_sector_gap": ig_neg,
+                        }
+                    )
+            else:
+                for rec in reversed(sector_records):
+                    if int(rec["two_sz"]) > 0:
+                        tsz_neg = -int(rec["two_sz"])
+                        neg_sector_records.append(
+                            {
+                                "n_down": int(n_act - int(rec["n_down"])),
+                                "two_sz": tsz_neg,
+                                "sz": -float(rec["sz"]),
+                                "m_over_msat": -float(rec["m_over_msat"]),
+                                "dim": int(rec["dim"]),
+                                "energy_zero_field": float(rec["energy_zero_field"]),
+                                "energy_per_spin_zero_field": float(rec["energy_per_spin_zero_field"]),
+                                "intra_sector_gap": float(rec["intra_sector_gap"]),
+                            }
+                        )
+
+        hull_pool: List[Dict[str, Any]] = neg_sector_records + sector_records
+        max_abs_e0 = max((abs(float(r["energy_zero_field"])) for r in hull_pool), default=1.0)
+        e_scale_rel = max_abs_e0 if max_abs_e0 > 0.0 else 1.0
+        eff_collinear_tol = float(collinear_tol) * e_scale_rel
+
         # Lower convex hull over points (sz_k, E0_k) in ascending sz_k!
-        # Also include mirror negative-Sz anchor when full spectrum reaches Sz = 0 or 1/2 so h >= 0 is exact!
         hull_indices: List[int] = []
-        for idx_pt in range(len(sector_records)):
-            sz_i = sector_records[idx_pt]["sz"]
-            e_i = sector_records[idx_pt]["energy_zero_field"]
+        for idx_pt in range(len(hull_pool)):
+            sz_i = hull_pool[idx_pt]["sz"]
+            e_i = hull_pool[idx_pt]["energy_zero_field"]
             while len(hull_indices) >= 2:
                 i1 = hull_indices[-2]
                 i2 = hull_indices[-1]
-                sz1, e1 = sector_records[i1]["sz"], sector_records[i1]["energy_zero_field"]
-                sz2, e2 = sector_records[i2]["sz"], sector_records[i2]["energy_zero_field"]
-                slope_12 = (e2 - e1) / (sz2 - sz1)
-                slope_23 = (e_i - e2) / (sz_i - sz2)
-                # Drop i2 if slope_23 <= slope_12 + collinear_tol (both concave instability AND exact collinear jumps!)
-                if slope_23 <= slope_12 + float(collinear_tol):
+                sz1, e1 = hull_pool[i1]["sz"], hull_pool[i1]["energy_zero_field"]
+                sz2, e2 = hull_pool[i2]["sz"], hull_pool[i2]["energy_zero_field"]
+                e2_chord = e1 + ((e_i - e1) / (sz_i - sz1)) * (sz2 - sz1)
+                # Drop i2 if it sits on or above the chord (concave instability or collinear multiplet jump!)
+                if e2 >= e2_chord - eff_collinear_tol:
                     hull_indices.pop()
                 else:
                     break
             hull_indices.append(idx_pt)
 
-        # Also check if negative slopes appear near Sz = 0 (ferromagnetic spontaneous magnetization at h = 0+):
-        # For h >= 0, minimizing E(Sz) - h Sz with E(-Sz) == E(+Sz) only selects vertices where marginal slope >= 0!
+        # For h = 0+ (h -> 0+), drop strictly decreasing segments AND tie-break degenerate ground multiplets
+        # toward the maximum S^z (matching M(h=0+) and h > 0)!
         while len(hull_indices) >= 2:
             i_first = hull_indices[0]
             i_next = hull_indices[1]
-            slope_01 = (
-                sector_records[i_next]["energy_zero_field"] - sector_records[i_first]["energy_zero_field"]
-            ) / (sector_records[i_next]["sz"] - sector_records[i_first]["sz"])
-            if slope_01 < -float(collinear_tol):
-                hull_indices.pop(0)
+            de_01 = hull_pool[i_next]["energy_zero_field"] - hull_pool[i_first]["energy_zero_field"]
+            dsz_01 = hull_pool[i_next]["sz"] - hull_pool[i_first]["sz"]
+            if nd_cap == n_act // 2:
+                if de_01 <= eff_collinear_tol:
+                    hull_indices.pop(0)
+                else:
+                    break
             else:
-                break
+                if (de_01 / dsz_01) < -eff_collinear_tol:
+                    hull_indices.pop(0)
+                else:
+                    break
 
         # Evaluate structure factors S^{zz}(Q) on hull vertices
-        hull_set = set(hull_indices)
         corr_dim_cap = 5_000_000 if (use_cpp and _can_use_plateau_cpp()) else 250_000
+        hull_two_sz_set = {int(hull_pool[idx_h]["two_sz"]) for idx_h in hull_indices}
         if compute_correlations_on_hull:
             for idx_h in hull_indices:
-                nd_h = int(sector_records[idx_h]["n_down"])
-                if int(sector_records[idx_h]["dim"]) <= corr_dim_cap:
+                nd_h = int(hull_pool[idx_h]["n_down"])
+                if int(hull_pool[idx_h]["dim"]) <= corr_dim_cap:
                     rc = base_mod.exact_u1_sector_ed(
                         n_down=nd_h,
                         include_zeeman=False,
+                        include_site_fields=True,
                         compute_gap=False,
                         compute_correlations=True,
                         compute_variance=False,
@@ -2314,26 +2496,30 @@ def solve_magnetization_plateaus(
                         max_sector_dim=eff_max_dim,
                         use_cpp=use_cpp,
                     )
-                    sector_records[idx_h]["szz_ordering_peak"] = rc.get("szz_ordering_peak")
-                    sector_records[idx_h]["szz_secondary_peak"] = rc.get("szz_secondary_peak")
+                    hull_pool[idx_h]["szz_ordering_peak"] = rc.get("szz_ordering_peak")
+                    hull_pool[idx_h]["szz_secondary_peak"] = rc.get("szz_secondary_peak")
+                    for rec in sector_records:
+                        if int(rec["n_down"]) == nd_h:
+                            rec["szz_ordering_peak"] = rc.get("szz_ordering_peak")
+                            rec["szz_secondary_peak"] = rc.get("szz_secondary_peak")
 
-        for idx_s, rec in enumerate(sector_records):
-            rec["on_lower_convex_hull"] = bool(idx_s in hull_set)
+        for rec in sector_records:
+            rec["on_lower_convex_hull"] = bool(int(rec["two_sz"]) in hull_two_sz_set)
 
         # Build critical-field intervals [h_c1, h_c2] and jump records
         hull_steps: List[Dict[str, Any]] = []
         jumps: List[Dict[str, Any]] = []
         for pos_h, idx_cur in enumerate(hull_indices):
-            cur = sector_records[idx_cur]
+            cur = hull_pool[idx_cur]
             if pos_h == 0:
-                if int(cur["n_down"]) == n_act // 2:
+                if nd_cap == n_act // 2:
                     h_c1 = 0.0
                     lower_bounded = True
                 else:
                     h_c1 = 0.0
                     lower_bounded = False
             else:
-                prev = sector_records[hull_indices[pos_h - 1]]
+                prev = hull_pool[hull_indices[pos_h - 1]]
                 h_c1 = max(
                     0.0,
                     (cur["energy_zero_field"] - prev["energy_zero_field"]) / (cur["sz"] - prev["sz"]),
@@ -2342,13 +2528,13 @@ def solve_magnetization_plateaus(
                 d_two_sz = int(cur["two_sz"]) - int(prev["two_sz"])
                 if d_two_sz > 2:
                     skipped = [
-                        sector_records[k]["two_sz"]
+                        hull_pool[k]["two_sz"]
                         for k in range(hull_indices[pos_h - 1] + 1, idx_cur)
                     ]
                     # Check whether skipped points were collinear (localized non-interacting magnons) or strictly concave
                     max_concavity = 0.0
                     for k in range(hull_indices[pos_h - 1] + 1, idx_cur):
-                        sk = sector_records[k]
+                        sk = hull_pool[k]
                         e_interp = prev["energy_zero_field"] + h_c1 * (sk["sz"] - prev["sz"])
                         max_concavity = max(max_concavity, float(sk["energy_zero_field"] - e_interp))
                     jumps.append(
@@ -2364,14 +2550,14 @@ def solve_magnetization_plateaus(
                             "max_excess_energy_above_hull": max_concavity,
                             "mechanism": (
                                 "collinear_independent_localized_magnons"
-                                if max_concavity <= 10.0 * float(collinear_tol)
+                                if max_concavity <= 10.0 * eff_collinear_tol
                                 else "first_order_metamagnetic_or_bound_multimagnon_jump"
                             ),
                         }
                     )
 
             if pos_h + 1 < len(hull_indices):
-                nxt = sector_records[hull_indices[pos_h + 1]]
+                nxt = hull_pool[hull_indices[pos_h + 1]]
                 h_c2: float | None = max(
                     h_c1,
                     (nxt["energy_zero_field"] - cur["energy_zero_field"]) / (nxt["sz"] - cur["sz"]),
@@ -2381,9 +2567,9 @@ def solve_magnetization_plateaus(
                 h_c2 = None
                 width_h = None
 
-            is_odd_floor = bool((n_act % 2 == 1) and int(cur["two_sz"]) == 1)
+            is_odd_floor = bool((n_act % 2 == 1) and abs(int(cur["two_sz"])) == 1)
             frac_m = Fraction(int(cur["two_sz"]), int(max(1, n_act)))
-            oya = audit_plateau_commensurability(base_mod, frac_m)
+            oya = audit_plateau_commensurability(base_mod, abs(frac_m))
 
             hull_steps.append(
                 {
@@ -2541,19 +2727,17 @@ def solve_magnetization_plateaus(
         )
         primary_field_grid = field_grid_t_out if (resolved_field_unit == "T" and field_grid_t_out is not None) else h_grid
 
-        sz_arr = np.array([rec["sz"] for rec in sector_records], dtype=np.float64)
-        e0_arr = np.array([rec["energy_zero_field"] for rec in sector_records], dtype=np.float64)
-        # Include mirror -Sz sectors if full spectrum was evaluated down to Sz >= 0
-        if nd_cap == n_act // 2:
-            pos_mask = sz_arr > 1.0e-12
-            sz_full = np.concatenate([-sz_arr[pos_mask][::-1], sz_arr])
-            e0_full = np.concatenate([e0_arr[pos_mask][::-1], e0_arr])
-        else:
-            sz_full = sz_arr
-            e0_full = e0_arr
-        e_h_mat = e0_full[None, :] - h_grid[:, None] * sz_full[None, :]
-        best_k = np.argmin(e_h_mat, axis=1)
-        m_zero_t = (2.0 * sz_full[best_k]) / float(max(1, n_act))
+        sz_full = np.array([rec["sz"] for rec in hull_pool], dtype=np.float64)
+        e0_full = np.array([rec["energy_zero_field"] for rec in hull_pool], dtype=np.float64)
+        m_zero_t = np.empty(h_grid.size, dtype=np.float64)
+        for hi, h_val in enumerate(h_grid):
+            hv = float(h_val)
+            e_sh = e0_full - hv * sz_full
+            emin_h = float(np.min(e_sh))
+            tie_tol = eff_collinear_tol if abs(hv) <= 1.0e-15 else (1.0e-12 * max(e_scale_rel, abs(emin_h)))
+            near = np.flatnonzero(e_sh <= emin_h + tie_tol)
+            best_idx = int(near[-1]) if hv >= 0.0 else int(near[0])
+            m_zero_t[hi] = (2.0 * float(sz_full[best_idx])) / float(max(1, n_act))
 
         # Finite-temperature M(H, T) and dM/dH(H, T) from exact sector spectra (when N_active <= 16)
         t_arr_out: np.ndarray | None = None
@@ -2561,21 +2745,25 @@ def solve_magnetization_plateaus(
         chi_diff_out: np.ndarray | None = None
         if temperatures_K is not None and len(temperatures_K) > 0:
             if not need_full_spectrum:
-                warnings_list.append(
-                    f"Exact full-spectrum finite-T M(H, T) skipped because 2^N_active = 2^{n_act} > 65,536; "
+                ft_skip_msg = (
+                    f"Exact full-spectrum finite-T M(H, T) skipped because 2^N_active = 2^{n_act} > {ft_dim_cap:,} "
+                    "(never averaging over a truncated partial sector window); "
                     "use SectorResolvedThermalSolver(..., method='sector_ftlm') or Purification/METTS for larger N."
                 )
+                warnings_list.append(ft_skip_msg)
+                if nd_cap < n_act // 2:
+                    warnings.warn(ft_skip_msg, UserWarning, stacklevel=2)
             elif e_scale_mev is not None:
                 t_arr_out = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
                 m_ft_out = np.zeros((t_arr_out.size, h_grid.size), dtype=np.float64)
                 chi_diff_out = np.zeros((t_arr_out.size, h_grid.size), dtype=np.float64)
 
-                # Build complete +/- two_sz blocks
+                # Build complete +/- two_sz blocks (mirroring -two_sz only when E(-S^z) == E(+S^z)!)
                 all_blocks: List[Tuple[float, np.ndarray]] = []
                 for tsz, evs in sorted(full_eigs_by_two_sz.items()):
                     sz_v = 0.5 * float(tsz)
                     all_blocks.append((sz_v, evs * e_scale_mev))
-                    if tsz > 0:
+                    if (not has_static_site_hz) and tsz > 0 and (-tsz not in full_eigs_by_two_sz):
                         all_blocks.append((-sz_v, evs * e_scale_mev))
 
                 for ti, temp_k in enumerate(t_arr_out):
@@ -2657,17 +2845,29 @@ def _build_1d_chain_as_2d_graph(
     j_xy: float,
     j_z: float,
     dm: Tuple[float, float, float],
+    B_field: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+    g_tensor: np.ndarray | None = None,
+    mu_b: float = 1.0,
+    vacancy_sites: Sequence[int] = (),
+    pinning_field: float = 0.0,
+    pinning_sublattice: int = 0,
 ) -> FrustratedSpin2DModel:
     """Wraps a 1D XXZ+Dz chain into `FrustratedSpin2DModel` (`l2=1`) for cross-checking."""
     mod = FrustratedSpin2DModel(
         "triangular_2d",
         l1=n_sites,
         l2=1,
-        bc_x="periodic" if periodic else "open",
+        bc_x="periodic" if (periodic and n_sites > 2) else "open",
         bc_y="open",
         J=j_xy,
         Jz=j_z,
         Dm=dm,
+        B_field=B_field,
+        g_tensor=g_tensor,
+        mu_b=mu_b,
+        vacancy_sites=vacancy_sites,
+        pinning_field=pinning_field,
+        pinning_sublattice=pinning_sublattice,
     )
     return mod
 

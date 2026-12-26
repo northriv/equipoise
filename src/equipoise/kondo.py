@@ -1646,10 +1646,21 @@ def run_kondo_lattice_camps(
         corr_terms.append((1.0, [(3 * i, "z"), (3 * i + 1, "z")]))
         meta_docc.append((i, idx_t))
 
-    # C_cc[i, j] for i < j via fermion_monomial_hermitian_pauli_terms
+    # C_cc[i, j] and conduction 1-RDM sum_s Re <c_{i,s}^dag c_{j,s}> for i < j via fermion_monomial_hermitian_pauli_terms
     meta_cc: List[Tuple[int, int, float, int]] = []
+    meta_1rdm: List[Tuple[int, int, float, int]] = []
     for i in range(L):
         for j in range(i + 1, L):
+            for sp in (0, 1):
+                _, t_hop = fermion_monomial_hermitian_pauli_terms(
+                    2 * L,
+                    [(2 * i + sp, True), (2 * j + sp, False)],
+                    coeff=1.0,
+                )
+                for w_p, paulis in t_hop:
+                    idx_t = len(corr_terms)
+                    corr_terms.append((1.0, [(3 * (q // 2) + (q % 2), ax) for q, ax in paulis]))
+                    meta_1rdm.append((i, j, w_p, idx_t))
             # s_{c,i} . s_{c,j} = 0.5*(c_{i,u}^dag c_{i,d} c_{j,d}^dag c_{j,u} + h.c.) + 0.25*(n_{i,u}-n_{i,d})(n_{j,u}-n_{j,d})
             _, t_tr = fermion_monomial_hermitian_pauli_terms(
                 2 * L,
@@ -1693,6 +1704,12 @@ def run_kondo_lattice_camps(
         c_cc[i, j] += v
         c_cc[j, i] += v
 
+    one_rdm_c = np.diag(np.asarray(n_c_prof, dtype=np.float64)).copy()
+    for i, j, w_c, idx_t in meta_1rdm:
+        v = w_c * float(c_vals[idx_t])
+        one_rdm_c[i, j] += v
+        one_rdm_c[j, i] += v
+
     bond_ent = np.maximum(0.0, np.asarray(run_out["mps_bond_entropies"], dtype=np.float64))
     ff_ent = bond_ent[0::3]
     fs_ent = bond_ent[1::3]
@@ -1733,6 +1750,7 @@ def run_kondo_lattice_camps(
         "c_ff_matrix": c_ff.tolist(),
         "c_cc_matrix": c_cc.tolist(),
         "c_cf_matrix": c_cf.tolist(),
+        "conduction_one_rdm": one_rdm_c.tolist(),
         "mps_bond_entropies": bond_ent.tolist(),
         "mean_intra_cell_ff_entropy": float(np.mean(ff_ent)) if len(ff_ent) > 0 else 0.0,
         "mean_intra_cell_fs_entropy": float(np.mean(fs_ent)) if len(fs_ent) > 0 else 0.0,
@@ -2707,6 +2725,20 @@ def run_periodic_anderson_camps(
         corr_terms.append((1.0, [(2 * o, "z"), (2 * o + 1, "z")]))
         meta_docc.append((o, idx_t))
 
+    meta_1rdm_pam: List[Tuple[int, int, float, int]] = []
+    for i in range(L):
+        for j in range(i + 1, L):
+            for sp in (0, 1):
+                _, t_1r = fermion_monomial_hermitian_pauli_terms(
+                    model.P,
+                    [(4 * i + sp, True), (4 * j + sp, False)],
+                    coeff=1.0,
+                )
+                for w_p, paulis in t_1r:
+                    idx_t = len(corr_terms)
+                    corr_terms.append((1.0, paulis))
+                    meta_1rdm_pam.append((i, j, w_p, idx_t))
+
     meta_orb: List[Tuple[int, int, float, int]] = []
     for a in range(norb):
         for b in range(a + 1, norb):
@@ -2745,6 +2777,11 @@ def run_periodic_anderson_camps(
     c_cc = c_orb[0::2, 0::2].copy()
     c_ff = c_orb[1::2, 1::2].copy()
     c_cf = c_orb[0::2, 1::2].copy()
+    one_rdm_c = np.diag(np.asarray(nc_prof, dtype=np.float64)).copy()
+    for i, j, w_c, idx_t in meta_1rdm_pam:
+        v = w_c * float(c_vals[idx_t])
+        one_rdm_c[i, j] += v
+        one_rdm_c[j, i] += v
     bond_ent = np.maximum(0.0, np.asarray(run_out["mps_bond_entropies"], dtype=np.float64))
     half_bond_idx_pam = max(0, min(len(bond_ent) - 1, 4 * (L // 2) - 1))
 
@@ -2787,6 +2824,7 @@ def run_periodic_anderson_camps(
         "c_ff_matrix": c_ff.tolist(),
         "c_cc_matrix": c_cc.tolist(),
         "c_cf_matrix": c_cf.tolist(),
+        "conduction_one_rdm": one_rdm_c.tolist(),
         "mps_bond_entropies": bond_ent.tolist(),
         "mps_max_entropy": max(0.0, float(run_out["mps_max_entropy"])),
         "half_cut_entropy": float(bond_ent[half_bond_idx_pam]) if len(bond_ent) > 0 else 0.0,

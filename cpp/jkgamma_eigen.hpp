@@ -1837,8 +1837,32 @@ private:
             mat_svd.bottomLeftCorner(dl, dr) = Eigen::Map<const Eigen::MatrixXcd>(v_opt.data() + 2 * blk_sz, dl, dr);
             mat_svd.bottomRightCorner(dl, dr) = Eigen::Map<const Eigen::MatrixXcd>(v_opt.data() + 3 * blk_sz, dl, dr);
 
-            Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
-            Eigen::VectorXd sv = svd.singularValues();
+            Eigen::VectorXd sv;
+            Eigen::MatrixXcd u_full, v_full;
+            if (mat_svd.allFinite()) {
+                Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                if (svd.singularValues().allFinite() && svd.matrixU().allFinite() && svd.matrixV().allFinite()) {
+                    sv = svd.singularValues();
+                    u_full = svd.matrixU();
+                    v_full = svd.matrixV();
+                } else {
+                    Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                    sv = jsvd.singularValues();
+                    u_full = jsvd.matrixU();
+                    v_full = jsvd.matrixV();
+                }
+            } else {
+                Eigen::MatrixXcd safe_mat = mat_svd.unaryExpr(
+                    [](const std::complex<double>& z) {
+                        return (std::isfinite(z.real()) && std::isfinite(z.imag())) ? z : std::complex<double>(0.0, 0.0);
+                    }
+                );
+                Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(safe_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                sv = jsvd.singularValues();
+                u_full = jsvd.matrixU();
+                v_full = jsvd.matrixV();
+            }
+            sv = sv.cwiseMax(0.0);
             if (sv.norm() > 0.0) sv /= sv.norm();
             int keep = 0;
             for (int i = 0; i < sv.size(); ++i) {
@@ -1846,9 +1870,15 @@ private:
             }
             keep = std::max(1, std::min({keep, chi_max, static_cast<int>(sv.size())}));
             Eigen::VectorXd sk = sv.head(keep);
-            sk /= sk.norm();
-            Eigen::MatrixXcd uk = svd.matrixU().leftCols(keep);
-            Eigen::MatrixXcd vhk = svd.matrixV().adjoint().topRows(keep);
+            const double sk_n = sk.norm();
+            if (sk_n > 0.0) {
+                sk /= sk_n;
+            } else {
+                sk.setZero();
+                sk(0) = 1.0;
+            }
+            Eigen::MatrixXcd uk = u_full.leftCols(keep);
+            Eigen::MatrixXcd vhk = v_full.adjoint().topRows(keep);
 
             if (moving_right) {
                 tensors1[static_cast<size_t>(k)][0] = uk.topRows(dl);
@@ -1907,23 +1937,36 @@ private:
             auto [best_e1, best_ov] = solve_excited_in_fixed_frame_(
                 h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter, seed
             );
-            // Also probe single-qubit X and Z Pauli-flipped seeds in the Clifford frame (directly entering
-            // orthogonal 1-vison flux sectors & matter excitation sectors where random seeds get trapped!)
+            // Also probe single-qubit X, Y, Z and nearest-neighbor 2-qubit XX Pauli-flipped seeds in the Clifford frame
+            // (directly entering orthogonal 1-vison flux sectors, parity cat sectors, & magnon sectors!)
             std::vector<std::pair<double, std::vector<SiteTensor>>> cand_seeds;
             for (int q = 0; q < P_; ++q) {
                 std::vector<SiteTensor> t_x = inc.tensors;
                 std::swap(t_x[static_cast<size_t>(q)][0], t_x[static_cast<size_t>(q)][1]);
                 const double ex_x = measure_table_mps_(h_eff, {}, t_x).sum();
                 cand_seeds.push_back({ex_x, std::move(t_x)});
+                std::vector<SiteTensor> t_y = inc.tensors;
+                std::swap(t_y[static_cast<size_t>(q)][0], t_y[static_cast<size_t>(q)][1]);
+                t_y[static_cast<size_t>(q)][0] *= std::complex<double>(0.0, -1.0);
+                t_y[static_cast<size_t>(q)][1] *= std::complex<double>(0.0, 1.0);
+                const double ex_y = measure_table_mps_(h_eff, {}, t_y).sum();
+                cand_seeds.push_back({ex_y, std::move(t_y)});
                 std::vector<SiteTensor> t_z = inc.tensors;
                 t_z[static_cast<size_t>(q)][1] = -t_z[static_cast<size_t>(q)][1];
                 const double ex_z = measure_table_mps_(h_eff, {}, t_z).sum();
                 cand_seeds.push_back({ex_z, std::move(t_z)});
+                if (q + 1 < P_) {
+                    std::vector<SiteTensor> t_xx = inc.tensors;
+                    std::swap(t_xx[static_cast<size_t>(q)][0], t_xx[static_cast<size_t>(q)][1]);
+                    std::swap(t_xx[static_cast<size_t>(q + 1)][0], t_xx[static_cast<size_t>(q + 1)][1]);
+                    const double ex_xx = measure_table_mps_(h_eff, {}, t_xx).sum();
+                    cand_seeds.push_back({ex_xx, std::move(t_xx)});
+                }
             }
             std::sort(cand_seeds.begin(), cand_seeds.end(),
                       [](const auto& a, const auto& b) { return a.first < b.first; });
             const double e_scale = std::max(1.0, std::abs(inc.obs.energy));
-            const int n_probe = std::min(static_cast<int>(cand_seeds.size()), (P_ <= 12) ? (2 * P_) : 6);
+            const int n_probe = std::min(static_cast<int>(cand_seeds.size()), (P_ <= 12) ? (3 * P_) : 8);
             for (int pi = 0; pi < n_probe; ++pi) {
                 auto [e1_p, ov_p] = solve_excited_in_fixed_frame_(
                     h_eff, inc.tensors, inc.obs.energy, chi_max, n_sweeps, lanczos_iter,
@@ -2355,8 +2398,32 @@ private:
             mat_svd.bottomLeftCorner(dl, dr) = th_opt[2];
             mat_svd.bottomRightCorner(dl, dr) = th_opt[3];
 
-            Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
-            Eigen::VectorXd sv = svd.singularValues();
+            Eigen::VectorXd sv;
+            Eigen::MatrixXcd u_full, v_full;
+            if (mat_svd.allFinite()) {
+                Eigen::BDCSVD<Eigen::MatrixXcd> svd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                if (svd.singularValues().allFinite() && svd.matrixU().allFinite() && svd.matrixV().allFinite()) {
+                    sv = svd.singularValues();
+                    u_full = svd.matrixU();
+                    v_full = svd.matrixV();
+                } else {
+                    Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(mat_svd, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                    sv = jsvd.singularValues();
+                    u_full = jsvd.matrixU();
+                    v_full = jsvd.matrixV();
+                }
+            } else {
+                Eigen::MatrixXcd safe_mat = mat_svd.unaryExpr(
+                    [](const std::complex<double>& z) {
+                        return (std::isfinite(z.real()) && std::isfinite(z.imag())) ? z : std::complex<double>(0.0, 0.0);
+                    }
+                );
+                Eigen::JacobiSVD<Eigen::MatrixXcd> jsvd(safe_mat, Eigen::ComputeThinU | Eigen::ComputeThinV);
+                sv = jsvd.singularValues();
+                u_full = jsvd.matrixU();
+                v_full = jsvd.matrixV();
+            }
+            sv = sv.cwiseMax(0.0);
             if (sv.norm() > 0.0) sv /= sv.norm();
 
             double s_vn = 0.0;
@@ -2370,9 +2437,15 @@ private:
             bond_entropies(k) = s_vn;
 
             Eigen::VectorXd sk = sv.head(keep);
-            sk /= sk.norm();
-            Eigen::MatrixXcd uk = svd.matrixU().leftCols(keep);
-            Eigen::MatrixXcd vhk = svd.matrixV().adjoint().topRows(keep);
+            const double sk_n = sk.norm();
+            if (sk_n > 0.0) {
+                sk /= sk_n;
+            } else {
+                sk.setZero();
+                sk(0) = 1.0;
+            }
+            Eigen::MatrixXcd uk = u_full.leftCols(keep);
+            Eigen::MatrixXcd vhk = v_full.adjoint().topRows(keep);
 
             if (moving_right) {
                 tensors[static_cast<size_t>(k)][0] = uk.topRows(dl);

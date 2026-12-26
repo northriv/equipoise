@@ -139,7 +139,8 @@ public:
         double mu_bath = 0.0,
         double hz_imp = 0.0,
         int n_up = -1,
-        int n_down = -1
+        int n_down = -1,
+        double hz = 0.0
     )
         : n_sites_(n_sites),
           n_bath_(n_sites - 1),
@@ -152,6 +153,7 @@ public:
           U_bath_(U_bath),
           mu_bath_(mu_bath),
           hz_imp_(hz_imp),
+          hz_(hz),
           h_phys_(2 * n_sites),
           h_pen_(2 * n_sites),
           corr_pauli_table_(2 * n_sites) {
@@ -236,7 +238,8 @@ public:
         const double e_var = std::max(0.0, h_psi.squaredNorm() - e0 * e0);
 
         double spin_gap = std::numeric_limits<double>::quiet_NaN();
-        if (compute_gap && n_up_ == n_down_ && n_up_ < L && n_down_ > 0 && std::abs(hz_imp_) < 1e-12) {
+        if (compute_gap && n_up_ == n_down_ && n_up_ < L && n_down_ > 0 &&
+            std::abs(hz_imp_) < 1e-12 && std::abs(hz_) < 1e-12) {
             const int64_t dim_s1 = binom_i64_(L, n_up_ + 1) * binom_i64_(L, n_down_ - 1);
             if (dim_s1 <= 200000) {
                 SectorOperator sec_s1 = build_sector_operator_(n_up_ + 1, n_down_ - 1);
@@ -486,7 +489,7 @@ public:
             auto [g_up, wsum_up, m1_up] = eval_channel_gf(true);
             Eigen::VectorXcd g_dn;
             double wsum_dn = 0.0, m1_dn = 0.0;
-            if (n_up_ == n_down_ && std::abs(hz_imp_) < 1e-13) {
+            if (n_up_ == n_down_ && std::abs(hz_imp_) < 1e-13 && std::abs(hz_) < 1e-13) {
                 g_dn = g_up;
                 wsum_dn = wsum_up;
                 m1_dn = m1_up;
@@ -502,8 +505,9 @@ public:
             obs.greens_re_imp = g_avg.real();
             obs.greens_im_imp = g_avg.imag();
 
-            const double m1_up_exact = (eps_f_ - 0.5 * hz_imp_) + U_ * n_dn_sites(0);
-            const double m1_dn_exact = (eps_f_ + 0.5 * hz_imp_) + U_ * n_up_sites(0);
+            const double hz0_eff = hz_imp_ + hz_;
+            const double m1_up_exact = (eps_f_ - 0.5 * hz0_eff) + U_ * n_dn_sites(0);
+            const double m1_dn_exact = (eps_f_ + 0.5 * hz0_eff) + U_ * n_up_sites(0);
             obs.spectral_weight_sum = 0.5 * (wsum_up + wsum_dn);
             obs.spectral_first_moment = 0.5 * (m1_up + m1_dn);
             obs.spectral_first_moment_exact = 0.5 * (m1_up_exact + m1_dn_exact);
@@ -632,7 +636,8 @@ public:
         int n_trials = 2,
         int coop_rounds = 1,
         bool compute_variance = true,
-        uint64_t seed = 42ULL
+        uint64_t seed = 42ULL,
+        double base_hz = 0.0
     ) {
         using NodeT = CampsFieldStmNode;
         using Shot = Transactional::Snapshot<NodeT>;
@@ -654,7 +659,7 @@ public:
 
         for (int i = 0; i < n_pts; ++i) {
             double t_v = base_t, vh_v = base_V_hyb, u_v = base_U, ef_v = base_eps_f;
-            double ub_v = base_U_bath, mub_v = base_mu_bath, hz_v = base_hz_imp;
+            double ub_v = base_U_bath, mub_v = base_mu_bath, hz_v = base_hz_imp, hzu_v = base_hz;
             const double pv = values(i);
             if (param_name == "U") {
                 u_v = pv;
@@ -665,6 +670,8 @@ public:
                 ef_v = pv;
             } else if (param_name == "hz_imp") {
                 hz_v = pv;
+            } else if (param_name == "hz") {
+                hzu_v = pv;
             } else if (param_name == "U_bath") {
                 ub_v = pv;
             } else if (param_name == "t") {
@@ -676,7 +683,7 @@ public:
             }
 
             models.emplace_back(std::make_unique<AndersonImpurityCpp>(
-                n_sites, periodic_bath, t_v, vh_v, u_v, ef_v, ub_v, mub_v, hz_v, n_up, n_down
+                n_sites, periodic_bath, t_v, vh_v, u_v, ef_v, ub_v, mub_v, hz_v, n_up, n_down, hzu_v
             ));
             models.back()->ensure_pauli_tables_built_();
             stm_nodes[static_cast<size_t>(i)].reset(NodeT::create<NodeT>());
@@ -896,6 +903,7 @@ private:
     double U_bath_ = 0.0;
     double mu_bath_ = 0.0;
     double hz_imp_ = 0.0;
+    double hz_ = 0.0;
     int n_up_ = 4;
     int n_down_ = 4;
     int n_elec_ = 8;
@@ -1059,11 +1067,12 @@ private:
         sec.u_hops = build_weighted_hops_(sec.u_masks, sec.u_map);
         sec.d_hops = build_weighted_hops_(sec.d_masks, sec.d_map);
 
-        Eigen::VectorXd v_up = (eps_f_ - 0.5 * hz_imp_) * sec.u_occ.col(0);
-        Eigen::VectorXd v_dn = (eps_f_ + 0.5 * hz_imp_) * sec.d_occ.col(0);
-        if (std::abs(mu_bath_) > 1e-15 && n_sites_ > 1) {
-            v_up.noalias() -= mu_bath_ * sec.u_occ.rightCols(n_sites_ - 1).rowwise().sum();
-            v_dn.noalias() -= mu_bath_ * sec.d_occ.rightCols(n_sites_ - 1).rowwise().sum();
+        const double hz0 = hz_imp_ + hz_;
+        Eigen::VectorXd v_up = (eps_f_ - 0.5 * hz0) * sec.u_occ.col(0);
+        Eigen::VectorXd v_dn = (eps_f_ + 0.5 * hz0) * sec.d_occ.col(0);
+        if ((std::abs(mu_bath_) > 1e-15 || std::abs(hz_) > 1e-15) && n_sites_ > 1) {
+            v_up.noalias() += (-mu_bath_ - 0.5 * hz_) * sec.u_occ.rightCols(n_sites_ - 1).rowwise().sum();
+            v_dn.noalias() += (-mu_bath_ + 0.5 * hz_) * sec.d_occ.rightCols(n_sites_ - 1).rowwise().sum();
         }
         sec.diag_mat = RowMajorMat::Zero(sec.du, sec.dd);
         for (int iu = 0; iu < sec.du; ++iu) {
@@ -1326,7 +1335,7 @@ private:
         obs.total_spin_s2 = obs.cumulative_screening_s2(L - 1);
         obs.kondo_screening_half_radius = estimate_screening_half_radius_(obs.cumulative_screening_s2, obs.impurity_s2);
         obs.regime_diagnosis = classify_impurity_regime_(
-            U_, obs.hybridization_gamma0, hz_imp_, obs.impurity_s2, obs.impurity_bath_singlet_sum, obs.impurity_occupancy
+            U_, obs.hybridization_gamma0, hz_imp_ + hz_, obs.impurity_s2, obs.impurity_bath_singlet_sum, obs.impurity_occupancy
         );
     }
 
@@ -1362,18 +1371,23 @@ private:
         };
 
         // Impurity site 0 (modes 0 = up, 1 = down)
-        add_mon({{0, true}, {0, false}}, eps_f_ - 0.5 * hz_imp_);
-        add_mon({{1, true}, {1, false}}, eps_f_ + 0.5 * hz_imp_);
+        const double hz0 = hz_imp_ + hz_;
+        add_mon({{0, true}, {0, false}}, eps_f_ - 0.5 * hz0);
+        add_mon({{1, true}, {1, false}}, eps_f_ + 0.5 * hz0);
         if (std::abs(U_) > 1e-15) {
             add_mon({{0, true}, {0, false}, {1, true}, {1, false}}, U_);
         }
 
         // Bath sites 1 .. L - 1
+        const double eb_up = -mu_bath_ - 0.5 * hz_;
+        const double eb_dn = -mu_bath_ + 0.5 * hz_;
         for (int i = 1; i < n_sites_; ++i) {
             const int qu = 2 * i, qd = 2 * i + 1;
-            if (std::abs(mu_bath_) > 1e-15) {
-                add_mon({{qu, true}, {qu, false}}, -mu_bath_);
-                add_mon({{qd, true}, {qd, false}}, -mu_bath_);
+            if (std::abs(eb_up) > 1e-15) {
+                add_mon({{qu, true}, {qu, false}}, eb_up);
+            }
+            if (std::abs(eb_dn) > 1e-15) {
+                add_mon({{qd, true}, {qd, false}}, eb_dn);
             }
             if (std::abs(U_bath_) > 1e-15) {
                 add_mon({{qu, true}, {qu, false}, {qd, true}, {qd, false}}, U_bath_);
@@ -1392,7 +1406,7 @@ private:
 
         const double e_scale = std::max(
             std::abs(t_) + std::abs(V_hyb_) + std::abs(U_) + std::abs(eps_f_) +
-            std::abs(mu_bath_) + std::abs(U_bath_) + std::abs(hz_imp_),
+            std::abs(mu_bath_) + std::abs(U_bath_) + std::abs(hz_imp_) + std::abs(hz_),
             1.0
         );
         const double lam = std::max(10.0, 6.0 * e_scale);

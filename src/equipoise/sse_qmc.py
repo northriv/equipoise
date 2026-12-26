@@ -948,7 +948,7 @@ class SSECompiledLattice:
     site_fields_z_meV: np.ndarray  # (N,) float64 along `quantization_axis`
     quantization_axis: np.ndarray  # (3,) float64
     g_tensor: np.ndarray        # (3, 3) float64
-    g_parallel: float           # `||g @ quantization_axis||`
+    g_parallel: float           # signed `(meas_axis @ g) . quantization_axis`
     chi_vv_parallel_emu_per_mol: float
     area_2d: float
     periodic_axes: Tuple[bool, bool, bool]
@@ -1046,14 +1046,10 @@ class SSECompiledLattice:
             if mb > max_b_prob:
                 max_b_prob = mb
 
-        if b_hat is not None:
-            v_g = b_hat @ g_phys
-            g_par_s = float(v_g @ n_hat)
-            g_par = abs(g_par_s)
-            g_perp = float(np.linalg.norm(v_g - g_par_s * n_hat))
-        else:
-            g_par = float(np.linalg.norm(g_phys @ n_hat))
-            g_perp = 0.0
+        meas_axis = b_hat if b_hat is not None else n_hat
+        v_g = meas_axis @ g_phys
+        g_par = float(v_g @ n_hat)
+        g_perp = float(np.linalg.norm(v_g - g_par * n_hat))
 
         # Classical diagonal/Ising staggered ordering signs minimizing `sum_b J_z[b] s_u s_v`
         # (distinct from the XY bipartite sign-problem gauge `audit.sublattice_signs`).

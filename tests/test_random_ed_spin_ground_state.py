@@ -385,54 +385,7 @@ def _conserves_sz(case: h.Case) -> bool:
 
 
 #: IDs: `docs/audits/audit_findings_appendix.md`; `RE-n` were found by these random tests.
-KNOWN: Sequence[h.KnownDefect] = (
-    h.KnownDefect(
-        "RE-1a", "[ea][du]*", "*", lambda c: _conserves_sz(c) and "vacancy" in c.features,
-        "ED of an XXZ chain with a vacancy searches only the sector nearest S^z = 0 and drops Jz when Jx = 0 "
-        "(lab.py, branch python_xxz_u1_sector_lanczos; the same branch serves chains above 18 sites)",
-    ),
-    h.KnownDefect(
-        "RE-1b", "[ea][du]*", "local S^z", lambda c: _conserves_sz(c) and "magnetized" in c.features,
-        "lab ED of an XXZ chain without a vacancy takes local_sz from the sector nearest S^z = 0 although the ground "
-        "state (whose energy it reports) is in another sector",
-    ),
-    h.KnownDefect(
-        "RE-4", "*mps/*", "energy (excited state)", lambda c: True,
-        "MPS and CAMPS can stop in an excited eigenstate, and the certificate still says 'high' because it looks at "
-        "the variance only; pure-Python CAMPS on the Kitaev torus with kappa does so for most seeds",
-        always=False,
-    ),
-    h.KnownDefect(
-        "HF-9", "*mps/*", "gap (missed level)", lambda c: True,
-        "the excited state of MPS and CAMPS can converge on a higher level, so the gap is too large without a warning",
-        always=False,
-    ),
-    h.KnownDefect(
-        "RE-5", "*mps/cpp", "energy is finite", lambda c: True,
-        "C++ MPS and CAMPS return NaN (None) for some seeds, certified 'high': Eigen 3.4.0 BDCSVD takes the root of a "
-        "rounding error when singular values nearly coincide (lattice_graph_camps_eigen.hpp:731, camps_eigen.hpp:1994)",
-        always=False,
-    ),
-    h.KnownDefect(
-        "RE-5", "*mps/cpp", "no crash", lambda c: c.params["family"] == "kitaev_honeycomb" and "B_cubic" not in c.params,
-        "the same NaN raises TypeError in the free-Majorana cross-check of lab.py",
-        always=False,
-    ),
-    h.KnownDefect(
-        "RE-2", "[ea][du]*", "[gm]*", lambda c: "vacancy" in c.features and c.generator in ("planar", "graph"),
-        "full-space ED keeps a vacancy as a free spin: the gap is 0 and the mean spin counts it",
-    ),
-    h.KnownDefect(
-        "RE-9", "[ea][du]*", "*", lambda c: {"site_fields", "axial"} <= c.features,
-        "with fields on single sites the ED assumes E(-S^z) = E(S^z): S^z < 0 is not searched and every level counts "
-        "twice, so the energy can be too high and the gap 0 (plateaus.py, exact_ground_ed_across_sectors, symmetric_sz)",
-    ),
-    h.KnownDefect(
-        "RE-3", "[ea][du]*", "gap", lambda c: "saturated" in c.features and c.generator in ("planar", "graph"),
-        "sector ED reports gap 0 when the fully polarized state is the ground state: a sector with one state gets "
-        "intra_sector_gap = 0, which enters the list of levels (plateaus.py, exact_ground_ed_across_sectors)",
-    ),
-)
+KNOWN: Sequence[h.KnownDefect] = ()
 
 
 class TestRandomSpinGroundStates(h.Suite):

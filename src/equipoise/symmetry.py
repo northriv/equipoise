@@ -3843,7 +3843,8 @@ class SymmetryReducedSolver:
 
         all_evals_min = min(float(w[0]) for w, _ in dyn_eigs if w.size > 0)
         all_evals_max = max(float(w[-1]) for w, _ in dyn_eigs if w.size > 0)
-        bandwidth = max(1.0, all_evals_max - all_evals_min)
+        spectral_span = max(0.0, float(all_evals_max - all_evals_min))
+        bandwidth = max(1.0, spectral_span)
 
         n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
         times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
@@ -3904,7 +3905,52 @@ class SymmetryReducedSolver:
 
         has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
         need_local_t1 = bool(has_nmr_req and hyperfine_bonds is None)
-        n_q_eff = n_q + (n_s if need_local_t1 else 0)
+
+        # Build deduplicated evaluation wavevector batch `qs_eval`:
+        #   - indices `0 .. n_q - 1`: user/default `qs_use`
+        #   - `neg_q_eval_idx[iq]`: exact `-qs_use[iq]` for FDT `chi''(q, w) = 0.5 [S(q, w) - S^T(-q, -w)]`
+        #   - `bravais_eval_idx[m]`: complete `n_s`-point commensurate Bravais mesh when transitive 1-site torus
+        qs_eval_list: List[np.ndarray] = [qs_use[iq] for iq in range(n_q)]
+        neg_q_eval_idx = np.empty(n_q, dtype=np.int64)
+        for iq in range(n_q):
+            q_neg = -qs_use[iq]
+            found_j = -1
+            for jq, q_cand in enumerate(qs_eval_list):
+                if float(np.linalg.norm(q_cand - q_neg)) <= 1.0e-7:
+                    found_j = jq
+                    break
+            if found_j >= 0:
+                neg_q_eval_idx[iq] = found_j
+            else:
+                neg_q_eval_idx[iq] = len(qs_eval_list)
+                qs_eval_list.append(q_neg)
+
+        q_def_2d = q_def[:, None] if q_def.ndim == 1 else q_def
+        q_def_use = q_def_2d[:, : pos_use.shape[1]]
+        has_bravais_mesh = False
+        bravais_eval_idx = np.empty(0, dtype=np.int64)
+        if dyn_dec.discovery.translation_group_order == n_s and q_def_use.shape[0] == n_s:
+            def_shifts = [_commensurate_q_shift(q_def_use[m]) for m in range(n_s)]
+            if all(s is not None for s in def_shifts) and len(set(def_shifts)) == n_s:
+                has_bravais_mesh = True
+                bravais_eval_idx = np.empty(n_s, dtype=np.int64)
+                for m in range(n_s):
+                    ph_target = np.exp(-1.0j * (pos_use @ q_def_use[m]))
+                    found_m = -1
+                    for jq, q_cand in enumerate(qs_eval_list):
+                        ph_cand = np.exp(-1.0j * (pos_use @ q_cand))
+                        if float(np.max(np.abs(ph_cand - ph_target))) <= 1.0e-7:
+                            found_m = jq
+                            break
+                    if found_m >= 0:
+                        bravais_eval_idx[m] = found_m
+                    else:
+                        bravais_eval_idx[m] = len(qs_eval_list)
+                        qs_eval_list.append(q_def_use[m])
+
+        qs_eval = np.asarray(qs_eval_list, dtype=np.float64).reshape(len(qs_eval_list), pos_use.shape[1])
+        n_q_eval = int(qs_eval.shape[0])
+        n_q_eff = n_q_eval + (n_s if need_local_t1 else 0)
         gw_ten_all = np.zeros((n_t, 3, 3, n_q_eff, n_steps + 1), dtype=np.complex128)
         evaluated_block_pairs = 0
         total_possible_pairs = n_q * len(dyn_dec.blocks) * len(dyn_dec.blocks)
@@ -3945,10 +3991,10 @@ class SymmetryReducedSolver:
             b_nd = [int(blk.quantum_numbers.get("n_down", 0)) for blk in dyn_dec.blocks]
             b_k_id = [k_to_id[tuple(blk.quantum_numbers.get("k_indices", ()))] for blk in dyn_dec.blocks]
 
-            ph_pos_mat = np.zeros((n_q, n_s), dtype=np.complex128)
-            km_partner = np.full((n_q, n_k_sec), -1, dtype=np.int32)
-            for iq in range(n_q):
-                qv = qs_use[iq]
+            ph_pos_mat = np.zeros((n_q_eval, n_s), dtype=np.complex128)
+            km_partner = np.full((n_q_eval, n_k_sec), -1, dtype=np.int32)
+            for iq in range(n_q_eval):
+                qv = qs_eval[iq]
                 ph_pos_mat[iq] = np.exp(-1.0j * (pos_use @ qv)) / math.sqrt(float(n_s))
                 dq_shift = _commensurate_q_shift(qv)
                 if dq_shift is not None:
@@ -3963,7 +4009,7 @@ class SymmetryReducedSolver:
                 mode_id=mode_id,
                 num_sites=n_s,
                 n_t=n_t,
-                n_q=n_q,
+                n_q=n_q_eval,
                 n_steps=n_steps,
                 dt_meV_inv=float(dt_meV_inv),
                 n_k_sectors=n_k_sec,
@@ -3980,7 +4026,7 @@ class SymmetryReducedSolver:
                 ph_pos=ph_pos_mat,
                 g_al=np.ascontiguousarray(g_al, dtype=np.float64),
             )
-            gw_ten_all[:, :, :, :n_q, :] = gw_ten_qt_cpp
+            gw_ten_all[:, :, :, :n_q_eval, :] = gw_ten_qt_cpp
             if need_local_t1:
                 ph_loc = np.eye(n_s, dtype=np.complex128)
                 km_loc = np.full((n_s, n_k_sec), -1, dtype=np.int32)
@@ -4005,7 +4051,7 @@ class SymmetryReducedSolver:
                     ph_pos=ph_loc,
                     g_al=np.ascontiguousarray(g_al, dtype=np.float64),
                 )
-                gw_ten_all[:, :, :, n_q:, :] = gw_loc_cpp
+                gw_ten_all[:, :, :, n_q_eval:, :] = gw_loc_cpp
             evaluated_block_pairs = int(eval_pairs_i64)
             used_cpp_dyn = True
 
@@ -4032,9 +4078,9 @@ class SymmetryReducedSolver:
                     sz_mat[j] = np.where(bit_j == 0, 0.5, -0.5)
                 sz_diag_by_nd[int(nd)] = sz_mat
 
-            for iq in range(n_q):
+            for iq in range(n_q_eval):
                 stm_check_stopped()
-                q_vec = qs_use[iq]
+                q_vec = qs_eval[iq]
                 ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
                 ph_neg = np.conj(ph_pos)  # phases for -q!
                 dq_shift = _commensurate_q_shift(q_vec)
@@ -4087,7 +4133,9 @@ class SymmetryReducedSolver:
                             st_n = dyn_dec.ambient_bases[nd_s]
                             for k_m in k_m_cands:
                                 for b_m in by_sk.get((two_s - 2, k_m), []):
-                                    sp_vm = _apply_s_plus_between_sz_sectors(st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos)
+                                    sp_vm = _apply_s_plus_between_sz_sectors(
+                                        st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos, use_cpp=use_cpp_dyn
+                                    )
                                     e_m = dyn_eigs[b_m][0][None, :]
                                     for b_n in n_blocks:
                                         mat = v_eig_in_amb[b_n].conj().T @ sp_vm  # <n, S, S | S_q^+ | m, S-1, S-1>
@@ -4108,7 +4156,9 @@ class SymmetryReducedSolver:
                             st_n = dyn_dec.ambient_bases[nd_s]
                             st_m = dyn_dec.ambient_bases[nd_s - 1]
                             for b_n in n_blocks:
-                                sp_vn = _apply_s_plus_between_sz_sectors(st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg)
+                                sp_vn = _apply_s_plus_between_sz_sectors(
+                                    st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg, use_cpp=use_cpp_dyn
+                                )
                                 e_n = dyn_eigs[b_n][0][:, None]
                                 for k_m in k_m_cands:
                                     for b_m in by_sk.get((two_s + 2, k_m), []):
@@ -4152,9 +4202,9 @@ class SymmetryReducedSolver:
 
             g_al_c = g_al.astype(np.complex128)
 
-            for iq in range(n_q):
+            for iq in range(n_q_eval):
                 stm_check_stopped()
-                q_vec = qs_use[iq]
+                q_vec = qs_eval[iq]
                 ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
                 ph_neg = np.conj(ph_pos)
                 dq_shift = _commensurate_q_shift(q_vec)
@@ -4212,7 +4262,9 @@ class SymmetryReducedSolver:
                             st_n = dyn_dec.ambient_bases[nd]
                             for k_m in k_m_cands:
                                 for b_m in by_ndk.get((nd + 1, k_m), []):
-                                    sp_vm = _apply_s_plus_between_sz_sectors(st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos)
+                                    sp_vm = _apply_s_plus_between_sz_sectors(
+                                        st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos, use_cpp=use_cpp_dyn
+                                    )
                                     e_m = dyn_eigs[b_m][0][None, :]
                                     for b_n in n_blocks:
                                         mat = v_eig_in_amb[b_n].conj().T @ sp_vm
@@ -4230,7 +4282,9 @@ class SymmetryReducedSolver:
                             st_n = dyn_dec.ambient_bases[nd]
                             st_m = dyn_dec.ambient_bases[nd - 1]
                             for b_n in n_blocks:
-                                sp_vn = _apply_s_plus_between_sz_sectors(st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg)
+                                sp_vn = _apply_s_plus_between_sz_sectors(
+                                    st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg, use_cpp=use_cpp_dyn
+                                )
                                 e_n = dyn_eigs[b_n][0][:, None]
                                 for k_m in k_m_cands:
                                     for b_m in by_ndk.get((nd - 1, k_m), []):
@@ -4294,9 +4348,9 @@ class SymmetryReducedSolver:
                         out += sgn_y[:, None] * vecs[tgt, :]
                 return out
 
-            for iq in range(n_q):
+            for iq in range(n_q_eval):
                 stm_check_stopped()
-                q_vec = qs_use[iq]
+                q_vec = qs_eval[iq]
                 ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
                 dq_shift = _commensurate_q_shift(q_vec)
 
@@ -4345,11 +4399,175 @@ class SymmetryReducedSolver:
                 gw_ten_all[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
 
         gw_ten_qt = gw_ten_all[:, :, :, :n_q, :]
-        gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q:, :], axis=3) if (need_local_t1 and used_cpp_dyn) else None
+        gw_ten_neg_qt = gw_ten_all[:, :, :, neg_q_eval_idx, :]
+        gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q_eval:, :], axis=3) if (need_local_t1 and used_cpp_dyn) else None
+
+        # Exact real-space spacetime correlator C_{ab}(r_j, t; r_0, T) for `source_sites=auto_srcs` (`RE-19`):
+        n_src_sym = len(auto_srcs)
+        src_idx_arr = np.asarray(auto_srcs, dtype=np.int64)
+        gw_ten_st: np.ndarray | None = None
+        if has_bravais_mesh and n_src_sym > 0:
+            gw_bravais_qt = gw_ten_all[:, :, :, bravais_eval_idx, :]
+            inv_ph = np.exp(+1.0j * ((pos_use[None, :, :] - pos_use[src_idx_arr, None, :]) @ q_def_use.T))
+            gw_ten_st = np.einsum("sjm,TabmS->TabsSj", inv_ph, gw_bravais_qt) / float(n_s)
+        elif n_s <= 10 and n_src_sym > 0:
+            if dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
+                by_two_s_st: Dict[int, List[int]] = {}
+                for b_i, blk in enumerate(dyn_dec.blocks):
+                    by_two_s_st.setdefault(int(blk.quantum_numbers["total_spin_two_s"]), []).append(b_i)
+                sz_d_st: Dict[int, np.ndarray] = {}
+                for nd_k, st_nd in dyn_dec.ambient_bases.items():
+                    sz_m = np.zeros((n_s, st_nd.size), dtype=np.float64)
+                    for j in range(n_s):
+                        bj = (st_nd >> np.uint32(n_s - 1 - j)) & np.uint32(1)
+                        sz_m[j] = np.where(bj == 0, 0.5, -0.5)
+                    sz_d_st[int(nd_k)] = sz_m
+                eye_sites = np.eye(n_s, dtype=np.complex128)
+                czz_st = np.zeros((n_t, n_src_sym, n_steps + 1, n_s), dtype=np.complex128)
+                for two_s_v, n_blks in by_two_s_st.items():
+                    sv = 0.5 * float(two_s_v)
+                    nd_v = (n_s - two_s_v) // 2
+                    if two_s_v > 0:
+                        we0 = float((two_s_v + 1) * (sv + 1.0)) / (3.0 * sv)
+                        sz_amb = sz_d_st[nd_v]
+                        for b_n in n_blks:
+                            vn = v_eig_in_amb[b_n]
+                            e_n = dyn_eigs[b_n][0][:, None]
+                            for b_m in n_blks:
+                                mat_j = np.einsum("an,ja,am->jnm", np.conj(vn), sz_amb, v_eig_in_amb[b_m])
+                                if float(np.max(np.abs(mat_j))) <= 1.0e-15:
+                                    continue
+                                cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
+                                osc = np.exp(1.0j * times[:, None, None] * (e_n - dyn_eigs[b_m][0][None, :])[None, :, :])
+                                for ti in range(n_t):
+                                    w_sj = we0 * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
+                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                    if two_s_v >= 2 and (two_s_v - 2) in by_two_s_st:
+                        wem = float(two_s_v + 1) / 6.0
+                        st_m_a = dyn_dec.ambient_bases[nd_v + 1]
+                        st_n_a = dyn_dec.ambient_bases[nd_v]
+                        for b_m in by_two_s_st[two_s_v - 2]:
+                            sp_j_vm = [
+                                _apply_s_plus_between_sz_sectors(
+                                    st_m_a, st_n_a, n_s, v_eig_in_amb[b_m], site_weights=eye_sites[j], use_cpp=use_cpp_dyn
+                                )
+                                for j in range(n_s)
+                            ]
+                            e_m = dyn_eigs[b_m][0][None, :]
+                            for b_n in n_blks:
+                                vn_c = v_eig_in_amb[b_n].conj().T
+                                mat_j = np.stack([vn_c @ sp_j_vm[j] for j in range(n_s)], axis=0)
+                                if float(np.max(np.abs(mat_j))) <= 1.0e-15:
+                                    continue
+                                cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
+                                osc = np.exp(1.0j * times[:, None, None] * (dyn_eigs[b_n][0][:, None] - e_m)[None, :, :])
+                                for ti in range(n_t):
+                                    w_sj = wem * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
+                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                    if (two_s_v + 2) in by_two_s_st:
+                        wep = float(two_s_v + 3) / 6.0
+                        st_n_a = dyn_dec.ambient_bases[nd_v]
+                        st_m_a = dyn_dec.ambient_bases[nd_v - 1]
+                        for b_n in n_blks:
+                            sp_j_vn = [
+                                _apply_s_plus_between_sz_sectors(
+                                    st_n_a, st_m_a, n_s, v_eig_in_amb[b_n], site_weights=eye_sites[j], use_cpp=use_cpp_dyn
+                                )
+                                for j in range(n_s)
+                            ]
+                            e_n = dyn_eigs[b_n][0][:, None]
+                            for b_m in by_two_s_st[two_s_v + 2]:
+                                vm_c = v_eig_in_amb[b_m].conj().T
+                                # <n, S | S_j^- | m, S+1> == conj(<m, S+1 | S_j^+ | n, S>)
+                                mat_j = np.stack([np.conj(vm_c @ sp_j_vn[j]).T for j in range(n_s)], axis=0)
+                                if float(np.max(np.abs(mat_j))) <= 1.0e-15:
+                                    continue
+                                cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
+                                osc = np.exp(1.0j * times[:, None, None] * (e_n - dyn_eigs[b_m][0][None, :])[None, :, :])
+                                for ti in range(n_t):
+                                    w_sj = wep * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
+                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                ggt_st = (g_al @ g_al.T).astype(np.complex128)
+                gw_ten_st = ggt_st[None, :, :, None, None, None] * czz_st[:, None, None, :, :, :]
+            else:
+                full_dim_st = 1 << n_s
+                vf_cols: List[np.ndarray] = []
+                ev_cols: List[np.ndarray] = []
+                pt_cols: List[List[np.ndarray]] = [[] for _ in range(n_t)]
+                for b_i, blk in enumerate(dyn_dec.blocks):
+                    st_b = dyn_dec.ambient_bases[blk.ambient_key]
+                    vf = np.zeros((full_dim_st, blk.dim), dtype=np.complex128)
+                    vf[st_b, :] = v_eig_in_amb[b_i]
+                    vf_cols.append(vf)
+                    ev_cols.append(dyn_eigs[b_i][0])
+                    for ti in range(n_t):
+                        pt_cols[ti].append(p_by_temp[ti][b_i])
+                v_all_st = np.concatenate(vf_cols, axis=1)
+                e_all_st = np.concatenate(ev_cols, axis=0)
+                p_all_st = [np.concatenate(pt_cols[ti], axis=0) for ti in range(n_t)]
+                idx_st = np.arange(full_dim_st, dtype=np.uint32)
+
+                s_eig_st: Dict[Tuple[int, int], np.ndarray] = {}
+                for j in range(n_s):
+                    bit_j = np.uint32(1 << (n_s - 1 - j))
+                    is_dn_j = (idx_st & bit_j) != 0
+                    tgt_j = idx_st ^ bit_j
+                    s_eig_st[(0, j)] = 0.5 * (v_all_st.conj().T @ v_all_st[tgt_j, :])
+                    sgn_y = np.where(is_dn_j, +0.5j, -0.5j)[:, None]
+                    s_eig_st[(1, j)] = v_all_st.conj().T @ (sgn_y * v_all_st[tgt_j, :])
+                    sgn_z = np.where(is_dn_j, -0.5, +0.5)[:, None]
+                    s_eig_st[(2, j)] = v_all_st.conj().T @ (sgn_z * v_all_st)
+
+                o_stacks_st: List[np.ndarray] = []
+                for a_ax in range(3):
+                    o_stacks_st.append(
+                        np.stack(
+                            [
+                                float(g_al[a_ax, 0]) * s_eig_st[(0, j)]
+                                + float(g_al[a_ax, 1]) * s_eig_st[(1, j)]
+                                + float(g_al[a_ax, 2]) * s_eig_st[(2, j)]
+                                for j in range(n_s)
+                            ],
+                            axis=0,
+                        )
+                    )
+                osc_st = np.exp(1.0j * times[:, None, None] * (e_all_st[:, None] - e_all_st[None, :])[None, :, :])
+                gw_ten_st = np.zeros((n_t, 3, 3, n_src_sym, n_steps + 1, n_s), dtype=np.complex128)
+                for ti in range(n_t):
+                    pn_t = p_all_st[ti]
+                    pm_t = pn_t[:, None]
+                    means_st = np.array(
+                        [
+                            [float(np.sum(pn_t * np.real(np.diag(o_stacks_st[a_ax][j])))) for j in range(n_s)]
+                            for a_ax in range(3)
+                        ],
+                        dtype=np.float64,
+                    )
+                    for b_ax in range(3):
+                        for s_i, r0 in enumerate(auto_srcs):
+                            c_nm = pm_t * o_stacks_st[b_ax][r0].T
+                            for a_ax in range(3):
+                                ac_p = o_stacks_st[a_ax] * c_nm[None, :, :]
+                                disc_v = means_st[a_ax] * means_st[b_ax, r0]
+                                gw_ten_st[ti, a_ax, b_ax, s_i] = (
+                                    np.einsum("jnm,tnm->tj", ac_p, osc_st) - disc_v[None, :]
+                                )
+
         # Convert real-time greater correlation tensor C_{ab}(q, t; T) into S_{ab}(q, w; T), chi''_{ab}, and Moriya 1/T1!
         gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax, :, :] for ax in comp_idxs], axis=1)
-        gw_loc_sel = np.mean(gw_qt_sel, axis=2)  # (1 / N_q) sum_q C(q, t)
-        gw_st_sel = np.zeros((n_t, len(comp_idxs), len(auto_srcs), n_steps + 1, n_s), dtype=np.complex128)
+        gw_qt_neg_sel = np.stack([gw_ten_neg_qt[:, ax, ax, :, :] for ax in comp_idxs], axis=1)
+        if gw_ten_st is not None and n_src_sym > 0:
+            gw_st_sel: np.ndarray | None = np.stack([gw_ten_st[:, ax, ax] for ax in comp_idxs], axis=1)
+            gw_loc_ten_from_st = np.mean(
+                np.stack([gw_ten_st[:, :, :, si, :, auto_srcs[si]] for si in range(n_src_sym)], axis=0),
+                axis=0,
+            )
+            gw_loc_sel = np.stack([gw_loc_ten_from_st[:, ax, ax] for ax in comp_idxs], axis=1)
+            if gw_loc_ten is None:
+                gw_loc_ten = gw_loc_ten_from_st
+        else:
+            gw_st_sel = None
+            gw_loc_sel = np.mean(gw_qt_sel, axis=2)
 
         vv_diag = np.array([float(vv_full33[ax, ax]) for ax in comp_idxs], dtype=np.float64)
         gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
@@ -4359,8 +4577,9 @@ class SymmetryReducedSolver:
             omegas_meV=omegas,
             q_vectors=qs,
             eta_meV=eta_val,
-            spectral_bandwidth_meV=bandwidth,
+            spectral_bandwidth_meV=spectral_span,
             vv_diag_emu_per_mol=vv_diag,
+            wightman_neg_qt=gw_qt_neg_sel,
         )
         sqw_tot = np.sum(sqw_c, axis=1)
         sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
@@ -4371,6 +4590,8 @@ class SymmetryReducedSolver:
             q_vectors=qs,
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
+            spectral_bandwidth_meV=spectral_span,
+            wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
         w3_full = np.stack([gw_ten_qt[:, a, a, :, :] for a in (0, 1, 2)], axis=1)
@@ -4445,7 +4666,7 @@ class SymmetryReducedSolver:
             half_cut_entropy_max=np.zeros(n_t, dtype=np.float64),
             max_bond_dim_used=np.full(n_t, dyn_dec.certificate.largest_block, dtype=np.int64),
             wightman_tensor_qt=gw_ten_qt,
-            wightman_tensor_spacetime=None,
+            wightman_tensor_spacetime=gw_ten_st,
             sqw_tensor=sqw_ten_out,
             chi_imag_tensor=chi_im_ten_out,
             chi_kubo_sum_rule_tensor_emu_per_mol=chi_sum_ten_out,

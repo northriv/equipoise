@@ -342,7 +342,7 @@ class TJLatticeModel:
         t: float = 1.0,
         t_prime: float = 0.0,
         t_perp: float | None = None,
-        J: float = 0.4,
+        J: float | None = None,
         J_prime: float = 0.0,
         J_perp: float | None = None,
         V_intra: float = 0.0,
@@ -405,7 +405,8 @@ class TJLatticeModel:
         self.t_prime = float(t_prime)
         self._explicit_t_perp = t_perp is not None
         self.t_perp = 0.0 if t_perp is None else float(t_perp)
-        self.J = float(J)
+        self._explicit_J = J is not None
+        self.J = 0.4 if J is None else float(J)
         self.J_prime = float(J_prime)
         self._explicit_J_perp = J_perp is not None
         self.J_perp = 0.0 if J_perp is None else float(J_perp)
@@ -428,6 +429,18 @@ class TJLatticeModel:
         self._custom_exch_in = list(custom_exchange_bonds) if custom_exchange_bonds is not None else None
         self._custom_dens_in = list(custom_density_bonds) if custom_density_bonds is not None else None
         self.hop_bonds, self.exchange_bonds, self.density_bonds = self._compile_two_site_bonds()
+        self._derived_custom_exchange = False
+        if self.custom_mode and self.U_parent_input is not None and self.U_parent_input > 0.0:
+            if self._custom_exch_in is None:
+                self._derived_custom_exchange = True
+            elif len(self.hop_bonds) > 0 and len(self.exchange_bonds) == len(self.hop_bonds):
+                u_p = self.U_parent_input
+                self._derived_custom_exchange = all(
+                    u1 == u2
+                    and v1 == v2
+                    and abs(j_uv - 4.0 * (t_uv * t_uv) / u_p) <= 1.0e-12 * max(1.0, abs(j_uv))
+                    for (u1, v1, t_uv), (u2, v2, j_uv) in zip(self.hop_bonds, self.exchange_bonds)
+                )
 
         # Resolve U_eff for 3-site correlated hopping `-(lambda_3 * t_ij * t_jk / U_eff)`
         if self.include_three_site and abs(self.three_site_scale) > 1.0e-15:
@@ -478,6 +491,7 @@ class TJLatticeModel:
             self.U_eff = self.U_parent_input
 
         # Layer and site potentials
+        self._explicit_layer_potentials = layer_potentials is not None
         if layer_potentials is not None:
             if len(layer_potentials) != self.n_layers:
                 raise ValueError(f"layer_potentials length {len(layer_potentials)} != n_layers {self.n_layers}")
@@ -602,14 +616,11 @@ class TJLatticeModel:
         If `exchange_bonds` is omitted and `U_parent > 0` is given, sets `J_ij = 4 t_ij^2 / U_parent`.
         """
         hops = [(int(u), int(v), float(t_uv)) for u, v, t_uv in hop_bonds]
-        if exchange_bonds is None:
-            if U_parent is not None and float(U_parent) > 0.0:
-                u_val = float(U_parent)
-                exchs = [(u, v, 4.0 * (t_uv * t_uv) / u_val) for u, v, t_uv in hops]
-            else:
-                exchs = []
-        else:
-            exchs = [(int(u), int(v), float(j_uv)) for u, v, j_uv in exchange_bonds]
+        exchs = (
+            None
+            if exchange_bonds is None
+            else [(int(u), int(v), float(j_uv)) for u, v, j_uv in exchange_bonds]
+        )
         return cls(
             n_sites_override=int(n_sites),
             custom_hop_bonds=hops,
@@ -791,8 +802,14 @@ class TJLatticeModel:
         if self.custom_mode:
             for u, v, val in self._custom_hop_in or ():
                 _add(hop_acc, int(u), int(v), float(val))
-            for u, v, val in self._custom_exch_in or ():
-                _add(exch_acc, int(u), int(v), float(val))
+            if self._custom_exch_in is None:
+                if self.U_parent_input is not None and self.U_parent_input > 0.0:
+                    u_val = float(self.U_parent_input)
+                    for (u, v), t_uv in hop_acc.items():
+                        _add(exch_acc, u, v, 4.0 * (t_uv * t_uv) / u_val)
+            else:
+                for u, v, val in self._custom_exch_in:
+                    _add(exch_acc, int(u), int(v), float(val))
             for u, v, val in self._custom_dens_in or ():
                 _add(dens_acc, int(u), int(v), float(val))
         else:
@@ -862,73 +879,81 @@ class TJLatticeModel:
     def to_spec(self) -> Any:
         from .lab import SpinModelSpec
 
-        meta: Dict[str, Any] = {
-            "alpha_nn": float(self.alpha_nn),
-            "include_three_site": bool(self.include_three_site),
-            "three_site_scale": float(self.three_site_scale),
-            "U_parent": self.U_parent_input,
-            "n_holes": int(self.n_holes),
-            "allow_zero_J": bool(abs(self.J) <= 1.0e-15),
-            "explicit_t_perp": bool(self._explicit_t_perp),
-            "explicit_J_perp": bool(self._explicit_J_perp),
-            "explicit_V_perp": bool(self._explicit_V_perp),
-        }
+        meta: Dict[str, Any] = {}
         if self._raw_site_potentials is not None:
             meta["onsite_potentials"] = list(self._raw_site_potentials)
         if any(abs(float(x)) > 0.0 for x in self.layer_fields):
             meta["layer_fields"] = [float(x) for x in self.layer_fields]
         if self.custom_mode:
-            meta["custom_tj_mode"] = True
-            meta["n_sites_override"] = int(self.n_sites)
-            meta["custom_exchange_bonds"] = [[int(u), int(v), float(j)] for u, v, j in self.exchange_bonds]
-            meta["custom_density_bonds"] = [[int(u), int(v), float(d)] for u, v, d in self.density_bonds]
-            return SpinModelSpec(
-                family="tj_lattice",
-                n_sites=self.n_sites,
-                t=self.t,
-                J=self.J,
-                mu=self.mu,
-                B_cubic=(self.hx, 0.0, self.hz) if (abs(self.hx) > 0.0 or abs(self.hz) > 0.0) else None,
-                n_up=self.n_up,
-                n_down=self.n_down,
-                n_elec=self.n_elec,
-                custom_hoppings=[(int(u), int(v), float(tv)) for u, v, tv in self.hop_bonds],
-                site_positions=self.positions.tolist(),
-                cluster_preset=self.label,
-                metadata=meta,
+            custom_bonds_out: List[Any] = []
+            if not self._derived_custom_exchange:
+                meta["custom_tj_mode"] = True
+                custom_bonds_out.extend((int(u), int(v), float(j)) for u, v, j in self.exchange_bonds)
+            custom_bonds_out.extend(
+                {"kind": "density", "u": int(u), "v": int(v), "V": float(d)} for u, v, d in self.density_bonds
             )
-        exp_keys = ["family", "l1", "l2", "n_layers", "bc_x", "bc_y", "t", "J", "n_up", "n_down", "n_elec"]
+            meta["n_sites_override"] = int(self.n_sites)
+            spec_kw_c: Dict[str, Any] = {
+                "family": "tj_lattice",
+                "n_sites": self.n_sites,
+                "mu": self.mu,
+                "alpha_nn": self.alpha_nn,
+                "include_three_site": self.include_three_site,
+                "three_site_scale": self.three_site_scale,
+                "n_up": self.n_up,
+                "n_down": self.n_down,
+                "n_elec": self.n_elec,
+                "custom_hoppings": [(int(u), int(v), float(tv)) for u, v, tv in self.hop_bonds],
+                "custom_bonds": custom_bonds_out,
+                "cluster_preset": self.label,
+            }
+            if self.U_parent_input is not None:
+                spec_kw_c["U_parent"] = self.U_parent_input
+            if abs(self.hx) > 0.0 or abs(self.hz) > 0.0:
+                spec_kw_c["B_cubic"] = (self.hx, 0.0, self.hz)
+            if self._has_explicit_positions:
+                spec_kw_c["site_positions"] = self.positions.tolist()
+            meta["explicit_keys"] = sorted(spec_kw_c.keys())
+            return SpinModelSpec(**spec_kw_c, metadata=meta)
+
+        spec_kw: Dict[str, Any] = {
+            "family": "tj_lattice",
+            "l1": self.lx,
+            "l2": self.ly,
+            "n_layers": self.n_layers,
+            "bc_x": self.bc_x,
+            "bc_y": self.bc_y,
+            "t": self.t,
+            "t_prime": self.t_prime,
+            "J_prime": self.J_prime,
+            "V_intra": self.V_intra,
+            "alpha_nn": self.alpha_nn,
+            "include_three_site": self.include_three_site,
+            "three_site_scale": self.three_site_scale,
+            "delta_eps_inner": self.delta_eps_inner,
+            "mu": self.mu,
+            "n_up": self.n_up,
+            "n_down": self.n_down,
+            "n_elec": self.n_elec,
+        }
+        if self._explicit_J:
+            spec_kw["J"] = self.J
         if self.n_layers >= 2 or self._explicit_t_perp:
-            exp_keys.append("t_perp")
+            spec_kw["t_perp"] = self.t_perp
         if self.n_layers >= 2 or self._explicit_J_perp:
-            exp_keys.append("J_perp")
+            spec_kw["J_perp"] = self.J_perp
         if self.n_layers >= 2 or self._explicit_V_perp:
-            exp_keys.append("V_perp")
-        meta["explicit_keys"] = sorted(set(exp_keys))
-        return SpinModelSpec(
-            family="tj_lattice",
-            l1=self.lx,
-            l2=self.ly,
-            n_layers=self.n_layers,
-            bc_x=self.bc_x,
-            bc_y=self.bc_y,
-            t=self.t,
-            t_prime=self.t_prime,
-            t_perp=self.t_perp if (self.n_layers >= 2 or self._explicit_t_perp) else None,
-            J=self.J,
-            J_prime=self.J_prime,
-            J_perp=self.J_perp if (self.n_layers >= 2 or self._explicit_J_perp) else 0.0,
-            V_intra=self.V_intra,
-            V_perp=self.V_perp if (self.n_layers >= 2 or self._explicit_V_perp) else 0.0,
-            delta_eps_inner=self.delta_eps_inner,
-            layer_potentials=list(self.layer_potentials) if any(abs(x) > 0.0 for x in self.layer_potentials) else None,
-            mu=self.mu,
-            B_cubic=(self.hx, 0.0, self.hz) if (abs(self.hx) > 0.0 or abs(self.hz) > 0.0) else None,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
-            metadata=meta,
-        )
+            spec_kw["V_perp"] = self.V_perp
+        if self.U_parent_input is not None:
+            spec_kw["U_parent"] = self.U_parent_input
+        if self._explicit_layer_potentials:
+            spec_kw["layer_potentials"] = list(self.layer_potentials)
+        if abs(self.hx) > 0.0 or abs(self.hz) > 0.0:
+            spec_kw["B_cubic"] = (self.hx, 0.0, self.hz)
+        if self._has_explicit_positions:
+            spec_kw["site_positions"] = self.positions.tolist()
+        meta["explicit_keys"] = sorted(spec_kw.keys())
+        return SpinModelSpec(**spec_kw, metadata=meta)
 
     # ------------------------------------------------------------------
     # Graded Jordan-Wigner `d = 3` Finite-State-Automaton MPO Builder
@@ -1273,17 +1298,20 @@ class TJLatticeModel:
         )
         mpo_base = work_mod.build_mpo(penalty_weight=0.0, real_dtype=False)
         scaled_tensors = [w.copy() for w in mpo_base.tensors]
-        if float(np.linalg.norm(db_vec)) > 0.0 and abs(escale) > 1.0e-30:
-            # Add extra Zeeman `-(mu_B / escale) * sum_alpha db_alpha * M_{k, alpha}` onto `(start_l, 0)` before scaling site 0
+        # Scale every newly launched Hamiltonian path on row `start_l` of site `k` (`cols 0 .. end_col - 1`)
+        # while strictly preserving `w[start_l, :, :, start_r] == I_3` for Zaletel W^I and FSA compression.
+        for k in range(n):
+            start_l = 0 if k == 0 else (scaled_tensors[k].shape[0] - 1)
+            end_col = 1 if k == n - 1 else (scaled_tensors[k].shape[3] - 1)
+            scaled_tensors[k][start_l, :, :, :end_col] *= escale
+        if float(np.linalg.norm(db_vec)) > 0.0:
             for k in range(n):
-                start_l = scaled_tensors[k].shape[0] - 1
+                start_l = 0 if k == 0 else (scaled_tensors[k].shape[0] - 1)
                 zeem = np.zeros((3, 3), dtype=np.complex128)
                 for alpha in range(3):
                     if abs(db_vec[alpha]) > 0.0:
-                        zeem = zeem - ((MUB_MEV_PER_T / escale) * float(db_vec[alpha])) * mag_ops[alpha][k]
+                        zeem = zeem - (MUB_MEV_PER_T * float(db_vec[alpha])) * mag_ops[alpha][k]
                 scaled_tensors[k][start_l, :, :, 0] += zeem
-        # Multiply physical energy scale onto start channel `start_0 = 0` of site 0 (scales every MPO path uniformly)
-        scaled_tensors[0] = escale * scaled_tensors[0]
 
         # Exact beta = 0 infinite-temperature trace mean Tr(H_meV) / 3^N for trapezoidal ln Z integration:
         # Tr(n_i)/3 = 2/3, Tr(S_i^alpha)/3 = 0, Tr(n_i n_j)/9 = 4/9, and hopping / 3-site terms are traceless.
@@ -1308,7 +1336,7 @@ class TJLatticeModel:
             const_shift_meV=u_beta0_mev,
             onsite_ops_meV={},
             two_site_ops_meV={},
-            multi_site_flights_meV=[((0, n - 1), (np.eye(3, dtype=np.complex128), np.eye(3, dtype=np.complex128)))],
+            multi_site_flights_meV=[],
             mpo_meV=mpo_mev,
             mag_site_ops_muB=mag_ops,  # type: ignore[arg-type]
             mag_mpos_muB=(None, None, None),
@@ -1495,6 +1523,33 @@ class TJLatticeModel:
                         y[oi_dst, df] += g_sgn * xv
             return y.reshape(-1)
 
+        def build_dense() -> np.ndarray:
+            h4 = np.zeros((d_occ, d_spin, d_occ, d_spin), dtype=np.float64)
+            spin_arange = np.arange(d_spin, dtype=np.int32)
+            for oi in range(d_occ):
+                diag_spin = np.full(d_spin, float(e_occ_base[oi]), dtype=np.float64)
+                if has_zeeman and ne > 0:
+                    diag_spin = diag_spin - (sz_slots @ zeeman_occ_slots[oi])
+                for ra, rb, jv in exch_per_occ[oi]:
+                    diag_spin = diag_spin + (jv * sz_slots[:, ra] * sz_slots[:, rb])
+                    v_idx, d_idx = _get_flip_pair(ra, rb)
+                    if len(v_idx) > 0:
+                        h4[oi, d_idx, oi, v_idx] += 0.5 * jv
+                h4[oi, spin_arange, oi, spin_arange] += diag_spin
+                for oi_dst, r_src, r_dst, amp in hop_per_occ[oi]:
+                    if r_src == r_dst:
+                        h4[oi_dst, spin_arange, oi, spin_arange] += amp
+                    else:
+                        perm = spin_moves[(r_src, r_dst)]
+                        h4[oi_dst, perm, oi, spin_arange] += amp
+                for oi_dst, r_j, r_k, r_dst, g_sgn in three_per_occ[oi]:
+                    v_idx, dk, df = _get_three_spin_maps(r_j, r_k, r_dst)
+                    if len(v_idx) > 0:
+                        h4[oi_dst, dk, oi, v_idx] -= g_sgn
+                        h4[oi_dst, df, oi, v_idx] += g_sgn
+            hm = h4.reshape(dim, dim)
+            return 0.5 * (hm + hm.T)
+
         return {
             "nu": int(nu),
             "nd": int(nd),
@@ -1511,6 +1566,7 @@ class TJLatticeModel:
             "occ_site_to_slot": occ_site_to_slot,
             "spin_moves": spin_moves,
             "matvec": matvec,
+            "build_dense": build_dense,
         }
 
     # ------------------------------------------------------------------
@@ -1847,6 +1903,8 @@ class TJLatticeModel:
         vr_conn: np.ndarray,
         g_up: np.ndarray,
         g_dn: np.ndarray,
+        g_ud: np.ndarray | None = None,
+        g_du: np.ndarray | None = None,
     ) -> Dict[str, Any]:
         # 1. Site-disjoint intralayer parallel vs perpendicular bond-singlet pairing (`d_{x^2-y^2}` vs `s_ext`)
         par_vals: List[float] = []
@@ -1918,10 +1976,19 @@ class TJLatticeModel:
                     ga_d = 0.5 * (g_dn[r0_i, r0_j] - g_dn[r0_i, r1_j] - g_dn[r1_i, r0_j] + g_dn[r1_i, r1_j])
                     gba_u = 0.5 * (g_up[r0_i, r0_j] - g_up[r0_i, r1_j] + g_up[r1_i, r0_j] - g_up[r1_i, r1_j])
                     gba_d = 0.5 * (g_dn[r0_i, r0_j] - g_dn[r0_i, r1_j] + g_dn[r1_i, r0_j] - g_dn[r1_i, r1_j])
+                    if g_ud is not None and g_du is not None:
+                        gb_ud = 0.5 * (g_ud[r0_i, r0_j] + g_ud[r0_i, r1_j] + g_ud[r1_i, r0_j] + g_ud[r1_i, r1_j])
+                        gb_du = 0.5 * (g_du[r0_i, r0_j] + g_du[r0_i, r1_j] + g_du[r1_i, r0_j] + g_du[r1_i, r1_j])
+                        ga_ud = 0.5 * (g_ud[r0_i, r0_j] - g_ud[r0_i, r1_j] - g_ud[r1_i, r0_j] + g_ud[r1_i, r1_j])
+                        ga_du = 0.5 * (g_du[r0_i, r0_j] - g_du[r0_i, r1_j] - g_du[r1_i, r0_j] + g_du[r1_i, r1_j])
+                        gba_ud = 0.5 * (g_ud[r0_i, r0_j] - g_ud[r0_i, r1_j] + g_ud[r1_i, r0_j] - g_ud[r1_i, r1_j])
+                        gba_du = 0.5 * (g_du[r0_i, r0_j] - g_du[r0_i, r1_j] + g_du[r1_i, r0_j] - g_du[r1_i, r1_j])
+                    else:
+                        gb_ud = gb_du = ga_ud = ga_du = gba_ud = gba_du = 0.0
 
-                    p_bb_conn += 0.5 * raw_perp - gb_u * gb_d
-                    p_aa_conn += 0.5 * raw_perp - ga_u * ga_d
-                    p_ba_conn += -0.5 * raw_perp - gba_u * gba_d
+                    p_bb_conn += 0.5 * raw_perp - (gb_u * gb_d - gb_ud * gb_du)
+                    p_aa_conn += 0.5 * raw_perp - (ga_u * ga_d - ga_ud * ga_du)
+                    p_ba_conn += -0.5 * raw_perp - (gba_u * gba_d - gba_ud * gba_du)
             norm_r = float(n_vr)
             p_bb_conn /= norm_r
             p_aa_conn /= norm_r
@@ -2721,20 +2788,26 @@ class TJLatticeModel:
 
         site_density = np.zeros(ns, dtype=np.float64)
         site_sz = np.zeros(ns, dtype=np.float64)
+        site_sp = np.zeros(ns, dtype=np.float64)
+        site_sm = np.zeros(ns, dtype=np.float64)
         for k in range(ns):
             site_density[k] = _eval_chain_ops([(k, n3)])
             site_sz[k] = _eval_chain_ops([(k, sz3)])
+            site_sp[k] = _eval_chain_ops([(k, sp3)])
+            site_sm[k] = _eval_chain_ops([(k, sm3)])
         site_hole = 1.0 - site_density
         occ_u = 0.5 * site_density + site_sz
         occ_d = 0.5 * site_density - site_sz
 
         g_up = np.diag(occ_u.copy())
         g_dn = np.diag(occ_d.copy())
+        g_ud = np.diag(site_sp.copy())
+        g_du = np.diag(site_sm.copy())
         hole_corr = np.diag(site_hole.copy())
         spin_zz = np.diag(0.25 * site_density)
         spin_corr = np.diag(0.75 * site_density)
 
-        # O(N^2) sweeping 2-point contractions for `G_up`, `G_dn`, `hole_corr`, `spin_zz`, `spin_corr`
+        # O(N^2) sweeping 2-point contractions for `G_up`, `G_dn`, `G_ud`, `G_du`, `hole_corr`, `spin_zz`, `spin_corr`
         for a in range(ns):
             env_nh = _step_op(l_id[a], a, nh3)
             env_sz = _step_op(l_id[a], a, sz3)
@@ -2749,12 +2822,18 @@ class TJLatticeModel:
                 mp = float(np.sum(_step_op(env_sm, b, sp3) * r_id[b + 1]))
                 gu = float(np.sum(_step_op(env_cdu, b, cu) * r_id[b + 1]))
                 gd = float(np.sum(_step_op(env_cdd, b, cd) * r_id[b + 1]))
+                gud = float(np.sum(_step_op(env_cdu, b, cd) * r_id[b + 1]))
+                gdu = float(np.sum(_step_op(env_cdd, b, cu) * r_id[b + 1]))
 
                 hole_corr[a, b] = hole_corr[b, a] = hv
                 spin_zz[a, b] = spin_zz[b, a] = zz
                 spin_corr[a, b] = spin_corr[b, a] = zz + 0.5 * (pm + mp)
                 g_up[a, b] = g_up[b, a] = gu
                 g_dn[a, b] = g_dn[b, a] = gd
+                g_ud[a, b] = gud
+                g_du[b, a] = gud
+                g_du[a, b] = gdu
+                g_ud[b, a] = gdu
 
                 if b + 1 < ns:
                     env_nh = _step_op(env_nh, b, id3)
@@ -2776,6 +2855,8 @@ class TJLatticeModel:
             "hole_corr_connected_matrix": (hole_corr - np.outer(site_hole, site_hole)).tolist(),
             "one_rdm_up": g_up.tolist(),
             "one_rdm_dn": g_dn.tolist(),
+            "one_rdm_up_dn": g_ud.tolist(),
+            "one_rdm_dn_up": g_du.tolist(),
             "half_cut_entropy": half_cut_entropy,
         }
 
@@ -2839,6 +2920,10 @@ class TJLatticeModel:
                     + g_up[a, d] * g_dn[b, c]
                     + g_up[b, c] * g_dn[a, d]
                     + g_up[b, d] * g_dn[a, c]
+                    - g_ud[a, c] * g_du[b, d]
+                    - g_ud[a, d] * g_du[b, c]
+                    - g_ud[b, c] * g_du[a, d]
+                    - g_ud[b, d] * g_du[a, c]
                 )
 
             n_ib = len(in_bonds)
@@ -2867,7 +2952,11 @@ class TJLatticeModel:
                     vr_raw[i, j] = vr_raw[j, i] = rv
                     vr_conn[i, j] = vr_conn[j, i] = rv - _wick_s(sa, sb, sc, sd)
 
-            out.update(self._summarize_pairing_matrices(in_bonds, ib_raw, ib_conn, v_rungs, vr_raw, vr_conn, g_up, g_dn))
+            out.update(
+                self._summarize_pairing_matrices(
+                    in_bonds, ib_raw, ib_conn, v_rungs, vr_raw, vr_conn, g_up, g_dn, g_ud, g_du
+                )
+            )
 
         return out
 
@@ -3016,28 +3105,28 @@ def compute_tj_pair_binding(
     if ns < 2:
         raise ValueError("compute_tj_pair_binding requires n_sites >= 2")
 
-    def _clone_with_holes(nh: int) -> TJLatticeModel:
-        ne = ns - nh
-        nu = (ne + (ne & 1)) // 2
-        nd = ne - nu
+    def _clone_with_sector(nu: int, nd: int) -> TJLatticeModel:
         if base.custom_mode:
-            return TJLatticeModel.from_custom_graph(
+            cloned = TJLatticeModel.from_custom_graph(
                 ns,
                 base.hop_bonds,
-                base.exchange_bonds,
+                None if base._derived_custom_exchange else base.exchange_bonds,
                 density_bonds=base.density_bonds,
-                U_parent=base.U_eff,
+                U_parent=(base.U_parent_input if base.U_parent_input is not None else base.U_eff),
                 include_three_site=base.include_three_site,
                 three_site_scale=base.three_site_scale,
                 alpha_nn=base.alpha_nn,
-                site_potentials=base.site_potentials + base.mu,
+                site_potentials=base._raw_site_potentials,
+                mu=base.mu,
                 hz=base.hz,
                 hx=base.hx,
                 n_up=nu,
                 n_down=nd,
-                site_positions=base.positions,
+                site_positions=(base.positions if base._has_explicit_positions else None),
                 label=base.label,
             )
+            cloned.site_hz = base.site_hz.copy()
+            return cloned
         return TJLatticeModel(
             lx=base.lx,
             ly=base.ly,
@@ -3047,7 +3136,7 @@ def compute_tj_pair_binding(
             t=base.t,
             t_prime=base.t_prime,
             t_perp=(base.t_perp if base._explicit_t_perp else None),
-            J=base.J,
+            J=(base.J if base._explicit_J else None),
             J_prime=base.J_prime,
             J_perp=(base.J_perp if base._explicit_J_perp else None),
             V_intra=base.V_intra,
@@ -3057,7 +3146,7 @@ def compute_tj_pair_binding(
             U_parent=base.U_parent_input,
             three_site_scale=base.three_site_scale,
             delta_eps_inner=base.delta_eps_inner,
-            layer_potentials=base.layer_potentials,
+            layer_potentials=(base.layer_potentials if base._explicit_layer_potentials else None),
             layer_fields=base.layer_fields,
             site_potentials=base._raw_site_potentials,
             mu=base.mu,
@@ -3072,26 +3161,90 @@ def compute_tj_pair_binding(
     energies: Dict[int, float] = {}
     results: Dict[int, Dict[str, Any]] = {}
     slv = str(solver).strip().lower()
+    has_sz_field = bool(np.any(np.abs(base.site_hz) > 1.0e-15))
+    max_ed = base.MAX_SECTOR_ED_DIM_CPP if (use_cpp and HAS_TJ_CPP) else base.MAX_SECTOR_ED_DIM_PY
     for nh in (0, 1, 2):
-        m_h = _clone_with_holes(nh)
-        max_ed = m_h.MAX_SECTOR_ED_DIM_CPP if (use_cpp and HAS_TJ_CPP) else m_h.MAX_SECTOR_ED_DIM_PY
-        if slv == "ed" or (slv == "auto" and m_h.u1_conserved and m_h.sector_dimension <= max_ed):
-            r_h = m_h.exact_sector_ed(
-                compute_gap=False,
-                compute_spin_gap=(nh in (0, 2)),
-                compute_pairing=(nh == 2),
-                seed=seed + 13 * nh,
-                use_cpp=use_cpp,
-            )
+        ne = ns - nh
+        if base.u1_conserved and has_sz_field:
+            cand_sectors = [(nu_c, ne - nu_c) for nu_c in range(ne + 1)]
         else:
-            r_h = m_h.run_dmrg(
-                chi_max=chi_max,
-                n_sweeps=n_sweeps,
-                compute_variance=True,
-                compute_pairing=(nh == 2),
-                seed=seed + 13 * nh,
-                use_cpp=use_cpp,
-            )
+            nu_def = (ne + (ne & 1)) // 2
+            cand_sectors = [(nu_def, ne - nu_def)]
+        max_cand_dim = max(math.comb(ns, ne) * math.comb(ne, nu_c) for nu_c, _ in cand_sectors)
+        use_ed_here = slv == "ed" or (slv == "auto" and base.u1_conserved and max_cand_dim <= max_ed)
+
+        if len(cand_sectors) == 1:
+            m_h = _clone_with_sector(*cand_sectors[0])
+            if use_ed_here:
+                r_h = m_h.exact_sector_ed(
+                    compute_gap=False,
+                    compute_spin_gap=(nh in (0, 2)),
+                    compute_pairing=(nh == 2),
+                    seed=seed + 13 * nh,
+                    use_cpp=use_cpp,
+                )
+            else:
+                r_h = m_h.run_dmrg(
+                    chi_max=chi_max,
+                    n_sweeps=n_sweeps,
+                    compute_variance=True,
+                    compute_pairing=(nh == 2),
+                    seed=seed + 13 * nh,
+                    use_cpp=use_cpp,
+                )
+        else:
+            best_e = float("inf")
+            best_sec = cand_sectors[0]
+            best_res: Dict[str, Any] | None = None
+            for s_idx, (nu_c, nd_c) in enumerate(cand_sectors):
+                m_c = _clone_with_sector(nu_c, nd_c)
+                if use_ed_here:
+                    r_c = m_c.exact_sector_ed(
+                        compute_gap=False,
+                        compute_spin_gap=False,
+                        compute_pairing=False,
+                        seed=seed + 13 * nh + 97 * s_idx,
+                        use_cpp=use_cpp,
+                    )
+                else:
+                    r_c = m_c.run_dmrg(
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        compute_variance=(nh != 2),
+                        compute_pairing=False,
+                        seed=seed + 13 * nh + 97 * s_idx,
+                        use_cpp=use_cpp,
+                    )
+                if float(r_c["energy"]) < best_e:
+                    best_e = float(r_c["energy"])
+                    best_sec = (nu_c, nd_c)
+                    best_res = r_c
+            if nh == 2:
+                m_best = _clone_with_sector(*best_sec)
+                if use_ed_here:
+                    r_h = m_best.exact_sector_ed(
+                        compute_gap=False,
+                        compute_spin_gap=False,
+                        compute_pairing=True,
+                        seed=seed + 13 * nh,
+                        use_cpp=use_cpp,
+                    )
+                else:
+                    r_h = m_best.run_dmrg(
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        compute_variance=True,
+                        compute_pairing=True,
+                        seed=seed + 13 * nh,
+                        use_cpp=use_cpp,
+                    )
+                    if best_res is not None and float(best_res["energy"]) < float(r_h["energy"]) - 1.0e-9:
+                        r_h["energy"] = float(best_res["energy"])
+                        r_h["energy_per_site"] = float(best_res["energy"]) / float(ns)
+                        r_h["energy_per_spin"] = float(best_res["energy"]) / float(ns)
+            else:
+                assert best_res is not None
+                r_h = best_res
         energies[nh] = float(r_h["energy"])
         results[nh] = r_h
 
@@ -4287,51 +4440,139 @@ def compute_tj_dynamical_response(
     eta = max(1.0e-6, float(eta_meV if eta_meV is not None else eta_broadening_meV))
     ns = base.n_sites
 
-    # Ground state manifold {|Psi_0^(g)>} in `(n_up, n_down)` via deflated multi-vector Lanczos
-    # (single-vector Lanczos cannot reliably resolve degenerate eigenspaces).
+    can_cpp = bool(use_cpp and HAS_TJ_CPP and hasattr(_cpp, "apply_tj_hamiltonian_cpp"))
+    cargs = base._pack_cpp_args() if can_cpp else {}
+
+    # Ground state manifold {|Psi_0^(g)>} in `(n_up, n_down)` via exact dense eigh (`dim0 <= 2048`)
+    # or orthogonal-subspace-projected full-reorthogonalization Lanczos (`dim0 > 2048`, up to `max_deg = 16`).
     ops0 = base._build_sector_operator_py(base.n_up, base.n_down)
     dim0 = int(ops0["dim"])
-    if dim0 <= 256:
-        eye_d = np.eye(dim0, dtype=np.float64)
-        h_mat0 = np.column_stack([ops0["matvec"](eye_d[:, j]) for j in range(dim0)])
-        h_mat0 = 0.5 * (h_mat0 + h_mat0.T)
+    if dim0 <= 2048:
+        h_mat0 = ops0["build_dense"]()
         ew0_all, ev0_all = np.linalg.eigh(h_mat0)
         e0 = float(ew0_all[0])
-        deg_tol = 1.0e-7 * max(1.0, abs(e0))
-        gs_vecs_flat = [ev0_all[:, k].copy() for k in range(dim0) if abs(float(ew0_all[k]) - e0) <= deg_tol]
+        deg_tol = 1.0e-6 * max(1.0, abs(e0))
+        gs_vecs_flat = [ev0_all[:, k].copy() for k in range(dim0) if float(ew0_all[k]) <= e0 + deg_tol]
     else:
-        ev0_1, evec0_1, _ = _reorth_real_lanczos(ops0["matvec"], dim0, num_eigs=1, max_iter=180, tol=1.0e-11, seed=seed)
-        e0 = float(ev0_1[0])
-        deg_tol = 1.0e-7 * max(1.0, abs(e0))
-        gs_vecs_flat: List[np.ndarray] = [evec0_1[0].copy()]
-        defl_shift = 50.0 * max(1.0, abs(e0)) + 100.0
-        max_deg_probe = min(12, dim0)
-        for k_deg in range(1, max_deg_probe):
-            basis_mat = np.stack(gs_vecs_flat, axis=0)  # (k_deg, dim0)
+        if can_cpp:
+            def _mv0_real(vr_in: np.ndarray) -> np.ndarray:
+                return np.asarray(
+                    _cpp.apply_tj_hamiltonian_cpp(
+                        cargs["n_sites"],
+                        int(base.n_up),
+                        int(base.n_down),
+                        cargs["hop_bonds"],
+                        cargs["hop_amps"],
+                        cargs["exch_bonds"],
+                        cargs["exch_amps"],
+                        cargs["dens_bonds"],
+                        cargs["dens_amps"],
+                        cargs["alpha_nn"],
+                        cargs["three_triples"],
+                        cargs["three_amps"],
+                        cargs["site_potentials"],
+                        cargs["site_hz"],
+                        np.ascontiguousarray(vr_in, dtype=np.float64),
+                    ),
+                    dtype=np.float64,
+                )
+        else:
+            _mv0_real = ops0["matvec"]
 
-            def _deflated_mv(v: np.ndarray, _bm: np.ndarray = basis_mat) -> np.ndarray:
-                y = ops0["matvec"](v)
-                ov = _bm @ v
-                return y + defl_shift * (ov @ _bm)
+        gs_vecs_flat = []
+        e0 = float("inf")
+        deg_tol = 1.0e-6
+        max_deg_probe = min(16, dim0)
+        m_lan_max = max(240, int(max_krylov))
+        for k_deg in range(max_deg_probe):
+            u_orth = np.stack(gs_vecs_flat, axis=0) if gs_vecs_flat else None  # (k_found, dim0)
+            m_lim = min(m_lan_max, dim0 - len(gs_vecs_flat))
+            if m_lim <= 0:
+                break
+            rng_k = np.random.default_rng(int(seed) + 1009 * k_deg)
+            v0 = rng_k.standard_normal(dim0)
+            if u_orth is not None:
+                v0 = v0 - (u_orth @ v0) @ u_orth
+                v0 = v0 - (u_orth @ v0) @ u_orth
+            nrm0 = float(np.linalg.norm(v0))
+            if nrm0 <= 1.0e-12:
+                break
+            v0 /= nrm0
 
-            ev_k, evec_k, _ = _reorth_real_lanczos(
-                _deflated_mv, dim0, num_eigs=1, max_iter=180, tol=1.0e-11, seed=seed + 1009 * k_deg
-            )
-            vk = evec_k[0].copy()
-            for u in gs_vecs_flat:
-                vk -= float(np.dot(u, vk)) * u
+            v_basis = np.empty((m_lim, dim0), dtype=np.float64)
+            al_vec = np.zeros(m_lim, dtype=np.float64)
+            be_vec = np.zeros(m_lim, dtype=np.float64)
+            v_basis[0] = v0
+            prev_e = float("inf")
+            k_used = m_lim
+            for j in range(m_lim):
+                if (j & 7) == 0:
+                    stm_check_stopped()
+                w = _mv0_real(v_basis[j])
+                if u_orth is not None:
+                    w = w - (u_orth @ w) @ u_orth
+                if j > 0:
+                    w = w - be_vec[j - 1] * v_basis[j - 1]
+                aj = float(np.dot(v_basis[j], w))
+                al_vec[j] = aj
+                w = w - aj * v_basis[j]
+                # Full twice-is-enough reorthogonalization against Krylov basis AND all found ground vectors
+                w = w - (v_basis[: j + 1] @ w) @ v_basis[: j + 1]
+                if u_orth is not None:
+                    w = w - (u_orth @ w) @ u_orth
+                w = w - (v_basis[: j + 1] @ w) @ v_basis[: j + 1]
+                if u_orth is not None:
+                    w = w - (u_orth @ w) @ u_orth
+                bj = float(np.linalg.norm(w))
+                if (j >= 10 and j % 5 == 0) or bj < 1.0e-13 or j == m_lim - 1:
+                    t_sub = np.diag(al_vec[: j + 1])
+                    if j > 0:
+                        idx_t = np.arange(j)
+                        t_sub[idx_t, idx_t + 1] = be_vec[:j]
+                        t_sub[idx_t + 1, idx_t] = be_vec[:j]
+                    te_sub, tv_sub = np.linalg.eigh(t_sub)
+                    cur_e = float(te_sub[0])
+                    res_est = bj * abs(float(tv_sub[j, 0]))
+                    scale_e = max(1.0, abs(cur_e))
+                    if bj < 1.0e-13 or (res_est <= 1.0e-11 * scale_e and abs(cur_e - prev_e) <= 1.0e-12 * scale_e) or j == m_lim - 1:
+                        k_used = j + 1
+                        break
+                    prev_e = cur_e
+                if j + 1 < m_lim:
+                    be_vec[j] = bj
+                    v_basis[j + 1] = w / bj
+
+            t_fin = np.diag(al_vec[:k_used])
+            if k_used > 1:
+                idx_f = np.arange(k_used - 1)
+                t_fin[idx_f, idx_f + 1] = be_vec[: k_used - 1]
+                t_fin[idx_f + 1, idx_f] = be_vec[: k_used - 1]
+            _, tv_fin = np.linalg.eigh(t_fin)
+            vk = tv_fin[:, 0] @ v_basis[:k_used]
+            if u_orth is not None:
+                vk = vk - (u_orth @ vk) @ u_orth
+                vk = vk - (u_orth @ vk) @ u_orth
             nk = float(np.linalg.norm(vk))
-            if nk <= 1.0e-6:
+            if nk <= 1.0e-10:
                 break
             vk /= nk
-            ek_true = float(np.dot(vk, ops0["matvec"](vk)))
-            if ek_true <= e0 + deg_tol:
-                if ek_true < e0 - deg_tol:
-                    e0 = ek_true
-                    deg_tol = 1.0e-7 * max(1.0, abs(e0))
+            ek_true = float(np.dot(vk, _mv0_real(vk)))
+            if k_deg == 0:
+                e0 = ek_true
+                deg_tol = 1.0e-6 * max(1.0, abs(e0))
+                gs_vecs_flat = [vk]
+            elif ek_true < e0 - deg_tol:
+                e0 = ek_true
+                deg_tol = 1.0e-6 * max(1.0, abs(e0))
+                gs_vecs_flat = [vk]
+            elif ek_true <= e0 + deg_tol:
                 gs_vecs_flat.append(vk)
             else:
                 break
+        if len(gs_vecs_flat) > 1:
+            q_gs, _ = np.linalg.qr(np.column_stack(gs_vecs_flat), mode="reduced")
+            gs_vecs_flat = [q_gs[:, c].copy() for c in range(q_gs.shape[1])]
+        _ = _reorth_real_lanczos
     gs_deg = max(1, len(gs_vecs_flat))
     gs_psis = [v.reshape(ops0["d_occ"], ops0["d_spin"]) for v in gs_vecs_flat]
     psi0 = gs_psis[0]
@@ -4344,9 +4585,6 @@ def compute_tj_dynamical_response(
             UserWarning,
             stacklevel=2,
         )
-
-    can_cpp = bool(use_cpp and HAS_TJ_CPP and hasattr(_cpp, "apply_tj_hamiltonian_cpp"))
-    cargs = base._pack_cpp_args() if can_cpp else {}
 
     def _make_complex_mv(nu_t: int, nd_t: int) -> Tuple[Dict[str, Any], Callable[[np.ndarray], np.ndarray]]:
         ops_t = ops0 if (nu_t == base.n_up and nd_t == base.n_down) else base._build_sector_operator_py(nu_t, nd_t)

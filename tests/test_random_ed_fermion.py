@@ -2259,31 +2259,8 @@ def check_input(led: h.Ledger, case: h.Case) -> None:
 # ----------------------------------------------------------------------------------------------------------
 # Suites
 # ----------------------------------------------------------------------------------------------------------
-KNOWN_GROUND = [
-    h.KnownDefect(
-        "TJ-15",
-        "*",
-        "*",
-        lambda c: {"three-ring range 2", AS_REPORTED} <= c.features,
-        "hubbard_1d and tv_chain_1d put t' and V' on one bond of a 3-site ring instead of three",
-    ),
-    h.KnownDefect(
-        "RE-25",
-        "kondo/[mc]*",  # mps and camps
-        "conduction_momentum_nk",
-        lambda c: AS_REPORTED in c.features,
-        "MPS and CAMPS report n_c(k) = 0 for the Kondo lattice: they never compute the one-particle density matrix",
-    ),
-]
-KNOWN_THERMAL = [
-    h.KnownDefect(
-        "RE-20",
-        "*",
-        "* (by orbital)",
-        lambda c: "internal order" in c.features,
-        "TPQ and FTLM of a graph model with optimize_1d_ordering use the internal orbital order for probes and results",
-    ),
-]
+KNOWN_GROUND: List[h.KnownDefect] = []
+KNOWN_THERMAL: List[h.KnownDefect] = []
 
 
 def ignored_input(defect: str, route: str, names: Sequence[str], families: Any, note: str) -> h.KnownDefect:
@@ -2297,64 +2274,7 @@ def ignored_input(defect: str, route: str, names: Sequence[str], families: Any, 
     )
 
 
-KNOWN_INPUTS = [
-    ignored_input(
-        "FC-8",
-        "input/constructor/*",
-        ("g_c", "mu_b"),
-        {"hubbard_1d", "hubbard_2d"},
-        "g_c and mu_b in the SpinModelSpec constructor are ignored for Hubbard models (from_dict refuses them)",
-    ),
-    ignored_input(
-        "KM-12 (g)",
-        "input/constructor/*",
-        ("g_c", "mu_b"),
-        {"impurity", "kondo", "periodic_anderson"},
-        "the same for the Anderson impurity, Kondo and periodic Anderson models",
-    ),
-    ignored_input(
-        "KM-12 (multilayer)",
-        "input/*",
-        ("g_c", "mu_b", "transverse field"),
-        {"multilayer"},
-        "multilayer models ignore g_c, mu_b and transverse fields, in from_dict as well",
-    ),
-    ignored_input(
-        "RE-21",
-        "input/*",
-        ("g_c", "mu_b", "transverse field"),
-        {"graph"},
-        "custom fermion lattices ignore g_c, mu_b and transverse fields, in from_dict as well",
-    ),
-    ignored_input(
-        "KM-verifier-M3",
-        "input/*",
-        ("other field form",),
-        {"impurity"},
-        "a uniform field acts only on the impurity site of anderson_impurity_1d",
-    ),
-    ignored_input(
-        "RE-22",
-        "input/constructor/*",
-        ("sz_target",),
-        {"kondo"},
-        "sz_target in the SpinModelSpec constructor is ignored for the Kondo lattice (from_dict honours it)",
-    ),
-    ignored_input(
-        "RE-23",
-        "input/*",
-        ("vacancy",),
-        {"hubbard_1d", "hubbard_2d"},
-        "vacancy_sites are ignored for Hubbard lattices although the field comment lists them",
-    ),
-    ignored_input(
-        "RE-24",
-        "input/*",
-        ("n_up and n_elec",),
-        {"graph"},
-        "custom_fermion_lattice replaces (n_up, n_elec) by the sector of lowest |S^z|",
-    ),
-]
+KNOWN_INPUTS: List[h.KnownDefect] = []
 
 
 def per_backend(cpp: Mapping[str, int], py: Mapping[str, int]) -> Dict[str, int]:

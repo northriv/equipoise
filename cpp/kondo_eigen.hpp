@@ -1991,7 +1991,7 @@ private:
 
         BitPackedPauliSumCpp c_tab(P_);
         struct MetaEntry { int i; int j; double w; int idx; };
-        std::vector<MetaEntry> m_ff, m_cf, m_cc;
+        std::vector<MetaEntry> m_ff, m_cf, m_cc, m_1rdm;
         std::vector<std::pair<int, int>> m_docc;
 
         for (int i = 0; i < L; ++i) {
@@ -2018,6 +2018,20 @@ private:
         }
         for (int i = 0; i < L; ++i) {
             for (int j = i + 1; j < L; ++j) {
+                for (int sp = 0; sp < 2; ++sp) {
+                    auto [_, sub_hop] = fermion_monomial_hermitian_bitpacked_cpp(
+                        2 * L, {{2 * i + sp, true}, {2 * j + sp, false}}, cd(1.0, 0.0)
+                    );
+                    for (int r = 0; r < sub_hop.num_terms; ++r) {
+                        std::vector<std::pair<int, int>> ops;
+                        for (int m = 0; m < 2 * L; ++m) {
+                            const int pc = sub_hop.pauli_at(r, m);
+                            if (pc != 0) ops.emplace_back(3 * (m / 2) + (m % 2), pc);
+                        }
+                        m_1rdm.push_back({i, j, sub_hop.signed_weight(r), c_tab.num_terms});
+                        c_tab.add_term(1.0, ops);
+                    }
+                }
                 auto [_, sub] = fermion_monomial_hermitian_bitpacked_cpp(
                     2 * L, {{2 * i, true}, {2 * i + 1, false}, {2 * j + 1, true}, {2 * j, false}}, cd(1.0, 0.0)
                 );
@@ -2062,6 +2076,15 @@ private:
             const double v = e.w * cv(e.idx);
             obs.c_cc_matrix(e.i, e.j) += v;
             obs.c_cc_matrix(e.j, e.i) += v;
+        }
+        obs.conduction_one_rdm = Eigen::MatrixXd::Zero(L, L);
+        for (int i = 0; i < L; ++i) {
+            obs.conduction_one_rdm(i, i) = obs.conduction_density_profile(i);
+        }
+        for (const auto& e : m_1rdm) {
+            const double v = e.w * cv(e.idx);
+            obs.conduction_one_rdm(e.i, e.j) += v;
+            obs.conduction_one_rdm(e.j, e.i) += v;
         }
 
         out_inc->energy = pen_e;

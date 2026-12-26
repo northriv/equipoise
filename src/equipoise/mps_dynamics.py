@@ -1131,6 +1131,147 @@ def _run_py_chebyshev_or_tdvp(
     max_s = 0.0
     max_tr = 0.0
     hdt = 0.5 * float(dt_meV_inv)
+    sw_max_py = float(np.max(np.abs(sw_h))) if sw_h.size > 0 else 0.0
+    right_cross_terms = [
+        np.flatnonzero((np.abs(sw_h) > 1.0e-15 * sw_max_py) & np.any(p_codes[:, k_cut + 1 :] != 0, axis=1))
+        for k_cut in range(p - 1)
+    ]
+    left_cross_terms = [
+        np.flatnonzero((np.abs(sw_h) > 1.0e-15 * sw_max_py) & np.any(p_codes[:, : k_cut + 1] != 0, axis=1))
+        for k_cut in range(p - 1)
+    ]
+
+    def _split_2site_with_subspace_expansion_py(
+        k_idx: int,
+        th_blk: np.ndarray,
+        moving_right: bool,
+        le_k: np.ndarray,
+        re_k2: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, float, float]:
+        ak, bk1, _, sv_b, tr_b = _split_2site_unit_py(th_blk, chi_dyn, moving_right)
+        dl, _, _, dr = th_blk.shape
+        k0 = int(ak.shape[2])
+        n_q_cut = min(k_idx + 1, p - 1 - k_idx)
+        max_cut_rank = min(int(chi_dyn), 1 << n_q_cut) if n_q_cut < 20 else int(chi_dyn)
+        if k0 >= max_cut_rank or sw_max_py <= 1.0e-30:
+            return ak, bk1, sv_b, tr_b
+        th_nrm = float(np.linalg.norm(th_blk))
+        if th_nrm <= 1.0e-30:
+            return ak, bk1, sv_b, tr_b
+        th_norm = th_blk / th_nrm
+
+        if moving_right:
+            target_cap = min(max_cut_rank, 2 * dl)
+            idx_cr = right_cross_terms[k_idx]
+            if k0 >= target_cap or idx_cr.size == 0:
+                return ak, bk1, sv_b, tr_b
+            u0 = ak.reshape(2 * dl, k0)
+            w_rel = sw_h[idx_cr] / sw_max_py
+            x_all = np.einsum(
+                "mla,mts,asud->mltud",
+                le_k[idx_cr],
+                _PAULI_MATS[p_codes[idx_cr, k_idx]],
+                th_norm,
+            ).reshape(idx_cr.size, 2 * dl, 2 * dr)
+            # Two-pass orthogonal projection onto (I - u0 @ u0^H)
+            x_all = x_all - np.einsum("ak,bk,mbd->mad", u0, u0.conj(), x_all)
+            x_all = x_all - np.einsum("ak,bk,mbd->mad", u0, u0.conj(), x_all)
+            w2 = w_rel * w_rel
+            wxn2 = w2 * np.sum((x_all.real ** 2) + (x_all.imag ** 2), axis=(1, 2))
+            keep_m = wxn2 > 1.0e-22
+            if not np.any(keep_m):
+                return ak, bk1, sv_b, tr_b
+            xm = x_all[keep_m]
+            g_ext = np.einsum("m,mac,mbc->ab", w2[keep_m], xm, xm.conj())
+            g_ext = 0.5 * (g_ext + g_ext.conj().T)
+            evals, evecs = np.linalg.eigh(g_ext)
+            ev_max = float(evals[-1])
+            if ev_max <= 1.0e-22:
+                return ak, bk1, sv_b, tr_b
+            ev_cut = max(1.0e-22, 1.0e-22 * ev_max)
+            max_add = target_cap - k0
+            ext_cols: List[np.ndarray] = []
+            for idx_e in range(2 * dl - 1, -1, -1):
+                if len(ext_cols) >= max_add or float(evals[idx_e]) <= ev_cut:
+                    break
+                col = evecs[:, idx_e].copy()
+                col = col - u0 @ (u0.conj().T @ col)
+                for prev in ext_cols:
+                    col = col - prev * np.vdot(prev, col)
+                cn1 = float(np.linalg.norm(col))
+                if cn1 <= 1.0e-6:
+                    continue
+                col = col / cn1
+                col = col - u0 @ (u0.conj().T @ col)
+                for prev in ext_cols:
+                    col = col - prev * np.vdot(prev, col)
+                cn2 = float(np.linalg.norm(col))
+                if cn2 > 0.5:
+                    ext_cols.append(col / cn2)
+            if not ext_cols:
+                return ak, bk1, sv_b, tr_b
+            u_full = np.column_stack([u0, *ext_cols])
+            k_new = int(u_full.shape[1])
+            ak_new = u_full.reshape(dl, 2, k_new)
+            bk1_new = np.zeros((k_new, 2, dr), dtype=np.complex128)
+            bk1_new[:k0] = bk1
+            return ak_new, bk1_new, sv_b, tr_b
+
+        target_cap = min(max_cut_rank, 2 * dr)
+        idx_cl = left_cross_terms[k_idx]
+        if k0 >= target_cap or idx_cl.size == 0:
+            return ak, bk1, sv_b, tr_b
+        v0 = bk1.reshape(k0, 2 * dr).conj().T  # (2 * dr, k0)
+        w_rel = sw_h[idx_cl] / sw_max_py
+        x_all = np.einsum(
+            "asud,mvu,mdr->masvr",
+            th_norm,
+            _PAULI_MATS[p_codes[idx_cl, k_idx + 1]],
+            re_k2[idx_cl],
+        ).reshape(idx_cl.size, 2 * dl, 2 * dr)
+        # Two-pass orthogonal projection onto (I - v0 @ v0^H) on the right bond
+        x_all = x_all - (x_all @ v0) @ v0.conj().T
+        x_all = x_all - (x_all @ v0) @ v0.conj().T
+        w2 = w_rel * w_rel
+        wxn2 = w2 * np.sum((x_all.real ** 2) + (x_all.imag ** 2), axis=(1, 2))
+        keep_m = wxn2 > 1.0e-22
+        if not np.any(keep_m):
+            return ak, bk1, sv_b, tr_b
+        xm = x_all[keep_m]
+        g_ext = np.einsum("m,mca,mcb->ab", w2[keep_m], xm.conj(), xm)
+        g_ext = 0.5 * (g_ext + g_ext.conj().T)
+        evals, evecs = np.linalg.eigh(g_ext)
+        ev_max = float(evals[-1])
+        if ev_max <= 1.0e-22:
+            return ak, bk1, sv_b, tr_b
+        ev_cut = max(1.0e-22, 1.0e-22 * ev_max)
+        max_add = target_cap - k0
+        ext_cols_r: List[np.ndarray] = []
+        for idx_e in range(2 * dr - 1, -1, -1):
+            if len(ext_cols_r) >= max_add or float(evals[idx_e]) <= ev_cut:
+                break
+            col = evecs[:, idx_e].copy()
+            col = col - v0 @ (v0.conj().T @ col)
+            for prev in ext_cols_r:
+                col = col - prev * np.vdot(prev, col)
+            cn1 = float(np.linalg.norm(col))
+            if cn1 <= 1.0e-6:
+                continue
+            col = col / cn1
+            col = col - v0 @ (v0.conj().T @ col)
+            for prev in ext_cols_r:
+                col = col - prev * np.vdot(prev, col)
+            cn2 = float(np.linalg.norm(col))
+            if cn2 > 0.5:
+                ext_cols_r.append(col / cn2)
+        if not ext_cols_r:
+            return ak, bk1, sv_b, tr_b
+        v_full = np.column_stack([v0, *ext_cols_r])
+        k_new = int(v_full.shape[1])
+        ak_new = np.zeros((dl, 2, k_new), dtype=np.complex128)
+        ak_new[:, :, :k0] = ak
+        bk1_new = v_full.conj().T.reshape(k_new, 2, dr)
+        return ak_new, bk1_new, sv_b, tr_b
 
     for beta in range(3):
         for si, r0 in enumerate(source_sites):
@@ -1169,7 +1310,9 @@ def _run_py_chebyshev_or_tdvp(
                             return np.einsum("m,mla,masr->lsr", sw_h, _le, pr).reshape(_dl, 2, 2, _dr)
 
                         th_ev = _krylov_exp_py(_mv2, th0, +hdt)
-                        ak, bk1, _, sv_b, tr_b = _split_2site_unit_py(th_ev, chi_dyn, True)
+                        ak, bk1, sv_b, tr_b = _split_2site_with_subspace_expansion_py(
+                            k, th_ev, True, le[k], re[k + 2]
+                        )
                         max_s, max_tr = max(max_s, sv_b), max(max_tr, tr_b)
                         psi_t[k], psi_t[k + 1] = ak, bk1
                         le[k + 1] = _c_left_asym(le[k], ak, ak, k)
@@ -1196,7 +1339,9 @@ def _run_py_chebyshev_or_tdvp(
                             return np.einsum("m,mla,masr->lsr", sw_h, _le, pr).reshape(_dl, 2, 2, _dr)
 
                         th_ev = _krylov_exp_py(_mv2r, th0, +hdt)
-                        ak, bk1, _, sv_b, tr_b = _split_2site_unit_py(th_ev, chi_dyn, False)
+                        ak, bk1, sv_b, tr_b = _split_2site_with_subspace_expansion_py(
+                            k, th_ev, False, le[k], re[k + 2]
+                        )
                         max_s, max_tr = max(max_s, sv_b), max(max_tr, tr_b)
                         psi_t[k], psi_t[k + 1] = ak, bk1
                         re[k + 1] = _c_right_asym(re[k + 2], bk1, bk1, k + 1)

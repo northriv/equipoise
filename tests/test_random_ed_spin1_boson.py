@@ -490,25 +490,7 @@ def check_boson(led: h.Ledger, case: h.Case) -> None:
 # Suite
 # ----------------------------------------------------------------------------------------------------------
 #: IDs: `docs/audits/audit_findings_appendix.md`; `RE-n` were found by these random tests.
-KNOWN: Sequence[h.KnownDefect] = (
-    h.KnownDefect(
-        "CL-11", "s1/*", "energy", lambda c: "Dm" in c.features, "the spin-1 chain drops the DM vector without a message"
-    ),
-    h.KnownDefect(
-        "RE-6", "bh/*", "energy", lambda c: bool({"vacancy", "V_imp"} & c.features),
-        "the Bose-Hubbard chain ignores vacancy_sites, impurity_site and V_imp without a message",
-    ),
-    h.KnownDefect(
-        "RE-7", "s1/mps/*", "gap", lambda c: "neutral" in c.features,
-        "MPS reports E0(S^z=1) - E0(S^z=0) as the gap of a ring although a level of the sector S^z = 0 is lower "
-        "(ED takes the smaller one)",
-    ),
-    h.KnownDefect(
-        "RE-8", "s1/*", "gap", lambda c: "not lowest" in c.features,
-        "the gap is clipped at 0 when the sector S^z = 0 of the spin-1 chain (the default) is not the lowest one, which "
-        "hides that the reported state is no ground state (spin1.py, exact_sector_ed and run_spin1_mps)",
-    ),
-)
+KNOWN: Sequence[h.KnownDefect] = ()
 
 GENERATORS = {
     "spin1": (draw_spin1, check_spin1, len(SPIN1_MIX)),

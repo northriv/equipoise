@@ -679,6 +679,20 @@ def mps_inner_product(bra_tensors: Sequence[np.ndarray], ket_tensors: Sequence[n
     return complex(env[0, 0])
 
 
+def mpo_matrix_element(
+    mpo: LocalOperatorMPO,
+    bra_tensors: Sequence[np.ndarray],
+    ket_tensors: Sequence[np.ndarray],
+) -> complex:
+    """Exact `<bra | H | ket>` matrix element between two arbitrary-`d` MPS states."""
+    env = np.ones((1, 1, 1), dtype=np.complex128)
+    for b, w, k in zip(bra_tensors, mpo.tensors, ket_tensors):
+        t1 = np.tensordot(env, b.conj(), axes=([0], [0]))          # (w_l, k_l, s, b_r)
+        t2 = np.tensordot(t1, w, axes=([0, 2], [0, 1]))            # (k_l, b_r, s', w_r)
+        env = np.tensordot(t2, k, axes=([0, 2], [0, 1]))           # (b_r, w_r, k_r)
+    return complex(env[0, 0, 0])
+
+
 def mps_expectation_product_ops(
     tensors: Sequence[np.ndarray],
     site_ops: Mapping[int, np.ndarray],
@@ -768,10 +782,17 @@ def _lanczos_two_site_mpo_ground(
     theta_init: np.ndarray,
     max_iter: int = 28,
     tol: float = 1e-10,
+    ortho_phi: np.ndarray | None = None,
+    ortho_weight: float = 0.0,
 ) -> Tuple[float, np.ndarray]:
     """Matrix-free Lanczos ground-state solver for 2-site MPO DMRG on arbitrary `(d_i, d_{i+1})`."""
     shape_4 = theta_init.shape
     dim_th = int(theta_init.size)
+    phi_flat = (
+        ortho_phi.reshape(dim_th).astype(np.complex128, copy=False)
+        if (ortho_phi is not None and ortho_weight > 0.0)
+        else None
+    )
 
     def apply_h_eff(vec_flat: np.ndarray) -> np.ndarray:
         th = vec_flat.reshape(shape_4)  # (a_l, s1, s2, a_r)
@@ -783,7 +804,10 @@ def _lanczos_two_site_mpo_ground(
         t3 = np.tensordot(t2, w_ip1, axes=([4, 1], [0, 2]))
         # t3(b_l, a_r, s1_out, s2_out, u_r), r_env(b_r, u_r, a_r) -> out(b_l, s1_out, s2_out, b_r)
         t4 = np.tensordot(t3, r_env, axes=([4, 1], [1, 2]))
-        return t4.transpose(0, 1, 2, 3).reshape(dim_th)
+        out = t4.transpose(0, 1, 2, 3).reshape(dim_th)
+        if phi_flat is not None:
+            out = out + (ortho_weight * np.vdot(phi_flat, vec_flat)) * phi_flat
+        return out
 
     v0 = theta_init.reshape(dim_th).astype(np.complex128, copy=True)
     n0 = float(np.linalg.norm(v0))
@@ -851,6 +875,8 @@ def run_local_dmrg_mps(
     tol: float = 1e-10,
     compute_variance: bool = True,
     seed: int = 42,
+    ortho_mps: Sequence[np.ndarray] | None = None,
+    ortho_weight: float = 0.0,
 ) -> Dict[str, Any]:
     """
     General arbitrary-`d` (`d_i >= 2`) 2-site DMRG / MPS ground-state optimizer over `LocalOperatorMPO`.
@@ -904,6 +930,21 @@ def run_local_dmrg_mps(
         return np.tensordot(t2, b_k, axes=([0, 3], [2, 1]))
 
     w_list = mpo_opt.tensors
+    use_ortho = ortho_mps is not None and float(ortho_weight) > 0.0
+    ow = float(ortho_weight) if use_ortho else 0.0
+    ref_mps = [np.asarray(t, dtype=np.complex128) for t in ortho_mps] if use_ortho else None
+    ref_two: List[np.ndarray] = []
+    if ref_mps is not None:
+        for i in range(n - 1):
+            ref_two.append(np.tensordot(ref_mps[i], ref_mps[i + 1], axes=([2], [0])))
+
+    def push_ov_left(ov_l: np.ndarray, b_k: np.ndarray, a_k: np.ndarray) -> np.ndarray:
+        t1 = np.tensordot(ov_l, b_k.conj(), axes=([0], [0]))  # (a_l, s, b_r)
+        return np.tensordot(t1, a_k, axes=([0, 1], [0, 1]))   # (b_r, a_r)
+
+    def push_ov_right(ov_r: np.ndarray, b_k: np.ndarray, a_k: np.ndarray) -> np.ndarray:
+        t1 = np.tensordot(b_k.conj(), ov_r, axes=([2], [0]))  # (b_l, s, a_r)
+        return np.tensordot(t1, a_k, axes=([1, 2], [1, 2]))   # (b_l, a_l)
 
     for tr_idx, init_mps in enumerate(candidates):
         mps = [t.copy() for t in init_mps]
@@ -913,6 +954,12 @@ def run_local_dmrg_mps(
             r_envs[k] = push_right(r_envs[k + 1], mps[k], w_list[k])
         l_envs: List[np.ndarray] = [np.zeros((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
         l_envs[0] = np.ones((1, 1, 1), dtype=np.complex128)
+
+        ov_l_envs: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(n + 1)]
+        ov_r_envs: List[np.ndarray] = [np.ones((1, 1), dtype=np.complex128) for _ in range(n + 1)]
+        if ref_mps is not None:
+            for k in range(n - 1, 0, -1):
+                ov_r_envs[k] = push_ov_right(ov_r_envs[k + 1], ref_mps[k], mps[k])
 
         sweep_energies: List[float] = []
         phys_sweep_ep: List[float] = []
@@ -929,8 +976,19 @@ def run_local_dmrg_mps(
                     stm_check_stopped()
                 theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))  # (cl, di, dip1, cr)
                 cl, di, dip1, cr = theta0.shape
+                phi_i: np.ndarray | None = None
+                if ref_mps is not None:
+                    p1 = np.tensordot(ov_l_envs[i].conj(), ref_two[i], axes=([0], [0]))
+                    phi_i = np.tensordot(p1, ov_r_envs[i + 2].conj(), axes=([3], [0]))
                 e_last, theta = _lanczos_two_site_mpo_ground(
-                    l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
+                    l_envs[i],
+                    w_list[i],
+                    w_list[i + 1],
+                    r_envs[i + 2],
+                    theta0,
+                    max_iter=lanczos_iter,
+                    ortho_phi=phi_i,
+                    ortho_weight=ow,
                 )
                 u, sv, vh = safe_svd(theta.reshape(cl * di, dip1 * cr))
                 keep = min(chi_cap, len(sv))
@@ -947,6 +1005,8 @@ def run_local_dmrg_mps(
                 mps[i] = u_k.reshape(cl, di, keep)
                 mps[i + 1] = (sv_k[:, None] * vh_k).reshape(keep, dip1, cr)
                 l_envs[i + 1] = push_left(l_envs[i], mps[i], w_list[i])
+                if ref_mps is not None:
+                    ov_l_envs[i + 1] = push_ov_left(ov_l_envs[i], ref_mps[i], mps[i])
 
             # Right-to-left half-sweep
             for i in range(n - 2, -1, -1):
@@ -954,8 +1014,19 @@ def run_local_dmrg_mps(
                     stm_check_stopped()
                 theta0 = np.tensordot(mps[i], mps[i + 1], axes=([2], [0]))
                 cl, di, dip1, cr = theta0.shape
+                phi_i = None
+                if ref_mps is not None:
+                    p1 = np.tensordot(ov_l_envs[i].conj(), ref_two[i], axes=([0], [0]))
+                    phi_i = np.tensordot(p1, ov_r_envs[i + 2].conj(), axes=([3], [0]))
                 e_last, theta = _lanczos_two_site_mpo_ground(
-                    l_envs[i], w_list[i], w_list[i + 1], r_envs[i + 2], theta0, max_iter=lanczos_iter
+                    l_envs[i],
+                    w_list[i],
+                    w_list[i + 1],
+                    r_envs[i + 2],
+                    theta0,
+                    max_iter=lanczos_iter,
+                    ortho_phi=phi_i,
+                    ortho_weight=ow,
                 )
                 u, sv, vh = safe_svd(theta.reshape(cl * di, dip1 * cr))
                 keep = min(chi_cap, len(sv))
@@ -972,6 +1043,8 @@ def run_local_dmrg_mps(
                 mps[i] = (u_k * sv_k[None, :]).reshape(cl, di, keep)
                 mps[i + 1] = vh_k.reshape(keep, dip1, cr)
                 r_envs[i + 1] = push_right(r_envs[i + 2], mps[i + 1], w_list[i + 1])
+                if ref_mps is not None:
+                    ov_r_envs[i + 1] = push_ov_right(ov_r_envs[i + 2], ref_mps[i + 1], mps[i + 1])
 
             sweep_energies.append(float(e_last))
             if current_bound_run() is not None:
@@ -995,7 +1068,9 @@ def run_local_dmrg_mps(
             prev_e = e_last
 
         mps = canonicalize_mps_right(mps)
-        e_opt_final = mpo_opt.expectation(mps)
+        e_opt_final = float(mpo_opt.expectation(mps))
+        if ref_mps is not None:
+            e_opt_final += ow * (abs(mps_inner_product(ref_mps, mps)) ** 2)
         if e_opt_final < best_energy:
             best_energy = e_opt_final
             best_mps = mps
@@ -2059,7 +2134,7 @@ class Spin1HaldaneChain:
                 cand = [e_sz1 - e0]
                 if intra_gap is not None:
                     cand.append(intra_gap)
-                haldane_gap = max(0.0, min(cand))
+                haldane_gap = float(min(cand))
             else:
                 edge_splitting = abs(e_sz1 - e0)
                 obs1 = self._evaluate_bipartite_sector_observables(sol1, 1)
@@ -2071,7 +2146,7 @@ class Spin1HaldaneChain:
                     spt_doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
                 if (self.n_sites - len(self.vacancy_sites)) >= 2 and self.trinomial_sector_dim(self.n_sites, 2) <= 220_000:
                     sol2 = self._solve_bipartite_sector_lanczos(2, compute_intra_gap=False, seed=seed + 203)
-                    haldane_gap = max(0.0, float(sol2["energy"]) - min(e0, e_sz1))
+                    haldane_gap = float(sol2["energy"]) - min(e0, e_sz1)
                 else:
                     haldane_gap = intra_gap
 
@@ -2246,7 +2321,23 @@ def run_spin1_mps(
     """
     t0 = time.perf_counter()
     mpo_phys = model.build_mpo()
-    pen_w = float(u1_penalty_weight) if model.u1_sz_conserved else 0.0
+    bw_ub = (
+        2.0
+        * float(model.n_sites)
+        * (
+            abs(model.J) * (2.0 + 4.0 * abs(model.beta_bq))
+            + abs(model.D)
+            + abs(model.hz)
+            + abs(model.hx)
+            + abs(model.hy)
+        )
+        + 2.0
+    )
+    pen_w = (
+        max(float(u1_penalty_weight), 1.5 * bw_ub)
+        if (model.u1_sz_conserved and float(u1_penalty_weight) > 0.0)
+        else 0.0
+    )
     mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, sz_sector=model.sz_target) if pen_w > 0.0 else mpo_phys
     seeds0 = model._build_dmrg_seed_mps_list(model.sz_target if model.u1_sz_conserved else None)
 
@@ -2265,6 +2356,7 @@ def run_spin1_mps(
     e0 = float(dmrg0["energy"])
 
     haldane_gap: float | None = None
+    intra_gap: float | None = None
     edge_splitting: float | None = None
     edge_sz_profile: List[float] | None = None
     edge_spin_l_sz1: float | None = None
@@ -2279,7 +2371,8 @@ def run_spin1_mps(
         and abs(model.hz) < 1e-14
         and model.n_sites >= 2
     ):
-        mpo_opt1 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=1)
+        sec_pen = max(20.0, pen_w, 1.5 * bw_ub)
+        mpo_opt1 = model.build_mpo(u1_penalty_weight=sec_pen, sz_sector=1)
         dmrg1 = run_local_dmrg_mps(
             mpo_opt1,
             mpo_phys=mpo_phys,
@@ -2292,7 +2385,54 @@ def run_spin1_mps(
         )
         e_sz1 = float(dmrg1["energy"])
         if not model.has_open_ends:
-            haldane_gap = max(0.0, e_sz1 - e0)
+            exc_pen = max(40.0, 2.5 * bw_ub, 2.0 * sec_pen)
+            mpo_exc0 = model.build_mpo(u1_penalty_weight=exc_pen, sz_sector=0)
+            exc_seeds = list(model._build_dmrg_seed_mps_list(0))
+            vac_set = set(model.vacancy_sites)
+            act_sites = [i for i in range(model.n_sites) if i not in vac_set]
+            if len(act_sites) >= 2:
+                rev_neel = [1 for _ in range(model.n_sites)]
+                for k_idx, s_i in enumerate(act_sites):
+                    rev_neel[s_i] = 2 if (k_idx % 2 == 0) else 0
+                if len(act_sites) % 2 == 1:
+                    rev_neel[act_sites[-1]] = 1
+                pair_exc = [1 for _ in range(model.n_sites)]
+                pair_exc[act_sites[0]] = 0
+                pair_exc[act_sites[1]] = 2
+                for cfg in (rev_neel, pair_exc):
+                    t_list = []
+                    for s_idx in cfg:
+                        v = np.zeros((1, 3, 1), dtype=np.complex128)
+                        v[0, s_idx, 0] = 1.0
+                        t_list.append(v)
+                    exc_seeds.append(t_list)
+            dmrg_exc0 = run_local_dmrg_mps(
+                mpo_exc0,
+                mpo_phys=mpo_phys,
+                chi_max=chi_max,
+                n_sweeps=max(int(n_sweeps), 12),
+                seed_tensors_list=exc_seeds,
+                n_random_trials=max(2, int(n_trials)),
+                compute_variance=False,
+                seed=seed + 307,
+                ortho_mps=mps0,
+                ortho_weight=exc_pen,
+            )
+            mps1_sz0 = dmrg_exc0["mps_tensors"]
+            ov01 = mps_inner_product(mps0, mps1_sz0)
+            nrm_sq = 1.0 - abs(ov01) ** 2
+            if nrm_sq > 1e-8:
+                h11 = float(dmrg_exc0["energy"])
+                h01 = mpo_matrix_element(mpo_phys, mps0, mps1_sz0)
+                e1_tilde = (h11 - 2.0 * float(np.real(np.conj(ov01) * h01)) + (abs(ov01) ** 2) * e0) / nrm_sq
+                h01_ortho = (h01 - ov01 * e0) / math.sqrt(nrm_sq)
+                h_sub = np.array([[e0, h01_ortho], [np.conj(h01_ortho), e1_tilde]], dtype=np.complex128)
+                ev2 = np.linalg.eigvalsh(0.5 * (h_sub + h_sub.conj().T))
+                e1_sz0 = float(ev2[1])
+                intra_gap = max(0.0, e1_sz0 - e0)
+                haldane_gap = float(min(e_sz1 - e0, intra_gap))
+            else:
+                haldane_gap = float(e_sz1 - e0)
         else:
             edge_splitting = abs(e_sz1 - e0)
             obs1 = model.evaluate_mps_observables(dmrg1["mps_tensors"])
@@ -2303,7 +2443,7 @@ def run_spin1_mps(
             if (model.n_sites - len(model.vacancy_sites)) % 2 == 0:
                 doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
             if (model.n_sites - len(model.vacancy_sites)) >= 2:
-                mpo_opt2 = model.build_mpo(u1_penalty_weight=max(20.0, pen_w), sz_sector=2)
+                mpo_opt2 = model.build_mpo(u1_penalty_weight=sec_pen, sz_sector=2)
                 dmrg2 = run_local_dmrg_mps(
                     mpo_opt2,
                     mpo_phys=mpo_phys,
@@ -2314,7 +2454,7 @@ def run_spin1_mps(
                     compute_variance=False,
                     seed=seed + 203,
                 )
-                haldane_gap = max(0.0, float(dmrg2["energy"]) - min(e0, e_sz1))
+                haldane_gap = float(dmrg2["energy"]) - min(e0, e_sz1)
 
     aklt_e_diff: float | None = None
     aklt_fidelity: float | None = None
@@ -2338,6 +2478,7 @@ def run_spin1_mps(
         "energy_variance": dmrg0["energy_variance"],
         "gap": haldane_gap,
         "haldane_gap": haldane_gap,
+        "intra_sector_gap": intra_gap,
         "edge_triplet_splitting": edge_splitting,
         "half_cut_entropy": float(dmrg0["half_cut_entropy"]),
         "entanglement_spectrum": dmrg0["entanglement_spectrum"],

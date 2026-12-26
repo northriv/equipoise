@@ -356,20 +356,24 @@ def _build_spinless_hop_transitions(
     n_sites: int,
     n_part: int,
     hop_bonds: Sequence[Tuple[int, int, float]],
+    *,
+    vacancy_sites: Sequence[int] = (),
 ) -> Tuple[np.ndarray, Dict[int, int], List[Tuple[np.ndarray, np.ndarray, np.ndarray]]]:
     """
-    Enumerates the `comb(n_sites, n_part)` bitmasks (bit `i` = occupation of site `i`, ordered
-    `0 .. n_sites-1`) and precomputes vectorized index/sign arrays for all hopping bonds.
+    Enumerates the `comb(n_active, n_part)` bitmasks (bit `i` = occupation of site `i`, ordered
+    `0 .. n_sites-1`, excluding `vacancy_sites`) and precomputes vectorized index/sign arrays for all hopping bonds.
     """
+    vac_set = {int(v) for v in (vacancy_sites or ())}
+    free_sites = [i for i in range(n_sites) if i not in vac_set]
     masks = np.array(
-        [sum(1 << idx for idx in comb) for comb in combinations(range(n_sites), n_part)],
+        [sum(1 << idx for idx in comb) for comb in combinations(free_sites, n_part)],
         dtype=np.int64,
     )
     mask_to_idx: Dict[int, int] = {int(m): idx for idx, m in enumerate(masks)}
 
     transitions: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
     for i_raw, j_raw, amp in hop_bonds:
-        if abs(amp) < 1e-15 or i_raw == j_raw:
+        if abs(amp) < 1e-15 or i_raw == j_raw or int(i_raw) in vac_set or int(j_raw) in vac_set:
             continue
         p, q = (int(i_raw), int(j_raw)) if i_raw < j_raw else (int(j_raw), int(i_raw))
         bit_p = 1 << p
@@ -423,6 +427,7 @@ class FermionicLatticeModel:
         n_elec: int | None = None,
         impurity_site: int | None = None,
         V_imp: float = 0.0,
+        vacancy_sites: Sequence[int] = (),
     ):
         fam = family.strip().lower()
         if fam not in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
@@ -486,6 +491,14 @@ class FermionicLatticeModel:
         if self.impurity_site is not None and not (0 <= self.impurity_site < self.n_sites):
             raise ValueError(f"impurity_site {self.impurity_site} out of range [0, {self.n_sites})")
         self.V_imp = float(V_imp)
+        vac_clean = sorted({int(v) for v in (vacancy_sites or ())})
+        for v_s in vac_clean:
+            if not (0 <= v_s < self.n_sites):
+                raise ValueError(f"vacancy site {v_s} out of range [0, {self.n_sites})")
+        self.vacancy_sites: Tuple[int, ...] = tuple(vac_clean)
+        n_active = self.n_sites - len(self.vacancy_sites)
+        if n_active < 1:
+            raise ValueError("Cannot remove all sites as vacancy_sites.")
 
         if self.n_sites > 62:
             raise ValueError(f"n_sites={self.n_sites} exceeds 62-orbital bitmask limit for FermionicLatticeModel.")
@@ -513,19 +526,19 @@ class FermionicLatticeModel:
                 self.n_up = (ne + 1) // 2
                 self.n_down = ne // 2
             else:
-                self.n_up = self.n_sites // 2
-                self.n_down = self.n_sites // 2
-            if not (0 <= self.n_up <= self.n_sites and 0 <= self.n_down <= self.n_sites):
-                raise ValueError(f"Invalid (n_up, n_down)=({self.n_up}, {self.n_down}) for n_sites={self.n_sites}")
+                self.n_up = n_active // 2
+                self.n_down = n_active // 2
+            if not (0 <= self.n_up <= n_active and 0 <= self.n_down <= n_active):
+                raise ValueError(f"Invalid (n_up, n_down)=({self.n_up}, {self.n_down}) for n_active_sites={n_active}")
             self.n_elec = self.n_up + self.n_down
         else:
             if n_up is not None or n_down is not None:
                 raise ValueError(
                     "n_up and n_down are not valid for spinless tv_chain_1d; specify n_elec instead."
                 )
-            self.n_elec = int(self.n_sites // 2 if n_elec is None else n_elec)
-            if not (0 <= self.n_elec <= self.n_sites):
-                raise ValueError(f"Invalid n_elec={self.n_elec} for n_sites={self.n_sites}")
+            self.n_elec = int(n_active // 2 if n_elec is None else n_elec)
+            if not (0 <= self.n_elec <= n_active):
+                raise ValueError(f"Invalid n_elec={self.n_elec} for n_active_sites={n_active}")
             self.n_up = self.n_elec
             self.n_down = 0
 
@@ -546,9 +559,10 @@ class FermionicLatticeModel:
 
     @property
     def sector_dimension(self) -> int:
+        n_act = self.n_sites - len(self.vacancy_sites)
         if self.spinful:
-            return math.comb(self.n_sites, self.n_up) * math.comb(self.n_sites, self.n_down)
-        return math.comb(self.n_sites, self.n_elec)
+            return math.comb(n_act, self.n_up) * math.comb(n_act, self.n_down)
+        return math.comb(n_act, self.n_elec)
 
     @property
     def hole_doping(self) -> float:
@@ -614,7 +628,7 @@ class FermionicLatticeModel:
         if L < 3:
             return []
         bonds = [(i, i + 2) for i in range(L - 2)]
-        if self.bc == "periodic" and L >= 5:
+        if self.bc == "periodic" and (L == 3 or L >= 5):
             bonds.append((L - 2, 0))
             bonds.append((L - 1, 1))
         return bonds
@@ -697,20 +711,24 @@ class FermionicLatticeModel:
 
         c0 = 0.0
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
+        vac_set = set(self.vacancy_sites)
 
         if self.spinful:
             hop_list: List[Tuple[int, int, float]] = []
             if self.is_2d:
                 if abs(self.t) > 1e-15:
                     for i, j in self.leg_bonds():
-                        hop_list.append((i, j, self.t))
+                        if i not in vac_set and j not in vac_set:
+                            hop_list.append((i, j, self.t))
                 if abs(self.t_perp) > 1e-15:
                     for i, j in self.rung_bonds():
-                        hop_list.append((i, j, self.t_perp))
+                        if i not in vac_set and j not in vac_set:
+                            hop_list.append((i, j, self.t_perp))
             else:
                 if abs(self.t) > 1e-15:
                     for i, j in self.nn_bonds():
-                        hop_list.append((i, j, self.t))
+                        if i not in vac_set and j not in vac_set:
+                            hop_list.append((i, j, self.t))
 
             for i, j, t_amp in hop_list:
                 for s in (0, 1):
@@ -733,6 +751,8 @@ class FermionicLatticeModel:
 
             if abs(self.t_prime) > 1e-15:
                 for i, j in self.nnn_bonds():
+                    if i in vac_set or j in vac_set:
+                        continue
                     for s in (0, 1):
                         dc, dt = fermion_monomial_hermitian_pauli_terms(
                             self.P, [(2 * i + s, True), (2 * j + s, False)], coeff=-2.0 * self.t_prime
@@ -772,7 +792,7 @@ class FermionicLatticeModel:
                 terms.append((-0.5 * self.V_imp, [(2 * imp + 1, "z")]))
         else:
             for i, j in self.nn_bonds():
-                if abs(self.t) > 1e-15:
+                if abs(self.t) > 1e-15 and i not in vac_set and j not in vac_set:
                     dc, dt = fermion_monomial_hermitian_pauli_terms(
                         self.P, [(i, True), (j, False)], coeff=-2.0 * self.t
                     )
@@ -783,7 +803,7 @@ class FermionicLatticeModel:
                     terms.append((+0.25 * self.V, [(i, "z"), (j, "z")]))
 
             for i, j in self.nnn_bonds():
-                if abs(self.t_prime) > 1e-15:
+                if abs(self.t_prime) > 1e-15 and i not in vac_set and j not in vac_set:
                     dc, dt = fermion_monomial_hermitian_pauli_terms(
                         self.P, [(i, True), (j, False)], coeff=-2.0 * self.t_prime
                     )
@@ -844,10 +864,19 @@ class FermionicLatticeModel:
             terms.append((float(sw[m]), ops_m))
 
         c_tot = c_phys
+        vac_set = set(self.vacancy_sites)
+        free_sites = [i for i in range(self.n_sites) if i not in vac_set]
         if self.spinful:
-            groups = [([2 * i for i in range(self.n_sites)], self.n_up), ([2 * i + 1 for i in range(self.n_sites)], self.n_down)]
+            groups = [([2 * i for i in free_sites], self.n_up), ([2 * i + 1 for i in free_sites], self.n_down)]
+            for v_s in self.vacancy_sites:
+                for q_v in (2 * v_s, 2 * v_s + 1):
+                    c_tot += 0.5 * lam
+                    terms.append((-0.5 * lam, [(q_v, "z")]))
         else:
-            groups = [(list(range(self.n_sites)), self.n_elec)]
+            groups = [(list(free_sites), self.n_elec)]
+            for v_s in self.vacancy_sites:
+                c_tot += 0.5 * lam
+                terms.append((-0.5 * lam, [(v_s, "z")]))
 
         for qubits, n_target in groups:
             lg = len(qubits)
@@ -1484,8 +1513,8 @@ class FermionicLatticeModel:
                 want_gap: bool,
                 sub_seed: int,
             ):
-                um, _, ut = _build_spinless_hop_transitions(L, nu_cnt, hop_bonds)
-                dm, _, dt = _build_spinless_hop_transitions(L, nd_cnt, hop_bonds)
+                um, _, ut = _build_spinless_hop_transitions(L, nu_cnt, hop_bonds, vacancy_sites=self.vacancy_sites)
+                dm, _, dt = _build_spinless_hop_transitions(L, nd_cnt, hop_bonds, vacancy_sites=self.vacancy_sites)
                 du_loc = len(um)
                 dd_loc = len(dm)
                 uo = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in um], dtype=np.float64)
@@ -1541,14 +1570,15 @@ class FermionicLatticeModel:
 
             # Triplet spin gap Delta_spin = E_0(N_up + 1, N_down - 1) - E_0(N_up, N_down) for S_z = 0 ladders/cylinders
             spin_gap: float | None = None
+            n_act = L - len(self.vacancy_sites)
             if (
                 self.is_2d
                 and compute_gap
                 and self.n_up == self.n_down
-                and 0 < self.n_up < L
+                and 0 < self.n_up < n_act
                 and abs(self.hz) < 1e-14
             ):
-                dim_s1 = math.comb(L, self.n_up + 1) * math.comb(L, self.n_down - 1)
+                dim_s1 = math.comb(n_act, self.n_up + 1) * math.comb(n_act, self.n_down - 1)
                 if dim_s1 <= 120_000:
                     e0_s1, _, _, _, _, _, _, _, _, _ = solve_spinful_sector(
                         self.n_up + 1, self.n_down - 1, False, seed + 17
@@ -1631,7 +1661,9 @@ class FermionicLatticeModel:
             return res
 
         # Spinless 1D t-V sector ED
-        masks, mask_to_idx, trans = _build_spinless_hop_transitions(L, self.n_elec, hop_bonds)
+        masks, mask_to_idx, trans = _build_spinless_hop_transitions(
+            L, self.n_elec, hop_bonds, vacancy_sites=self.vacancy_sites
+        )
         occ = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in masks], dtype=np.float64)
         diag_v = np.zeros(dim, dtype=np.float64)
         if abs(self.V) > 1e-15:
@@ -2219,6 +2251,9 @@ class FermionicLatticeModel:
         """
         L = self.n_sites
         P = self.P
+        vac_set = set(self.vacancy_sites)
+        free_sites = [x for x in range(L) if x not in vac_set]
+        n_free = len(free_sites)
         k_states = min(max(3, int(chi_max)), 8)
         bitstrings: List[np.ndarray] = []
 
@@ -2232,20 +2267,21 @@ class FermionicLatticeModel:
         if self.spinful:
             # 1. Uniformly spread staggered spins (good for repulsive Hubbard)
             b1 = np.zeros(P, dtype=np.uint8)
-            u_pos = spread_positions(L, self.n_up)
-            while len(u_pos) < self.n_up:
-                for x in range(L):
-                    if x not in u_pos:
-                        u_pos.append(x)
-                        if len(u_pos) == self.n_up:
+            u_idx = spread_positions(n_free, self.n_up)
+            while len(u_idx) < self.n_up:
+                for ix in range(n_free):
+                    if ix not in u_idx:
+                        u_idx.append(ix)
+                        if len(u_idx) == self.n_up:
                             break
-            d_pos = [((L - 1 - x) % L) for x in spread_positions(L, self.n_down)]
+            u_pos = [free_sites[ix] for ix in u_idx]
+            d_idx_seed = [((n_free - 1 - ix) % n_free) for ix in spread_positions(n_free, self.n_down)]
             d_set: List[int] = []
-            for x in d_pos + list(range(L)):
+            for ix in d_idx_seed + list(range(n_free)):
                 if len(d_set) == self.n_down:
                     break
-                if x not in d_set:
-                    d_set.append(x)
+                if free_sites[ix] not in d_set:
+                    d_set.append(free_sites[ix])
             for x in u_pos:
                 b1[2 * x] = 1
             for x in d_set:
@@ -2255,19 +2291,20 @@ class FermionicLatticeModel:
             # 2. On-site Cooper-paired double-occupancy seed (good for attractive U < 0 Hubbard!)
             b2 = np.zeros(P, dtype=np.uint8)
             n_pairs = min(self.n_up, self.n_down)
-            pair_sites = spread_positions(L, n_pairs)
-            while len(pair_sites) < n_pairs:
-                for x in range(L):
-                    if x not in pair_sites:
-                        pair_sites.append(x)
-                        if len(pair_sites) == n_pairs:
+            pair_idx = spread_positions(n_free, n_pairs)
+            while len(pair_idx) < n_pairs:
+                for ix in range(n_free):
+                    if ix not in pair_idx:
+                        pair_idx.append(ix)
+                        if len(pair_idx) == n_pairs:
                             break
+            pair_sites = [free_sites[ix] for ix in pair_idx]
             for x in pair_sites:
                 b2[2 * x] = 1
                 b2[2 * x + 1] = 1
             rem_u = self.n_up - n_pairs
             rem_d = self.n_down - n_pairs
-            for x in range(L):
+            for x in free_sites:
                 if rem_u > 0 and b2[2 * x] == 0:
                     b2[2 * x] = 1
                     rem_u -= 1
@@ -2282,6 +2319,7 @@ class FermionicLatticeModel:
                     (x * self.ly + 2 * yb, x * self.ly + 2 * yb + 1)
                     for x in range(self.lx)
                     for yb in range(self.ly // 2)
+                    if (x * self.ly + 2 * yb) not in vac_set and (x * self.ly + 2 * yb + 1) not in vac_set
                 ]
                 n_r_act = min(self.n_up, self.n_down, len(disjoint_rungs))
                 r_sel = spread_positions(len(disjoint_rungs), n_r_act)
@@ -2306,7 +2344,7 @@ class FermionicLatticeModel:
                             br[2 * s1] = 1
                         used_u += 1
                         used_d += 1
-                    for x in range(L):
+                    for x in free_sites:
                         if used_u < self.n_up and br[2 * x] == 0:
                             br[2 * x] = 1
                             used_u += 1
@@ -2321,26 +2359,26 @@ class FermionicLatticeModel:
             # 3..K: Random canonical bitstrings
             while len(bitstrings) < k_states:
                 bk = np.zeros(P, dtype=np.uint8)
-                for x in rng.choice(L, size=self.n_up, replace=False):
+                for x in rng.choice(free_sites, size=self.n_up, replace=False):
                     bk[2 * int(x)] = 1
-                for x in rng.choice(L, size=self.n_down, replace=False):
+                for x in rng.choice(free_sites, size=self.n_down, replace=False):
                     bk[2 * int(x) + 1] = 1
                 bitstrings.append(bk)
         else:
             b1 = np.zeros(P, dtype=np.uint8)
-            pos1 = spread_positions(L, self.n_elec)
-            while len(pos1) < self.n_elec:
-                for x in range(L):
-                    if x not in pos1:
-                        pos1.append(x)
-                        if len(pos1) == self.n_elec:
+            pos1_idx = spread_positions(n_free, self.n_elec)
+            while len(pos1_idx) < self.n_elec:
+                for ix in range(n_free):
+                    if ix not in pos1_idx:
+                        pos1_idx.append(ix)
+                        if len(pos1_idx) == self.n_elec:
                             break
-            for x in pos1:
-                b1[x] = 1
+            for ix in pos1_idx:
+                b1[free_sites[ix]] = 1
             bitstrings.append(b1)
             while len(bitstrings) < k_states:
                 bk = np.zeros(P, dtype=np.uint8)
-                for x in rng.choice(L, size=self.n_elec, replace=False):
+                for x in rng.choice(free_sites, size=self.n_elec, replace=False):
                     bk[int(x)] = 1
                 bitstrings.append(bk)
 
