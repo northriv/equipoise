@@ -123,7 +123,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 スイート・199 件の検算（合格 28/29 スイート、弱い検算 16 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 124 秒（cpp バックエンド、`v0.11.0-30-g6dbde36`、2026-12-25）。*
+*29 スイート・199 件の検算（合格 29/29 スイート、弱い検算 16 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 123 秒（cpp バックエンド、`v0.11.0-39-gce5d44b`、2026-12-26）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -140,10 +140,10 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `thermal_hall` | `thermal_hall` ↔ `thermal_hall`（ED）; `thermal_hall` ↔ 自己整合; `thermal_hall` ↔ 解析解; `lswt`, `bec_qcp` ↔ 解析解; `bec_qcp` ↔ `plateaus`（ED）; `bec_qcp` ↔ 解析解 | 解析解 3 · 独立実装 4（厳密 4） · 自己整合 2（弱 2） | 0.59 (`bec_dilute_bose_two_thirds_critical_scaling`) | ✅ mixed |
 | `disorder` | `disorder` ↔ スイート内 ED; `disorder` ↔ 解析解; `disorder` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 2（弱 2） | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
 | `abinitio` | `abinitio`, `downfolding` ↔ 解析解; `abinitio` ↔ 自己整合; `abinitio` ↔ `abinitio` | 解析解 1 · 独立実装 1 · 自己整合 3（弱 3） | 0.045 (`wannier_lowdin_j_vs_rau_lee_kee`) | ✅ mixed |
-| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 0.023 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
+| `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 0.024 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model`（ED） | 解析解 1 · 独立実装 2（厳密 1） · 文献値 1 · 自己整合 2（弱 2） | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm`（ED）; `tpq` ↔ `thermo_dynamics`（ED）; `mps_dynamics`, `camps` ↔ `mps_dynamics`（ED）; `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 4） | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 7.0e+03 (`flex_optical_c4`) | ❌ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 2 · 独立実装 4（厳密 4、弱 3） | 0.78 (`nevanlinna_l1_over_wrong_model_l1`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`（ED）; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2（厳密 1） | 0.26 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |

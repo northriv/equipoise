@@ -180,13 +180,13 @@
 <circle cx="348.9" cy="665.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>abinitio → abinitio
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 708.8 410.0 Q 537.2 460.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
-[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.7e-14 / 1.0e-11
-[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.9e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 708.8 410.0 Q 537.2 485.8 696.9 584.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
-[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.9e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.7e-14 / 1.0e-11
-[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.3e-13 / 1.0e-11</title></path>
+[automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.9e-14 / 1.0e-11
+[automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="584.0" cy="684.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
 <path d="M 584.2 696.9 Q 512.7 533.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → analytic
@@ -218,13 +218,13 @@
 [tpq_and_zero_t_mps_dynamics] zero_t_first_moment_chebyshev_vs_tdvp2 vs 2-site Krylov TDVP real-time dynamical first moment &lt;omega&gt;_q: 0.029 / 0.077</title></path>
 <path d="M 689.5 598.6 Q 544.2 503.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>mps_dynamics → analytic
 [tpq_and_zero_t_mps_dynamics] zero_t_chebyshev_doubling_identity vs Chebyshev recurrence moment doubling mu_{2m} = 2 ||t_m||^2 - mu_0: 8.0e-14 / 0.025</title></path>
-<path d="M 681.0 612.5 Q 541.7 508.0 482.0 438.0" class="vm-edge" stroke="#dc2626" stroke-width="2.2" opacity="0.75"><title>analytic_continuation → analytic
+<path d="M 681.0 612.5 Q 541.7 508.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>analytic_continuation → analytic
 [analytic_continuation_spectroscopy] nevanlinna_and_pade_exact_3pole_lehmann vs exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) &amp; Pick boundary: 5.4e-14 / 1.0e-08
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 7.0e-06 / 1.0e-09</title></path>
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 3.8e-16 / 1.0e-09</title></path>
 <path d="M 506.3 718.8 Q 496.0 539.3 569.3 703.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → fluctuation_dynamic
 [analytic_continuation_spectroscopy] flex_weak_coupling_sigma_vs_direct_second_order vs direct band-sum 2nd-order perturbation U^2 (X0_direct * G): 1.4e-06 / 2.6e-06</title></path>
-<path d="M 506.3 718.8 Q 489.3 539.8 482.0 438.0" class="vm-edge" stroke="#dc2626" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → analytic
-[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 7.0e-06 / 1.0e-09</title></path>
+<path d="M 506.3 718.8 Q 489.3 539.8 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>fluctuation_flex → analytic
+[analytic_continuation_spectroscopy] flex_optical_c4 vs C4 symmetry: sigma_xx = sigma_yy: 3.8e-16 / 1.0e-09</title></path>
 <circle cx="665.8" cy="615.1" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>rixs_raman → rixs_raman
 [rixs_and_magnetic_raman] raman_free_majorana_vs_spin_ed vs full-2^P spin ED Loudon-Fleury Raman: 1.9e-13 / 1.0e-11</title></circle>
 <path d="M 522.4 247.5 Q 510.8 470.7 671.6 625.8" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>kitaev → rixs_raman
@@ -552,5 +552,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-30-g6dbde36 · 2026-12-25T15:31:04Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-39-gce5d44b · 2026-12-26T02:17:08Z</text>
 </svg>
