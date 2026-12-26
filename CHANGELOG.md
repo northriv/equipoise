@@ -2,6 +2,18 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
+## [0.17.1] - 2026-12-26
+
+Equipoise 0.17.1 resolves the pure-Python CI failure in SSE entropy map verification, adds explicit fallback warnings for `use_u1_sectors=True` in `equipoise.tpq`, enforces strict audit-key access in the spectroscopy explorer generator, and documents the remaining limitations under the README `[111]`-field Kitaev CAMPS figure.
+
+### Fixed
+
+- **SSE entropy reconstruction & map uncertainty (`equipoise.sse_qmc`, `tests/test_sse_qmc.py`)**: fixed the low-temperature Poisson variance-of-variance scaling floor in `reconstruct_sse_thermodynamic_curves` from $\sqrt{2\bar{n}}$ to $\sqrt{2\bar{n}^2 + \bar{n}}$, added `entropy_err_J_per_mol_K` to `SSEThermodynamicMapResult` (propagating independent-field smoothing variance and shift), and calibrated `test_thermodynamic_curve_and_map_reconstruction_against_exact_ed` in units of `entropy_err_J_per_mol_K` with an explicit negative control so pure-Python CI passes alongside C++.
+- **Explicit `use_u1_sectors` fallback warnings (`equipoise.tpq`, `FQ-12`)**: normalized `use_u1_sectors` boolean/string flags in `run_tpq_thermodynamics` and emitted an explicit `UserWarning` whenever `use_u1_sectors=True` falls back to full-space TPQ (e.g. without the C++20 extension or on unsupported/mixed-$g$ models) or when paired with `ensemble='mtpq'`/`'both'`.
+- **README figure notice & explorer generator (`README.md`, `README.ja.md`, `examples/generate_spectroscopy_explorer_data.py`)**: documented converged vs remaining unconverged/window-edge limitations directly beneath the `[111]`-field Kitaev CAMPS figure in both READMEs and removed the silent `0.0` default fallback for `chebyshev_doubling_audit_rel_error`.
+
+**Full changes**: https://github.com/northriv/equipoise/compare/v0.17.0...v0.17.1
+
 ## [0.17.0] - 2026-12-26
 
 Equipoise 0.17.0 remediates all 12 WP37 audit findings (`RE-8`, `RE-22`, `RE-40`–`RE-49`), passes all `588/588` acceptance checks in `docs/audits/audit_repro.py` (including all 53 new WP37 checks), and keeps randomized independent-ED suites passing across default, unseen, and pure-Python runs.

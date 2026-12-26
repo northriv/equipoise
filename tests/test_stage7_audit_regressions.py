@@ -73,6 +73,14 @@ class TestStage7AuditRegressions(unittest.TestCase):
             self.assertTrue(math.isfinite(chi_xx) and chi_xx > 0.0)
         self.assertTrue(math.isfinite(chi_zz) and chi_zz > 0.0)
 
+        # definition (FQ-12): explicit use_u1_sectors=True with use_cpp=False must warn on full-space fallback
+        with self.assertWarns(UserWarning):
+            r_u1_py = eq.run_tpq_thermodynamics(
+                sp_xxz, [10.0], ensemble="ctpq", use_u1_sectors=True, use_cpp=False, n_samples=2, seed=7
+            )
+        self.assertTrue(math.isfinite(float(r_u1_py.internal_energy_per_site_meV[0])))
+        self.assertTrue(math.isfinite(float(r_u1_py.chi_kubo_tensor_emu_per_mol[0, 2, 2])))
+
     def test_wp23_moriya_open_chain_positivity(self) -> None:
         # definition: open 5-site AFM chain 1/T1 must match local site-averaged spectral density (no per-q aliasing)
         sp_ch5 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=5, boundary="open", J=1.0)
