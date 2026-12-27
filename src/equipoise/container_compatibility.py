@@ -392,12 +392,19 @@ def audit_container_compatibility(
             for el, cnt in ent.composition.items():
                 if el in el_idx_c and float(cnt) > 0.0:
                     b_lp[el_idx_c[el]] = float(cnt)
-            lp_res = _solve_nonnegative_lp_simplex(a_lp, b_lp, np.zeros(a_lp.shape[1], dtype=np.float64))
-            if lp_res.get("feasible", False):
-                w_sol = lp_res["weights"]
-                if float(w_sol[0]) > 1.0e-12 and float(w_sol[1]) > 1.0e-12:
-                    has_cross_data = True
-                    break
+            # Maximize t <= 1 with container and sample amounts >= t: t > 0 iff some balance consumes both (V19-10).
+            a_t = np.zeros((n_el_c + 1, a_lp.shape[1] + 2), dtype=np.float64)
+            a_t[:n_el_c, :-2] = a_lp
+            a_t[:n_el_c, -2] = v_cont + v_samp
+            a_t[n_el_c, -2:] = 1.0
+            lp_res = _solve_nonnegative_lp_simplex(
+                a_t,
+                np.append(b_lp, 1.0),
+                np.append(np.zeros(a_lp.shape[1], dtype=np.float64), [-1.0, 0.0]),
+            )
+            if lp_res.get("feasible", False) and float(lp_res["weights"][-2]) > 1.0e-9:
+                has_cross_data = True
+                break
     else:
         has_cross_data = True
 
@@ -701,10 +708,15 @@ def audit_sealed_ampoule_pressure_safety(
     passes_burst = bool(below_soft and sf >= sf_min)
     amp_warnings: List[str] = []
     if p_ext > p_in:
-        is_safe: Optional[bool] = None
+        is_safe: Optional[bool] = None if below_soft else False
+        if not below_soft:
+            amp_warnings.append(
+                f"Temperature ({t_k:.0f} K) meets or exceeds container softening point ({t_soft:.0f} K); "
+                "ampoule is unsafe (is_safe=False)."
+            )
         amp_warnings.append(
             f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar); "
-            "external-pressure buckling/collapse is not evaluated, so overall safety is unknown (is_safe=None)."
+            "external-pressure buckling/collapse is not evaluated, so overall safety is not established."
         )
     else:
         is_safe = passes_burst

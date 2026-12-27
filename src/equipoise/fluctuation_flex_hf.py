@@ -40,6 +40,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Sequence
+import warnings
 
 import numpy as np
 
@@ -202,6 +203,24 @@ def run_flex_hartree_fock(
         raise ValueError("hf_tol must be positive finite.")
     if int(hf_max_iter) < 1:
         raise ValueError("hf_max_iter must be >= 1.")
+
+    _allowed_flex_kw = {
+        "nk",
+        "n_freq",
+        "mixing",
+        "tol",
+        "max_iter",
+        "ramp",
+        "max_ramp_splits",
+        "diis_history",
+        "initial_sigma",
+        "initial_mu",
+        "shift_fermi",
+        "max_bytes",
+    }
+    _unknown_flex_kw = sorted(set(flex_kwargs.keys()) - _allowed_flex_kw)
+    if _unknown_flex_kw:
+        raise TypeError(f"run_flex_hartree_fock() got an unexpected keyword argument {_unknown_flex_kw[0]!r}")
 
     nk: int | Sequence[int] = flex_kwargs.get("nk", 16)
     n_freq = int(flex_kwargs.get("n_freq", 128))
@@ -542,6 +561,12 @@ def run_flex_hartree_fock(
             row["occupation_error"] = pin_err
         history.append(row)
         if not pin_cutoff_ok:
+            msg_pin = (
+                f"Occupation pinning stopped: Matsubara sum with n_freq={int(n_freq)} at kT={float(kT):.4g} "
+                f"misses non-interacting occupations by more than {pin_mats_tol:.1e}; increase n_freq."
+            )
+            row["stop_reason"] = msg_pin
+            warnings.warn(msg_pin, RuntimeWarning, stacklevel=2)
             converged = False
             break
         if diff <= float(hf_tol) and pin_err <= float(pin_tol):

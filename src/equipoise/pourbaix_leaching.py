@@ -345,6 +345,34 @@ def evaluate_pourbaix_stability_point(
         )
         entries.append(PhaseThermodynamicEntry(name=sp.name, composition=non_oh, energy_eV_per_fu=psi))
 
+    open_mu: Dict[str, float] = {}
+    for el in available_ligand_elements:
+        if el in ("O", "H"):
+            continue
+        src = [
+            e.energy_eV_per_fu / e.composition[el]
+            for e in entries
+            if set(e.composition) == {el} and by_name[e.name].phase_type == "aqueous"
+        ]
+        if not src:
+            raise ValueError(
+                f"available_ligand_elements: species_pool holds no dissolved species of {el!r} alone "
+                "(e.g. its free ion) that sets its chemical potential."
+            )
+        open_mu[el] = min(src)
+    if open_mu and set(next(e for e in entries if e.name == query_phase).composition) <= set(open_mu):
+        raise ValueError(f"{query_phase!r} holds only ligand elements {sorted(open_mu)}.")
+    if open_mu:
+        entries = [e for e in entries if not set(e.composition) <= set(open_mu)]
+        entries = [
+            PhaseThermodynamicEntry(
+                name=e.name,
+                composition={k: v for k, v in e.composition.items() if k not in open_mu},
+                energy_eV_per_fu=e.energy_eV_per_fu - sum(open_mu[k] * v for k, v in e.composition.items() if k in open_mu),
+            )
+            for e in entries
+        ]
+
     rep = compute_convex_hull_stability(entries)
     pt = rep.point_by_name(query_phase)
     decomp_raw = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
@@ -563,7 +591,7 @@ def find_selective_leaching_window(
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
             h2o_gibbs_eV=h2o_gibbs_eV,
-            available_ligand_elements=available_ligand_elements,
+            available_ligand_elements=(),  # solids only: no dissolved species to set aqueous ligand chemical potential
         )
         net_flx_aq_e = (
             r_flx.energy_above_pourbaix_hull_meV_per_atom

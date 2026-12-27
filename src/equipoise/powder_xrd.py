@@ -311,6 +311,8 @@ class XRDReflection:
     structure_factor_sq_sum: float
     absolute_intensity_per_vol2: float
     relative_intensity_100: float
+    ka2_two_theta_deg: Optional[float] = None
+    in_window_lines: str = "ka1"
 
 
 @dataclass(frozen=True)
@@ -367,7 +369,7 @@ def _render_pattern_profile_on_grid(
     w_sc = max(1.0e-3, float(width_scale))
 
     def _add_peak(tt0_deg: float, area: float, lam_use: float) -> None:
-        if tt0_deg < tt_min - 15.0 or tt0_deg > tt_max + 15.0 or area <= 0.0:
+        if area <= 0.0:
             return
         th = math.radians(0.5 * tt0_deg)
         tan_th = math.tan(th)
@@ -487,10 +489,32 @@ def simulate_powder_xrd(
         raise ValueError("CrystalStructure has zero or singular cell volume.")
 
     # Reciprocal lattice row matrix B = 2 pi (C^{-1})^T => G_hkl = h @ B
-    # Pad reflection enumeration by +-3 deg so tails of boundary-adjacent peaks are rendered accurately.
+    # Pad reflection enumeration by 15 * FWHM (at least +-3 deg) so broad crystallite tails stay window-invariant (V19-5).
     b_mat = 2.0 * math.pi * np.linalg.inv(c_mat).T
-    tt_min_pad = max(0.5, tt_min - 3.0)
-    tt_max_pad = min(179.5, tt_max + 3.0)
+
+    def _fwhm_deg(tt_val: float) -> float:
+        t_v = math.tan(math.radians(0.5 * tt_val))
+        f2 = max(1.0e-6, u_caglioti * t_v * t_v + v_caglioti * t_v + w_caglioti)
+        s_v = (
+            0.0
+            if crystallite_size_nm is None
+            else math.degrees(0.9 * lam / (10.0 * float(crystallite_size_nm) * math.cos(math.radians(0.5 * tt_val))))
+        )
+        return math.sqrt(f2 + s_v * s_v)
+
+    tt_min_pad = float(
+        next(
+            (x for x in np.arange(max(0.5, tt_min - 3.0), 0.5, -0.5) if float(x) + 15.0 * _fwhm_deg(float(x)) < tt_min),
+            0.5,
+        )
+    )
+    tt_max_pad = float(
+        next(
+            (x for x in np.arange(min(170.0, tt_max + 3.0), 170.0, 0.5) if float(x) - 15.0 * _fwhm_deg(float(x)) > tt_max),
+            170.0,
+        )
+    )
+    tt_max_pad = max(tt_max_pad, min(179.5, tt_max + 3.0))
     lam_min = min(lam, ka2_lam) if include_ka2_doublet else lam
     lam_max = max(lam, ka2_lam) if include_ka2_doublet else lam
     g_max = (4.0 * math.pi / lam_min) * math.sin(math.radians(0.5 * tt_max_pad))
@@ -572,14 +596,16 @@ def simulate_powder_xrd(
     n_grid = int(round((tt_max - tt_min) / step)) + 1
     tt_grid = np.linspace(tt_min, tt_max, n_grid, dtype=np.float64)
 
-    refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float]] = []
-    prof_refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float]] = []
+    refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float, Optional[float], str]] = []
+    prof_refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float, Optional[float], str]] = []
     v2 = v_cell * v_cell
     for hkl_g, mult_g, d_g, f2_sum in groups:
         sin_th = lam / (2.0 * d_g)
-        in_win = False
+        in_win_ka1 = False
+        in_win_ka2 = False
         in_pad = False
         tt_deg = math.nan
+        tt2_deg_opt: Optional[float] = None
         i_abs = 0.0
         if 0.0 < sin_th < 1.0:
             th = math.asin(sin_th)
@@ -587,7 +613,7 @@ def simulate_powder_xrd(
             lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
             i_abs = (f2_sum / v2) * lp
             if tt_min <= tt_deg <= tt_max:
-                in_win = True
+                in_win_ka1 = True
             if tt_min_pad <= tt_deg <= tt_max_pad:
                 in_pad = True
         if include_ka2_doublet:
@@ -595,18 +621,21 @@ def simulate_powder_xrd(
             if 0.0 < sin_th2 < 1.0:
                 th2 = math.asin(sin_th2)
                 tt2_deg = math.degrees(2.0 * th2)
+                tt2_deg_opt = tt2_deg
                 if tt_min <= tt2_deg <= tt_max:
-                    in_win = True
+                    in_win_ka2 = True
                 if tt_min_pad <= tt2_deg <= tt_max_pad:
                     in_pad = True
                 if not math.isfinite(tt_deg):
                     tt_deg = tt2_deg
                     lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
                     i_abs = (f2_sum / v2) * lp2
+        in_win = in_win_ka1 or in_win_ka2
+        win_tag = "ka1+ka2" if (in_win_ka1 and in_win_ka2) else ("ka2_only" if (in_win_ka2 and not in_win_ka1) else "ka1")
         if in_pad and math.isfinite(tt_deg):
-            prof_refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
+            prof_refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs, tt2_deg_opt, win_tag))
         if in_win and math.isfinite(tt_deg):
-            refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
+            refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs, tt2_deg_opt, win_tag))
 
     max_i = max((r[5] for r in refl_raw), default=1.0)
     reflections = tuple(
@@ -618,6 +647,8 @@ def simulate_powder_xrd(
             structure_factor_sq_sum=r[4],
             absolute_intensity_per_vol2=r[5],
             relative_intensity_100=100.0 * r[5] / max(1.0e-300, max_i),
+            ka2_two_theta_deg=r[6],
+            in_window_lines=r[7],
         )
         for r in refl_raw
     )
@@ -631,6 +662,8 @@ def simulate_powder_xrd(
             structure_factor_sq_sum=r[4],
             absolute_intensity_per_vol2=r[5],
             relative_intensity_100=100.0 * r[5] / max(1.0e-300, max_i_prof),
+            ka2_two_theta_deg=r[6],
+            in_window_lines=r[7],
         )
         for r in prof_refl_raw
     )
@@ -719,6 +752,8 @@ class PhaseUnmixingResult:
     refined_width_scale: float = 1.0
     is_identifiable: bool = True
     condition_number: float = 1.0
+    volume_fraction_errors: Dict[str, float] = field(default_factory=dict)
+    weight_fraction_errors: Dict[str, float] = field(default_factory=dict)
     warnings: Tuple[str, ...] = ()
 
 
@@ -1052,9 +1087,13 @@ def unmix_multiphase_xrd_weights(
         assert q_bg is not None
         a_diag = a_diag - q_bg @ (q_bg.T @ a_diag)
     col_norms = np.linalg.norm(a_diag, axis=0)
+    vol_err_canon: Dict[str, float] = {nm: 0.0 for nm in names}
+    wt_err_canon: Dict[str, float] = {nm: 0.0 for nm in names}
     if np.any(col_norms <= 1.0e-15):
         cond_num = math.inf
         is_ident = False
+        vol_err_canon = {nm: math.nan for nm in names}
+        wt_err_canon = {nm: math.nan for nm in names}
         zero_nms = [names[i] for i in range(n_ph) if col_norms[i] <= 1.0e-15]
         unmix_warnings.append(
             f"Reference pattern(s) {zero_nms} have zero signal on the observed 2-theta grid; "
@@ -1067,7 +1106,84 @@ def unmix_multiphase_xrd_weights(
         s_min = float(svals[-1]) if svals.size else 0.0
         cond_num = float(s_max / s_min) if s_min > 1.0e-300 else math.inf
         is_ident = bool(math.isfinite(cond_num) and cond_num <= 1.0e4)
-        if not is_ident:
+        # Estimate phase-fraction standard errors from residual noise & column-equilibrated Jacobian (V19-6).
+        s_vec = np.asarray(scales, dtype=np.float64)
+        dcols = [a_diag[:, i] for i in range(n_ph)]
+        if opt_strain:
+            dcols += [
+                s_vec[i]
+                * (_col_for(pats[i], etas[i] + 1.0e-5, width_scale) - _col_for(pats[i], etas[i] - 1.0e-5, width_scale))
+                / 2.0e-5
+                for i in range(n_ph)
+            ]
+        if opt_width:
+            dcols.append(
+                sum(
+                    s_vec[i]
+                    * (
+                        _col_for(pats[i], etas[i], width_scale * 1.001)
+                        - _col_for(pats[i], etas[i], width_scale * 0.999)
+                    )
+                    / 0.002
+                    for i in range(n_ph)
+                )
+            )
+        jm = np.column_stack(dcols)
+        if q_bg is not None:
+            jm = jm - q_bg @ (q_bg.T @ jm)
+        n_dof = max(1, tt.size - jm.shape[1] - (2 if q_bg is not None else 0))
+        sig_n = float(np.linalg.norm(y_obs - y_fit)) / math.sqrt(n_dof)
+        jn = np.maximum(np.linalg.norm(jm, axis=0), 1.0e-300)
+        cov_s = (
+            np.linalg.pinv((jm / jn).T @ (jm / jn), rcond=1.0e-14)[:n_ph, :n_ph]
+            * (sig_n ** 2)
+            / np.outer(jn[:n_ph], jn[:n_ph])
+        )
+        tot_s = max(float(np.sum(s_vec)), 1.0e-300)
+        rhos = np.array([float(pats[i].theoretical_density_g_per_cm3) for i in range(n_ph)], dtype=np.float64)
+        tot_w = max(float(np.sum(s_vec * rhos)), 1.0e-300)
+        sd_f = [
+            math.sqrt(max(0.0, float(gr @ cov_s @ gr)))
+            for gr in [((np.arange(n_ph) == i) - s_vec[i] / tot_s) / tot_s for i in range(n_ph)]
+        ]
+        sd_w = [
+            math.sqrt(max(0.0, float(gr @ cov_s @ gr)))
+            for gr in [
+                (rhos * ((np.arange(n_ph) == i) - (s_vec[i] * rhos[i]) / tot_w)) / tot_w
+                for i in range(n_ph)
+            ]
+        ]
+        vol_err_canon = {names[i]: float(sd_f[i]) for i in range(n_ph)}
+        wt_err_canon = {names[i]: float(sd_w[i]) for i in range(n_ph)}
+        if is_ident and max(sd_f) > 0.1:
+            is_ident = False
+            unmix_warnings.append(
+                f"Noise-limited phase unmixing uncertainty (max volume-fraction SE={max(sd_f):.3f} > 0.1); "
+                "individual phase fractions are not uniquely identifiable."
+            )
+        # Check for lattice-strain phase-swap degeneracy when strain refinement is active (V19-7).
+        if is_ident and opt_strain and s_sum_raw > 0.0:
+            swap_found = False
+            for i in range(n_ph):
+                for j in range(i + 1, n_ph):
+                    ratio = (pats[j].cell_volume_angstrom3 / pats[i].cell_volume_angstrom3) ** (1.0 / 3.0)
+                    e_sw = list(etas)
+                    e_sw[i], e_sw[j] = etas[j] * ratio, etas[i] / ratio
+                    if max(abs(e_sw[i] - 1.0), abs(e_sw[j] - 1.0)) > eps_max:
+                        continue
+                    _e, _w, _c, sc_sw, _y, r_sw = _joint_refine(e_sw, width_scale)
+                    f_sw = np.asarray(sc_sw, dtype=np.float64) / max(1.0e-300, float(np.sum(sc_sw)))
+                    if r_sw <= best_res * 1.02 + 1.0e-7 * y_norm and float(np.max(np.abs(f_sw - s_vec / tot_s))) > 0.1:
+                        is_ident = False
+                        swap_found = True
+                        unmix_warnings.append(
+                            f"Near-degenerate lattice-strain phase swap between {names[i]!r} and {names[j]!r} "
+                            f"(residual {r_sw:.3e} vs {best_res:.3e}); phase fractions are not uniquely identifiable."
+                        )
+                        break
+                if swap_found:
+                    break
+        if not is_ident and not unmix_warnings:
             unmix_warnings.append(
                 f"Ill-conditioned or collinear reference PXRD patterns (condition_number={cond_num:.3e}); "
                 "individual phase fractions are not uniquely identifiable."
@@ -1087,6 +1203,8 @@ def unmix_multiphase_xrd_weights(
         refined_width_scale=float(width_scale),
         is_identifiable=is_ident,
         condition_number=cond_num,
+        volume_fraction_errors={nm: vol_err_canon[nm] for nm in orig_names},
+        weight_fraction_errors={nm: wt_err_canon[nm] for nm in orig_names},
         warnings=tuple(unmix_warnings),
     )
 

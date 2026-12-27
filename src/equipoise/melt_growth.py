@@ -1671,14 +1671,15 @@ def scan_peritectic_liquidus_by_control(
                 )
             else:
                 opt = max(target_pts, key=lambda pt: pt.primary_window_K)
+                has_win = bool(opt.primary_window_K > 1.0e-5)
                 out.append(
                     PeritecticPointResult(
                         control_value=cf,
-                        peritectic_temperature_K=t_peri,
-                        has_primary_liquidus_window=True,
-                        optimal_melt_fractions=dict(opt.liquid_mole_fractions),
-                        liquidus_temperature_K=opt.liquidus_temperature_K,
-                        max_primary_window_K=opt.primary_window_K,
+                        peritectic_temperature_K=(t_peri if has_win else None),
+                        has_primary_liquidus_window=has_win,
+                        optimal_melt_fractions=(dict(opt.liquid_mole_fractions) if has_win else None),
+                        liquidus_temperature_K=(opt.liquidus_temperature_K if has_win else None),
+                        max_primary_window_K=float(max(0.0, opt.primary_window_K)),
                         limiting_competitor=opt.secondary_phase,
                     )
                 )
@@ -1993,6 +1994,11 @@ def simulate_scheil_gulliver_crystallization(
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
             if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 * max(1.0, abs(vals[i])) for i in range(len(vals) - 1)):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
+            if abs(vals[0]) > 1.0e-12 * max(1.0, init_tot_moles):
+                raise ValueError(
+                    f"evaporated_solvent_moles_schedule[{k!r}] must start at 0.0 (got {vals[0]}); "
+                    "adjust initial_melt_moles directly for pre-evaporated solvent."
+                )
             if vals[-1] > n_liq[k] + 1.0e-12 * max(n_liq[k], init_tot_moles * 1.0e-15):
                 raise ValueError(f"Evaporation schedule exhausts solvent component {k!r}.")
             evap_sched[str(k)] = vals
@@ -2114,9 +2120,6 @@ def simulate_scheil_gulliver_crystallization(
 
         st_out = dict(state_moles)
         req_by_lc: Dict[str, float] = {nm: 0.0 for nm in liquid_model.component_names}
-        for sp in sublattice.species:
-            lc = sublattice.liquid_component_map[sp]
-            req_by_lc[lc] += m_mult * y_rk4[sp] * dfu_step
         for lc_c, nu_c in comp_cons.items():
             req_by_lc[lc_c] += nu_c * dfu_step
         for lc_e, de_v in devap_step.items():
@@ -2124,20 +2127,31 @@ def simulate_scheil_gulliver_crystallization(
         for lc, req_v in req_by_lc.items():
             if req_v > st_out[lc] + mole_tol:
                 raise ValueError(
-                    f"Scheil step exhausted liquid component {lc!r} "
+                    f"Scheil step exhausted liquid component {lc!r} by companion consumption or evaporation "
                     f"(requested {req_v:.4e} mol, available {st_out[lc]:.4e} mol at T={t_end:.2f} K)."
                 )
-        dm_sp: Dict[str, float] = {}
-        for sp in sublattice.species:
-            lc = sublattice.liquid_component_map[sp]
-            dm = m_mult * y_rk4[sp] * dfu_step
-            dm_clamped = min(dm, st_out[lc])
-            st_out[lc] = max(0.0, st_out[lc] - dm_clamped)
-            dm_sp[sp] = dm_clamped
-        for lc_c, nu_c in comp_cons.items():
-            st_out[lc_c] = max(0.0, st_out[lc_c] - nu_c * dfu_step)
-        for lc_e, de_v in devap_step.items():
-            st_out[lc_e] = max(0.0, st_out[lc_e] - de_v)
+            st_out[lc] = max(0.0, st_out[lc] - req_v)
+        dm_sp: Dict[str, float] = {sp: 0.0 for sp in sublattice.species}
+        need = {sp: m_mult * y_rk4[sp] * dfu_step for sp in sublattice.species}
+        excess = 0.0
+        for _pass in range(len(sublattice.species) + 1):
+            excess = 0.0
+            for sp in sublattice.species:
+                lc = sublattice.liquid_component_map[sp]
+                take = min(need[sp], st_out[lc])
+                st_out[lc] -= take
+                dm_sp[sp] += take
+                excess += need[sp] - take
+            left = [sp for sp in sublattice.species if st_out[sublattice.liquid_component_map[sp]] > 0.0]
+            if excess <= 0.0 or not left:
+                break
+            tot_left = sum(st_out[sublattice.liquid_component_map[sp]] for sp in left)
+            need = {
+                sp: (excess * st_out[sublattice.liquid_component_map[sp]] / tot_left if sp in left else 0.0)
+                for sp in sublattice.species
+            }
+        if excess > mole_tol:
+            raise ValueError(f"Scheil step exhausted the sublattice solutes at T={t_end:.2f} K.")
         return st_out, dm_sp
 
     for k in range(1, len(temps)):
@@ -2154,8 +2168,13 @@ def simulate_scheil_gulliver_crystallization(
                 cum_sp_moles[sp] += dm_sp[sp]
             cum_fu += dfu
 
-        part_end = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)
-        y_inst = dict(part_end["site_fractions"])
+        if sum(n_liq[lc] for lc in sub_liq_set) <= mole_tol:
+            for lc in sub_liq_set:
+                n_liq[lc] = 0.0
+            y_inst = dict(steps[-1].instantaneous_site_fractions)
+        else:
+            part_end = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)
+            y_inst = dict(part_end["site_fractions"])
         if cum_fu > 0.0 and sum(cum_sp_moles.values()) > 0.0:
             tot_sp = sum(cum_sp_moles.values())
             y_cum = {sp: float(cum_sp_moles[sp] / tot_sp) for sp in sublattice.species}
@@ -2271,6 +2290,11 @@ def simulate_flux_evaporation_and_cooling(
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
             if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 * max(1.0, abs(vals[i])) for i in range(len(vals) - 1)):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
+            if abs(vals[0]) > 1.0e-12 * max(1.0, init_tot_moles):
+                raise ValueError(
+                    f"evaporated_solvent_moles_schedule[{k!r}] must start at 0.0 (got {vals[0]}); "
+                    "adjust initial_melt_moles directly for pre-evaporated solvent."
+                )
             if vals[-1] >= n_liq[k] - 1.0e-12 * max(n_liq[k], init_tot_moles * 1.0e-15):
                 raise ValueError(f"Evaporation schedule would completely exhaust solvent {k!r}.")
             evap_sched[str(k)] = vals

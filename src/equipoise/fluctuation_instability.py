@@ -326,7 +326,7 @@ def find_pairing_instability_temperature(
     hf_tol: float = 1.0e-5,
     hf_max_iter: int = 60,
     gap_n_eig: int = 4,
-    gap_max_iter: int = 40,
+    gap_max_iter: int | None = None,
     gap_tol: float = 1.0e-5,
     energy_unit: str | None = None,
     shift_fermi: bool = True,
@@ -347,6 +347,8 @@ def find_pairing_instability_temperature(
     across temperatures, refining the bracket in `u = ln(kT)` via safeguarded Illinois/secant steps.
     """
     t0_all = time.perf_counter()
+    auto_iter = gap_max_iter is None
+    gap_max_iter = 40 if gap_max_iter is None else int(gap_max_iter)
     kt_lo_bound = float(kT_min)
     kt_hi_bound = float(kT_max)
     if kt_lo_bound <= 0.0 or kt_hi_bound <= kt_lo_bound:
@@ -795,6 +797,21 @@ def find_pairing_instability_temperature(
                 eval_cache[kt_val] = pt_u
                 return pt_u
             raise
+
+        if auto_iter and not g_out["solutions"]["dynamic"]["converged"]:
+            g_out = run_flex_gap(
+                fr,
+                ns=ns_2d,
+                channel=ch,
+                vertices=("dynamic",),
+                n_eig=gap_n_eig,
+                max_iter=max(8 * int(gap_max_iter), 300),
+                tol=gap_tol,
+                nk_fs=nk_fs,
+                seed=int(seed) + eval_counter,
+                warm_start_noise=warm_start_noise,
+                use_cpp=use_cpp,
+            )
 
         dyn_entry = g_out["solutions"]["dynamic"]
         gsol: FlexGapSolution = dyn_entry["solution"]
