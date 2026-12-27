@@ -1,0 +1,313 @@
+diff --git a/src/equipoise/container_compatibility.py b/src/equipoise/container_compatibility.py
+index 6f7ca5e..3f59992 100644
+--- a/src/equipoise/container_compatibility.py
++++ b/src/equipoise/container_compatibility.py
+@@ -392,12 +392,15 @@ def audit_container_compatibility(
+             for el, cnt in ent.composition.items():
+                 if el in el_idx_c and float(cnt) > 0.0:
+                     b_lp[el_idx_c[el]] = float(cnt)
+-            lp_res = _solve_nonnegative_lp_simplex(a_lp, b_lp, np.zeros(a_lp.shape[1], dtype=np.float64))
+-            if lp_res.get("feasible", False):
+-                w_sol = lp_res["weights"]
+-                if float(w_sol[0]) > 1.0e-12 and float(w_sol[1]) > 1.0e-12:
+-                    has_cross_data = True
+-                    break
++            # maximise t <= 1 with container and sample amounts t + (>= 0): t > 0 when some balance consumes both
++            a_t = np.zeros((n_el_c + 1, a_lp.shape[1] + 2), dtype=np.float64)
++            a_t[:n_el_c, :-2] = a_lp
++            a_t[:n_el_c, -2] = v_cont + v_samp
++            a_t[n_el_c, -2:] = 1.0
++            lp_res = _solve_nonnegative_lp_simplex(a_t, np.append(b_lp, 1.0), np.append(np.zeros(a_lp.shape[1]), [-1.0, 0.0]))
++            if lp_res.get("feasible", False) and float(lp_res["weights"][-2]) > 1.0e-9:
++                has_cross_data = True
++                break
+     else:
+         has_cross_data = True
+ 
+@@ -701,10 +704,12 @@ def audit_sealed_ampoule_pressure_safety(
+     passes_burst = bool(below_soft and sf >= sf_min)
+     amp_warnings: List[str] = []
+     if p_ext > p_in:
+-        is_safe: Optional[bool] = None
++        is_safe: Optional[bool] = None if below_soft else False
++        if not below_soft:
++            amp_warnings.append(f"Temperature {t_k:.0f} K is not below the softening point {t_soft:.0f} K.")
+         amp_warnings.append(
+             f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar); "
+-            "external-pressure buckling/collapse is not evaluated, so overall safety is unknown (is_safe=None)."
++            "external-pressure buckling/collapse is not evaluated, so overall safety is not established."
+         )
+     else:
+         is_safe = passes_burst
+diff --git a/src/equipoise/fluctuation_flex_hf.py b/src/equipoise/fluctuation_flex_hf.py
+index ff71f3a..a73788a 100644
+--- a/src/equipoise/fluctuation_flex_hf.py
++++ b/src/equipoise/fluctuation_flex_hf.py
+@@ -38,6 +38,8 @@ mean field shows up as a failure to converge; no ordered state is constructed.
+ 
+ from __future__ import annotations
+ 
++import warnings
++
+ from dataclasses import dataclass, field, replace
+ from typing import Any, Dict, List, Sequence
+ 
+@@ -542,6 +544,7 @@ def run_flex_hartree_fock(
+             row["occupation_error"] = pin_err
+         history.append(row)
+         if not pin_cutoff_ok:
++            warnings.warn(f"Occupation pinning stopped: the Matsubara sum with n_freq={int(n_freq)} at kT={float(kT):.4g} misses the occupations by more than {pin_mats_tol:.1e}; raise n_freq.", RuntimeWarning, stacklevel=2)
+             converged = False
+             break
+         if diff <= float(hf_tol) and pin_err <= float(pin_tol):
+diff --git a/src/equipoise/fluctuation_instability.py b/src/equipoise/fluctuation_instability.py
+index 5d229d3..115ede3 100644
+--- a/src/equipoise/fluctuation_instability.py
++++ b/src/equipoise/fluctuation_instability.py
+@@ -326,7 +326,7 @@ def find_pairing_instability_temperature(
+     hf_tol: float = 1.0e-5,
+     hf_max_iter: int = 60,
+     gap_n_eig: int = 4,
+-    gap_max_iter: int = 40,
++    gap_max_iter: int | None = None,
+     gap_tol: float = 1.0e-5,
+     energy_unit: str | None = None,
+     shift_fermi: bool = True,
+@@ -346,6 +346,8 @@ def find_pairing_instability_temperature(
+     warm-starts both normal-state self-energies `Sigma(k, i w_n), mu` and anomalous gap eigenvectors
+     across temperatures, refining the bracket in `u = ln(kT)` via safeguarded Illinois/secant steps.
+     """
++    auto_iter = gap_max_iter is None
++    gap_max_iter = 40 if gap_max_iter is None else int(gap_max_iter)
+     t0_all = time.perf_counter()
+     kt_lo_bound = float(kT_min)
+     kt_hi_bound = float(kT_max)
+@@ -796,6 +798,11 @@ def find_pairing_instability_temperature(
+                 return pt_u
+             raise
+ 
++        if auto_iter and not g_out["solutions"]["dynamic"]["converged"]:
++            g_out = run_flex_gap(
++                fr, ns=ns_2d, channel=ch, vertices=("dynamic",), n_eig=gap_n_eig, max_iter=max(8 * int(gap_max_iter), 300), tol=gap_tol,
++                nk_fs=nk_fs, seed=int(seed) + eval_counter, warm_start_noise=warm_start_noise, use_cpp=use_cpp,
++            )
+         dyn_entry = g_out["solutions"]["dynamic"]
+         gsol: FlexGapSolution = dyn_entry["solution"]
+         lam_val, irrep_lbl, spm_flag = _pick_eigenvalue_and_label(
+diff --git a/src/equipoise/melt_growth.py b/src/equipoise/melt_growth.py
+index 90a0655..77359b0 100644
+--- a/src/equipoise/melt_growth.py
++++ b/src/equipoise/melt_growth.py
+@@ -2114,9 +2114,6 @@ def simulate_scheil_gulliver_crystallization(
+ 
+         st_out = dict(state_moles)
+         req_by_lc: Dict[str, float] = {nm: 0.0 for nm in liquid_model.component_names}
+-        for sp in sublattice.species:
+-            lc = sublattice.liquid_component_map[sp]
+-            req_by_lc[lc] += m_mult * y_rk4[sp] * dfu_step
+         for lc_c, nu_c in comp_cons.items():
+             req_by_lc[lc_c] += nu_c * dfu_step
+         for lc_e, de_v in devap_step.items():
+@@ -2124,20 +2121,27 @@ def simulate_scheil_gulliver_crystallization(
+         for lc, req_v in req_by_lc.items():
+             if req_v > st_out[lc] + mole_tol:
+                 raise ValueError(
+-                    f"Scheil step exhausted liquid component {lc!r} "
++                    f"Scheil step exhausted liquid component {lc!r} by companion consumption or evaporation "
+                     f"(requested {req_v:.4e} mol, available {st_out[lc]:.4e} mol at T={t_end:.2f} K)."
+                 )
+-        dm_sp: Dict[str, float] = {}
+-        for sp in sublattice.species:
+-            lc = sublattice.liquid_component_map[sp]
+-            dm = m_mult * y_rk4[sp] * dfu_step
+-            dm_clamped = min(dm, st_out[lc])
+-            st_out[lc] = max(0.0, st_out[lc] - dm_clamped)
+-            dm_sp[sp] = dm_clamped
+-        for lc_c, nu_c in comp_cons.items():
+-            st_out[lc_c] = max(0.0, st_out[lc_c] - nu_c * dfu_step)
+-        for lc_e, de_v in devap_step.items():
+-            st_out[lc_e] = max(0.0, st_out[lc_e] - de_v)
++            st_out[lc] = max(0.0, st_out[lc] - req_v)
++        dm_sp: Dict[str, float] = {sp: 0.0 for sp in sublattice.species}
++        need = {sp: m_mult * y_rk4[sp] * dfu_step for sp in sublattice.species}
++        for _pass in range(len(sublattice.species) + 1):
++            excess = 0.0
++            for sp in sublattice.species:
++                lc = sublattice.liquid_component_map[sp]
++                take = min(need[sp], st_out[lc])
++                st_out[lc] -= take
++                dm_sp[sp] += take
++                excess += need[sp] - take
++            left = [sp for sp in sublattice.species if st_out[sublattice.liquid_component_map[sp]] > 0.0]
++            if excess <= 0.0 or not left:
++                break
++            tot_left = sum(st_out[sublattice.liquid_component_map[sp]] for sp in left)
++            need = {sp: (excess * st_out[sublattice.liquid_component_map[sp]] / tot_left if sp in left else 0.0) for sp in sublattice.species}
++        if excess > mole_tol:
++            raise ValueError(f"Scheil step exhausted the sublattice solutes at T={t_end:.2f} K.")
+         return st_out, dm_sp
+ 
+     for k in range(1, len(temps)):
+@@ -2154,8 +2158,12 @@ def simulate_scheil_gulliver_crystallization(
+                 cum_sp_moles[sp] += dm_sp[sp]
+             cum_fu += dfu
+ 
+-        part_end = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)
+-        y_inst = dict(part_end["site_fractions"])
++        if sum(n_liq[lc] for lc in sub_liq_set) <= mole_tol:
++            for lc in sub_liq_set:
++                n_liq[lc] = 0.0
++            y_inst = dict(steps[-1].instantaneous_site_fractions)
++        else:
++            y_inst = dict(solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)["site_fractions"])
+         if cum_fu > 0.0 and sum(cum_sp_moles.values()) > 0.0:
+             tot_sp = sum(cum_sp_moles.values())
+             y_cum = {sp: float(cum_sp_moles[sp] / tot_sp) for sp in sublattice.species}
+diff --git a/src/equipoise/pourbaix_leaching.py b/src/equipoise/pourbaix_leaching.py
+index 03e1fb8..48b8bfd 100644
+--- a/src/equipoise/pourbaix_leaching.py
++++ b/src/equipoise/pourbaix_leaching.py
+@@ -345,6 +345,20 @@ def evaluate_pourbaix_stability_point(
+         )
+         entries.append(PhaseThermodynamicEntry(name=sp.name, composition=non_oh, energy_eV_per_fu=psi))
+ 
++    open_mu: Dict[str, float] = {}
++    for el in available_ligand_elements:
++        if el in ("O", "H"):
++            continue
++        src = [e.energy_eV_per_fu / e.composition[el] for e in entries if set(e.composition) == {el} and by_name[e.name].phase_type == "aqueous"]
++        if not src:
++            raise ValueError(f"available_ligand_elements: species_pool holds no dissolved species of {el!r} alone (for example its free ion) that sets its chemical potential.")
++        open_mu[el] = min(src)
++    if open_mu and set(next(e for e in entries if e.name == query_phase).composition) <= set(open_mu):
++        raise ValueError(f"{query_phase!r} holds only ligand elements {sorted(open_mu)}.")
++    if open_mu:
++        # the ligand comes from the solution at the chemical potential of its free species
++        entries = [e for e in entries if not set(e.composition) <= set(open_mu)]
++        entries = [PhaseThermodynamicEntry(name=e.name, composition={k: v for k, v in e.composition.items() if k not in open_mu}, energy_eV_per_fu=e.energy_eV_per_fu - sum(open_mu[k] * v for k, v in e.composition.items() if k in open_mu)) for e in entries]
+     rep = compute_convex_hull_stability(entries)
+     pt = rep.point_by_name(query_phase)
+     decomp_raw = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
+@@ -563,7 +577,7 @@ def find_selective_leaching_window(
+             temperature_K=temperature_K,
+             aqueous_activity_M=aqueous_activity_M,
+             h2o_gibbs_eV=h2o_gibbs_eV,
+-            available_ligand_elements=available_ligand_elements,
++            available_ligand_elements=(),  # solids only: no dissolved species that could set the potential of a ligand
+         )
+         net_flx_aq_e = (
+             r_flx.energy_above_pourbaix_hull_meV_per_atom
+diff --git a/src/equipoise/powder_xrd.py b/src/equipoise/powder_xrd.py
+index b8ab2a0..b043c91 100644
+--- a/src/equipoise/powder_xrd.py
++++ b/src/equipoise/powder_xrd.py
+@@ -367,7 +367,7 @@ def _render_pattern_profile_on_grid(
+     w_sc = max(1.0e-3, float(width_scale))
+ 
+     def _add_peak(tt0_deg: float, area: float, lam_use: float) -> None:
+-        if tt0_deg < tt_min - 15.0 or tt0_deg > tt_max + 15.0 or area <= 0.0:
++        if area <= 0.0:
+             return
+         th = math.radians(0.5 * tt0_deg)
+         tan_th = math.tan(th)
+@@ -489,8 +489,14 @@ def simulate_powder_xrd(
+     # Reciprocal lattice row matrix B = 2 pi (C^{-1})^T => G_hkl = h @ B
+     # Pad reflection enumeration by +-3 deg so tails of boundary-adjacent peaks are rendered accurately.
+     b_mat = 2.0 * math.pi * np.linalg.inv(c_mat).T
+-    tt_min_pad = max(0.5, tt_min - 3.0)
+-    tt_max_pad = min(179.5, tt_max + 3.0)
++    def _fwhm_deg(tt: float) -> float:
++        t = math.tan(math.radians(0.5 * tt))
++        f2 = max(1.0e-6, u_caglioti * t * t + v_caglioti * t + w_caglioti)
++        s = 0.0 if crystallite_size_nm is None else math.degrees(0.9 * lam / (10.0 * float(crystallite_size_nm) * math.cos(math.radians(0.5 * tt))))
++        return math.sqrt(f2 + s * s)
++    tt_min_pad = next((x for x in np.arange(max(0.5, tt_min - 3.0), 0.5, -0.5) if x + 15.0 * _fwhm_deg(float(x)) < tt_min), 0.5)
++    tt_max_pad = next((x for x in np.arange(min(170.0, tt_max + 3.0), 170.0, 0.5) if x - 15.0 * _fwhm_deg(float(x)) > tt_max), 170.0)
++    tt_min_pad, tt_max_pad = float(tt_min_pad), max(float(tt_max_pad), min(179.5, tt_max + 3.0))
+     lam_min = min(lam, ka2_lam) if include_ka2_doublet else lam
+     lam_max = max(lam, ka2_lam) if include_ka2_doublet else lam
+     g_max = (4.0 * math.pi / lam_min) * math.sin(math.radians(0.5 * tt_max_pad))
+@@ -1067,6 +1073,35 @@ def unmix_multiphase_xrd_weights(
+         s_min = float(svals[-1]) if svals.size else 0.0
+         cond_num = float(s_max / s_min) if s_min > 1.0e-300 else math.inf
+         is_ident = bool(math.isfinite(cond_num) and cond_num <= 1.0e4)
++        if is_ident:
++            sig_n = float(np.linalg.norm(y_obs - y_fit)) / math.sqrt(max(1, tt.size - 2 * n_ph - 3))
++            s_vec = np.asarray(scales, dtype=np.float64)
++            dcols = [a_diag[:, i] for i in range(n_ph)]
++            if opt_strain:
++                dcols += [s_vec[i] * (_col_for(pats[i], etas[i] + 1.0e-5, width_scale) - _col_for(pats[i], etas[i] - 1.0e-5, width_scale)) / 2.0e-5 for i in range(n_ph)]
++            if opt_width:
++                dcols.append(sum(s_vec[i] * (_col_for(pats[i], etas[i], width_scale * 1.001) - _col_for(pats[i], etas[i], width_scale * 0.999)) / 0.002 for i in range(n_ph)))
++            jm = np.column_stack(dcols)
++            if q_bg is not None:
++                jm = jm - q_bg @ (q_bg.T @ jm)
++            jn = np.maximum(np.linalg.norm(jm, axis=0), 1.0e-300)
++            cov = np.linalg.pinv((jm / jn).T @ (jm / jn), rcond=1.0e-14) * sig_n ** 2 / np.outer(jn, jn)
++            tot_s = max(float(np.sum(s_vec)), 1.0e-300)
++            sd_f = [math.sqrt(max(0.0, float(gr @ cov[:n_ph, :n_ph] @ gr))) for gr in [((np.arange(n_ph) == i) - s_vec[i] / tot_s) / tot_s for i in range(n_ph)]]
++            if max(sd_f) > 0.1:
++                is_ident = False
++            if opt_strain and s_sum_raw > 0.0:
++                for i in range(n_ph):
++                    for j in range(i + 1, n_ph):
++                        ratio = (pats[j].cell_volume_angstrom3 / pats[i].cell_volume_angstrom3) ** (1.0 / 3.0)
++                        e_sw = list(etas)
++                        e_sw[i], e_sw[j] = etas[j] * ratio, etas[i] / ratio
++                        if max(abs(e_sw[i] - 1.0), abs(e_sw[j] - 1.0)) > eps_max:
++                            continue
++                        _e, _w, _c, sc_sw, _y, r_sw = _joint_refine(e_sw, width_scale)
++                        f_sw = np.asarray(sc_sw) / max(1.0e-300, float(np.sum(sc_sw)))
++                        if r_sw <= best_res * 1.02 + 1.0e-7 * y_norm and float(np.max(np.abs(f_sw - s_vec / tot_s))) > 0.1:
++                            is_ident = False
+         if not is_ident:
+             unmix_warnings.append(
+                 f"Ill-conditioned or collinear reference PXRD patterns (condition_number={cond_num:.3e}); "
+diff --git a/src/equipoise/solid_state_synthesis.py b/src/equipoise/solid_state_synthesis.py
+index 6650da4..f17c3aa 100644
+--- a/src/equipoise/solid_state_synthesis.py
++++ b/src/equipoise/solid_state_synthesis.py
+@@ -8,6 +8,8 @@ Ginstling-Brounshtein, and Carter models) in pure Python + NumPy.
+ 
+ from __future__ import annotations
+ 
++from itertools import combinations
++
+ from dataclasses import dataclass, field
+ import math
+ from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+@@ -344,12 +346,18 @@ def rank_precursor_reaction_pathways(
+         if not lp_feas.get("feasible", False):
+             raise ValueError(f"Precursor set {precs!r} cannot balance target {target_phase!r} non-negatively.")
+         vertex_sols: List[np.ndarray] = []
+-        for j in range(len(precs)):
+-            c_dir = np.zeros(len(precs), dtype=np.float64)
+-            c_dir[j] = -1.0
+-            lp_j = _solve_nonnegative_lp_simplex(a_mat, b_vec, c_dir)
+-            if lp_j.get("feasible", False):
+-                vertex_sols.append(np.asarray(lp_j["weights"], dtype=np.float64))
++        rank_a = int(np.linalg.matrix_rank(a_mat))
++        for basis in combinations(range(len(precs)), rank_a):
++            sub_a = a_mat[:, basis]
++            if int(np.linalg.matrix_rank(sub_a)) < rank_a:
++                continue
++            x_b = np.linalg.lstsq(sub_a, b_vec, rcond=None)[0]
++            if np.min(x_b) < -1.0e-9 or np.max(np.abs(sub_a @ x_b - b_vec)) > 1.0e-9 * max(1.0, float(np.max(b_vec))):
++                continue
++            v = np.zeros(len(precs), dtype=np.float64)
++            v[list(basis)] = np.maximum(0.0, x_b)
++            if not any(np.max(np.abs(v - u)) < 1.0e-9 for u in vertex_sols):
++                vertex_sols.append(v)
+         coeffs = (
+             np.mean(vertex_sols, axis=0)
+             if vertex_sols
+@@ -393,6 +401,9 @@ def rank_precursor_reaction_pathways(
+         #   - intermediate interface does not form target and final-step drive is weaker than -trap_threshold
+         trap = bool(is_uphill or ((not forms_tgt) and final_dg > -float(trap_threshold_meV_per_atom)))
+         pw_warnings: List[str] = []
++        if len(vertex_sols) > 1:
++            dgs = [1000.0 * (g_tgt_at - sum(float(v[j]) * _grand_energy_eV_per_fu(by_name[precs[j]], open_mu) for j in range(len(precs))) / n_tgt) for v in vertex_sols]
++            pw_warnings.append(f"The balance of {precs} is not unique: the driving force lies between {min(dgs):.1f} and {max(dgs):.1f} meV/atom; the mean recipe is reported.")
+         if dg_total_mev >= -1.0e-6:
+             pw_warnings.append(
+                 f"Overall synthesis of {target_phase!r} from {precs} is thermodynamically uphill "
