@@ -37,6 +37,7 @@
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `candidate_fixes_wp37.patch` | WP37 のうち 10 件の試作（Python だけ）。`549aaba` に `git apply docs/audits/candidate_fixes_wp37.patch` で当てられる |
 | `candidate_fixes_ruby_2nn.patch` | ルビーの第 2 近接対に、全スピンの変わる遷移を加える試作（`V16-287`〜`V16-292`。Python だけ、テストつき）。v0.18.0（`7f760b2`）に `git apply docs/audits/candidate_fixes_ruby_2nn.patch` で当てられる |
+| `candidate_fixes_spin_frame.patch` | **CI を止めている不具合の修正案**（v0.18.0 で入ったもの。Python だけ、厳密対角化と比べるテストつき）。`build_lattice_spec_from_downfolding` は、スピン 1 の鎖と XYZ 鎖で、スピンの軸を `spin_frame_rotation` で回す。ところが、第 5 段階の磁化、磁化率、ナイトシフトは回転を戻さず、Ni²⁺ の鎖では磁化が磁場と逆を向く。修正案は、仕様に書く g テンソルを `g·R` に直す。`test_stage5_pipeline_auto_purification_beyond_ftlm_p20_and_spin1_l10` が通ることを C++ 版で確認した。`main` の `21e9c95` に `git apply docs/audits/candidate_fixes_spin_frame.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
 ```bash
