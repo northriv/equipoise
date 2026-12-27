@@ -5370,7 +5370,7 @@ def _():
     rng = _vruby_rng(287); out = []; ok = True; r = [round(float(rng.uniform(.2, 5)), 2) for _ in range(3)]
     for nm, tag, R, w in (("4nn", "control, no centre, R = 0", 0., (1, 1)), ("2nn", "2nn, R = 0", 0., (0, 2)), ("2nn", f"2nn, R = {r[0]}", r[0], (0, 2)), ("2nn", f"2nn, R = {r[1]}", r[1], (0, 2)), ("4nn", f"no centre, R = {r[2]}", r[2], (1, 1)), *((x, f"control, preset {x}", None, (1, 1)) for x in ("1nn", "3nn", "4nn"))):
         pre = nm == "2nn" or R is None; p = _vruby_draw(rng, 83.6 if nm == "2nn" else None); T = round(float(rng.uniform(60, 300)), 1); own = _vruby_own(p, w); em = _vruby_int(own, R or 0., T)[1]; ex = {(b, s): em[own[1] == s][:, own[3] == e].sum() for b, e in (("sym", 1), ("antisym", -1)) for s in range(4)}
-        L, why = _vruby_try(lambda: _vruby_model(nm, p, R, pre, **({"J_b_cm_inv": 0., "V_res_z_cm_inv": 0.} if pre else {})).n_transitions(temperature_K=T))
+        L, why = _vruby_try(lambda: _vruby_model(nm, p, R, pre, **({"J_b_cm_inv": 0., "V_res_z_cm_inv": 0., "Jz_exc_cm_inv": 0.} if pre else {})).n_transitions(temperature_K=T))
         if L is None: ok = False; out.append(f"{tag}: {why}"); continue
         x = {k: sum(d["emission_intensity"] for d in L if (d["exciton_branch"], d["ground_S"]) == k) for k in ex}; t = sum(ex.values()); bad = [k for k in ex if not abs(x[k]-ex[k]) < 3e-4*t]; no = sum(x[b, s] for b, s in x if (s % 2 == 1) == (b == "sym"))/sum(x.values()); ok &= not bad and (nm != "2nn" or no < 1e-6)
         out.append(f"{tag}, {T} K: "+("ok" if not bad else "WRONG "+", ".join(f"{b} to S = {s} {x[b, s]:.4f} (exact {ex[b, s]:.4f})" for b, s in bad))+f", share against the rule {no:.1e}")

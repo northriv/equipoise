@@ -1,8 +1,8 @@
 diff --git a/src/equipoise/cross_check.py b/src/equipoise/cross_check.py
-index fa0adbe..75299ac 100644
+index da511e7..a46bb51 100644
 --- a/src/equipoise/cross_check.py
 +++ b/src/equipoise/cross_check.py
-@@ -4226,6 +4226,30 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
+@@ -4304,6 +4304,30 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
      )
  
  
@@ -33,7 +33,7 @@ index fa0adbe..75299ac 100644
  def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
      """
      25th canonical cross-verification suite covering solid-state defect spin decoherence, ODMR,
-@@ -4456,6 +4480,10 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
+@@ -4579,6 +4603,10 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
      rp_errs = [abs(float(row["energy_cm_inv"]) - 0.5 * j_rp * (int(row["S_nearest"]) * (int(row["S_nearest"]) + 1) - 7.5)) for row in pm_rp.ground_levels()]
      rp_err = float(worst(rp_errs))
      rp_scale = 0.5 * j_rp * (12.0 - 7.5)
@@ -44,7 +44,7 @@ index fa0adbe..75299ac 100644
  
      # 8. Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III d^3 octahedral secular matrices
      b_ts, c_ts, dq_ts = 650.0, 3120.0, 1800.0
-@@ -4496,10 +4524,13 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
+@@ -4622,10 +4650,13 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
                      reference="exact 3x3 diagonalization of D0 S_z^2 + H_stress", exact_reference="ED"),
          CheckRecord("ruby_pair_lande_interval_rule", rp_err, 1.0e-10 * rp_scale, "analytic", rp_scale,
                      subject=("ruby_pair",), reference="isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]"),
@@ -54,12 +54,12 @@ index fa0adbe..75299ac 100644
          CheckRecord("tanabe_sugano_1954_d3_secular_table", ts_err, 1.0e-4 * ts_scale, "literature", ts_scale,
                      subject=("single_ion",), reference="Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III"),
      )
--    disc = worst(cce_err, cce2_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
-+    disc = worst(cce_err, cce2_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, rp_si_err / rp_si_scale, ts_err / ts_scale)
+-    disc = worst(cce_err, cce2_err, cce_q1_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
++    disc = worst(cce_err, cce2_err, cce_q1_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, rp_si_err / rp_si_scale, ts_err / ts_scale)
      tol = 3.5e-2
      return CrossCheckItem(
          suite="defect_spin_decoherence_and_odmr",
-@@ -4508,7 +4539,7 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
+@@ -4634,7 +4665,7 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
          metric_name="max relative discrepancy across CCE-2, P1 bath, Lindblad/Rabi, ODMR Jacobian, stress & Lande/TS1954",
          measured_discrepancy=disc,
          tolerance=tol,
@@ -68,7 +68,7 @@ index fa0adbe..75299ac 100644
          elapsed_s=time.perf_counter() - t0,
          checks=checks,
          details={
-@@ -4521,6 +4552,8 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
+@@ -4647,6 +4678,8 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
              "odmr_u_fd_rel_err": odmr_u_err / abs(fd_od),
              "stress_ed_err_MHz": stress_err,
              "ruby_pair_lande_err_cm1": rp_err,
@@ -78,10 +78,10 @@ index fa0adbe..75299ac 100644
          },
      )
 diff --git a/src/equipoise/excitation_kmc.py b/src/equipoise/excitation_kmc.py
-index ab81369..0309a8a 100644
+index b721faa..57aec8e 100644
 --- a/src/equipoise/excitation_kmc.py
 +++ b/src/equipoise/excitation_kmc.py
-@@ -121,6 +121,7 @@ class ExcitationKMCSpec:
+@@ -122,6 +122,7 @@ class ExcitationKMCSpec:
  
      # Optional F7 RubyPairModel acceptor ground-spin & excited-manifold hooks {channel_name: RubyPairSpec | str | dict}
      f7_acceptor_models: Mapping[str, Any] | None = None
@@ -90,7 +90,7 @@ index ab81369..0309a8a 100644
      f7_spin_floor: float = 0.05
      f7_excited_models: Mapping[str, Any] | None = None
 diff --git a/src/equipoise/ruby_pair.py b/src/equipoise/ruby_pair.py
-index 0e72d19..24550ef 100644
+index 6a23d3c..cdfd6cc 100644
 --- a/src/equipoise/ruby_pair.py
 +++ b/src/equipoise/ruby_pair.py
 @@ -4,10 +4,11 @@ r"""
@@ -323,7 +323,7 @@ index 0e72d19..24550ef 100644
          """
          w_map: Dict[int, float] = (
              {int(k): float(v) for k, v in spin_weights.items()}
-@@ -879,7 +945,8 @@ class RubyPairModel:
+@@ -891,7 +957,8 @@ class RubyPairModel:
          r"""
          Returns a callable `b_zpl(T_K, params) -> float` in `(0, 1]` giving the thermal fraction
          of excited-pair radiative emission originating within `window_cm_inv` above the lowest
@@ -333,7 +333,7 @@ index 0e72d19..24550ef 100644
          """
          win = max(0.0, float(window_cm_inv))
  
-@@ -887,7 +954,7 @@ class RubyPairModel:
+@@ -899,7 +966,7 @@ class RubyPairModel:
              sol = mod.solve()
              ee = sol["excited_evals_cm_inv"]
              w_f = (
@@ -342,7 +342,19 @@ index 0e72d19..24550ef 100644
                  if weight_by_delta_s0
                  else np.ones(ee.size, dtype=np.float64)
              )
-@@ -927,7 +994,7 @@ class RubyPairModel:
+@@ -936,8 +1003,9 @@ class RubyPairModel:
+         narrow zero-phonon-line (`zpl_channel`) vs thermally excited (`hot_channel`) emission.
+ 
+         When `hot_channel` is provided, per-level radiative rates are scaled proportionally to
+-        the `Delta S = 0` exchange-dipole transition weights (`w_f = sum_g |<g|T|f>|^2`,
+-        normalized to the lowest bright level so the ZPL rate at `T -> 0+` equals `A_rad_per_s`).
++        the total transition strengths `w_f = sum_g W_gf` (exchange-induced plus single-ion part),
++        normalized to the lowest level with at least 1 % of the largest strength, so that the ZPL rate
++        at `T -> 0+` equals `A_rad_per_s` unless the lowest level is (nearly) dark.
+         Note that weighting by `w_f` makes the thermally averaged total radiative rate mildly
+         temperature-dependent (unlike the constant-`A_rad` KMC approximation). When
+         `hot_channel is None`, all sublevels retain the uniform rate `A_rad_per_s` so the total
+@@ -947,10 +1015,9 @@ class RubyPairModel:
          ee = sol["excited_evals_cm_inv"]
          e0 = float(ee[0])
          rel_cm = ee - e0
@@ -350,8 +362,32 @@ index 0e72d19..24550ef 100644
 +        w_f = np.sum(sol["transition_weight_matrix"], axis=0)
          bright = np.where(w_f > 1.0e-8)[0]
          e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else e0
+-        w_ref = float(w_f[int(bright[0])]) if bright.size > 0 else 1.0
  
-@@ -1014,13 +1081,13 @@ class RubyPairModel:
+         tol = max(0.0, float(group_tol_cm_inv))
+         win = max(0.0, float(zpl_window_cm_inv))
+@@ -961,6 +1028,11 @@ class RubyPairModel:
+             else:
+                 clusters[-1].append(idx)
+ 
++        # Mean strength per group: within a degenerate group the strength of one state depends on the choice of basis.
++        # A nearly dark lowest level (2nn with single_ion_strength = 0) must not set the scale of the others.
++        w_lvl = np.array([float(np.mean(w_f[idxs])) for idxs in clusters])
++        w_ref = float(w_lvl[int(np.argmax(w_lvl >= 1.0e-2 * np.max(w_lvl)))]) if bright.size > 0 else 0.0
++
+         cm_to_unit = float(convert_energy(1.0, "cm-1", energy_unit))
+         manifold: Dict[str, Dict[str, Any]] = {}
+         base_s = str(base_energy_expr).strip()
+@@ -975,7 +1047,7 @@ class RubyPairModel:
+                 else str(hot_channel)
+             )
+             if hot_channel is not None and w_ref > 1.0e-12:
+-                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_ref)
++                a_lvl = float(A_rad_per_s) * float(w_lvl[c_idx]) / w_ref
+             else:
+                 a_lvl = float(A_rad_per_s)
+             manifold[f"exc_{c_idx}"] = {
+@@ -1039,13 +1111,13 @@ class RubyPairModel:
          group_tol_cm_inv: float | None = 1.0e-4,
      ) -> List[Dict[str, Any]]:
          """
@@ -369,7 +405,7 @@ index 0e72d19..24550ef 100644
          bright = np.where(w_f > 1.0e-8)[0]
          e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else float(ee[0])
          win = max(0.0, float(window_cm_inv))
-@@ -1120,7 +1187,7 @@ class RubyPairModel:
+@@ -1145,7 +1217,7 @@ class RubyPairModel:
  
          lines = self.n_transitions(temperature_K=temperature_K, medium="air", min_weight=1.0e-8)
          if not lines:
@@ -378,7 +414,7 @@ index 0e72d19..24550ef 100644
  
          # 3) Main / centroid / N1 / N2 lowest-excited dominant emission line
          if s_low in ("n_main", "n_lowest", "n1", "n2", "n_centroid", "n1_c", "n2_c"):
-@@ -1134,7 +1201,7 @@ class RubyPairModel:
+@@ -1159,7 +1231,7 @@ class RubyPairModel:
  
          # 4) Transition terminating on a specific ground S from lowest bright excited manifold:
          #    e.g. "N(gnd:S=2)", "N(S=2)", "N(exc:lowest -> gnd:S=1)", "N(exc:sym -> gnd:S=2)"
@@ -387,7 +423,7 @@ index 0e72d19..24550ef 100644
          if m_tr:
              want_s = int(m_tr.group(1))
              want_branch: str | None = None
-@@ -1156,19 +1223,19 @@ class RubyPairModel:
+@@ -1181,19 +1253,19 @@ class RubyPairModel:
                  and (want_kr is None or ln["kramers_parent"] == want_kr)
              ]
              if not cands:
@@ -411,7 +447,7 @@ index 0e72d19..24550ef 100644
          )
  
      def predict_for_fit(
-@@ -1206,7 +1273,7 @@ class RubyPairModel:
+@@ -1231,7 +1303,7 @@ class RubyPairModel:
              sol = mod.solve()
              eg = sol["ground_evals_cm_inv"]
              ee = sol["excited_evals_cm_inv"]
@@ -420,7 +456,7 @@ index 0e72d19..24550ef 100644
              wn_mat = ee[None, :] - eg[:, None]  # (16, n_exc)
              p_exc_all = np.asarray(mod.thermal_populations(t_arr, side="excited")["level_populations"])
              if p_exc_all.ndim == 1:
-@@ -1263,16 +1330,32 @@ class RubyPairRegistry:
+@@ -1288,21 +1360,31 @@ class RubyPairRegistry:
              J_cm_inv=83.6,
              j_cm_inv=-9.7,
              D1_cm_inv=-0.19,
@@ -441,12 +477,16 @@ index 0e72d19..24550ef 100644
 +            single_ion_strength=1.0,
              source="empirical_fit_kisliuk_1969",
 -            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at 721.4 nm)",
--            notes="2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 (S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level at 14004.9 cm^-1 above S=0 emitting at 721.4 nm.",
 +            reference=(
 +                "Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at "
 +                "745.2 nm to S=3 and 721.4 nm to S=1) and Table II (4 K absorption at 699.4 nm)"
 +            ),
-+            notes=(
+             notes=(
+-                "2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 "
+-                "(S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level (S*=1) at 14004.9 cm^-1 "
+-                "above S=0 emitting at 721.4 nm. Note (OS-27): the Delta S = 0 exchange-dipole operator "
+-                "reproduces only the 721.4 nm (S*=1 -> S=1) emission line and does not include the Delta S = 1 "
+-                "745.2 nm (-> S=3) line reported in Kisliuk et al. (1969) Table III."
 +                "2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 (S=0,1,2,3 at "
 +                "0, 146.65, 381.75, 588.9 cm^-1). The pair midpoint is an inversion centre: dipole weights (0, 2), so "
 +                "'antisym' levels emit only to S=3, 1 and 'sym' levels only to S=2, 0. Excited parameters chosen on "
@@ -456,16 +496,15 @@ index 0e72d19..24550ef 100644
 +                "assumption: the data fix neither it nor the intensity ratio 721.4/745.2. 716.1 nm to S=1 is 0.2 nm above the line "
 +                "of the paper (715.9 nm). Not reproduced: 728.2, 711.9, 702.4, 691.2, 686.5, 685.3, 685.2 nm. "
 +                "Lines at 77 K that the paper does not list: 723.9, 712.6, 735.7 nm."
-+            ),
+             ),
          ),
          "3nn": RubyPairSpec(
-             pair_type="3nn",
 diff --git a/tests/test_ruby_pair_single_ion.py b/tests/test_ruby_pair_single_ion.py
 new file mode 100644
-index 0000000..98fdccf
+index 0000000..4ace9a1
 --- /dev/null
 +++ b/tests/test_ruby_pair_single_ion.py
-@@ -0,0 +1,342 @@
+@@ -0,0 +1,374 @@
 +# Copyright (c) 2026 Kentaro KITAGAWA
 +# SPDX-License-Identifier: MIT
 +"""
@@ -712,6 +751,38 @@ index 0000000..98fdccf
 +        self.assertAlmostEqual(model._match_line_or_level_label_cm_inv("N(low,S=1)"), low[3] - low[4], places=8)
 +        with self.assertRaises(KeyError):
 +            model._match_line_or_level_label_cm_inv("N(antisym,S=2)")
++
++
++    def test_rate_engine_levels_radiate_in_proportion_to_the_total_strength(self) -> None:
++        def exported(sp: rpair.RubyPairSpec) -> list:
++            manifold = rpair.RubyPairModel(sp).to_rate_engine_excited_manifold(
++                base_energy_expr="0", A_rad_per_s=900.0, hot_channel="H", energy_unit="cm-1"
++            )
++            return [(float(v["E"].split("+")[-1]), v["degeneracy"], v["A_rad"]) for v in manifold.values()]
++
++        def deviation(sp: rpair.RubyPairSpec, ref: rpair.RubyPairSpec) -> float:
++            """Largest error of the rates (1/s), relative to the largest rate; reference from the closed form of `ref`."""
++            levels: dict = {}
++            for s_gnd, s_exc, _, e_exc, _, w in _closed_form(ref):
++                lv = levels.setdefault(round(e_exc, 6), [0, 0.0])
++                lv[0] += 2 * s_exc + 1 if s_gnd == 0 else 0  # count each excited multiplet once
++                lv[1] += w
++            order = sorted(levels)
++            per_state = np.array([levels[e][1] / levels[e][0] for e in order])
++            first = per_state[per_state >= 1.0e-2 * per_state.max()][0]
++            got = exported(sp)
++            self.assertEqual([g[1] for g in got], [levels[e][0] for e in order])
++            want = 900.0 * per_state / first
++            return float(worst(np.abs(np.array([g[2] for g in got]) - want)) / want.max())
++
++        both = rpair.RubyPairRegistry.get_spec("4nn", **PURE, single_ion_strength=1.7)
++        assert_falsifiable(
++            lambda sp: within(deviation(sp, both), 1.0e-9), both, both.with_updates(single_ion_strength=0.0), what="A_rad ~ total strength"
++        )
++        # The lowest level of the 2nn pair (S* = 2, antisym) is dark without the single-ion part: it must not set the scale.
++        dark = rpair.RubyPairRegistry.get_spec("2nn", **PURE, single_ion_strength=0.0)
++        self.assertTrue(within(deviation(dark, dark), 1.0e-9))
++        self.assertLess(exported(dark)[0][2], 1.0e-9)
 +
 +
 +class TestSecondNeighbourPreset(unittest.TestCase):

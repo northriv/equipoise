@@ -36,7 +36,7 @@
 | `audit_repro.py` | WP1〜WP37 の再現と合格判定。588 件。v0.17.0 と v0.17.1 では、C++ 拡張つきですべて PASS。以下は、それ以前の状態。WP37 の 53 件は v0.15.0（`772f95f`）と v0.16.0 で書いたもので、v0.16.0 では 41 件が PASS、12 件が FAIL。残りの 535 件は、v0.16.0 ではすべて PASS。以下は、その 535 件を書いた当時の状態。WP1〜WP35 の 398 件は `e4946f7` で書いたもので、当時は WP1〜WP10 の 24 件だけが PASS。WP36 の 137 件は `4fdcdbd` で書いたもので、当時はすべて FAIL。v0.14.0 では、398 件のうち 396 件（`CP-2` と `DW-16` 以外）と、WP36 の 4 件が PASS |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `candidate_fixes_wp37.patch` | WP37 のうち 10 件の試作（Python だけ）。`549aaba` に `git apply docs/audits/candidate_fixes_wp37.patch` で当てられる |
-| `candidate_fixes_ruby_2nn.patch` | ルビーの第 2 近接対に、全スピンの変わる遷移を加える試作（`V16-287`〜`V16-291`。Python だけ、テストつき）。`dc8a5ff` に `git apply docs/audits/candidate_fixes_ruby_2nn.patch` で当てられる |
+| `candidate_fixes_ruby_2nn.patch` | ルビーの第 2 近接対に、全スピンの変わる遷移を加える試作（`V16-287`〜`V16-292`。Python だけ、テストつき）。v0.18.0（`7f760b2`）に `git apply docs/audits/candidate_fixes_ruby_2nn.patch` で当てられる |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
 ```bash
