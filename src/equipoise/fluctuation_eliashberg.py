@@ -161,53 +161,67 @@ def static_log_factor(n_matsubara: int) -> float:
 def _extend(kernel: np.ndarray, n_needed: int, kT: float, asymptote: np.ndarray | float) -> Tuple[np.ndarray, float]:
     """
     Extends `kernel[m]` (bosonic `m = 0 .. M-1`) to `n_needed` frequencies with the tail
-    `K(m) = K_inf + [K(M-1) - K_inf] (Omega_{M-1} / Omega_m)^2`. Returns the array and the largest
-    relative size of the extrapolated part (0 if nothing was extrapolated).
+    `K(m) = K_inf + [K(M-1) - K_inf] (Omega_{M-1} / Omega_m)^2`. Returns the array and the relative
+    size `|K(last) - K_inf| / |K(0) - K_inf|` of the frequency-dependent vertex at the highest
+    stored bosonic frequency.
     """
     k = np.asarray(kernel, dtype=np.float64)
     m_have = k.shape[0]
+    inf = np.broadcast_to(np.asarray(asymptote, dtype=np.float64), k.shape[1:])
+    denom = max(float(np.max(np.abs(k[0] - inf))), 1.0e-300)
     if m_have >= n_needed:
-        return k[:n_needed], 0.0
+        k_use = k[:n_needed]
+        if n_needed < 2 or float(np.max(np.abs(k_use - k_use[0:1]))) <= 1.0e-12 * max(float(np.max(np.abs(k_use[0]))), 1.0e-300):
+            return k_use, 0.0
+        frac = float(np.max(np.abs(k_use[-1] - inf))) / denom
+        return k_use, frac
     if m_have < 2:
         raise ValueError("At least two bosonic frequencies are needed to extrapolate the kernel.")
-    inf = np.broadcast_to(np.asarray(asymptote, dtype=np.float64), k.shape[1:])
     last = k[-1] - inf
     ms = np.arange(m_have, n_needed, dtype=np.float64)
     ext = inf[None] + last[None] * ((m_have - 1.0) / ms)[:, None, None] ** 2
-    frac = float(np.max(np.abs(last))) / max(float(np.max(np.abs(k[0] - inf))), 1.0e-300)
+    frac = float(np.max(np.abs(last))) / denom
     return np.concatenate([k, ext], axis=0), frac
 
 
-def _lanczos_largest(
+def _lanczos_single_pass(
     matvec: Callable[[np.ndarray], np.ndarray],
     dim: int,
     n_eig: int,
     *,
     max_iter: int,
     tol: float,
-    seed: int,
-    v0: np.ndarray | None = None,
+    v0: np.ndarray,
+    deflate_basis: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray, int, np.ndarray]:
-    """Largest eigenpairs of a real symmetric operator: Lanczos with full reorthogonalization."""
-    if v0 is not None:
-        v = np.array(v0, dtype=np.float64, copy=True).reshape(dim)
-    else:
-        rng = np.random.default_rng(int(seed))
-        v = rng.standard_normal(dim)
-    v /= np.linalg.norm(v)
+    """Single-vector reorthogonalized Lanczos pass, optionally deflated against orthonormal rows `deflate_basis`."""
+    v = np.array(v0, dtype=np.float64, copy=True).reshape(dim)
+    if deflate_basis is not None and deflate_basis.shape[0] > 0:
+        for _ in range(2):
+            v = v - deflate_basis.T @ (deflate_basis @ v)
+    nv = float(np.linalg.norm(v))
+    if nv <= 1.0e-13:
+        return np.zeros(0), np.zeros((0, dim)), 0, np.zeros(0)
+    v /= nv
     basis = [v]
     alphas: List[float] = []
     betas: List[float] = []
     vals = np.zeros(0)
     vecs = np.zeros((0, 0))
     res = np.zeros(0)
-    k_max = min(int(max_iter), dim)
+    avail = dim - (deflate_basis.shape[0] if deflate_basis is not None else 0)
+    k_max = min(int(max_iter), max(1, avail))
     for it in range(1, k_max + 1):
         w = matvec(basis[-1])
+        if deflate_basis is not None and deflate_basis.shape[0] > 0:
+            for _ in range(2):
+                w = w - deflate_basis.T @ (deflate_basis @ w)
         alphas.append(float(basis[-1] @ w))
         q = np.array(basis)
         for _ in range(2):
             w = w - q.T @ (q @ w)
+        if deflate_basis is not None and deflate_basis.shape[0] > 0:
+            w = w - deflate_basis.T @ (deflate_basis @ w)
         beta = float(np.linalg.norm(w))
         t = np.diag(alphas) + np.diag(betas, 1) + np.diag(betas, -1)
         vals, vecs = np.linalg.eigh(t)
@@ -221,6 +235,80 @@ def _lanczos_largest(
         betas.append(beta)
         basis.append(w / beta)
     raise RuntimeError("unreachable")
+
+
+def _lanczos_largest(
+    matvec: Callable[[np.ndarray], np.ndarray],
+    dim: int,
+    n_eig: int,
+    *,
+    max_iter: int,
+    tol: float,
+    seed: int,
+    v0: np.ndarray | None = None,
+) -> Tuple[np.ndarray, np.ndarray, int, np.ndarray]:
+    """
+    Largest eigenpairs of a real symmetric operator via deflated multi-vector Lanczos with full
+    reorthogonalization so degenerate subspaces (e.g. 2D E_u doublets) are resolved completely.
+    """
+    k_want = min(int(n_eig), int(dim))
+    if v0 is not None:
+        v_init = np.array(v0, dtype=np.float64, copy=True).reshape(dim)
+    else:
+        v_init = np.random.default_rng(int(seed)).standard_normal(dim)
+    vals0, vecs0, it0, res0 = _lanczos_single_pass(
+        matvec, dim, k_want, max_iter=max_iter, tol=tol, v0=v_init, deflate_basis=None
+    )
+    if k_want <= 1 or int(max_iter) < 2 or vals0.size == 0:
+        return vals0, vecs0, it0, res0
+    scale = max(float(np.max(np.abs(vals0))), 1.0e-300)
+    # If the first pass did not converge (e.g. tiny max_iter), return directly without extra passes
+    if float(np.max(res0)) > max(10.0 * float(tol), 1.0e-4) * scale:
+        return vals0, vecs0, it0, res0
+
+    bank_vals: List[float] = [float(x) for x in vals0]
+    bank_vecs: List[np.ndarray] = [vecs0[i].copy() for i in range(vecs0.shape[0])]
+    bank_res: List[float] = [float(x) for x in res0]
+    total_it = int(it0)
+
+    # Deflated passes orthogonal to locked eigenvectors until no new competitive eigenvalue appears
+    for p_idx in range(k_want):
+        if len(bank_vecs) >= dim:
+            break
+        u_mat = np.array(bank_vecs, dtype=np.float64)
+        v_try = np.random.default_rng(int(seed) + 1009 * (p_idx + 1)).standard_normal(dim)
+        vp, vecp, itp, resp = _lanczos_single_pass(
+            matvec, dim, k_want, max_iter=max_iter, tol=tol, v0=v_try, deflate_basis=u_mat
+        )
+        total_it += int(itp)
+        if vp.size == 0:
+            break
+        scale = max(scale, float(np.max(np.abs(vp))))
+        cutoff = sorted(bank_vals, reverse=True)[k_want - 1] if len(bank_vals) >= k_want else -float("inf")
+        if len(bank_vals) >= k_want and float(vp[0]) <= cutoff - 1.0e-9 * scale:
+            break
+        added = 0
+        for i in range(vp.size):
+            if len(bank_vals) >= k_want and float(vp[i]) <= cutoff - 1.0e-9 * scale:
+                continue
+            cand = vecp[i].copy()
+            u_cur = np.array(bank_vecs, dtype=np.float64)
+            for _ in range(2):
+                cand = cand - u_cur.T @ (u_cur @ cand)
+            nc = float(np.linalg.norm(cand))
+            if nc > 0.5:
+                bank_vecs.append(cand / nc)
+                bank_vals.append(float(vp[i]))
+                bank_res.append(float(resp[i]))
+                added += 1
+        if added == 0:
+            break
+
+    order = np.argsort(bank_vals)[::-1][:k_want]
+    out_vals = np.array([bank_vals[i] for i in order], dtype=np.float64)
+    out_vecs = np.array([bank_vecs[i] for i in order], dtype=np.float64)
+    out_res = np.array([bank_res[i] for i in order], dtype=np.float64)
+    return out_vals, out_vecs, total_it, out_res
 
 
 def solve_linearized_eliashberg(
@@ -477,6 +565,11 @@ def streamed_dynamic_vertices(
     nb = int(n_boson)
     if nb < 1:
         raise ValueError("n_boson must be >= 1.")
+    if int(kernel.pairs.num_orb) != int(ns.num_orb):
+        raise ValueError(
+            f"InteractionKernel orbital dimension ({kernel.pairs.num_orb}) does not match "
+            f"NormalState num_orb ({ns.num_orb})."
+        )
     n1, n2 = ns.nk
     p = kernel.pairs.size
     per_freq_bytes = 16.0 * n1 * n2 * p * p
@@ -489,7 +582,8 @@ def streamed_dynamic_vertices(
 
     # Fast exact static Lindhard pre-audit (reused below for `dyn_audit["static_rel"]`):
     # immediately catches deep Stoner instabilities in milliseconds without running any `tau` FFTs.
-    static_ref = bare_susceptibility(ns, kernel.pairs, use_cpp=use_cpp).x0
+    bare_static_obj = bare_susceptibility(ns, kernel.pairs, use_cpp=use_cpp)
+    static_ref = bare_static_obj.x0
     as_pre, ac_pre = stoner_factors(static_ref, kernel)
     pre_margin = max(2.0 * float(tol_static_audit), 5.0e-3)
     if as_pre >= 1.0 + pre_margin or ac_pre >= 1.0 + pre_margin:
@@ -656,6 +750,7 @@ def streamed_dynamic_vertices(
         "critical_spin_mode": crit_mode,
         "dynamic_audit": dyn_audit,
         "fermi_surface": fs_use,
+        "bare_static": bare_static_obj,
         "n_chunks": int(n_chunks),
     }
 
@@ -913,6 +1008,27 @@ def run_linearized_eliashberg(
 
     z0 = full.z[0]
     warnings: List[str] = []
+    # Check Fermi-surface mesh resolution against a 2x finer nk_fs using the static vertex
+    bare_static_obj = st_res.get("bare_static")
+    if bare_static_obj is not None and ref.eigenvalues.size > 0:
+        from .fluctuation_pairing import pairing_vertex
+
+        nkfs_tup = (int(nk_fs), int(nk_fs)) if isinstance(nk_fs, (int, np.integer)) else (int(nk_fs[0]), int(nk_fs[1]))
+        nkfs_fine = (2 * nkfs_tup[0], 2 * nkfs_tup[1])
+        try:
+            fs_fine = fermi_surface(ns, nk_fs=nkfs_fine)
+            vert_fine = pairing_vertex(fs_fine, bare_static_obj, kernel, channel=channel)
+            ref_fine = solve_linearized_gap(fs_fine, vert_fine.total, channel=channel, n_eig=1)
+            l_cur, l_fine = float(ref.eigenvalues[0]), float(ref_fine.eigenvalues[0])
+            rel_fs = abs(l_fine - l_cur) / max(abs(l_fine), 1.0e-300)
+            if rel_fs > 0.05:
+                warnings.append(
+                    f"Fermi-surface mesh nk_fs={nkfs_tup} may be under-resolved: static leading eigenvalue "
+                    f"changed by {rel_fs:.1%} vs 2x finer mesh nk_fs={nkfs_fine} ({l_cur:.4g} vs {l_fine:.4g}); "
+                    "increase nk_fs."
+                )
+        except Exception:
+            pass
     if vert["max_imaginary_part"] > 1.0e-6:
         warnings.append(f"Imaginary part of the projected pairing vertex up to {vert['max_imaginary_part']:.2e} (relative) was discarded.")
     if info["pairing_tail_fraction"] > 0.2:

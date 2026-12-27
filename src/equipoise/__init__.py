@@ -1106,7 +1106,7 @@ from .ttt_kinetics import (
     heterogeneous_wetting_factor,
 )
 
-__version__ = "0.17.1"
+__version__ = "0.18.0"
 
 __all__ = [
     "__version__",

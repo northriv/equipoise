@@ -3483,6 +3483,8 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
 
     for (int idx = 0; idx < m_pts; ++idx) {
         const double b_targ = betas_asc[static_cast<size_t>(idx)];
+        double u_before_last_tebd = std::numeric_limits<double>::quiet_NaN();
+        double db_last_tebd = 0.0;
         while (beta_cur < b_targ - 1.0e-15) {
             if (run_h) {
                 if (run_h->stop_requested()) {
@@ -3524,6 +3526,10 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
             for (int k = 0; k < n - 1; ++k) cur_max_chi = std::max(cur_max_chi, tensors[static_cast<size_t>(k)].cr);
 
             if (use_tebd) {
+                if (measure_energy_and_c && (beta_cur + db_step >= b_targ - 1.0e-12)) {
+                    u_before_last_tebd = detail_thermo::expectation_super_physical_mpo_sparse_cpp(tensors, sp_mpo_sites);
+                    db_last_tebd = db_step;
+                }
                 if (use_yoshida4) {
                     for (double wy : {w1_y, w0_y, w1_y}) run_one_tebd_strang(wy * dtau, active_g);
                 } else {
@@ -3629,6 +3635,9 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 const double e2v = detail_thermo::expectation_super_physical_mpo_sq_sparse_cpp(tensors, sp_mpo_sites);
                 out.u_tot(idx) = ev;
                 out.var_h(idx) = std::max(0.0, e2v - ev * ev);
+                if (db_last_tebd > 1.0e-15 && std::isfinite(u_before_last_tebd)) {
+                    out.du_dbeta(idx) = (ev - u_before_last_tebd) / db_last_tebd;
+                }
             }
         }
 

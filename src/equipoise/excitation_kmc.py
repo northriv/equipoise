@@ -43,10 +43,11 @@ by `F11` (`equipoise.substitutional_lattice`):
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 import math
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -177,10 +178,24 @@ class ExcitationKMCSpec:
         if not isinstance(self.structure_or_cif, str):
             d["structure_or_cif"] = str(self.structure_or_cif)
         d["custom_distance_fn"] = self.custom_distance_fn.__name__ if self.custom_distance_fn is not None else None
+
+        def _ser_pair_entry(val: Any) -> Any:
+            if isinstance(val, str):
+                return val
+            if isinstance(val, Mapping):
+                return dict(val)
+            if hasattr(val, "to_dict") and callable(val.to_dict):
+                return val.to_dict()
+            if hasattr(val, "spec") and is_dataclass(val.spec):
+                return asdict(val.spec)
+            if is_dataclass(val):
+                return asdict(val)
+            return str(val)
+
         if self.f7_acceptor_models is not None:
-            d["f7_acceptor_models"] = {str(k): str(v) for k, v in self.f7_acceptor_models.items()}
+            d["f7_acceptor_models"] = {str(k): _ser_pair_entry(v) for k, v in self.f7_acceptor_models.items()}
         if self.f7_excited_models is not None:
-            d["f7_excited_models"] = {str(k): str(v) for k, v in self.f7_excited_models.items()}
+            d["f7_excited_models"] = {str(k): _ser_pair_entry(v) for k, v in self.f7_excited_models.items()}
         return d
 
 
@@ -542,52 +557,80 @@ def build_excitation_network(
         else None
     )
 
-    if nb1 * nb2 * nb3 <= 27 or m_dop <= 1800:
-        # Block vectorized all-pairs minimum-image search
+    need_multi_image = r_cut > 0.5 * float(np.min(perp_lengths)) - 1.0e-9
+    if need_multi_image:
+        k1 = int(math.ceil(r_cut / max(1.0e-6, float(perp_lengths[0])) + 0.5))
+        k2 = int(math.ceil(r_cut / max(1.0e-6, float(perp_lengths[1])) + 0.5))
+        k3 = int(math.ceil(r_cut / max(1.0e-6, float(perp_lengths[2])) + 0.5))
+        n_shifts = (2 * k1 + 1) * (2 * k2 + 1) * (2 * k3 + 1)
+        if n_shifts <= 1029 and m_dop <= 1800:
+            shift_vecs = [
+                n1 * super_lat[0] + n2 * super_lat[1] + n3 * super_lat[2]
+                for n1 in range(-k1, k1 + 1)
+                for n2 in range(-k2, k2 + 1)
+                for n3 in range(-k3, k3 + 1)
+            ]
+        else:
+            warnings.warn(
+                f"cutoff_radius_A={r_cut:.3g} A exceeds half the minimum periodic cell thickness "
+                f"({0.5 * float(np.min(perp_lengths)):.3g} A) for a large system (M={m_dop}); "
+                "using minimum-image convention only, which underestimates transfer rates across periodic boundaries.",
+                UserWarning,
+                stacklevel=2,
+            )
+            shift_vecs = [np.zeros(3, dtype=np.float64)]
+            need_multi_image = False
+    else:
+        shift_vecs = [np.zeros(3, dtype=np.float64)]
+
+    if need_multi_image or nb1 * nb2 * nb3 <= 27 or m_dop <= 1800:
+        # Block vectorized all-pairs search (summing all periodic images within r_cut when r_cut > half cell)
         blk = 600
         for i0 in range(0, m_dop, blk):
             i1 = min(m_dop, i0 + blk)
-            dr_blk = _minimum_image_displacements(
+            dr_blk_base = _minimum_image_displacements(
                 dop_coords[i0:i1, None, :], dop_coords[None, :, :], super_lat, inv_super_lat
             )
-            d_blk = np.linalg.norm(dr_blk, axis=-1)
-            li_arr, j_arr = np.where((d_blk > 1.0e-6) & (d_blk <= r_cut))
-            i_arr = li_arr + i0
-            keep = i_arr < j_arr
-            i_arr = i_arr[keep]
-            j_arr = j_arr[keep]
-            li_arr = li_arr[keep]
-            if i_arr.size == 0:
-                continue
-            d_keep = d_blk[li_arr, j_arr]
-            w_keep = _evaluate_distance_coupling(d_keep, spec)
-            for k_idx in range(i_arr.size):
-                ia = int(i_arr[k_idx])
-                ib = int(j_arr[k_idx])
-                nu = int(ion_to_node[ia])
-                nv = int(ion_to_node[ib])
-                if nu == nv:
+            for s_vec in shift_vecs:
+                dr_blk = dr_blk_base if not need_multi_image else (dr_blk_base + s_vec[None, None, :])
+                d_blk = np.linalg.norm(dr_blk, axis=-1)
+                li_arr, j_arr = np.where((d_blk > 1.0e-6) & (d_blk <= r_cut))
+                i_arr = li_arr + i0
+                keep = i_arr < j_arr
+                i_arr = i_arr[keep]
+                j_arr = j_arr[keep]
+                li_arr = li_arr[keep]
+                if i_arr.size == 0:
                     continue
-                if node_is_trap[nu] and node_is_trap[nv] and not spec.allow_trap_to_trap_hopping:
-                    continue
-                d_val = float(d_keep[k_idx])
-                w_val = float(w_keep[k_idx])
-                if (node_is_trap[nu] or node_is_trap[nv]) and trap_r_min is not None and d_val < trap_r_min:
-                    w_val = float(w_at_trap_r_min)
-                if node_is_trap[nu] != node_is_trap[nv]:
-                    w_val *= float(spec.single_to_trap_prefactor)
-                if w_val <= 0.0:
-                    continue
-                dr_vec = dr_blk[int(li_arr[k_idx]), ib]
-                if nu > nv:
-                    nu, nv = nv, nu
-                    dr_vec = -dr_vec
-                key = (nu, nv)
-                if key not in pair_couplings:
-                    pair_couplings[key] = (w_val, w_val * dr_vec, d_val)
-                else:
-                    w_old, wdr_old, d_old = pair_couplings[key]
-                    pair_couplings[key] = (w_old + w_val, wdr_old + w_val * dr_vec, min(d_old, d_val))
+                d_keep = d_blk[li_arr, j_arr]
+                w_keep = _evaluate_distance_coupling(d_keep, spec)
+                for k_idx in range(i_arr.size):
+                    ia = int(i_arr[k_idx])
+                    ib = int(j_arr[k_idx])
+                    nu = int(ion_to_node[ia])
+                    nv = int(ion_to_node[ib])
+                    if nu == nv:
+                        continue
+                    if node_is_trap[nu] and node_is_trap[nv] and not spec.allow_trap_to_trap_hopping:
+                        continue
+                    d_val = float(d_keep[k_idx])
+                    w_val = float(w_keep[k_idx])
+                    if (node_is_trap[nu] or node_is_trap[nv]) and trap_r_min is not None and d_val < trap_r_min:
+                        w_val = float(w_at_trap_r_min)
+                    if node_is_trap[nu] != node_is_trap[nv]:
+                        w_val *= float(spec.single_to_trap_prefactor)
+                    if w_val <= 0.0:
+                        continue
+                    dr_vec = dr_blk[int(li_arr[k_idx]), ib]
+                    if nu > nv:
+                        nu, nv = nv, nu
+                        dr_vec = -dr_vec
+                    key = (nu, nv)
+                    if key not in pair_couplings:
+                        pair_couplings[key] = (w_val, w_val * dr_vec, d_val)
+                    else:
+                        w_old, wdr_old, d_old = pair_couplings[key]
+                        pair_couplings[key] = (w_old + w_val, wdr_old + w_val * dr_vec, min(d_old, d_val))
     else:
         bins: Dict[Tuple[int, int, int], List[int]] = {}
         b_idx = np.floor(frac_all * np.array([nb1, nb2, nb3], dtype=np.float64)).astype(np.int32)
@@ -1289,7 +1332,7 @@ def _jackknife_mean_and_se(samples: np.ndarray) -> Tuple[float, float]:
     m = arr.shape[0]
     mean_val = float(np.mean(arr))
     if m <= 1:
-        return mean_val, 0.0
+        return mean_val, float("nan")
     tot = float(np.sum(arr))
     jk_leaves = (tot - arr) / float(m - 1)
     jk_mean = float(np.mean(jk_leaves))
@@ -1311,11 +1354,11 @@ def _jackknife_ratio_of_means(
     mean_d = float(np.mean(den))
     if mean_d <= 1.0e-30:
         if zero_den_as_zero:
-            return 0.0, 0.0
+            return 0.0, (float("nan") if m <= 1 else 0.0)
         return (float("inf") if mean_n > 1.0e-30 else float("nan")), float("nan")
     r_full = mean_n / mean_d
     if m <= 1:
-        return r_full, 0.0
+        return r_full, float("nan")
     jk_n = (float(np.sum(num)) - num) / float(m - 1)
     jk_d = (float(np.sum(den)) - den) / float(m - 1)
     if np.any(jk_d <= 1.0e-30):
@@ -1695,6 +1738,10 @@ def build_matched_mean_field_f9_engine(
         detailed_balance_convention="strict_manifold" if sp.include_2Abar_sublevel else "ji_single_level",
         f7_excited_models=sp.f7_excited_models,
         zpl_window_cm_inv=sp.f7_zpl_window_cm_inv,
+        A_rad_R_per_s=float(sp.A_rad_R_per_s),
+        A_rad_N1_per_s=float(sp.A_rad_N1_per_s),
+        A_rad_N2_per_s=float(sp.A_rad_N2_per_s),
+        A_rad_cluster_per_s=float(sp.A_rad_cluster_per_s),
     )
     ji_spec["levels"]["S"]["manifold"] = {"Ebar": 0.0, "2Abar": float(sp.delta_2E_K)}
     ji_spec["levels"]["S"]["A_rad"] = float(sp.A_rad_R_per_s)
@@ -1747,8 +1794,47 @@ def extract_effective_ji_rates_from_kmc(
 
     r_n1 = np.asarray(kmc_result["ratios_mean"]["N1/R"], dtype=np.float64)
     r_n2 = np.asarray(kmc_result["ratios_mean"]["N2/R"], dtype=np.float64)
-    se_n1 = np.maximum(1.0e-4 * np.maximum(1.0, r_n1), np.asarray(kmc_result["ratios_se"]["N1/R"], dtype=np.float64))
-    se_n2 = np.maximum(1.0e-4 * np.maximum(1.0, r_n2), np.asarray(kmc_result["ratios_se"]["N2/R"], dtype=np.float64))
+    raw_se_n1 = np.asarray(kmc_result["ratios_se"]["N1/R"], dtype=np.float64)
+    raw_se_n2 = np.asarray(kmc_result["ratios_se"]["N2/R"], dtype=np.float64)
+
+    valid_mask = np.isfinite(r_n1) & np.isfinite(r_n2) & np.isfinite(raw_se_n1) & np.isfinite(raw_se_n2)
+    if not np.all(valid_mask):
+        bad_temps = t_arr[~valid_mask].tolist()
+        # Check if values are finite and only SE is NaN (e.g., n_realizations == 1)
+        finite_val_mask = np.isfinite(r_n1) & np.isfinite(r_n2)
+        if np.any(valid_mask):
+            warnings.warn(
+                f"Dropping temperature(s) {bad_temps} K with non-finite KMC ratios or standard errors "
+                "(likely zero R-line photons in one or more realizations).",
+                UserWarning,
+                stacklevel=2,
+            )
+            t_arr = t_arr[valid_mask]
+            r_n1 = r_n1[valid_mask]
+            r_n2 = r_n2[valid_mask]
+            raw_se_n1 = raw_se_n1[valid_mask]
+            raw_se_n2 = raw_se_n2[valid_mask]
+        elif np.any(finite_val_mask):
+            warnings.warn(
+                f"KMC standard errors are non-finite at temperature(s) {bad_temps} K "
+                "(e.g. n_realizations=1 or zero R-line photons in one realization); "
+                "using nominal 5% fallback weights for the effective-rate fit.",
+                UserWarning,
+                stacklevel=2,
+            )
+            t_arr = t_arr[finite_val_mask]
+            r_n1 = r_n1[finite_val_mask]
+            r_n2 = r_n2[finite_val_mask]
+            raw_se_n1 = np.where(np.isfinite(raw_se_n1[finite_val_mask]), raw_se_n1[finite_val_mask], 0.05 * np.maximum(1.0, np.abs(r_n1)))
+            raw_se_n2 = np.where(np.isfinite(raw_se_n2[finite_val_mask]), raw_se_n2[finite_val_mask], 0.05 * np.maximum(1.0, np.abs(r_n2)))
+        else:
+            raise ValueError(
+                f"All KMC temperatures {bad_temps} K have non-finite N1/R or N2/R ratios "
+                "(zero R-line photons emitted); increase n_walkers_per_realization or temperature."
+            )
+
+    se_n1 = np.maximum(1.0e-4 * np.maximum(1.0, r_n1), raw_se_n1)
+    se_n2 = np.maximum(1.0e-4 * np.maximum(1.0, r_n2), raw_se_n2)
 
     f12_init = max(1.0, float(sp_dict.get("A_rad_R_per_s", 300.0)) * float(r_n1[0]))
     f13_init = max(1.0, float(sp_dict.get("A_rad_R_per_s", 300.0)) * float(r_n2[0]))
@@ -1949,6 +2035,7 @@ def _run_interacting_bkl_one_realization_one_temp(
 
     exc_nodes: List[int] = []
     meas_time_s = 0.0
+    time_at_cap_s = 0.0
     weighted_exc_sum = 0.0
     rb_emitted = np.zeros(4, dtype=np.float64)  # Rao-Blackwellized int dt * sum_m A_rad[u_m]
     rad_counts = np.zeros(4, dtype=np.int64)
@@ -2006,6 +2093,8 @@ def _run_interacting_bkl_one_realization_one_temp(
         dt = -math.log(max(1.0e-300, float(rng.random()))) / r_tot
         if step_idx >= burn_in_events:
             meas_time_s += dt
+            if m_live >= int(max_simultaneous_excitations):
+                time_at_cap_s += dt
             weighted_exc_sum += dt * float(m_live)
             for u_cur in exc_nodes:
                 rb_emitted[int(net.node_channel_ids[u_cur])] += dt * float(net.node_A_rad_per_s[u_cur])
@@ -2072,12 +2161,14 @@ def _run_interacting_bkl_one_realization_one_temp(
     tot_sinks = int(np.sum(rad_counts)) + int(auger_counts)
     auger_frac = float(auger_counts) / float(tot_sinks) if tot_sinks > 0 else 0.0
     mean_exc = (weighted_exc_sum / meas_time_s) if meas_time_s > 0.0 else 0.0
+    cap_frac = (time_at_cap_s / meas_time_s) if meas_time_s > 0.0 else 0.0
 
     return {
         "emission_fractions": em_fracs,
         "ratios": ratios,
         "mean_simultaneous_excitations": mean_exc,
         "auger_quenched_fraction": auger_frac,
+        "cap_hit_fraction": cap_frac,
         "auger_events": int(auger_counts),
         "radiative_events": int(np.sum(rad_counts)),
     }
@@ -2134,6 +2225,7 @@ def run_interacting_excitation_kmc(
     em_samples = {ch: np.zeros((n_r, n_p, n_t), dtype=np.float64) for ch in _ID_TO_CHANNEL}
     mean_exc_samples = np.zeros((n_r, n_p, n_t), dtype=np.float64)
     auger_frac_samples = np.zeros((n_r, n_p, n_t), dtype=np.float64)
+    cap_frac_samples = np.zeros((n_r, n_p, n_t), dtype=np.float64)
 
     for r_idx, r_ss in enumerate(real_streams):
         sub_net_ss, sub_sim_ss = r_ss.spawn(2)
@@ -2168,11 +2260,13 @@ def run_interacting_excitation_kmc(
                     em_samples[ch][r_idx, ip, it] = res_pt["emission_fractions"][ch]
                 mean_exc_samples[r_idx, ip, it] = res_pt["mean_simultaneous_excitations"]
                 auger_frac_samples[r_idx, ip, it] = res_pt["auger_quenched_fraction"]
+                cap_frac_samples[r_idx, ip, it] = res_pt["cap_hit_fraction"]
 
     ratios_mean: Dict[str, np.ndarray] = {k: np.zeros((n_p, n_t), dtype=np.float64) for k in ("N1/R", "N2/R", "N2/N1")}
     ratios_se: Dict[str, np.ndarray] = {k: np.zeros((n_p, n_t), dtype=np.float64) for k in ("N1/R", "N2/R", "N2/N1")}
     mean_exc_out = np.zeros((n_p, n_t), dtype=np.float64)
     auger_frac_out = np.zeros((n_p, n_t), dtype=np.float64)
+    cap_frac_out = np.zeros((n_p, n_t), dtype=np.float64)
 
     for ip in range(n_p):
         for it in range(n_t):
@@ -2185,6 +2279,17 @@ def run_interacting_excitation_kmc(
                 ratios_se[r_key][ip, it] = rs_raw * z_scale
             mean_exc_out[ip, it], _ = _jackknife_mean_and_se(mean_exc_samples[:, ip, it])
             auger_frac_out[ip, it], _ = _jackknife_mean_and_se(auger_frac_samples[:, ip, it])
+            cap_frac_out[ip, it], _ = _jackknife_mean_and_se(cap_frac_samples[:, ip, it])
+
+    max_cap_frac = float(np.max(cap_frac_out)) if cap_frac_out.size > 0 else 0.0
+    if max_cap_frac > 1.0e-3:
+        warnings.warn(
+            f"run_interacting_excitation_kmc reached max_simultaneous_excitations="
+            f"{int(max_simultaneous_excitations)} for up to {100.0 * max_cap_frac:.1f}% of the measurement time; "
+            "increase max_simultaneous_excitations for an uncapped steady-state population.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return {
         "temperatures_K": t_arr,
@@ -2193,4 +2298,5 @@ def run_interacting_excitation_kmc(
         "ratios_se_vs_power_and_T": ratios_se,
         "mean_simultaneous_excitations": mean_exc_out,
         "auger_quenched_fraction": auger_frac_out,
+        "cap_hit_fraction": cap_frac_out,
     }

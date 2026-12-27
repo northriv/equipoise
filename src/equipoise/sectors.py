@@ -2421,6 +2421,9 @@ class SectorThermalResult:
     chi_kubo_from_spectrum_ion_meV_inv: np.ndarray | None = None
     active_transition_blocks: int = 0
     elapsed_s: float = 0.0
+    g_tensor: np.ndarray | None = None
+    site_positions: np.ndarray | None = None
+    site_resolved_chi_tensor_ion_meV_inv: np.ndarray | None = None  # (n_T, n_sites, n_sites, 3, 3) in mu_B^2 / meV
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -2703,6 +2706,62 @@ class SectorResolvedThermalSolver:
                     disc = (beta / float(n_sites)) * np.outer(m_avg[ti], m_avg[ti])
                     chi_spin[ti] = CHI_ION_MEV_TO_EMU_PER_MOL * (chi_spin[ti] - disc)
 
+            # Site-resolved static Kubo susceptibility chi_{i,a; j,b}(T) [mu_B^2 / meV] for small spin-1/2 clusters
+            site_chi_out: np.ndarray | None = None
+            if (
+                compute_susceptibility
+                and self.decomp.local_dim == 2
+                and 2 <= n_sites
+                and int(self.decomp.total_hilbert_dim) <= 64
+                and all(s.basis_states is not None for s in self.decomp.sectors)
+            ):
+                dim_f = int(self.decomp.total_hilbert_dim)
+                e_full = np.empty(dim_f, dtype=np.float64)
+                v_full = np.zeros((dim_f, dim_f), dtype=np.complex128)
+                col_off = 0
+                for sq, sec in enumerate(self.decomp.sectors):
+                    d_s = sec.dim
+                    e_full[col_off : col_off + d_s] = evals_by_sec[sq]
+                    assert sec.basis_states is not None
+                    v_full[sec.basis_states, col_off : col_off + d_s] = evecs_by_sec[sq]
+                    col_off += d_s
+                s_mats = [
+                    np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.complex128),
+                    np.array([[0.0, -0.5j], [0.5j, 0.0]], dtype=np.complex128),
+                    np.array([[0.5, 0.0], [0.0, -0.5]], dtype=np.complex128),
+                ]
+                g_m = np.asarray(self.decomp.g_tensor, dtype=np.float64).reshape(3, 3)
+                o_eig: List[List[np.ndarray]] = []
+                for i_s in range(n_sites):
+                    s_site = [
+                        np.kron(np.kron(np.eye(1 << i_s), sm), np.eye(1 << (n_sites - 1 - i_s)))
+                        for sm in s_mats
+                    ]
+                    mu_site = [
+                        g_m[a_i, 0] * s_site[0] + g_m[a_i, 1] * s_site[1] + g_m[a_i, 2] * s_site[2]
+                        for a_i in range(3)
+                    ]
+                    o_eig.append([v_full.conj().T @ m_op @ v_full for m_op in mu_site])
+                de_f = e_full - e_min
+                e_min_f = np.minimum(de_f[:, None], de_f[None, :])
+                abs_diff_f = np.abs(de_f[:, None] - de_f[None, :])
+                site_chi_out = np.zeros((n_t, n_sites, n_sites, 3, 3), dtype=np.float64)
+                for ti, beta in enumerate(betas):
+                    w_f = np.exp(-beta * de_f - log_z_tot[ti])
+                    kern_f = np.exp(-beta * e_min_f - log_z_tot[ti]) * beta * _expm1c(-beta * abs_diff_f)
+                    m_site = np.zeros((n_sites, 3), dtype=np.float64)
+                    for i_s in range(n_sites):
+                        for a_i in range(3):
+                            m_site[i_s, a_i] = float(np.real(np.sum(np.diag(o_eig[i_s][a_i]) * w_f)))
+                    for i_s in range(n_sites):
+                        for j_s in range(n_sites):
+                            for a_i in range(3):
+                                oa = o_eig[i_s][a_i]
+                                for b_i in range(3):
+                                    ob = o_eig[j_s][b_i]
+                                    val = float(np.real(np.sum(np.conj(oa) * ob * kern_f)))
+                                    site_chi_out[ti, i_s, j_s, a_i, b_i] = val - beta * m_site[i_s, a_i] * m_site[j_s, b_i]
+
             vv_ten = (
                 np.broadcast_to(self.decomp.van_vleck_chi_emu_per_mol, (n_t, 3, 3)).copy()
                 if include_van_vleck
@@ -2889,6 +2948,9 @@ class SectorResolvedThermalSolver:
             chi_kubo_from_spectrum_ion_meV_inv=chi_spec_kubo,
             active_transition_blocks=n_active_blks,
             elapsed_s=time.perf_counter() - t0,
+            g_tensor=np.asarray(self.decomp.g_tensor, dtype=np.float64).copy(),
+            site_positions=np.asarray(self.decomp.site_positions, dtype=np.float64).copy(),
+            site_resolved_chi_tensor_ion_meV_inv=site_chi_out,
         )
 
     def _solve_sector_ftlm(
@@ -3534,6 +3596,8 @@ class SectorResolvedThermalSolver:
             chi_kubo_from_spectrum_ion_meV_inv=chi_spec_kubo,
             active_transition_blocks=n_active_blks,
             elapsed_s=time.perf_counter() - t0,
+            g_tensor=np.asarray(self.decomp.g_tensor, dtype=np.float64).copy(),
+            site_positions=np.asarray(self.decomp.site_positions, dtype=np.float64).copy(),
         )
 
     def solve_fermionic_greens(

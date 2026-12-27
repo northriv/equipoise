@@ -1858,7 +1858,7 @@ class SingleIonSpec:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out: Dict[str, Any] = {
             "shell": self.shell,
             "energy_unit": self.energy_unit,
             "crystal_field": dict(self.crystal_field),
@@ -1868,6 +1868,11 @@ class SingleIonSpec:
             "g_spin": self.g_spin,
             "orbital_reduction_k": self.orbital_reduction_k,
         }
+        if self.b_field_T is not None:
+            out["b_field_T"] = [float(x) for x in self.b_field_T]
+        if self.b_field_c3_spherical is not None:
+            out["b_field_c3_spherical"] = [float(x) for x in self.b_field_c3_spherical]
+        return out
 
     def analyze(self) -> Dict[str, Any]:
         """Builds and audits the single-ion Hamiltonian conventions, 1-body CEF matrix, and assumption checklist."""
@@ -2390,9 +2395,30 @@ class SingleIonResult:
         m_vec = np.zeros((b_arr.size, 3), dtype=np.float64)
         mu_xyz = (-self.model.Mx, -self.model.My, -self.model.Mz)
 
+        # Include any static magnetic field already present in self.spec
+        b0_vec = np.zeros(3, dtype=np.float64)
+        if self.spec.b_field_c3_spherical is not None:
+            b0_vec = np.asarray(
+                field_c3_to_cubic(
+                    float(self.spec.b_field_c3_spherical[0]),
+                    float(self.spec.b_field_c3_spherical[1]),
+                    float(self.spec.b_field_c3_spherical[2]),
+                ),
+                dtype=np.float64,
+            )
+        elif self.spec.b_field_T is not None:
+            b0_vec = np.asarray(self.spec.b_field_T, dtype=np.float64)
+        h_base = self.model.H_ion_meV
+        if float(np.linalg.norm(b0_vec)) > 0.0:
+            h_base = h_base + float(MUB_MEV_PER_T) * (
+                float(b0_vec[0]) * self.model.Mx
+                + float(b0_vec[1]) * self.model.My
+                + float(b0_vec[2]) * self.model.Mz
+            )
+
         for idx, b_val in enumerate(b_arr):
-            # H(B) = H_ion - mu . B = H_ion - (MUB_MEV_PER_T * B) * (mu_u / mu_B)
-            h_tot = self.model.H_ion_meV - (MUB_MEV_PER_T * float(b_val)) * mu_u
+            # H(B) = H_base - mu . B_extra = H_base - (MUB_MEV_PER_T * B_extra) * (mu_u / mu_B)
+            h_tot = h_base - (MUB_MEV_PER_T * float(b_val)) * mu_u
             w, v = np.linalg.eigh(h_tot)
             w_shift = w - float(w[0])
             boltz = np.exp(-beta * w_shift)
@@ -2438,9 +2464,24 @@ class SingleIonResult:
             )
         else:
             bx, by, bz = float(b_field_T[0]), float(b_field_T[1]), float(b_field_T[2])
+        b0_vec = np.zeros(3, dtype=np.float64)
+        if self.spec.b_field_c3_spherical is not None:
+            b0_vec = np.asarray(
+                field_c3_to_cubic(
+                    float(self.spec.b_field_c3_spherical[0]),
+                    float(self.spec.b_field_c3_spherical[1]),
+                    float(self.spec.b_field_c3_spherical[2]),
+                ),
+                dtype=np.float64,
+            )
+        elif self.spec.b_field_T is not None:
+            b0_vec = np.asarray(self.spec.b_field_T, dtype=np.float64)
         if abs(bx) + abs(by) + abs(bz) > 1e-15:
+            bx_tot = float(b0_vec[0]) + bx
+            by_tot = float(b0_vec[1]) + by
+            bz_tot = float(b0_vec[2]) + bz
             h_tot = self.model.H_ion_meV + MUB_MEV_PER_T * (
-                bx * self.model.Mx + by * self.model.My + bz * self.model.Mz
+                bx_tot * self.model.Mx + by_tot * self.model.My + bz_tot * self.model.Mz
             )
             e_vals = np.linalg.eigvalsh(h_tot)
             e_vals = e_vals - float(e_vals[0])
@@ -2514,7 +2555,35 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
         )
         ion_kind = "4f_j_multiplet"
     else:
-        # Transition-metal d / t2g shell: accept either 10Dq (`ten_Dq`, `10Dq`) or `Dq` (where 10Dq = 10 * Dq)
+        # Transition-metal d / t2g shell: reject unknown crystal_field keys cleanly
+        _KNOWN_D_CF_KEYS = {
+            "ten_Dq",
+            "10Dq",
+            "Dq",
+            "trigonal",
+            "Delta_trig",
+            "trigonal_v",
+            "trigonal_v_prime",
+            "Bkq_c3",
+            "trigonal_Bkq",
+            "tetragonal_t2g",
+            "tetragonal_eg",
+            "tetragonal",
+            "orthorhombic",
+            "orbital_energies",
+            "matrix",
+            "F2",
+            "F4",
+            "racah_B",
+            "racah_C",
+        }
+        unknown_cf = sorted(set(cf.keys()) - _KNOWN_D_CF_KEYS)
+        if unknown_cf:
+            raise ValueError(
+                f"Unknown d-shell crystal_field key(s): {unknown_cf}. "
+                f"Allowed keys: {sorted(_KNOWN_D_CF_KEYS)}."
+            )
+        # Accept either 10Dq (`ten_Dq`, `10Dq`) or `Dq` (where 10Dq = 10 * Dq)
         if "ten_Dq" in cf or "10Dq" in cf:
             dq10 = energy_to_mev(float(cf.get("ten_Dq", cf.get("10Dq", 0.0))), unit)
         elif "Dq" in cf:
@@ -2597,7 +2666,22 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
 
     h_total = np.asarray(model.H_ion_meV, dtype=np.complex128)
     b_vec_eff: np.ndarray | None = None
-    if sp.b_field_c3_spherical is not None:
+    if sp.b_field_c3_spherical is not None and sp.b_field_T is not None:
+        b_mag, th_deg, ph_deg = (
+            float(sp.b_field_c3_spherical[0]),
+            float(sp.b_field_c3_spherical[1]),
+            float(sp.b_field_c3_spherical[2]),
+        )
+        b_c3_vec = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
+        b_cart_vec = np.asarray(sp.b_field_T, dtype=np.float64)
+        if float(np.linalg.norm(b_c3_vec - b_cart_vec)) > 1.0e-12:
+            raise ValueError(
+                f"Conflicting magnetic fields specified in SingleIonSpec: "
+                f"b_field_T={tuple(b_cart_vec.tolist())} vs b_field_c3_spherical "
+                f"(cubic={tuple(b_c3_vec.tolist())}). Specify only one."
+            )
+        b_vec_eff = b_cart_vec
+    elif sp.b_field_c3_spherical is not None:
         b_mag, th_deg, ph_deg = (
             float(sp.b_field_c3_spherical[0]),
             float(sp.b_field_c3_spherical[1]),

@@ -384,7 +384,7 @@ canvas.addEventListener("mousemove", e => {
   const cfg = getSeries();
   const allX = cfg.series.flatMap(sr => sr.xs);
   const xMin = Math.min(...allX), xMax = Math.max(...allX);
-  const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 62) / Math.max(1, r.width - 82)));
+  const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 78) / Math.max(1, r.width - 78 - 24)));
   hoverX = xMin + frac * (xMax - xMin);
   draw();
 });

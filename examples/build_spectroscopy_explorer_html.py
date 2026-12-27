@@ -585,7 +585,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotLine(c2.ctx, wOpt, s3, pad2, c2.w, c2.h, wOpt[0], wOpt[wOpt.length - 1], 0, ymax, "#2dd4bf", regKey === "bilayer" ? 3.0 : 1.7);
       } else {
         document.getElementById("title-flex-right").textContent = "4-way causal Matsubara continuation vs exact Lehmann spectrum";
-        document.getElementById("desc-flex-right").innerHTML = `Reconstructing the local spectral density <code>A_f(ω)</code> of a particle-hole-symmetric Anderson impurity (<code>U_f = 3.2 meV, T = 15 K</code>) solely from <code>48</code> Matsubara points <code>G_f(iω_n)</code>: all three causal methods recover the central Kondo peak and Hubbard sidebands (L₁ distances vs exact Lehmann: Nevanlinna <code>${AC.l1_nevanlinna}</code>, MaxEnt <code>${AC.l1_maxent}</code>, Padé <code>${AC.l1_pade}</code>).`;
+        document.getElementById("desc-flex-right").innerHTML = `Reconstructing the local spectral density <code>A_f(ω)</code> of a particle-hole-symmetric Anderson impurity (<code>U_f = 3.2 meV, T = 15 K</code>) solely from <code>48</code> Matsubara points <code>G_f(iω_n)</code>: all three causal methods recover the central Kondo peak and Hubbard sidebands (L₁ distances vs exact Lehmann: Nevanlinna <code>${AC.l1_nevanlinna}</code> [sensitivity range <code>0.12–0.30</code> across float64 roundings of the Pick input], MaxEnt <code>${AC.l1_maxent}</code>, Padé <code>${AC.l1_pade}</code>).`;
         document.getElementById("leg-flex-right").innerHTML = `
           <span><i class="sw" style="background:#e2e8f0"></i>Exact Multi-Sector Lehmann</span>
           <span><i class="sw" style="background:#38bdf8"></i>80-Digit Nevanlinna (Pick PSD)</span>

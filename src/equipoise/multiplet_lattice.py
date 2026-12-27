@@ -58,6 +58,7 @@ from .downfolding import (
     _block_krylov_lowest_eigenpairs,
     _build_two_site_sparse_coo,
     _solve_closed_or_open_tm_sector,
+    _build_spin_orbital_hopping_matrix,
     build_octahedral_hopping_matrix,
 )
 from .frames import IdentityFrame
@@ -656,12 +657,16 @@ class MultiLevelCEFLatticeResult:
     dynamics_method_used: str | None = None
     backend_used: str = "python"
     elapsed_s: float = 0.0
+    converged: bool = True
+    warnings: Tuple[str, ...] = ()
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
             "method_used": self.method_used,
             "backend_used": self.backend_used,
             "is_exact": self.is_exact,
+            "converged": bool(self.converged),
+            "warnings": list(self.warnings),
             "shell": self.shell,
             "num_sites": self.num_sites,
             "d_keep": self.d_keep,
@@ -988,12 +993,7 @@ class LocalMultipletExpansion:
         )
         n2_max = max((float(np.linalg.norm(m, ord=2)) for m in two_site_ops.values()), default=0.0)
         n1_max = max((float(np.linalg.norm(m, ord=2)) for m in onsite_ops.values()), default=0.0)
-        if is_nn_1d and n2_max > 0.0:
-            # Estimate typical energy scale including single-ion CEF splittings so Trotter step
-            # resolves both exchange and crystal-field level gaps accurately.
-            e_typ = max(0.5, 2.0 * n2_max + n1_max)
-        else:
-            e_typ = max(0.5, 2.0 * n2_max + n1_max) if (n2_max > 0.0 or n1_max > 0.0) else 1.0
+        e_typ = (2.0 * n2_max + n1_max) if (n2_max > 0.0 or n1_max > 0.0) else 1.0
 
         if van_vleck_chi_override is not None:
             vv_molar = np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
@@ -1233,20 +1233,23 @@ class LocalMultipletExpansion:
                 a_eigs = [vm.conj().T @ a_raw[p] @ vk for p in range(n_m)]
 
             if c_eigs is not None and wp is not None and a_eigs is not None and wm is not None:
+                t_so_mev = (
+                    np.asarray(t_orb_mev, dtype=np.complex128)
+                    if np.asarray(t_orb_mev).shape == (n_m, n_m)
+                    else np.kron(np.asarray(t_orb_mev, dtype=np.complex128), np.eye(2, dtype=np.complex128))
+                )
                 for ch_dir in (0, 1):
                     sgn_ct = (-1.0 if (mod.n_elec & 1) else 1.0) if ch_dir == 0 else (-1.0 if ((mod.n_elec - 1) & 1) else 1.0)
                     w_mat = np.zeros((wp.size * wm.size, d12), dtype=np.complex128)
-                    for a_o in range(n_o):
-                        for b_o in range(n_o):
-                            tab = complex(t_orb_mev[a_o, b_o])
-                            if abs(tab) <= 1.0e-15:
+                    for p_m in range(n_m):
+                        for q_m in range(n_m):
+                            tpq = complex(t_so_mev[p_m, q_m])
+                            if abs(tpq) <= 1.0e-15:
                                 continue
-                            for s_sp in (0, 1):
-                                p_m, q_m = 2 * a_o + s_sp, 2 * b_o + s_sp
-                                if ch_dir == 0:
-                                    w_mat += (-tab * sgn_ct) * np.kron(c_eigs[p_m], a_eigs[q_m])
-                                else:
-                                    w_mat += (-np.conj(tab) * sgn_ct) * np.kron(a_eigs[p_m], c_eigs[q_m])
+                            if ch_dir == 0:
+                                w_mat += (-tpq * sgn_ct) * np.kron(c_eigs[p_m], a_eigs[q_m])
+                            else:
+                                w_mat += (-np.conj(tpq) * sgn_ct) * np.kron(a_eigs[p_m], c_eigs[q_m])
                     e_inter = (wp[:, None] + wm[None, :]).reshape(-1) if ch_dir == 0 else (wm[:, None] + wp[None, :]).reshape(-1)
                     denom = e_inter[:, None] - e_ref_diag[None, :]
                     if np.min(denom) <= 1.0e-6:
@@ -1263,11 +1266,11 @@ class LocalMultipletExpansion:
         for lbl, b_spec in bond_hopping_specs.items():
             b_dict = {"matrix": b_spec, "axis": lbl} if isinstance(b_spec, np.ndarray) else dict(b_spec)
             def_ax = lbl.strip().lower() if lbl.strip().lower() in ("x", "y", "z") else "z"
-            t_mat_mev, _ = build_octahedral_hopping_matrix(
+            t_mat_mev, t_so_mev, _ = _build_spin_orbital_hopping_matrix(
                 b_dict, n_orb=mod.n_orb, default_axis=def_ax, energy_unit=energy_unit
             )
             if use_lowdin:
-                _, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(mod, mod, t_mat_mev)
+                _, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(mod, mod, t_so_mev)
                 m_modes = 2 * mod.n_orb
                 b1 = np.asarray(mod.basis_states, dtype=np.int32)
                 prod_masks = (b1[:, None] | (b1[None, :] << m_modes)).reshape(-1)
@@ -1302,7 +1305,7 @@ class LocalMultipletExpansion:
                 h_eff_rel = u_eff @ np.diag(e_minus_2e0.astype(np.complex128)) @ u_eff.conj().T
                 delta_h_12 = 0.5 * ((h_eff_rel - bare_rel_12_mev) + (h_eff_rel - bare_rel_12_mev).conj().T)
             else:
-                delta_h_12, leak_w = _sw2_multilevel(t_mat_mev)
+                delta_h_12, leak_w = _sw2_multilevel(t_so_mev)
 
             bond_ops[str(lbl)] = delta_h_12
             max_leak_scale = max(max_leak_scale, float(np.sqrt(max(0.0, leak_w))) * float(np.max(np.abs(t_mat_mev))))
@@ -1896,11 +1899,14 @@ class LocalMultipletExpansion:
                         p_n = bol / float(np.sum(bol))
                         # Column = initial state n_i, Row = final state m_f:
                         # (dM_{q, a}^T)[m_f, n_i] == <n_i | dM_{q, a} | m_f>
+                        # And dM_{-q, a} = dM_{q, a}^dag => <n_i | dM_{-q, a} | m_f> = conj(dM_{q, a}[m_f, n_i])
                         mq_tr_3: List[np.ndarray] = []
+                        mq_neg_tr_3: List[np.ndarray] = []
                         for a in range(3):
                             mq_mean = np.sum(p_n * np.diag(mq_eig_3[a]))
                             mq_conn = mq_eig_3[a] - np.diag(np.full(dim, mq_mean, dtype=np.complex128))
                             mq_tr_3.append(mq_conn.T)
+                            mq_neg_tr_3.append(np.conj(mq_conn))
 
                         for a in range(3):
                             mod_sq = (mq_tr_3[a].real ** 2) + (mq_tr_3[a].imag ** 2)
@@ -1923,15 +1929,23 @@ class LocalMultipletExpansion:
                                 g_mat_w = pref_gauss * np.exp(
                                     -0.5 * (((omegas_out[None, :] - poles_f[:, None]) / eta) ** 2)
                                 )
-                                g_mat_neg_w = pref_gauss * np.exp(
-                                    -0.5 * (((-omegas_out[None, :] - poles_f[:, None]) / eta) ** 2)
-                                )
                                 s_aa_w = wf_nz @ g_mat_w
-                                s_aa_neg = wf_nz @ g_mat_neg_w
                                 sqw_comp[ti, a, iq] = s_aa_w
                                 sqw_ten[ti, a, a, iq] = s_aa_w
+
+                            # Exact (-q, -w) correlator directly from dM_{-q, a} = dM_{q, a}^dag
+                            w_poles_neg = mod_sq.T * p_n[None, :]
+                            nz_neg = w_poles_neg > 1.0e-18
+                            if np.any(nz_neg):
+                                poles_neg = de_mat[nz_neg]
+                                wf_neg = w_poles_neg[nz_neg]
+                                g_mat_neg_w = pref_gauss * np.exp(
+                                    -0.5 * (((-omegas_out[None, :] - poles_neg[:, None]) / eta) ** 2)
+                                )
+                                s_aa_neg = wf_neg @ g_mat_neg_w
                                 sqw_comp_neg_w[ti, a, iq] = s_aa_neg
                                 sqw_ten_neg_w[ti, a, a, iq] = s_aa_neg
+
                             if sqw_w0_3 is not None and sqw_w0_33 is not None and g_w0_mat is not None:
                                 v_aa_0 = float(np.sum(w_poles * g_w0_mat))
                                 sqw_w0_3[ti, a, iq] = v_aa_0
@@ -1948,13 +1962,18 @@ class LocalMultipletExpansion:
                                     g_ab_w = pref_gauss * np.exp(
                                         -0.5 * (((omegas_out[None, :] - poles_ab[:, None]) / eta) ** 2)
                                     )
-                                    g_ab_neg = pref_gauss * np.exp(
-                                        -0.5 * (((-omegas_out[None, :] - poles_ab[:, None]) / eta) ** 2)
-                                    )
                                     s_ab_w = wf_ab @ g_ab_w
-                                    s_ab_neg = wf_ab @ g_ab_neg
                                     sqw_ten[ti, a, b, iq] = s_ab_w
                                     sqw_ten[ti, b, a, iq] = np.conj(s_ab_w)
+                                w_ab_neg = (mq_neg_tr_3[a] * np.conj(mq_neg_tr_3[b])) * p_n[None, :]
+                                nz_ab_neg = np.abs(w_ab_neg) > 1.0e-18
+                                if np.any(nz_ab_neg):
+                                    poles_ab_neg = de_mat[nz_ab_neg]
+                                    wf_ab_neg = w_ab_neg[nz_ab_neg]
+                                    g_ab_neg = pref_gauss * np.exp(
+                                        -0.5 * (((-omegas_out[None, :] - poles_ab_neg[:, None]) / eta) ** 2)
+                                    )
+                                    s_ab_neg = wf_ab_neg @ g_ab_neg
                                     sqw_ten_neg_w[ti, a, b, iq] = s_ab_neg
                                     sqw_ten_neg_w[ti, b, a, iq] = np.conj(s_ab_neg)
                                 if sqw_w0_33 is not None and g_w0_mat is not None:
@@ -1965,15 +1984,8 @@ class LocalMultipletExpansion:
                 sqw_ten = _project_hermitian_3x3_psd(sqw_ten.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_ten_neg_w = _project_hermitian_3x3_psd(sqw_ten_neg_w.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_tot = np.sum(sqw_comp, axis=1)
-                neg_q_idx = np.arange(n_q, dtype=np.int64)
-                for iq in range(n_q):
-                    diffs = np.linalg.norm(qs_out + qs_out[iq][None, :], axis=1)
-                    bj = int(np.argmin(diffs))
-                    if diffs[bj] <= 1.0e-7:
-                        neg_q_idx[iq] = bj
-                sqw_neg = sqw_comp_neg_w[:, :, neg_q_idx, :]
-                chi_im = 0.5 * (sqw_comp - sqw_neg)
-                sqw_ba_neg = np.swapaxes(sqw_ten_neg_w, 1, 2)[:, :, :, neg_q_idx, :]
+                chi_im = 0.5 * (sqw_comp - sqw_comp_neg_w)
+                sqw_ba_neg = np.swapaxes(sqw_ten_neg_w, 1, 2)
                 chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg)
 
                 dw = np.gradient(omegas_out)
@@ -2416,6 +2428,8 @@ class LocalMultipletExpansion:
             max_chi_arr = pu.max_bond_dims_used
             meth_label = "multilevel_purification"
             backend_str = pu.backend_used
+            mps_converged = bool(getattr(pu, "converged", True))
+            mps_warnings = tuple(str(w) for w in getattr(pu, "warnings", ()))
         else:
             mt = run_metts_thermodynamics(
                 self,
@@ -2443,6 +2457,8 @@ class LocalMultipletExpansion:
             max_chi_arr = mt.max_bond_dims_used
             meth_label = "multilevel_metts"
             backend_str = mt.backend_used
+            mps_converged = bool(getattr(mt, "converged", True))
+            mps_warnings = tuple(str(w) for w in getattr(mt, "warnings", ()))
 
         f_fin, u_fin, c_fin, s_fin, vv_res, chi_qq, chi_tot, vv_inc = self._apply_unkept_cef_correction(
             temps,
@@ -2490,6 +2506,8 @@ class LocalMultipletExpansion:
             max_bond_dims_used=max_chi_arr,
             backend_used=backend_str,
             elapsed_s=time.perf_counter() - t0,
+            converged=mps_converged,
+            warnings=mps_warnings,
         )
         if want_dyn:
             res = self._attach_realtime_dynamics(

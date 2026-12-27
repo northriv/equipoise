@@ -828,9 +828,21 @@ class RubyPairModel:
         )
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
+            if isinstance(floor, str):
+                if floor not in prm:
+                    raise ValueError(
+                        f"Named floor parameter {floor!r} not found in params "
+                        f"(available keys: {sorted(prm.keys())})."
+                    )
+                fl_val = float(prm[floor])
+            else:
+                fl_val = float(floor)
+            if dynamic_params:
+                pair_prm = {k: v for k, v in prm.items() if not (isinstance(floor, str) and k == floor)}
+                mod = RubyPairModel(self.spec.with_updates(pair_prm, strict=True))
+            else:
+                mod = self
             sp_pops = mod.thermal_populations(float(t_k), side="ground")["spin_sector_populations"]
-            fl_val = float(prm[floor]) if isinstance(floor, str) and floor in prm else float(floor if not isinstance(floor, str) else 0.0)
             acc = sum(w_s * float(sp_pops.get(s_int, 0.0)) for s_int, w_s in w_map.items())
             return max(0.0, fl_val + (1.0 - fl_val) * acc if spin_weights is None else (fl_val + acc))
 
@@ -864,7 +876,7 @@ class RubyPairModel:
             return z_raw / max(1.0, g0)
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_updates(prm, strict=True)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -902,7 +914,7 @@ class RubyPairModel:
             return max(0.0, min(1.0, zpl_w / tot_w))
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm, strict=False)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_updates(prm, strict=True)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -922,6 +934,14 @@ class RubyPairModel:
         Exports the excited-pair manifold as a `RateEquationEngine` `levels[node]["manifold"]`
         dictionary, grouping degenerate levels within `group_tol_cm_inv` and optionally splitting
         narrow zero-phonon-line (`zpl_channel`) vs thermally excited (`hot_channel`) emission.
+
+        When `hot_channel` is provided, per-level radiative rates are scaled proportionally to
+        the `Delta S = 0` exchange-dipole transition weights (`w_f = sum_g |<g|T|f>|^2`,
+        normalized to the lowest bright level so the ZPL rate at `T -> 0+` equals `A_rad_per_s`).
+        Note that weighting by `w_f` makes the thermally averaged total radiative rate mildly
+        temperature-dependent (unlike the constant-`A_rad` KMC approximation). When
+        `hot_channel is None`, all sublevels retain the uniform rate `A_rad_per_s` so the total
+        manifold radiative rate remains identically `A_rad_per_s`.
         """
         sol = self.solve()
         ee = sol["excited_evals_cm_inv"]
@@ -930,6 +950,7 @@ class RubyPairModel:
         w_f = np.sum(sol["delta_s0_weight_matrix"], axis=0)
         bright = np.where(w_f > 1.0e-8)[0]
         e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else e0
+        w_ref = float(w_f[int(bright[0])]) if bright.size > 0 else 1.0
 
         tol = max(0.0, float(group_tol_cm_inv))
         win = max(0.0, float(zpl_window_cm_inv))
@@ -953,10 +974,14 @@ class RubyPairModel:
                 if (hot_channel is None or (mean_abs_cm - e_bright_0) <= win + 1.0e-12)
                 else str(hot_channel)
             )
+            if hot_channel is not None and w_ref > 1.0e-12:
+                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_ref)
+            else:
+                a_lvl = float(A_rad_per_s)
             manifold[f"exc_{c_idx}"] = {
                 "E": e_expr,
                 "degeneracy": float(len(idxs)),
-                "A_rad": float(A_rad_per_s),
+                "A_rad": a_lvl,
                 "emits": em_ch,
             }
         return manifold
@@ -1272,27 +1297,35 @@ class RubyPairRegistry:
             V_res_x_cm_inv=0.0,
             source="empirical_fit_kisliuk_1969",
             reference="Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at 721.4 nm)",
-            notes="2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 (S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level at 14004.9 cm^-1 above S=0 emitting at 721.4 nm.",
+            notes=(
+                "2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 "
+                "(S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level (S*=1) at 14004.9 cm^-1 "
+                "above S=0 emitting at 721.4 nm. Note (OS-27): the Delta S = 0 exchange-dipole operator "
+                "reproduces only the 721.4 nm (S*=1 -> S=1) emission line and does not include the Delta S = 1 "
+                "745.2 nm (-> S=3) line reported in Kisliuk et al. (1969) Table III."
+            ),
         ),
         "3nn": RubyPairSpec(
             pair_type="3nn",
             J_cm_inv=11.60,
             j_cm_inv=0.12,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14257.21,
+            E0_cm_inv=14256.22,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=-53.97,
+            J_a_cm_inv=-56.23,
             J_b_cm_inv=0.0,
-            J_c_cm_inv=-6.27,
-            V_res_cm_inv=7.01,
-            V_res_x_cm_inv=-28.48,
+            J_c_cm_inv=6.39,
+            Jz_exc_cm_inv=3.96,
+            Dg_exc_cm_inv=0.97,
+            V_res_cm_inv=-7.01,
+            V_res_x_cm_inv=-28.69,
             source="empirical_fit_kisliuk_1969",
             reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969) Table I",
             notes=(
                 "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), N1 (~704.06 nm air, 14199.4 cm^-1 vac) "
                 "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; time-reversal-invariant "
-                "excited manifold empirically fitted to Kisliuk et al. (1969) Table I (lowest S*=2 at 14232.6 cm^-1, "
-                "S*=1 manifold within <1 cm^-1 of Table I)."
+                "excited manifold fitted to Kisliuk et al. (1969) Table I (lowest 5 states within 0.3 cm^-1 of "
+                "14233.1-14234.2 cm^-1, S*=1 triplet manifold within 0.7 cm^-1 of Table I)."
             ),
         ),
         "4nn": RubyPairSpec(

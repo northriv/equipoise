@@ -359,6 +359,11 @@ def find_pairing_instability_temperature(
         raise ValueError("solver='flex' requires `density` (total electrons per unit cell).")
     if slv == "eliashberg" and (density is None) == (mu is None):
         raise ValueError("solver='eliashberg' requires exactly one of `density` or `mu`.")
+    if int(kernel.pairs.num_orb) != int(wtb.num_wann):
+        raise ValueError(
+            f"InteractionKernel orbital dimension ({kernel.pairs.num_orb}) does not match "
+            f"WannierTightBinding num_wann ({wtb.num_wann})."
+        )
     _ = _kt_to_kelvin(kt_hi_bound, energy_unit)  # validate energy_unit upfront
 
     nk_tup = _normalize_nk(nk)
@@ -442,6 +447,16 @@ def find_pairing_instability_temperature(
                 f"Matsubara count hit n_freq_max={n_freq_max} at kT={kt_val:.4g} "
                 f"(actual cutoff {om_actual:.3g} < target {omega_cut_target:.3g})."
             )
+        if (
+            nf_cur <= int(n_freq_min)
+            and om_actual > omega_cut_target + 4.0 * math.pi * kt_val + 1.0e-9
+            and not any("n_freq_min" in w for w in warnings_list)
+        ):
+            warnings_list.append(
+                f"Matsubara count hit n_freq_min={n_freq_min} at kT={kt_val:.4g} "
+                f"(actual omega_cutoff {om_actual:.3g} > requested {omega_cut_target:.3g}); "
+                "lower n_freq_min to honor a smaller cutoff."
+            )
 
         prev_kt, prev_flex, prev_gap = _nearest_warm(kt_val)
 
@@ -515,6 +530,19 @@ def find_pairing_instability_temperature(
                 raise
 
             sol_e: EliashbergSolution = el_out["solution"]
+            for w_el in el_out.get("warnings", ()):
+                ws = str(w_el)
+                if ("nk_fs" in ws or "mesh" in ws.lower()) and not any("nk_fs" in w for w in warnings_list):
+                    warnings_list.append(ws)
+            eigs_e = np.asarray(sol_e.eigenvalues, dtype=np.float64)
+            res_e = np.asarray(sol_e.residuals, dtype=np.float64)
+            scale_e = max(float(np.max(np.abs(eigs_e))) if eigs_e.size > 0 else 0.0, 1.0e-300)
+            gap_conv = bool(res_e.size == 0 or float(res_e[0]) <= max(float(gap_tol), 1.0e-6) * scale_e)
+            if not gap_conv:
+                warnings_list.append(
+                    f"Eliashberg gap eigensolver did not converge within gap_max_iter={gap_max_iter} "
+                    f"at kT={kt_val:.4g} (residual={float(res_e[0]):.3e})."
+                )
             lam_val, irrep_lbl, spm_flag = _pick_eigenvalue_and_label(
                 el_out.get("classification", []),
                 el_out.get("eigenvalues", []),
@@ -575,6 +603,7 @@ def find_pairing_instability_temperature(
                 warm_started_gap=bool(sol_e.warm_started),
                 n_stream_chunks=int(el_out["dynamic_audit"].get("n_chunks", 1)),
                 elapsed_s=time.perf_counter() - t_pt,
+                converged=gap_conv,
             )
             eval_cache[kt_val] = pt_ok
             return pt_ok
@@ -819,7 +848,7 @@ def find_pairing_instability_temperature(
             warm_started_gap=bool(gsol.warm_started),
             n_stream_chunks=1,
             elapsed_s=time.perf_counter() - t_pt,
-            converged=bool(state_conv),
+            converged=bool(state_conv and gsol.converged),
         )
         eval_cache[kt_val] = pt_ok
         return pt_ok

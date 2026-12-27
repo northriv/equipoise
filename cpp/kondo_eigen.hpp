@@ -614,7 +614,7 @@ public:
         const bool use_clifford = (method != "mps" && method != "dmrg");
         const double lam = (penalty_weight > 0.0)
                                ? penalty_weight
-                               : std::max(6.0, 2.5 * (std::abs(t_) + std::abs(J_K_) + std::abs(J_H_) + std::abs(U_c_)));
+                               : std::max(10.0, 3.0 * (std::abs(t_) + std::abs(J_K_) + std::abs(J_H_) + std::abs(U_c_) + std::abs(hz_)));
 
         BitPackedPauliSumCpp h_phys(P_), h_pen(P_);
         double c_phys = 0.0, c_pen = 0.0;
@@ -713,7 +713,7 @@ public:
 
             ScanModelItem it(3 * n_sites);
             it.model = std::make_unique<KondoLatticeCpp>(n_sites, periodic, tv, jkv, jhv, ucv, hzv, n_elec, two_sz);
-            it.lam = std::max(6.0, 2.5 * (std::abs(tv) + std::abs(jkv) + std::abs(jhv) + std::abs(ucv)));
+            it.lam = std::max(10.0, 3.0 * (std::abs(tv) + std::abs(jkv) + std::abs(jhv) + std::abs(ucv) + std::abs(hzv)));
             it.model->build_pauli_hamiltonian_(0.0, it.h_phys, it.c_phys);
             it.model->build_pauli_hamiltonian_(it.lam, it.h_pen, it.c_pen);
             items.push_back(std::move(it));
@@ -2420,7 +2420,7 @@ public:
         const int mode = (method == "mps" || method == "dmrg") ? 0 : ((method == "camps_u1" || method == "u1_camps") ? 1 : 2);
         const double lam = (penalty_weight > 0.0)
                                ? penalty_weight
-                               : std::max(6.0, 2.5 * (std::abs(t_) + std::abs(V_hyb_) + 0.5 * std::abs(U_)));
+                               : std::max(10.0, 3.0 * (std::abs(t_) + std::abs(t_f_) + std::abs(V_hyb_) + std::abs(U_) + std::abs(eps_f_) + std::abs(hz_)));
 
         BitPackedPauliSumCpp h_phys(P_), h_pen(P_);
         double c_phys = 0.0, c_pen = 0.0;
@@ -2524,7 +2524,7 @@ public:
 
             ScanItem it(4 * n_sites);
             it.model = std::make_unique<PeriodicAndersonCpp>(n_sites, periodic, tv, tfv, vhv, uv, efv, hzv, n_up, n_down);
-            it.lam = std::max(6.0, 2.5 * (std::abs(tv) + std::abs(vhv) + 0.5 * std::abs(uv)));
+            it.lam = std::max(10.0, 3.0 * (std::abs(tv) + std::abs(tfv) + std::abs(vhv) + std::abs(uv) + std::abs(efv) + std::abs(hzv)));
             it.model->build_pauli_hamiltonian_(0.0, it.h_phys, it.c_phys);
             it.model->build_pauli_hamiltonian_(it.lam, it.h_pen, it.c_pen);
             items.push_back(std::move(it));

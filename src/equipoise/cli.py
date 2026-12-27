@@ -651,10 +651,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"|d_mu1| = {ob.get('spectral_first_moment_error', 0.0):.2e}, "
                     f"w_Hubbard+ = {ob.get('hubbard_satellite_omega_pos')})"
                 )
+            if ob.get("ground_state_warning"):
+                print(f"  WARNING         = {ob['ground_state_warning']}")
             if ob.get("regime_diagnosis"):
                 print(f"  Impurity regime = {ob['regime_diagnosis']}")
             if ob.get("phase_diagnosis"):
-                print(f"  Phase diagnosis = {ob['phase_diagnosis']}")
+                if ob.get("ground_state_missed"):
+                    print(f"  Phase diagnosis = {ob['phase_diagnosis']} (within fixed S^z sector; not global ground state)")
+                else:
+                    print(f"  Phase diagnosis = {ob['phase_diagnosis']}")
             if ob.get("gap") is not None and ob.get("haldane_gap") is None and ob.get("mott_charge_gap") is None:
                 print(f"  Excitation gap  = {ob['gap']:.6f}")
             if ob.get("mean_flux") is not None and isinstance(ob["mean_flux"], (int, float)):

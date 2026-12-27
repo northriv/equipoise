@@ -712,10 +712,14 @@ def run_metts_thermodynamics(
     sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
     fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be a non-empty array of finite strictly positive temperatures [K].")
     if int(n_samples) < 2:
         raise ValueError("METTS requires n_samples >= 2 for Block-Jackknife uncertainty estimation.")
+
+    from .purification import _warn_if_tj_grand_canonical_ignores_filling
+
+    _warn_if_tj_grand_canonical_ignores_filling(sp, "run_metts_thermodynamics")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -768,10 +772,10 @@ def run_metts_thermodynamics(
     c_err = np.zeros(n_t, dtype=np.float64)
     mag_site = np.zeros((n_t, 3), dtype=np.float64)
     mag_err = np.zeros((n_t, 3), dtype=np.float64)
-    chi_ten = np.zeros((n_t, 3, 3), dtype=np.float64)
-    chi_ten_err = np.zeros((n_t, 3, 3), dtype=np.float64)
-    chi_iso = np.zeros(n_t, dtype=np.float64)
-    chi_iso_err = np.zeros(n_t, dtype=np.float64)
+    chi_ten = np.zeros((n_t, 3, 3), dtype=np.float64) if compute_susceptibility else np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+    chi_ten_err = np.zeros((n_t, 3, 3), dtype=np.float64) if compute_susceptibility else np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+    chi_iso = np.zeros(n_t, dtype=np.float64) if compute_susceptibility else np.full(n_t, np.nan, dtype=np.float64)
+    chi_iso_err = np.zeros(n_t, dtype=np.float64) if compute_susceptibility else np.full(n_t, np.nan, dtype=np.float64)
     half_s_mean = np.zeros(n_t, dtype=np.float64)
     max_s_mean = np.zeros(n_t, dtype=np.float64)
     max_chi_used = np.zeros(n_t, dtype=np.int64)
@@ -1048,12 +1052,13 @@ def run_metts_thermodynamics(
             u_err[t_idx] = se_full[0]
             c_mol[t_idx] = est_full[1]
             c_err[t_idx] = se_full[1]
-            chi_iso[t_idx] = est_full[2]
-            chi_iso_err[t_idx] = se_full[2]
+            if compute_susceptibility:
+                chi_iso[t_idx] = est_full[2]
+                chi_iso_err[t_idx] = se_full[2]
+                chi_ten[t_idx] = est_full[6:15].reshape(3, 3)
+                chi_ten_err[t_idx] = se_full[6:15].reshape(3, 3)
             mag_site[t_idx] = est_full[3:6]
             mag_err[t_idx] = se_full[3:6]
-            chi_ten[t_idx] = est_full[6:15].reshape(3, 3)
-            chi_ten_err[t_idx] = se_full[6:15].reshape(3, 3)
             half_s_mean[t_idx] = float(np.mean(hs_list))
             max_s_mean[t_idx] = float(np.mean(ms_list))
             max_chi_used[t_idx] = mchi_val

@@ -1722,34 +1722,34 @@ def estimate_dilute_substitution_solubility(
         host_obj = host_entry
         if host_obj.name in entry_map:
             existing = entry_map[host_obj.name]
-            same_bm = (
-                (existing.bulk_modulus_GPa is None) == (host_obj.bulk_modulus_GPa is None)
-                and (
-                    existing.bulk_modulus_GPa is None
-                    or abs(float(existing.bulk_modulus_GPa) - float(host_obj.bulk_modulus_GPa)) <= 1.0e-9
-                )
-            )
-            same_bp = abs(float(existing.bulk_modulus_prime) - float(host_obj.bulk_modulus_prime)) <= 1.0e-9
-            same_refp = abs(float(existing.reference_pressure_GPa) - float(host_obj.reference_pressure_GPa)) <= 1.0e-9
             same_h = abs(
                 float(existing.enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV))
                 - float(host_obj.enthalpy_eV_per_fu(p_gpa, chemical_potential_shifts_eV))
             ) <= 1.0e-9
+            eos_conflict = False
+            if abs(float(p_gpa)) > 1.0e-12:
+                same_bm = (
+                    (existing.bulk_modulus_GPa is None) == (host_obj.bulk_modulus_GPa is None)
+                    and (
+                        existing.bulk_modulus_GPa is None
+                        or abs(float(existing.bulk_modulus_GPa) - float(host_obj.bulk_modulus_GPa)) <= 1.0e-9
+                    )
+                )
+                same_bp = abs(float(existing.bulk_modulus_prime) - float(host_obj.bulk_modulus_prime)) <= 1.0e-9
+                same_refp = abs(float(existing.reference_pressure_GPa) - float(host_obj.reference_pressure_GPa)) <= 1.0e-9
+                same_vol = (
+                    (existing.volume_angstrom3_per_fu is None) == (host_obj.volume_angstrom3_per_fu is None)
+                    and (
+                        existing.volume_angstrom3_per_fu is None
+                        or abs(float(existing.volume_angstrom3_per_fu) - float(host_obj.volume_angstrom3_per_fu)) <= 1.0e-9
+                    )
+                )
+                eos_conflict = not (same_vol and same_bm and same_bp and same_refp)
             if (
                 existing.composition != host_obj.composition
                 or abs(float(existing.energy_eV_per_fu) - float(host_obj.energy_eV_per_fu)) > 1.0e-9
-                or (
-                    (existing.volume_angstrom3_per_fu is None) != (host_obj.volume_angstrom3_per_fu is None)
-                )
-                or (
-                    existing.volume_angstrom3_per_fu is not None
-                    and host_obj.volume_angstrom3_per_fu is not None
-                    and abs(float(existing.volume_angstrom3_per_fu) - float(host_obj.volume_angstrom3_per_fu)) > 1.0e-9
-                )
-                or not same_bm
-                or not same_bp
-                or not same_refp
                 or not same_h
+                or eos_conflict
             ):
                 raise ValueError(
                     f"host_entry {host_obj.name!r} conflicts with existing entry of the same name in hull_entries."
@@ -2097,7 +2097,7 @@ def fit_landau_soft_mode_pressure(
 
     relaxed_set = {round(float(p), 6) for p in relaxed_minimum_pressures}
     pressures = sorted(float(p) for p in pressure_probes_meV_per_atom.keys())
-    ab_by_p: Dict[float, Tuple[float, float, str, bool]] = {}
+    ab_by_p: Dict[float, Tuple[float, float, str, bool, Optional[float]]] = {}
     b_known: Dict[float, float] = {}
     qmaps_by_p: Dict[float, Dict[float, float]] = {}
     warnings_list: List[str] = []
@@ -2113,21 +2113,35 @@ def fit_landau_soft_mode_pressure(
             if dh_ref < 0.0:
                 b_val = -4.0 * dh_ref / (q_ref ** 4)
                 a_val = -b_val * (q_ref ** 2)
-                ab_by_p[p] = (a_val, b_val, "relaxed_minimum", False)
+                ab_by_p[p] = (a_val, b_val, "relaxed_minimum", False, None)
                 b_known[p] = b_val
             else:
                 # Collapsed relaxation only indicates A >= 0; do not invent A=0 or spread B=4 to neighbors
                 b_assumed = default_quartic_B_meV_per_atom is None
                 b_val = float(default_quartic_B_meV_per_atom) if default_quartic_B_meV_per_atom is not None else 4.0
-                ab_by_p[p] = (0.0, b_val, "collapsed_high_symmetry", b_assumed)
+                ab_by_p[p] = (0.0, b_val, "collapsed_high_symmetry", b_assumed, None)
         elif len(qmap) >= 2:
             qs = sorted(qmap.keys())
-            x_arr = np.array([q * q for q in qs], dtype=np.float64)
-            y_arr = np.array([2.0 * qmap[q] / (q * q) for q in qs], dtype=np.float64)
-            slope, intercept = np.polyfit(x_arr, y_arr, 1)
-            b_val = float(2.0 * slope)
-            a_val = float(intercept)
-            ab_by_p[p] = (a_val, b_val, "landau_multi_probe", False)
+            q_arr = np.array(qs, dtype=np.float64)
+            dh_arr = np.array([qmap[q] for q in qs], dtype=np.float64)
+            # Direct OLS on Delta H(Q) = 0.5*A*Q^2 + 0.25*B*Q^4 avoids 1/Q^2 noise amplification
+            # and yields an unbiased standard error for B when len(qs) >= 3.
+            x_mat = np.column_stack([0.5 * (q_arr ** 2), 0.25 * (q_arr ** 4)])
+            coeffs, _res, _rank, _sv = np.linalg.lstsq(x_mat, dh_arr, rcond=None)
+            a_val = float(coeffs[0])
+            b_val = float(coeffs[1])
+            se_b: Optional[float] = None
+            if len(qs) >= 3:
+                resid = dh_arr - x_mat @ coeffs
+                rss = float(np.dot(resid, resid))
+                dof = len(qs) - 2
+                xtx = x_mat.T @ x_mat
+                try:
+                    cov_b = (rss / float(dof)) * float(np.linalg.inv(xtx)[1, 1])
+                    se_b = math.sqrt(max(0.0, cov_b))
+                except np.linalg.LinAlgError:
+                    se_b = None
+            ab_by_p[p] = (a_val, b_val, "landau_multi_probe", False, se_b)
             b_known[p] = b_val
 
     # Pass 2: single-probe pressures (borrows B from nearest fitted pressure or falls back to assumed B=4.0)
@@ -2150,7 +2164,7 @@ def fit_landau_soft_mode_pressure(
             meth = "landau_single_probe_assumed_B"
             assumed_b_pressures.append(p)
         a_val = float(2.0 * dh1 / (q1 * q1) - 0.5 * b_val * (q1 * q1))
-        ab_by_p[p] = (a_val, b_val, meth, b_assumed)
+        ab_by_p[p] = (a_val, b_val, meth, b_assumed, None)
 
     if assumed_b_pressures:
         warnings_list.append(
@@ -2160,7 +2174,7 @@ def fit_landau_soft_mode_pressure(
 
     points: List[LandauPressurePoint] = []
     for p in pressures:
-        a_val, b_val, meth, b_assumed = ab_by_p[p]
+        a_val, b_val, meth, b_assumed, se_b = ab_by_p[p]
         qmap = qmaps_by_p[p]
         nonzero_probes = sorted((abs(float(q)), float(v)) for q, v in qmap.items() if abs(float(q)) > 1.0e-12)
         all_uphill_monotone = bool(
@@ -2169,9 +2183,22 @@ def fit_landau_soft_mode_pressure(
             and all(v >= -1.0e-9 for _, v in nonzero_probes)
             and all(nonzero_probes[i + 1][1] >= nonzero_probes[i][1] - 1.0e-9 for i in range(len(nonzero_probes) - 1))
         )
-        # Only flag first-order (B <= 0) when A <= 0 or probes actually show a non-monotonic / negative turnover;
+        # Require B to be negative beyond its fit uncertainty (2.5 sigma) before calling first-order
+        # when >= 3 probes allow an uncertainty estimate; with <= 2 probes, warn that fit uncertainty
+        # cannot be estimated whenever B <= 0.
+        if se_b is not None:
+            b_sig_neg = bool(b_val < -2.5 * se_b) if se_b > 0.0 else bool(b_val < 0.0)
+        else:
+            b_sig_neg = bool(b_val <= 0.0)
+            if b_val <= 0.0 and len(nonzero_probes) <= 2:
+                warnings_list.append(
+                    f"Only {len(nonzero_probes)} probe amplitude(s) at P={p} GPa: fit uncertainty on "
+                    f"quartic B = {b_val:.3f} meV/atom cannot be estimated (provide >= 3 probes to distinguish "
+                    "a genuine first-order transition from noise)."
+                )
+        # Only flag first-order (B significantly < 0) when A <= 0 or probes actually show a non-monotonic / negative turnover;
         # small-Q DFT noise on a strictly uphill stable mode (A > 0) must keep Q_eq = 0.0.
-        is_first_ord = bool(b_val <= 0.0 and not all_uphill_monotone)
+        is_first_ord = bool(b_sig_neg and not all_uphill_monotone)
         if is_first_ord:
             warnings_list.append(
                 f"Fitted quartic coefficient B = {b_val:.3f} <= 0 meV/atom at P={p} GPa indicates a "
@@ -2186,7 +2213,7 @@ def fit_landau_soft_mode_pressure(
             dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_eff * (q_eq ** 4)
             is_hs = False
         else:
-            if b_val < 0.0:
+            if b_sig_neg:
                 q_max_p = max(q for q, _ in nonzero_probes) if nonzero_probes else 0.0
                 warnings_list.append(
                     f"Fitted quartic coefficient B = {b_val:.3f} < 0 meV/atom at P={p} GPa makes the "

@@ -412,6 +412,27 @@ def _compute_star_bath_fit_cost(
     return float(np.mean((rw * np.abs(diff)) ** 2))
 
 
+def _is_mott_insulating_self_energy(
+    sig_iw: np.ndarray,
+    *,
+    u_meV: float,
+    occ: float,
+    d_bw: float,
+) -> bool:
+    """
+    Classifies a single-band DMFT solution as a Mott insulator vs metallic Fermi liquid
+    from the low-Matsubara self-energy divergence ``-Im Sigma(i*omega_0) > -Im Sigma(i*omega_1)``
+    at half filling (temperature-scale-invariant, unlike fixed quasiparticle-weight Z cutoffs).
+    """
+    if abs(float(u_meV)) <= 1.0e-12 or float(d_bw) <= 1.0e-12:
+        return False
+    if sig_iw.size < 2 or abs(float(occ) - 1.0) >= 0.08:
+        return False
+    neg_im0 = -float(np.imag(sig_iw[0]))
+    neg_im1 = -float(np.imag(sig_iw[1]))
+    return bool(neg_im0 > 1.0e-9 * float(d_bw) and neg_im0 > 1.02 * neg_im1)
+
+
 def _validate_dmft_fit_target(fit_target: str) -> str:
     ft = str(fit_target).strip().lower()
     if ft not in ("hybridization", "weiss_g0", "weiss", "g0"):
@@ -883,6 +904,7 @@ def solve_finite_t_anderson_impurity(
         uf = float(im.U)
         ef = float(im.eps_f)
         hz = float(im.hz_imp)
+        hz_uniform = float(getattr(im, "hz", getattr(im, "_uniform_hz", 0.0)))
         tb = float(im.t)
         vh = float(im.V_hyb)
         ub = float(im.U_bath)
@@ -893,6 +915,7 @@ def solve_finite_t_anderson_impurity(
         uf = float(U_f_meV)
         ef = (-0.5 * uf) if eps_f_meV is None else float(eps_f_meV)
         hz = float(hz_imp_meV)
+        hz_uniform = 0.0
         tb = float(t_bath_meV)
         vh = float(V_hyb_meV)
         ub = float(U_bath_meV)
@@ -943,8 +966,8 @@ def solve_finite_t_anderson_impurity(
     # and many-body grand-canonical Pauli Hamiltonian H - mu N
     h1p_up = np.zeros((n_orb, n_orb), dtype=np.float64)
     h1p_dn = np.zeros((n_orb, n_orb), dtype=np.float64)
-    h1p_up[0, 0] = (ef - mu_f) - 0.5 * hz
-    h1p_dn[0, 0] = (ef - mu_f) + 0.5 * hz
+    h1p_up[0, 0] = (ef - mu_f) - 0.5 * (hz + hz_uniform)
+    h1p_dn[0, 0] = (ef - mu_f) + 0.5 * (hz + hz_uniform)
     hops: List[Tuple[int, int, float]] = []
     u_vec = np.zeros(n_orb, dtype=np.float64)
     u_vec[0] = uf
@@ -953,8 +976,8 @@ def solve_finite_t_anderson_impurity(
         for k in range(nb):
             ek = float(eb_arr[k])
             vk = float(vb_arr[k])
-            h1p_up[1 + k, 1 + k] = ek
-            h1p_dn[1 + k, 1 + k] = ek
+            h1p_up[1 + k, 1 + k] = ek - 0.5 * hz_uniform
+            h1p_dn[1 + k, 1 + k] = ek + 0.5 * hz_uniform
             h1p_up[0, 1 + k] = h1p_up[1 + k, 0] = vk
             h1p_dn[0, 1 + k] = h1p_dn[1 + k, 0] = vk
             if abs(vk) > 1.0e-15:
@@ -963,8 +986,8 @@ def solve_finite_t_anderson_impurity(
         bath_v_out = vb_arr.copy()
     else:
         for i in range(1, n_orb):
-            h1p_up[i, i] = -(mub + mu_f)
-            h1p_dn[i, i] = -(mub + mu_f)
+            h1p_up[i, i] = -(mub + mu_f) - 0.5 * hz_uniform
+            h1p_dn[i, i] = -(mub + mu_f) + 0.5 * hz_uniform
             u_vec[i] = ub
         if abs(vh) > 1.0e-15:
             h1p_up[0, 1] = h1p_up[1, 0] = -vh
@@ -996,11 +1019,13 @@ def solve_finite_t_anderson_impurity(
     else:
         resolved_method = method
 
+    has_spin_field = bool(float(np.max(np.abs(np.diag(h1p_up) - np.diag(h1p_dn)))) > 1.0e-12)
     cpp_mod = _try_load_dmft_cpp() if bool(use_cpp) else None
     can_use_cpp_imp = (
         cpp_mod is not None
         and n_orb <= 10
         and not (bool(compute_susceptibility) and str(resolved_method).strip().lower() in ("sector_ftlm", "ftlm"))
+        and not (bool(compute_susceptibility) and has_spin_field)
     )
 
     cpp_chi_orb0: np.ndarray | None = None
@@ -1516,8 +1541,9 @@ class DMFTBathSensitivityAudit:
     double_occupancy_max: float
     double_occupancy_spread: float
     sigma_iw0_imag_spread_meV: float
-    coexistence_hysteresis_detected: bool
+    coexistence_hysteresis_detected: bool | None
     consistent_phase_across_runs: bool
+    warnings: List[str] = field(default_factory=list)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -1719,13 +1745,11 @@ def run_ed_dmft(
             seed=int(seed) + 999,
             use_cpp=True,
         )
-        im_sig0 = float(np.imag(sig_fin[0]))
-        im_sig1 = float(np.imag(sig_fin[1]))
         if d_bw <= 1.0e-12:
             phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
         elif abs(u_val) <= 1.0e-12:
             phase = "noninteracting_metal"
-        elif z_fin < 0.12 and im_sig0 < 1.35 * im_sig1 and abs(occ_fin - 1.0) < 0.08:
+        elif _is_mott_insulating_self_energy(sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw):
             phase = "mott_insulator"
         else:
             phase = "correlated_fermi_liquid"
@@ -1950,15 +1974,13 @@ def run_ed_dmft(
         eps_imp_rel_meV=eps_imp_rel,
     )
 
-    # Phase diagnosis based on low-frequency self-energy slope and local DOS proxy -Im G_loc(i*w_0)
-    im_sig0 = float(np.imag(sig_fin[0]))
-    im_sig1 = float(np.imag(sig_fin[1]))
+    # Phase diagnosis based on low-frequency self-energy divergence (-Im Sigma(i*w_0) > -Im Sigma(i*w_1))
     if d_bw <= 1.0e-12:
         phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
     elif abs(u_val) <= 1.0e-12:
         phase = "noninteracting_metal"
-    elif z_fin < 0.12 and im_sig0 < 1.35 * im_sig1 and abs(occ_fin - 1.0) < 0.08:
-        # In a Mott insulator Im Sigma(i*w_0) ~ -C / w_0 is ~3x more negative than Im Sigma(i*w_1)!
+    elif _is_mott_insulating_self_energy(sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw):
+        # In a Mott insulator -Im Sigma(i*w_0) ~ C / w_0 diverges as w_n -> 0
         phase = "mott_insulator"
     else:
         phase = "correlated_fermi_liquid"
@@ -2042,7 +2064,7 @@ def audit_ed_dmft_bath_sensitivity(
     n_bath_values: Sequence[int] = (2, 4),
     weight_powers: Sequence[float] = (0.5, 1.0),
     initial_guesses: Sequence[str] = ("metallic", "insulating"),
-    max_iter: int = 35,
+    max_iter: int = 300,
     tol_meV: float = 2.0e-5,
     seed: int = 42,
     use_cpp: bool = True,
@@ -2052,14 +2074,18 @@ def audit_ed_dmft_bath_sensitivity(
     double occupancy ``d``, ``Im Sigma(i*omega_0)``, and phase classification) to the discrete
     bath size ``n_bath``, Matsubara frequency weight ``1 / omega_n^p``, and initial metallic vs
     insulating seed (detecting first-order Mott coexistence hysteresis when present).
+
+    Note: Inside the first-order Mott coexistence region, the C++ and Python bath-fit optimizers
+    may converge to different coexisting branches from the same starting point.
     """
     runs: List[Dict[str, Any]] = []
     zs: List[float] = []
     ds: List[float] = []
     im_s0s: List[float] = []
     phases: List[str] = []
-    hysteresis = False
+    hysteresis: bool | None = False
     d_bw_ref = 2.0 * abs(float(t_meV))
+    audit_warnings: List[str] = []
 
     for nb in n_bath_values:
         for wp in weight_powers:
@@ -2107,6 +2133,15 @@ def audit_ed_dmft_bath_sensitivity(
                 if (z_hi - z_lo) > 0.05 or ((z_hi / max(1.0e-9, z_lo)) > 3.0 and (z_hi - z_lo) > 0.02):
                     hysteresis = True
 
+    n_unconv = sum(1 for r in runs if not r["converged"])
+    if not hysteresis and n_unconv > 0:
+        hysteresis = None
+        audit_warnings.append(
+            f"{n_unconv} of {len(runs)} ED-DMFT bath-sensitivity runs did not converge within "
+            f"max_iter={int(max_iter)}; coexistence_hysteresis_detected is indeterminate (None). "
+            "Increase max_iter or adjust mixing to resolve coexistence."
+        )
+
     return DMFTBathSensitivityAudit(
         lattice=str(lattice),
         U_meV=float(U_meV),
@@ -2122,6 +2157,7 @@ def audit_ed_dmft_bath_sensitivity(
         sigma_iw0_imag_spread_meV=float(max(im_s0s) - min(im_s0s)),
         coexistence_hysteresis_detected=hysteresis,
         consistent_phase_across_runs=(len(set(phases)) == 1),
+        warnings=audit_warnings,
     )
 
 
@@ -2457,15 +2493,47 @@ def run_bilayer_rung_cdmft(
     if lat not in ("bethe", "square_2d"):
         raise ValueError(f"lattice must be 'bethe' or 'square_2d', got {lattice!r}")
     temp_k = float(temperature_K)
-    if temp_k <= 0.0:
-        raise ValueError("temperature_K must be > 0.")
-
     u_val = float(U_meV)
     t_val = float(t_meV)
     tp_val = float(t_prime_meV)
     tperp_val = float(t_perp_meV)
     jperp_val = float(J_perp_meV)
     mu_val = (0.5 * u_val) if mu_meV is None else float(mu_meV)
+    mix_val = float(mixing)
+    for _pname, _pval in (
+        ("U_meV", u_val),
+        ("t_meV", t_val),
+        ("t_prime_meV", tp_val),
+        ("t_perp_meV", tperp_val),
+        ("J_perp_meV", jperp_val),
+        ("mu_meV", mu_val),
+        ("temperature_K", temp_k),
+        ("mixing", mix_val),
+        ("weight_power", float(weight_power)),
+        ("tol_meV", float(tol_meV)),
+    ):
+        if not math.isfinite(_pval):
+            raise ValueError(f"{_pname} must be finite, got {_pval!r}")
+    if temp_k <= 0.0:
+        raise ValueError("temperature_K must be > 0.")
+    if nb == 0 and (abs(t_val) > 1.0e-15 or abs(tp_val) > 1.0e-15):
+        msg = (
+            f"Bilayer Rung CDMFT with n_bath=0 is only exact in the isolated-dimer limit "
+            f"(t_meV == 0 and t_prime_meV == 0), got t_meV={t_val}, t_prime_meV={tp_val}; "
+            "use n_bath in {2, 4} for finite in-plane hopping."
+        )
+        raise SolverRefusalError(
+            msg,
+            {
+                "solver": "bilayer_rung_cdmft",
+                "eligible": False,
+                "n_bath": nb,
+                "t_meV": t_val,
+                "t_prime_meV": tp_val,
+                "reason": msg,
+                "valid_alternatives": ["run_bilayer_rung_cdmft(n_bath=2)", "run_bilayer_rung_cdmft(n_bath=4)"],
+            },
+        )
 
     if lat == "bethe":
         d_bw = 2.0 * abs(t_val)
@@ -2791,6 +2859,28 @@ def run_bilayer_rung_cdmft(
     sig00_f = 0.5 * (sig_p_f + sig_m_f)
     sig01_f = 0.5 * (sig_p_f - sig_m_f)
 
+    if mb > 0 and (abs(t_val) > 1.0e-15 or abs(tp_val) > 1.0e-15):
+        _, dt_p_fin = eval_mirror_gloc_and_delta(sig_p_f, +1.0)
+        _, dt_m_fin = eval_mirror_gloc_and_delta(sig_m_f, -1.0)
+        cost_p = _compute_star_bath_fit_cost(
+            wn,
+            db_p_f,
+            dt_p_fin,
+            n_fit_matsubara=int(n_fit_matsubara),
+            weight_power=float(weight_power),
+            fit_target="hybridization",
+            eps_imp_rel_meV=h0_plus,
+        )
+        cost_m = _compute_star_bath_fit_cost(
+            wn,
+            db_m_f,
+            dt_m_fin,
+            n_fit_matsubara=int(n_fit_matsubara),
+            weight_power=float(weight_power),
+            fit_target="hybridization",
+            eps_imp_rel_meV=h0_minus,
+        )
+
     zp = float(1.0 / max(1.0e-12, 1.0 - float(np.imag(sig_p_f[0])) / float(wn[0])))
     zm = float(1.0 / max(1.0e-12, 1.0 - float(np.imag(sig_m_f[0])) / float(wn[0])))
     layer_occ = float(np.mean(2.0 * occ_fin_2))
@@ -2798,8 +2888,13 @@ def run_bilayer_rung_cdmft(
 
     s0s1 = obs["s0_dot_s1"]
 
+    # Classify gapped band insulator via low-Matsubara frequency scaling of -Im G(i*w_n):
+    # in a gapped band insulator -Im G(i*w_n) ~ c * w_n increases with w_n (-Im G(i*w_1) > -Im G(i*w_0)),
+    # whereas in a metal -Im G(i*w_n) decreases or stays flat as w_n increases.
+    im_g0 = -float(np.imag(g00_f[0]))
+    im_g1 = -float(np.imag(g00_f[1]))
     dos_scale = max(1.0e-6, d_bw + abs(tperp_val))
-    gapped_at_ef = -float(np.imag(g00_f[0])) < 0.05 / dos_scale
+    gapped_at_ef = (im_g0 > 0.0 and im_g1 > 1.15 * im_g0) or (im_g0 < 1.0e-6 / dos_scale)
     is_band_insulator = (
         abs(layer_occ - 1.0) < 0.015
         and gapped_at_ef
@@ -3094,16 +3189,55 @@ def scan_ed_dmft_stm(
                 seed=int(seed) & 0xFFFFFFFFFFFFFFFF,
             )
         pts_out = []
+        d_bw_scan = (
+            2.0 * abs(float(t_meV))
+            if lat == "bethe"
+            else float(
+                0.5
+                * (
+                    np.max(_build_square_2d_dispersion_grid(float(t_meV), float(t_prime_meV), nk_quarter=32))
+                    - np.min(_build_square_2d_dispersion_grid(float(t_meV), float(t_prime_meV), nk_quarter=32))
+                )
+            )
+        )
         for p in rc["points"]:
+            val_p = float(p["param_value"])
             z_p = float(p["quasiparticle_weight_z"])
+            u_p = val_p if p_key in ("U_meV", "U") else float(U_meV)
+            t_p = val_p if p_key in ("temperature_K", "T") else float(temperature_K)
+            mu_p = val_p if p_key in ("mu_meV", "mu") else ((0.5 * u_p) if auto_half else base_mu)
+            eb_p = np.asarray(p["bath_energies_meV"], dtype=np.float64)
+            vb_p = np.asarray(p["bath_hybridizations_meV"], dtype=np.float64)
+            imp_p = solve_finite_t_anderson_impurity(
+                [t_p],
+                U_f_meV=u_p,
+                eps_f_meV=0.0,
+                mu_meV=mu_p,
+                bath_geometry="star",
+                bath_energies_meV=eb_p,
+                bath_hybridizations_meV=vb_p,
+                method=("exact_sector_lehmann" if eb_p.size <= 6 else "sector_ftlm"),
+                n_matsubara=4,
+                compute_susceptibility=False,
+                exact_max_total_dim=65536,
+                use_cpp=True,
+            )
+            wn_p = imp_p.matsubara_omegas_meV[0]
+            delta_p = _star_hybridization_eval(wn_p, eb_p, vb_p)
+            sig_p = (1j * wn_p + mu_p - delta_p) - (1.0 / imp_p.greens_f_matsubara[0])
+            branch_p = (
+                "insulating"
+                if _is_mott_insulating_self_energy(sig_p, u_meV=u_p, occ=float(p["occupancy"]), d_bw=d_bw_scan)
+                else "metallic"
+            )
             pts_out.append(
                 {
-                    "param_value": float(p["param_value"]),
+                    "param_value": val_p,
                     "converged": bool(p["converged"]),
                     "warm_started": bool(p["warm_started"]),
                     "iterations_used": int(p["iterations_used"]),
                     "quasiparticle_weight_z": z_p,
-                    "branch": "insulating" if z_p < 0.03 else "metallic",
+                    "branch": branch_p,
                     "occupancy": float(p["occupancy"]),
                     "double_occupancy": float(p["double_occupancy"]),
                     "local_moment_s2": float(p["local_moment_s2"]),
@@ -3111,8 +3245,8 @@ def scan_ed_dmft_stm(
                     "self_consistency_delta_diff_meV": float(p["self_consistency_delta_diff_meV"]),
                     "gloc_gimp_matsubara_max_diff": float(p["gloc_gimp_matsubara_max_diff"]),
                     "bath_fit_cost": float(p["bath_fit_cost"]),
-                    "bath_energies_meV": np.asarray(p["bath_energies_meV"], dtype=np.float64).tolist(),
-                    "bath_hybridizations_meV": np.asarray(p["bath_hybridizations_meV"], dtype=np.float64).tolist(),
+                    "bath_energies_meV": eb_p.tolist(),
+                    "bath_hybridizations_meV": vb_p.tolist(),
                 }
             )
         return {
@@ -3164,7 +3298,16 @@ def scan_ed_dmft_stm(
                 "warm_started": (idx > 0 and prev_bath is not None),
                 "iterations_used": r_i.iterations_used,
                 "quasiparticle_weight_z": r_i.quasiparticle_weight_z,
-                "branch": "insulating" if r_i.quasiparticle_weight_z < 0.03 else "metallic",
+                "branch": (
+                    "insulating"
+                    if _is_mott_insulating_self_energy(
+                        r_i.self_energy_matsubara_meV,
+                        u_meV=u_i,
+                        occ=r_i.occupancy,
+                        d_bw=r_i.half_bandwidth_meV,
+                    )
+                    else "metallic"
+                ),
                 "occupancy": r_i.occupancy,
                 "double_occupancy": r_i.double_occupancy,
                 "local_moment_s2": r_i.local_moment_s2,

@@ -3,7 +3,7 @@
 """
 High-precision (~1 hour class) multi-size C++20 Sign-Problem-Free Majorana Quantum Monte Carlo
 finite-size scaling study of the 3D Hyperhoneycomb (10,3)b Kitaev Spin Liquid (beta-Li_2IrO_3;
-Nasu, Udagawa & Motome, Phys. Rev. Lett. 112, 117203 (2014)):
+Nasu, Udagawa & Motome, Phys. Rev. Lett. 113, 197205 (2014)):
 
   - Lattices: L = 3 (P = 108), L = 4 (P = 256), L = 5 (P = 500), L = 6 (P = 864, dim = 2^864)
   - N_T = 56 parallel-tempering temperature replicas with 25 ultra-dense replicas (dT/T = 1.67%)
@@ -192,7 +192,7 @@ def run_qmc_suite(
                 },
             }
             checkpoint_json.parent.mkdir(parents=True, exist_ok=True)
-            checkpoint_json.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
+            checkpoint_json.write_text(json.dumps(ckpt, indent=2, allow_nan=False), encoding="utf-8")
             print(f"[Checkpoint] Saved L<={L} progress to {checkpoint_json}", flush=True)
 
     total_wall_s = time.perf_counter() - t_start_all + dt_2d
@@ -571,14 +571,14 @@ def main() -> None:
             "runs_3d": merged_runs,
             "ref_2d_honeycomb_P128": upd["ref_2d_honeycomb_P128"],
         }
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Updated L={args.only_l} in {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
     else:
         ckpt_target = None if args.quick else json_path
         data = run_qmc_suite(quick=args.quick, checkpoint_json=ckpt_target)
         data["software_provenance"] = __import__("equipoise").software_provenance()
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Saved {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
 
     render_png(data, png_path)

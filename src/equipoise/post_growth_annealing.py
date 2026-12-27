@@ -3,7 +3,7 @@
 """
 Post-growth oxygen / halogen annealing, redox gas buffers (O2, H2/H2O, CO/CO2, solid getters),
 grand-canonical Kröger-Vink / Brouwer defect-chemistry diagrams with Darken thermodynamic factor,
-and 1D unsteady Fickian diffusion (Crank-Nicolson finite volume & exact Carslaw-Jaeger series)
+and 1D unsteady Fickian diffusion (TR-BDF2 finite volume & exact Carslaw-Jaeger series)
 across slab, cylinder, and sphere geometries in pure Python + NumPy.
 """
 
@@ -317,7 +317,7 @@ def scan_brouwer_diagram(
 
 
 # ============================================================================
-# 2. 1D Unsteady Fickian Annealing Diffusion (Exact Fourier & Crank-Nicolson)
+# 2. 1D Unsteady Fickian Annealing Diffusion (Exact Fourier & TR-BDF2)
 # ============================================================================
 
 
@@ -410,7 +410,7 @@ def _solve_tridiagonal(a: np.ndarray, b: np.ndarray, c: np.ndarray, d: np.ndarra
 
 @dataclass(frozen=True)
 class FickianAnnealingResult:
-    """1D unsteady Crank-Nicolson finite-volume annealing concentration profile and equilibration."""
+    """1D unsteady TR-BDF2 finite-volume annealing concentration profile and equilibration."""
 
     geometry: str
     half_dimension_um: float
@@ -442,7 +442,7 @@ def simulate_fickian_annealing_profile(
     Solve 1D unsteady Fickian diffusion in a `"slab"` (`d=1`, plate thickness `2a`), `"cylinder"`
     (`d=2`, radius `a`), or `"sphere"` (`d=3`, radius `a`) along an arbitrary thermal/atmosphere
     schedule `(times_s, temperatures_K, equilibrium_surface_concentrations)` using conservative
-    finite-volume Crank-Nicolson time stepping (with 4 Rannacher backward-Euler startup steps).
+    finite-volume TR-BDF2 time stepping (L-stable 2nd-order trapezoidal + BDF2).
     """
     a_um = _check_positive_finite(half_dimension_um, "half_dimension_um")
     a_cm = a_um * 1.0e-4

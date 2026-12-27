@@ -2174,22 +2174,48 @@ class Spin1HaldaneChain:
             "spt_entanglement_spectrum_sz1": spt_spec_sz1,
             "spt_entanglement_doublet_splitting": spt_doublet_split,
             "aklt_exact_energy_abs_error": aklt_e_diff,
+            "magnetic_moment_total_muB": float(sum(float(x) for x in obs.get("local_sz", ()))),
             **obs,
         }
         if edge_sz_profile is not None:
             res["edge_polarized_sz_profile"] = edge_sz_profile
             res["edge_spin_left_polarized"] = edge_spin_l_sz1
             res["edge_spin_right_polarized"] = edge_spin_r_sz1
+        res["phase_diagnosis"] = self._classify_spin1_regime(res)
         self.compare_with_other_sectors(res, seed=seed)
         res["phase_diagnosis"] = self._classify_spin1_regime(res)
         res["elapsed_s"] = time.perf_counter() - t0
         return res
 
+    def _fast_sector_ground_energy(self, m: int, *, seed: int = 42) -> float:
+        """Fast exact ground energy in canonical S^z = m sector (uses C++ Spin1HaldaneCpp when available)."""
+        if not self.vacancy_sites and abs(self.hy) < 1e-14:
+            try:
+                import equipoise_cpp as _s1_cpp  # type: ignore
+
+                if hasattr(_s1_cpp, "Spin1HaldaneCpp"):
+                    eng = _s1_cpp.Spin1HaldaneCpp(
+                        self.n_sites,
+                        self.periodic,
+                        self.J,
+                        self.beta_bq,
+                        self.D,
+                        self.hz,
+                        self.hx,
+                        int(m),
+                    )
+                    return float(eng.exact_sector_ed(compute_gap=False, seed=int(seed))["energy"])
+            except Exception:
+                pass
+        sol_m = self._solve_bipartite_sector_lanczos(int(m), compute_intra_gap=False, seed=int(seed))
+        return float(sol_m["energy"])
+
     def compare_with_other_sectors(self, obs: Dict[str, Any], *, seed: int = 42) -> None:
         """
-        The sector solvers stay in `sz_target`. Compares the reported energy against other
-        `S^z_tot` sectors (all sectors up to `L <= 8`, plus nearby and fully polarized sectors
-        for larger `L`) and flags `obs` in place when a lower sector exists.
+        The sector solvers stay in `sz_target`. Compares the reported energy against all
+        tractable `S^z_tot` sectors (`0 <= |m| <= n_act`, using `E(-m) = E(+m) + 2*hz*m`),
+        flags `obs` in place when a lower sector exists or when sectors could not be verified,
+        and fixes field / large-D excitation gaps.
         """
         if not self.u1_sz_conserved or obs.get("energy") is None or "ground_state_missed" in obs:
             return
@@ -2197,35 +2223,100 @@ class Spin1HaldaneChain:
         if n_act <= 0:
             return
         e0 = float(obs["energy"])
-        tol = 1.0e-6 * max(1.0, abs(e0))
+        is_mps = ("chi_max" in obs) or ("max_bond_dim_used" in obs) or ("sweep_energies" in obs)
+        sz0 = int(self.sz_target or 0)
+
+        # Fix V16-44: in the trivial large-D phase on an open chain, there are no topological
+        # edge states, so the lowest excitation is the S^z = 1 magnon (edge_triplet_splitting),
+        # not the 2-magnon S^z = 2 state.
+        phase_now = obs.get("phase_diagnosis") or self._classify_spin1_regime(obs)
+        if (
+            self.has_open_ends
+            and abs(self.hz) < 1e-14
+            and sz0 == 0
+            and phase_now == "trivial_large_d_or_polarized"
+            and obs.get("edge_triplet_splitting") is not None
+        ):
+            cand_d = [float(obs["edge_triplet_splitting"])]
+            if obs.get("intra_sector_gap") is not None:
+                cand_d.append(float(obs["intra_sector_gap"]))
+            obs["gap"] = float(min(cand_d))
+            obs["haldane_gap"] = obs["gap"]
+
         e_pol = len(self.bonds()) * self.J * (1.0 + self.beta_bq) + n_act * self.D
         levels: Dict[int, float] = {m: e_pol - self.hz * m for m in (-n_act, n_act)}
-        if self.n_sites <= 8:
-            for m in range(1 - n_act, n_act):
-                if m == self.sz_target:
-                    levels[m] = e0
-                else:
-                    sol_m = self._solve_bipartite_sector_lanczos(m, compute_intra_gap=False, seed=seed + 17 * abs(m))
-                    levels[m] = float(sol_m["energy"])
+        unchecked: List[int] = []
+        max_check_dim = 220_000
+
+        for m in range(0, n_act):
+            dim_m = self.trinomial_sector_dim(n_act, m)
+            if not is_mps and m == abs(sz0):
+                e_m = e0 if sz0 >= 0 else (e0 - 2.0 * self.hz * m)
+                levels[m] = e_m
+                if m > 0:
+                    levels[-m] = e_m + 2.0 * self.hz * m
+            elif dim_m <= max_check_dim:
+                e_m = self._fast_sector_ground_energy(m, seed=seed + 17 * m)
+                levels[m] = e_m
+                if m > 0:
+                    levels[-m] = e_m + 2.0 * self.hz * m
+            else:
+                unchecked.append(m)
+                if m > 0:
+                    unchecked.append(-m)
+
+        # Reference energy for the target sector: when MPS is used and sz0 was solved exactly,
+        # compare other exact sector energies against the exact energy of sz0 (V16-48) so MPS
+        # truncation error near a level crossing does not trigger a false positive.
+        if is_mps and sz0 in levels:
+            e_ref_target = levels[sz0]
+            tol = 1.0e-6 * max(1.0, abs(e_ref_target))
         else:
-            sz0 = int(self.sz_target or 0)
-            for m in {sz0 - 1, sz0 + 1, 0, 1, -1}:
-                if 1 - n_act <= m <= n_act - 1:
-                    if m == self.sz_target:
-                        levels[m] = e0
-                    elif self.trinomial_sector_dim(self.n_sites, abs(m)) <= 220_000:
-                        sol_m = self._solve_bipartite_sector_lanczos(m, compute_intra_gap=False, seed=seed + 17 * abs(m))
-                        levels[m] = float(sol_m["energy"])
+            e_ref_target = e0
+            var_v = float(obs.get("energy_variance") or 0.0)
+            tol = max(1.0e-6 * max(1.0, abs(e0)), (2.0 * math.sqrt(max(0.0, var_v))) if is_mps else 0.0)
+
         best = min(levels, key=lambda m: levels[m])
-        if levels[best] < e0 - tol:
+        if levels[best] < e_ref_target - tol:
             obs["ground_state_missed"] = True
-            obs["lowest_sz_sector"] = int(best)
-            obs["ground_state_warning"] = (
-                f"The energy {e0:.6f} belongs to the sector S^z = {self.sz_target}, but the sector S^z = {best} "
-                f"has the lower energy {levels[best]:.6f}: set sz_target={best} to get the ground state. No gap is given."
-            )
+            if not unchecked:
+                obs["lowest_sz_sector"] = int(best)
+                obs["ground_state_warning"] = (
+                    f"The energy {e0:.6f} belongs to the sector S^z = {sz0}, but the sector S^z = {best} "
+                    f"has the lower energy {levels[best]:.6f}: set sz_target={best} to get the ground state. No gap is given."
+                )
+            else:
+                obs["lowest_sz_sector"] = None
+                obs["unchecked_sz_sectors"] = sorted(unchecked)
+                obs["ground_state_warning"] = (
+                    f"The energy {e0:.6f} belongs to the sector S^z = {sz0}, and a lower energy {levels[best]:.6f} "
+                    f"was found in sector S^z = {best} (other sectors {sorted(unchecked)} were not checked). No gap is given."
+                )
             obs["gap"] = None
             obs["haldane_gap"] = None
+            return
+
+        obs["ground_state_missed"] = False
+        if unchecked and abs(self.hz) > 1e-12:
+            obs["unchecked_sz_sectors"] = sorted(unchecked)
+            obs["ground_state_warning"] = (
+                f"Sectors S^z in {sorted(unchecked)} exceeded the exact-check dimension limit ({max_check_dim:,d}) "
+                f"and were not verified; in hz={self.hz:.4f}, the global ground state may lie in an unchecked S^z sector."
+            )
+
+        # Fix V16-42: in a magnetic field, the true excitation gap above the ground state in sz0
+        # includes inter-sector excitations to sz0 +/- 1 (not only intra_sector_gap).
+        if abs(self.hz) > 1e-14 and obs.get("gap") is not None:
+            neigh = [m for m in (sz0 - 1, sz0 + 1) if -n_act <= m <= n_act]
+            if all(m in levels for m in neigh):
+                cand_g = [levels[m] - e_ref_target for m in neigh]
+                if obs.get("intra_sector_gap") is not None:
+                    cand_g.append(float(obs["intra_sector_gap"]))
+                obs["gap"] = float(max(0.0, min(cand_g)))
+                obs["haldane_gap"] = obs["gap"]
+            else:
+                obs["gap"] = None
+                obs["haldane_gap"] = None
 
     def exact_aklt_observables(self) -> Dict[str, Any]:
         """Evaluates exact observables on the analytical `chi = 2` (`OBC`) / `chi = 4` (`PBC`) AKLT MPS."""
@@ -2533,12 +2624,14 @@ def run_spin1_mps(
         "bond_entropies": dmrg0["bond_entropies"],
         "max_bond_dim_used": int(dmrg0["max_bond_dim_used"]),
         "chi_max": int(dmrg0["chi_max"]),
+        "magnetic_moment_total_muB": float(sum(float(x) for x in obs0.get("local_sz", ()))),
         **obs0,
     }
     if edge_sz_profile is not None:
         res["edge_polarized_sz_profile"] = edge_sz_profile
         res["edge_spin_left_polarized"] = edge_spin_l_sz1
         res["edge_spin_right_polarized"] = edge_spin_r_sz1
+    res["phase_diagnosis"] = model._classify_spin1_regime(res)
     model.compare_with_other_sectors(res, seed=seed)
     res["phase_diagnosis"] = model._classify_spin1_regime(res)
     res["elapsed_s"] = time.perf_counter() - t0

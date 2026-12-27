@@ -457,7 +457,7 @@ public:
 
     JKGammaObservablesCpp exact_lanczos_ed(
         bool compute_gap = true,
-        int max_iter = 220,
+        int max_iter = 400,
         double tol = 1e-12,
         uint64_t seed = 42ULL,
         bool only_half_cut = false

@@ -255,7 +255,7 @@ def build_tab2_spin_fluctuation_nmr() -> Dict[str, Any]:
             kt_dimless = (kb_eV_per_K * tk) / t_eV
             ns = normal_state(wtb, nk=128, kT=kt_dimless, density=0.86)
             eta_nmr = max(0.20 * kt_dimless, 0.008)
-            res = nmr_observables(ns, kern, [nuc_M, nuc_O], energy_unit_eV=t_eV, eta=eta_nmr, check_broadening=False)
+            res = nmr_observables(ns, kern, [nuc_M, nuc_O], energy_unit_eV=t_eV, eta=eta_nmr, check_broadening=True)
             alpha_s_list.append(float(res["alpha_spin"]))
             rm, ro = res["nuclei"][0], res["nuclei"][1]
             m_t1t.append(float(rm["inv_T1T_s_inv_K_inv"]))
@@ -394,7 +394,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
                 exchange_origin="independent_exchange",
             ),
             1.70,
-            NuclearSite("X", 10.0, [(0, (0, 0), 5.0), (1, (0, 0), 5.0)]),
+            NuclearSite("X", 10.0, [(0, (0, 0), 5.0)]),
         ),
         (
             "single_dwave",
@@ -429,6 +429,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             channel=channel,
             pairing_source="fixed_gap",
             fixed_delta_k=d_fine,
+            energy_unit="eV",
         )
         m_orb = int(bdg_f.h_k.shape[-1])
         ev_sc = bdg_f.evals
@@ -444,27 +445,15 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
         return chi_sc / max(chi_n, 1.0e-300)
 
     states_out: Dict[str, Any] = {}
+    nk_nmr = 96
     for key, label, wtb_m, kern_m, dens, nuc in configs:
         cal = calibrate_nambu_coupling_to_instability(
-            wtb_m, kern_m, kT_inst=kT_inst, nk=nk_scf, density=dens, pairing_source="bare"
+            wtb_m, kern_m, kT_inst=kT_inst, nk=nk_scf, density=dens, pairing_source="bare", energy_unit="eV"
         )
         v_scale = float(cal["vertex_scale"])
 
-        # Temperature sweep on nk=32 for converged order parameter + NMR 1/T1
-        scan = scan_superconducting_temperature_evolution(
-            wtb_m,
-            kern_m,
-            kT_values,
-            nuclei=[nuc],
-            nk=nk_scf,
-            density=dens,
-            pairing_source="bare",
-            vertex_scale=v_scale,
-            eta_nmr=0.08,
-        )
-        pts = scan["points"]
-
-        # Re-solve converged gaps at each T and compute fine-mesh Yosida Knight ratio
+        # Solve converged order parameter on nk=32 across T, then evaluate fine-mesh Yosida Knight ratio (256x256)
+        # and coherence-factor NMR 1/T1 (96x96) so Hebel-Slichter physics is converged in k-space.
         gaps_over_kt = []
         yosida_fine = []
         inv_t1_vals = []
@@ -483,19 +472,35 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
                 pairing_source="bare",
                 vertex_scale=v_scale,
                 initial_delta=(prev_b if (prev_b is not None and prev_b.superconducting and prev_b.converged) else None),
+                energy_unit="eV",
             )
             if b_i.superconducting and b_i.converged:
                 prev_b = b_i
             bdg_by_r[r_val] = b_i
 
-        for r_val, pt in zip(t_ratios, pts):
+        for r_val in t_ratios:
+            kt_i = kT_inst * r_val
             b_i = bdg_by_r[r_val]
             gaps_over_kt.append(float(b_i.max_gap) / kT_inst)
             if b_i.superconducting:
-                yosida_fine.append(_yosida_ratio_fine(wtb_m, b_i.delta_k, kT_inst * r_val, dens))
+                yosida_fine.append(_yosida_ratio_fine(wtb_m, b_i.delta_k, kt_i, dens))
             else:
                 yosida_fine.append(1.0)
-            nmr_0 = pt["nmr"][0]
+            d_nmr = _resize_delta_fourier(b_i.delta_k, (nk_nmr, nk_nmr))
+            b_nmr = run_nambu_bdg(
+                wtb_m,
+                None,
+                kT=kt_i,
+                nk=nk_nmr,
+                density=dens,
+                pairing_source="fixed_gap",
+                fixed_delta_k=d_nmr,
+                energy_unit="eV",
+            )
+            nmr_res = superconducting_nmr_observables(
+                b_nmr, [nuc], energy_unit_eV=1.0, eta=0.04, check_broadening=False
+            )
+            nmr_0 = nmr_res["nuclei"][0]
             inv_t1_vals.append(float(nmr_0["inv_T1_s_inv"]))
             inv_t1t_vals.append(float(nmr_0["inv_T1T_s_inv_K_inv"]))
             inv_t1_ratio_same.append(float(nmr_0["inv_T1_ratio_vs_normal_same_T"]))
@@ -506,6 +511,13 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
         t1t_ref = max(inv_t1t_vals[i_ref], 1.0e-300)
         inv_t1_norm = [v / t1_ref for v in inv_t1_vals]
         inv_t1t_norm = [v / t1t_ref for v in inv_t1t_vals]
+        sc_ratios = [
+            inv_t1_ratio_same[i]
+            for i, r_val in enumerate(t_ratios)
+            if r_val < 1.0 and bdg_by_r[r_val].superconducting
+        ]
+        hs_peak_ratio = max(sc_ratios) if sc_ratios else 1.0
+        has_hs_peak = bool(hs_peak_ratio > 1.08)
 
         # Low-T spectroscopy at T / T_inst = 0.18 (kT = 0.036) on fine 256x256 mesh
         kT_low = 0.18 * kT_inst
@@ -518,6 +530,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             pairing_source="bare",
             vertex_scale=v_scale,
             initial_delta=bdg_by_r[0.16],
+            energy_unit="eV",
         )
         d0_low = float(bdg_low_32.max_gap)
         d_low_fine = _resize_delta_fourier(bdg_low_32.delta_k, (nk_fine, nk_fine))
@@ -529,6 +542,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             density=dens,
             pairing_source="fixed_gap",
             fixed_delta_k=d_low_fine,
+            energy_unit="eV",
         )
         spec = compute_superconducting_spectroscopy(
             bdg_low_fine,
@@ -551,6 +565,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             density=dens,
             pairing_source="fixed_gap",
             fixed_delta_k=d_ram,
+            energy_unit="eV",
         )
         ram = compute_superconducting_electronic_raman(
             bdg_ram,
@@ -570,6 +585,7 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             pairing_source="bare",
             vertex_scale=v_scale,
             n_grid=10,
+            energy_unit="eV",
         )
         bkt_pts = bkt["points"]
         cls = bdg_low_32.symmetry_classification or {}
@@ -584,8 +600,8 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             "is_s_plus_minus": bool(cls.get("is_s_plus_minus", False)),
             "gap_morphology": str(spec.gap_morphology),
             "zero_bias_dos_ratio": round(float(spec.zero_bias_dos_ratio), 5),
-            "hebel_slichter_peak_ratio": round(float(scan["hebel_slichter_peak_ratio"]), 4),
-            "has_hebel_slichter_peak": bool(scan["has_hebel_slichter_peak"]),
+            "hebel_slichter_peak_ratio": round(float(hs_peak_ratio), 4),
+            "has_hebel_slichter_peak": bool(has_hs_peak),
             "T_over_Tinst": t_ratios,
             "max_gap_over_kBTinst": _round_list(gaps_over_kt, 5),
             "inv_T1_over_T1_Tc": _round_list(inv_t1_norm, 5),
@@ -616,17 +632,23 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
 
 def main() -> None:
     out_path = ROOT / "docs" / "fluctuation_sc_dmft_results.json"
-    existing_tab3 = None
-    if out_path.exists():
-        existing_tab3 = json.loads(out_path.read_text(encoding="utf-8")).get("tab3")
+    prov = eq.software_provenance()
+    tab1 = build_tab1_fluctuation_pairing()
+    tab1["software"] = prov
+    tab2 = build_tab2_spin_fluctuation_nmr()
+    tab2["software"] = prov
+    tab3 = build_tab3_mott_dmft()
+    tab3["software"] = prov
+    tab4 = build_tab4_nambu_sc()
+    tab4["software"] = prov
     payload = {
-        "software": eq.software_provenance(),
-        "tab1": build_tab1_fluctuation_pairing(),
-        "tab2": build_tab2_spin_fluctuation_nmr(),
-        "tab3": existing_tab3 if existing_tab3 is not None else build_tab3_mott_dmft(),
-        "tab4_nambu_sc": build_tab4_nambu_sc(),
+        "software": prov,
+        "tab1": tab1,
+        "tab2": tab2,
+        "tab3": tab3,
+        "tab4_nambu_sc": tab4,
     }
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 

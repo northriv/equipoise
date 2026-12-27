@@ -41,6 +41,7 @@ import ast
 from dataclasses import dataclass, field
 import math
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -311,6 +312,31 @@ class RateEquationEngine:
                 f"Unknown detailed_balance_convention {conv_raw!r}; expected 'strict_manifold' or 'ji_single_level'."
             )
 
+        _KNOWN_TOP_KEYS = {
+            "unit",
+            "energy_unit",
+            "detailed_balance_convention",
+            "levels",
+            "pump",
+            "transfers",
+            "observables",
+            "normalize_at_K",
+            "parameters",
+            "params",
+            "sources",
+            "nonlinear_terms",
+            "ground_capacity",
+            "name",
+            "description",
+            "notes",
+        }
+        unk_top = sorted(set(self.spec.keys()) - _KNOWN_TOP_KEYS)
+        if unk_top:
+            raise ValueError(
+                f"Unknown top-level key(s) in RateEquationEngine spec: {unk_top}. "
+                f"Allowed keys: {sorted(_KNOWN_TOP_KEYS)}."
+            )
+
         raw_levels = self.spec.get("levels")
         if not isinstance(raw_levels, Mapping) or len(raw_levels) == 0:
             raise ValueError("RateEquationEngine spec['levels'] must be a non-empty mapping.")
@@ -320,6 +346,24 @@ class RateEquationEngine:
         self.levels_cfg: Dict[str, Dict[str, Any]] = {
             str(k): dict(v) for k, v in raw_levels.items()
         }
+        _KNOWN_LEVEL_KEYS = {
+            "E",
+            "degeneracy",
+            "A_rad",
+            "A_nonrad",
+            "emits",
+            "manifold",
+            "ground_partition_function",
+            "label",
+            "notes",
+        }
+        for lv_nm, lv_cfg in self.levels_cfg.items():
+            unk_lv = sorted(set(lv_cfg.keys()) - _KNOWN_LEVEL_KEYS)
+            if unk_lv:
+                raise ValueError(
+                    f"Unknown key(s) in RateEquationEngine level {lv_nm!r}: {unk_lv}. "
+                    f"Allowed keys: {sorted(_KNOWN_LEVEL_KEYS)}."
+                )
         self.pump_cfg: Dict[str, Any] = dict(self.spec.get("pump", {}) or {})
         self.transfers_cfg: List[Dict[str, Any]] = [
             dict(t) for t in (self.spec.get("transfers", []) or [])
@@ -330,8 +374,11 @@ class RateEquationEngine:
             if self.spec.get("normalize_at_K") is not None
             else None
         )
+        raw_params_cfg = self.spec.get("parameters")
+        if raw_params_cfg is None:
+            raw_params_cfg = self.spec.get("params")
         self.default_params: Dict[str, float] = {
-            str(k): float(v) for k, v in (self.spec.get("parameters", {}) or {}).items()
+            str(k): float(v) for k, v in (raw_params_cfg or {}).items()
         }
 
         self.sources: Dict[str, ParameterProvenance] = {}
@@ -436,6 +483,11 @@ class RateEquationEngine:
                 man_raw = dict(cfg["manifold"])
                 if not man_raw:
                     raise ValueError(f"Level {nm!r} has an empty 'manifold'.")
+                base_offset_k = (
+                    float(_eval_expr(cfg["E"], prm)) * e_scale_to_k
+                    if "E" in cfg and cfg["E"] is not None
+                    else 0.0
+                )
                 sub_names: List[str] = []
                 sub_e_k: List[float] = []
                 sub_deg: List[float] = []
@@ -444,7 +496,7 @@ class RateEquationEngine:
                 for s_nm, s_spec in man_raw.items():
                     sub_names.append(str(s_nm))
                     if isinstance(s_spec, Mapping):
-                        e_val_k = float(_eval_expr(s_spec.get("E", 0.0), prm)) * e_scale_to_k
+                        e_val_k = base_offset_k + float(_eval_expr(s_spec.get("E", 0.0), prm)) * e_scale_to_k
                         d_val = float(_eval_expr(s_spec.get("degeneracy", 1.0), prm))
                         ar_ov = (
                             float(_eval_expr(s_spec["A_rad"], prm))
@@ -453,7 +505,7 @@ class RateEquationEngine:
                         )
                         em_ov = str(s_spec["emits"]) if "emits" in s_spec and s_spec["emits"] is not None else None
                     else:
-                        e_val_k = float(_eval_expr(s_spec, prm)) * e_scale_to_k
+                        e_val_k = base_offset_k + float(_eval_expr(s_spec, prm)) * e_scale_to_k
                         d_val = 1.0
                         ar_ov = None
                         em_ov = None
@@ -471,6 +523,10 @@ class RateEquationEngine:
                 boltz = d_arr * np.exp(-np.minimum(700.0, (e_arr - e_base_k) / float(t_k)))
                 z_int = float(np.sum(boltz))
                 p_sub = boltz / z_int
+                gnd_z_fn = cfg.get("ground_partition_function")
+                if callable(gnd_z_fn):
+                    z_gnd = max(1.0e-30, float(gnd_z_fn(float(t_k), prm)))
+                    z_int = z_int / z_gnd
                 sub_prob_map = {sn: float(pv) for sn, pv in zip(sub_names, p_sub)}
                 sub_e_map = {sn: float(ev) for sn, ev in zip(sub_names, e_arr)}
 
@@ -835,6 +891,15 @@ class RateEquationEngine:
                         {"solver": "RateEquationEngine.solve_steady_state", "eligible": False},
                     )
                 m_scaled = (m_mat / m_scale) if m_scale > 0.0 else m_mat
+                if self.n_nodes >= 2:
+                    sv_m = np.linalg.svd(m_scaled, compute_uv=False)
+                    if float(sv_m[-2]) <= 1.0e-10 * max(1.0, float(sv_m[0])):
+                        msg_nu = (
+                            f"non_unique_steady_state at T={t_k:g} K: closed rate matrix has nullspace "
+                            "dimension >= 2 (disconnected blocks); steady-state populations depend on initial conditions."
+                        )
+                        rm["warnings"].append(msg_nu)
+                        warnings.warn(msg_nu, UserWarning, stacklevel=2)
                 aug_a = np.vstack([m_scaled, np.ones((1, self.n_nodes), dtype=np.float64)])
                 aug_b = np.zeros(self.n_nodes + 1, dtype=np.float64)
                 aug_b[-1] = 1.0
@@ -1061,6 +1126,13 @@ class RateEquationEngine:
         t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         prm = self._resolve_params(params)
         main_ev = self._evaluate_raw_and_normalized(t_arr, prm)
+        if self.nonlinear_terms_cfg:
+            msg_nl = (
+                "RateEquationEngine.solve_steady_state solves the linear rate equations and ignores "
+                "spec['nonlinear_terms']; call solve_nonlinear_steady_state() to include nonlinear loss/upconversion."
+            )
+            main_ev["warnings"].append(msg_nl)
+            warnings.warn(msg_nl, UserWarning, stacklevel=2)
 
         # Convention difference audit between 'strict_manifold' (with Z_S) and 'ji_single_level' (without Z_S)
         convention_audit: Dict[str, Any] | None = None
@@ -1173,6 +1245,12 @@ class RateEquationEngine:
                 p_vec /= p_sum
             n0 = p_vec
         elif isinstance(initial_populations, Mapping):
+            unk_init = sorted(set(str(k) for k in initial_populations.keys()) - set(self.node_names))
+            if unk_init:
+                raise ValueError(
+                    f"Unknown level name(s) in initial_populations: {unk_init}; "
+                    f"valid levels: {list(self.node_names)}."
+                )
             n0 = np.array(
                 [float(initial_populations.get(nm, 0.0)) for nm in self.node_names],
                 dtype=np.float64,
@@ -1594,26 +1672,51 @@ class RateEquationEngine:
                 float(np.max(np.abs(np.diag(m_mat)))) if m_mat.size > 0 else 0.0,
                 float(np.max(np.sum(np.abs(j_init), axis=0))) if j_init.size > 0 else 0.0,
             )
-            n_sub_eff = max(n_sub, min(4096, int(math.ceil(dt_tot * max_rate / 0.25))))
-            h = dt_tot / float(n_sub_eff)
+            # Build a geometrically graded step schedule when stiff (dt_tot * max_rate > 16)
+            # and advance with 2-stage L-stable SDIRK2 (Alexander, gamma = 1 - 1/sqrt(2)) so
+            # both fast transients (1/max_rate) and slow decay are resolved without oscillations.
+            gamma_rk = 1.0 - 1.0 / math.sqrt(2.0)
+            stiff_prod = dt_tot * max_rate
+            if stiff_prod > 16.0:
+                h_cur = min(dt_tot / float(max(n_sub, 16)), 0.05 / max(1.0e-30, max_rate))
+                h_max = dt_tot / float(max(n_sub, 128))
+                step_sizes: List[float] = []
+                t_acc = 0.0
+                while t_acc < dt_tot - 1.0e-15 * dt_tot:
+                    rem = dt_tot - t_acc
+                    if h_cur >= rem:
+                        step_sizes.append(rem)
+                        t_acc = dt_tot
+                    else:
+                        step_sizes.append(h_cur)
+                        t_acc += h_cur
+                        h_cur = min(h_max, h_cur * 1.12)
+            else:
+                n_sub_eff = max(n_sub, min(512, int(math.ceil(stiff_prod / 0.25))))
+                step_sizes = [dt_tot / float(n_sub_eff)] * n_sub_eff
+
             n_s = n_start.copy()
-            for _ in range(n_sub_eff):
-                f_old, j_old, _ = self._eval_nonlinear_rhs_and_jacobian(
-                    n_s, m_mat, p_base, ps, reactions, n_cap
-                )
-                # Predictor via linearly implicit Rosenbrock-Euler step
-                n_next = np.maximum(0.0, n_s + np.linalg.solve(eye_n - 0.5 * h * j_old, h * f_old))
-                # 3 Crank-Nicolson Newton corrector iterations
-                for _cn in range(3):
-                    f_new, j_new, _ = self._eval_nonlinear_rhs_and_jacobian(
-                        n_next, m_mat, p_base, ps, reactions, n_cap
-                    )
-                    g_res = n_next - n_s - 0.5 * h * (f_old + f_new)
-                    if float(np.linalg.norm(g_res)) <= 1.0e-13 * max(1.0, float(np.sum(n_next))):
+            for h in step_sizes:
+                # Stage 1: y1 - n_s - gamma * h * f(y1) = 0
+                f0, j0, _ = self._eval_nonlinear_rhs_and_jacobian(n_s, m_mat, p_base, ps, reactions, n_cap)
+                y1 = np.maximum(0.0, n_s + np.linalg.solve(eye_n - gamma_rk * h * j0, gamma_rk * h * f0))
+                for _it in range(4):
+                    f1, j1, _ = self._eval_nonlinear_rhs_and_jacobian(y1, m_mat, p_base, ps, reactions, n_cap)
+                    g1 = y1 - n_s - gamma_rk * h * f1
+                    if float(np.linalg.norm(g1)) <= 1.0e-13 * max(1.0, float(np.sum(y1))):
                         break
-                    dn = np.linalg.solve(eye_n - 0.5 * h * j_new, -g_res)
-                    n_next = np.maximum(0.0, n_next + dn)
-                n_s = n_next
+                    y1 = np.maximum(0.0, y1 + np.linalg.solve(eye_n - gamma_rk * h * j1, -g1))
+                f1, _, _ = self._eval_nonlinear_rhs_and_jacobian(y1, m_mat, p_base, ps, reactions, n_cap)
+                # Stage 2: y2 - (n_s + (1 - gamma) * h * f1) - gamma * h * f(y2) = 0
+                rhs_base = n_s + (1.0 - gamma_rk) * h * f1
+                y2 = np.maximum(0.0, y1 + np.linalg.solve(eye_n - gamma_rk * h * j0, rhs_base - y1 + gamma_rk * h * f1))
+                for _it in range(4):
+                    f2, j2, _ = self._eval_nonlinear_rhs_and_jacobian(y2, m_mat, p_base, ps, reactions, n_cap)
+                    g2 = y2 - rhs_base - gamma_rk * h * f2
+                    if float(np.linalg.norm(g2)) <= 1.0e-13 * max(1.0, float(np.sum(y2))):
+                        break
+                    y2 = np.maximum(0.0, y2 + np.linalg.solve(eye_n - gamma_rk * h * j2, -g2))
+                n_s = y2
             return n_s
 
         n_traj = np.zeros((t_grid.size, self.n_nodes), dtype=np.float64)
@@ -1752,12 +1855,25 @@ class RateEquationEngine:
                     sig = float(d_cfg.get("sigma", d_cfg.get("std", 0.0)))
                     val = mu if sig <= 0.0 else float(rng.normal(mu, sig))
                 elif kind == "uniform":
-                    lo = float(d_cfg["min"])
-                    hi = float(d_cfg["max"])
-                    val = float(rng.uniform(lo, hi))
+                    if "min" in d_cfg and "max" in d_cfg:
+                        lo = float(d_cfg["min"])
+                        hi = float(d_cfg["max"])
+                    else:
+                        mu = float(d_cfg.get("mean", prm0.get(p_nm, 0.0)))
+                        sd = abs(float(d_cfg.get("sigma", d_cfg.get("std", 0.0))))
+                        hw = math.sqrt(3.0) * sd
+                        lo = float(d_cfg.get("min", mu - hw))
+                        hi = float(d_cfg.get("max", mu + hw))
+                    val = lo if abs(hi - lo) <= 0.0 else float(rng.uniform(lo, hi))
                 elif kind == "lognormal":
                     mu = float(d_cfg.get("mean", prm0.get(p_nm, 1.0)))
-                    sig_log = float(d_cfg.get("sigma_log", d_cfg.get("sigma", 0.0)))
+                    if "sigma_log" in d_cfg:
+                        sig_log = float(d_cfg["sigma_log"])
+                    elif "std" in d_cfg and mu > 0.0:
+                        sd = abs(float(d_cfg["std"]))
+                        sig_log = math.sqrt(math.log(1.0 + (sd / mu) ** 2))
+                    else:
+                        sig_log = float(d_cfg.get("sigma", 0.0))
                     val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(-0.5 * sig_log * sig_log, sig_log)))
                 else:
                     raise ValueError(f"Unsupported parameter distribution kind {kind!r}.")
@@ -1823,11 +1939,25 @@ def average_callable_over_distributions(
     """
     prm0 = {str(k): float(v) for k, v in base_params.items()}
     dist_items = list(distributions.items())
-    valid_dist_keys = {"kind", "dist", "mean", "sigma", "std", "sigma_log", "min", "max"}
+    valid_keys_by_kind = {
+        "gaussian": {"kind", "dist", "mean", "sigma", "std", "min", "max"},
+        "normal": {"kind", "dist", "mean", "sigma", "std", "min", "max"},
+        "uniform": {"kind", "dist", "mean", "sigma", "std", "min", "max"},
+        "lognormal": {"kind", "dist", "mean", "sigma", "std", "sigma_log", "min", "max"},
+    }
     for p_nm, d_cfg in dist_items:
-        unk_dk = sorted(set(d_cfg.keys()) - valid_dist_keys)
+        if str(p_nm) not in prm0:
+            raise ValueError(
+                f"Unknown parameter {p_nm!r} in distributions; not present in base_params ({sorted(prm0.keys())})."
+            )
+        kind_chk = str(d_cfg.get("kind", d_cfg.get("dist", "gaussian"))).strip().lower()
+        if kind_chk not in valid_keys_by_kind:
+            raise ValueError(f"Unsupported parameter distribution kind {kind_chk!r}.")
+        unk_dk = sorted(set(d_cfg.keys()) - valid_keys_by_kind[kind_chk])
         if unk_dk:
-            raise ValueError(f"Unknown key(s) in distribution spec for {p_nm!r}: {unk_dk}.")
+            raise ValueError(
+                f"Unknown or unsupported key(s) {unk_dk} for {kind_chk!r} distribution on parameter {p_nm!r}."
+            )
 
     # Check if all distributions have zero width (exact deterministic limit)
     def _is_zero_width(p_nm: str, cfg: Mapping[str, Any]) -> Tuple[bool, float]:
@@ -1837,12 +1967,25 @@ def average_callable_over_distributions(
             sig = abs(float(cfg.get("sigma", cfg.get("std", 0.0))))
             return sig <= 1.0e-15, mu
         if kind == "uniform":
-            lo = float(cfg.get("min", prm0.get(p_nm, 0.0)))
-            hi = float(cfg.get("max", lo))
+            if "min" in cfg and "max" in cfg:
+                lo = float(cfg["min"])
+                hi = float(cfg["max"])
+            else:
+                mu = float(cfg.get("mean", prm0.get(p_nm, 0.0)))
+                sd = abs(float(cfg.get("sigma", cfg.get("std", 0.0))))
+                hw = math.sqrt(3.0) * sd
+                lo = float(cfg.get("min", mu - hw))
+                hi = float(cfg.get("max", mu + hw))
             return abs(hi - lo) <= 1.0e-15, 0.5 * (lo + hi)
         if kind == "lognormal":
             mu = float(cfg.get("mean", prm0.get(p_nm, 1.0)))
-            sig = abs(float(cfg.get("sigma_log", cfg.get("sigma", 0.0))))
+            if "sigma_log" in cfg:
+                sig = abs(float(cfg["sigma_log"]))
+            elif "std" in cfg and mu > 0.0:
+                sd = abs(float(cfg["std"]))
+                sig = math.sqrt(math.log(1.0 + (sd / mu) ** 2))
+            else:
+                sig = abs(float(cfg.get("sigma", 0.0)))
             return sig <= 1.0e-15, mu
         raise ValueError(f"Unsupported parameter distribution kind {kind!r}.")
 
@@ -1944,12 +2087,25 @@ def average_callable_over_distributions(
                 sig = float(d_cfg.get("sigma", d_cfg.get("std", 0.0)))
                 val = mu if sig <= 0.0 else float(rng.normal(mu, sig))
             elif kind == "uniform":
-                lo = float(d_cfg["min"])
-                hi = float(d_cfg["max"])
+                if "min" in d_cfg and "max" in d_cfg:
+                    lo = float(d_cfg["min"])
+                    hi = float(d_cfg["max"])
+                else:
+                    mu = float(d_cfg.get("mean", prm0.get(p_nm, 0.0)))
+                    sd = abs(float(d_cfg.get("sigma", d_cfg.get("std", 0.0))))
+                    hw = math.sqrt(3.0) * sd
+                    lo = float(d_cfg.get("min", mu - hw))
+                    hi = float(d_cfg.get("max", mu + hw))
                 val = lo if abs(hi - lo) <= 0.0 else float(rng.uniform(lo, hi))
             elif kind == "lognormal":
                 mu = float(d_cfg.get("mean", prm0.get(p_nm, 1.0)))
-                sig_log = float(d_cfg.get("sigma_log", d_cfg.get("sigma", 0.0)))
+                if "sigma_log" in d_cfg:
+                    sig_log = float(d_cfg["sigma_log"])
+                elif "std" in d_cfg and mu > 0.0:
+                    sd = abs(float(d_cfg["std"]))
+                    sig_log = math.sqrt(math.log(1.0 + (sd / mu) ** 2))
+                else:
+                    sig_log = float(d_cfg.get("sigma", 0.0))
                 val = mu if sig_log <= 0.0 else float(mu * np.exp(rng.normal(-0.5 * sig_log * sig_log, sig_log)))
             else:
                 raise ValueError(f"Unsupported parameter distribution kind {kind!r}.")
@@ -2044,6 +2200,10 @@ def build_jamison_imbusch_ruby_spec(
     detailed_balance_convention: str = "strict_manifold",
     f7_excited_models: Mapping[str, Any] | None = None,
     zpl_window_cm_inv: float | None = None,
+    A_rad_R_per_s: float = 300.0,
+    A_rad_N1_per_s: float = 770.0,
+    A_rad_N2_per_s: float = 900.0,
+    A_rad_cluster_per_s: float = 2.0e4,
 ) -> Dict[str, Any]:
     """
     Constructs the declarative `RateEquationEngine` specification for the Jamison-Imbusch 4-level
@@ -2053,24 +2213,25 @@ def build_jamison_imbusch_ruby_spec(
 
     When `f7_excited_models` is provided (e.g. `{"N1": "3nn", "N2": "4nn"}` or keyed by
     `"pair2nn"` / `"pair4nn"`), the corresponding pair level is expanded into its internal
-    excited-pair thermal manifold via `RubyPairModel.to_rate_engine_excited_manifold(...)`;
-    setting `zpl_window_cm_inv` additionally separates narrow ZPL emission (`"N1"` / `"N2"`)
-    from thermally populated upper pair sublevels (`"N1_hot"` / `"N2_hot"`).
+    excited-pair thermal manifold via `RubyPairModel.to_rate_engine_excited_manifold(...)`
+    with zero-T-normalized excited and ground partition functions (`Z_exc(T)/g0_exc` divided by
+    `Z_gnd(T)/g0_gnd`); setting `zpl_window_cm_inv` additionally separates narrow ZPL emission
+    (`"N1"` / `"N2"`) from thermally populated upper pair sublevels (`"N1_hot"` / `"N2_hot"`).
     """
     ch_w2 = {"Ebar": 1.0, "2Abar": "1+a2"} if include_2Abar_channel else {"Ebar": 1.0, "2Abar": 1.0}
     ch_w3 = {"Ebar": 1.0, "2Abar": "1+a3"} if include_2Abar_channel else {"Ebar": 1.0, "2Abar": 1.0}
     levels: Dict[str, Any] = {
-        "S": {"manifold": {"Ebar": 0.0, "2Abar": 42.0}, "A_rad": 300.0, "emits": "R"},
-        "pair2nn": {"E": "-D2", "A_rad": 770.0, "emits": "N1"},
-        "pair4nn": {"E": "-D3", "A_rad": 900.0, "emits": "N2"},
-        "cluster": {"E": "-D4", "A_rad": 2.0e4},
+        "S": {"manifold": {"Ebar": 0.0, "2Abar": 42.0}, "A_rad": float(A_rad_R_per_s), "emits": "R"},
+        "pair2nn": {"E": "-D2", "A_rad": float(A_rad_N1_per_s), "emits": "N1"},
+        "pair4nn": {"E": "-D3", "A_rad": float(A_rad_N2_per_s), "emits": "N2"},
+        "cluster": {"E": "-D4", "A_rad": float(A_rad_cluster_per_s)},
     }
     if f7_excited_models:
         from .ruby_pair import RubyPairModel
 
         key_cfg = {
-            "pair2nn": (("-D2", 770.0, "N1"), ("N1", "pair2nn", "3nn")),
-            "pair4nn": (("-D3", 900.0, "N2"), ("N2", "pair4nn", "4nn")),
+            "pair2nn": (("-D2", float(A_rad_N1_per_s), "N1"), ("N1", "pair2nn", "3nn")),
+            "pair4nn": (("-D3", float(A_rad_N2_per_s), "N2"), ("N2", "pair4nn", "4nn")),
         }
         win = float(zpl_window_cm_inv) if zpl_window_cm_inv is not None else 2.0
         for node_nm, ((base_e, a_rad, em_ch), aliases) in key_cfg.items():
@@ -2081,15 +2242,31 @@ def build_jamison_imbusch_ruby_spec(
                     break
             if m_src is not None:
                 p_mod = m_src if isinstance(m_src, RubyPairModel) else RubyPairModel(m_src)
+                man_raw = p_mod.to_rate_engine_excited_manifold(
+                    base_energy_expr=base_e,
+                    A_rad_per_s=a_rad,
+                    zpl_channel=em_ch,
+                    hot_channel=(f"{em_ch}_hot" if zpl_window_cm_inv is not None else None),
+                    zpl_window_cm_inv=win,
+                    energy_unit="K",
+                )
+                # Normalize excited manifold degeneracies by lowest-sublevel degeneracy g0_exc so Z_exc(0+) = 1
+                g0_exc = max(1.0, float(man_raw["exc_0"]["degeneracy"])) if "exc_0" in man_raw else 1.0
+                for sub_d in man_raw.values():
+                    sub_d["degeneracy"] = float(sub_d["degeneracy"]) / g0_exc
+
+                def _make_gnd_z_norm(mod_ref: Any) -> Callable[[float, Mapping[str, float]], float]:
+                    gnd_ev = mod_ref.solve()["ground_evals_cm_inv"]
+                    g0_gnd = max(1.0, float(np.sum((gnd_ev - float(gnd_ev[0])) <= 1.0e-3)))
+
+                    def _zg(t_k: float, _prm: Mapping[str, float]) -> float:
+                        return float(mod_ref.thermal_populations(float(t_k), side="ground")["partition_function"]) / g0_gnd
+
+                    return _zg
+
                 levels[node_nm] = {
-                    "manifold": p_mod.to_rate_engine_excited_manifold(
-                        base_energy_expr=base_e,
-                        A_rad_per_s=a_rad,
-                        zpl_channel=em_ch,
-                        hot_channel=(f"{em_ch}_hot" if zpl_window_cm_inv is not None else None),
-                        zpl_window_cm_inv=win,
-                        energy_unit="K",
-                    )
+                    "manifold": man_raw,
+                    "ground_partition_function": _make_gnd_z_norm(p_mod),
                 }
     return {
         "unit": "K",
@@ -2883,8 +3060,10 @@ class OpticalCycleModel:
         d_ten = g_man.zfs.D_tensor_MHz
         r_pas = g_man.zfs.R_pas_so3
         bn = float(np.linalg.norm(b_ext_T))
-        if bn <= 1.0e-9:
-            if abs(g_man.zfs.D_MHz) > 1.0e-6 or abs(g_man.zfs.E_MHz) > 1.0e-6:
+        zeeman_mhz = MUB_MHZ_PER_T * float(np.linalg.norm(b_ext_T @ g_man.g_matrix))
+        zfs_scale_mhz = max(abs(g_man.zfs.D_MHz), abs(g_man.zfs.E_MHz))
+        if bn <= 1.0e-9 or (zfs_scale_mhz > 1.0e-6 and zeeman_mhz < 0.05 * zfs_scale_mhz):
+            if zfs_scale_mhz > 1.0e-6:
                 return [r_pas[:, 0].copy(), r_pas[:, 1].copy()]
             return [r_pas[:, 0].copy(), r_pas[:, 1].copy(), r_pas[:, 2].copy()]
 
@@ -3013,18 +3192,44 @@ class OpticalCycleModel:
             if "rates_by_ms" in tr and tr["rates_by_ms"] is not None:
                 # Spin-selective ISC (e.g. ^3E [S=1] -> singlet [S=0] or singlet [S=0] -> ^3A_2 [S=1] or S_u == S_v)
                 rmap_raw = dict(tr["rates_by_ms"])
-                pump_scale = (
-                    max(0.0, float(laser_rate_per_us)) * float(tr.get("rate_multiplier", 1.0))
-                    if kind in ("optical_pump", "pump", "laser")
-                    else 1.0
+                law_ms = str(tr.get("law", "constant")).strip().lower()
+                delta_k_ms = float(
+                    tr["delta_K"]
+                    if "delta_K" in tr and tr["delta_K"] is not None
+                    else (u_man.energy_offset_K - v_man.energy_offset_K)
                 )
+                if law_ms == "constant":
+                    law_scale_ms = 1.0
+                elif law_ms == "arrhenius":
+                    ea_k_ms = float(tr.get("Ea_K", max(0.0, -delta_k_ms)))
+                    x_ms = ea_k_ms / max(1.0e-4, t_k)
+                    law_scale_ms = 0.0 if x_ms > 700.0 else math.exp(-x_ms)
+                elif law_ms in ("one_phonon", "phonon_1"):
+                    if abs(delta_k_ms) <= 1.0e-12:
+                        raise ValueError(f"one_phonon transition ({u_nm} -> {v_nm}) requires delta_K != 0.")
+                    x_ms = abs(delta_k_ms) / max(1.0e-4, t_k)
+                    law_scale_ms = (
+                        (1.0 if x_ms > 700.0 else (1.0 / (-math.expm1(-x_ms))))
+                        if delta_k_ms > 0.0
+                        else (0.0 if x_ms > 700.0 else (1.0 / math.expm1(x_ms)))
+                    )
+                else:
+                    raise ValueError(f"Unsupported transition rate law {law_ms!r} in OpticalCycleModel.")
+                mult_ms = float(tr.get("rate_multiplier", 1.0))
+                pump_scale = max(0.0, float(laser_rate_per_us)) if kind in ("optical_pump", "pump", "laser") else 1.0
+                total_scale_ms = self._rate_scale_to_per_us * pump_scale * mult_ms * law_scale_ms
                 rmap: Dict[float, float] = {
-                    round(2.0 * float(k)) / 2.0: float(v) * self._rate_scale_to_per_us * pump_scale
+                    round(2.0 * float(k)) / 2.0: float(v) * total_scale_ms
                     for k, v in rmap_raw.items()
                 }
                 for r_val in rmap.values():
                     if r_val < -1.0e-15:
                         raise ValueError(f"Negative rate in rates_by_ms on ({u_nm} -> {v_nm}).")
+                rev_ms_cfg = tr.get("reverse")
+                rev_boltz_ms = 0.0
+                if rev_ms_cfg:
+                    x_db_ms = delta_k_ms / max(1.0e-4, t_k)
+                    rev_boltz_ms = 0.0 if x_db_ms > 700.0 else math.exp(-max(-700.0, x_db_ms))
                 if v_man.dim_spin == 1:
                     ket_v = vecs_v[:, 0]
                     for idx_a, m_val in enumerate(ms_u):
@@ -3033,6 +3238,10 @@ class OpticalCycleModel:
                             ell = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
                             ell[v0:v1, u0:u1] = math.sqrt(gam) * np.outer(ket_v, vecs_u[:, idx_a].conj())
                             _append_jump(ell, iu, iv, is_rad, emits_lbl)
+                            if rev_boltz_ms > 0.0:
+                                ell_r = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                                ell_r[u0:u1, v0:v1] = math.sqrt(gam * rev_boltz_ms) * np.outer(vecs_u[:, idx_a], ket_v.conj())
+                                _append_jump(ell_r, iv, iu, False, None)
                 elif u_man.dim_spin == 1:
                     bra_u = vecs_u[:, 0].conj()
                     for idx_b, m_val in enumerate(ms_v):
@@ -3041,6 +3250,10 @@ class OpticalCycleModel:
                             ell = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
                             ell[v0:v1, u0:u1] = math.sqrt(gam) * np.outer(vecs_v[:, idx_b], bra_u)
                             _append_jump(ell, iu, iv, is_rad, emits_lbl)
+                            if rev_boltz_ms > 0.0:
+                                ell_r = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                                ell_r[u0:u1, v0:v1] = math.sqrt(gam * rev_boltz_ms) * np.outer(vecs_u[:, 0], vecs_v[:, idx_b].conj())
+                                _append_jump(ell_r, iv, iu, False, None)
                 elif u_man.dim_spin == v_man.dim_spin:
                     for idx_a, m_val in enumerate(ms_u):
                         gam = max(0.0, rmap.get(m_val, 0.0))
@@ -3048,6 +3261,10 @@ class OpticalCycleModel:
                             ell = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
                             ell[v0:v1, u0:u1] = math.sqrt(gam) * np.outer(vecs_v[:, idx_a], vecs_u[:, idx_a].conj())
                             _append_jump(ell, iu, iv, is_rad, emits_lbl)
+                            if rev_boltz_ms > 0.0:
+                                ell_r = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                                ell_r[u0:u1, v0:v1] = math.sqrt(gam * rev_boltz_ms) * np.outer(vecs_u[:, idx_a], vecs_v[:, idx_a].conj())
+                                _append_jump(ell_r, iv, iu, False, None)
                 else:
                     raise ValueError(
                         f"rates_by_ms on ({u_nm} [S={u_man.spin}] -> {v_nm} [S={v_man.spin}]) requires a singlet endpoint or equal spins; use channel_rates for custom (m_from, m_to) pairs."
@@ -3058,14 +3275,40 @@ class OpticalCycleModel:
                 # Explicit (m_from, m_to): rate mapping for arbitrary spin pairs (e.g. Ruby 2E S=1/2 -> 4A2 S=3/2)
                 idx_u_map = {m: i for i, m in enumerate(ms_u)}
                 idx_v_map = {m: i for i, m in enumerate(ms_v)}
-                pump_scale_ch = (
-                    max(0.0, float(laser_rate_per_us)) * float(tr.get("rate_multiplier", 1.0))
-                    if kind in ("optical_pump", "pump", "laser")
-                    else 1.0
+                law_ch = str(tr.get("law", "constant")).strip().lower()
+                delta_k_ch = float(
+                    tr["delta_K"]
+                    if "delta_K" in tr and tr["delta_K"] is not None
+                    else (u_man.energy_offset_K - v_man.energy_offset_K)
                 )
+                if law_ch == "constant":
+                    law_scale_ch = 1.0
+                elif law_ch == "arrhenius":
+                    ea_k_ch = float(tr.get("Ea_K", max(0.0, -delta_k_ch)))
+                    x_ch = ea_k_ch / max(1.0e-4, t_k)
+                    law_scale_ch = 0.0 if x_ch > 700.0 else math.exp(-x_ch)
+                elif law_ch in ("one_phonon", "phonon_1"):
+                    if abs(delta_k_ch) <= 1.0e-12:
+                        raise ValueError(f"one_phonon transition ({u_nm} -> {v_nm}) requires delta_K != 0.")
+                    x_ch = abs(delta_k_ch) / max(1.0e-4, t_k)
+                    law_scale_ch = (
+                        (1.0 if x_ch > 700.0 else (1.0 / (-math.expm1(-x_ch))))
+                        if delta_k_ch > 0.0
+                        else (0.0 if x_ch > 700.0 else (1.0 / math.expm1(x_ch)))
+                    )
+                else:
+                    raise ValueError(f"Unsupported transition rate law {law_ch!r} in OpticalCycleModel.")
+                mult_ch = float(tr.get("rate_multiplier", 1.0))
+                pump_scale_ch = max(0.0, float(laser_rate_per_us)) if kind in ("optical_pump", "pump", "laser") else 1.0
+                total_scale_ch = self._rate_scale_to_per_us * pump_scale_ch * mult_ch * law_scale_ch
+                rev_ch_cfg = tr.get("reverse")
+                rev_boltz_ch = 0.0
+                if rev_ch_cfg:
+                    x_db_ch = delta_k_ch / max(1.0e-4, t_k)
+                    rev_boltz_ch = 0.0 if x_db_ch > 700.0 else math.exp(-max(-700.0, x_db_ch))
                 for pair_k, r_raw in dict(tr["channel_rates"]).items():
                     mf, mt = (round(2.0 * float(pair_k[0])) / 2.0, round(2.0 * float(pair_k[1])) / 2.0)
-                    gam = float(r_raw) * self._rate_scale_to_per_us * pump_scale_ch
+                    gam = float(r_raw) * total_scale_ch
                     if gam < -1.0e-15:
                         raise ValueError(f"Negative rate {gam} in channel_rates on ({u_nm} -> {v_nm}).")
                     if gam > 0.0:
@@ -3074,6 +3317,12 @@ class OpticalCycleModel:
                             vecs_v[:, idx_v_map[mt]], vecs_u[:, idx_u_map[mf]].conj()
                         )
                         _append_jump(ell, iu, iv, is_rad, emits_lbl)
+                        if rev_boltz_ch > 0.0:
+                            ell_r = np.zeros((self.dim_elec, self.dim_elec), dtype=np.complex128)
+                            ell_r[u0:u1, v0:v1] = math.sqrt(gam * rev_boltz_ch) * np.outer(
+                                vecs_u[:, idx_u_map[mf]], vecs_v[:, idx_v_map[mt]].conj()
+                            )
+                            _append_jump(ell_r, iv, iu, False, None)
                 continue
 
             gam_fwd = self._evaluate_transition_rate_per_us(tr, laser_rate_per_us, t_k)
@@ -3683,7 +3932,38 @@ class OpticalCycleModel:
         )
 
         d_h = int(asm["dim_hilbert"])
-        rho_vec = _solve_liouvillian_steady_state(asm["liouvillian"], asm["trace_bra"])
+        cw_warnings: List[str] = []
+        cw_approx: List[str] = ["markovian_gksl_lindblad"]
+        if adiabatic_elimination:
+            cw_approx.append("electronic_schur_adiabatic_elimination")
+            has_exc_hf = bool(self.nuclei) and any(
+                float(np.max(np.abs(m.hyperfine_for_nucleus(idx_n, nc)))) > 1.0e-12
+                for m in self.manifolds
+                if m.role != "ground"
+                for idx_n, nc in enumerate(self.nuclei)
+            )
+            if has_exc_hf:
+                msg_hf = (
+                    "adiabatic_elimination=True omits excited-state hyperfine couplings "
+                    "(e.g. ESLAC nuclear polarization); set adiabatic_elimination=False for exact excited-state hyperfine physics."
+                )
+                cw_warnings.append(msg_hf)
+                cw_approx.append("excited_state_hyperfine_omitted")
+                warnings.warn(msg_hf, UserWarning, stacklevel=2)
+
+        l_mat = asm["liouvillian"]
+        if l_mat.shape[0] >= 2 and l_mat.shape[0] <= 400:
+            sv_l = np.linalg.svd(l_mat, compute_uv=False)
+            if float(sv_l[-2]) <= 1.0e-11 * max(1.0, float(sv_l[0])):
+                msg_nu_l = (
+                    "non_unique_steady_state: Liouvillian has nullspace dimension >= 2 "
+                    "(disconnected or spin-conserving blocks with zero spin relaxation); "
+                    "steady-state density matrix depends on initial conditions."
+                )
+                cw_warnings.append(msg_nu_l)
+                warnings.warn(msg_nu_l, UserWarning, stacklevel=2)
+
+        rho_vec = _solve_liouvillian_steady_state(l_mat, asm["trace_bra"])
         rho_raw = rho_vec.reshape(d_h, d_h)
         raw_herm_res = float(np.max(np.abs(rho_raw - rho_raw.conj().T)))
         rho_herm = 0.5 * (rho_raw + rho_raw.conj().T)
@@ -3743,6 +4023,8 @@ class OpticalCycleModel:
             "min_eigenvalue": min_eig,
             "trace_error": tr_tot_err,
             "hilbert_dim": d_h,
+            "warnings": cw_warnings,
+            "approximations_used": cw_approx,
             "liouvillian_dim": d_h * d_h,
         }
 
@@ -3885,6 +4167,14 @@ class OpticalCycleModel:
             approx_list.append("canonical_projector_eigenbasis_rwa")
         if adiabatic_elimination:
             approx_list.append("electronic_schur_adiabatic_elimination")
+            has_exc_hf_cw = bool(self.nuclei) and any(
+                float(np.max(np.abs(m.hyperfine_for_nucleus(idx_n, nc)))) > 1.0e-12
+                for m in self.manifolds
+                if m.role != "ground"
+                for idx_n, nc in enumerate(self.nuclei)
+            )
+            if has_exc_hf_cw:
+                approx_list.append("excited_state_hyperfine_omitted")
         if used_coil_avg:
             approx_list.append(
                 "transverse_2axis_coil_average" if len(coil_dirs) == 2 else "isotropic_3axis_pas_coil_average"

@@ -681,6 +681,14 @@ def _extract_purification_hamiltonian(
         mag_mpos: List[LocalOperatorMPO | None] = [None, None, None]
 
     elif getattr(spec, "is_tj_lattice", False):
+        dm_raw = getattr(spec, "Dm", None)
+        if dm_raw is not None:
+            dm_arr = np.asarray(dm_raw, dtype=np.float64).reshape(-1)
+            if dm_arr.size > 0 and float(np.max(np.abs(dm_arr))) > 1.0e-12:
+                raise ValueError(
+                    f"Non-zero Dzyaloshinskii-Moriya interaction Dm={tuple(float(x) for x in dm_arr)} "
+                    "is not supported for t-J lattice models in purification/METTS thermodynamics."
+                )
         return spec.to_tj_model().to_extracted_purification_hamiltonian(
             energy_scale_meV=energy_scale_meV,
             g_tensor_override=g_tensor_override,
@@ -712,7 +720,28 @@ def _extract_purification_hamiltonian(
         h_tab_raw = _compact_vacancy_pauli_table(h_tab_raw, spec)
         p = int(h_tab_raw.num_qubits)
         sp_loc = LocalHilbertSpace.spin_half()
+        if (
+            physical_frame is not None
+            and str(physical_frame).strip().lower() not in ("", "none", "identity")
+            and getattr(spec, "vacancy_sites", None)
+        ):
+            raise ValueError(
+                f"physical_frame={physical_frame!r} is not supported on models with "
+                f"vacancy_sites={tuple(int(v) for v in spec.vacancy_sites)}; "
+                "use physical_frame=None (default) on vacancy-diluted lattices."
+            )
         u_frame_obj = resolve_named_frame(spec, physical_frame)
+        if (
+            physical_frame is not None
+            and str(physical_frame).strip().lower() not in ("", "none", "identity")
+            and u_frame_obj is not None
+            and hasattr(u_frame_obj, "num_qubits")
+            and int(u_frame_obj.num_qubits) != p
+        ):
+            raise ValueError(
+                f"physical_frame={physical_frame!r} has num_qubits={int(u_frame_obj.num_qubits)} "
+                f"which does not match active spin count {p} (vacancy_sites={tuple(getattr(spec, 'vacancy_sites', ()) or ())})."
+            )
 
         # Build physical Hamiltonian Pauli table in meV (+ optional centered finite-field Zeeman shift!)
         h_scaled = PauliSumTable(
@@ -2297,6 +2326,8 @@ def _cool_single_trajectory(
     last_ents = np.zeros(n - 1, dtype=np.float64)
 
     for idx, b_targ in enumerate(betas_asc):
+        u_before_last_tebd = float("nan")
+        db_last_tebd = 0.0
         while beta_cur < float(b_targ) - 1.0e-15:
             stm_check_stopped()
             # Fine step `db_cap` throughout high/intermediate T (`beta * E_typ <= 2.5`), transitioning
@@ -2332,6 +2363,9 @@ def _cool_single_trajectory(
             active_gauge = ancilla_gauge if (beta_cur + db_step) * ext.energy_scale_typical_meV >= 0.08 else "none"
             cur_max_chi = max((int(t.shape[3]) for t in tensors[:-1]), default=1)
             if use_tebd:
+                if measure_energy_and_c and (beta_cur + db_step >= float(b_targ) - 1.0e-12):
+                    u_before_last_tebd = _expectation_physical_mpo(tensors, ext.mpo_meV)
+                    db_last_tebd = db_step
                 if use_yoshida4:
                     for wy in (w1_y, w0_y, w1_y):
                         dl, last_ents, mv = _tebd_strang_sweep(
@@ -2465,6 +2499,8 @@ def _cool_single_trajectory(
                 e2_val = _expectation_physical_mpo_squared(tensors, ext.mpo_meV)
                 u_tot_arr[idx] = e_val
                 var_h_arr[idx] = max(0.0, e2_val - e_val * e_val)
+                if db_last_tebd > 1.0e-15 and math.isfinite(u_before_last_tebd):
+                    du_dbeta_arr[idx] = (e_val - u_before_last_tebd) / db_last_tebd
 
         # Measure magnetizations (1-body fast pass, or pulled-back MPO when physical_frame is multi-site)
         for a in range(3):
@@ -2598,6 +2634,35 @@ def _spec_is_time_reversal_symmetric(spec: Any, ext: _ExtractedPhysicalHamiltoni
     return True
 
 
+def _warn_if_tj_grand_canonical_ignores_filling(sp: Any, caller_name: str) -> None:
+    """Warn whenever a grand-canonical t-J solver is given a canonical filling (n_holes/n_elec/n_up/n_down)."""
+    is_tj = bool(getattr(sp, "is_tj_lattice", False) or type(sp).__name__ == "TJLatticeModel")
+    if not is_tj:
+        return
+    meta = getattr(sp, "metadata", None)
+    meta_has_n = isinstance(meta, Mapping) and any(
+        meta.get(k) is not None for k in ("n_holes", "n_elec", "n_up", "n_down")
+    )
+    has_fixed_n = (
+        getattr(sp, "n_holes", None) is not None
+        or getattr(sp, "n_elec", None) is not None
+        or getattr(sp, "n_up", None) is not None
+        or getattr(sp, "n_down", None) is not None
+        or meta_has_n
+    )
+    if has_fixed_n:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"{caller_name} on a t-J model evaluates the grand-canonical ensemble "
+            f"(controlled by mu={float(getattr(sp, 'mu', 0.0) or 0.0):g}, ignoring fixed "
+            f"n_holes/n_elec/n_up/n_down filling); use run_tj_thermodynamics(..., "
+            f"ensemble='canonical_n') for fixed-electron-number canonical calculations.",
+            UserWarning,
+            stacklevel=3,
+        )
+
+
 def run_purification_thermodynamics(
     spec: Any,
     temperatures_K: Sequence[float] | np.ndarray,
@@ -2645,23 +2710,7 @@ def run_purification_thermodynamics(
 
     is_tj_input = bool(getattr(sp, "is_tj_lattice", False) or type(sp).__name__ == "TJLatticeModel")
     ens_label = "grand_canonical" if is_tj_input else "canonical_spin"
-    if is_tj_input:
-        has_fixed_n = (
-            getattr(sp, "n_holes", None) is not None
-            or getattr(sp, "n_elec", None) is not None
-            or getattr(sp, "n_up", None) is not None
-            or getattr(sp, "n_down", None) is not None
-        )
-        if has_fixed_n and abs(float(getattr(sp, "mu", 0.0) or 0.0)) <= 1.0e-15:
-            import warnings as _warnings
-
-            _warnings.warn(
-                "run_purification_thermodynamics on a t-J model evaluates the grand-canonical ensemble "
-                "(ignoring n_holes/n_elec at mu=0); use run_tj_thermodynamics(..., method='purification', "
-                "ensemble='canonical_n') for fixed-electron-number canonical thermodynamics.",
-                UserWarning,
-                stacklevel=2,
-            )
+    _warn_if_tj_grand_canonical_ignores_filling(sp, "run_purification_thermodynamics")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -3001,8 +3050,12 @@ def run_purification_thermodynamics(
         c_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (betas * betas * var_h)
         s_mol = (R_GAS_J_PER_MOL_K / float(n_sites)) * (ln_z + betas * u_tot)
         mag_site = (base_traj["mag_tot"][inv_order] / float(n_sites)) + ext0.mu_vv_per_site_muB[None, :]
-        chi_ten = chi_ten_asc[inv_order]
-        chi_iso = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
+        if compute_susceptibility:
+            chi_ten = chi_ten_asc[inv_order]
+            chi_iso = np.trace(chi_ten, axis1=1, axis2=2) / 3.0
+        else:
+            chi_ten = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+            chi_iso = np.full(n_t, np.nan, dtype=np.float64)
 
         max_disc = float(base_traj.get("max_discarded_weight", 0.0))
         cum_disc = float(base_traj.get("cumulative_discarded_weight", 0.0))

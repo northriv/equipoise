@@ -20,7 +20,7 @@ average over all directions, or a mosaic / misalignment spread of a crystal axis
 Distribution specs (`kind` and its parameters):
 
 * `"gaussian"`: `mean` and `sigma`, or `sigma_rel` (`sigma = sigma_rel * |mean|`); Gauss-Hermite nodes (above
-  100 nodes, Gauss-Legendre on `mean +- 8 sigma`).
+  45 nodes, Gauss-Legendre on `mean +- 8 sigma`).
 * `"uniform"`: `min`, `max`; Gauss-Legendre nodes.
 * `"lognormal"`: `sigma_log` and `median` (or the arithmetic `mean`); Gauss-Hermite nodes in `ln x`.
 * `"lorentzian"`: `center`, `hwhm`, `cutoff` (default 50: truncated at `center +- cutoff * hwhm` and renormalized);
@@ -198,12 +198,17 @@ def _as_arrays(out: Any) -> Tuple[bool, Dict[str, np.ndarray]]:
     return False, {"": np.asarray(out, dtype=np.float64)}
 
 
-def _average_once(fn, base, items, n) -> Tuple[Dict[str, np.ndarray], bool, int]:
+def _average_once(
+    fn, base, items, n, *, track_variation: bool = False
+) -> Tuple[Dict[str, np.ndarray], bool, int, List[bool], List[int]]:
     rules = [quadrature_rule(spec, n) for _, spec in items]
+    rule_lens = [len(r[1]) for r in rules]
     acc: Dict[str, np.ndarray] | None = None
     is_map = False
     count = 0
-    for combo in itertools.product(*[range(len(r[1])) for r in rules]):
+    varied = [False] * len(items)
+    refs: List[Dict[Tuple[int, ...], Dict[str, np.ndarray]]] = [{} for _ in items] if track_variation else []
+    for combo in itertools.product(*[range(L) for L in rule_lens]):
         params = dict(base)
         weight = 1.0
         for (name, _), (nodes, wts), idx in zip(items, rules, combo):
@@ -211,6 +216,21 @@ def _average_once(fn, base, items, n) -> Tuple[Dict[str, np.ndarray], bool, int]
             weight *= float(wts[idx])
         is_map, vals = _as_arrays(fn(params))
         count += 1
+        if track_variation:
+            for i in range(len(items)):
+                if varied[i] or rule_lens[i] <= 1:
+                    continue
+                other_key = combo[:i] + combo[i + 1:]
+                if combo[i] == 0:
+                    refs[i][other_key] = vals
+                else:
+                    ref_vals = refs[i].get(other_key)
+                    if ref_vals is not None:
+                        for k, v in vals.items():
+                            if not np.array_equal(v, ref_vals[k]):
+                                varied[i] = True
+                                refs[i].clear()
+                                break
         if acc is None:
             acc = {k: weight * v for k, v in vals.items()}
         else:
@@ -218,7 +238,7 @@ def _average_once(fn, base, items, n) -> Tuple[Dict[str, np.ndarray], bool, int]
                 raise ValueError("the callable must return the same keys at every node")
             for k, v in vals.items():
                 acc[k] = acc[k] + weight * v
-    return acc or {}, is_map, count
+    return acc or {}, is_map, count, varied, rule_lens
 
 
 def _change(fine: Dict[str, np.ndarray], coarse: Dict[str, np.ndarray]) -> float:
@@ -239,36 +259,108 @@ def _change(fine: Dict[str, np.ndarray], coarse: Dict[str, np.ndarray]) -> float
     return worst
 
 
-def _probe_points_1d(spec: Mapping[str, Any], n_probe: int = 401) -> np.ndarray | None:
+def _center_value(spec: Mapping[str, Any]) -> Any:
     kind = _kind(spec)
     if kind in ("gaussian", "normal"):
-        mu = float(spec.get("mean", 0.0))
-        sig = float(spec.get("sigma", spec.get("std", 0.0)))
+        return float(spec["mean"])
+    if kind == "uniform":
+        return 0.5 * (float(spec["min"]) + float(spec["max"]))
+    if kind == "lognormal":
+        if "median" in spec:
+            return float(spec["median"])
+        s = float(spec["sigma_log"])
+        return float(spec["mean"]) * math.exp(-0.5 * s * s)
+    if kind in ("lorentzian", "cauchy"):
+        return float(spec["center"])
+    if kind == "discrete":
+        vals = np.asarray(spec["values"], dtype=np.float64).reshape(-1)
+        return float(vals[0])
+    if kind == "sphere":
+        return np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    if kind == "cone":
+        return _unit(spec["axis"])
+    raise ValueError(f"unknown distribution kind {kind!r}")
+
+
+def _std_normal_dense_probe(n_core: int = 534, n_tail: int = 16) -> Tuple[np.ndarray, np.ndarray]:
+    """Dense midpoint rule on [-4, 4] (spacing ~0.015 sigma) plus Gauss-Legendre tails on [-8, -4] and [4, 8]."""
+    dz = 8.0 / float(n_core)
+    z_core = -4.0 + (np.arange(n_core, dtype=np.float64) + 0.5) * dz
+    w_core = dz * np.exp(-0.5 * z_core * z_core)
+    x_gl, w_gl = np.polynomial.legendre.leggauss(n_tail)
+    z_lo = -6.0 + 2.0 * x_gl
+    w_lo = 2.0 * w_gl * np.exp(-0.5 * z_lo * z_lo)
+    z_hi = 6.0 + 2.0 * x_gl
+    w_hi = 2.0 * w_gl * np.exp(-0.5 * z_hi * z_hi)
+    z = np.concatenate([z_lo, z_core, z_hi])
+    w = np.concatenate([w_lo, w_core, w_hi])
+    return z, w / float(w.sum())
+
+
+def _dense_probe_rule_1d(spec: Mapping[str, Any], n_core: int = 534) -> Tuple[np.ndarray, np.ndarray] | None:
+    kind = _kind(spec)
+    if kind in ("gaussian", "normal"):
+        mu = float(spec["mean"])
+        if "sigma" in spec:
+            sig = float(spec["sigma"])
+        elif "sigma_rel" in spec:
+            sig = float(spec["sigma_rel"]) * abs(mu)
+        else:
+            return None
         if sig <= 0.0:
             return None
-        lo, hi = mu - 4.0 * sig, mu + 4.0 * sig
-        if "min" in spec and spec["min"] is not None:
-            lo = max(lo, float(spec["min"]))
-        if "max" in spec and spec["max"] is not None:
-            hi = min(hi, float(spec["max"]))
-        return np.linspace(lo, hi, n_probe)
+        z, w = _std_normal_dense_probe(n_core=n_core)
+        return mu + sig * z, w
     if kind == "uniform":
         lo = float(spec["min"])
         hi = float(spec["max"])
-        return np.linspace(lo, hi, n_probe) if hi > lo else None
+        if hi <= lo:
+            return None
+        dx = (hi - lo) / float(n_core)
+        x = lo + (np.arange(n_core, dtype=np.float64) + 0.5) * dx
+        return x, np.full(n_core, 1.0 / float(n_core), dtype=np.float64)
     if kind in ("lorentzian", "cauchy"):
-        x0 = float(spec.get("mean", spec.get("center", 0.0)))
-        gam = float(spec.get("gamma", spec.get("hwhm", 0.0)))
-        if gam <= 0.0:
+        c = float(spec["center"])
+        g = float(spec["hwhm"])
+        cut = float(spec.get("cutoff", 50.0))
+        if g <= 0.0 or cut <= 0.0:
             return None
-        return np.linspace(x0 - 8.0 * gam, x0 + 8.0 * gam, n_probe)
+        umax = math.atan(cut)
+        du = (2.0 * umax) / float(n_core)
+        u = -umax + (np.arange(n_core, dtype=np.float64) + 0.5) * du
+        return c + g * np.tan(u), np.full(n_core, 1.0 / float(n_core), dtype=np.float64)
     if kind == "lognormal":
-        mu = float(spec.get("mean", 1.0))
-        sig = float(spec.get("sigma_log", spec.get("sigma", 0.0)))
-        if sig <= 0.0 or mu <= 0.0:
+        s = float(spec["sigma_log"])
+        if s <= 0.0:
             return None
-        return mu * np.exp(np.linspace(-4.0 * sig, 4.0 * sig, n_probe))
+        if "median" in spec:
+            mu = math.log(float(spec["median"]))
+        elif "mean" in spec:
+            mu = math.log(float(spec["mean"])) - 0.5 * s * s
+        else:
+            return None
+        z, w = _std_normal_dense_probe(n_core=n_core)
+        return np.exp(mu + s * z), w
     return None
+
+
+def _eval_weighted_1d(
+    fn, base: Mapping[str, Any], name: str, nodes: np.ndarray, weights: np.ndarray
+) -> Tuple[Dict[str, np.ndarray], int]:
+    acc: Dict[str, np.ndarray] | None = None
+    count = 0
+    for xp, wp in zip(nodes, weights):
+        p_try = dict(base)
+        p_try[name] = float(xp)
+        _, vals = _as_arrays(fn(p_try))
+        count += 1
+        w = float(wp)
+        if acc is None:
+            acc = {k: w * v for k, v in vals.items()}
+        else:
+            for k, v in vals.items():
+                acc[k] = acc[k] + w * v
+    return acc or {}, count
 
 
 def average_over_distributions(
@@ -291,9 +383,12 @@ def average_over_distributions(
     node). Each average costs `prod_i m_i(n)` evaluations, `m_i(n) = n` for scalar kinds and `2 n^2` for directions.
 
     With `check_convergence` the order is raised `n -> 2n - 1 -> ...` until two successive averages agree within
-    `rtol` (relative to the largest output) or `atol`, or `max_nodes` is passed; `converged` reports the outcome and,
-    with `warn`, a `RuntimeWarning` is issued when it fails. Without it, one average at `n_nodes` is returned with
-    `max_relative_change = nan`. A `"discrete"` distribution is exact at any order.
+    `rtol` (relative to the largest output) or `atol`, or `max_nodes` is passed, and then verified against an
+    independent dense shifted 1-D grid (~566 points per continuous scalar distribution) so unresolved narrow peaks
+    are not falsely certified as converged; `converged` reports the outcome and, with `warn`, a `RuntimeWarning` is
+    issued when it fails or when varying a distribution parameter produces zero output change. Without it, one
+    average at `n_nodes` is returned with `max_relative_change = nan`. A `"discrete"` distribution is exact at any
+    order.
     """
     items = list(distributions.items())
     base = dict(base_params or {})
@@ -303,7 +398,18 @@ def average_over_distributions(
         if max_nodes is not None
         else (257 if (len(items) == 1 and _kind(items[0][1]) not in _DIRECTION_KINDS) else 129)
     )
-    mean, is_map, total = _average_once(fn, base, items, n)
+    mean, is_map, total, varied_first, rule_lens_first = _average_once(
+        fn, base, items, n, track_variation=True
+    )
+    if warn:
+        for (p_name, _), did_vary, rlen in zip(items, varied_first, rule_lens_first):
+            if rlen > 1 and not did_vary:
+                warnings.warn(
+                    f"varying distribution parameter {p_name!r} produced zero change in the output; "
+                    f"the parameter name may be misspelled/unused or a narrow peak may have been missed",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
     history: List[Tuple[int, float]] = []
     change = float("nan")
     converged = not check_convergence
@@ -315,7 +421,7 @@ def average_over_distributions(
             n_next = 2 * n - 1 if n > 1 else 3
             if n_next > eff_max_nodes:
                 break
-            fine, _, cnt = _average_once(fn, base, items, n_next)
+            fine, _, cnt, _, _ = _average_once(fn, base, items, n_next)
             total += cnt
             change = _change(fine, mean)
             history.append((n_next, change))
@@ -330,26 +436,45 @@ def average_over_distributions(
             )
             mean, n = fine, n_next
             converged = all_finite and math.isfinite(change) and (change <= float(rtol) or diff_ok)
-        # Guard against narrow unresolved features missed by coarse quadrature nodes
-        if converged and len(items) == 1 and _kind(items[0][1]) not in _DIRECTION_KINDS and _kind(items[0][1]) != "discrete":
-            max_mean = max((float(np.max(np.abs(v))) if v.size else 0.0) for v in mean.values()) if mean else 0.0
-            if max_mean <= 1.0e-5:
-                probe_pts = _probe_points_1d(items[0][1], n_probe=401)
-                if probe_pts is not None:
-                    p_name = items[0][0]
-                    for xp in probe_pts:
-                        p_try = dict(base)
-                        p_try[p_name] = float(xp)
-                        _, p_vals = _as_arrays(fn(p_try))
-                        total += 1
-                        p_mag = max(
-                            (float(np.max(np.abs(v))) if (v.size and np.all(np.isfinite(v))) else float("inf"))
-                            for v in p_vals.values()
-                        ) if p_vals else 0.0
-                        if not math.isfinite(p_mag) or p_mag > max(1.0e-8, 1.0e3 * max_mean):
-                            converged = False
-                            change = float("nan") if not math.isfinite(p_mag) else max(change, 1.0)
-                            break
+        # Scale-invariant guard against narrow unresolved features missed by coarse quadrature nodes:
+        # compare against an independent dense shifted 1-D grid for each continuous scalar distribution.
+        if converged and items:
+            probe_tol = max(float(rtol), 1.0e-2)
+            for idx_d, (p_name, p_spec) in enumerate(items):
+                probe = _dense_probe_rule_1d(p_spec)
+                if probe is None:
+                    continue
+                p_nodes, p_wts = probe
+                if len(items) == 1 and n >= len(p_nodes):
+                    continue
+                if len(items) == 1:
+                    slice_base = base
+                    ref_slice = mean
+                else:
+                    slice_base = dict(base)
+                    for j_other, (o_name, o_spec) in enumerate(items):
+                        if j_other != idx_d:
+                            slice_base[o_name] = _center_value(o_spec)
+                    ref_slice, _, cnt_c, _, _ = _average_once(fn, slice_base, [(p_name, p_spec)], n)
+                    total += cnt_c
+                probe_mean, cnt_p = _eval_weighted_1d(fn, slice_base, p_name, p_nodes, p_wts)
+                total += cnt_p
+                probe_change = _change(probe_mean, ref_slice)
+                probe_finite = all(
+                    bool(np.all(np.isfinite(probe_mean[k])) and np.all(np.isfinite(ref_slice[k])))
+                    for k in probe_mean
+                )
+                probe_atol_ok = (
+                    probe_finite
+                    and atol > 0.0
+                    and all(float(np.max(np.abs(probe_mean[k] - ref_slice[k]))) <= atol for k in probe_mean)
+                )
+                if not probe_finite or not math.isfinite(probe_change) or (
+                    probe_change > probe_tol and not probe_atol_ok
+                ):
+                    converged = False
+                    change = float("nan") if (not probe_finite or not math.isfinite(probe_change)) else max(change, probe_change)
+                    break
         if not converged and warn:
             warnings.warn(
                 f"distribution average not converged: relative change {change:.3g} at {n} nodes per distribution "

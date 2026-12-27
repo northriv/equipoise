@@ -1465,7 +1465,7 @@ inline PreparedCampsGroundStateCpp prepare_camps_ground_state(
     PreparedCampsGroundStateCpp prep;
     prep.p = p;
     prep.e0 = winner.e;
-    prep.e_weyl_upper = std::max(winner.e + 0.5, e_weyl_hi);
+    prep.e_weyl_upper = std::max(winner.e, e_weyl_hi);
     prep.e_weyl_lower = std::min(winner.e, e_weyl_lo);
     prep.gs_half_cut_entropy =
         (winner.bond_s.size() > 0) ? winner.bond_s(std::max<Eigen::Index>(0, p / 2 - 1)) : 0.0;
@@ -1532,9 +1532,14 @@ inline ChebyshevDynamicsCppOut run_camps_chebyshev_moments_impl(
         h_phys, stab_phys, chi_gs, gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, seed
     );
 
-    const bool has_ceil = std::isfinite(energy_ceiling_override) && (energy_ceiling_override > prep.e0 + 0.1);
+    const bool has_ceil = std::isfinite(energy_ceiling_override) && (energy_ceiling_override > prep.e0 + 1.0e-12);
     const double e_top = has_ceil ? energy_ceiling_override : prep.e_weyl_upper;
-    const double w_hi = std::max(1.0, e_top - prep.e0);
+    const double e_scale_ref = std::max(
+        std::abs(prep.e0),
+        std::max(std::abs(prep.e_weyl_upper), std::abs(prep.e_weyl_lower))
+    );
+    const double e_span_min = std::max(1.0e-12, 1.0e-6 * e_scale_ref);
+    const double w_hi = std::max(e_span_min, e_top - prep.e0);
     const double w_lo = std::min(0.0, prep.e_weyl_lower - prep.e0);
     // Map `[w_lo, w_hi]` into `[-0.97, +0.97]` so ALL `2^P` eigenvalues satisfy `|tilde_lambda| <= 0.97 < 1`
     // regardless of variational `chi_gs` truncation!

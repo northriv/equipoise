@@ -230,6 +230,8 @@ class PauliSumTable:
                 w[idx] = val
             for q, ch in ops:
                 qi = int(q)
+                if not (0 <= qi < num_qubits):
+                    raise ValueError(f"Qubit index {qi} out of range [0, {num_qubits}) in PauliSumTable.from_terms")
                 c_low = ch.lower()
                 if x[idx, qi] or z[idx, qi]:
                     raise ValueError(f"Duplicate qubit {qi} inside single Pauli term")

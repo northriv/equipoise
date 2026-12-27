@@ -430,7 +430,7 @@ def run_suite(quick: bool = False, ckpt_path: pathlib.Path | None = None) -> dic
     def _save_ckpt(payload: dict) -> None:
         if ckpt_path is not None:
             ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-            ckpt_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            ckpt_path.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
 
     # 1. Primary 3x3 Cylinder (P = 18, dim = 2^18) 3D Orthogonal Voxel Scan
     raw_18 = cpp.JKGammaJ3CampsCpp.scan_jkh_grid_ed(
@@ -1024,7 +1024,7 @@ def main() -> None:
             g16["J_values"], g16["K_values"], len(g16["h_values"]), g16["energy_per_spin"]
         )
         data["software_provenance"] = __import__("equipoise").software_provenance()
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(
             f"Refreshed {len(data['klein_duality_checks_4x2'])} Klein duality pairs in {json_path} "
             f"(max |dE|={max(c['abs_diff'] for c in data['klein_duality_checks_4x2']):.2e})",
@@ -1037,7 +1037,7 @@ def main() -> None:
         data = run_suite(quick=args.quick, ckpt_path=ckpt)
         data["software_provenance"] = __import__("equipoise").software_provenance()
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Saved {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
 
     render_png(data, png_path)

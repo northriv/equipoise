@@ -104,6 +104,64 @@ def _orthonormal_local_triads(spin_dirs: np.ndarray) -> Tuple[np.ndarray, np.nda
     return e1, e2, e3, u_complex
 
 
+def _minimum_image_displacements(
+    dp: np.ndarray,
+    periodic_vectors: Sequence[np.ndarray],
+    tol: float = 1.0e-9,
+) -> List[np.ndarray]:
+    """
+    Returns all tied minimum-image periodic displacement vectors `dp - sum_k n_k L_k`
+    (with integer `n_k`) minimizing Euclidean norm `||dp - sum_k n_k L_k||`.
+    When multiple periodic images have identical minimal length (e.g. `L <= 2`), all
+    tied images are returned so bond exchange can be split evenly across them.
+    """
+    dp3 = np.asarray(dp, dtype=np.float64).reshape(3)
+    pvecs = [np.asarray(v, dtype=np.float64).reshape(3) for v in periodic_vectors]
+    pvecs = [v for v in pvecs if float(np.linalg.norm(v)) > 1.0e-12]
+    k = len(pvecs)
+    if k == 0:
+        return [dp3.copy()]
+    v_mat = np.stack(pvecs, axis=0)  # (k, 3)
+    # Approximate fractional coordinates along periodic vectors via least squares
+    coeffs, _, _, _ = np.linalg.lstsq(v_mat.T, dp3, rcond=None)
+    n0 = np.rint(coeffs).astype(np.int64)
+    # Search integer neighborhood around n0 to guarantee exact shortest image even for skewed cells
+    span = (-2, -1, 0, 1, 2) if k <= 2 else (-1, 0, 1)
+    cands: List[np.ndarray] = []
+    norms2: List[float] = []
+    if k == 1:
+        for d0 in span:
+            c = dp3 - float(n0[0] + d0) * v_mat[0]
+            cands.append(c)
+            norms2.append(float(np.dot(c, c)))
+    elif k == 2:
+        for d0 in span:
+            for d1 in span:
+                c = dp3 - float(n0[0] + d0) * v_mat[0] - float(n0[1] + d1) * v_mat[1]
+                cands.append(c)
+                norms2.append(float(np.dot(c, c)))
+    else:
+        for d0 in span:
+            for d1 in span:
+                for d2 in span:
+                    c = (
+                        dp3
+                        - float(n0[0] + d0) * v_mat[0]
+                        - float(n0[1] + d1) * v_mat[1]
+                        - float(n0[2] + d2) * v_mat[2]
+                    )
+                    cands.append(c)
+                    norms2.append(float(np.dot(c, c)))
+    min_n2 = min(norms2)
+    thresh = min_n2 + tol * max(1.0, min_n2)
+    tied: List[np.ndarray] = []
+    for c, n2 in zip(cands, norms2):
+        if n2 <= thresh:
+            if not any(float(np.linalg.norm(c - prev)) <= 1.0e-9 for prev in tied):
+                tied.append(c)
+    return tied if tied else [dp3.copy()]
+
+
 @dataclass(frozen=True)
 class CrystalBond:
     """
@@ -233,6 +291,7 @@ class LinearSpinWaveModel:
                 self.g_tensors = np.broadcast_to(gt[None, :, :], (m_sub, 3, 3)).copy()
             else:
                 self.g_tensors = gt.reshape(m_sub, 3, 3).copy()
+        self._periodic_vectors_unknown: bool = False
 
     @classmethod
     def from_classical_lattice(
@@ -241,6 +300,8 @@ class LinearSpinWaveModel:
         *,
         single_ion_renormalization: SingleIonRenormMode = "coherent_state",
         minimum_image_lengths: Sequence[float] | None = None,
+        periodic_vectors: Sequence[Sequence[float]] | None = None,
+        periodic_vectors_unknown: bool = False,
     ) -> "LinearSpinWaveModel":
         """
         Wraps an `N`-site `ClassicalSpinLattice` as an `N`-sublattice supercell `LinearSpinWaveModel`
@@ -254,21 +315,39 @@ class LinearSpinWaveModel:
         d_p = min(3, raw_p.shape[1])
         pos[:, :d_p] = raw_p[:, :d_p]
 
-        box = None if minimum_image_lengths is None else np.asarray(minimum_image_lengths, dtype=np.float64)
+        pvecs_3d: List[np.ndarray] = []
+        if periodic_vectors is not None:
+            for pv in periodic_vectors:
+                v3 = np.zeros(3, dtype=np.float64)
+                rv = np.asarray(pv, dtype=np.float64).reshape(-1)
+                v3[: min(3, rv.size)] = rv[: min(3, rv.size)]
+                if float(np.linalg.norm(v3)) > 1.0e-12:
+                    pvecs_3d.append(v3)
+        elif minimum_image_lengths is not None:
+            box = np.asarray(minimum_image_lengths, dtype=np.float64).reshape(-1)
+            for ax in range(min(3, box.size)):
+                if box[ax] > 0.0:
+                    v3 = np.zeros(3, dtype=np.float64)
+                    v3[ax] = float(box[ax])
+                    pvecs_3d.append(v3)
+
         c_bonds: List[CrystalBond] = []
         for u, v, j_mat in lattice.bonds:
             dp = pos[v] - pos[u]
-            if box is not None:
-                for ax in range(min(3, box.size)):
-                    if box[ax] > 0.0:
-                        dp[ax] -= box[ax] * round(float(dp[ax] / box[ax]))
-            c_bonds.append(CrystalBond(u=u, v=v, delta_pos=dp, j_meV=j_mat))
+            if pvecs_3d:
+                imgs = _minimum_image_displacements(dp, pvecs_3d)
+                scale_img = 1.0 / float(len(imgs))
+                for dp_img in imgs:
+                    c_bonds.append(CrystalBond(u=u, v=v, delta_pos=dp_img, j_meV=j_mat * scale_img))
+            else:
+                c_bonds.append(CrystalBond(u=u, v=v, delta_pos=dp, j_meV=j_mat))
 
-        return cls(
+        inst = cls(
             num_sublattices=m_sub,
             bonds=c_bonds,
             spin_lengths=lattice.spin_length,
             sublattice_positions=pos,
+            lattice_vectors=(np.stack(pvecs_3d, axis=0) if pvecs_3d else None),
             onsite_anisotropy_meV=lattice.onsite_K_meV,
             eff_field_meV=lattice.eff_field_meV,
             g_tensors=(lattice.g_tensors if getattr(lattice, "has_site_g_tensors", False) else lattice.g_tensor),
@@ -276,6 +355,8 @@ class LinearSpinWaveModel:
             label=lattice.family,
             energy_scale_meV=lattice.energy_scale_meV,
         )
+        inst._periodic_vectors_unknown = bool(periodic_vectors_unknown)
+        return inst
 
     @classmethod
     def from_spec(
@@ -310,13 +391,81 @@ class LinearSpinWaveModel:
             det["reason"] = msg
             raise SolverRefusalError(msg, det) from exc
 
-        box_len: Sequence[float] | None = None
-        if sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain") and str(sp.bc_x).strip().lower() == "periodic":
-            box_len = (float(sp.resolved_n_sites()), 0.0, 0.0)
+        pvecs: List[np.ndarray] = []
+        pvecs_unknown = False
+        if sp.family in ("heisenberg_xyz_chain", "spin1_haldane_chain"):
+            if str(sp.bc_x).strip().lower() == "periodic" or str(sp.boundary).strip().lower() in ("ring", "periodic"):
+                pvecs.append(np.array([float(sp.resolved_n_sites()), 0.0, 0.0], dtype=np.float64))
+        elif sp.is_frustrated_2d_spin:
+            fm2 = sp.to_frustrated_2d_model()
+            if fm2.family in ("triangular_2d", "kagome_2d"):
+                a1_f = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+                a2_f = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
+            else:
+                a1_f = np.array([2.0, 0.0, 0.0], dtype=np.float64)
+                a2_f = np.array([0.0, 2.0, 0.0], dtype=np.float64)
+            cp_f = fm2.cluster_preset
+            if cp_f in ("bernu_12", "tilted_12", "kagome_36", "tilted_36", "leung_36", "pw_36"):
+                pvecs = [2.0 * a1_f + 2.0 * a2_f, -2.0 * a1_f + 4.0 * a2_f]
+            elif cp_f in ("bernu_21", "tilted_21"):
+                pvecs = [4.0 * a1_f + 1.0 * a2_f, -1.0 * a1_f + 5.0 * a2_f]
+            else:
+                if fm2.bc_x == "periodic":
+                    pvecs.append(float(fm2.l1) * a1_f)
+                if fm2.bc_y == "periodic":
+                    pvecs.append(float(fm2.l2) * a2_f)
+        elif sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
+            from .jkgamma import JKGammaJ3Honeycomb
+            a1_h = np.zeros(3, dtype=np.float64)
+            a2_h = np.zeros(3, dtype=np.float64)
+            a1_h[:2] = JKGammaJ3Honeycomb.A1_VEC
+            a2_h[:2] = JKGammaJ3Honeycomb.A2_VEC
+            if str(sp.bc_x).strip().lower() == "periodic":
+                pvecs.append(float(sp.l1) * a1_h)
+            if str(sp.bc_y).strip().lower() == "periodic":
+                pvecs.append(float(sp.l2) * a2_h)
+        elif sp.family == "hyperhoneycomb_3d":
+            s3 = math.sqrt(3.0)
+            pvecs = [
+                float(sp.l1) * np.array([s3, 0.0, 0.0], dtype=np.float64),
+                float(sp.l2) * np.array([0.0, s3, 0.0], dtype=np.float64),
+                float(sp.l3) * np.array([-0.5 * s3, -0.5 * s3, 3.0], dtype=np.float64),
+            ]
+        elif sp.family == "custom_spin_lattice":
+            meta = sp.metadata if isinstance(sp.metadata, Mapping) else {}
+            uc = meta.get("unit_cell_info") if isinstance(meta, Mapping) else None
+            if isinstance(uc, Mapping) and "bravais_vectors" in uc and "shape" in uc and "bc" in uc:
+                a_vecs_raw = np.asarray(uc["bravais_vectors"], dtype=np.float64)
+                shp = [int(x) for x in uc["shape"]]
+                bc_list = [str(x).strip().lower() for x in uc["bc"]]
+                for d_ax in range(min(a_vecs_raw.shape[0], len(shp), len(bc_list))):
+                    if bc_list[d_ax] == "periodic" and shp[d_ax] > 0:
+                        v3 = np.zeros(3, dtype=np.float64)
+                        rv = a_vecs_raw[d_ax].reshape(-1)
+                        v3[: min(3, rv.size)] = float(shp[d_ax]) * rv[: min(3, rv.size)]
+                        pvecs.append(v3)
+            elif isinstance(meta, Mapping) and ("periodic_vectors" in meta or "lattice_vectors" in meta):
+                raw_pvs = meta.get("periodic_vectors", meta.get("lattice_vectors"))
+                if raw_pvs is not None:
+                    for rv_i in raw_pvs:
+                        v3 = np.zeros(3, dtype=np.float64)
+                        rv = np.asarray(rv_i, dtype=np.float64).reshape(-1)
+                        v3[: min(3, rv.size)] = rv[: min(3, rv.size)]
+                        if float(np.linalg.norm(v3)) > 1.0e-12:
+                            pvecs.append(v3)
+            else:
+                if bool(meta.get("has_periodic_wrap_multiedges", False)) or str(sp.boundary).strip().lower() in (
+                    "torus",
+                    "periodic",
+                    "ring",
+                ):
+                    pvecs_unknown = True
+
         return cls.from_classical_lattice(
             cl,
             single_ion_renormalization=single_ion_renormalization,
-            minimum_image_lengths=box_len,
+            periodic_vectors=(pvecs if pvecs else None),
+            periodic_vectors_unknown=pvecs_unknown,
         )
 
     # ------------------------------------------------------------------
@@ -821,6 +970,12 @@ class LinearSpinWaveModel:
         Evaluates LSWT magnon dispersions `omega_nu(q)`, one-magnon `3 x 3` spin and magnetic-moment
         structure factor weights, unpolarized INS intensity `I_{INS}(q, omega)`, quantum zero-point
         energy, and `1/S` spin contraction across `q_points`.
+
+        Note: `zero_point_energy_shift_*`, `lswt_ground_energy_*`, and `ordered_spin_length_*` are
+        computed as arithmetic averages over the supplied `q_points`. Passing a 1D high-symmetry
+        dispersion path (especially one containing gapless Goldstone points) will bias those
+        Brillouin-zone integrals; use `compute_brillouin_zone_ground_state` on a uniform shifted
+        BZ mesh for accurate ground-state energy and ordered-moment estimates.
         """
         t0 = time.perf_counter()
         if spin_dirs is None:
@@ -962,6 +1117,13 @@ class LinearSpinWaveModel:
         one_over_s_valid = bool(np.all(delta_s_t0 < self.spin_lengths))
 
         warnings: List[str] = []
+        if getattr(self, "_periodic_vectors_unknown", False) and n_q > 0:
+            if float(np.max(np.abs(q3_arr))) > 1.0e-12:
+                warnings.append(
+                    "Periodic supercell vectors are unknown for this custom lattice; "
+                    "off-mesh momenta may suffer from periodic-wrap bond displacement aliasing. "
+                    "Construct via CrystalSpinGraph.from_unit_cell or supply metadata['periodic_vectors']."
+                )
         if len(unstable_q_indices) > 0:
             warnings.append(
                 f"Dynamical magnon instability detected at {len(unstable_q_indices)}/{n_q} q-points "
@@ -1045,6 +1207,66 @@ class LinearSpinWaveModel:
             "ins_intensity_muB2_per_meV": ins_map.tolist(),
             "warnings": warnings,
             "elapsed_s": time.perf_counter() - t0,
+        }
+
+    def compute_brillouin_zone_ground_state(
+        self,
+        spin_dirs: np.ndarray | None = None,
+        *,
+        n_grid: int = 36,
+        shift: float = 0.5,
+        temperature_K: float = 0.0,
+        torque_tol_meV: float = 1.0e-7,
+        strict_stationarity: bool = True,
+        goldstone_cutoff_meV: float = 1.0e-5,
+    ) -> Dict[str, Any]:
+        """
+        Computes accurate Brillouin-zone-averaged LSWT ground-state energy, zero-point energy shift,
+        and `1/S` ordered magnetic moment on a uniform shifted Monkhorst-Pack mesh (default `shift=0.5`,
+        avoiding gapless Goldstone singularities at high-symmetry points).
+        """
+        if self.lattice_vectors is None or self.lattice_vectors.shape[0] == 0:
+            raise ValueError(
+                "compute_brillouin_zone_ground_state requires lattice_vectors to define the Brillouin zone."
+            )
+        ng = max(2, int(n_grid))
+        a_mat = np.asarray(self.lattice_vectors, dtype=np.float64)  # (D, 3)
+        dim = int(a_mat.shape[0])
+        # Reciprocal basis B (D, 3) satisfying A @ B.T = 2*pi * I_D
+        gram = a_mat @ a_mat.T
+        b_mat = 2.0 * math.pi * np.linalg.solve(gram, a_mat)
+        frac_1d = (np.arange(ng, dtype=np.float64) + float(shift)) / float(ng)
+        grids = np.meshgrid(*([frac_1d] * dim), indexing="ij")
+        frac_pts = np.stack([g.reshape(-1) for g in grids], axis=1)  # (ng**dim, D)
+        q_mesh = frac_pts @ b_mat  # (ng**dim, 3)
+
+        spec = self.solve_spectrum(
+            q_mesh,
+            spin_dirs=spin_dirs,
+            temperature_K=temperature_K,
+            torque_tol_meV=torque_tol_meV,
+            strict_stationarity=strict_stationarity,
+            goldstone_cutoff_meV=goldstone_cutoff_meV,
+        )
+        omegas = np.asarray(spec["omegas_meV"], dtype=np.float64)
+        bw = float(np.max(omegas)) if omegas.size > 0 else 0.0
+        branch_max = np.max(omegas, axis=0) if omegas.size > 0 else np.zeros(self.num_sublattices)
+        has_flat_zero_band = bool(bw > 1.0e-9 and np.any(branch_max <= 1.0e-5 * bw))
+        ord_t0 = np.asarray(spec["ordered_spin_length_t0"], dtype=np.float64)
+        ord_mean: float | None = None if has_flat_zero_band else float(np.mean(ord_t0))
+        return {
+            "n_grid": ng,
+            "shift": float(shift),
+            "num_q_points": int(q_mesh.shape[0]),
+            "classical_coherent_energy_per_spin_meV": spec["classical_coherent_energy_per_spin_meV"],
+            "zero_point_energy_shift_per_spin_meV": spec["zero_point_energy_shift_per_spin_meV"],
+            "lswt_ground_energy_per_spin_meV": spec["lswt_ground_energy_per_spin_meV"],
+            "ordered_spin_length_t0": None if has_flat_zero_band else spec["ordered_spin_length_t0"],
+            "ordered_spin_length_t0_mean": ord_mean,
+            "has_flat_zero_band": has_flat_zero_band,
+            "one_over_s_order_valid": (False if has_flat_zero_band else spec["one_over_s_order_valid"]),
+            "dynamically_stable": spec["dynamically_stable"],
+            "warnings": spec["warnings"],
         }
 
     def solve_esr_afmr_modes(

@@ -124,11 +124,189 @@ class CCESpec:
         return d
 
 
+_KNOWN_PRESET_KEYS = {
+    "diamond_nv_minus", "diamond", "nv_minus", "diamond_nv",
+    "4h_sic_divacancy", "4h_sic", "sic", "sic_vv0",
+    "silicon_donor", "silicon", "si", "si_spin_half", "silicon_defect", "si_t_center",
+    "hbn_vb_minus", "hbn", "vb_minus",
+}
+
+
+def _estimate_bath_physics(
+    structure_or_cif: CrystalStructure | str | Path,
+    abundance_overrides: Mapping[str, float] | None = None,
+) -> Dict[str, Any]:
+    """Computes effective nuclear-spin density, dipolar rate scale, dominant |gamma|, and spin species."""
+    from .substitutional_lattice import _ISOTOPES_BY_ELEMENT, resolve_crystal_structure
+
+    struct = resolve_crystal_structure(structure_or_cif)
+    vol_A3 = abs(float(np.linalg.det(np.asarray(struct.lattice_vectors_angstrom, dtype=np.float64))))
+    if vol_A3 <= 1.0e-12:
+        return {
+            "rho_spin_A3": 0.0,
+            "rho_natural_A3": 0.0,
+            "dipolar_rate_sum": 0.0,
+            "dipolar_rate_natural": 0.0,
+            "dominant_gamma_MHz_per_T": 0.0,
+            "single_dominant_isotope": False,
+            "max_spin": 0.0,
+            "quadrupolar_isotopes": [],
+        }
+
+    _SPIN0_NATURAL = {
+        "C": {"12C": 0.9893},
+        "Si": {"28Si": 0.92223, "30Si": 0.03092},
+        "O": {"16O": 0.99757, "18O": 0.00205},
+        "S": {"32S": 0.9499, "34S": 0.0425},
+        "Ca": {"40Ca": 0.96941, "44Ca": 0.02086},
+        "Mg": {"24Mg": 0.7899, "26Mg": 0.1101},
+        "Ti": {"46Ti": 0.0825, "48Ti": 0.7372, "50Ti": 0.0518},
+        "Zn": {"64Zn": 0.4917, "66Zn": 0.2773, "68Zn": 0.1845},
+        "Ge": {"70Ge": 0.2057, "72Ge": 0.2745, "74Ge": 0.3650, "76Ge": 0.0775},
+    }
+
+    def _site_iso_probs(ov_map: Mapping[str, float]) -> Dict[str, Tuple[float, float, float]]:
+        # Returns {iso_symbol: (count_per_cell, abs_gamma_MHz_per_T, spin_I)}
+        acc: Dict[str, List[float]] = {}
+        for site in struct.sites:
+            el = site.element
+            if el in ov_map and float(ov_map[el]) <= 0.0:
+                continue
+            mag_isos = [iso for iso in _ISOTOPES_BY_ELEMENT.get(el, []) if iso.spin > 0.0]
+            if not mag_isos:
+                continue
+            nat_probs: Dict[str, float] = {iso.symbol: max(0.0, float(iso.natural_abundance)) for iso in mag_isos}
+            for s0_sym, s0_p in _SPIN0_NATURAL.get(el, {}).items():
+                nat_probs[s0_sym] = s0_p
+            s_nat = sum(nat_probs.values())
+            if s_nat < 1.0 - 1.0e-6:
+                nat_probs["__spin0_natural__"] = 1.0 - s_nat
+
+            ov_for_el = {sym: float(ov_map[sym]) for sym in nat_probs if sym in ov_map}
+            if el in ov_map and float(ov_map[el]) > 0.0:
+                if ov_for_el:
+                    eff_probs = dict(ov_for_el)
+                else:
+                    target_mag = float(ov_map[el])
+                    nat_mag_sum = sum(nat_probs.get(iso.symbol, 0.0) for iso in mag_isos)
+                    eff_probs = {
+                        iso.symbol: (nat_probs[iso.symbol] * (target_mag / nat_mag_sum) if nat_mag_sum > 0.0 else 0.0)
+                        for iso in mag_isos
+                    }
+            elif ov_for_el:
+                rem = max(0.0, 1.0 - sum(ov_for_el.values()))
+                un_ov = [sym for sym in nat_probs if sym not in ov_for_el]
+                un_ov_sum = sum(nat_probs[sym] for sym in un_ov)
+                eff_probs = dict(ov_for_el)
+                for sym in un_ov:
+                    eff_probs[sym] = (rem * (nat_probs[sym] / un_ov_sum)) if un_ov_sum > 0.0 else 0.0
+            else:
+                eff_probs = dict(nat_probs)
+
+            for iso in mag_isos:
+                p_iso = max(0.0, min(1.0, float(eff_probs.get(iso.symbol, 0.0))))
+                if p_iso > 0.0:
+                    if iso.symbol not in acc:
+                        acc[iso.symbol] = [0.0, abs(float(iso.gamma_MHz_per_T)), float(iso.spin)]
+                    acc[iso.symbol][0] += p_iso
+        return {k: (v[0], v[1], v[2]) for k, v in acc.items()}
+
+    ov_clean = {str(k).strip(): float(v) for k, v in (abundance_overrides or {}).items()}
+    nat_map = _site_iso_probs({})
+    eff_map = _site_iso_probs(ov_clean) if ov_clean else nat_map
+
+    rho_nat = sum(v[0] for v in nat_map.values()) / vol_A3
+    rho_eff = sum(v[0] for v in eff_map.values()) / vol_A3
+    rate_nat = sum((v[0] / vol_A3) * (v[1] ** 2) * math.sqrt(v[2] * (v[2] + 1.0)) for v in nat_map.values())
+    rate_eff = sum((v[0] / vol_A3) * (v[1] ** 2) * math.sqrt(v[2] * (v[2] + 1.0)) for v in eff_map.values())
+
+    total_eff = sum(v[0] for v in eff_map.values())
+    dom_gamma = 0.0
+    single_dom = False
+    max_spin = 0.0
+    quad_isos: List[str] = []
+    if total_eff > 1.0e-15:
+        dom_sym, dom_vals = max(eff_map.items(), key=lambda kv: kv[1][0])
+        single_dom = (dom_vals[0] / total_eff) >= 0.85
+        dom_gamma = dom_vals[1] if single_dom else sum(v[0] * v[1] for v in eff_map.values()) / total_eff
+        max_spin = max(v[2] for v in eff_map.values())
+        quad_isos = sorted(sym for sym, v in eff_map.items() if v[2] >= 1.0 - 1.0e-9)
+
+    return {
+        "rho_spin_A3": float(rho_eff),
+        "rho_natural_A3": float(rho_nat),
+        "dipolar_rate_sum": float(rate_eff),
+        "dipolar_rate_natural": float(rate_nat),
+        "dominant_gamma_MHz_per_T": float(dom_gamma),
+        "single_dominant_isotope": bool(single_dom),
+        "max_spin": float(max_spin),
+        "quadrupolar_isotopes": quad_isos,
+    }
+
+
+def compute_recommended_cce_bath_params(
+    structure_or_cif: CrystalStructure | str | Path,
+    *,
+    b_field_T: float = 0.05,
+    abundance_overrides: Mapping[str, float] | None = None,
+) -> Dict[str, Any]:
+    """
+    Computes physically scaled CCE bath radius, pair cutoff, max_pairs, and default time window
+    from nuclear-spin density, nuclear magnetic moment (gamma, I), and Larmor revival period 2/(gamma*B).
+    """
+    phys = _estimate_bath_physics(structure_or_cif, abundance_overrides)
+    rho = float(phys["rho_spin_A3"])
+    rate = float(phys["dipolar_rate_sum"])
+    max_spin = float(phys["max_spin"])
+    dom_gamma = float(phys["dominant_gamma_MHz_per_T"])
+
+    if rho <= 1.0e-12:
+        return {
+            "bath_radius_A": 35.0,
+            "pair_cutoff_A": 12.0,
+            "max_pairs": 20000,
+            "default_max_time_ms": 2.0,
+            "physics": phys,
+        }
+
+    d_mean_A = rho ** (-1.0 / 3.0)
+    if max_spin <= 0.5 + 1.0e-6:
+        n_target = 900.0
+        r_pair = 2.0 * d_mean_A
+    elif max_spin <= 1.5 + 1.0e-6:
+        n_target = 600.0
+        r_pair = 1.8 * d_mean_A
+    else:
+        # High nuclear spin (I >= 2, e.g. 27Al I=5/2): pair Hilbert dim (2I+1)^2 >= 25
+        n_target = 320.0
+        r_pair = 1.65 * d_mean_A
+
+    r_bath = ((3.0 * n_target) / (4.0 * math.pi * rho)) ** (1.0 / 3.0)
+    r_bath = max(8.0, min(250.0, float(r_bath)))
+    r_pair = max(3.5, min(120.0, float(r_pair)))
+
+    t2_est_ms = (0.25 / rate) if rate > 1.0e-12 else 2.0
+    t_max_ms = 2.5 * t2_est_ms
+    b_abs = abs(float(b_field_T))
+    if dom_gamma > 0.0 and b_abs > 1.0e-12:
+        p_rev_ms = 2.0e-3 / (dom_gamma * b_abs)
+        t_max_ms = max(t_max_ms, 8.0 * p_rev_ms)
+    t_max_ms = max(1.0e-3, min(5.0e3, float(t_max_ms)))
+
+    return {
+        "bath_radius_A": r_bath,
+        "pair_cutoff_A": r_pair,
+        "max_pairs": 50000,
+        "default_max_time_ms": t_max_ms,
+        "physics": phys,
+    }
+
+
 def get_cce_host_preset(
     name: str,
     *,
     b_field_T: float | Sequence[float] = 0.05,
-    n_realizations: int = 20,
+    n_realizations: int | None = None,
     order: int = 2,
     seed: int = 2026,
     **overrides: Any,
@@ -144,7 +322,10 @@ def get_cce_host_preset(
     key = str(name).strip().lower().replace("-", "_")
 
     def _resolve_b_vec(axis_hat: Tuple[float, float, float]) -> Tuple[float, float, float]:
-        if isinstance(b_field_T, (int, float, np.floating, np.integer)):
+        if (
+            (isinstance(b_field_T, (int, float, np.floating, np.integer)) and not isinstance(b_field_T, bool))
+            or (isinstance(b_field_T, np.ndarray) and b_field_T.ndim == 0)
+        ):
             bm = float(b_field_T)
             return (bm * axis_hat[0], bm * axis_hat[1], bm * axis_hat[2])
         bv = tuple(float(x) for x in b_field_T)
@@ -152,10 +333,22 @@ def get_cce_host_preset(
             raise ValueError(f"b_field_T vector must have length 3, got {b_field_T!r}.")
         return (bv[0], bv[1], bv[2])
 
+    overrides = dict(overrides)
+    ax_override_unit: Tuple[float, float, float] | None = None
+    if "quantization_axis" in overrides and overrides["quantization_axis"] is not None:
+        ax_arr = np.asarray(overrides["quantization_axis"], dtype=np.float64).reshape(3)
+        ax_n = float(np.linalg.norm(ax_arr))
+        if ax_n <= 1.0e-12:
+            raise ValueError("quantization_axis must be a non-zero 3-vector.")
+        ax_override_unit = (float(ax_arr[0] / ax_n), float(ax_arr[1] / ax_n), float(ax_arr[2] / ax_n))
+        overrides["quantization_axis"] = ax_override_unit
+
+    n_real_eff = 8 if (n_realizations is None and key in ("hbn_vb_minus", "hbn", "vb_minus")) else int(20 if n_realizations is None else n_realizations)
+
     if key in ("diamond_nv_minus", "diamond", "nv_minus", "diamond_nv"):
         a = 3.5668
         inv_s3 = 1.0 / math.sqrt(3.0)
-        ax = (inv_s3, inv_s3, inv_s3)
+        ax = ax_override_unit if ax_override_unit is not None else (inv_s3, inv_s3, inv_s3)
         base = CCESpec(
             preset_name="diamond_nv_minus",
             structure_or_cif="diamond",
@@ -164,19 +357,19 @@ def get_cce_host_preset(
             bath_radius_A=40.0,
             pair_cutoff_A=12.0,
             triple_cutoff_A=5.5,
-            max_pairs=5000,
+            max_pairs=20000,
             order=int(order),
             qubit_ms=(0.0, -1.0),
             g_electron=2.0028,
             quantization_axis=ax,
             b_ext_T=_resolve_b_vec(ax),
             default_max_time_ms=2.0,
-            n_realizations=int(n_realizations),
+            n_realizations=n_real_eff,
             seed=int(seed),
         )
     elif key in ("4h_sic_divacancy", "4h_sic", "sic", "sic_vv0"):
         c = 10.0530
-        ax = (0.0, 0.0, 1.0)
+        ax = ax_override_unit if ax_override_unit is not None else (0.0, 0.0, 1.0)
         base = CCESpec(
             preset_name="4h_sic_divacancy",
             structure_or_cif="4h_sic",
@@ -185,14 +378,14 @@ def get_cce_host_preset(
             bath_radius_A=40.0,
             pair_cutoff_A=12.5,
             triple_cutoff_A=6.0,
-            max_pairs=5000,
+            max_pairs=20000,
             order=int(order),
             qubit_ms=(0.0, -1.0),
             g_electron=2.0028,
             quantization_axis=ax,
             b_ext_T=_resolve_b_vec(ax),
             default_max_time_ms=2.4,
-            n_realizations=int(n_realizations),
+            n_realizations=n_real_eff,
             seed=int(seed),
         )
     elif key in ("silicon_donor", "silicon", "si", "si_spin_half", "silicon_defect", "si_t_center"):
@@ -201,10 +394,14 @@ def get_cce_host_preset(
         # whereas B || [111] yields ~1.1 ms (below 4H-SiC ~1.35 ms). In Kanai et al. (PNAS 2022,
         # arXiv:2102.02986 Fig. 1b, S=1/2 at 5 T), 4H-SiC (1.35(9) ms) > Si (1.24(23) ms) > diamond (0.97(12) ms).
         # 'silicon_donor' uses S=1/2 (+1/2, -1/2) with point-dipole hyperfine only (see CO-11 warning).
-        ax = (0.0, 0.0, 1.0)
+        ax = ax_override_unit if ax_override_unit is not None else (0.0, 0.0, 1.0)
         b_vec = _resolve_b_vec(ax)
         b_norm = math.sqrt(b_vec[0] ** 2 + b_vec[1] ** 2 + b_vec[2] ** 2)
-        q_ax = (b_vec[0] / b_norm, b_vec[1] / b_norm, b_vec[2] / b_norm) if b_norm > 1.0e-12 else ax
+        q_ax = (
+            ax_override_unit
+            if ax_override_unit is not None
+            else ((b_vec[0] / b_norm, b_vec[1] / b_norm, b_vec[2] / b_norm) if b_norm > 1.0e-12 else ax)
+        )
         is_s1 = key in ("silicon_defect", "si_t_center")
         base = CCESpec(
             preset_name="silicon_defect" if is_s1 else "silicon_donor",
@@ -214,14 +411,14 @@ def get_cce_host_preset(
             bath_radius_A=42.0,
             pair_cutoff_A=15.0,
             triple_cutoff_A=8.0,
-            max_pairs=6000,
+            max_pairs=25000,
             order=int(order),
             qubit_ms=(0.0, -1.0) if is_s1 else (0.5, -0.5),
             g_electron=1.9985,
             quantization_axis=q_ax,
             b_ext_T=b_vec,
             default_max_time_ms=4.2,
-            n_realizations=int(n_realizations),
+            n_realizations=n_real_eff,
             seed=int(seed),
         )
     elif key in ("hbn_vb_minus", "hbn", "vb_minus"):
@@ -229,7 +426,7 @@ def get_cce_host_preset(
         a_hbn, c_hbn = 2.5040, 6.6610
         # a1 = (a, 0, 0), a2 = (-a/2, a*sqrt(3)/2, 0) -> (1/3)*a1 + (2/3)*a2 = (0, a/sqrt(3), 0)
         b1_cart = (0.0, a_hbn / math.sqrt(3.0), 0.25 * c_hbn)
-        ax = (0.0, 0.0, 1.0)
+        ax = ax_override_unit if ax_override_unit is not None else (0.0, 0.0, 1.0)
         b_vec_hbn = _resolve_b_vec(ax)
         b_mag_hbn = math.sqrt(b_vec_hbn[0] ** 2 + b_vec_hbn[1] ** 2 + b_vec_hbn[2] ** 2)
         t_max_hbn = 0.09 if b_mag_hbn >= 0.5 else (0.015 if b_mag_hbn >= 0.1 else 0.0015)
@@ -249,9 +446,9 @@ def get_cce_host_preset(
             quantization_axis=ax,
             b_ext_T=b_vec_hbn,
             quadrupole_cq_MHz_by_isotope={"11B": 2.90, "10B": 6.05, "14N": 0.14},
-            quadrupole_axis=ax,
+            quadrupole_axis=(0.0, 0.0, 1.0),
             default_max_time_ms=t_max_hbn,
-            n_realizations=min(int(n_realizations), 8),
+            n_realizations=n_real_eff,
             seed=int(seed),
         )
     else:
@@ -259,6 +456,28 @@ def get_cce_host_preset(
             f"Unknown CCE host preset {name!r}; available: 'diamond_nv_minus', '4h_sic_divacancy', "
             "'silicon_donor', 'hbn_vb_minus'."
         )
+    if overrides.get("abundance_overrides"):
+        phys = _estimate_bath_physics(
+            overrides.get("structure_or_cif", base.structure_or_cif),
+            overrides["abundance_overrides"],
+        )
+        rho_eff = float(phys["rho_spin_A3"])
+        rho_nat = float(phys["rho_natural_A3"])
+        if rho_eff > 1.0e-12 and rho_nat > 1.0e-12:
+            dens_ratio = rho_nat / rho_eff
+            if abs(dens_ratio - 1.0) > 0.05:
+                len_scale = dens_ratio ** (1.0 / 3.0)
+                if "bath_radius_A" not in overrides:
+                    overrides["bath_radius_A"] = min(250.0, float(base.bath_radius_A) * len_scale)
+                if "pair_cutoff_A" not in overrides:
+                    overrides["pair_cutoff_A"] = min(120.0, float(base.pair_cutoff_A) * len_scale)
+                if "triple_cutoff_A" not in overrides:
+                    overrides["triple_cutoff_A"] = min(60.0, float(base.triple_cutoff_A) * len_scale)
+                if "default_max_time_ms" not in overrides:
+                    rate_eff = float(phys["dipolar_rate_sum"])
+                    rate_nat = float(phys["dipolar_rate_natural"])
+                    time_scale = (rate_nat / rate_eff) if (rate_eff > 1.0e-12 and rate_nat > 1.0e-12) else dens_ratio
+                    overrides["default_max_time_ms"] = min(5.0e3, float(base.default_max_time_ms) * time_scale)
     if overrides:
         base = replace(base, **overrides)
     return base
@@ -465,6 +684,7 @@ def evaluate_cce_realization(
     realization_seed: int,
     custom_site_hyperfine_Hz: Mapping[int, np.ndarray] | None = None,
     use_cpp: bool = True,
+    _warn_divergence: bool = True,
 ) -> Dict[str, Any]:
     r"""
     Generates one random nuclear-spin-bath realization via `F11` and evaluates the CCE coherence
@@ -520,7 +740,21 @@ def evaluate_cce_realization(
             b_ext_T=(float(b_vec_c[0]), float(b_vec_c[1]), float(b_vec_c[2])),
             quad_axis=(float(q_ax_c[0]), float(q_ax_c[1]), float(q_ax_c[2])),
         )[0]
-        return dict(rc)
+        out_cpp = dict(rc)
+        if _warn_divergence:
+            _coh_c = np.asarray(out_cpp["coherence"])
+            _max_l = float(np.max(np.abs(_coh_c))) if _coh_c.size > 0 else 0.0
+            if (not np.all(np.isfinite(_coh_c))) or _max_l > 1.05:
+                import warnings as _warnings
+                _warnings.warn(
+                    f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
+                    f"(max |L| = {_max_l:.3g}), likely due to low-field ESEEM near-zero subcluster "
+                    "denominators or insufficient CCE order; use a higher magnetic field or sample at "
+                    "nuclear Larmor revival times 2k/(gamma*B).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return out_cpp
 
     pos_A = bath["positions_rel_A"]  # (N, 3)
     spins = bath["spins"]  # (N,)
@@ -690,6 +924,18 @@ def evaluate_cce_realization(
 
     l_cce2 = l_cce1 * np.prod(tilde_l2, axis=0)
     if int(spec.order) <= 2 or n_spins < 3:
+        if _warn_divergence:
+            _max_l_py = float(np.max(np.abs(l_cce2))) if l_cce2.size > 0 else 0.0
+            if (not np.all(np.isfinite(l_cce2))) or _max_l_py > 1.05:
+                import warnings as _warnings
+                _warnings.warn(
+                    f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
+                    f"(max |L| = {_max_l_py:.3g}), likely due to low-field ESEEM near-zero subcluster "
+                    "denominators or insufficient CCE order; use a higher magnetic field or sample at "
+                    "nuclear Larmor revival times 2k/(gamma*B).",
+                    UserWarning,
+                    stacklevel=2,
+                )
         return {
             "n_nuclear_spins": n_spins,
             "n_pairs": n_pairs,
@@ -779,6 +1025,18 @@ def evaluate_cce_realization(
             l_cce3 = l_cce3 * tilde3
 
     if int(spec.order) <= 3 or n_spins < 4:
+        if _warn_divergence:
+            _max_l_py = float(np.max(np.abs(l_cce3))) if l_cce3.size > 0 else 0.0
+            if (not np.all(np.isfinite(l_cce3))) or _max_l_py > 1.05:
+                import warnings as _warnings
+                _warnings.warn(
+                    f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
+                    f"(max |L| = {_max_l_py:.3g}), likely due to low-field ESEEM near-zero subcluster "
+                    "denominators or insufficient CCE order; use a higher magnetic field or sample at "
+                    "nuclear Larmor revival times 2k/(gamma*B).",
+                    UserWarning,
+                    stacklevel=2,
+                )
         return {
             "n_nuclear_spins": n_spins,
             "n_pairs": n_pairs,
@@ -889,6 +1147,19 @@ def evaluate_cce_realization(
             )
             l_cce4 = l_cce4 * tilde4
 
+    if _warn_divergence:
+        _max_l_py = float(np.max(np.abs(l_cce4))) if l_cce4.size > 0 else 0.0
+        if (not np.all(np.isfinite(l_cce4))) or _max_l_py > 1.05:
+            import warnings as _warnings
+            _warnings.warn(
+                f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
+                f"(max |L| = {_max_l_py:.3g}), likely due to low-field ESEEM near-zero subcluster "
+                "denominators or insufficient CCE order; use a higher magnetic field or sample at "
+                "nuclear Larmor revival times 2k/(gamma*B).",
+                UserWarning,
+                stacklevel=2,
+            )
+
     return {
         "n_nuclear_spins": n_spins,
         "n_pairs": n_pairs,
@@ -923,22 +1194,43 @@ def fit_cce_stretched_exponential(
     if t.size < 3:
         return {"T2_ms": float("nan"), "stretch_exponent": float("nan"), "fit_rmse": float("nan")}
 
-    # Detect non-monotonic ESEEM revivals (> 4% upward bounce after dropping)
-    diffs = np.diff(y_raw)
-    is_modulated = bool(use_upper_envelope_if_modulated and np.max(diffs) > 0.04 and t.size >= 8)
+    # Detect non-monotonic ESEEM revivals via grid-spacing-independent bounce above running minimum
+    running_min = np.minimum.accumulate(y_raw)
+    max_bounce = float(np.max(y_raw - running_min)) if y_raw.size > 1 else 0.0
+    is_modulated = bool(use_upper_envelope_if_modulated and max_bounce > 0.08 and t.size >= 8)
     if is_modulated:
-        # Select t=0 + local maxima + running reverse-cummax anchor points
+        # Select t=0 + future-unexceeded local maxima (revival peaks not exceeded by any later point)
+        rev_cummax = np.maximum.accumulate(y_raw[::-1])[::-1]
+        all_local_max: List[int] = []
         pk_mask = np.zeros(t.size, dtype=bool)
         pk_mask[0] = True
         for idx in range(1, t.size - 1):
             if y_raw[idx] >= y_raw[idx - 1] and y_raw[idx] >= y_raw[idx + 1]:
-                pk_mask[idx] = True
-        pk_mask[-1] = True
-        if int(np.sum(pk_mask)) >= 4:
+                all_local_max.append(idx)
+                if y_raw[idx] >= rev_cummax[idx] - 1.0e-12:
+                    pk_mask[idx] = True
+        if y_raw[-1] >= y_raw[-2] and y_raw[-1] >= rev_cummax[-1] - 1.0e-12:
+            all_local_max.append(t.size - 1)
+            pk_mask[-1] = True
+
+        # Warn if modulation is coarsely sampled (fewer than ~8 grid points per oscillation cycle)
+        if len(all_local_max) >= 2:
+            med_pts_per_cycle = float(np.median(np.diff(np.asarray(all_local_max, dtype=np.float64))))
+            if med_pts_per_cycle < 8.0:
+                import warnings as _warnings
+                _warnings.warn(
+                    f"Modulated echo curve is coarsely sampled ({med_pts_per_cycle:.1f} grid points per "
+                    "modulation peak); envelope fit T2 may be biased by aliasing. Use a finer grid or "
+                    "sample directly at revival times 2k/(gamma*B).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
+        if int(np.sum(pk_mask)) >= 3:
             t_fit = t[pk_mask]
             y_fit = y_raw[pk_mask]
         else:
-            t_fit, y_fit = t, np.maximum.accumulate(y_raw[::-1])[::-1]
+            t_fit, y_fit = t, rev_cummax
     else:
         t_fit, y_fit = t, y_raw
 
@@ -981,6 +1273,15 @@ def fit_cce_stretched_exponential(
     n_opt = float(lm["x"][1])
     pred_full = np.exp(-((np.maximum(0.0, t_fit) / t2_opt) ** n_opt))
     rmse = float(np.sqrt(np.mean((pred_full - y_fit) ** 2)))
+    if n_opt <= 0.305:
+        import warnings as _warnings
+        _warnings.warn(
+            f"Stretched-exponential fit exponent hit lower bound (n = {n_opt:.3f} <= 0.305, "
+            f"RMSE = {rmse:.3f}); T2 = {t2_opt:.4g} ms may be unreliable due to unresolved "
+            "modulation or non-exponential decay.",
+            UserWarning,
+            stacklevel=2,
+        )
     # If the optimizer hits the upper box ceiling (1e4 ms), the decay is unresolved on this window.
     if t2_opt >= 9.9e3:
         return {
@@ -1019,7 +1320,9 @@ def compute_cce_hahn_echo_t2(
     elif isinstance(spec_or_preset, Mapping):
         merged = dict(spec_or_preset)
         merged.update(preset_overrides)
-        if "preset_name" in merged and merged["preset_name"] != "custom" and "structure_or_cif" not in merged:
+        p_nm_raw = merged.get("preset_name", None)
+        p_nm_key = str(p_nm_raw).strip().lower().replace("-", "_") if p_nm_raw is not None else ""
+        if p_nm_raw is not None and p_nm_key in _KNOWN_PRESET_KEYS:
             p_nm = str(merged.pop("preset_name"))
             sp = get_cce_host_preset(p_nm, **merged)
         else:
@@ -1027,7 +1330,10 @@ def compute_cce_hahn_echo_t2(
                 import numbers as _numbers
 
                 bf = merged.pop("b_field_T")
-                if isinstance(bf, (_numbers.Real, np.floating, np.integer)) and not isinstance(bf, bool):
+                if (
+                    (isinstance(bf, (_numbers.Real, np.floating, np.integer)) and not isinstance(bf, bool))
+                    or (isinstance(bf, np.ndarray) and bf.ndim == 0)
+                ):
                     q_ax_in = merged.get("quantization_axis", CCESpec.quantization_axis)
                     if q_ax_in is None:
                         q_ax_in = (0.0, 0.0, 1.0)
@@ -1059,9 +1365,34 @@ def compute_cce_hahn_echo_t2(
             stacklevel=2,
         )
 
+    phys_bath = _estimate_bath_physics(sp.structure_or_cif, sp.abundance_overrides)
+    b_mag_T = float(np.linalg.norm(np.asarray(sp.b_ext_T, dtype=np.float64).reshape(3)))
+    dom_gamma = float(phys_bath["dominant_gamma_MHz_per_T"])
+    p_rev_ms: float | None = (
+        (2.0e-3 / (dom_gamma * b_mag_T))
+        if (dom_gamma > 0.0 and b_mag_T > 1.0e-12)
+        else None
+    )
+    use_revival_snapping = bool(
+        p_rev_ms is not None
+        and phys_bath["single_dominant_isotope"]
+        and p_rev_ms > 0.0
+        and b_mag_T < 0.5
+    )
+
+    def _build_auto_grid(t_max_val: float, n_pts: int) -> np.ndarray:
+        n_eff = max(9, int(n_pts))
+        raw = np.linspace(0.0, float(t_max_val), n_eff, dtype=np.float64)
+        if use_revival_snapping and p_rev_ms is not None and p_rev_ms <= float(t_max_val) / 3.0:
+            k_raw = np.unique(np.maximum(1, np.round(raw[1:] / p_rev_ms).astype(np.int64)))
+            if k_raw.size < 8:
+                k_raw = np.arange(1, max(9, int(round(float(t_max_val) / p_rev_ms))) + 1, dtype=np.int64)
+            return np.concatenate([np.array([0.0], dtype=np.float64), k_raw.astype(np.float64) * p_rev_ms])
+        return raw
+
     auto_time_window = times_ms is None
     if auto_time_window:
-        t_arr = np.linspace(0.0, float(sp.default_max_time_ms), max(9, int(n_time_points)), dtype=np.float64)
+        t_arr = _build_auto_grid(float(sp.default_max_time_ms), int(n_time_points))
     else:
         t_arr = np.asarray(times_ms, dtype=np.float64).reshape(-1)
     if t_arr.size < 3:
@@ -1136,6 +1467,7 @@ def compute_cce_hahn_echo_t2(
                     realization_seed=r_seed,
                     custom_site_hyperfine_Hz=custom_site_hyperfine_Hz,
                     use_cpp=False,
+                    _warn_divergence=False,
                 )
                 cr[r_idx] = np.real(ev["coherence"])
                 c1[r_idx] = np.real(ev["coherence_cce1"])
@@ -1163,7 +1495,7 @@ def compute_cce_hahn_echo_t2(
                 and tail_max > inv_e_thr
                 and float(np.min(env_mean)) < 0.995
             ):
-                t_arr = np.linspace(0.0, float(t_arr[-1]) * 3.0, t_arr.size, dtype=np.float64)
+                t_arr = _build_auto_grid(float(t_arr[-1]) * 3.0, int(n_time_points))
                 coh_reals, coh_cce1_reals, coh_cce2_reals, coh_cce3_reals, spin_counts, pair_counts, triple_counts, quad_counts = _eval_on_grid(t_arr)
                 coh_mean = np.mean(coh_reals, axis=0)
                 env_mean = np.abs(coh_mean)
@@ -1176,7 +1508,7 @@ def compute_cce_hahn_echo_t2(
     if n_r > 1:
         coh_se = np.sqrt(np.sum((coh_reals - coh_mean[None, :]) ** 2, axis=0) / float(n_r * (n_r - 1)))
     else:
-        coh_se = np.zeros_like(coh_mean)
+        coh_se = np.full_like(coh_mean, float("nan"))
 
     # Detect CCE cluster-expansion divergence (|L| > 1.05) without silent clipping
     max_abs_l_real = float(np.max(np.abs(coh_reals))) if coh_reals.size > 0 else 0.0
@@ -1184,7 +1516,22 @@ def compute_cce_hahn_echo_t2(
         _warnings.warn(
             f"CCE cluster expansion diverged beyond the physical bound |L(t)| <= 1 "
             f"(max |L| = {max_abs_l_real:.3g}), likely due to low-field ESEEM near-zero subcluster "
-            "denominators or insufficient CCE order; use a higher field or gCCE.",
+            "denominators or insufficient CCE order; use a higher magnetic field or sample at "
+            "nuclear Larmor revival times 2k/(gamma*B).",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    ends_before_first_revival = bool(
+        p_rev_ms is not None
+        and float(t_arr[-1]) < p_rev_ms
+        and b_mag_T > 1.0e-12
+    )
+    if ends_before_first_revival and p_rev_ms is not None:
+        _warnings.warn(
+            f"Simulated time window (t_max = {float(t_arr[-1]):.4g} ms) ends before the first nuclear "
+            f"Larmor revival 2/(gamma*B) = {p_rev_ms:.4g} ms; the initial single-spin ESEEM collapse is "
+            "not irreversible T2. Sample at revival times 2k/(gamma*B) or extend times_ms.",
             UserWarning,
             stacklevel=2,
         )
@@ -1206,17 +1553,33 @@ def compute_cce_hahn_echo_t2(
             UserWarning,
             stacklevel=2,
         )
-    elif t_arr.size >= 3 and float(env_mean[1]) < math.exp(-1.0):
-        _warnings.warn(
-            f"Coherence decayed below 1/e within the first time step (L(t_1={float(t_arr[1]):.4g} ms) = "
-            f"{float(env_mean[1]):.3f}); supply a finer/shorter times_ms grid to resolve T2 accurately.",
-            UserWarning,
-            stacklevel=2,
-        )
+    elif t_arr.size >= 3 and float(env_mean[1]) < math.exp(-1.0) and not ends_before_first_revival:
+        if fit_main["eseem_modulated"] or (p_rev_ms is not None and float(t_arr[1]) < p_rev_ms):
+            _warnings.warn(
+                f"Coherence dipped below 1/e at the first time step (L(t_1={float(t_arr[1]):.4g} ms) = "
+                f"{float(env_mean[1]):.3f}) under nuclear Larmor modulation; sample at revival times "
+                "2k/(gamma*B) to extract the irreversible T2 envelope.",
+                UserWarning,
+                stacklevel=2,
+            )
+        else:
+            _warnings.warn(
+                f"Coherence decayed below 1/e within the first time step (L(t_1={float(t_arr[1]):.4g} ms) = "
+                f"{float(env_mean[1]):.3f}); supply a finer/shorter times_ms grid to resolve T2 accurately.",
+                UserWarning,
+                stacklevel=2,
+            )
     if pair_counts and max(pair_counts) >= int(sp.max_pairs):
         _warnings.warn(
             f"CCE nuclear pair count hit max_pairs={int(sp.max_pairs)} cap; increase max_pairs or "
             "reduce bath_radius_A / pair_cutoff_A for converged T2.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if int(sp.order) >= 3 and triple_counts and max(triple_counts) >= int(sp.max_triples):
+        _warnings.warn(
+            f"CCE nuclear triple count hit max_triples={int(sp.max_triples)} cap; increase max_triples or "
+            "reduce triple_cutoff_A for converged CCE-3 T2.",
             UserWarning,
             stacklevel=2,
         )
@@ -1228,7 +1591,11 @@ def compute_cce_hahn_echo_t2(
         jk_n = np.zeros(n_r, dtype=np.float64)
         for r_idx in range(n_r):
             c_leave = (tot_c - coh_reals[r_idx]) / float(n_r - 1)
-            f_jk = fit_cce_stretched_exponential(t_arr, np.abs(c_leave))
+            f_jk = fit_cce_stretched_exponential(
+                t_arr,
+                np.abs(c_leave),
+                use_upper_envelope_if_modulated=bool(fit_main.get("eseem_modulated", False)),
+            )
             jk_t2[r_idx] = f_jk["T2_ms"]
             jk_n[r_idx] = f_jk["stretch_exponent"]
         if not np.all(np.isfinite(jk_t2)):
@@ -1250,8 +1617,8 @@ def compute_cce_hahn_echo_t2(
             else:
                 n_se = float("nan")
     else:
-        t2_se_ms = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")
-        n_se = 0.0 if math.isfinite(float(fit_main["T2_ms"])) else float("nan")
+        t2_se_ms = float("nan")
+        n_se = float("nan")
 
     return {
         "spec": sp.to_dict(),

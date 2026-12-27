@@ -529,59 +529,73 @@ def main() -> None:
     pos_mask = w_full_grid >= -1.0e-12
 
     sse_inv_t1_0p5: List[float] = []
+    sse_inv_t1_0p5_err: List[float] = []
     sse_inv_t1_1p1: List[float] = []
+    sse_inv_t1_1p1_err: List[float] = []
     bose_inv_t1_0p5: List[float] = []
     bose_inv_t1_1p1: List[float] = []
     max_sr_err = 0.0
     spectra_by_H: Dict[str, List[float]] = {}
+    n_nmr_seeds = 8
 
     for ih, ht in enumerate(nmr_fields):
-        res_dyn = run_sse_thermodynamics(
-            spec72,
-            nmr_temps,
-            energy_unit="meV",
-            field_tesla=(float(ht), 0.0, 0.0),
-            g_tensor_override=g_mat,
-            q_vectors=q_stars,
-            n_matsubara=12,
-            matsubara_tau_samples=2,
-            n_therm=1400,
-            n_sweeps=4800,
-            n_bins=12,
-            seed=9200 + 41 * ih,
-        )
-        c0 = continue_sse_dynamical_structure_factor(
-            res_dyn,
-            temp_index=0,
-            omegas_meV=w_full_grid,
-            method="maxent",
-            nmr_isotope="35Cl",
-            hyperfine_bonds=hf_bonds,
-            field_direction=(1.0, 0.0, 0.0),
-            sample_g_factor=g_a,
-        )
-        c1 = continue_sse_dynamical_structure_factor(
-            res_dyn,
-            temp_index=1,
-            omegas_meV=w_full_grid,
-            method="maxent",
-            nmr_isotope="35Cl",
-            hyperfine_bonds=hf_bonds,
-            field_direction=(1.0, 0.0, 0.0),
-            sample_g_factor=g_a,
-        )
-        assert c0.nmr_inv_t1_s_inv is not None and c1.nmr_inv_t1_s_inv is not None
-        sse_inv_t1_0p5.append(round(float(c0.nmr_inv_t1_s_inv), 5))
-        sse_inv_t1_1p1.append(round(float(c1.nmr_inv_t1_s_inv), 5))
-        max_sr_err = max(
-            max_sr_err,
-            float(c0.audit["max_static_sum_rule_rel_error"]),
-            float(c1.audit["max_static_sum_rule_rel_error"]),
-        )
-        if round(float(ht), 2) in (4.80, 5.93, 6.55):
-            # Brillouin-zone star-averaged longitudinal dynamic susceptibility chi''(w) for w >= 0
-            chi_im_avg = np.mean(c0.chi_imag_zz_per_meV[:, pos_mask], axis=0)
-            spectra_by_H[f"{ht:.2f}"] = _r(chi_im_avg, 5)
+        t1_05_samples: List[float] = []
+        t1_11_samples: List[float] = []
+        chi_im_samples: List[np.ndarray] = []
+        for s_idx in range(n_nmr_seeds):
+            res_dyn = run_sse_thermodynamics(
+                spec72,
+                nmr_temps,
+                energy_unit="meV",
+                field_tesla=(float(ht), 0.0, 0.0),
+                g_tensor_override=g_mat,
+                q_vectors=q_stars,
+                n_matsubara=12,
+                matsubara_tau_samples=2,
+                n_therm=1400,
+                n_sweeps=4800,
+                n_bins=12,
+                seed=9200 + 41 * ih + 1009 * s_idx,
+            )
+            c0 = continue_sse_dynamical_structure_factor(
+                res_dyn,
+                temp_index=0,
+                omegas_meV=w_full_grid,
+                method="maxent",
+                nmr_isotope="35Cl",
+                hyperfine_bonds=hf_bonds,
+                field_direction=(1.0, 0.0, 0.0),
+                sample_g_factor=g_a,
+            )
+            c1 = continue_sse_dynamical_structure_factor(
+                res_dyn,
+                temp_index=1,
+                omegas_meV=w_full_grid,
+                method="maxent",
+                nmr_isotope="35Cl",
+                hyperfine_bonds=hf_bonds,
+                field_direction=(1.0, 0.0, 0.0),
+                sample_g_factor=g_a,
+            )
+            assert c0.nmr_inv_t1_s_inv is not None and c1.nmr_inv_t1_s_inv is not None
+            t1_05_samples.append(float(c0.nmr_inv_t1_s_inv))
+            t1_11_samples.append(float(c1.nmr_inv_t1_s_inv))
+            max_sr_err = max(
+                max_sr_err,
+                float(c0.audit["max_static_sum_rule_rel_error"]),
+                float(c1.audit["max_static_sum_rule_rel_error"]),
+            )
+            if round(float(ht), 2) in (4.80, 5.93, 6.55):
+                chi_im_samples.append(np.mean(c0.chi_imag_zz_per_meV[:, pos_mask], axis=0))
+
+        arr05 = np.asarray(t1_05_samples, dtype=np.float64)
+        arr11 = np.asarray(t1_11_samples, dtype=np.float64)
+        sse_inv_t1_0p5.append(round(float(np.mean(arr05)), 5))
+        sse_inv_t1_0p5_err.append(round(float(np.std(arr05, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
+        sse_inv_t1_1p1.append(round(float(np.mean(arr11)), 5))
+        sse_inv_t1_1p1_err.append(round(float(np.std(arr11, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
+        if chi_im_samples:
+            spectra_by_H[f"{ht:.2f}"] = _r(np.mean(chi_im_samples, axis=0), 5)
 
         pt0 = bec_model._solve_point_state(0.50, float(ht))
         pt1 = bec_model._solve_point_state(1.10, float(ht))
@@ -589,7 +603,7 @@ def main() -> None:
         bose_inv_t1_1p1.append(round(bec_model.cl35_nmr_t1_rate_s_inv(1.10, float(ht), pt1["delta_eff_meV"], pt1["sigma_an_meV"]), 5))
 
     print(
-        f"[sse-dyn] Matsubara-MaxEnt 35Cl 1/T1 (9 fields x 2 temps, max sum-rule err={max_sr_err:.2e}) "
+        f"[sse-dyn] Matsubara-MaxEnt 35Cl 1/T1 (9 fields x 2 temps x {n_nmr_seeds} seeds, max sum-rule err={max_sr_err:.2e}) "
         f"finished in {time.perf_counter() - t_dyn:.2f}s"
     )
 
@@ -701,7 +715,10 @@ def main() -> None:
             "dome_tbkt_dilute_K": dome_tbkt_dilute,
             "nmr_fields_T": _r(nmr_fields, 2),
             "sse_inv_T1_0p5K": sse_inv_t1_0p5,
+            "sse_inv_T1_0p5K_err": sse_inv_t1_0p5_err,
             "sse_inv_T1_1p1K": sse_inv_t1_1p1,
+            "sse_inv_T1_1p1K_err": sse_inv_t1_1p1_err,
+            "sse_inv_T1_n_seeds": n_nmr_seeds,
             "bose_inv_T1_0p5K": bose_inv_t1_0p5,
             "bose_inv_T1_1p1K": bose_inv_t1_1p1,
             "maxent_sum_rule_rel_err": float(max_sr_err),
@@ -867,10 +884,127 @@ def update_sse_map_and_analytic_only() -> None:
     print(f"Updated sse.thermo_map + software provenance in {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 
+def update_sse_nmr_only() -> None:
+    """Recomputes the 8-seed SSE-MaxEnt 35Cl 1/T1 block and refreshes software provenance."""
+    out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
+    payload = json.loads(out_path.read_text(encoding="utf-8"))
+    j_mev = float(YBCL3_DEFAULT_PRESET["J_xy_meV"])
+    g_a = float(payload["bec"]["g_in_plane"])
+    g_c = float(payload["bec"]["g_out_of_plane"])
+    g_mat = np.diag([g_a, g_a, g_c])
+    spec72 = SpinModelSpec(family="kitaev_heisenberg", l1=6, l2=6, bc_x="periodic", bc_y="periodic", J=j_mev, K=0.0)
+
+    t_dyn = time.perf_counter()
+    a_off = float(YBCL3_DEFAULT_PRESET["cl35_hyperfine_offdiag_T_per_muB"])
+    a_ten = np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
+    hf_bonds = [((0.0, 0.0, 0.0), a_ten)]
+
+    b1_rec = np.array([2.0 * math.pi, -2.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
+    b2_rec = np.array([0.0, 4.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
+    q_stars = np.array(
+        [
+            (1.0 / 6.0) * b1_rec,
+            (2.0 / 6.0) * b1_rec,
+            (3.0 / 6.0) * b1_rec,
+            (1.0 / 6.0) * (b1_rec + b2_rec),
+            (2.0 / 6.0) * (b1_rec + b2_rec),
+            (2.0 / 6.0) * b1_rec + (1.0 / 6.0) * b2_rec,
+        ],
+        dtype=np.float64,
+    )
+    nmr_fields = np.asarray(payload["sse"]["nmr_fields_T"], dtype=np.float64)
+    nmr_temps = np.array([0.50, 1.10], dtype=np.float64)
+    w_full_grid = np.linspace(-2.20, 2.20, 221, dtype=np.float64)
+    pos_mask = w_full_grid >= -1.0e-12
+    n_nmr_seeds = 8
+
+    sse_inv_t1_0p5: List[float] = []
+    sse_inv_t1_0p5_err: List[float] = []
+    sse_inv_t1_1p1: List[float] = []
+    sse_inv_t1_1p1_err: List[float] = []
+    max_sr_err = 0.0
+    spectra_by_H: Dict[str, List[float]] = {}
+
+    for ih, ht in enumerate(nmr_fields):
+        t1_05_samples: List[float] = []
+        t1_11_samples: List[float] = []
+        chi_im_samples: List[np.ndarray] = []
+        for s_idx in range(n_nmr_seeds):
+            res_dyn = run_sse_thermodynamics(
+                spec72,
+                nmr_temps,
+                energy_unit="meV",
+                field_tesla=(float(ht), 0.0, 0.0),
+                g_tensor_override=g_mat,
+                q_vectors=q_stars,
+                n_matsubara=12,
+                matsubara_tau_samples=2,
+                n_therm=1400,
+                n_sweeps=4800,
+                n_bins=12,
+                seed=9200 + 41 * ih + 1009 * s_idx,
+            )
+            c0 = continue_sse_dynamical_structure_factor(
+                res_dyn,
+                temp_index=0,
+                omegas_meV=w_full_grid,
+                method="maxent",
+                nmr_isotope="35Cl",
+                hyperfine_bonds=hf_bonds,
+                field_direction=(1.0, 0.0, 0.0),
+                sample_g_factor=g_a,
+            )
+            c1 = continue_sse_dynamical_structure_factor(
+                res_dyn,
+                temp_index=1,
+                omegas_meV=w_full_grid,
+                method="maxent",
+                nmr_isotope="35Cl",
+                hyperfine_bonds=hf_bonds,
+                field_direction=(1.0, 0.0, 0.0),
+                sample_g_factor=g_a,
+            )
+            assert c0.nmr_inv_t1_s_inv is not None and c1.nmr_inv_t1_s_inv is not None
+            t1_05_samples.append(float(c0.nmr_inv_t1_s_inv))
+            t1_11_samples.append(float(c1.nmr_inv_t1_s_inv))
+            max_sr_err = max(
+                max_sr_err,
+                float(c0.audit["max_static_sum_rule_rel_error"]),
+                float(c1.audit["max_static_sum_rule_rel_error"]),
+            )
+            if round(float(ht), 2) in (4.80, 5.93, 6.55):
+                chi_im_samples.append(np.mean(c0.chi_imag_zz_per_meV[:, pos_mask], axis=0))
+
+        arr05 = np.asarray(t1_05_samples, dtype=np.float64)
+        arr11 = np.asarray(t1_11_samples, dtype=np.float64)
+        sse_inv_t1_0p5.append(round(float(np.mean(arr05)), 5))
+        sse_inv_t1_0p5_err.append(round(float(np.std(arr05, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
+        sse_inv_t1_1p1.append(round(float(np.mean(arr11)), 5))
+        sse_inv_t1_1p1_err.append(round(float(np.std(arr11, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
+        if chi_im_samples:
+            spectra_by_H[f"{ht:.2f}"] = _r(np.mean(chi_im_samples, axis=0), 5)
+
+    payload["sse"]["sse_inv_T1_0p5K"] = sse_inv_t1_0p5
+    payload["sse"]["sse_inv_T1_0p5K_err"] = sse_inv_t1_0p5_err
+    payload["sse"]["sse_inv_T1_1p1K"] = sse_inv_t1_1p1
+    payload["sse"]["sse_inv_T1_1p1K_err"] = sse_inv_t1_1p1_err
+    payload["sse"]["sse_inv_T1_n_seeds"] = n_nmr_seeds
+    payload["sse"]["maxent_sum_rule_rel_err"] = float(max_sr_err)
+    payload["sse"]["maxent_spectra_by_H_0p5K"] = spectra_by_H
+    payload["software"] = eq.software_provenance()
+    out_path.write_text(json.dumps(_sanitize_json(payload), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
+    print(
+        f"Updated 8-seed SSE-MaxEnt 35Cl 1/T1 (max sum-rule err={max_sr_err:.2e}) in {out_path} "
+        f"in {time.perf_counter() - t_dyn:.2f}s"
+    )
+
+
 if __name__ == "__main__":
     if "--update-analytic-only" in sys.argv:
         update_analytic_and_exp_only()
     elif "--update-sse-map-only" in sys.argv:
         update_sse_map_and_analytic_only()
+    elif "--update-sse-nmr-only" in sys.argv:
+        update_sse_nmr_only()
     else:
         main()

@@ -603,10 +603,11 @@ class TestSSEQuantitativeValidation(unittest.TestCase):
         XXZ (J_z = J_xy / 2, Zeeman energy g_a mu_B 3 T along c) case: SSE u, C, <S^z> (all fields) and chi (H = 0) vs the stored equipoise
         U(1)-sector cTPQ reference on the identical cluster (`_HONEYCOMB18_CTPQ_REF`), within 4 combined sigma.
 
-        In-field chi is not compared here: equipoise's FTLM / cTPQ `chi_kubo_tensor[:, 2, 2]` along a finite
-        conserved field is biased low (12-site check: 0.321 (U(1)-sector cTPQ), 0.360 (FTLM, 20 samples) vs exact
-        0.433 /meV at 5.4 T, 1.5 K), so in-field chi is validated against exact ED (12 sites), exact few-magnon
-        sectors (72 sites), exact dimers and the `int chi dh = Delta M` identity instead.
+        In-field chi is not compared against `_HONEYCOMB18_CTPQ_REF` here: that stored historical reference
+        predates the v0.18.0 finite-field longitudinal `FTLM`/`cTPQ` `chi_zz` canonical-subtraction fix
+        (`V16-77`; previously biased low along a finite conserved field), so in-field chi is validated
+        against exact ED (12 sites), exact few-magnon sectors (72 sites), exact dimers and the
+        `int chi dh = Delta M` identity instead.
         """
         temps = np.asarray(_HONEYCOMB18_T_K)
         self.assertEqual(len(_HONEYCOMB18_CTPQ_REF), 5)

@@ -618,6 +618,11 @@ def run_flex(
     nk_tot = int(np.prod(nk_tup))
     m = int(wtb.num_wann)
     pb = kernel.pairs
+    if int(pb.num_orb) != m:
+        raise ValueError(
+            f"InteractionKernel orbital dimension ({pb.num_orb}) does not match "
+            f"WannierTightBinding num_wann ({m})."
+        )
     cpp_mod = _get_flex_cpp() if bool(use_cpp) else None
     pair_factor = 1.5 if cpp_mod is not None else 3.0
     orb_factor = 3.0 if cpp_mod is not None else 4.0

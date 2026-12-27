@@ -1041,7 +1041,10 @@ class WannierTightBinding:
             raise ValueError("hopping_block_meV requires (site_u, 0) != (site_v, cell_shift); use onsite_block_meV.")
         idx = self._find_r_index(sh)
         if idx is None:
-            return np.zeros((len(orbs_u), len(orbs_v)), dtype=np.complex128)
+            raise ValueError(
+                f"Lattice shift R={sh} not found in WannierTightBinding "
+                f"(available R vectors include {self.r_vectors[:8].tolist()})."
+            )
         return -(self.h_r_meV[idx][np.ix_(orbs_u, orbs_v)] / float(self.ndegen[idx]))
 
     def bloch_hamiltonian_meV(self, k_frac: Sequence[float], *, shift_fermi: bool = True) -> np.ndarray:
@@ -1136,10 +1139,18 @@ class WannierTightBinding:
         if not math.isfinite(u_scale) or not math.isfinite(intra_scale):
             raise ValueError("Hopping scale factors must be finite.")
 
+        valid_sites = sorted(set(int(s) for s in self.orbital_site_indices))
+        valid_site_set = set(valid_sites)
         pair_scales: Dict[Tuple[int, int], float] = {}
         if site_pair_hopping_scales is not None:
             for (su, sv), sval in site_pair_hopping_scales.items():
-                key = (min(int(su), int(sv)), max(int(su), int(sv)))
+                iu, iv = int(su), int(sv)
+                if iu not in valid_site_set or iv not in valid_site_set:
+                    raise ValueError(
+                        f"site_pair_hopping_scales key {(su, sv)!r} references unknown site index; "
+                        f"valid 0-based site indices are {valid_sites}."
+                    )
+                key = (min(iu, iv), max(iu, iv))
                 fv = float(sval)
                 if not math.isfinite(fv):
                     raise ValueError(f"Non-finite site pair hopping scale for {(su, sv)!r}.")
@@ -4915,6 +4926,8 @@ class AbInitioMaterialModel:
 
         # Note: when local frames R_i make g_i sublattice-dependent, compute exact multi-g Kubo chi_{ab}(T)
         # directly when P <= 12 (or reject non-uniform g_i on uniform-g purification/ftlm unless P <= 12)!
+        thermo_converged: bool = True
+        thermo_warnings: List[str] = []
         if not uniform_g:
             if sp.P > 12:
                 raise SolverRefusalError(
@@ -4950,6 +4963,12 @@ class AbInitioMaterialModel:
             assert r_pu.chi_kubo_tensor_emu_per_mol is not None
             chi_arr = r_pu.chi_kubo_tensor_emu_per_mol
             method_used = "purification"
+            thermo_converged = bool(getattr(r_pu, "converged", True))
+            thermo_warnings.extend(str(w) for w in (getattr(r_pu, "warnings", None) or ()))
+            if not thermo_converged and not thermo_warnings:
+                thermo_warnings.append(
+                    f"Purification thermodynamics did not converge at chi_max={chi_max}."
+                )
         elif ts_mode == "metts":
             r_mt = run_metts_thermodynamics(
                 sp,
@@ -4963,6 +4982,8 @@ class AbInitioMaterialModel:
             assert r_mt.chi_kubo_tensor_emu_per_mol is not None
             chi_arr = r_mt.chi_kubo_tensor_emu_per_mol
             method_used = "metts"
+            thermo_converged = bool(getattr(r_mt, "converged", True))
+            thermo_warnings.extend(str(w) for w in (getattr(r_mt, "warnings", None) or ()))
         else:
             raise ValueError(f"Unsupported thermo_solver {thermo_solver!r}.")
 
@@ -5099,7 +5120,8 @@ class AbInitioMaterialModel:
             "eta_Q": probe_meta["eta_Q"],
             "spectra": spectra,
             "moriya_t1": t1_out,
-            "warnings": probe_meta["warnings"],
+            "converged": thermo_converged,
+            "warnings": list(probe_meta.get("warnings") or ()) + thermo_warnings,
         }
 
     def to_dict(self) -> Dict[str, Any]:
@@ -5776,7 +5798,7 @@ def parse_qe_projwfc_output(
     atomic_states: List[Dict[str, Any]] = []
     atom_elements: Dict[int, str] = {}
     for m_st in re.finditer(
-        r"state #\s*(\d+):\s*atom\s+(\d+)\s*\(([A-Za-z0-9_]+)\s*\),\s*wfc\s+(\d+)\s*\(([^)]+)\)",
+        r"state #\s*(\d+):\s*atom\s+(\d+)\s*\(([A-Za-z0-9_*-]+)\s*\),\s*wfc\s+(\d+)\s*\(([^)]+)\)",
         txt,
     ):
         st_id = int(m_st.group(1))
@@ -5876,14 +5898,18 @@ def parse_qe_projwfc_output(
                 else:
                     target_orbs[k_name] = k_val
 
-    # Resolve Fermi energy
+    # Resolve Fermi energy (preserving spin-resolved up/down Fermi energies for fixed-magnetization runs)
     ef: float | None = float(fermi_energy_eV) if fermi_energy_eV is not None else None
+    ef_up: float | None = None
+    ef_dw: float | None = None
     if ef is None and pw_out_text_or_path is not None:
         pw_info = parse_qe_pw_output(pw_out_text_or_path)
         if pw_info["fermi_energy_eV"] is not None:
             ef = float(pw_info["fermi_energy_eV"])
         elif pw_info["two_fermi_energies_eV"] is not None:
-            ef = 0.5 * (float(pw_info["two_fermi_energies_eV"][0]) + float(pw_info["two_fermi_energies_eV"][1]))
+            ef_up = float(pw_info["two_fermi_energies_eV"][0])
+            ef_dw = float(pw_info["two_fermi_energies_eV"][1])
+            ef = 0.5 * (ef_up + ef_dw)
         else:
             pw_txt = _read_text_or_path(pw_out_text_or_path)
             m_homo = re.findall(r"highest occupied(?:,\s*lowest unoccupied)? level\s*\(ev\):\s*([+-]?[0-9.]+)", pw_txt, flags=re.IGNORECASE)
@@ -5896,7 +5922,77 @@ def parse_qe_projwfc_output(
     pdos_by_atom_shell: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
     if pdos_dir is not None:
+        import io as _io
         import warnings as _warnings
+
+        def _load_qe_pdos_table(fpath: pathlib.Path) -> np.ndarray:
+            raw_txt = fpath.read_text(encoding="utf-8", errors="replace")
+            fixed_lines: List[str] = []
+            for ln in raw_txt.splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                # Repair Fortran 3-digit exponents missing 'E' (e.g., 0.100-103 -> 0.100E-103)
+                s = re.sub(r"(?<=[0-9])([+-]\d{3})\b", r"E\1", s)
+                fixed_lines.append(s)
+            if not fixed_lines:
+                return np.empty((0, 0), dtype=np.float64)
+            return np.loadtxt(_io.StringIO("\n".join(fixed_lines)), ndmin=2)
+
+        def _collapse_kresolved_dos(
+            arr_in: np.ndarray,
+            hdr_line: str,
+            is_spin_pol_flag: bool,
+        ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], bool]:
+            """
+            Return `(e_grid, col1, col2_or_None, is_kresolved)` where `col1`/`col2` are DOS(E)
+            (or spin-up / spin-down DOS(E)), averaging over `ik` when `kresolveddos` is present
+            and applying the QE factor-of-2 spin degeneracy when non-spin-polarized.
+            """
+            hdr_words = re.findall(r"[a-z_]+", hdr_line.lower())
+            is_kres = bool(hdr_words and hdr_words[0] == "ik")
+            if not is_kres:
+                e_g = arr_in[:, 0]
+                if is_spin_pol_flag and arr_in.shape[1] >= 3:
+                    return e_g, arr_in[:, 1], arr_in[:, 2], False
+                return e_g, arr_in[:, 1], None, False
+
+            if arr_in.shape[1] < 3:
+                raise ValueError("k-resolved PDOS file has fewer than 3 columns (expected ik, E, DOS...).")
+            ik_col = np.rint(arr_in[:, 0]).astype(np.int64)
+            uniq_ik = np.unique(ik_col)
+            n_k_pts = int(uniq_ik.size)
+            if n_k_pts == 0:
+                return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), None, True
+            m0 = ik_col == uniq_ik[0]
+            e_ref = arr_in[m0, 1]
+            ord0 = np.argsort(e_ref)
+            e_ref = e_ref[ord0]
+            sum_c1 = np.zeros_like(e_ref, dtype=np.float64)
+            has_c2 = bool(is_spin_pol_flag and arr_in.shape[1] >= 4)
+            sum_c2 = np.zeros_like(e_ref, dtype=np.float64) if has_c2 else None
+            for ik_val in uniq_ik:
+                mk = ik_col == ik_val
+                ek = arr_in[mk, 1]
+                ok = np.argsort(ek)
+                ek = ek[ok]
+                c1k = arr_in[mk, 2][ok]
+                if ek.size == e_ref.size and float(np.max(np.abs(ek - e_ref))) <= 1.0e-8:
+                    sum_c1 += c1k
+                else:
+                    sum_c1 += np.interp(e_ref, ek, c1k, left=0.0, right=0.0)
+                if has_c2 and sum_c2 is not None:
+                    c2k = arr_in[mk, 3][ok]
+                    if ek.size == e_ref.size and float(np.max(np.abs(ek - e_ref))) <= 1.0e-8:
+                        sum_c2 += c2k
+                    else:
+                        sum_c2 += np.interp(e_ref, ek, c2k, left=0.0, right=0.0)
+            # projwfc.x kresolveddos assigns weight 1 per k-point (partialdos.f90);
+            # non-spin-polarized runs need factor 2 for spin degeneracy.
+            scale = (1.0 if is_spin_pol_flag else 2.0) / float(n_k_pts)
+            return e_ref, sum_c1 * scale, (sum_c2 * scale if sum_c2 is not None else None), True
+
+        kres_warned = False
 
         pdir = pathlib.Path(pdos_dir)
         all_tot_files = sorted(pdir.glob("*.pdos_tot"))
@@ -5939,22 +6035,33 @@ def parse_qe_projwfc_output(
                 m_ef_hdr = re.search(r"EFermi\s*=\s*([+-]?[0-9.]+)\s*eV", first_line, flags=re.IGNORECASE)
                 if m_ef_hdr:
                     ef = float(m_ef_hdr.group(1))
-            arr_tot = np.loadtxt(tot_path, comments="#", ndmin=2)
+            arr_tot = _load_qe_pdos_table(tot_path)
             if arr_tot.size > 0 and ef is not None:
-                e_tot = arr_tot[:, 0]
                 hdr_tokens = set(re.findall(r"[a-z_]+", first_line.lower()))
-                if ("dosdw" in hdr_tokens) and (arr_tot.shape[1] >= 3):
-                    dos_tot = arr_tot[:, 1] + arr_tot[:, 2]
+                tot_spin_pol = "dosdw" in hdr_tokens
+                e_tot, c1_tot, c2_tot, is_kres_tot = _collapse_kresolved_dos(arr_tot, first_line, tot_spin_pol)
+                if is_kres_tot and not kres_warned:
+                    _warnings.warn(
+                        "kresolveddos PDOS files detected: averaging over k-points with uniform weights "
+                        "(irreducible symmetry k-point weights are not recorded in projwfc.x kresolveddos files).",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    kres_warned = True
+                if c2_tot is not None and ef_up is not None and ef_dw is not None:
+                    d_u, _, _, _, _ = _integrate_pdos_moments(e_tot, c1_tot, ef_up)
+                    d_d, _, _, _, _ = _integrate_pdos_moments(e_tot, c2_tot, ef_dw)
+                    total_dos_at_ef = float(d_u + d_d)
                 else:
-                    dos_tot = arr_tot[:, 1]
-                total_dos_at_ef, _, _, _, _ = _integrate_pdos_moments(e_tot, dos_tot, ef)
+                    dos_tot = (c1_tot + c2_tot) if c2_tot is not None else c1_tot
+                    total_dos_at_ef, _, _, _, _ = _integrate_pdos_moments(e_tot, dos_tot, ef)
 
         el_acc: Dict[str, Dict[str, Any]] = {}
         at_acc: Dict[Tuple[int, str], Dict[str, Any]] = {}
 
         for fpath in atm_files:
             m_fn = re.search(
-                r"pdos_atm#(\d+)\(([A-Za-z0-9_]+)\)_wfc#(\d+)\(([A-Za-z0-9_.+-]+)\)",
+                r"pdos_atm#(\d+)\(([A-Za-z0-9_*-]+)\)_wfc#(\d+)\(([A-Za-z0-9_.+-]+)\)",
                 fpath.name,
             )
             if not m_fn:
@@ -5967,16 +6074,53 @@ def parse_qe_projwfc_output(
 
             lines_hdr = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
             hdr = lines_hdr[0] if lines_hdr else ""
-            arr = np.loadtxt(fpath, comments="#", ndmin=2)
+            arr = _load_qe_pdos_table(fpath)
             if arr.size == 0:
                 continue
-            e_grid = arr[:, 0]
             atm_tokens = set(re.findall(r"[a-z_]+", hdr.lower()))
             is_spin_pol = ("ldosdw" in atm_tokens) or ("dosdw" in atm_tokens)
-            ldos = (arr[:, 1] + arr[:, 2]) if (is_spin_pol and arr.shape[1] >= 3) else arr[:, 1]
+            e_grid, c1_atm, c2_atm, is_kres_atm = _collapse_kresolved_dos(arr, hdr, is_spin_pol)
+            if is_kres_atm and not kres_warned:
+                _warnings.warn(
+                    "kresolveddos PDOS files detected: averaging over k-points with uniform weights "
+                    "(irreducible symmetry k-point weights are not recorded in projwfc.x kresolveddos files).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                kres_warned = True
+            ldos = (c1_atm + c2_atm) if c2_atm is not None else c1_atm
 
             if ef is not None:
-                ldos_ef, occ_w, occ_c, full_w, full_c = _integrate_pdos_moments(e_grid, ldos, ef)
+                if c2_atm is not None and ef_up is not None and ef_dw is not None:
+                    l_u, ow_u, oc_u, fw_u, fc_u = _integrate_pdos_moments(e_grid, c1_atm, ef_up)
+                    l_d, ow_d, oc_d, fw_d, fc_d = _integrate_pdos_moments(e_grid, c2_atm, ef_dw)
+                    ldos_ef = float(l_u + l_d)
+                    occ_w = float(ow_u + ow_d)
+                    full_w = float(fw_u + fw_d)
+                    occ_c = (
+                        float(
+                            (
+                                (ow_u * (oc_u + ef_up - ef) if oc_u is not None else 0.0)
+                                + (ow_d * (oc_d + ef_dw - ef) if oc_d is not None else 0.0)
+                            )
+                            / occ_w
+                        )
+                        if occ_w > 1.0e-15
+                        else None
+                    )
+                    full_c = (
+                        float(
+                            (
+                                (fw_u * (fc_u + ef_up - ef) if fc_u is not None else 0.0)
+                                + (fw_d * (fc_d + ef_dw - ef) if fc_d is not None else 0.0)
+                            )
+                            / full_w
+                        )
+                        if full_w > 1.0e-15
+                        else None
+                    )
+                else:
+                    ldos_ef, occ_w, occ_c, full_w, full_c = _integrate_pdos_moments(e_grid, ldos, ef)
             else:
                 order_e = np.argsort(e_grid)
                 eg = np.asarray(e_grid, dtype=np.float64)[order_e]
@@ -7526,7 +7670,7 @@ def parse_qe_atomic_proj_wannier(
     atom_indices_1based: Sequence[int] | None = None,
     kpoints_crystal: Sequence[Sequence[float]] | np.ndarray | None = None,
     spin_channel: int = 1,
-    energy_window_eV: Tuple[float, float] = (-3.5, 4.5),
+    energy_window_eV: Tuple[float, float] | None = None,
     fermi_energy_eV: float | None = None,
     energy_unit: Literal["meV", "eV"] = "meV",
     unwrap_sites_to_home_cell: bool = True,
@@ -7537,6 +7681,7 @@ def parse_qe_atomic_proj_wannier(
     window_smearing_eV: Tuple[float, float] = (0.2, 0.2),
     min_svd_singular_value: float = 1.0e-3,
     hopping_cutoff: float = 1.0e-6,
+    alat_angstrom: float | None = None,
 ) -> Dict[str, Any]:
     r"""
     One-shot SVD Lowdin projected-Wannier `H(R)` reconstruction directly from a Quantum ESPRESSO
@@ -7683,7 +7828,11 @@ def parse_qe_atomic_proj_wannier(
                 arr = np.array(raw, dtype=np.float64).reshape(-1, 2)
                 ovp[ik, : len(arr), col] = arr[:, 0] + 1j * arr[:, 1]
 
-    emin, emax = float(energy_window_eV[0]), float(energy_window_eV[1])
+    explicit_window = energy_window_eV is not None
+    if energy_window_eV is None:
+        emin, emax = (-math.inf, math.inf) if nbnd == n_orb else (-3.5, 4.5)
+    else:
+        emin, emax = float(energy_window_eV[0]), float(energy_window_eV[1])
     hk_all = np.zeros((nk, n_orb, n_orb), dtype=np.complex128)
     min_svals: List[float] = []
     mean_weights: List[float] = []
@@ -7702,11 +7851,21 @@ def parse_qe_atomic_proj_wannier(
             f_w = 0.25 * _erfc((emin - ek) / s_lo) * _erfc((ek - emax) / s_hi)
             sel = np.where(f_w > 1.0e-12)[0]
             if len(sel) < n_orb:
+                if explicit_window or nbnd < n_orb:
+                    raise ValueError(
+                        f"energy_window_eV={energy_window_eV} contains only {len(sel)} band(s) at k={ik}, "
+                        f"fewer than num_wann={n_orb}."
+                    )
                 sel = np.arange(nbnd)
             a_sub = ovp[ik, sel, :] * f_w[sel, None]
         else:
             cand = np.where((ek >= emin) & (ek <= emax))[0]
             if len(cand) < n_orb:
+                if explicit_window or nbnd < n_orb:
+                    raise ValueError(
+                        f"energy_window_eV={energy_window_eV} contains only {len(cand)} band(s) at k={ik}, "
+                        f"fewer than num_wann={n_orb}."
+                    )
                 cand = np.arange(nbnd)
             sel = cand[np.argsort(w_sub[cand])[-n_orb:]]
             sel = sel[np.argsort(ek[sel])]
@@ -7773,8 +7932,10 @@ def parse_qe_atomic_proj_wannier(
     def _validate_and_order_crystal_kgrid(
         k_frac_in: np.ndarray,
         hk_in: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Validate a uniform (nkx, nky, nkz) crystal k-grid modulo integers and reorder to kz-fastest."""
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Validate a uniform (nkx, nky, nkz) crystal k-grid modulo integers and reorder to kz-fastest.
+        Returns `(k_ordered_01, k_raw_ordered, hk_ordered)` preserving the raw unwrapped/wrapped
+        file k-points for Bloch phase stripping."""
         dims = np.array([nkx, nky, nkz], dtype=np.float64)
         dims_i = np.array([nkx, nky, nkz], dtype=np.int64)
         # Canonical shift in [0, 1/n_ax) so Gamma stays at (0, 0, 0) whenever present
@@ -7811,11 +7972,12 @@ def parse_qe_atomic_proj_wannier(
             [ix_g + k0_canon[0], iy_g + k0_canon[1], iz_g + k0_canon[2]],
             axis=-1,
         ).reshape(nk, 3)
-        return k_ordered, hk_in[order]
+        return k_ordered, k_frac_in[order].copy(), hk_in[order]
 
+    cell_ws_inferred: np.ndarray | None = None
     if kpoints_crystal is not None:
         k_cryst_in = np.asarray(kpoints_crystal, dtype=np.float64).reshape(nk, 3)
-        k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_cryst_in, hk_all)
+        k_cryst, k_cryst_raw, hk_all = _validate_and_order_crystal_kgrid(k_cryst_in, hk_all)
     elif len(kp_nodes) == nk:
         k_xml = np.zeros((nk, 3), dtype=np.float64)
         for ik, kn in enumerate(kp_nodes):
@@ -7825,13 +7987,36 @@ def parse_qe_atomic_proj_wannier(
             k_xml[ik, :] = vals_k[:3]
         if structure is not None:
             cell_k = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
-            b_struct = np.linalg.inv(cell_k).T * float(np.linalg.norm(cell_k[0]))
-            k_frac_from_struct = k_xml @ np.linalg.inv(b_struct)
+            # In QE atomic_proj.xml, k_xml = k_frac @ inv(cell_k).T * alat, so
+            # u_mat = k_xml @ cell_k.T = alat * k_frac regardless of whether alat == |a1|
+            # (e.g. fcc/bcc/bct primitive cells or relaxed cells).
+            u_mat = k_xml @ cell_k.T
+            if alat_angstrom is not None:
+                alat_use = float(alat_angstrom)
+                if not math.isfinite(alat_use) or alat_use <= 0.0:
+                    raise ValueError(f"alat_angstrom must be positive finite, got {alat_angstrom!r}.")
+            else:
+                alat_cands: List[float] = []
+                for ax, n_ax in enumerate((nkx, nky, nkz)):
+                    if n_ax <= 1:
+                        continue
+                    u_ax = np.sort(u_mat[:, ax])
+                    tol_u = 1.0e-5 * max(1.0, float(np.max(np.abs(u_ax))))
+                    clusters = [float(u_ax[0])]
+                    for v in u_ax[1:]:
+                        if float(v) - clusters[-1] > tol_u:
+                            clusters.append(float(v))
+                    if len(clusters) >= 2:
+                        step_ax = float(np.min(np.diff(clusters)))
+                        if step_ax > 1.0e-12:
+                            alat_cands.append(float(n_ax) * step_ax)
+                alat_use = float(np.median(alat_cands)) if alat_cands else float(np.linalg.norm(cell_k[0]))
+            k_frac_from_struct = u_mat / alat_use
             try:
-                k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_frac_from_struct, hk_all)
+                k_cryst, k_cryst_raw, hk_all = _validate_and_order_crystal_kgrid(k_frac_from_struct, hk_all)
             except ValueError as exc_cart:
                 try:
-                    k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_xml, hk_all)
+                    k_cryst, k_cryst_raw, hk_all = _validate_and_order_crystal_kgrid(k_xml, hk_all)
                 except ValueError:
                     raise exc_cart from None
         else:
@@ -7854,13 +8039,24 @@ def parse_qe_atomic_proj_wannier(
                         raise ValueError(f"Degenerate <K-POINT> grid along axis {ax} in atomic_proj.xml.")
                     active_axes.append(ax)
                     b_rows.append(b_ax)
+            # Infer real-space metric (up to scalar alat) from reciprocal basis vectors for Wigner-Seitz selection
+            if len(active_axes) == 3:
+                b_full = np.vstack(b_rows)
+                if abs(float(np.linalg.det(b_full))) > 1.0e-12:
+                    cell_ws_inferred = np.linalg.inv(b_full).T
+            elif len(active_axes) == 2:
+                b_full = np.zeros((3, 3), dtype=np.float64)
+                b_full[active_axes[0]] = b_rows[0]
+                b_full[active_axes[1]] = b_rows[1]
+                missing_ax = ({0, 1, 2} - set(active_axes)).pop()
+                cr = np.cross(b_rows[0], b_rows[1])
+                cr_norm = float(np.linalg.norm(cr))
+                if cr_norm > 1.0e-12:
+                    b_scale = math.sqrt(float(np.linalg.norm(b_rows[0])) * float(np.linalg.norm(b_rows[1])))
+                    b_full[missing_ax] = (cr / cr_norm) * b_scale
+                    if abs(float(np.linalg.det(b_full))) > 1.0e-12:
+                        cell_ws_inferred = np.linalg.inv(b_full).T
             # Validate uniform tensor-product grid consistency (allowing reciprocal-vector wrapping)
-            ix_g, iy_g, iz_g = np.meshgrid(
-                np.arange(nkx, dtype=np.float64) / float(nkx),
-                np.arange(nky, dtype=np.float64) / float(nky),
-                np.arange(nkz, dtype=np.float64) / float(nkz),
-                indexing="ij",
-            )
             scale_k = max(1.0, float(np.max(np.abs(kg))))
             if active_axes:
                 b_act_mat = np.vstack(b_rows)  # (n_act, 3)
@@ -7878,19 +8074,21 @@ def parse_qe_atomic_proj_wannier(
                         "<K-POINT> entries in atomic_proj.xml do not form a uniform grid or have nonzero shift along a 1-point axis; pass `structure` or `kpoints_crystal`."
                     )
                 for idx_a, ax in enumerate(active_axes):
-                    k_frac_inf[:, ax] = k0_proj[idx_a] + c_wrapped[idx_a]
-                k_cryst, hk_all = _validate_and_order_crystal_kgrid(k_frac_inf, hk_all)
+                    k_frac_inf[:, ax] = k0_proj[idx_a] + c_proj[idx_a]
+                k_cryst, k_cryst_raw, hk_all = _validate_and_order_crystal_kgrid(k_frac_inf, hk_all)
             else:
                 if float(np.linalg.norm(k0)) > 1.0e-6:
                     raise ValueError(
                         "<K-POINT> is shifted away from Gamma on a 1x1x1 grid without `structure` or `kpoints_crystal`."
                     )
                 k_cryst = np.zeros((1, 3), dtype=np.float64)
+                k_cryst_raw = k_cryst.copy()
     else:
         k_cryst = np.array(
             [(ix / nkx, iy / nky, iz / nkz) for ix in range(nkx) for iy in range(nky) for iz in range(nkz)],
             dtype=np.float64,
         )
+        k_cryst_raw = k_cryst.copy()
 
     k_cryst_grid = k_cryst.reshape(nkx, nky, nkz, 3)
     k0_shift = k_cryst_grid[0, 0, 0].copy()
@@ -7910,8 +8108,11 @@ def parse_qe_atomic_proj_wannier(
     def _apply_sgn(sgn: float) -> np.ndarray:
         if sgn == 0.0:
             return hk_all
-        df = f_orb[:, None, :] - f_orb[None, :, :]
-        ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst, df))
+        # Strip Bloch sublattice phase using the raw unshifted orbital fractional coordinates
+        # and raw file k-points (before 0..1 wrapping) so reciprocal-lattice shifts cancel cleanly.
+        f_phase = f_orb_raw if f_orb_raw is not None else f_orb
+        df = f_phase[:, None, :] - f_phase[None, :, :]
+        ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst_raw, df))
         return hk_all * ph
 
     def _max_imag_hr_eV(hk_c: np.ndarray) -> float:
@@ -7995,15 +8196,16 @@ def parse_qe_atomic_proj_wannier(
                 )
 
     # Pair-aware minimum-distance Wigner-Seitz replica selection with equal tie-splitting (ndegen = 1)
-    cell_ws = (
-        np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
-        if structure is not None
-        else np.eye(3, dtype=np.float64)
-    )
+    if structure is not None:
+        cell_ws = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+    elif cell_ws_inferred is not None:
+        cell_ws = cell_ws_inferred
+    else:
+        cell_ws = np.eye(3, dtype=np.float64)
     min_lat_len = float(np.min(np.linalg.norm(cell_ws, axis=1)))
     tau_ws = (
         f_orb_raw.copy()
-        if (f_orb_raw is not None and sgn_chosen == 0.0)
+        if f_orb_raw is not None
         else np.zeros((n_orb, 3), dtype=np.float64)
     )
     sx_rng = range(-2, 3)

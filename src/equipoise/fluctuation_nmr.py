@@ -295,6 +295,7 @@ def rpa_spin_spectral_slope(
     out_d: Dict[str, Any] = {"x0": x0, "chi_spin": chi, "y0": y0, "y_spin": y, "eta": e, "alpha_spin": alpha, "pairs": pb}
     if y0_wide is not None:
         yw = d @ y0_wide @ d_adj
+        out_d["y0_wide"] = y0_wide
         out_d["y_spin_wide"] = 0.5 * (yw + np.conj(np.swapaxes(yw, -1, -2)))
     return out_d
 
@@ -365,9 +366,13 @@ def nmr_observables(
     chi0_q0 = slope["x0"][0, 0][np.ix_(dens, dens)].real
     chi_q0 = slope["chi_spin"][0, 0][np.ix_(dens, dens)].real
     y_wide = dd(slope["y_spin_wide"]) if ("y_spin_wide" in slope) else None
+    y_bare_wide = dd(slope["y0_wide"]) if ("y0_wide" in slope) else None
 
     b = np.asarray(field_direction, dtype=np.float64).reshape(3)
-    b = b / max(float(np.linalg.norm(b)), 1.0e-300)
+    b_norm = float(np.linalg.norm(b))
+    if not math.isfinite(b_norm) or b_norm <= 0.0:
+        raise ValueError(f"field_direction must be a finite non-zero 3-vector, got {field_direction!r}.")
+    b = b / b_norm
     p_perp = np.eye(3) - np.outer(b, b)
     q = _q_grid(n1, n2).reshape(nq, 2)
     temperature_K = float(ns.kT) * unit / _K_B_EV_PER_K
@@ -404,8 +409,28 @@ def nmr_observables(
             yy = y if left is None else np.einsum("ab,qbc,cd->qad", left, y, right)
             return prefactor * float(np.real(np.einsum("qab,qab->", g_ab, yy))) / float(nq)
 
-        inv_t1t = rate(y_rpa)
-        inv_t1t_bare = rate(y_bare)
+        inv_t1t_raw = rate(y_rpa)
+        inv_t1t_bare_raw = rate(y_bare)
+        inv_t1t = inv_t1t_raw
+        inv_t1t_bare = inv_t1t_bare_raw
+        broadening_sens_rel: float | None = None
+        if y_wide is not None:
+            inv_t1t_wide = rate(y_wide)
+            broadening_sens_rel = abs(inv_t1t_wide - inv_t1t_raw) / max(abs(inv_t1t_raw), 1.0e-300)
+            # Linear Richardson extrapolation eta -> 0 from (eta, 2*eta) when using default broadening
+            if eta is None:
+                extrap = 2.0 * inv_t1t_raw - inv_t1t_wide
+                if extrap > 0.0:
+                    inv_t1t = extrap
+                if y_bare_wide is not None:
+                    extrap_bare = 2.0 * inv_t1t_bare_raw - rate(y_bare_wide)
+                    if extrap_bare > 0.0:
+                        inv_t1t_bare = extrap_bare
+                if broadening_sens_rel > 0.09 or extrap <= 0.0:
+                    warnings.append(
+                        f"Nucleus {site.label!r}: large broadening shift ({broadening_sens_rel:.1%} between "
+                        f"eta={slope['eta']:.4g} and 2*eta); 1/(T1*T) is sensitive to mesh/Lorentzian broadening."
+                    )
 
         def shift(chi: np.ndarray) -> np.ndarray:
             k = np.zeros((3, 3))
@@ -436,8 +461,8 @@ def nmr_observables(
             "mean_form_factor_perp_T2_per_muB2": float(np.real(np.einsum("qaa->", g_ab))) / float(nq) * 2.0,
             "note": site.note,
         }
-        if y_wide is not None:
-            entry["broadening_sensitivity_rel"] = abs(rate(y_wide) - inv_t1t) / max(abs(inv_t1t), 1.0e-300)
+        if broadening_sens_rel is not None:
+            entry["broadening_sensitivity_rel"] = broadening_sens_rel
         if projectors:
             parts = {
                 name: rate(y_rpa, p, p) for name, p in projectors.items()

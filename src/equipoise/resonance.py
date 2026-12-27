@@ -989,7 +989,10 @@ class LocalSpinResonanceSystem:
         else:
             self.efg_rotation_so3 = np.eye(3, dtype=np.float64)
         if nu_Q_tensor_MHz is not None:
-            self.nu_Q_tensor_MHz: np.ndarray | None = np.asarray(nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3).copy()
+            q_raw = np.asarray(nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3)
+            self.nu_Q_tensor_MHz: np.ndarray | None = (
+                self.efg_rotation_so3 @ q_raw @ self.efg_rotation_so3.T
+            ).copy()
         elif nu_Q_MHz is not None:
             q_diag = np.diag(
                 [
@@ -1445,8 +1448,14 @@ class LocalSpinResonanceSystem:
             for a in range(self.dim):
                 for b in range(a + 1, self.dim):
                     df_c = e_coarse[:, b] - e_coarse[:, a] - target_f
-                    # Locate sign changes between consecutive coarse grid points
-                    crossings = np.flatnonzero(df_c[:-1] * df_c[1:] <= 0.0)
+                    # Locate sign changes using half-open [a, b) intervals to avoid double-counting roots on grid nodes,
+                    # while keeping the right endpoint of the final interval.
+                    n_seg = df_c.size - 1
+                    is_last = np.zeros(n_seg, dtype=bool)
+                    if n_seg > 0:
+                        is_last[-1] = True
+                    cross_mask = (df_c[:-1] * df_c[1:] < 0.0) | (df_c[:-1] == 0.0) | (is_last & (df_c[1:] == 0.0))
+                    crossings = np.flatnonzero(cross_mask)
                     for idx_c in crossings:
                         bl, br = float(b_coarse[idx_c]), float(b_coarse[idx_c + 1])
                         fl, fr = float(df_c[idx_c]), float(df_c[idx_c + 1])
@@ -1670,7 +1679,7 @@ class LocalSpinResonanceSystem:
         level_low: int | None = None,
         level_high: int | None = None,
         target_freq_MHz: float | None = None,
-        degeneracy_tol_MHz: float = 1.0e-4,
+        degeneracy_tol_MHz: float = 0.02,
     ) -> Dict[str, Any]:
         """
         Solves the exact magnetic-dipole Redfield master equation `dp / dt = Gamma p` in the
@@ -1880,11 +1889,50 @@ def moriya_t1_form_factor_rate(
     }
 
 
+def _collapse_qz_duplicates(
+    qs_2d: np.ndarray,
+    *arrays: np.ndarray | None,
+    tol: float = 1.0e-9,
+) -> Tuple[np.ndarray, List[np.ndarray | None]]:
+    """
+    Groups points sharing the same in-plane `(q_x, q_y)` (e.g. stacked `q_z` slices)
+    and averages any accompanying per-q arrays over `q_z` so `q_z` multiplicity never
+    double-counts the 2D stray-field integral (V16-247).
+    """
+    n_q = int(qs_2d.shape[0])
+    if n_q <= 1:
+        return qs_2d, list(arrays)
+    scale = 1.0 / max(1.0e-12, float(tol))
+    groups: Dict[Tuple[int, int], List[int]] = {}
+    for idx in range(n_q):
+        key = (int(round(float(qs_2d[idx, 0]) * scale)), int(round(float(qs_2d[idx, 1]) * scale)))
+        groups.setdefault(key, []).append(idx)
+    if len(groups) == n_q:
+        return qs_2d, list(arrays)
+    idx_lists = list(groups.values())
+    n_u = len(idx_lists)
+    qs_out = np.zeros((n_u, 2), dtype=np.float64)
+    for g_i, idxs in enumerate(idx_lists):
+        qs_out[g_i] = np.mean(qs_2d[idxs], axis=0)
+    arrs_out: List[np.ndarray | None] = []
+    for arr in arrays:
+        if arr is None:
+            arrs_out.append(None)
+        else:
+            a_np = np.asarray(arr)
+            out_a = np.zeros((n_u,) + a_np.shape[1:], dtype=a_np.dtype)
+            for g_i, idxs in enumerate(idx_lists):
+                out_a[g_i] = np.mean(a_np[idxs], axis=0)
+            arrs_out.append(out_a)
+    return qs_out, arrs_out
+
+
 def _infer_2d_lattice_basis(qs_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float] | None:
     """
     Infers the primitive 2D reciprocal mesh basis `(v1, v2)` and cell area `|v1 x v2|` from an
-    arbitrary regular 2D Bravais mesh (rectangular, triangular/hexagonal, oblique, or disk-windowed).
+    arbitrary uniform 2D Bravais mesh (rectangular, triangular/hexagonal, oblique, or disk-windowed).
     Returns `None` if fewer than 4 points or points are collinear (1D).
+    Raises `ValueError` if a 2D point cloud is non-uniform (e.g. logarithmic or polar mesh, V16-248).
     """
     n_q = int(qs_2d.shape[0])
     if n_q < 4:
@@ -1918,6 +1966,16 @@ def _infer_2d_lattice_basis(qs_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, 
             break
     if v2 is None or area <= 1.0e-22:
         return None
+    # Verify all points lie on the uniform integer lattice q_0 + n1*v1 + n2*v2 (accepts disk-cropped uniform meshes,
+    # refuses non-uniform logarithmic or polar meshes without explicit dq_area_inv_angstrom2).
+    v_mat = np.vstack([v1, v2])
+    coords = diffs @ np.linalg.inv(v_mat)
+    max_frac_err = float(np.max(np.abs(coords - np.round(coords))))
+    if max_frac_err > 1.0e-2:
+        raise ValueError(
+            f"Non-uniform 2D wavevector mesh detected (max integer-lattice residual = {max_frac_err:.3f}); "
+            "pass explicit dq_area_inv_angstrom2 or use a uniform 2D Bravais q-mesh."
+        )
     return v1, v2, area
 
 
@@ -2031,6 +2089,14 @@ def nv_stray_field_t1_rate(
     else:
         qs_2d = qs_raw[:, :2]
 
+    # Collapse identical in-plane (q_x, q_y) points across q_z slices (V16-247)
+    if q_dim >= 3:
+        sqw_tmp, was_sc_tmp = _normalize_sqw_3x3_per_q(sqw_at_nv_freq, n_q)
+        qs_2d, [sqw_tmp_c] = _collapse_qz_duplicates(qs_2d, sqw_tmp)
+        assert sqw_tmp_c is not None
+        sqw_at_nv_freq = sqw_tmp_c[:, 0, 0].real if was_sc_tmp else sqw_tmp_c
+        n_q = int(qs_2d.shape[0])
+
     d_A = float(standoff_distance_angstrom)
     if d_A <= 0.0:
         raise ValueError(f"standoff_distance_angstrom must be positive, got {d_A}")
@@ -2060,6 +2126,25 @@ def nv_stray_field_t1_rate(
     sqw_q33, was_scalar = _normalize_sqw_3x3_per_q(sqw_at_nv_freq, n_q)
     if was_scalar and scalar_sqw_is_trace:
         sqw_q33 = sqw_q33 / 3.0
+
+    # Collapse identical in-plane (q_x, q_y) points across q_z slices so q_z multiplicity never multiplies rates
+    if q_dim >= 3:
+        qs_2d, [sqw_q33_c] = _collapse_qz_duplicates(qs_2d, sqw_q33)
+        assert sqw_q33_c is not None
+        sqw_q33 = sqw_q33_c
+        n_q = int(qs_2d.shape[0])
+        q_mag_A = np.linalg.norm(qs_2d, axis=1)
+        q_hat_2d = np.zeros_like(qs_2d)
+        nz_mask = q_mag_A > 1.0e-15
+        q_hat_2d[nz_mask] = qs_2d[nz_mask] / q_mag_A[nz_mask, None]
+        w_vec = np.zeros((n_q, 3), dtype=np.complex128)
+        w_vec[nz_mask, 0] = -1.0j * float(sz) * q_hat_2d[nz_mask, 0]
+        w_vec[nz_mask, 1] = -1.0j * float(sz) * q_hat_2d[nz_mask, 1]
+        w_vec[nz_mask, 2] = 1.0 + 0.0j
+        q_mag_m = q_mag_A * 1.0e10
+        exp_qd = np.exp(-q_mag_A * d_A)
+        pref_D_SI = 0.5 * _MU0_SI * q_mag_m * exp_qd
+        d_kernel_SI = pref_D_SI[:, None, None] * np.einsum("qa,qb->qab", w_vec, w_vec)
 
     # Per-q contraction: Re Tr[ P_perp @ D(q, d) @ S_code(q, w) @ D(q, d)^dag ]
     ds_q = np.einsum("qab,qbc->qac", d_kernel_SI, sqw_q33)
@@ -2223,20 +2308,21 @@ def evaluate_lswt_stray_field_t1_rate(
     g_max_A = max(float(np.linalg.norm(b1_A)), float(np.linalg.norm(b2_A)))
     m_shell = max(0, min(int(max_umklapp_shell), int(math.ceil(q_target_A / max(1.0e-12, g_min_A)))))
 
-    # Auto-refine n_q_1bz so dq <= 0.4 / d_A resolves the evanescent filter peak q ~ 1 / (2 d)
+    # Auto-refine n_q_1bz so dq <= 0.4 / d_A resolves the evanescent filter peak q ~ 1 / (2 d).
+    # In the large-standoff small-q disk regime (q_target_A < 0.45 * g_min_A), sample only the
+    # small-q disk |q| <= q_target_A without capping nq_side at 512 (V16-249).
     nq_needed = int(math.ceil(g_max_A * d_A / 0.4))
-    nq_side = max(1, int(n_q_1bz), min(512, nq_needed))
-    nq_1bz = nq_side * nq_side
-    # Center the 1BZ on [-0.5, 0.5)^2 around q = 0 so small-q disks |q| <= q_target_A are cleanly captured
-    u_vals = (np.arange(nq_side, dtype=np.float64) + 0.5) / float(nq_side) - 0.5
     if q_target_A < 0.45 * g_min_A:
-        # Only the small-q disk inside the centered 1BZ contributes (exp(-2*q*d) < 1e-10 outside q_target_A)
         m_shell = 0
-        # Pre-filter u_vals to avoid allocating huge grids when nq_side is large
+        nq_side = max(1, int(n_q_1bz), nq_needed)
+        nq_1bz = nq_side * nq_side
         u_lim = min(0.5, (q_target_A / max(1.0e-12, g_min_A)) * 1.5 + 2.0 / float(nq_side))
-        u_sub = u_vals[np.abs(u_vals) <= u_lim]
+        k_lim = max(1, int(math.ceil(u_lim * float(nq_side))))
+        k_vals = np.arange(-k_lim, k_lim, dtype=np.float64)
+        u_sub = (k_vals + 0.5) / float(nq_side)
+        u_sub = u_sub[np.abs(u_sub) <= 0.5]
         if u_sub.size == 0:
-            u_sub = u_vals
+            u_sub = np.array([0.0], dtype=np.float64)
         u1g, u2g = np.meshgrid(u_sub, u_sub, indexing="ij")
         f_tiled = np.column_stack([u1g.ravel(), u2g.ravel()])
         q_par_A = f_tiled[:, 0:1] * b1_A[None, :] + f_tiled[:, 1:2] * b2_A[None, :]
@@ -2246,6 +2332,9 @@ def evaluate_lswt_stray_field_t1_rate(
             keep_mask[:] = True
         q_par_keep = q_par_A[keep_mask]
     else:
+        nq_side = max(1, int(n_q_1bz), min(512, nq_needed))
+        nq_1bz = nq_side * nq_side
+        u_vals = (np.arange(nq_side, dtype=np.float64) + 0.5) / float(nq_side) - 0.5
         u1g, u2g = np.meshgrid(u_vals, u_vals, indexing="ij")
         f_grid = np.column_stack([u1g.ravel(), u2g.ravel()])
         shifts = np.array(
@@ -2438,6 +2527,14 @@ def stray_field_singlet_triplet_gradient_rate(
         qs_2d = np.column_stack([qs_raw[:, 0], np.zeros(n_q, dtype=np.float64)])
     else:
         qs_2d = qs_raw[:, :2]
+
+    # Collapse identical in-plane (q_x, q_y) points across q_z slices (V16-247)
+    if q_dim >= 3:
+        sqw_tmp, was_sc_tmp = _normalize_sqw_3x3_per_q(sqw_at_transition_freq, n_q)
+        qs_2d, [sqw_tmp_c] = _collapse_qz_duplicates(qs_2d, sqw_tmp)
+        assert sqw_tmp_c is not None
+        sqw_at_transition_freq = sqw_tmp_c[:, 0, 0].real if was_sc_tmp else sqw_tmp_c
+        n_q = int(qs_2d.shape[0])
 
     d_A = float(standoff_distance_angstrom)
     if d_A <= 0.0:
@@ -2734,9 +2831,53 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         n_tile_repeat = n_qy * n_sh_x
         dq_mesh_step = dq_x
     else:
-        qs_base_2d = qs_code[:, :2] / a_lat
+        # Collapse identical (q_x, q_y) points across q_z if 3D q_vectors were supplied (V16-247)
+        qs_raw_2d = qs_code[:, :2] / a_lat
+        qz_collapse_groups: List[List[int]] | None = None
+        if q_dim >= 3:
+            scale_q = 1.0e9
+            g_map: Dict[Tuple[int, int], List[int]] = {}
+            for iq_c in range(n_q0):
+                k_xy = (
+                    int(round(float(qs_raw_2d[iq_c, 0]) * scale_q)),
+                    int(round(float(qs_raw_2d[iq_c, 1]) * scale_q)),
+                )
+                g_map.setdefault(k_xy, []).append(iq_c)
+            if len(g_map) < n_q0:
+                qz_collapse_groups = list(g_map.values())
+                qs_base_2d = np.array([np.mean(qs_raw_2d[idxs], axis=0) for idxs in qz_collapse_groups], dtype=np.float64)
+                n_q_eff = int(qs_base_2d.shape[0])
+            else:
+                qs_base_2d = qs_raw_2d
+                n_q_eff = n_q0
+        else:
+            qs_base_2d = qs_raw_2d
+            n_q_eff = n_q0
+
+        # Check site_positions for multi-layer / multi-sublattice geometry when site_area_angstrom2 is None (V16-246)
+        site_pos = getattr(dyn, "_site_positions", None)
+        if site_area_angstrom2 is None and site_pos is not None:
+            sp_arr = np.asarray(site_pos, dtype=np.float64)
+            if sp_arr.ndim == 2 and sp_arr.shape[1] >= 3 and float(np.ptp(sp_arr[:, 2])) > 1.0e-6:
+                raise ValueError(
+                    "Multi-layer 3D site_positions detected in evaluate_defect_relaxometry_and_nmr_bridge; "
+                    "pass explicit site_area_angstrom2."
+                )
+
         basis_2d = _infer_2d_lattice_basis(qs_base_2d)
-        if basis_2d is not None:
+        if basis_2d is None:
+            if site_area_angstrom2 is None:
+                raise ValueError(
+                    "Cannot infer 2D reciprocal basis and site_area_angstrom2 from supplied q_vectors; "
+                    "pass explicit site_area_angstrom2."
+                )
+            a_site = float(site_area_angstrom2)
+            g_step = 2.0 * math.pi / a_lat
+            g1_vec = np.array([g_step, 0.0], dtype=np.float64)
+            g2_vec = np.array([0.0, g_step], dtype=np.float64)
+            dq_bz_A2 = (4.0 * math.pi * math.pi) / (float(n_q_eff) * a_site)
+            dq_mesh_step = math.sqrt(max(1.0e-30, dq_bz_A2))
+        else:
             v1, v2, dq_cell = basis_2d
             # Recover exact 2D Bravais reciprocal lattice vectors (G1, G2) from the mesh span,
             # testing unimodular shears (v1, v2), (v1, v2 - v1), (v1, v2 + v1) for oblique (e.g. 120-deg) 1BZ tiles.
@@ -2749,25 +2890,56 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 coords = qs_base_2d @ np.linalg.inv(v_mat)
                 l1_cnt = max(1, int(round(float(np.ptp(coords[:, 0])))) + 1)
                 l2_cnt = max(1, int(round(float(np.ptp(coords[:, 1])))) + 1)
-                if abs(l1_cnt * l2_cnt - n_q0) <= max(1, n_q0 // 10):
+                if abs(l1_cnt * l2_cnt - n_q_eff) <= max(1, n_q_eff // 10):
                     g1_vec = float(l1_cnt) * u1_c
                     g2_vec = float(l2_cnt) * u2_c
                     break
-            if g1_vec is not None and g2_vec is not None:
-                bz_area = abs(float(g1_vec[0] * g2_vec[1] - g1_vec[1] * g2_vec[0]))
+            if g1_vec is None or g2_vec is None:
+                if site_area_angstrom2 is None:
+                    raise ValueError(
+                        "Cannot infer site_area_angstrom2 and 2D Bravais reciprocal tiling vectors from "
+                        "a non-parallelogram (e.g. folded hexagonal) q-mesh; pass explicit site_area_angstrom2."
+                    )
+                l_est = max(1, int(round(math.sqrt(float(n_q_eff)))))
+                g1_vec = float(l_est) * v1
+                g2_vec = float(l_est) * v2
+                bz_area = float(n_q_eff) * dq_cell
             else:
-                g_step = 2.0 * math.pi / a_lat
-                g1_vec = np.array([g_step, 0.0], dtype=np.float64)
-                g2_vec = np.array([0.0, g_step], dtype=np.float64)
-                bz_area = float(n_q0) * dq_cell
-            a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area) if site_area_angstrom2 is None else site_area_angstrom2)
+                bz_area = abs(float(g1_vec[0] * g2_vec[1] - g1_vec[1] * g2_vec[0]))
+
+            if site_area_angstrom2 is not None:
+                a_site = float(site_area_angstrom2)
+            else:
+                bz_area_dimless = bz_area * (a_lat * a_lat)
+                if bz_area_dimless < 15.0:
+                    raise ValueError(
+                        f"Supplied q_vectors cover only a partial reciprocal-space window (area = {bz_area_dimless:.2f} / a^2); "
+                        "pass explicit site_area_angstrom2."
+                    )
+                # Detect multi-sublattice 2D models (kagome, honeycomb) from _site_positions
+                inferred_area_dimless: float | None = None
+                if site_pos is not None:
+                    sp2 = np.asarray(site_pos, dtype=np.float64)[:, :2]
+                    if sp2.shape[0] >= 3:
+                        dmat = np.linalg.norm(sp2[:, None, :] - sp2[None, :, :], axis=-1)
+                        np.fill_diagonal(dmat, np.inf)
+                        d_nn = float(np.min(dmat))
+                        if abs(d_nn - 0.5) < 0.05 and bz_area_dimless > 120.0:
+                            # Kagome lattice: 3 sites per triangular unit cell of area sqrt(3)/2
+                            inferred_area_dimless = math.sqrt(3.0) / 6.0
+                        elif abs(d_nn - 1.0) < 0.05 and sp2.shape[0] >= 4:
+                            # Distinguish honeycomb (2 sites/cell, area/site = 3*sqrt(3)/4) from square/triangular
+                            nn_counts = np.sum(np.abs(dmat - d_nn) < 0.05, axis=1)
+                            d_2nn = float(np.min(np.where(dmat > d_nn + 0.05, dmat, np.inf)))
+                            if abs(d_2nn - math.sqrt(3.0)) < 0.08 and int(np.max(nn_counts)) <= 3:
+                                inferred_area_dimless = 0.75 * math.sqrt(3.0)
+                if inferred_area_dimless is not None:
+                    a_site = inferred_area_dimless * (a_lat * a_lat)
+                else:
+                    a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area))
             dq_bz_A2 = dq_cell
-        else:
-            a_site = float(a_lat * a_lat if site_area_angstrom2 is None else site_area_angstrom2)
-            g_step = 2.0 * math.pi / a_lat
-            g1_vec = np.array([g_step, 0.0], dtype=np.float64)
-            g2_vec = np.array([0.0, g_step], dtype=np.float64)
-            dq_bz_A2 = (4.0 * math.pi * math.pi) / (float(n_q0) * a_site)
+            # Use the coarser axis spacing max(|v1|, |v2|) rather than geometric mean for coarse-mesh warning (V16-250)
+            dq_mesh_step = max(float(np.linalg.norm(v1)), float(np.linalg.norm(v2)))
 
         g_min_norm = min(float(np.linalg.norm(g1_vec)), float(np.linalg.norm(g2_vec)))
         m_shell = max(1, min(8, int(math.ceil((10.0 / max(1.0, d_A)) / max(1.0e-12, g_min_norm)))))
@@ -2776,9 +2948,8 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
             dtype=np.float64,
         )  # (N_sh, 2)
         n_sh = shifts_2d.shape[0]
-        qs_tiled = (qs_base_2d[None, :, :] + shifts_2d[:, None, :]).reshape(n_sh * n_q0, 2)
+        qs_tiled = (qs_base_2d[None, :, :] + shifts_2d[:, None, :]).reshape(n_sh * n_q_eff, 2)
         n_tile_repeat = n_sh
-        dq_mesh_step = math.sqrt(max(1.0e-30, dq_bz_A2))
 
     # Warn if user q-mesh under-resolves the evanescent stray-field filter peak q ~ 1 / (2 d)
     if dq_mesh_step * d_A > 1.2:
@@ -2824,7 +2995,10 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 s_sens_33q = np.einsum("ai,ijq,bj->abq", g_res_mat, s_sens_33q, g_res_mat)
                 s_nmr_33q = np.einsum("ai,ijq,bj->abq", g_res_mat, s_nmr_33q, g_res_mat)
                 eff_is_mag_mom = True
-            s_sens_tiled = np.tile(s_sens_33q.transpose(2, 0, 1), (n_tile_repeat, 1, 1))
+            s_sens_q33 = s_sens_33q.transpose(2, 0, 1)
+            if q_dim >= 2 and qz_collapse_groups is not None:
+                s_sens_q33 = np.array([np.mean(s_sens_q33[idxs], axis=0) for idxs in qz_collapse_groups], dtype=np.complex128)
+            s_sens_tiled = np.tile(s_sens_q33, (n_tile_repeat, 1, 1))
         else:
             s_sens_1d = np.asarray(dyn.sqw_total[ti, :, w_sens_idx], dtype=np.float64)
             s_nmr_33q = np.asarray(dyn.sqw_total[ti, :, w_nmr_idx], dtype=np.float64)
@@ -2833,6 +3007,8 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 s_sens_1d = g2_iso * s_sens_1d
                 s_nmr_33q = g2_iso * s_nmr_33q
                 eff_is_mag_mom = True
+            if q_dim >= 2 and qz_collapse_groups is not None:
+                s_sens_1d = np.array([float(np.mean(s_sens_1d[idxs])) for idxs in qz_collapse_groups], dtype=np.float64)
             s_sens_tiled = np.tile(s_sens_1d, n_tile_repeat)
 
         nv_rt = nv_stray_field_t1_rate(
@@ -2887,28 +3063,62 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     t1_base_res = run_pulsed_protocol(base_cycle, t1_prot, b_ext_T=b_ext_T)
     t1_coup_res = run_pulsed_protocol(coupled_cycle, t1_prot, b_ext_T=b_ext_T)
 
-    # Record ground-state spin populations at the end of the dark wait interval tau (BEFORE readout laser)
+    # Record ground-state spin populations at the end of the dark wait interval tau (BEFORE readout laser),
+    # properly tracing over any coupled nuclear spin subspace (V16-245).
     def _pre_readout_ground_pops(cyc: Any) -> np.ndarray:
         p_init_mat = cyc.segment_propagator(
             duration_us=3.0, laser_rate_per_us=float(laser_rate_per_us), b_ext_T=b_ext_T
         )[0]
         d_tot = round(math.sqrt(p_init_mat.shape[0]))
-        d_g = int(round(2.0 * float(cyc.ground_manifold.spin))) + 1
-        # Start from thermal / maximally mixed ground state, apply 3 us init laser, then project
-        # onto the settled ground spin manifold (post excited/singlet shelf decay) for tau = 0
+        g_man = cyc.ground_manifold
+        d_g = int(g_man.dim_spin)
+        d_nuc = int(getattr(cyc, "dim_nuc", 1))
+        ig_man = cyc.manifold_index[g_man.name]
+        g_e0, g_e1 = cyc.elec_slices[ig_man]
+        g_s0, g_s1 = g_e0 * d_nuc, g_e1 * d_nuc
+        d_g_full = g_s1 - g_s0
+
+        # Start from maximally mixed ground electronic x nuclear state and apply 3 us init laser
         rho0 = np.zeros((d_tot, d_tot), dtype=np.complex128)
-        for j in range(d_g):
-            rho0[j, j] = 1.0 / float(d_g)
+        for j in range(g_s0, g_s1):
+            rho0[j, j] = 1.0 / float(max(1, d_g_full))
         rho_after_laser = (p_init_mat @ rho0.ravel()).reshape(d_tot, d_tot)
-        g_diag = np.maximum(0.0, np.real(np.diag(rho_after_laser)[:d_g]))
-        g_sum = float(np.sum(g_diag))
+
+        # Drain short-lived excited / singlet shelves into the ground electronic x nuclear manifold
+        # without ground-state T1 decay before tau = 0 so dark wait tau measures pure ground-state T1
+        # while preserving nuclear-spin correlations and optical ISC polarization (NV-19 & V16-245).
+        desh_relax = dict(cyc.relaxation_cfg)
+        desh_relax["t1_rate_per_us"] = 0.0
+        desh_relax["gamma_1_per_us"] = 0.0
+        desh_relax["nuclear_t1_rate_per_us"] = 0.0
+        if g_man.name in desh_relax and isinstance(desh_relax[g_man.name], Mapping):
+            g_sub = dict(desh_relax[g_man.name])
+            g_sub["t1_rate_per_us"] = 0.0
+            g_sub["gamma_1_per_us"] = 0.0
+            g_sub["nuclear_t1_rate_per_us"] = 0.0
+            desh_relax[g_man.name] = g_sub
+        cyc_deshelve = OpticalCycleModel(
+            manifolds=cyc.manifolds,
+            nuclei=cyc.nuclei,
+            transitions=cyc.transitions_cfg,
+            relaxation=desh_relax,
+            temperature_K=cyc.temperature_K,
+            max_liouvillian_dim=cyc.max_liouvillian_dim,
+            sources=cyc.sources,
+        )
+        p_desh = cyc_deshelve.segment_propagator(
+            duration_us=2.5, laser_rate_per_us=0.0, b_ext_T=b_ext_T
+        )[0]
+        rho_desh = (p_desh @ rho_after_laser.ravel()).reshape(d_tot, d_tot)
         rho_init = np.zeros((d_tot, d_tot), dtype=np.complex128)
-        if g_sum > 1.0e-15:
-            for j in range(d_g):
-                rho_init[j, j] = g_diag[j] / g_sum
+        g_blk = rho_desh[g_s0:g_s1, g_s0:g_s1]
+        g_tr = float(np.real(np.trace(g_blk)))
+        if g_tr > 1.0e-15:
+            rho_init[g_s0:g_s1, g_s0:g_s1] = g_blk / g_tr
         else:
-            for j in range(d_g):
-                rho_init[j, j] = 1.0 / float(d_g)
+            for j in range(g_s0, g_s1):
+                rho_init[j, j] = 1.0 / float(max(1, d_g_full))
+
         pops = np.zeros((w_grid_us.size, d_g), dtype=np.float64)
         for iw_t, tau_us in enumerate(w_grid_us):
             if float(tau_us) > 1.0e-15:
@@ -2918,7 +3128,11 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 rho_w = (p_wait @ rho_init.ravel()).reshape(d_tot, d_tot)
             else:
                 rho_w = rho_init
-            pops[iw_t] = np.real(np.diag(rho_w)[:d_g])
+            rho_g_sub = rho_w[g_s0:g_s1, g_s0:g_s1].reshape(d_g, d_nuc, d_g, d_nuc)
+            rho_g_elec = np.einsum("aibi->ab", rho_g_sub)
+            g_diag = np.maximum(0.0, np.real(np.diag(rho_g_elec)))
+            g_sum = float(np.sum(g_diag))
+            pops[iw_t] = (g_diag / g_sum) if g_sum > 1.0e-15 else np.full(d_g, 1.0 / float(d_g), dtype=np.float64)
         return pops
 
     gnd_pops_base = _pre_readout_ground_pops(base_cycle)
@@ -3181,6 +3395,7 @@ class NMRProbe:
         level_low: int | None = None,
         level_high: int | None = None,
         target_freq_MHz: float | None = None,
+        degeneracy_tol_MHz: float = 0.02,
     ) -> Dict[str, Any]:
         """Exact Redfield magnetic-dipole `T_1` normal modes `sum_m w_m exp(-lambda_m t / T_1)`."""
         return self.system.spin_lattice_relaxation_modes(
@@ -3189,6 +3404,7 @@ class NMRProbe:
             level_low=level_low,
             level_high=level_high,
             target_freq_MHz=target_freq_MHz,
+            degeneracy_tol_MHz=degeneracy_tol_MHz,
         )
 
     def canonicalize_efg(
@@ -3303,6 +3519,7 @@ class NMRProbe:
             freqs_MHz=freqs_MHz,
             fwhm_MHz=fwhm_MHz,
             seed=seed,
+            nmr_probe=self,
         )
 
 
@@ -4113,15 +4330,41 @@ def simulate_nqr_internal_field_spectrum(
     sticks_f: List[float] = []
     sticks_w: List[float] = []
 
+    # Pre-decompose explicit nu_Q_tensor_MHz when eta_sigma > 0 so eta broadening applies to tensor inputs too (V16-236)
+    q_ten_pas_r: np.ndarray | None = None
+    q_ten_qz: float = 0.0
+    q_ten_eta0: float = 0.0
+    if nu_Q_tensor_MHz is not None and float(eta_sigma) > 0.0:
+        q_raw_sym = np.asarray(nu_Q_tensor_MHz, dtype=np.float64).reshape(3, 3)
+        q_raw_sym = 0.5 * (q_raw_sym + q_raw_sym.T)
+        q_raw_sym = q_raw_sym - (float(np.trace(q_raw_sym)) / 3.0) * np.eye(3)
+        ev_q, vc_q = np.linalg.eigh(q_raw_sym)
+        ord_q = np.argsort(np.abs(ev_q), kind="stable")
+        qx0, qy0, qz0 = float(ev_q[ord_q[0]]), float(ev_q[ord_q[1]]), float(ev_q[ord_q[2]])
+        r_q = vc_q[:, ord_q].copy()
+        if float(np.linalg.det(r_q)) < 0.0:
+            r_q[:, 0] *= -1.0
+        q_ten_pas_r = r_q
+        q_ten_qz = qz0
+        q_ten_eta0 = 0.0 if abs(qz0) <= 1.0e-15 else float((qx0 - qy0) / qz0)
+
     for z_eta, w_eta in eta_quad:
         eta_cur = float(eta_fixed) + float(eta_sigma) * z_eta
+        if q_ten_pas_r is not None:
+            eta_t_cur = q_ten_eta0 + float(eta_sigma) * z_eta
+            q_diag_cur = np.diag(
+                [-0.5 * q_ten_qz * (1.0 - eta_t_cur), -0.5 * q_ten_qz * (1.0 + eta_t_cur), q_ten_qz]
+            )
+            q_ten_cur: np.ndarray | None = q_ten_pas_r @ q_diag_cur @ q_ten_pas_r.T
+        else:
+            q_ten_cur = nu_Q_tensor_MHz
         sys_cur = LocalSpinResonanceSystem(
             s_val,
             mode="nmr",
             gamma_MHz_per_T=g_val,
             nu_Q_MHz=nu_Q_MHz if nu_Q_tensor_MHz is None else None,
             eta=eta_cur,
-            nu_Q_tensor_MHz=nu_Q_tensor_MHz,
+            nu_Q_tensor_MHz=q_ten_cur,
             efg_rotation=efg_rotation,
         )
         for comp_w, b_base in comp_list:
@@ -4394,54 +4637,172 @@ def fit_nqr_internal_field(
         best_b = 0.5 * (a_b + c_b)
         best_b_vec = best_b * u_cryst
     else:
-        # 3D multi-start over octant/hemisphere directions (time-reversal symmetry H(-B) ~ H(+B))
-        dirs, _ = fibonacci_sphere_directions(max(8, int(n_angle_starts)))
-        b_seeds = [0.5 * b_guess0, b_guess0, min(b_hi, 1.8 * b_guess0)]
+        # 3D global multi-start over first octant of canonical PAS (D_2h + time-reversal symmetry maps
+        # every (Bx, By, Bz) to (|Bx|, |By|, |Bz|) with identical spectrum) spanning full field_bounds_T (V16-230).
+        alt_fields_T: List[float] = []
+        fit_warnings: List[str] = []
+        dirs_all, _ = fibonacci_sphere_directions(max(120, int(n_angle_starts) * 6))
+        dirs_oct = [u_p for u_p in dirs_all if u_p[0] >= -1.0e-9 and u_p[1] >= -1.0e-9 and u_p[2] >= -1.0e-9]
+        # Always include canonical PAS axes, face diagonals, and body diagonal
+        _canon_dirs = [
+            np.array([1.0, 0.0, 0.0], dtype=np.float64),
+            np.array([0.0, 1.0, 0.0], dtype=np.float64),
+            np.array([0.0, 0.0, 1.0], dtype=np.float64),
+            np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0),
+            np.array([1.0, 0.0, 1.0], dtype=np.float64) / math.sqrt(2.0),
+            np.array([0.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(2.0),
+            np.array([1.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(3.0),
+        ]
+        dirs_oct.extend(_canon_dirs)
+        if len(dirs_oct) < 20:
+            th_g = np.linspace(0.05, 0.5 * math.pi, 5)
+            ph_g = np.linspace(0.0, 0.5 * math.pi, 5)
+            dirs_oct.extend(
+                np.array([math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)], dtype=np.float64)
+                for th in th_g
+                for ph in ph_g
+            )
+
+        b_lo_pos = max(b_lo, 0.02)
+        b_hi_pos = max(b_hi, b_lo_pos * 1.1)
+        b_log = np.geomspace(b_lo_pos, b_hi_pos, 13)
+        b_lin_s = np.linspace(b_lo, b_hi, 19)
+        b_extra_s = [bv for bv in (0.5 * b_guess0, b_guess0, 1.8 * b_guess0) if b_lo <= bv <= b_hi]
+        b_seeds_arr = np.unique(np.concatenate([b_log, b_lin_s, np.asarray(b_extra_s, dtype=np.float64)]))
+        # Thin seeds that are nearly identical
+        b_seeds: List[float] = []
+        for bv in b_seeds_arr:
+            if not b_seeds or (float(bv) - b_seeds[-1]) > 0.025 * max(0.15, b_seeds[-1]):
+                b_seeds.append(float(bv))
+
         candidates: List[Tuple[float, np.ndarray]] = []
-        for u_p in dirs:
-            if u_p[2] < -1.0e-9:
-                continue
+        for u_p in dirs_oct:
             th0 = math.acos(max(-1.0, min(1.0, float(u_p[2]))))
-            ph0 = math.atan2(float(u_p[1]), float(u_p[0])) % (2.0 * math.pi)
+            ph0 = math.atan2(max(0.0, float(u_p[1])), max(0.0, float(u_p[0])))
             u_cr = r_pas @ u_p
             for bs in b_seeds:
                 err_s = _eval_b_cryst(bs * u_cr)[0]
                 candidates.append((err_s, np.array([bs, th0, ph0], dtype=np.float64)))
         candidates.sort(key=lambda t: t[0])
 
-        lo_3d = np.array([b_lo, 0.0, -math.pi], dtype=np.float64)
-        hi_3d = np.array([b_hi, math.pi, 3.0 * math.pi], dtype=np.float64)
-        step_3d = np.array([max(0.01, 0.25 * b_guess0), 0.22, 0.35], dtype=np.float64)
+        lo_3d = np.array([b_lo, 0.0, -0.25 * math.pi], dtype=np.float64)
+        hi_3d = np.array([b_hi, 0.75 * math.pi, 0.75 * math.pi], dtype=np.float64)
 
         def _obj3(x_vec: np.ndarray) -> float:
             b_m, th_r, ph_r = float(x_vec[0]), float(x_vec[1]), float(x_vec[2])
             return _eval_b_cryst(b_m * _dir_pas_to_cryst(th_r, ph_r))[0]
 
-        best_err = float("inf")
-        best_x = candidates[0][1]
-        for _, x_start in candidates[: min(6, len(candidates))]:
+        # Select up to 36 diverse starting points (avoiding refining duplicates from the exact same basin)
+        diverse_starts: List[np.ndarray] = []
+        for _, x_cand in candidates:
+            if len(diverse_starts) >= 36:
+                break
+            is_dup = False
+            for x_prev in diverse_starts:
+                if (
+                    abs(float(x_cand[0] - x_prev[0])) < 0.05 * max(0.1, float(x_prev[0]))
+                    and abs(float(x_cand[1] - x_prev[1])) < 0.16
+                    and abs(float(x_cand[2] - x_prev[2])) < 0.20
+                ):
+                    is_dup = True
+                    break
+            if not is_dup:
+                diverse_starts.append(x_cand)
+
+        refined_sols: List[Tuple[float, np.ndarray]] = []
+        for x_start in diverse_starts:
+            step_3d = np.array([max(0.01, 0.14 * float(x_start[0])), 0.18, 0.22], dtype=np.float64)
             x_opt, f_opt = _nelder_mead_minimize(
                 _obj3,
                 x_start,
                 step_3d,
                 bounds_lo=lo_3d,
                 bounds_hi=hi_3d,
-                max_iter=180,
-                tol=1.0e-7,
+                max_iter=360,
+                tol=1.0e-10,
             )
-            if f_opt < best_err:
-                best_err = f_opt
-                best_x = x_opt
+            refined_sols.append((float(f_opt), x_opt))
+        refined_sols.sort(key=lambda t: t[0])
 
+        # Second multi-start polish if residual is still noticeable
+        if math.sqrt(max(0.0, refined_sols[0][0]) / float(obs_arr.size)) > 5.0e-3:
+            best_b0 = float(refined_sols[0][1][0])
+            b_pass2 = np.unique(
+                np.clip(
+                    np.concatenate([
+                        np.linspace(b_lo, b_hi, 13),
+                        np.asarray([0.80, 0.90, 1.10, 1.25], dtype=np.float64) * best_b0,
+                    ]),
+                    b_lo,
+                    b_hi,
+                )
+            )
+            cands2: List[Tuple[float, np.ndarray]] = []
+            for u_p in dirs_oct[::max(1, len(dirs_oct) // 16)]:
+                th0 = math.acos(max(-1.0, min(1.0, float(u_p[2]))))
+                ph0 = math.atan2(max(0.0, float(u_p[1])), max(0.0, float(u_p[0])))
+                u_cr = r_pas @ u_p
+                for bs in b_pass2:
+                    err_s = _eval_b_cryst(float(bs) * u_cr)[0]
+                    cands2.append((err_s, np.array([float(bs), th0, ph0], dtype=np.float64)))
+            cands2.sort(key=lambda t: t[0])
+            for _, x_start in cands2[:18]:
+                step_3d = np.array([max(0.01, 0.12 * float(x_start[0])), 0.16, 0.20], dtype=np.float64)
+                x_opt, f_opt = _nelder_mead_minimize(
+                    _obj3,
+                    x_start,
+                    step_3d,
+                    bounds_lo=lo_3d,
+                    bounds_hi=hi_3d,
+                    max_iter=420,
+                    tol=1.0e-10,
+                )
+                refined_sols.append((float(f_opt), x_opt))
+            refined_sols.sort(key=lambda t: t[0])
+
+        best_err, best_x = refined_sols[0]
         best_b = float(best_x[0])
         th_deg_out = math.degrees(float(best_x[1]))
         ph_deg_out = math.degrees(float(best_x[2])) % 360.0
         best_b_vec = best_b * _dir_pas_to_cryst(float(best_x[1]), float(best_x[2]))
 
+        # Detect distinct-magnitude ambiguous solutions with comparable RMS residual
+        best_rms_est = math.sqrt(max(0.0, best_err) / float(obs_arr.size))
+        rms_thresh = max(0.03, 3.0 * best_rms_est)
+        for f_alt, x_alt in refined_sols[1:]:
+            rms_alt = math.sqrt(max(0.0, f_alt) / float(obs_arr.size))
+            if rms_alt > rms_thresh:
+                continue
+            b_alt = float(x_alt[0])
+            if abs(b_alt - best_b) > 0.03 * max(best_b, b_alt, 0.05):
+                if not any(abs(b_alt - b_prev) <= 0.03 * max(b_alt, b_prev, 0.05) for b_prev in alt_fields_T):
+                    alt_fields_T.append(b_alt)
+
     sq_err_final, active_final, matched_idxs = _eval_b_cryst(best_b_vec)
     rms_mhz = math.sqrt(sq_err_final / float(obs_arr.size))
     b_pas_vec = r_pas.T @ best_b_vec
     matched_freqs = [float(active_final[idx]["freq_MHz"]) for idx in matched_idxs]
+
+    if fixed_angles_deg is not None or fixed_direction is not None:
+        alt_fields_T = []
+        fit_warnings = []
+    converged = rms_mhz <= 0.05
+    is_unique = len(alt_fields_T) == 0
+    if not converged:
+        msg_conv = (
+            f"fit_nqr_internal_field: large RMS frequency residual ({rms_mhz:.4f} MHz > 0.05 MHz); "
+            "fit may not have converged to the global optimum."
+        )
+        fit_warnings.append(msg_conv)
+        warnings.warn(msg_conv, UserWarning, stacklevel=2)
+    if not is_unique:
+        alt_str = ", ".join(f"{bv:.4f} T" for bv in alt_fields_T)
+        msg_amb = (
+            f"fit_nqr_internal_field: ambiguous internal field magnitude — best {best_b:.4f} T "
+            f"(rms {rms_mhz:.4f} MHz), alternative solution(s) with comparable residual at [{alt_str}]."
+        )
+        fit_warnings.append(msg_amb)
+        warnings.warn(msg_amb, UserWarning, stacklevel=2)
 
     return {
         "isotope": probe.isotope.symbol,
@@ -4453,6 +4814,10 @@ def fit_nqr_internal_field(
         "b_int_pas_T": b_pas_vec,
         "b_int_crystal_T": best_b_vec,
         "observed_freqs_MHz": obs_arr,
+        "alternative_fields_T": alt_fields_T,
+        "is_unique": is_unique,
+        "converged": converged,
+        "warnings": fit_warnings,
         "matched_predicted_freqs_MHz": np.array(matched_freqs, dtype=np.float64),
         "rms_freq_error_MHz": rms_mhz,
         "active_transitions": active_final,
@@ -4545,25 +4910,33 @@ def fit_nmr_t1_recovery(
         else:
             s_val = 0.5
         rtype = str(resonance_type).strip().lower()
-        valid_rtypes = ("nmr_central", "nmr", "nqr", "nqr_1nuq", "nqr_2nuq", "nqr_3nuq")
-        if rtype not in valid_rtypes:
+        m_nqr_line = re.fullmatch(r"nqr_(\d+)nuq", rtype)
+        if rtype not in ("nmr_central", "nmr", "nqr") and m_nqr_line is None:
             raise ValueError(
-                f"Unknown resonance_type {resonance_type!r}; expected one of {valid_rtypes}."
+                f"Unknown resonance_type {resonance_type!r}; expected 'nmr_central', 'nmr', 'nqr', or 'nqr_<n>nuQ'."
             )
-        if rtype.startswith("nqr") and s_val >= 1.0:
+        if rtype.startswith("nqr"):
+            if s_val < 1.0 - 1.0e-9:
+                raise ValueError(
+                    f"NQR resonance_type={resonance_type!r} requires nuclear spin I >= 1 (got I={s_val})."
+                )
             sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", nu_Q_MHz=6.0, eta=float(eta))
             zf_trs = sorted(sys_m.transitions(min_freq_MHz=1.0e-3), key=lambda d: d["freq_MHz"])
             uniq_f: List[float] = []
             for tr in zf_trs:
                 if not uniq_f or abs(tr["freq_MHz"] - uniq_f[-1]) > 1.0e-4:
                     uniq_f.append(tr["freq_MHz"])
-            harm_idx = -1
-            if "1nu" in rtype:
-                harm_idx = 0
-            elif "2nu" in rtype and len(uniq_f) >= 2:
-                harm_idx = min(1, len(uniq_f) - 1)
-            elif "3nu" in rtype and len(uniq_f) >= 3:
-                harm_idx = min(2, len(uniq_f) - 1)
+            n_avail = len(uniq_f)
+            if m_nqr_line is not None:
+                n_req = int(m_nqr_line.group(1))
+                if n_req < 1 or n_req > n_avail:
+                    raise ValueError(
+                        f"Requested NQR line {resonance_type!r} does not exist for nuclear spin I={s_val} "
+                        f"(valid NQR lines: 1..{n_avail})."
+                    )
+                harm_idx = n_req - 1
+            else:
+                harm_idx = -1
             resolved_modes = sys_m.spin_lattice_relaxation_modes(target_freq_MHz=uniq_f[harm_idx])["modes"]
         else:
             sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", gamma_MHz_per_T=10.0)
@@ -4657,6 +5030,9 @@ def fit_nmr_t1_recovery(
     except np.linalg.LinAlgError:
         cov_mat = chi2_scale * np.linalg.pinv(jtj)
     w_err = math.sqrt(max(1.0e-30, float(cov_mat[2, 2])))
+    if fit_lognormal_sigma and cov_mat.shape[0] >= 4:
+        sig_se_cov = math.sqrt(max(1.0e-30, float(cov_mat[3, 3])))
+        sig_err = (sig_se_cov, sig_se_cov)
     y_fit = m_inf - amp_c * g_fit
     t1_s = 1.0 / w_opt
     t1_err_s = w_err / (w_opt * w_opt)
@@ -4799,25 +5175,99 @@ def fit_nmr_t2_decay(
     i0, j0 = np.unravel_index(int(np.argmin(chi_mat)), chi_mat.shape)
     c0 = float(chi_mat[i0, j0])
     n_pts_tot = int(all_x.size)
-    dof_st = max(1, n_pts_tot - 2 - len(repeats))
-    ok_st = chi_mat <= c0 * (1.0 + 1.0 / float(dof_st))
-    bi_ok, tj_ok = np.where(ok_st)
+    n_rep = len(repeats)
+    dof_st = max(1, n_pts_tot - 2 - n_rep)
     t2_st = float(t2_grid[j0])
     beta_st = float(betas[i0])
-    t2_st_err = 0.5 * float(np.max(t2_grid[tj_ok]) - np.min(t2_grid[tj_ok])) if tj_ok.size > 0 else 0.0
-    beta_st_err = 0.5 * float(np.max(betas[bi_ok]) - np.min(betas[bi_ok])) if bi_ok.size > 0 else 0.0
 
-    amps_st: List[float] = []
-    fitted_traces: List[np.ndarray] = []
-    for x_tr, y_tr, w_tr in repeats:
-        e_vec = np.exp(-((x_tr / t2_st) ** beta_st))
-        a_k = float(np.sum(w_tr * y_tr * e_vec) / max(1.0e-30, float(np.sum(w_tr * e_vec * e_vec))))
-        amps_st.append(a_k)
-        fitted_traces.append(a_k * e_vec)
+    # Nonlinear least-squares (Levenberg-Marquardt) refinement of (T2, beta, A_0..A_{R-1})
+    # followed by exact Gauss-Newton covariance standard errors (V16-231).
+    amps_st_arr = np.zeros(n_rep, dtype=np.float64)
+    for ir, (x_tr, y_tr, w_tr) in enumerate(repeats):
+        e_vec = np.exp(-((np.maximum(0.0, x_tr) / t2_st) ** beta_st))
+        amps_st_arr[ir] = float(np.sum(w_tr * y_tr * e_vec) / max(1.0e-30, float(np.sum(w_tr * e_vec * e_vec))))
+
+    def _eval_st_res_jac(t2_v: float, beta_v: float, a_vec: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray]:
+        res_list: List[np.ndarray] = []
+        jac_rows: List[np.ndarray] = []
+        for ir, (x_tr, y_tr, w_tr) in enumerate(repeats):
+            sw_r = np.sqrt(w_tr)
+            u = np.maximum(0.0, x_tr) / t2_v
+            u_b = np.power(u, beta_v)
+            e_r = np.exp(-u_b)
+            a_r = float(a_vec[ir])
+            res_r = (y_tr - a_r * e_r) * sw_r
+            res_list.append(res_r)
+            j_r = np.zeros((x_tr.size, 2 + n_rep), dtype=np.float64)
+            j_r[:, 0] = (a_r * e_r * (beta_v / t2_v) * u_b) * sw_r
+            log_u = np.where(u > 1.0e-30, np.log(np.maximum(u, 1.0e-30)), 0.0)
+            j_r[:, 1] = (-a_r * e_r * u_b * log_u) * sw_r
+            j_r[:, 2 + ir] = e_r * sw_r
+            jac_rows.append(j_r)
+        r_all = np.concatenate(res_list)
+        j_all = np.vstack(jac_rows)
+        return float(np.dot(r_all, r_all)), r_all, j_all
+
+    c_cur, r_cur, j_cur = _eval_st_res_jac(t2_st, beta_st, amps_st_arr)
+    lam_lm = 1.0e-4
+    for _lm in range(25):
+        jtj_st = j_cur.T @ j_cur
+        g_st = j_cur.T @ r_cur
+        diag_s = np.maximum(1.0e-12, np.diag(jtj_st))
+        try:
+            delta_p = np.linalg.solve(jtj_st + lam_lm * np.diag(diag_s), g_st)
+        except np.linalg.LinAlgError:
+            delta_p = np.linalg.pinv(jtj_st + lam_lm * np.diag(diag_s)) @ g_st
+        t2_try = max(1.0e-12, t2_st + float(delta_p[0]))
+        beta_try = float(np.clip(beta_st + float(delta_p[1]), 0.05, 10.0))
+        a_try = amps_st_arr + delta_p[2:]
+        c_try, r_try, j_try = _eval_st_res_jac(t2_try, beta_try, a_try)
+        if c_try < c_cur:
+            rel_impr = (c_cur - c_try) / max(1.0e-30, c_cur)
+            t2_st, beta_st, amps_st_arr = t2_try, beta_try, a_try
+            c_cur, r_cur, j_cur = c_try, r_try, j_try
+            lam_lm = max(1.0e-9, lam_lm * 0.3)
+            if rel_impr < 1.0e-12:
+                break
+        else:
+            lam_lm = min(1.0e6, lam_lm * 5.0)
+
+    c0 = c_cur
+    s2_st = max(1.0e-30, c0 / float(dof_st))
+    jtj_final = j_cur.T @ j_cur
+    try:
+        cov_st = s2_st * np.linalg.inv(jtj_final)
+    except np.linalg.LinAlgError:
+        cov_st = s2_st * np.linalg.pinv(jtj_final)
+    t2_st_err = math.sqrt(max(1.0e-30, float(cov_st[0, 0])))
+    beta_st_err = math.sqrt(max(1.0e-30, float(cov_st[1, 1])))
+
+    amps_st: List[float] = [float(a) for a in amps_st_arr]
+    fitted_traces: List[np.ndarray] = [
+        float(amps_st_arr[ir]) * np.exp(-((np.maximum(0.0, x_tr) / t2_st) ** beta_st))
+        for ir, (x_tr, _, _) in enumerate(repeats)
+    ]
+
+    if rate_comb > 1.0e-15:
+        single_t2_val = 1.0 / rate_comb
+        single_t2_err = rate_se / (rate_comb * rate_comb)
+        t2_unbounded = rate_comb <= 1.5 * rate_se
+    else:
+        single_t2_val = float("inf")
+        single_t2_err = float("inf")
+        t2_unbounded = True
+    if t2_unbounded:
+        warnings.warn(
+            f"fit_nmr_t2_decay: fitted single-exponential decay rate ({rate_comb:.4g} +- {rate_se:.4g}) "
+            "is consistent with zero (T2 has no finite upper bound; only a lower bound is constrained).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     return {
-        "single_exp_T2": 1.0 / rate_comb if rate_comb > 1.0e-15 else float("inf"),
-        "single_exp_T2_err": rate_se / (rate_comb * rate_comb) if rate_comb > 1.0e-15 else 0.0,
+        "single_exp_T2": single_t2_val,
+        "single_exp_T2_err": single_t2_err,
+        "single_exp_T2_unbounded": t2_unbounded,
         "single_exp_rate_1_over_T2": rate_comb,
         "single_exp_rate_err": rate_se,
         "birge_ratio": birge_ratio,

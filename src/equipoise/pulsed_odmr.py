@@ -184,20 +184,19 @@ def compile_pulse_elements(
             elif kind == "readout":
                 las = float(_eval_expr(raw_el.get("laser_rate_per_us", default_laser), context))
                 fq = float(_eval_expr(raw_el.get("freq_MHz", default_lo_freq), context))
-                substeps = int(raw_el.get("readout_substeps", 16))
                 seg_idx = len(segments)
                 tag = str(raw_el.get("tag", "signal"))
-                segments.append(
-                    {
-                        "duration_us": dur,
-                        "laser_rate_per_us": las,
-                        "mw_rabi_MHz": 0.0,
-                        "mw_freq_MHz": fq,
-                        "mw_phase_rad": 0.0,
-                        "readout": True,
-                        "readout_substeps": substeps,
-                    }
-                )
+                seg_dict: Dict[str, Any] = {
+                    "duration_us": dur,
+                    "laser_rate_per_us": las,
+                    "mw_rabi_MHz": 0.0,
+                    "mw_freq_MHz": fq,
+                    "mw_phase_rad": 0.0,
+                    "readout": True,
+                }
+                if "readout_substeps" in raw_el and raw_el["readout_substeps"] is not None:
+                    seg_dict["readout_substeps"] = int(raw_el["readout_substeps"])
+                segments.append(seg_dict)
                 readout_tags.append((seg_idx, tag))
             else:
                 raise ValueError(
@@ -222,14 +221,27 @@ def build_isolated_spin_cycle(
     """
     Constructs a minimal single-manifold `OpticalCycleModel` for an isolated spin `S` with static
     splitting `larmor_MHz` (via `B_z = larmor_MHz / (g_factor * mu_B/h)`) and exact `T_1`, `T_2`
-    Lindblad relaxation (`gamma_phi = 2 * (1/T_2 - 1/(2 T_1))` for `S = 1/2`), returning
+    Lindblad relaxation (`gamma_phi = 2 * (1/T_2 - 1/(2 T_1))` for `S <= 1`), returning
     `(cycle, b_ext_T)`.
+
+    Note:
+    - For `S >= 1`, `t1_us` sets the `m_s = 0` population relaxation time `1 / t1_rate_per_us`
+      rather than the `<S_z>` dipole relaxation time.
+    - For `S >= 3/2`, a single scalar `t1_rate_per_us` plus `dephasing_rate_per_us` yields
+      transition-dependent coherence decay rates across different `(m, m-1)` pairs; passing
+      `t2_us` with `spin > 1` raises `ValueError` rather than silently producing mismatched `T_2`.
     """
     gamma_e_mhz_per_t = float(g_factor) * MUB_GHZ_PER_T * 1.0e3
     bz_t = float(larmor_MHz) / gamma_e_mhz_per_t if abs(larmor_MHz) > 0.0 else 0.0
 
     t1_rate = (1.0 / float(t1_us)) if (t1_us is not None and float(t1_us) > 0.0) else 0.0
     if t2_us is not None and float(t2_us) > 0.0:
+        if float(spin) > 1.0 + 1.0e-9:
+            raise ValueError(
+                f"build_isolated_spin_cycle does not support a single scalar t2_us for spin={spin} > 1 "
+                "because Lindblad T1 + Sz dephasing produces different T2 values for different (m, m-1) "
+                "coherences; pass t2_us=None or configure explicit relaxation rates on OpticalCycleModel."
+            )
         # Total transverse decay rate Gamma_2 = 1 / T_2 = gamma_1 / 2 + gamma_phi / 2 => gamma_phi = 2/T_2 - gamma_1
         deph_rate = max(0.0, 2.0 / float(t2_us) - t1_rate)
     else:
@@ -352,20 +364,73 @@ def run_pulsed_protocol(
     g_e0, g_e1 = cycle.elec_slices[ig]
     g_s0, g_s1 = (0, g_man.dim_spin * cycle.dim_nuc) if ae else (g_e0 * cycle.dim_nuc, g_e1 * cycle.dim_nuc)
 
-    if defaults_raw.get("_auto_transition_factor") and "mw_rabi_MHz" in defaults_raw:
-        s_g = float(g_man.spin)
-        if abs(s_g - 1.0) < 1.0e-6:
-            auto_tf = math.sqrt(2.0)
-        elif abs(s_g - 0.5) < 1.0e-6:
-            auto_tf = 1.0
-        else:
-            auto_tf = math.sqrt(max(1.0, s_g * (s_g + 1.0)))
-        om_eff = abs(float(defaults_raw["mw_rabi_MHz"])) * auto_tf
-        if om_eff > 1.0e-15:
-            if defaults_raw.get("_auto_pi_half_us"):
-                defaults_raw["pi_half_us"] = 0.25 / om_eff
-            if defaults_raw.get("_auto_pi_us"):
-                defaults_raw["pi_us"] = 0.50 / om_eff
+    # Precompute ground-manifold eigensystem & drive matrix elements for exact auto pi-pulse calibration (V16-238)
+    _auto_tf_enabled = bool(defaults_raw.get("_auto_transition_factor")) and ("mw_rabi_MHz" in defaults_raw)
+    _h_g_evals: np.ndarray | None = None
+    _o_eig_abs: np.ndarray | None = None
+    _rho0_eig_pops: np.ndarray | None = None
+    _n_hat_coil = np.asarray(coil, dtype=np.float64).reshape(3)
+    _n_norm = float(np.linalg.norm(_n_hat_coil))
+    _n_hat_coil = (_n_hat_coil / _n_norm) if _n_norm > 1.0e-12 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    if _auto_tf_enabled and g_man.dim_spin > 1:
+        _h_g = cycle._manifold_electronic_hamiltonian_MHz(g_man, be)
+        _h_g_evals, _h_g_evecs = np.linalg.eigh(_h_g)
+        _sx_g, _sy_g, _sz_g = cycle._elec_spin_ops[g_man.name]
+        _op_drive = 2.0 * (_n_hat_coil[0] * _sx_g + _n_hat_coil[1] * _sy_g + _n_hat_coil[2] * _sz_g)
+        _o_eig_abs = np.abs(_h_g_evecs.conj().T @ _op_drive @ _h_g_evecs)
+        _rho0_g = rho0_cached[g_s0:g_s1, g_s0:g_s1].reshape(
+            g_man.dim_spin, cycle.dim_nuc, g_man.dim_spin, cycle.dim_nuc
+        )
+        _rho0_e = np.einsum("aibi->ab", _rho0_g)
+        _rho0_eig_pops = np.real(np.diag(_h_g_evecs.conj().T @ _rho0_e @ _h_g_evecs))
+
+    def _transition_rabi_factor_for_freq(f_mhz: float, rabi_mhz: float) -> float:
+        if _h_g_evals is None or _o_eig_abs is None:
+            return 1.0
+        d_g = _h_g_evals.size
+        f_abs = abs(float(f_mhz))
+        cands: List[Tuple[float, int, int, float]] = []
+        for a in range(d_g):
+            for b in range(a + 1, d_g):
+                val = float(_o_eig_abs[a, b])
+                if val > 1.0e-6:
+                    df = float(_h_g_evals[b] - _h_g_evals[a])
+                    cands.append((abs(df - f_abs), a, b, val))
+        if not cands:
+            return 1.0
+        min_det = min(c[0] for c in cands)
+        tol = max(1.0e-3, 0.25 * abs(float(rabi_mhz)))
+        res = [c for c in cands if c[0] <= min_det + tol]
+        # Check for equally-spaced multi-step SU(2) ladder (a < b < c both resonant, e.g. S=1, D=0 Zeeman)
+        res_pairs = {(a, b) for _, a, b, _ in res}
+        has_ladder = any((b, c) in res_pairs for a, b in res_pairs for c in range(b + 1, d_g))
+        if has_ladder:
+            b_vec_arr = np.asarray(be, dtype=np.float64).reshape(3)
+            b_norm = float(np.linalg.norm(b_vec_arr))
+            if b_norm > 1.0e-12:
+                b_hat = b_vec_arr / b_norm
+                return math.sqrt(max(1.0e-12, 1.0 - float(np.dot(_n_hat_coil, b_hat)) ** 2))
+            return 1.0
+        # Otherwise single transition or degenerate V/Lambda doublet: RSS of couplings at the active node
+        nodes = sorted({u for _, a, b, _ in res for u in (a, b)})
+        best_tf = 1.0
+        best_score = -1.0
+        for u in nodes:
+            edges_u = [(a, b, val) for _, a, b, val in res if a == u or b == u]
+            rss_u = math.sqrt(sum(val * val for _, _, val in edges_u))
+            if _rho0_eig_pops is not None:
+                p_u = float(_rho0_eig_pops[u])
+                p_nbr = float(np.mean([float(_rho0_eig_pops[b if a == u else a]) for a, b, _ in edges_u]))
+                score = abs(p_u - p_nbr) + 1.0e-6 * p_u
+            else:
+                score = rss_u
+            if score > best_score:
+                best_score = score
+                best_tf = rss_u
+        return max(1.0e-6, best_tf)
+
+    actual_pi_us: float | None = float(defaults_raw["pi_us"]) if isinstance(defaults_raw.get("pi_us"), (int, float, np.floating, np.integer)) else None
+    actual_pi_half_us: float | None = float(defaults_raw["pi_half_us"]) if isinstance(defaults_raw.get("pi_half_us"), (int, float, np.floating, np.integer)) else None
 
     n_pts = sweep_vals.size
     sig_photons = np.zeros(n_pts, dtype=np.float64)
@@ -380,6 +445,18 @@ def run_pulsed_protocol(
     for idx_pt, sv in enumerate(sweep_vals):
         ctx: Dict[str, float] = {k: float(v) for k, v in defaults_raw.items() if isinstance(v, (int, float, np.floating, np.integer))}
         ctx[sweep_param] = float(sv)
+        if _auto_tf_enabled:
+            f_cur = float(ctx.get("mw_freq_MHz", ctx.get("f_mw", 0.0)))
+            r_cur = abs(float(ctx.get("mw_rabi_MHz", 0.0)))
+            auto_tf = _transition_rabi_factor_for_freq(f_cur, r_cur)
+            om_eff = r_cur * auto_tf
+            if om_eff > 1.0e-15:
+                if defaults_raw.get("_auto_pi_half_us"):
+                    ctx["pi_half_us"] = 0.25 / om_eff
+                    actual_pi_half_us = ctx["pi_half_us"]
+                if defaults_raw.get("_auto_pi_us"):
+                    ctx["pi_us"] = 0.50 / om_eff
+                    actual_pi_us = ctx["pi_us"]
         # Allow derived defaults (strings) evaluated after setting sweep_param
         for k_d, v_d in defaults_raw.items():
             if isinstance(v_d, str):
@@ -460,6 +537,8 @@ def run_pulsed_protocol(
         "observables": obs_series,
         "final_rhos": final_rhos,
         "cached_propagators": len(cycle._propagator_cache),
+        "pi_us": actual_pi_us,
+        "pi_half_us": actual_pi_half_us,
     }
 
 

@@ -1333,7 +1333,7 @@ def run_jkgamma_camps(
     gap_var = float("nan")
     ov_exc = float("nan")
     if compute_gap:
-        e_scale = max(1.0, abs(e0))
+        e_scale = max(1.0e-12, abs(e0))
         e1_var, ov_exc = _solve_excited_mps_in_fixed_clifford_frame(
             best_solver,
             chi_max=chi_max,
@@ -1379,8 +1379,14 @@ def run_jkgamma_camps(
     out["first_excited_energy"] = e1_var
     out["gap"] = gap_var
     if compute_gap:
-        out["gap_is_upper_bound"] = True
-        if math.isfinite(gap_var) and gap_var < -1e-7 * max(1.0, abs(e0)):
+        e_sc_g = max(1.0e-12, abs(e0))
+        out["gap_is_upper_bound"] = bool(
+            math.isfinite(variance)
+            and math.isfinite(gap_var)
+            and gap_var >= 0.0
+            and variance <= 1.0e-4 * max(gap_var * gap_var, 1.0e-12 * e_sc_g * e_sc_g)
+        )
+        if math.isfinite(gap_var) and gap_var < -1e-7 * e_sc_g:
             out["ground_state_missed"] = True
     out["excited_overlap"] = ov_exc
     out["magic_m2"] = magic_m2

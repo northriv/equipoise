@@ -1600,7 +1600,7 @@ class FrustratedSpin2DModel:
             e_var_raw = float(rcpp["energy_variance"])
             out_cpp: Dict[str, Any] = {
                 "energy": e0,
-                "energy_per_spin": e0 / float(self.n_sites),
+                "energy_per_spin": e0 / float(max(1, n_act)),
                 "energy_variance": 0.0 if math.isnan(e_var_raw) else max(0.0, e_var_raw),
                 "gap": intra_gap,
                 "intra_sector_gap": intra_gap,
@@ -1743,7 +1743,7 @@ class FrustratedSpin2DModel:
 
         out: Dict[str, Any] = {
             "energy": e0,
-            "energy_per_spin": e0 / float(self.n_sites),
+            "energy_per_spin": e0 / float(max(1, n_act)),
             "energy_variance": max(0.0, e_var),
             "gap": intra_gap,
             "intra_sector_gap": intra_gap,
@@ -2416,7 +2416,7 @@ def solve_magnetization_plateaus(
                             "m_over_msat": float(tsz_neg) / float(max(1, n_act)),
                             "dim": int(dim_neg),
                             "energy_zero_field": e0_neg,
-                            "energy_per_spin_zero_field": e0_neg / float(base_mod.n_sites),
+                            "energy_per_spin_zero_field": e0_neg / float(max(1, n_act)),
                             "intra_sector_gap": ig_neg,
                         }
                     )
@@ -2978,6 +2978,7 @@ def simulate_plateau_nmr_spectrum(
     fwhm_MHz: float = 0.25,
     field_grouping_tol_T: float = 1.0e-3,
     seed: int = 42,
+    nmr_probe: Any = None,
 ) -> Dict[str, Any]:
     r"""
     Connects a frustrated-magnet plateau state directly to a site-resolved experimental `NMR`
@@ -3176,30 +3177,37 @@ def simulate_plateau_nmr_spectrum(
     grouped.sort(key=lambda g: float(g["b_sum"][2] / float(g["count"])))
     dist_tuples: List[Tuple[float, List[float]]] = []
     sublattice_lines: List[Dict[str, Any]] = []
-    probe = NMRProbe(isotope, nu_Q_MHz=nu_Q_MHz, eta=eta, K_iso=K_orbital)
-    gamma_abs = abs(float(probe.isotope.gamma_MHz_per_T))
+    probe = nmr_probe if nmr_probe is not None else NMRProbe(isotope, nu_Q_MHz=nu_Q_MHz, eta=eta, K_iso=K_orbital)
+    gamma_abs = abs(float(probe.system.gamma_MHz_per_T))
     b_ext_vec = (0.0, 0.0, float(b_ext_T))
+    k_mat = np.asarray(probe.system.knight_tensor, dtype=np.float64)
 
     for g_entry in grouped:
         cnt = int(g_entry["count"])
         wt = float(cnt) / float(n_nuc)
         b_mean = g_entry["b_sum"] / float(cnt)
         dist_tuples.append((wt, b_mean.tolist()))
-        b_tot_z = float(b_ext_T) * (1.0 + float(K_orbital)) + float(b_mean[2])
+        b_eff_vec = (np.eye(3, dtype=np.float64) + k_mat) @ np.asarray(b_ext_vec, dtype=np.float64) + b_mean
         sublattice_lines.append(
             {
                 "multiplicity": cnt,
                 "weight": wt,
                 "b_int_T": b_mean.tolist(),
                 "b_int_z_T": float(b_mean[2]),
-                "approx_larmor_freq_MHz": gamma_abs * abs(b_tot_z),
+                "approx_larmor_freq_MHz": gamma_abs * float(np.linalg.norm(b_eff_vec)),
                 "sites": g_entry["sites"],
             }
         )
 
     if freqs_MHz is None:
         larmors = [ln["approx_larmor_freq_MHz"] for ln in sublattice_lines]
-        q_pad = max(1.5, 1.5 * abs(float(nu_Q_MHz)) * max(0.0, float(probe.isotope.spin) - 0.5))
+        nu_q_eff = abs(float(nu_Q_MHz))
+        if getattr(probe.system, "nu_Q_tensor_MHz", None) is not None:
+            q_eigs = np.linalg.eigvalsh(np.asarray(probe.system.nu_Q_tensor_MHz, dtype=np.float64))
+            nu_q_eff = max(nu_q_eff, float(np.max(np.abs(q_eigs))))
+        elif hasattr(probe.system, "nu_Q_MHz"):
+            nu_q_eff = max(nu_q_eff, abs(float(probe.system.nu_Q_MHz)))
+        q_pad = max(1.5, 1.5 * nu_q_eff * max(0.0, float(probe.isotope.spin) - 0.5))
         span_pad = max(6.0 * float(fwhm_MHz), q_pad, 0.25 * (max(larmors) - min(larmors) + 1.0))
         f_lo = max(0.05, min(larmors) - span_pad)
         f_hi = max(larmors) + span_pad

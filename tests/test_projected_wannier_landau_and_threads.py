@@ -254,7 +254,7 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
 
         # A file from a code whose Bloch sums carry the atomic position: "auto" has to find the
         # strip gauge from max |Im H(R)| and recover the same model; "none" leaves it complex.
-        xml_pos = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, _home_cell_coords(st, [0, 0, 1, 1]),
+        xml_pos = _build_synthetic_atomic_proj_xml(kgrid, h_cell_true, f_orb,
                                                    position_phase_sign=-1.0)
         res_pos = eq.parse_qe_atomic_proj_wannier(xml_pos, sublattice_gauge="auto", **kwargs)
         self.assertEqual(res_pos["sublattice_gauge_chosen"], "strip_plus")

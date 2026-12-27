@@ -25,9 +25,11 @@ from equipoise import analytic_continuation as ac
 from equipoise import cce as cce_mod
 from equipoise import mps_dynamics as mdyn
 from equipoise import rixs_raman as rr
+from equipoise import resonance as res_mod
 from equipoise import sse_qmc as sse
 from equipoise.abinitio import CrystalSite, CrystalStructure
 from equipoise.cross_check import within
+from equipoise.verification import worst
 from equipoise.jkgamma import JKGammaJ3Honeycomb
 from equipoise.plateaus import FrustratedSpin2DModel
 from equipoise.tj_model import TJLatticeModel, compute_tj_dynamical_response
@@ -42,6 +44,31 @@ class TestWP36AuditRegressions(unittest.TestCase):
         r_lr = rr.compute_magnetic_raman(sp_tri, omegas_meV=w, polarization="LR", method="exact_lehmann", temperature_K=0.05)
         self.assertTrue(np.all(np.asarray(r_rl.raman_susceptibility_imag_per_meV) >= -1.0e-10))
         self.assertTrue(np.all(np.asarray(r_lr.raman_susceptibility_imag_per_meV) >= -1.0e-10))
+
+        # definition: [111]-field J-K-Gamma cluster breaks time-reversal -> circular RL != LR
+        sp_jkg = eq.SpinModelSpec(family="jkgamma_j3", l1=2, l2=2, boundary="torus", J=0.3, K=-1.5, Gamma=0.4, h111=0.6)
+        w_jkg = np.linspace(0.2, 5.0, 25)
+        jkg_rl = rr.compute_magnetic_raman(sp_jkg, omegas_meV=w_jkg, polarization="RL", method="exact_lehmann", temperature_K=0.05)
+        jkg_lr = rr.compute_magnetic_raman(sp_jkg, omegas_meV=w_jkg, polarization="LR", method="exact_lehmann", temperature_K=0.05)
+        diff_rl_lr = float(worst(np.abs(np.asarray(jkg_rl.intensity_per_site) - np.asarray(jkg_lr.intensity_per_site))))
+        self.assertGreater(diff_rl_lr, 1.0e-3)
+
+        # analytic: uniform 1000x energy-unit rescaling leaves dimensionless intensity*scale invariant in chebyshev_mps
+        scale = 1000.0
+        w_ch = np.linspace(0.2, 3.0, 29)
+        sp_c1 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0)
+        sp_c2 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=scale)
+        rc1 = rr.compute_magnetic_raman(
+            sp_c1, omegas_meV=w_ch, polarization="xx", method="camps_chebyshev",
+            eta_broadening_meV=0.25, chi_gs=12, chi_dyn=16, n_cheb=40,
+        )
+        rc2 = rr.compute_magnetic_raman(
+            sp_c2, omegas_meV=scale * w_ch, polarization="xx", method="camps_chebyshev",
+            eta_broadening_meV=scale * 0.25, chi_gs=12, chi_dyn=16, n_cheb=40,
+        )
+        i1 = np.asarray(rc1.intensity_per_site, dtype=np.float64)
+        i2 = scale * np.asarray(rc2.intensity_per_site, dtype=np.float64)
+        self.assertTrue(within(float(worst(np.abs(i1 - i2))) / max(1.0e-12, float(worst(np.abs(i1)))), 1.0e-2))
 
         # definition: UCL outside fast-collision regime (gamma_core < 3 * W_int) must emit UserWarning
         sp_ring = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=2.0)
@@ -106,9 +133,57 @@ class TestWP36AuditRegressions(unittest.TestCase):
         r = cce_mod.evaluate_cce_realization(sp, t, realization_seed=1, use_cpp=False)
         l1 = np.asarray(r["coherence_cce1"])
         l2 = np.asarray(r["coherence_cce2"])
-        # Single-spin ESEEM must be nontrivial so missing L1 division is detectable
-        self.assertGreater(float(np.max(np.abs(1.0 - l1))), 0.05)
-        self.assertGreater(float(np.max(np.abs(l2 * l1 - l2))), 0.05)
+
+        # ref: independent exact 8D coupled qubit + 2-off-axis-13C density-matrix Hahn echo (0.05 T)
+        mu0_4pi = 1.0e-7
+        mu_b_si = 9.2740100783e-24
+        h_si = 6.62607015e-34
+        gam_13c = res_mod.NUCLEAR_ISOTOPES["13C"].gamma_MHz_per_T
+        b_z = 0.05
+        sx = np.array([[0.0, 0.5], [0.5, 0.0]], dtype=np.complex128)
+        sy = np.array([[0.0, -0.5j], [0.5j, 0.0]], dtype=np.complex128)
+        sz = np.array([[0.5, 0.0], [0.0, -0.5]], dtype=np.complex128)
+        id2 = np.eye(2, dtype=np.complex128)
+        sz_q = np.diag([0.0, -1.0]).astype(np.complex128)
+        def _k3(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> np.ndarray:
+            return np.kron(np.kron(a, b), c)
+        h_8d = np.zeros((8, 8), dtype=np.complex128)
+        r_vecs = [np.asarray(p, dtype=np.float64) * 1.0e-10 for p in pts]
+        for idx_n, rv in enumerate(r_vecs):
+            rn = float(np.linalg.norm(rv))
+            uh = rv / rn
+            pref = mu0_4pi * 2.0028 * mu_b_si * (gam_13c * 1.0e6) / (rn ** 3)
+            a_vec = pref * (3.0 * uh[2] * uh - np.array([0.0, 0.0, 1.0]))
+            ops_n = [id2, id2, id2]
+            ops_n[1 + idx_n] = a_vec[0] * sx + a_vec[1] * sy + a_vec[2] * sz
+            h_8d += _k3(sz_q, ops_n[1], ops_n[2])
+            ops_z = [id2, id2, id2]
+            ops_z[1 + idx_n] = -(gam_13c * 1.0e6 * b_z) * sz
+            h_8d += _k3(id2, ops_z[1], ops_z[2])
+        d_vec = r_vecs[1] - r_vecs[0]
+        dn = float(np.linalg.norm(d_vec))
+        ud = d_vec / dn
+        pref_nn = mu0_4pi * h_si * ((gam_13c * 1.0e6) ** 2) / (dn ** 3)
+        for ia, sa in enumerate((sx, sy, sz)):
+            for ib, sb in enumerate((sx, sy, sz)):
+                c_ab = pref_nn * ((1.0 if ia == ib else 0.0) - 3.0 * ud[ia] * ud[ib])
+                if abs(c_ab) > 0.0:
+                    h_8d += c_ab * _k3(id2, sa, sb)
+        rho_coh = _k3(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.complex128), id2 / 2.0, id2 / 2.0)
+        pi_x = _k3(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), id2, id2)
+        sig_rd = _k3(np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128), id2, id2)
+        ev_8, vec_8 = np.linalg.eigh(h_8d)
+        l_8d = np.empty(t.size, dtype=np.complex128)
+        for it, tm in enumerate(t):
+            u_t = (vec_8 * np.exp(-1.0j * math.pi * ev_8 * (tm * 1.0e-3))) @ vec_8.conj().T
+            u_ec = pi_x @ u_t @ pi_x @ u_t
+            l_8d[it] = np.conj(np.trace(sig_rd @ (u_ec @ rho_coh @ u_ec.conj().T)))
+
+        # ref: exact 8D coupled density-matrix Hahn echo
+        self.assertTrue(within(float(worst(np.abs(l2 - l_8d))), 1.0e-9))
+        # Negative control: dropping L1 division (multiplying back by L1) must fail cleanly
+        self.assertGreater(float(worst(np.abs(1.0 - l1))), 0.05)
+        self.assertGreater(float(worst(np.abs(l2 * l1 - l_8d))), 0.05)
 
     def test_wp36_pade_auto_open_chain_and_tj_degeneracy(self) -> None:
         # analytic: 8-site open tight-binding chain end Green's function via default adaptive Pade
@@ -131,11 +206,39 @@ class TestWP36AuditRegressions(unittest.TestCase):
         self.assertTrue(np.allclose(r_x["spectral_function"], r_y["spectral_function"], atol=1.0e-6))
 
     def test_wp36_sse_staggered_signs_and_dw16_relative_kitaev_tol(self) -> None:
-        # pure-Python SSE on alternating FM/AFM ring (-1, +0.8) has staggered_zz_signs [1, 1, -1, -1, ...]
-        bonds = [(i, (i + 1) % 8, (-1.0 if i % 2 == 0 else 0.8) * np.eye(3)) for i in range(8)]
-        g = eq.CrystalSpinGraph(8, bonds)
-        r_sse = sse.run_sse_thermodynamics(g.to_spec(), [3.0], use_cpp=False, n_therm=100, n_sweeps=400, seed=7)
-        self.assertGreater(float(r_sse.staggered_structure_factor_zz[0]), 0.1)
+        # ref: pure-Python SSE staggered S_zz on 8-site alternating FM/AFM ring (-1, +0.8) vs exact dense ED
+        n_ring = 8
+        bonds = [(i, (i + 1) % n_ring, (-1.0 if i % 2 == 0 else 0.8) * np.eye(3)) for i in range(n_ring)]
+        g = eq.CrystalSpinGraph(n_ring, bonds)
+        r_sse = sse.run_sse_thermodynamics(g.to_spec(), [3.0], use_cpp=False, n_therm=400, n_sweeps=2400, n_bins=12, seed=7)
+        # Independent exact dense ED for the 8-site alternating FM/AFM ring at T = 3.0 K (dim = 256)
+        kb_mev_per_k = 8.617333262e-2
+        beta = 1.0 / (kb_mev_per_k * 3.0)
+        dim = 1 << n_ring
+        h_ed = np.zeros((dim, dim), dtype=np.float64)
+        sz_site = np.array([[(0.5 if ((st >> s) & 1) == 0 else -0.5) for st in range(dim)] for s in range(n_ring)], dtype=np.float64)
+        for i, j, jmat in bonds:
+            jv = float(jmat[0, 0])
+            h_ed[np.arange(dim), np.arange(dim)] += jv * sz_site[i] * sz_site[j]
+            mask = (1 << i) | (1 << j)
+            for st in range(dim):
+                if ((st >> i) & 1) != ((st >> j) & 1):
+                    h_ed[st ^ mask, st] += 0.5 * jv
+        ev, vec = np.linalg.eigh(h_ed)
+        w_boltz = np.exp(-beta * (ev - ev[0]))
+        w_boltz /= np.sum(w_boltz)
+        # analytic: unfrustrated classical Ising ground-state signs for (-1, +0.8) alternating 8-ring
+        signs_true = np.array([1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, -1.0], dtype=np.float64)
+        m_stag_diag = np.sum(signs_true[:, None] * sz_site, axis=0)
+        s_stag_ed = float(np.sum(w_boltz * np.sum((vec ** 2) * (m_stag_diag[:, None] ** 2), axis=0)) / n_ring)
+        # Negative control: naive alternating [+1, -1, +1, -1, ...] gives a different structure factor
+        signs_alt = np.array([1.0 if (k % 2 == 0) else -1.0 for k in range(n_ring)], dtype=np.float64)
+        m_alt_diag = np.sum(signs_alt[:, None] * sz_site, axis=0)
+        s_alt_ed = float(np.sum(w_boltz * np.sum((vec ** 2) * (m_alt_diag[:, None] ** 2), axis=0)) / n_ring)
+        val_sse = float(r_sse.staggered_structure_factor_zz[0])
+        err_sse = max(1.0e-4, float(r_sse.staggered_structure_factor_err[0]))
+        self.assertTrue(within(abs(val_sse - s_stag_ed), 4.0 * err_sse))
+        self.assertGreater(abs(s_stag_ed - s_alt_ed), 4.0 * err_sse)
 
         # DW-16: 2e-15 floating-point J roundoff on a pure Kitaev torus must not disqualify free_majorana
         m_k = JKGammaJ3Honeycomb(2, 2, J=2.0e-15, K=-1.0, bc_x="periodic", bc_y="periodic")

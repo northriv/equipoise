@@ -89,11 +89,15 @@ def reconstruct_chebyshev_spectrum(
     b_shift_meV: float,
     use_jackson_kernel: bool = True,
     project_psd: bool = True,
+    eta_broadening_meV: float | None = None,
 ) -> np.ndarray:
     """
     Reconstructs `S_{ab}(q, omega)` (`shape (N_q, 3, 3, N_w)`) from Chebyshev moments
     `mu_n^{ab}(q) = <chi_{q, a} | T_n((H - E_0 - b_shift)/a_scale) | chi_{q, b}>` (`(N_q, 3, 3, N_cheb)`),
     normalized so `int d_omega S_{ab}(q, omega) = mu_0^{ab}(q) = S_{ab}^{static}(q)`.
+    When `eta_broadening_meV` is supplied (`> 0`), uses the exact Chebyshev-Lorentzian resolvent
+    kernel `Re[(1 / (pi * a * sqrt(1 - z^2))) * sum_n g_n (2 - delta_{n0}) mu_n (z - i sqrt(1 - z^2))^n]`
+    with `z = (omega - b_shift + i * eta) / a_scale`.
     When `project_psd=True`, symmetrizes `(S + S^H)/2` and clips any sub-threshold negative `3 x 3`
     eigenvalues induced by finite-`chi_dyn` MPS SVD truncation onto the positive-semidefinite cone.
     """
@@ -101,13 +105,39 @@ def reconstruct_chebyshev_spectrum(
     n_q, _, _, n_mom = mu.shape
     w = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     n_w = int(w.size)
+    a_sc = float(a_scale_meV)
+    b_sh = float(b_shift_meV)
 
     g_w = jackson_chebyshev_kernel_weights(n_mom) if use_jackson_kernel else np.ones(n_mom, dtype=np.float64)
     c_weights = g_w.copy()
     if n_mom > 1:
         c_weights[1:] *= 2.0
 
-    x = (w - float(b_shift_meV)) / float(a_scale_meV)
+    if eta_broadening_meV is not None and float(eta_broadening_meV) > 0.0:
+        eta_v = float(eta_broadening_meV)
+        z = (w - b_sh + 1j * eta_v) / a_sc
+        s = np.sqrt(1.0 - z * z)
+        r = z - 1j * s
+        flip = np.abs(r) > 1.0
+        s = np.where(flip, -s, s)
+        r = z - 1j * s
+        pows = np.ones((n_mom, n_w), dtype=np.complex128)
+        for n in range(1, n_mom):
+            nxt = pows[n - 1] * r
+            pows[n] = np.where(np.abs(nxt) < 1.0e-150, 0.0, nxt)
+        kernel_nw = np.real((c_weights[:, None] * pows) / (math.pi * a_sc * s[None, :]))
+        raw_all = np.einsum("qabn,nw->qabw", mu, kernel_nw)
+        herm_all = 0.5 * (raw_all + np.conj(np.swapaxes(raw_all, 1, 2)))
+        if project_psd:
+            mats = np.moveaxis(herm_all, -1, 1)
+            ew, ev = np.linalg.eigh(mats)
+            if np.any(ew < 0.0):
+                ew_psd = np.maximum(0.0, ew)
+                mats_psd = np.einsum("qwai,qwi,qwbi->qwab", ev, ew_psd, np.conj(ev))
+                herm_all = np.moveaxis(mats_psd, 1, -1)
+        return herm_all
+
+    x = (w - b_sh) / a_sc
     inside = np.abs(x) < (1.0 - 1.0e-9)
     out = np.zeros((n_q, 3, 3, n_w), dtype=np.complex128)
     if not np.any(inside):
@@ -122,7 +152,7 @@ def reconstruct_chebyshev_spectrum(
         for n in range(1, n_mom - 1):
             t_polys[n + 1] = 2.0 * x_in * t_polys[n] - t_polys[n - 1]
 
-    pref = 1.0 / (math.pi * float(a_scale_meV) * np.sqrt(np.maximum(1.0e-18, 1.0 - x_in * x_in)))
+    pref = 1.0 / (math.pi * a_sc * np.sqrt(np.maximum(1.0e-18, 1.0 - x_in * x_in)))
     weighted_t = (c_weights[:, None] * t_polys) * pref[None, :]  # (N_mom, N_in)
     raw_in = np.einsum("qabn,nw->qabw", mu, weighted_t)
     # Enforce exact Hermiticity `S_{ab}(q, w) == conj(S_{ba}(q, w))` across `(a, b)`
@@ -170,6 +200,7 @@ class ZeroTMPSDynamicsResult:
     max_svd_truncation_weight: float = 0.0
     audit: Dict[str, Any] = field(default_factory=dict)
     elapsed_s: float = 0.0
+    _jackson_sqw_total: np.ndarray | None = field(default=None, repr=False)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         return {
@@ -506,114 +537,175 @@ def _exact_lanczos_zero_t_sqw(
             hd += cur
         ew, ev = np.linalg.eigh(0.5 * (hd + hd.conj().T))
         e0 = float(ew[0])
-        psi0 = ev[:, 0]
+        e_scale_h = max(1.0e-12, float(np.sum(h_tab.weights) * scale_meV) / float(max(1, p)))
+        deg_tol = 1.0e-8 * max(abs(e0), e_scale_h)
+        gs_cols = np.where(np.abs(ew - e0) <= deg_tol)[0]
+        gs_vecs = [ev[:, int(c)].copy() for c in gs_cols]
+        deg_truncated = False
     else:
+        e_scale_h = max(1.0e-12, float(np.sum(h_tab.weights) * scale_meV) / float(max(1, p)))
         rng = np.random.default_rng(int(seed))
         m_gs = min(140, dim)
-        V_gs = np.zeros((m_gs, dim), dtype=np.complex128)
-        v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
-        V_gs[0] = v0 / np.linalg.norm(v0)
-        al_g = np.zeros(m_gs)
-        be_g = np.zeros(m_gs)
-        k_g = m_gs
-        for j in range(m_gs):
-            w = h_mv(V_gs[j])
-            if j > 0:
-                w -= be_g[j - 1] * V_gs[j - 1]
-            aj = float(np.real(np.vdot(V_gs[j], w)))
-            al_g[j] = aj
-            w -= aj * V_gs[j]
-            if j > 0:
-                w -= (V_gs[: j + 1].conj() @ w) @ V_gs[: j + 1]
-            bj = float(np.linalg.norm(w))
-            if bj <= 1.0e-13 or j == m_gs - 1:
-                k_g = j + 1
+        gs_vecs = []
+        e0 = 0.0
+        max_deg = 64
+        deg_truncated = False
+        for k_deg in range(max_deg):
+            v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
+            for _ in range(2):
+                for u_prev in gs_vecs:
+                    v0 -= np.vdot(u_prev, v0) * u_prev
+            nv0 = float(np.linalg.norm(v0))
+            if nv0 <= 1.0e-13:
                 break
-            be_g[j] = bj
-            V_gs[j + 1] = w / bj
-        tm = np.diag(al_g[:k_g])
-        if k_g > 1:
-            ib = np.arange(k_g - 1)
-            tm[ib, ib + 1] = be_g[: k_g - 1]
-            tm[ib + 1, ib] = be_g[: k_g - 1]
-        te, tv = np.linalg.eigh(tm)
-        e0 = float(te[0])
-        psi0 = tv[:, 0] @ V_gs[:k_g]
-        psi0 /= np.linalg.norm(psi0)
+            m_lim = min(m_gs, dim - len(gs_vecs))
+            if m_lim <= 0:
+                break
+            V_gs = np.zeros((m_lim, dim), dtype=np.complex128)
+            V_gs[0] = v0 / nv0
+            al_g = np.zeros(m_lim)
+            be_g = np.zeros(m_lim)
+            k_g = m_lim
+            for j in range(m_lim):
+                w = h_mv(V_gs[j])
+                for u_prev in gs_vecs:
+                    w -= np.vdot(u_prev, w) * u_prev
+                if j > 0:
+                    w -= be_g[j - 1] * V_gs[j - 1]
+                aj = float(np.real(np.vdot(V_gs[j], w)))
+                al_g[j] = aj
+                w -= aj * V_gs[j]
+                if j > 0:
+                    w -= (V_gs[: j + 1].conj() @ w) @ V_gs[: j + 1]
+                for u_prev in gs_vecs:
+                    w -= np.vdot(u_prev, w) * u_prev
+                bj = float(np.linalg.norm(w))
+                if bj <= 1.0e-13 or j == m_lim - 1:
+                    k_g = j + 1
+                    break
+                be_g[j] = bj
+                V_gs[j + 1] = w / bj
+            tm = np.diag(al_g[:k_g])
+            if k_g > 1:
+                ib = np.arange(k_g - 1)
+                tm[ib, ib + 1] = be_g[: k_g - 1]
+                tm[ib + 1, ib] = be_g[: k_g - 1]
+            te, tv = np.linalg.eigh(tm)
+            ek = float(te[0])
+            psi_k = tv[:, 0] @ V_gs[:k_g]
+            if k_deg == 0:
+                e0 = ek
+                psi_k /= float(np.linalg.norm(psi_k))
+                gs_vecs.append(psi_k)
+            else:
+                deg_tol = 1.0e-7 * max(abs(e0), e_scale_h)
+                if ek < e0 - deg_tol:
+                    e0 = ek
+                    gs_vecs.clear()
+                    psi_k /= float(np.linalg.norm(psi_k))
+                    gs_vecs.append(psi_k)
+                elif abs(ek - e0) <= deg_tol:
+                    for _ in range(2):
+                        for u_prev in gs_vecs:
+                            psi_k -= np.vdot(u_prev, psi_k) * u_prev
+                    nvk = float(np.linalg.norm(psi_k))
+                    if nvk > 1.0e-8:
+                        gs_vecs.append(psi_k / nvk)
+                    else:
+                        break
+                else:
+                    break
+        if len(gs_vecs) >= max_deg:
+            deg_truncated = True
+            import warnings as _warnings
+            _warnings.warn(
+                f"Ground-state degeneracy reached Lanczos search limit ({max_deg}); "
+                "degenerate manifold average may be incomplete.",
+                UserWarning,
+                stacklevel=2,
+            )
 
-    # Precompute `sigma_j^b |psi0>` and `<sigma_j^b>_0`
+    deg = max(1, len(gs_vecs))
+    inv_deg = 1.0 / float(deg)
     axes_ch = ("x", "y", "z")
-    sig_psi0: List[List[np.ndarray]] = []
-    sig_mean = np.zeros((p, 3), dtype=np.float64)
-    for j in range(p):
-        row_l: List[np.ndarray] = []
-        for b in range(3):
-            tab_jb = PauliSumTable.from_terms(p, [(1.0, [(j, axes_ch[b])])])
-            v_jb = tab_jb.apply_to_statevector(psi0)
-            row_l.append(v_jb)
-            sig_mean[j, b] = float(np.real(np.vdot(psi0, v_jb)))
-        sig_psi0.append(row_l)
+    pauli_tabs = [
+        [PauliSumTable.from_terms(p, [(1.0, [(j, axes_ch[b])])]) for b in range(3)]
+        for j in range(p)
+    ]
 
     static_sq = np.zeros((n_q, 3, 3), dtype=np.complex128)
     sqw_ten = np.zeros((n_q, 3, 3, w_grid.size), dtype=np.complex128)
+    site_spin_exp_mean = np.zeros((p, 3), dtype=np.float64)
 
-    for iq in range(n_q):
-        chis: List[np.ndarray] = []
-        for alpha in range(3):
-            chi_a = np.zeros(dim, dtype=np.complex128)
-            for j in range(p):
-                ph_j = complex(q_phases[iq, j])
-                for b in range(3):
-                    cb = float(pauli_site_coeffs[alpha * p + j, b])
-                    if abs(cb) <= 1.0e-15:
-                        continue
-                    chi_a += (ph_j * cb) * (sig_psi0[j][b] - sig_mean[j, b] * psi0)
-            chis.append(chi_a)
-
-        for a in range(3):
+    for psi0 in gs_vecs:
+        sig_psi0: List[List[np.ndarray]] = []
+        for j in range(p):
+            row_l: List[np.ndarray] = []
             for b in range(3):
-                static_sq[iq, a, b] = np.vdot(chis[a], chis[b])
+                v_jb = pauli_tabs[j][b].apply_to_statevector(psi0)
+                row_l.append(v_jb)
+                site_spin_exp_mean[j, b] += inv_deg * 0.5 * float(np.real(np.vdot(psi0, v_jb)))
+            sig_psi0.append(row_l)
 
-        for beta in range(3):
-            nb_sq = float(np.real(np.vdot(chis[beta], chis[beta])))
-            if nb_sq <= 1.0e-15:
-                continue
-            m_st = min(max(16, int(n_krylov)), dim)
-            V = np.zeros((m_st, dim), dtype=np.complex128)
-            V[0] = chis[beta] / math.sqrt(nb_sq)
-            al = np.zeros(m_st)
-            be = np.zeros(m_st)
-            k_u = m_st
-            for j in range(m_st):
-                w = h_mv(V[j])
-                if j > 0:
-                    w -= be[j - 1] * V[j - 1]
-                aj = float(np.real(np.vdot(V[j], w)))
-                al[j] = aj
-                w -= aj * V[j]
-                if j > 0:
-                    w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
-                bj = float(np.linalg.norm(w))
-                if bj <= 1.0e-13 or j == m_st - 1:
-                    k_u = j + 1
-                    break
-                be[j] = bj
-                V[j + 1] = w / bj
-            tm = np.diag(al[:k_u])
-            if k_u > 1:
-                ib = np.arange(k_u - 1)
-                tm[ib, ib + 1] = be[: k_u - 1]
-                tm[ib + 1, ib] = be[: k_u - 1]
-            te, tv = np.linalg.eigh(tm)
-            poles = te - e0
-            lor = (eta / math.pi) / (((w_grid[:, None] - poles[None, :]) ** 2) + eta * eta)  # (N_w, k_u)
-            ket_r = math.sqrt(nb_sq) * tv[0, :]  # `<ritz_m | chi_beta>`
+        for iq in range(n_q):
+            chis: List[np.ndarray] = []
             for alpha in range(3):
-                # `<chi_alpha | ritz_m> = sum_j <chi_alpha | V_j> tv[j, m]`
-                ov_v = np.conj(chis[alpha]) @ V[:k_u].T  # `<chi_alpha | V_j>`
-                bra_l = ov_v @ tv  # `<chi_alpha | ritz_m>`
-                weights_ab = bra_l * ket_r
-                sqw_ten[iq, alpha, beta] = lor @ weights_ab
+                chi_a = np.zeros(dim, dtype=np.complex128)
+                for j in range(p):
+                    ph_j = complex(q_phases[iq, j])
+                    for b in range(3):
+                        cb = float(pauli_site_coeffs[alpha * p + j, b])
+                        if abs(cb) <= 1.0e-15:
+                            continue
+                        chi_a += (ph_j * cb) * sig_psi0[j][b]
+                # Project out the entire degenerate ground-state manifold
+                for u_g in gs_vecs:
+                    chi_a -= np.vdot(u_g, chi_a) * u_g
+                chis.append(chi_a)
+
+            for a in range(3):
+                for b in range(3):
+                    static_sq[iq, a, b] += inv_deg * np.vdot(chis[a], chis[b])
+
+            for beta in range(3):
+                nb_sq = float(np.real(np.vdot(chis[beta], chis[beta])))
+                if nb_sq <= 1.0e-15:
+                    continue
+                m_st = min(max(16, int(n_krylov)), dim)
+                V = np.zeros((m_st, dim), dtype=np.complex128)
+                V[0] = chis[beta] / math.sqrt(nb_sq)
+                al = np.zeros(m_st)
+                be = np.zeros(m_st)
+                k_u = m_st
+                for j in range(m_st):
+                    w = h_mv(V[j])
+                    if j > 0:
+                        w -= be[j - 1] * V[j - 1]
+                    aj = float(np.real(np.vdot(V[j], w)))
+                    al[j] = aj
+                    w -= aj * V[j]
+                    if j > 0:
+                        w -= (V[: j + 1].conj() @ w) @ V[: j + 1]
+                    bj = float(np.linalg.norm(w))
+                    if bj <= 1.0e-13 or j == m_st - 1:
+                        k_u = j + 1
+                        break
+                    be[j] = bj
+                    V[j + 1] = w / bj
+                tm = np.diag(al[:k_u])
+                if k_u > 1:
+                    ib = np.arange(k_u - 1)
+                    tm[ib, ib + 1] = be[: k_u - 1]
+                    tm[ib + 1, ib] = be[: k_u - 1]
+                te, tv = np.linalg.eigh(tm)
+                poles = te - e0
+                lor = (eta / math.pi) / (((w_grid[:, None] - poles[None, :]) ** 2) + eta * eta)
+                ket_r = math.sqrt(nb_sq) * tv[0, :]
+                for alpha in range(3):
+                    ov_v = np.conj(chis[alpha]) @ V[:k_u].T
+                    bra_l = ov_v @ tv
+                    weights_ab = bra_l * ket_r
+                    sqw_ten[iq, alpha, beta] += inv_deg * (lor @ weights_ab)
 
     sqw_comp = np.stack([np.real(sqw_ten[:, a, a]) for a in range(3)], axis=1)
     sqw_tot = np.sum(sqw_comp, axis=1)
@@ -642,7 +734,13 @@ def _exact_lanczos_zero_t_sqw(
         sqw_components=sqw_comp,
         sqw_total=sqw_tot,
         integrated_spectral_weight=int_w,
-        audit={"eta_broadening_meV": eta, "exact_ed": True},
+        audit={
+            "eta_broadening_meV": eta,
+            "exact_ed": True,
+            "gs_degeneracy": deg,
+            "gs_degeneracy_truncated": deg_truncated,
+            "site_spin_expectation": site_spin_exp_mean,
+        },
         elapsed_s=time.perf_counter() - t0,
     )
 
@@ -921,10 +1019,11 @@ def _run_py_chebyshev_or_tdvp(
         return np.einsum("matb,ctb->mac", p_t, np.conj(tb))
 
     if method_low == "chebyshev_mps":
-        has_ceil = math.isfinite(energy_ceiling_override) and (energy_ceiling_override > e0 + 0.1)
-        e_top = energy_ceiling_override if has_ceil else max(e0 + 0.5, e_weyl)
+        has_ceil = math.isfinite(energy_ceiling_override) and (energy_ceiling_override > e0 + 1.0e-12)
+        e_top = energy_ceiling_override if has_ceil else e_weyl
         e_bot = min(e0, e_weyl_lo)
-        w_hi = max(1.0, e_top - e0)
+        e_span_min = max(1.0e-12, 1.0e-6 * max(abs(e0), abs(e_weyl), abs(e_weyl_lo)))
+        w_hi = max(e_span_min, e_top - e0)
         w_lo = min(0.0, e_bot - e0)
         b_shift = 0.5 * (w_hi + w_lo)
         a_scale = 0.5 * (w_hi - w_lo) / 0.97
@@ -1462,16 +1561,29 @@ def run_zero_t_mps_dynamical_structure_factor(
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, p)
     if vac_set and pos.shape[0] > p:
         pos = np.asarray([pos[i] for i in range(pos.shape[0]) if i not in vac_set], dtype=np.float64).reshape(p, -1)
+    d_pos = int(pos.shape[1])
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
-        qs = qs[:, None]
-    if qs.shape[1] != pos.shape[1]:
+        if d_pos == 1:
+            qs = qs[:, None]
+        elif qs.size == d_pos or qs.size in (2, 3):
+            qs = qs[None, :]
+        else:
+            raise ValueError(
+                f"1D q_vectors of length {qs.size} is ambiguous for a {d_pos}D lattice; "
+                f"pass a 2D array of shape (N_q, {d_pos})."
+            )
+    if qs.shape[1] != d_pos:
         # Pad or slice reciprocal vectors to match `pos` spatial dimension
-        d_pos = int(pos.shape[1])
         qs_fix = np.zeros((qs.shape[0], d_pos), dtype=np.float64)
         d_min = min(int(qs.shape[1]), d_pos)
         qs_fix[:, :d_min] = qs[:, :d_min]
         qs = qs_fix
+
+    if eta_broadening_meV is not None:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
 
     n_q = int(qs.shape[0])
     q_phases = np.exp(+1j * (qs @ pos.T)) / math.sqrt(float(p))  # (N_q, P)
@@ -1482,9 +1594,15 @@ def run_zero_t_mps_dynamical_structure_factor(
         w_grid = np.linspace(-0.6 * typ_e, 5.0 * typ_e, 241, dtype=np.float64)
     else:
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        if w_grid.size < 2:
+            raise ValueError(f"omegas_meV must contain at least 2 frequency points, got {w_grid.size}.")
     dw = np.gradient(w_grid)
 
     meth = str(method).strip().lower()
+    if meth == "tdvp2":
+        win_norm = str(tdvp_window).strip().lower()
+        if win_norm not in ("gaussian", "lorentzian"):
+            raise ValueError(f"Unknown tdvp_window {tdvp_window!r}; expected 'gaussian' or 'lorentzian'.")
     if meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed"):
         eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
         return _exact_lanczos_zero_t_sqw(
@@ -1704,18 +1822,31 @@ def run_zero_t_mps_dynamical_structure_factor(
                 init_nsq = np.asarray(rp["init_fit_norm_sq"], dtype=np.float64)
                 moments = np.asarray(rp["moments"], dtype=np.complex128)
 
+            eta_cheb = float(eta_broadening_meV) if eta_broadening_meV is not None else None
             sqw_raw = reconstruct_chebyshev_spectrum(
-                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift, use_jackson_kernel=True, project_psd=False
+                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift,
+                use_jackson_kernel=True, project_psd=False, eta_broadening_meV=eta_cheb,
             )
             raw_min_diag = float(np.min(np.stack([np.real(sqw_raw[:, a, a]) for a in range(3)], axis=1)))
             sqw_ten = reconstruct_chebyshev_spectrum(
-                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift, use_jackson_kernel=True, project_psd=True
+                moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift,
+                use_jackson_kernel=True, project_psd=True, eta_broadening_meV=eta_cheb,
             )
             static_sq = moments[:, :, :, 0].copy()
             st_tot = np.real(static_sq[:, 0, 0] + static_sq[:, 1, 1] + static_sq[:, 2, 2])
             sqw_comp = np.stack([np.real(sqw_ten[:, a, a]) for a in range(3)], axis=1)
             sqw_tot = np.sum(sqw_comp, axis=1)
             int_w = np.sum(sqw_tot * dw[None, :], axis=1)
+            if eta_cheb is not None and eta_cheb > 0.0:
+                sqw_jack_ten = reconstruct_chebyshev_spectrum(
+                    moments, w_grid, a_scale_meV=a_scale, b_shift_meV=b_shift,
+                    use_jackson_kernel=True, project_psd=True, eta_broadening_meV=None,
+                )
+                jack_tot: np.ndarray | None = np.sum(
+                    np.stack([np.real(sqw_jack_ten[:, a, a]) for a in range(3)], axis=1), axis=1
+                )
+            else:
+                jack_tot = sqw_tot
 
             nz_st = st_tot > 1.0e-10
             sr_err = (
@@ -1760,6 +1891,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                 max_svd_truncation_weight=max_tr,
                 audit=audit,
                 elapsed_s=time.perf_counter() - t0,
+                _jackson_sqw_total=jack_tot,
             )
 
         # `method == "tdvp2"`
@@ -1973,8 +2105,9 @@ def compare_zero_t_dynamics_solvers(
         dw = np.gradient(w)
         eta_r = float(r.audit.get("eta_broadening_meV", 0.25))
         pos_mask = w >= -2.5 * eta_r  # physical T = 0 absorption support `omega >= 0` (including broadening wing)
-        num = np.sum((w[pos_mask][None, :] * np.maximum(0.0, r.sqw_total[:, pos_mask])) * dw[pos_mask][None, :], axis=1)
-        den = np.maximum(1.0e-12, np.sum(np.maximum(0.0, r.sqw_total[:, pos_mask]) * dw[pos_mask][None, :], axis=1))
+        sqw_m1 = r._jackson_sqw_total if r._jackson_sqw_total is not None else r.sqw_total
+        num = np.sum((w[pos_mask][None, :] * np.maximum(0.0, sqw_m1[:, pos_mask])) * dw[pos_mask][None, :], axis=1)
+        den = np.maximum(1.0e-12, np.sum(np.maximum(0.0, sqw_m1[:, pos_mask]) * dw[pos_mask][None, :], axis=1))
         first_moments[k] = num / den
 
     fm_stack = np.stack([first_moments[k] for k in m_keys], axis=0)

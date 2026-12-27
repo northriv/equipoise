@@ -1682,14 +1682,23 @@ class SpinHalfXXZChain:
                 s_dst = ordered_act[r]
                 spin_dot_r.append(float(ss_mat[s_ref, s_dst]))
 
+        delta_eff = self.delta if self.J >= 0.0 else -self.delta
+        vac_ok = (
+            len(vac_set) == 0
+            or (
+                len(vac_set) == 1
+                and (self.periodic or next(iter(vac_set)) in (0, L - 1))
+            )
+        )
         cft_in_domain = (
             not has_effective_imp_bond
-            and len(vac_set) <= 1
-            and (-1.0 - 1e-12 <= self.delta <= 1.0 + 1e-12)
+            and vac_ok
+            and abs(self.J) > 1e-12
+            and (-1.0 + 1e-12 < delta_eff <= 1.0 + 1e-12)
             and abs(self.hz) <= 1e-12
             and abs(self.sz_twice_target) <= (n_act % 2)
         )
-        su2_inv = abs(self.delta - 1.0) < 1e-11 and abs(self.hz) < 1e-12
+        su2_inv = (self.J > 1e-12) and abs(self.delta - 1.0) < 1e-11 and abs(self.hz) < 1e-12
         if cft_in_domain:
             cft_ref = tll_cft_block_s2_reference(
                 block_lengths,
@@ -1697,7 +1706,7 @@ class SpinHalfXXZChain:
                 periodic=is_clean_ring,
                 numerical_s2=block_s2,
                 numerical_sz2=block_sz2,
-                delta_xxz=self.delta,
+                delta_xxz=delta_eff,
                 su2_invariant=su2_inv,
             )
             cft_ref["tll_cft_domain_valid"] = True
@@ -2194,7 +2203,7 @@ canvas.addEventListener("mousemove", e => {{
   const cfg = getSeries();
   const allX = cfg.series.flatMap(sr => sr.xs);
   const xMin = Math.min(...allX), xMax = Math.max(...allX);
-  const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 62) / Math.max(1, r.width - 82)));
+  const frac = Math.max(0, Math.min(1, (e.clientX - r.left - 78) / Math.max(1, r.width - 78 - 24)));
   hoverX = xMin + frac * (xMax - xMin);
   draw();
 }});

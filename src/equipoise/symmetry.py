@@ -1594,7 +1594,14 @@ def _discover_symmetries_impl(
         )
 
     # Branch 3: Fermionic & Kondo / Impurity models
-    if sp.is_fermionic or sp.is_impurity or sp.is_kondo_lattice or sp.is_periodic_anderson or sp.is_multilayer_hubbard:
+    if (
+        sp.is_fermionic
+        or sp.is_impurity
+        or sp.is_kondo_lattice
+        or sp.is_periodic_anderson
+        or sp.is_multilayer_hubbard
+        or sp.family == "custom_fermion_lattice"
+    ):
         h_tab_f, _, _ = build_pauli_hamiltonian(sp)
         n_q = int(h_tab_f.num_qubits)
         pauli_z2_f = _discover_termwise_pauli_z2_symmetries(h_tab_f, None, e_scale, tol, max_generators=8)
@@ -3293,14 +3300,20 @@ class SymmetryReducedSolver:
         """Evaluates exact ground-state energy, ground-state irrep quantum numbers, degeneracy, and excitation gap."""
         eigs = self._ensure_thermo_eigenstates()
         dec = self.thermo_decomposition
-        n_s = dec.discovery.num_sites
+        is_fermion = dec.discovery.hilbert_kind == "fermion"
+        n_s = max(1, int(dec.original_spec.resolved_n_sites())) if is_fermion else dec.discovery.num_sites
         e_scale = dec.energy_scale_meV
 
         level_rows: List[Tuple[float, int, str, Dict[str, Any]]] = []
         lowest_by_irrep: List[Dict[str, Any]] = []
-        for blk, (w, _) in zip(dec.blocks, eigs):
+        best_blk_idx = 0
+        best_ev = float("inf")
+        for blk_i, (blk, (w, _)) in enumerate(zip(dec.blocks, eigs)):
             if w.size == 0:
                 continue
+            if float(w[0]) < best_ev:
+                best_ev = float(w[0])
+                best_blk_idx = blk_i
             lowest_by_irrep.append(
                 {
                     "block_index": blk.index,
@@ -3321,7 +3334,7 @@ class SymmetryReducedSolver:
         excited = [ev for ev, _, _, _ in level_rows if ev - e0_mev > deg_tol_meV]
         gap_mev = float(excited[0] - e0_mev) if excited else 0.0
 
-        return {
+        out_gs: Dict[str, Any] = {
             "ground_energy_meV": e0_mev,
             "ground_energy_per_site_meV": e0_mev / float(n_s),
             "ground_energy": e0_mev / e_scale,
@@ -3334,6 +3347,37 @@ class SymmetryReducedSolver:
             "lowest_levels_by_irrep": sorted(lowest_by_irrep, key=lambda d: d["lowest_energy_meV"])[:12],
             "certificate": dec.certificate.to_dict(),
         }
+        if is_fermion and len(eigs) > best_blk_idx:
+            _, v_gs_blk = eigs[best_blk_idx]
+            if v_gs_blk.size > 0:
+                probs = np.abs(v_gs_blk[:, 0]) ** 2
+                sp_o = dec.original_spec
+                if sp_o.family == "kondo_lattice_1d":
+                    n_shift = int(n_s)
+                    pop = np.array([bin(int(idx) >> n_shift).count("1") for idx in range(probs.size)], dtype=np.float64)
+                else:
+                    pop = np.array([bin(int(idx)).count("1") for idx in range(probs.size)], dtype=np.float64)
+                found_n_elec = float(np.dot(probs, pop))
+                out_gs["ground_electron_count"] = found_n_elec
+                req_n = (
+                    int(sp_o.n_elec)
+                    if getattr(sp_o, "n_elec", None) is not None
+                    else (
+                        int(sp_o.n_up) + int(sp_o.n_down)
+                        if (getattr(sp_o, "n_up", None) is not None and getattr(sp_o, "n_down", None) is not None)
+                        else None
+                    )
+                )
+                if req_n is not None and abs(found_n_elec - float(req_n)) > 1.0e-4:
+                    import warnings as _warnings
+
+                    _warnings.warn(
+                        f"SymmetryReducedSolver.solve_ground_state() searches the full Fock space and found "
+                        f"N_elec={found_n_elec:.2f}, whereas the model spec requested N_elec={req_n}.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+        return out_gs
 
     def solve_thermodynamics(
         self,
@@ -3357,6 +3401,12 @@ class SymmetryReducedSolver:
             raise ValueError("temperatures_K must be a non-empty array of positive temperatures [K].")
         meth = str(method).strip().lower()
         dec = self.thermo_decomposition
+        if dec.discovery.hilbert_kind == "fermion":
+            raise ValueError(
+                f"SymmetryReducedSolver.solve_thermodynamics() is only supported for spin models "
+                f"(got fermionic family={dec.discovery.model_family!r}); use run_fermion_ftlm_thermodynamics() "
+                f"or run_fermion_tpq_thermodynamics() instead."
+            )
         n_s = dec.discovery.num_sites
         n_t = int(temps.size)
         betas = 1.0 / (KB_MEV_PER_K * temps)
@@ -4601,6 +4651,16 @@ class SymmetryReducedSolver:
             wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
+        # Replace broadened Kubo susceptibility at q = 0 with exact eigenstate Kubo susceptibility (V16-83)
+        q_norms_sym = np.linalg.norm(qs, axis=1)
+        if is_mag_obs and float(np.min(q_norms_sym)) <= 1.0e-7:
+            th_eigs = self._ensure_thermo_eigenstates()
+            e0_th = min(float(w[0]) for w, _ in th_eigs if w.size > 0)
+            chi_ex_ten = self._compute_exact_kubo_susceptibility_emu_per_mol(temps, e0_th, th_eigs) + vv_full33[None, :, :]
+            chi_sum_ten_out = chi_ex_ten
+            for ci, ax in enumerate(comp_idxs):
+                chi_sum[:, ci] = chi_ex_ten[:, ax, ax]
+
         w3_full = np.stack([gw_ten_qt[:, a, a, :, :] for a in (0, 1, 2)], axis=1)
         nmr_iso_out: str | None = None
         nmr_ff: np.ndarray | None = None
@@ -4608,7 +4668,52 @@ class SymmetryReducedSolver:
         nmr_t1t: np.ndarray | None = None
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
+        from .thermo_dynamics import (
+            _get_cluster_period_vectors,
+            _is_complete_reciprocal_mesh,
+            _is_translation_invariant_cluster,
+            _resolve_hyperfine_site_clusters,
+            _scale_q_vectors_to_inv_angstrom,
+        )
+        period_vecs_sym = tuple(_get_cluster_period_vectors(dyn_dec.original_spec, n_s, pos_use.shape[1]))
+        is_ti_sym = _is_translation_invariant_cluster(dyn_dec.original_spec, n_s)
         if has_nmr_req:
+            hf_field_sym: np.ndarray | None = None
+            if hyperfine_bonds is not None:
+                if gw_ten_st is not None:
+                    src_to_idx_s = {int(s): i for i, s in enumerate(auto_srcs)}
+                    g_spin_s = None if is_mag_obs else g_base_unaligned
+                    clusters_sym = _resolve_hyperfine_site_clusters(
+                        pos_use, auto_srcs, n_s, hyperfine_bonds, period_vecs_sym, g_spin_mat=g_spin_s
+                    )
+                    if clusters_sym is not None:
+                        hf_acc_s = np.zeros((n_t, 3, 3, times.size), dtype=np.complex128)
+                        n_valid_s = 0
+                        for matched_s in clusters_sym:
+                            cl_ok = True
+                            cl_acc = np.zeros((n_t, 3, 3, times.size), dtype=np.complex128)
+                            for j_a, a_mat in matched_s:
+                                for j_b, b_mat in matched_s:
+                                    if j_b in src_to_idx_s:
+                                        c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[j_b], :, j_a]
+                                    elif is_ti_sym and 0 in src_to_idx_s and pos_use.shape[1] == 1:
+                                        c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[0], :, (j_a - j_b) % n_s]
+                                    else:
+                                        cl_ok = False
+                                        break
+                                    cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
+                                if not cl_ok:
+                                    break
+                            if cl_ok:
+                                hf_acc_s += cl_acc
+                                n_valid_s += 1
+                        if n_valid_s > 0:
+                            hf_field_sym = hf_acc_s / float(n_valid_s)
+                if hf_field_sym is None and not _is_complete_reciprocal_mesh(qs, pos_use, n_s):
+                    raise ValueError(
+                        "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
+                        "incomplete q-vector list without real-space correlators covering all coupled sites."
+                    )
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps,
                 omegas_meV=omegas,
@@ -4617,6 +4722,7 @@ class SymmetryReducedSolver:
                 wightman_qt_3=w3_full,
                 wightman_tensor_qt_33=gw_ten_qt,
                 wightman_loc_tensor_33=gw_loc_ten,
+                wightman_hyperfine_field_33=hf_field_sym,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
                 eta_meV=eta_val,
@@ -4636,10 +4742,11 @@ class SymmetryReducedSolver:
 
         nv_rates: np.ndarray | None = None
         if nv_standoff_angstrom is not None:
+            qs_inv_a = _scale_q_vectors_to_inv_angstrom(dyn_dec.original_spec, qs)
             w0_idx = int(np.argmin(np.abs(omegas)))
             nv_rates = np.array(
                 [
-                    float(nv_stray_field_t1_rate(qs, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))["nv_relaxation_rate_index"])
+                    float(nv_stray_field_t1_rate(qs_inv_a, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))["nv_relaxation_rate_index"])
                     for ti in range(n_t)
                 ],
                 dtype=np.float64,
@@ -4691,6 +4798,9 @@ class SymmetryReducedSolver:
             _wightman_tensor_qt_full33=gw_ten_qt,
             _wightman_loc_tensor33=gw_loc_ten,
             _resolved_g_tensor=g_base_unaligned,
+            _site_positions=pos_use.copy(),
+            _period_vecs=period_vecs_sym,
+            _is_ti_cluster=is_ti_sym,
         )
         res.symmetry_certificate = dyn_dec.certificate.to_dict()  # type: ignore[attr-defined]
         res.selection_rule_stats = {  # type: ignore[attr-defined]

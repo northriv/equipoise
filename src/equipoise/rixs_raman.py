@@ -254,7 +254,7 @@ def resolve_raman_polarization_channel(
         "yz": ("yz", [(1.0, ey, ez)]),
         "a1g": ("A1g", [(s2, ex, ex), (s2, ey, ey)]),
         "a1g_d4h": ("A1g_D4h", [(s2, ex, ex), (s2, ey, ey)]),
-        "b1g": ("B1g", [(s2, ex, ex), (-s2, ey, ey)]),
+        "b1g": ("B1g", [(0.5, ex, ex), (-0.5, ey, ey)]),
         "b2g": ("B2g", [(1.0, ex, ey)]),
         "eg_1": ("Eg_1", [(0.5, ex, ex), (-0.5, ey, ey)]),
         "eg1": ("Eg_1", [(0.5, ex, ex), (-0.5, ey, ey)]),
@@ -313,6 +313,71 @@ def _minimum_image_displacement(
     return best
 
 
+def _all_minimum_image_displacements(
+    delta_raw: np.ndarray,
+    periodic_supercell_vecs: Sequence[np.ndarray],
+) -> List[np.ndarray]:
+    """Returns all shortest periodic images of `delta_raw` within `1e-9` of the minimum length."""
+    if not periodic_supercell_vecs:
+        return [delta_raw.copy()]
+    n_v = len(periodic_supercell_vecs)
+    shifts = (-1.0, 0.0, 1.0)
+    cands: List[Tuple[float, np.ndarray]] = []
+    if n_v == 1:
+        v0 = periodic_supercell_vecs[0]
+        for s0 in shifts:
+            cand = delta_raw + s0 * v0
+            cands.append((float(np.dot(cand, cand)), cand))
+    elif n_v == 2:
+        v0, v1 = periodic_supercell_vecs[0], periodic_supercell_vecs[1]
+        for s0 in shifts:
+            for s1 in shifts:
+                cand = delta_raw + s0 * v0 + s1 * v1
+                cands.append((float(np.dot(cand, cand)), cand))
+    else:
+        v0, v1, v2 = periodic_supercell_vecs[0], periodic_supercell_vecs[1], periodic_supercell_vecs[2]
+        for s0 in shifts:
+            for s1 in shifts:
+                for s2 in shifts:
+                    cand = delta_raw + s0 * v0 + s1 * v1 + s2 * v2
+                    cands.append((float(np.dot(cand, cand)), cand))
+    best_n2 = min(c[0] for c in cands)
+    tol = max(1.0e-9, 1.0e-9 * best_n2)
+    out = [c[1] for c in cands if c[0] <= best_n2 + tol]
+    return out if out else [delta_raw.copy()]
+
+
+def _compact_pauli_table_vacancies(
+    tab: PauliSumTable,
+    vac_sites: Sequence[int],
+    p_full: int,
+) -> PauliSumTable:
+    """Compacts `vac_sites` out of `tab` if `tab.num_qubits == p_full`."""
+    vac_set = {int(v) for v in vac_sites if 0 <= int(v) < p_full}
+    if not vac_set or int(tab.num_qubits) != p_full:
+        return tab
+    act = [q for q in range(p_full) if q not in vac_set]
+    if len(act) < 1:
+        raise ValueError("Cannot run Raman/RIXS with zero active spins after removing vacancy_sites.")
+    vac_idx = sorted(vac_set)
+    if tab.num_terms == 0:
+        return PauliSumTable(
+            num_qubits=len(act),
+            x_bits=np.zeros((0, len(act)), dtype=np.uint8),
+            z_bits=np.zeros((0, len(act)), dtype=np.uint8),
+            signs=np.zeros(0, dtype=np.uint8),
+            weights=np.zeros(0, dtype=np.float64),
+        )
+    keep_mask = np.all(tab.x_bits[:, vac_idx] == 0, axis=1) & np.all(tab.z_bits[:, vac_idx] == 0, axis=1)
+    return PauliSumTable(
+        num_qubits=len(act),
+        x_bits=np.ascontiguousarray(tab.x_bits[keep_mask][:, act], dtype=np.uint8),
+        z_bits=np.ascontiguousarray(tab.z_bits[keep_mask][:, act], dtype=np.uint8),
+        signs=np.ascontiguousarray(tab.signs[keep_mask], dtype=np.uint8),
+        weights=np.ascontiguousarray(tab.weights[keep_mask], dtype=np.float64),
+    )
+
+
 @dataclass
 class _ExtractedBondTerm:
     u: int
@@ -331,6 +396,7 @@ def _extract_spin_half_bonds_and_positions(
     for Loudon-Fleury Raman and Kramers-Heisenberg core-hole bond perturbation `V_c^{(j)}`.
     Deterministically refuses non-bilinear / 4-spin / fermionic / bosonic models via `SolverRefusalError`.
     """
+    raw_has_expl_site_pos = getattr(model, "_has_explicit_site_positions", None)
     sp = _coerce_spin_half_spec(model)
     if (
         sp.is_spin1
@@ -390,9 +456,14 @@ def _extract_spin_half_bonds_and_positions(
         hc = JKGammaJ3Honeycomb(
             sp.l1, sp.l2, J=j_iso, K=kx, Gamma=gam, J3=j3, bc_x=sp.bc_x, bc_y=sp.bc_y
         )
-        p = int(hc.P)
-        pos3 = np.zeros((p, 3), dtype=np.float64)
-        pos3[:, :2] = hc.positions
+        p_full = int(hc.P)
+        vac_set = {int(v) for v in (getattr(sp, "vacancy_sites", ()) or ()) if 0 <= int(v) < p_full}
+        act = [i for i in range(p_full) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        p = len(act)
+        pos3_full = np.zeros((p_full, 3), dtype=np.float64)
+        pos3_full[:, :2] = hc.positions
+        pos3 = pos3_full[act]
 
         d_nn = {
             "z": np.array([0.0, 1.0, 0.0], dtype=np.float64),
@@ -403,15 +474,19 @@ def _extract_spin_half_bonds_and_positions(
         off_map = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}
         ax_idx = {"x": 0, "y": 1, "z": 2}
         bonds_out: List[_ExtractedBondTerm] = []
-        for u, v, ch in hc.nn_bonds:
+        for u_raw, v_raw, ch in hc.nn_bonds:
+            u_i, v_i = int(u_raw), int(v_raw)
+            if u_i in vac_set or v_i in vac_set:
+                continue
+            u_c, v_c = s_map[u_i], s_map[v_i]
             jm = j_iso * np.eye(3, dtype=np.float64)
             jm[ax_idx[ch], ax_idx[ch]] += k_map[ch]
             ai, bi = off_map[ch]
             jm[ai, bi] += gam
             jm[bi, ai] += gam
-            pt = _jmat_to_pauli_terms(int(u), int(v), e_scale * jm)
+            pt = _jmat_to_pauli_terms(u_c, v_c, e_scale * jm)
             if pt:
-                bonds_out.append(_ExtractedBondTerm(int(u), int(v), d_nn[ch].copy(), pt))
+                bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_nn[ch].copy(), pt))
 
         if abs(j3) > 1.0e-15:
             sup_vecs: List[np.ndarray] = []
@@ -419,13 +494,22 @@ def _extract_spin_half_bonds_and_positions(
                 sup_vecs.append(np.array([sp.l1 * hc.A1_VEC[0], sp.l1 * hc.A1_VEC[1], 0.0]))
             if sp.bc_y == "periodic":
                 sup_vecs.append(np.array([sp.l2 * hc.A2_VEC[0], sp.l2 * hc.A2_VEC[1], 0.0]))
-            for u, v in hc.j3_bonds:
-                dv = _minimum_image_displacement(pos3[int(v)] - pos3[int(u)], sup_vecs)
+            pair_occ: Dict[Tuple[int, int], int] = {}
+            for u_raw, v_raw in hc.j3_bonds:
+                u_i, v_i = int(u_raw), int(v_raw)
+                if u_i in vac_set or v_i in vac_set:
+                    continue
+                u_c, v_c = s_map[u_i], s_map[v_i]
+                key_uv = (min(u_i, v_i), max(u_i, v_i))
+                occ_k = pair_occ.get(key_uv, 0)
+                pair_occ[key_uv] = occ_k + 1
+                imgs = _all_minimum_image_displacements(pos3_full[v_i] - pos3_full[u_i], sup_vecs)
+                dv = imgs[occ_k % len(imgs)]
                 dn = float(np.linalg.norm(dv))
                 d_hat = dv / dn if dn > 1.0e-12 else np.array([1.0, 0.0, 0.0])
-                pt = _jmat_to_pauli_terms(int(u), int(v), (e_scale * j3) * np.eye(3, dtype=np.float64))
+                pt = _jmat_to_pauli_terms(u_c, v_c, (e_scale * j3) * np.eye(3, dtype=np.float64))
                 if pt:
-                    bonds_out.append(_ExtractedBondTerm(int(u), int(v), d_hat, pt))
+                    bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_hat, pt))
         return sp, p, e_scale, pos3, bonds_out
 
     # 2. 3D Hyperhoneycomb `(10, 3)b`
@@ -435,32 +519,77 @@ def _extract_spin_half_bonds_and_positions(
             sp.l1, sp.l2, sp.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz
         )
         p = int(hh.P)
-        pos_raw, _, _ = _extract_lattice_geometry(sp, p)
-        pos3 = np.zeros((p, 3), dtype=np.float64)
-        pos3[:, : min(3, pos_raw.shape[1])] = pos_raw[:, : min(3, pos_raw.shape[1])]
-        # Canonical 3D `(10, 3)b` cubic bond directions for x, y, z Kitaev links:
-        d_hh = {
-            "x": np.array([0.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(2.0),
-            "y": np.array([1.0, 0.0, 1.0], dtype=np.float64) / math.sqrt(2.0),
-            "z": np.array([1.0, 1.0, 0.0], dtype=np.float64) / math.sqrt(2.0),
-        }
+        pos3 = np.asarray(hh.positions, dtype=np.float64).copy()
+        s3 = math.sqrt(3.0)
+        sup_vecs_hh = [
+            float(sp.l1) * np.array([s3, 0.0, 0.0], dtype=np.float64),
+            float(sp.l2) * np.array([0.0, s3, 0.0], dtype=np.float64),
+            float(sp.l3) * np.array([-0.5 * s3, -0.5 * s3, 3.0], dtype=np.float64),
+        ]
         k_map = {"x": kx, "y": ky, "z": kz}
         bonds_out = []
         for u, v, ch, _ in hh.bonds:
             kv = k_map[ch]
             if abs(kv) > 1.0e-15:
+                dv = _minimum_image_displacement(pos3[int(v)] - pos3[int(u)], sup_vecs_hh)
+                dn = float(np.linalg.norm(dv))
+                d_hat = dv / dn if dn > 1.0e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
                 bonds_out.append(
-                    _ExtractedBondTerm(int(u), int(v), d_hh[ch].copy(), [(0.25 * e_scale * kv, [(int(u), ch), (int(v), ch)])])
+                    _ExtractedBondTerm(int(u), int(v), d_hat, [(0.25 * e_scale * kv, [(int(u), ch), (int(v), ch)])])
                 )
         return sp, p, e_scale, pos3, bonds_out
 
     # 3. Custom Spin Graph (`CrystalSpinGraph`)
     if sp.family == "custom_spin_lattice":
         cg: CrystalSpinGraph = sp.to_spin_graph()
-        p = int(cg.num_sites)
+        p_full = int(cg.num_sites)
+        vac_set = {
+            int(v)
+            for v in (getattr(cg, "vacancy_sites", ()) or getattr(sp, "vacancy_sites", ()) or ())
+            if 0 <= int(v) < p_full
+        }
+        act = [i for i in range(p_full) if i not in vac_set]
+        s_map = {orig: idx for idx, orig in enumerate(act)}
+        p = len(act)
         pos_raw = np.asarray(cg.site_positions, dtype=np.float64)
-        pos3 = np.zeros((p, 3), dtype=np.float64)
-        pos3[:, : min(3, pos_raw.shape[1])] = pos_raw[:, : min(3, pos_raw.shape[1])]
+        pos3_full = np.zeros((p_full, 3), dtype=np.float64)
+        pos3_full[:, : min(3, pos_raw.shape[1])] = pos_raw[:, : min(3, pos_raw.shape[1])]
+        pos3 = pos3_full[act]
+
+        has_expl_attr = (
+            raw_has_expl_site_pos
+            if raw_has_expl_site_pos is not None
+            else (
+                sp.metadata.get("_has_explicit_site_positions")
+                if isinstance(sp.metadata, Mapping) and "_has_explicit_site_positions" in sp.metadata
+                else getattr(cg, "_has_explicit_site_positions", None)
+            )
+        )
+        has_bond_disp = any(
+            (not isinstance(b, tuple)) and getattr(b, "displacement", None) is not None
+            for b in cg.bonds
+        )
+        is_default_1d_pos = (
+            pos_raw.shape[0] == p_full
+            and np.allclose(pos_raw[:, 0], np.arange(p_full, dtype=np.float64))
+            and (pos_raw.shape[1] < 2 or np.allclose(pos_raw[:, 1:], 0.0))
+        )
+        has_non_1d_bond = any(
+            1 < abs((int(b[0]) if isinstance(b, tuple) else int(b.u)) - (int(b[1]) if isinstance(b, tuple) else int(b.v))) < (p_full - 1)
+            for b in cg.bonds
+        )
+        if has_expl_attr is False or (
+            has_expl_attr is None and is_default_1d_pos and has_non_1d_bond and not has_bond_disp
+        ):
+            import warnings as _warnings
+            _warnings.warn(
+                "CrystalSpinGraph lacks explicit site_positions (using default 1D collinear positions); "
+                "bond directions and polarization-dependent Raman / q-dependent RIXS intensities require "
+                "explicit site_positions.",
+                UserWarning,
+                stacklevel=3,
+            )
+
         sup_vecs = []
         uci = getattr(cg, "unit_cell_info", None)
         if uci is None and isinstance(sp.metadata, Mapping):
@@ -478,23 +607,26 @@ def _extract_spin_half_bonds_and_positions(
         bonds_out = []
         for b in cg.bonds:
             if isinstance(b, tuple):
-                u, v, j_mat = int(b[0]), int(b[1]), np.asarray(b[2], dtype=np.float64)
+                u_i, v_i, j_mat = int(b[0]), int(b[1]), np.asarray(b[2], dtype=np.float64)
                 disp_b = None
             else:
-                u, v = int(b.u), int(b.v)
+                u_i, v_i = int(b.u), int(b.v)
                 j_mat = np.asarray(b.j_matrix, dtype=np.float64)
                 disp_b = getattr(b, "displacement", None)
+            if u_i in vac_set or v_i in vac_set:
+                continue
+            u_c, v_c = s_map[u_i], s_map[v_i]
             if disp_b is not None:
                 dv = np.zeros(3, dtype=np.float64)
                 dr = np.asarray(disp_b, dtype=np.float64).reshape(-1)
                 dv[: min(3, dr.size)] = dr[: min(3, dr.size)]
             else:
-                dv = _minimum_image_displacement(pos3[v] - pos3[u], sup_vecs)
+                dv = _minimum_image_displacement(pos3_full[v_i] - pos3_full[u_i], sup_vecs)
             dn = float(np.linalg.norm(dv))
             d_hat = dv / dn if dn > 1.0e-12 else np.array([1.0, 0.0, 0.0])
-            pt = _jmat_to_pauli_terms(u, v, e_scale * j_mat)
+            pt = _jmat_to_pauli_terms(u_c, v_c, e_scale * j_mat)
             if pt:
-                bonds_out.append(_ExtractedBondTerm(u, v, d_hat, pt))
+                bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_hat, pt))
         return sp, p, e_scale, pos3, bonds_out
 
     # 4. Frustrated 2D Spin Models (`triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`)
@@ -679,6 +811,7 @@ def exact_kitaev_majorana_raman(
     Refuses non-Kitaev / field-perturbed / open-boundary models via `SolverRefusalError`.
     """
     t0 = time.perf_counter()
+    raw_has_expl_site_pos = getattr(model, "_has_explicit_site_positions", None)
     sp = _coerce_spin_half_spec(model)
     if sp.family != "kitaev_honeycomb":
         msg = f"Refusing free_majorana Raman on family={sp.family!r}: requires pure 2D 'kitaev_honeycomb'."
@@ -932,7 +1065,7 @@ def _lanczos_operator_spectrum_py(
     m_gs = min(max(130, int(n_krylov)), dim)
     gs_vecs: List[np.ndarray] = []
     e0 = 0.0
-    max_deg = 12
+    max_deg = 256
     for k_deg in range(max_deg):
         v0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
         for _ in range(2):
@@ -1112,8 +1245,9 @@ def _camps_operator_chebyshev_py(
     for r in range(op_eff.num_terms):
         mean_op += float(np.real(_mps_inner_py(phi0, _mps_apply_pauli_row_py(op_eff, r, phi0))))
 
-    w_hi = max(1.0, max(e0 + 0.5, e_hi) - e0)
-    w_lo = min(0.0, min(e0, e_lo) - e0)
+    e_span_min = max(1.0e-12, 1.0e-6 * max(abs(e0), abs(e_hi), abs(e_lo)))
+    w_hi = max(e_span_min, e_hi - e0)
+    w_lo = min(0.0, e_lo - e0)
     b_shift = 0.5 * (w_hi + w_lo)
     a_scale = 0.5 * (w_hi - w_lo) / 0.97
     rng = np.random.default_rng(int(seed) + 31)
@@ -1234,6 +1368,11 @@ def _camps_operator_chebyshev_py(
         "max_trunc_weight": max_tr,
         "max_doubling_audit_error": max_dbl,
         "gs_num_clifford_gates": int(res_gs["num_clifford_gates"]),
+        "gs_energy_variance": (
+            float(res_gs["energy_variance"])
+            if "energy_variance" in res_gs and res_gs["energy_variance"] is not None
+            else None
+        ),
         "moments": moments,
     }
 
@@ -1243,12 +1382,30 @@ def _reconstruct_scalar_chebyshev(
     omegas_meV: np.ndarray,
     a_scale: float,
     b_shift: float,
+    *,
+    eta_broadening_meV: float | None = None,
 ) -> Tuple[np.ndarray, float]:
     n_mom = int(moments.size)
     gw = jackson_chebyshev_kernel_weights(n_mom)
     cw = gw.copy()
     if n_mom > 1:
         cw[1:] *= 2.0
+    if eta_broadening_meV is not None and float(eta_broadening_meV) > 0.0:
+        eta_v = float(eta_broadening_meV)
+        z = (omegas_meV - b_shift + 1j * eta_v) / a_scale
+        s = np.sqrt(1.0 - z * z)
+        r = z - 1j * s
+        flip = np.abs(r) > 1.0
+        s = np.where(flip, -s, s)
+        r = z - 1j * s
+        pows = np.ones((n_mom, omegas_meV.size), dtype=np.complex128)
+        for n in range(1, n_mom):
+            nxt = pows[n - 1] * r
+            pows[n] = np.where(np.abs(nxt) < 1.0e-150, 0.0, nxt)
+        kernel_nw = np.real((cw[:, None] * pows) / (math.pi * a_scale * s[None, :]))
+        raw = np.einsum("n,nw->w", moments, kernel_nw)
+        raw_min = float(np.min(raw))
+        return np.maximum(0.0, raw), raw_min
     x = (omegas_meV - b_shift) / a_scale
     inside = np.abs(x) < (1.0 - 1.0e-9)
     raw = np.zeros_like(omegas_meV, dtype=np.float64)
@@ -1276,7 +1433,7 @@ def compute_magnetic_raman(
     e_out: Sequence[complex | float] | np.ndarray | None = None,
     method: str = "auto",  # "auto", "free_majorana", "exact_lanczos_ed", "camps_chebyshev", "exact_lehmann"
     temperature_K: float = 0.0,
-    eta_broadening_meV: float = 0.15,
+    eta_broadening_meV: float | None = None,
     chi_gs: int = 24,
     chi_dyn: int = 32,
     n_cheb: int = 120,
@@ -1310,6 +1467,11 @@ def compute_magnetic_raman(
     )
 
     h_tab_raw, plaq_tab_raw, _ = build_pauli_hamiltonian(sp)
+    vac_sites = tuple(int(v) for v in (getattr(sp, "vacancy_sites", ()) or ()))
+    if vac_sites and int(h_tab_raw.num_qubits) > p:
+        p_full_h = int(h_tab_raw.num_qubits)
+        h_tab_raw = _compact_pauli_table_vacancies(h_tab_raw, vac_sites, p_full_h)
+        plaq_tab_raw = _compact_pauli_table_vacancies(plaq_tab_raw, vac_sites, p_full_h)
     h_tab_meV = PauliSumTable(
         p,
         h_tab_raw.x_bits.copy(),
@@ -1319,19 +1481,43 @@ def compute_magnetic_raman(
     )
 
     temp_K = max(0.0, float(temperature_K))
-    eta = max(1.0e-5, float(eta_broadening_meV))
+    typ_e = max(1.0e-9, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+    if eta_broadening_meV is None:
+        eta = max(1.0e-9, 0.08 * typ_e)
+    else:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
+        eta = eta_chk
     if omegas_meV is None:
-        typ_e = max(1.0, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
         w_min = -3.0 * typ_e if temp_K > 1.0e-9 else -0.4 * typ_e
-        w_grid = np.linspace(w_min, 6.0 * typ_e, 241, dtype=np.float64)
+        w_max = 6.0 * typ_e
+        n_pts = max(241, min(20001, int(math.ceil((w_max - w_min) / (0.4 * eta))) + 1))
+        w_grid = np.linspace(w_min, w_max, n_pts, dtype=np.float64)
     else:
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        if w_grid.size < 2:
+            raise ValueError(f"omegas_meV must contain at least 2 frequency points, got {w_grid.size}.")
     dw = np.gradient(w_grid)
 
     meth = str(method).strip().lower()
     if meth == "auto":
+        has_zero_field = (
+            float(np.linalg.norm(sp.resolved_b_cubic())) <= 1.0e-12
+            and abs(float(getattr(sp, "pinning_field", 0.0))) <= 1.0e-12
+        )
+        is_exact_kitaev_torus = (
+            sp.family == "kitaev_honeycomb"
+            and sp.bc_x == "periodic"
+            and sp.bc_y == "periodic"
+            and abs(float(sp.kappa)) <= 1.0e-15
+            and not vac_sites
+            and has_zero_field
+        )
         if temp_K > 1.0e-9:
             meth = "exact_lehmann"
+        elif is_exact_kitaev_torus:
+            meth = "free_majorana"
         elif p <= 18:
             meth = "exact_lanczos_ed"
         else:
@@ -1444,7 +1630,7 @@ def compute_magnetic_raman(
         chi_im = i_spec - i_spec_neg
 
         # KMS detailed-balance audit at positive frequencies inside symmetric range
-        kms_err = 0.0
+        kms_err: float | None = None
         if temp_K > 1.0e-9 and float(w_grid[0]) < -0.1:
             kt = KB_MEV_PER_K * temp_K
             pos_w = w_grid[(w_grid > 0.1) & (w_grid <= -float(w_grid[0]))]
@@ -1477,10 +1663,12 @@ def compute_magnetic_raman(
             eta_broadening_meV=eta,
             audit={"kms_pole_max_rel_error": kms_err, "positivity_min_value": float(np.min(i_spec))},
             elapsed_s=time.perf_counter() - t0,
+            lehmann_poles_meV=(pm.copy() if temp_K <= 1.0e-9 else None),
+            lehmann_weights=(wm.copy() if temp_K <= 1.0e-9 else None),
         )
 
     if temp_K > 1.0e-9:
-        raise ValueError(f"Raman method {meth!r} is a T = 0 solver; use method='exact_lehmann' or 'free_majorana' for T > 0.")
+        raise ValueError(f"Raman method {meth!r} is a T = 0 solver; use method='exact_lehmann' for T > 0.")
 
     with scoped_solver_run(action="compute_magnetic_raman", family=sp.family, solver=f"raman_{meth}"):
         if meth in ("exact_lanczos_ed", "ed", "exact_ed"):
@@ -1560,12 +1748,20 @@ def compute_magnetic_raman(
             if gs_deg > 1:
                 import warnings as _warnings
 
-                _warnings.warn(
-                    f"Ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
-                    "averaging exact Lanczos Raman spectrum over the full ground manifold.",
-                    UserWarning,
-                    stacklevel=2,
-                )
+                if gs_deg >= 256:
+                    _warnings.warn(
+                        f"Ground state degeneracy reached search limit (at least {gs_deg}-fold, E0={e0:.6f} meV); "
+                        "ground-manifold average is incomplete / truncated at the limit.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                else:
+                    _warnings.warn(
+                        f"Ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
+                        "averaging exact Lanczos Raman spectrum over the full ground manifold.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
             i_spec = (
                 np.sum(
@@ -1649,6 +1845,11 @@ def compute_magnetic_raman(
                 sr_inel = float(rc_c["inelastic_static_weight"])
                 max_dbl = float(rc_c["max_doubling_audit_error"])
                 ng = int(rc_c["gs_num_clifford_gates"])
+                gs_evar = (
+                    float(rc_c["gs_energy_variance"])
+                    if "gs_energy_variance" in rc_c and rc_c["gs_energy_variance"] is not None
+                    else None
+                )
                 moms = np.asarray(rc_c["moments"], dtype=np.float64)
             else:
                 backend_str = "python"
@@ -1663,6 +1864,7 @@ def compute_magnetic_raman(
                 sr_inel = float(rp_c["inelastic_static_weight"])
                 max_dbl = float(rp_c["max_doubling_audit_error"])
                 ng = int(rp_c["gs_num_clifford_gates"])
+                gs_evar = rp_c.get("gs_energy_variance")
                 moms = np.asarray(rp_c["moments"], dtype=np.float64)
 
             i_spec, raw_min = _reconstruct_scalar_chebyshev(moms, w_grid, a_sc, b_sh)
@@ -1691,6 +1893,7 @@ def compute_magnetic_raman(
                     "raw_unclipped_min_value": raw_min,
                     "positivity_min_value": float(np.min(i_spec)),
                     "gs_num_clifford_gates": ng,
+                    "gs_energy_variance_meV2": gs_evar,
                 },
                 elapsed_s=time.perf_counter() - t0,
                 chebyshev_moments=moms.copy(),
@@ -1756,7 +1959,7 @@ def scan_raman_polarization_angle(
         "inelastic_static_weights": np.asarray(int_weights, dtype=np.float64),
         "max_angle_intensity_spread": max_angle_spread,
         "anisotropy_ratio": aniso_ratio,
-        "is_angle_isotropic": bool(max_angle_spread <= 1.0e-10 * max(1.0, peak_val)),
+        "is_angle_isotropic": (None if peak_val <= 1.0e-15 else bool(max_angle_spread <= 1.0e-10 * max(1.0, peak_val))),
     }
 
 
@@ -1777,9 +1980,13 @@ def compare_raman_solvers(
     """Cross-validates independent Raman solvers (`free_majorana`, `exact_lanczos_ed`, `camps_chebyshev`, `exact_lehmann`)."""
     if polarization is not None:
         channel = polarization
+    methods_eff = tuple(str(m) for m in methods)
+    ch_low = str(channel or "xy").strip().lower()
+    if ch_low in ("rl", "lr") and methods_eff == ("exact_lanczos_ed", "camps_chebyshev"):
+        methods_eff = ("exact_lanczos_ed", "exact_lehmann")
     results: Dict[str, MagneticRamanResult] = {}
     w_use = omegas_meV
-    for m_name in methods:
+    for m_name in methods_eff:
         r = compute_magnetic_raman(
             model,
             omegas_meV=w_use,
@@ -1851,7 +2058,7 @@ def compare_raman_solvers(
             elif num <= 1.0e-14:
                 lineshape[k] = 0.0
     max_dls = max(lineshape.values()) if lineshape else float("nan")
-    ls_ok = (len(keys) < 2) or (not lineshape) or bool(max_dls <= 5.0e-2)
+    ls_ok = (len(keys) < 2) or (bool(lineshape) and bool(max_dls <= 5.0e-2))
     e0_scale = max(1.0, abs(float(np.mean(e0s)))) if e0s else 1.0
     return {
         "methods": keys,
@@ -2004,7 +2211,7 @@ def compute_rixs_spectrum(
     sc_dipole_weight: float = 1.0,
     nsc_spin_flip_weight: float = 1.0,
     method: str = "auto",  # "auto", "kramers_heisenberg", "ucl_ed", or "ucl_camps_chebyshev"
-    eta_broadening_meV: float = 0.18,
+    eta_broadening_meV: float | None = None,
     chi_gs: int = 24,
     chi_dyn: int = 32,
     n_cheb: int = 100,
@@ -2029,6 +2236,11 @@ def compute_rixs_spectrum(
     t0 = time.perf_counter()
     sp, p, e_scale, pos3, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)
     h_tab_raw, plaq_tab_raw, _ = build_pauli_hamiltonian(sp)
+    vac_sites = tuple(int(v) for v in (getattr(sp, "vacancy_sites", ()) or ()))
+    if vac_sites and int(h_tab_raw.num_qubits) > p:
+        p_full_h = int(h_tab_raw.num_qubits)
+        h_tab_raw = _compact_pauli_table_vacancies(h_tab_raw, vac_sites, p_full_h)
+        plaq_tab_raw = _compact_pauli_table_vacancies(plaq_tab_raw, vac_sites, p_full_h)
     h_tab_meV = PauliSumTable(
         p,
         h_tab_raw.x_bits.copy(),
@@ -2037,10 +2249,19 @@ def compute_rixs_spectrum(
         (e_scale * h_tab_raw.weights).astype(np.float64),
     )
 
-    _, q_def, _ = _extract_lattice_geometry(sp, p)
+    pos_lat, q_def, _ = _extract_lattice_geometry(sp, p)
+    d_lat = int(pos_lat.shape[1]) if pos_lat.ndim == 2 else 1
     qs_raw = q_def[: min(3, q_def.shape[0])] if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs_raw.ndim == 1:
-        qs_raw = qs_raw[:, None]
+        if d_lat == 1:
+            qs_raw = qs_raw[:, None]
+        elif qs_raw.size == d_lat or qs_raw.size in (2, 3):
+            qs_raw = qs_raw[None, :]
+        else:
+            raise ValueError(
+                f"1D q_vectors of length {qs_raw.size} is ambiguous for a {d_lat}D lattice; "
+                f"pass a 2D array of shape (N_q, {d_lat})."
+            )
     qs3 = np.zeros((qs_raw.shape[0], 3), dtype=np.float64)
     qs3[:, : min(3, qs_raw.shape[1])] = qs_raw[:, : min(3, qs_raw.shape[1])]
     n_q = int(qs3.shape[0])
@@ -2052,17 +2273,33 @@ def compute_rixs_spectrum(
         win_grid = np.asarray(omega_in_meV, dtype=np.float64).reshape(-1)
     n_win = int(win_grid.size)
 
+    gam_chk = float(gamma_core_meV)
+    if not math.isfinite(gam_chk) or gam_chk <= 0.0:
+        raise ValueError(f"gamma_core_meV must be finite and strictly positive, got {gamma_core_meV!r}.")
+    gam = gam_chk
+
+    typ_e = max(1.0e-9, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+    if eta_broadening_meV is None:
+        eta = max(1.0e-9, 0.08 * typ_e)
+    else:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
+        eta = eta_chk
+
     if omega_loss_meV is None:
-        typ_e = max(1.0, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
-        wl_grid = np.linspace(0.0, 5.0 * typ_e, 181, dtype=np.float64)
+        wl_min = -0.4 * typ_e
+        wl_max = 6.0 * typ_e
+        n_wl_pts = max(181, min(20001, int(math.ceil((wl_max - wl_min) / (0.4 * eta))) + 1))
+        wl_grid = np.linspace(wl_min, wl_max, n_wl_pts, dtype=np.float64)
     else:
         wl_grid = np.asarray(omega_loss_meV, dtype=np.float64).reshape(-1)
+        if wl_grid.size < 2:
+            raise ValueError(f"omega_loss_meV must contain at least 2 frequency points, got {wl_grid.size}.")
     n_wl = int(wl_grid.size)
 
     ei = _pad_vec3_complex(eps_in)
     eo = _pad_vec3_complex(eps_out)
-    gam = max(1.0e-4, float(gamma_core_meV))
-    eta = max(1.0e-4, float(eta_broadening_meV))
     use_pot_meV = core_hole_potential_meV is not None
     pot_meV_val = float(core_hole_potential_meV) if use_pot_meV else 0.0
     alpha_c = float(core_exchange_mod_alpha)
@@ -2088,7 +2325,7 @@ def compute_rixs_spectrum(
         if use_pot_meV:
             if abs(pot_meV_val) <= 1.0e-15:
                 continue
-            j_scale_b = (4.0 / 3.0) * sum(abs(w_p) for w_p, _ in bt.pauli_terms_meV)
+            j_scale_b = (4.0 / math.sqrt(3.0)) * math.sqrt(sum(w_p * w_p for w_p, _ in bt.pauli_terms_meV))
             if j_scale_b <= 1.0e-15:
                 continue
             scale_bt = -pot_meV_val / j_scale_b
@@ -2187,6 +2424,15 @@ def compute_rixs_spectrum(
                 r_sc = rp_kh["rixs_sc"]
                 r_nsc = rp_kh["rixs_nsc"]
 
+            if gs_deg >= 256:
+                import warnings as _warnings
+                _warnings.warn(
+                    f"Ground state degeneracy reached Lanczos search limit (at least {gs_deg}-fold, E0={e0:.6f} meV); "
+                    "RIXS ground-manifold average is incomplete / truncated at the limit.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+
             return RIXSSpectrumResult(
                 method_used="kramers_heisenberg",
                 backend_used=backend_str,
@@ -2277,12 +2523,25 @@ def compute_rixs_spectrum(
         #    `<0 | V_c(q)^dag delta(w - (H - E_0)) V_c(q) | 0> = I[V_c^{(cos)}] + I[V_c^{(sin)}]` (up to chiral cross-term,
         #    computed via `(V^{(cos)} +- V^{(sin)})` polarization if needed; on inversion-symmetric lattices cross-term == 0!).
         r_sc = np.zeros((n_q, n_win, n_wl), dtype=np.float64)
-        el_qw = np.zeros((n_q, n_win), dtype=np.float64)
-        if abs(w_sc_pol) > 1.0e-15:
-            # Elastic leading `1 / |z_c|^2` Bragg term at `q = 0`: `|sum_j exp(-i q . R_j) / sqrt(P)|^2 |w_sc_pol|^2 / |z_c|^2`
-            q_bragg = np.abs(np.sum(q_exp_m, axis=1)) ** 2  # `== P` at `q = 0`, `0` otherwise
+        site_s_exp = sqw_res.audit.get("site_spin_expectation", None) if isinstance(sqw_res.audit, Mapping) else None
+        if site_s_exp is not None:
+            s_arr = np.asarray(site_s_exp, dtype=np.float64).reshape(p, 3)
+            site_amp = complex(w_sc_pol) + (s_arr @ w_nsc_vec)  # (P,)
+            el_amp_q = q_exp_m @ site_amp  # (N_q,)
+            el_qw = (np.abs(el_amp_q) ** 2)[:, None] * inv_z2[None, :]
+        else:
+            q_bragg = np.abs(np.sum(q_exp_m, axis=1)) ** 2
             el_qw = ((abs(w_sc_pol) ** 2) * q_bragg[:, None]) * inv_z2[None, :]
-
+            if float(np.linalg.norm(sp.resolved_b_cubic())) > 1.0e-12 and float(np.linalg.norm(w_nsc_vec)) > 1.0e-15:
+                import warnings as _warnings
+                _warnings.warn(
+                    "UCL elastic intensity includes only the spin-conserving charge term because "
+                    "ground-state <S_j> was not evaluated; magnetic elastic scattering and "
+                    "charge-magnetic interference are omitted.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if abs(w_sc_pol) > 1.0e-15:
             if has_core_pert:
                 for iq in range(n_q):
                     cos_terms: List[Tuple[float, List[Tuple[int, str]]]] = []
@@ -2365,6 +2624,7 @@ def compute_rixs_spectrum(
                                     wl_grid,
                                     float(rc_cp["a_scale"]),
                                     float(rc_cp["b_shift"]),
+                                    eta_broadening_meV=eta,
                                 )
                             else:
                                 rp_cp = _camps_operator_chebyshev_py(
@@ -2372,7 +2632,8 @@ def compute_rixs_spectrum(
                                     gs_trials=gs_trials,
                                 )
                                 sp_c, _ = _reconstruct_scalar_chebyshev(
-                                    rp_cp["moments"], wl_grid, float(rp_cp["a_scale"]), float(rp_cp["b_shift"])
+                                    rp_cp["moments"], wl_grid, float(rp_cp["a_scale"]), float(rp_cp["b_shift"]),
+                                    eta_broadening_meV=eta,
                                 )
                             spec_q_sc += sp_c
 

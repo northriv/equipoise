@@ -423,7 +423,7 @@ class TestP2P3PairDftInverseAndNonlinear(unittest.TestCase):
                 {"kind": "auger", "species_a": "pair4nn", "species_b": "pair4nn", "rate": "k_aug"},
             ],
             "observables": {"N1/R": "I(N1)/I(R)", "N2/R": "I(N2)/I(R)"},
-            "params": prm,
+            "parameters": prm,
         }
         eng = eq.RateEquationEngine(spec)
         lin = eng.solve_steady_state([45.0, 90.0], prm)

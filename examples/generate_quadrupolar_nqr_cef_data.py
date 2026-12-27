@@ -458,7 +458,7 @@ def main() -> None:
         "tab2": build_tab2_cef_soc(),
         "tab3": build_tab3_hyperfine_mapping(),
     }
-    out_path.write_text(json.dumps(payload, separators=(",", ":")) + "\n", encoding="utf-8")
+    out_path.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(f"Wrote {out_path} ({out_path.stat().st_size / 1024.0:.1f} KiB)")
 
 

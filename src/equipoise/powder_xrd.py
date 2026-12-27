@@ -3,7 +3,8 @@
 """
 Laboratory & synchrotron Powder X-Ray Diffraction (PXRD) simulator from `CrystalStructure`,
 full-table International Tables Vol. C Cromer-Mann atomic form factors (`Z = 1..83, Th, U`) and
-Cromer-Liberman anomalous dispersion (`f' + i f''`), supercell-invariant quantitative multi-phase
+built-in approximate anomalous dispersion (`f' + i f''`, accurate to ~0.3–1 e for most elements
+and coarser near absorption edges / heavy actinides), supercell-invariant quantitative multi-phase
 weight-fraction (`wt%`) unmixing with isotropic lattice-strain refinement, linear-metric lattice-
 parameter refinement, and singularity-free `O(log N)` Hendricks-Teller 1D Markov layer-stacking
 fault diffraction (`LayerStackingMarkovModel`) in pure Python + NumPy.
@@ -134,8 +135,11 @@ _CROMER_MANN_TABLE: Dict[str, Tuple[float, ...]] = {
     "U": (36.0228, 0.5293, 23.4128, 3.3253, 14.9491, 16.0927, 4.1880, 100.613, 13.4007),
 }
 
-# International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman (J. Chem. Phys. 53, 1891, 1970)
-# anomalous dispersion (f', f'') at Cu Ka (1.5406 A), Co Ka (1.7890 A), and Mo Ka (0.7093 A):
+# Built-in approximate anomalous dispersion table (f', f'') at Cu Ka (1.5406 A),
+# Co Ka (1.7890 A), and Mo Ka (0.7093 A). Note: these are approximate reference values
+# (typical deviations of 0.3+ electrons for f' in 16+ elements at Cu Ka and 24+ at Co Ka,
+# and larger deviations near absorption edges or heavy elements such as U at Mo Ka);
+# for high-precision resonant/anomalous refinement, supply exact Cromer-Liberman / Brennan-Cowan tables.
 #   element -> (fp_Cu, fpp_Cu, fp_Co, fpp_Co, fp_Mo, fpp_Mo)
 _ANOMALOUS_DISPERSION_TABLE: Dict[str, Tuple[float, float, float, float, float, float]] = {
     "H": (0.000, 0.000, 0.000, 0.000, 0.000, 0.000),
@@ -270,10 +274,12 @@ def anomalous_scattering_factor_fp_fpp(
     wavelength_angstrom: float = WAVELENGTH_CU_KA1_A,
 ) -> Tuple[float, float]:
     """
-    Return the complex anomalous X-ray dispersion correction `(f', f'')` [electrons] for `element`
-    at `wavelength_angstrom` from International Tables Vol. C Table 4.2.6.8 / Cromer & Liberman
-    (1970) at Cu Ka (1.5406 A), Co Ka (1.7890 A), and Mo Ka (0.7093 A). Raises `ValueError` for
-    untabulated wavelengths rather than returning an uncalibrated approximation.
+    Return the built-in approximate complex anomalous X-ray dispersion correction `(f', f'')`
+    [electrons] for `element` at `wavelength_angstrom` at Cu Ka (1.5406 A), Co Ka (1.7890 A),
+    and Mo Ka (0.7093 A). Note that this embedded table is approximate (f' can differ from
+    exact Cromer-Liberman / International Tables Vol. C Table 4.2.6.8 values by >= 0.3 electrons
+    for ~16-24 elements and more near absorption edges / heavy actinides). Raises `ValueError`
+    for untabulated wavelengths rather than returning an uncalibrated approximation.
     """
     el = _strip_element_symbol(element)
     lam = _check_positive_finite(wavelength_angstrom, "wavelength_angstrom")

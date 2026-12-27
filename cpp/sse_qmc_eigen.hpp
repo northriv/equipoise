@@ -286,6 +286,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
 
     parallel_for_persistent_chunks(total_tasks, std::size_t{1}, est_work, int64_t{32768}, [&](std::size_t t0, std::size_t t1, std::size_t, std::size_t) {
         std::vector<uint8_t> sigma(static_cast<std::size_t>(n_sites), 0);
+        std::vector<uint8_t> sig_tmp(static_cast<std::size_t>(n_sites), 0);
         std::vector<int32_t> op_str;
         std::vector<int32_t> v_slot, v_bond, v_state, saved_vstate, link;
         std::vector<int32_t> first_leg(static_cast<std::size_t>(n_sites), -1);
@@ -316,7 +317,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
                 sigma[static_cast<std::size_t>(i)] = static_cast<uint8_t>(rng.next_u64() & 1ULL);
             }
 
-            int L_cut = std::max(16, static_cast<int>(2.0 * beta * std::max(1.0, total_c_shift) + 8.0));
+            int L_cut = std::max(16, static_cast<int>(2.0 * beta * std::max(0.0, total_c_shift) + 8.0));
             op_str.assign(static_cast<std::size_t>(L_cut), 0);
             int n_ops = 0;
             int n_loops_fixed = 4;
@@ -518,7 +519,10 @@ inline SseQmcCppOut run_sse_qmc_impl(
                         if (is_meas) {
                             site_tail = leg_site_of(start_leg);
                             sgn_tail = sub_sgn[site_tail];
-                            stag_tail = sgn_tail * stag_zz_sgn[static_cast<std::size_t>(site_tail)];
+                            // In-plane XY staggered order pattern is determined by J_xy (sub_sgn),
+                            // not by longitudinal Ising signs (stag_zz_sgn); in the Marshall-rotated
+                            // basis s_xy[i] * sub_sgn[i] == +1.
+                            stag_tail = sgn_tail * sub_sgn[site_tail];
                             link_gap_arc(start_leg, gs_tail, gl_tail);
                             if (n_q > 0) {
                                 std::fill(tmp_perp_q.begin(), tmp_perp_q.end(), 0.0);
@@ -560,7 +564,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
                                 const int ov1 = std::max(0, std::min(gl_tail, delta + gl_head) - delta);
                                 const int ov2 = std::max(0, std::min(gl_tail, delta + gl_head - M_g));
                                 const double w_xx = step_pref_xx * (static_cast<double>(gl_tail) * static_cast<double>(gl_head) + static_cast<double>(ov1 + ov2));
-                                tmp_stag += w_xx * (stag_tail * (sub_sgn[site_head] * stag_zz_sgn[static_cast<std::size_t>(site_head)]));
+                                tmp_stag += w_xx * (stag_tail * (sub_sgn[site_head] * sub_sgn[site_head]));
                                 tmp_unif += w_xx * (sgn_tail * sub_sgn[site_head]);
                                 if (n_q > 0) {
                                     for (int iq = 0; iq < n_q; ++iq) {
@@ -636,7 +640,7 @@ inline SseQmcCppOut run_sse_qmc_impl(
 
                 // Exact global spin-inversion Metropolis update (eliminates Ising/easy-axis FM trapping)
                 if (n_ops > 0) {
-                    std::vector<uint8_t> sig_tmp = sigma;
+                    std::copy(sigma.begin(), sigma.end(), sig_tmp.begin());
                     double log_w_ratio = 0.0;
                     bool possible = true;
                     for (int p = 0; p < L_cut; ++p) {

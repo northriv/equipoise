@@ -463,7 +463,7 @@ def main() -> None:
         "checks": checks,
     }
     out = pathlib.Path(args.output)
-    out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    out.write_text(json.dumps(payload, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     for c in checks:
         res = {k: v for k, v in c.items() if k.startswith("max_abs_residual")}
         print(f"{c['page']}: {c['calculation']}\n    {res}  ({c['elapsed_s']} s)")

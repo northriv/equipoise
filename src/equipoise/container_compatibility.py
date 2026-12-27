@@ -205,6 +205,13 @@ def audit_container_compatibility(
         for p in phase_pool
         if abs(float(getattr(p, "entropy_eV_per_fu_K", 0.0))) <= 1.0e-12
     }
+    if user_has_entropy and user_zero_entropy_names:
+        missing_s_sorted = sorted(user_zero_entropy_names)
+        warnings.append(
+            f"Mixed entropy convention in phase_pool: phase(s) {missing_s_sorted} have zero entropy "
+            "while other phases carry finite entropy_eV_per_fu_K; omitting -T*S for those phases "
+            "biases reaction driving forces at elevated temperature."
+        )
     entries = build_temperature_hull_entries(phase_pool, t_k)
     names = {e.name for e in entries}
     if sample_phase not in names:
@@ -263,6 +270,14 @@ def audit_container_compatibility(
             names.add(ox_spec.name)
             builtin_added_names.add(ox_spec.name)
 
+    if conv == "auto" and not user_has_entropy and builtin_added_names:
+        warnings.append(
+            f"energy_convention='auto' with zero-entropy phase_pool assumes user energies are "
+            f"formation Gibbs energies Delta G_f^0(T) to match built-in {sorted(builtin_added_names)} "
+            f"at T={t_k:.1f} K; if phase_pool contains 298 K enthalpies, pass "
+            "energy_convention='enthalpy_298' or supply phase entropies (entropy_eV_per_fu_K)."
+        )
+
     by_name = {e.name: e for e in entries}
     sample_entry = by_name[sample_phase]
     cont_entry = by_name[cont.name]
@@ -280,9 +295,21 @@ def audit_container_compatibility(
             e for e in entries if set(e.composition.keys()) == {"O"} and float(e.composition["O"]) > 0.0
         ]
         if pure_o_entries:
-            mu_o_1bar = min(float(e.energy_eV_per_fu) / float(e.composition["O"]) for e in pure_o_entries)
+            o_mu_candidates: List[float] = []
+            for e in pure_o_entries:
+                mu_e = float(e.energy_eV_per_fu) / float(e.composition["O"])
+                if conv == "enthalpy_298" and e.name in user_zero_entropy_names:
+                    # 298.15 K enthalpy-only O2 entry lacks -T*S_298(O2); apply standard O2 gas entropy.
+                    mu_e -= 0.5 * t_k * (205.15 / 96485.33212)
+                    warnings.append(
+                        f"Pure-oxygen phase {e.name!r} in phase_pool has zero entropy under "
+                        "energy_convention='enthalpy_298'; applying standard S_298(O2)=205.15 J/(mol K) "
+                        "to mu_O."
+                    )
+                o_mu_candidates.append(mu_e)
+            mu_o_1bar = min(o_mu_candidates)
             eff_open_mu["O"] = float(mu_o_1bar + 0.5 * KB_EV_PER_K * t_k * math.log(po2))
-        elif use_h_s_conv:
+        elif conv == "enthalpy_298" or use_h_s_conv:
             # 298.15 K enthalpy-entropy reference: H_298(O2) = 0, S_298(O2) = 205.15 J/(mol K)
             eff_open_mu["O"] = float(0.5 * (-t_k * (205.15 / 96485.33212) + KB_EV_PER_K * t_k * math.log(po2)))
         else:

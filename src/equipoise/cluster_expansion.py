@@ -1321,6 +1321,7 @@ class ClusterExpansionModel:
     predicted_energies_eV_per_prim: np.ndarray
     train_indices: Tuple[int, ...]
     holdout_indices: Tuple[int, ...]
+    defect_host_species: Optional[Dict[str, str]] = None
 
     def predict_energy_per_prim_eV(
         self,
@@ -1380,6 +1381,7 @@ class ClusterExpansionModel:
         eci_eV: Sequence[float] | Mapping[int | str, float],
         *,
         method: str = "direct_eci",
+        defect_host_species: Optional[Mapping[str, str]] = None,
     ) -> "ClusterExpansionModel":
         """
         Constructs a `ClusterExpansionModel` directly from analytical or externally determined
@@ -1456,6 +1458,7 @@ class ClusterExpansionModel:
             predicted_energies_eV_per_prim=np.zeros(0, dtype=np.float64),
             train_indices=(),
             holdout_indices=(),
+            defect_host_species=(dict(defect_host_species) if defect_host_species is not None else None),
         )
 
     @classmethod
@@ -1494,6 +1497,7 @@ class ClusterExpansionModel:
         n_sites_per_sl: Dict[str, int] = {}
         s_host: Dict[str, float] = {}
         delta_s: Dict[str, float] = {}
+        resolved_host_species: Dict[str, str] = {}
         for sl in sl_names:
             sl_specs = [sp for sp in specs if sp.is_active and sp.sublattice_label == sl]
             n_sites_per_sl[sl] = len(sl_specs)
@@ -1543,6 +1547,7 @@ class ClusterExpansionModel:
             s_d = float(basis2[d_code, 0])
             s_host[sl] = s_h
             delta_s[sl] = s_d - s_h
+            resolved_host_species[sl] = allowed[h_code]
 
         orbits = cluster_space.orbits
         n_orb = len(orbits)
@@ -1628,7 +1633,12 @@ class ClusterExpansionModel:
             e_pristine_nonempty += float(orb.multiplicity) * j_nu * prod_host
         eci[0] = float(reference_energy_eV_per_prim) - e_pristine_nonempty
 
-        return cls.from_orbit_eci(cluster_space, eci, method="analytic_defect_lattice_gas")
+        return cls.from_orbit_eci(
+            cluster_space,
+            eci,
+            method="analytic_defect_lattice_gas",
+            defect_host_species=resolved_host_species,
+        )
 
 
 def _chemical_potential_orbit_basis(
@@ -1728,53 +1738,102 @@ def _solve_lasso_coordinate_descent(
     penalty_diag: np.ndarray,
     alpha: float,
     *,
-    max_iter: int = 1500,
-    tol: float = 1.0e-10,
-) -> np.ndarray:
+    max_iter: int = 250,
+    tol: float = 1.0e-11,
+    return_diagnostics: bool = False,
+) -> Any:
     """
-    Pure-NumPy cyclical coordinate descent for weighted LASSO (`1/(2N) ||W^{1/2}(X w - y)||_2^2 + alpha * sum_{j>=1} gamma_j |w_j|`).
+    Pure-NumPy active-set cyclical coordinate descent for weighted LASSO
+    (`1/(2N) ||W^{1/2}(X w - y)||_2^2 + alpha * sum_{j>=1} gamma_j |w_j|`)
+    with explicit KKT optimality verification.
     """
     n_s, n_p = x_mat.shape
     wt = sample_weights / float(np.sum(sample_weights))
+    gram = (x_mat.T * wt[None, :]) @ x_mat
+    rhs = x_mat.T @ (wt * y_vec)
+    diag_g = np.diag(gram).copy()
+    thresh = float(alpha) * np.asarray(penalty_diag, dtype=np.float64)
+    if n_p > 0:
+        thresh[0] = 0.0
+
     w = np.zeros(n_p, dtype=np.float64)
-    w[0] = float(np.sum(wt * y_vec))
-    res = y_vec - x_mat @ w
-    col_norms = np.sum(wt[:, None] * (x_mat * x_mat), axis=0)
+    if n_p > 0 and diag_g[0] > 1.0e-15:
+        w[0] = float(rhs[0] / diag_g[0])
+    grad = gram @ w - rhs
 
-    for _ in range(max_iter):
-        max_change = 0.0
-        # Update unpenalized intercept j = 0
-        if col_norms[0] > 1.0e-15:
-            old0 = w[0]
-            rho0 = float(np.sum(wt * x_mat[:, 0] * (res + x_mat[:, 0] * old0)))
-            w[0] = rho0 / float(col_norms[0])
-            diff0 = w[0] - old0
-            if diff0 != 0.0:
-                res -= diff0 * x_mat[:, 0]
-                max_change = max(max_change, abs(diff0))
+    b_scale = max(1.0, float(np.max(np.abs(rhs)))) if n_p > 0 else 1.0
+    kkt_tol = max(1.0e-9, 1.0e-7 * b_scale)
+    converged = False
+    kkt_viol = 0.0
 
-        for j in range(1, n_p):
-            cj = float(col_norms[j])
+    for _outer in range(max_iter):
+        # Full sweep over all coordinates
+        for j in range(n_p):
+            cj = float(diag_g[j])
             if cj <= 1.0e-15:
                 w[j] = 0.0
                 continue
-            old_j = w[j]
-            rho_j = float(np.sum(wt * x_mat[:, j] * (res + x_mat[:, j] * old_j)))
-            thresh = float(alpha) * float(penalty_diag[j])
-            if rho_j > thresh:
-                new_j = (rho_j - thresh) / cj
-            elif rho_j < -thresh:
-                new_j = (rho_j + thresh) / cj
+            old_j = float(w[j])
+            rho_j = cj * old_j - float(grad[j])
+            tj = float(thresh[j])
+            if rho_j > tj:
+                new_j = (rho_j - tj) / cj
+            elif rho_j < -tj:
+                new_j = (rho_j + tj) / cj
             else:
                 new_j = 0.0
             diff = new_j - old_j
             if diff != 0.0:
                 w[j] = new_j
-                res -= diff * x_mat[:, j]
-                if abs(diff) > max_change:
-                    max_change = abs(diff)
-        if max_change <= tol:
+                grad += diff * gram[:, j]
+
+        # Active-set inner sweeps for rapid convergence on correlated/dilute designs
+        active = [j for j in range(n_p) if diag_g[j] > 1.0e-15 and (j == 0 or w[j] != 0.0)]
+        if active:
+            for _inner in range(2500):
+                max_change = 0.0
+                for j in active:
+                    cj = float(diag_g[j])
+                    old_j = float(w[j])
+                    rho_j = cj * old_j - float(grad[j])
+                    tj = float(thresh[j])
+                    if rho_j > tj:
+                        new_j = (rho_j - tj) / cj
+                    elif rho_j < -tj:
+                        new_j = (rho_j + tj) / cj
+                    else:
+                        new_j = 0.0
+                    diff = new_j - old_j
+                    if diff != 0.0:
+                        w[j] = new_j
+                        grad += diff * gram[:, j]
+                        if abs(diff) > max_change:
+                            max_change = abs(diff)
+                if max_change <= tol:
+                    break
+
+        # Exact gradient refresh and KKT optimality check
+        grad = gram @ w - rhs
+        kkt_viol = 0.0
+        for j in range(n_p):
+            if diag_g[j] <= 1.0e-15:
+                continue
+            tj = float(thresh[j])
+            gj = float(grad[j])
+            if w[j] > 0.0:
+                v = abs(gj + tj)
+            elif w[j] < 0.0:
+                v = abs(gj - tj)
+            else:
+                v = max(0.0, abs(gj) - tj)
+            if v > kkt_viol:
+                kkt_viol = v
+        if kkt_viol <= kkt_tol:
+            converged = True
             break
+
+    if return_diagnostics:
+        return w, converged, kkt_viol
     return w
 
 
@@ -1785,17 +1844,35 @@ def _fit_lasso_with_chem_proj(
     penalty_diag: np.ndarray,
     alpha: float,
     q_chem: Optional[np.ndarray],
-) -> np.ndarray:
-    """Projects out unpenalized linear species chemical potentials before L1 LASSO fitting."""
+    *,
+    return_diagnostics: bool = False,
+) -> Any:
+    """
+    Projects out unpenalized linear species chemical potentials via Frisch-Waugh-Lovell
+    weighted orthogonal projection so composition terms remain strictly unpenalized during LASSO.
+    """
     if q_chem is None or q_chem.shape[1] == 0:
-        return _solve_lasso_coordinate_descent(x_sub, y_sub, w_sub, penalty_diag, alpha)
-    sw = np.sqrt(np.maximum(1.0e-12, w_sub))
+        return _solve_lasso_coordinate_descent(
+            x_sub, y_sub, w_sub, penalty_diag, alpha, return_diagnostics=return_diagnostics
+        )
+    wt = w_sub / float(np.sum(w_sub))
+    sw = np.sqrt(np.maximum(1.0e-15, wt))
     x_chem = x_sub @ q_chem
-    c_hat, _, _, _ = np.linalg.lstsq(x_chem * sw[:, None], y_sub * sw, rcond=1.0e-12)
-    w_chem = q_chem @ c_hat
-    y_res = y_sub - x_sub @ w_chem
-    w_int = _solve_lasso_coordinate_descent(x_sub, y_res, w_sub, penalty_diag, alpha)
-    return w_chem + w_int
+    u_c, s_c, _ = np.linalg.svd(x_chem * sw[:, None], full_matrices=False)
+    s_tol = 1.0e-12 * (float(s_c[0]) if s_c.size > 0 else 1.0)
+    u_c = u_c[:, s_c > s_tol]
+    x_w = x_sub * sw[:, None]
+    y_w = y_sub * sw
+    x_perp = (x_w - u_c @ (u_c.T @ x_w)) / sw[:, None]
+    y_perp = (y_w - u_c @ (u_c.T @ y_w)) / sw
+    w_int, conv, kkt_v = _solve_lasso_coordinate_descent(
+        x_perp, y_perp, w_sub, penalty_diag, alpha, return_diagnostics=True
+    )
+    c_hat, _, _, _ = np.linalg.lstsq(x_chem * sw[:, None], (y_sub - x_sub @ w_int) * sw, rcond=1.0e-12)
+    w_tot = w_int + q_chem @ c_hat
+    if return_diagnostics:
+        return w_tot, conv, kkt_v
+    return w_tot
 
 
 def fit_cluster_expansion(
@@ -1878,14 +1955,14 @@ def fit_cluster_expansion(
     rank = int(np.sum(s_vals > rank_tol))
     cond = float(s_max / s_vals[rank - 1]) if (rank > 0 and rank == min(x_tr.shape)) else math.inf
 
-    # Identify columns with zero variance or strong collinearity (nullspace projection > 0.5)
+    # Identify columns with any non-trivial nullspace component (1 - captured > 1e-10)
     unidentified: List[int] = []
     if rank < n_orb:
         # Project onto captured row-space basis V_r (shape rank x n_orb)
         v_r = vt_svd[:rank, :]
         captured = np.sum(v_r * v_r, axis=0)
         for j in range(n_orb):
-            if float(captured[j]) < 0.95:
+            if float(captured[j]) < 1.0 - 1.0e-10:
                 unidentified.append(j)
 
     # Cluster-hierarchy penalty weights (0 on empty cluster, growing gently with order & diameter)
@@ -2012,7 +2089,18 @@ def fit_cluster_expansion(
             if chosen_alpha < 0.0:
                 raise ValueError("LASSO alpha must be >= 0.")
             loocv_eV = _lasso_cv_rmse(chosen_alpha)
-        w_fit = _fit_lasso_with_chem_proj(x_tr, y_tr, w_tr, penalty, chosen_alpha, q_chem)
+        w_fit, lasso_conv, lasso_kkt = _fit_lasso_with_chem_proj(
+            x_tr, y_tr, w_tr, penalty, chosen_alpha, q_chem, return_diagnostics=True
+        )
+        if not lasso_conv:
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"LASSO coordinate descent did not reach KKT optimality tolerance "
+                f"(max KKT residual={lasso_kkt:.3e} at alpha={chosen_alpha:.3e}).",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         raise ValueError(f"Unknown method {method!r}; expected 'ridge', 'lasso', or 'ols'.")
 
@@ -2392,12 +2480,13 @@ def compute_warren_cowley_sro(
         all_src: List[np.ndarray] = []
         all_dst: List[np.ndarray] = []
         c_lim = float(cutoff_angstrom) + 1.0e-7
+        off_diag = ~np.eye(act.size, dtype=bool)
         for dx in range(-n1, n1 + 1):
             for dy in range(-n2, n2 + 1):
                 for dz in range(-n3, n3 + 1):
                     shift = np.array([dx, dy, dz], dtype=np.float64)
                     dists = np.linalg.norm((base_df + shift[None, None, :]) @ sc_lat, axis=2)
-                    mask = (dists > 1.0e-7) & (dists <= c_lim)
+                    mask = off_diag & (dists > 1.0e-7) & (dists <= c_lim)
                     if np.any(mask):
                         a_idx, b_idx = np.nonzero(mask)
                         all_d.append(dists[a_idx, b_idx])
@@ -2583,6 +2672,7 @@ class ConfigurationalMCResult:
     infinite_temp_mean_energy_eV_per_prim: Optional[float] = None
     stm_commits: int = 0
     backend: str = "python"
+    allow_inter_sublattice_swaps: bool = True
 
     def point_at(self, temperature_K: float) -> ConfigurationalTemperaturePoint:
         return min(self.points, key=lambda p: abs(p.temperature_K - float(temperature_K)))
@@ -2821,6 +2911,11 @@ def _canonical_cyclic3_channels(
         sl_sets.setdefault(spec.sublattice_label, set(spec.allowed_species))
         for el in spec.allowed_species:
             compat_sites.setdefault(el, set()).add(i)
+
+    # Intersect allowed sublattice species with species actually present in `occ` so absent
+    # candidate species (e.g., unused vacancies or dopants) cannot mask cyclic ergodicity traps.
+    for sl in list(sl_sets.keys()):
+        sl_sets[sl] = sl_sets[sl] & present_elems
 
     # Check whether pairwise inter-sublattice swaps (|S_u & S_v| >= 2) have fewer connections than
     # single-species overlaps (|S_u & S_v| >= 1) in a cyclic sublattice graph.
@@ -3215,7 +3310,7 @@ def compute_configurational_free_energy_ti(
     ham: CompiledSupercellHamiltonian,
     mc_result: ConfigurationalMCResult,
     *,
-    allow_inter_sublattice_swaps: bool = True,
+    allow_inter_sublattice_swaps: Optional[bool] = None,
     n_inf_samples: int = 256,
     seed: int = 0,
 ) -> ConfigurationalMCResult:
@@ -3228,12 +3323,17 @@ def compute_configurational_free_energy_ti(
     """
     if not mc_result.points:
         return mc_result
+    eff_inter = (
+        bool(mc_result.allow_inter_sublattice_swaps)
+        if allow_inter_sublattice_swaps is None
+        else bool(allow_inter_sublattice_swaps)
+    )
     occ_ref = ham.mapping.encode_structure(mc_result.points[0].final_structure)
     inf_ref = compute_infinite_temperature_reference(
         ham,
         ensemble=mc_result.ensemble,  # type: ignore[arg-type]
         occ_reference=occ_ref,
-        allow_inter_sublattice_swaps=allow_inter_sublattice_swaps,
+        allow_inter_sublattice_swaps=eff_inter,
         n_mc_samples=n_inf_samples,
         seed=seed,
     )
@@ -3528,6 +3628,7 @@ def _run_configurational_mc_cpp_backend(
         num_active_sites=n_act,
         stm_commits=int(rc["stm_commits"]),
         backend="cpp_stm" if (use_stm_wavefront and len(temps) > 1 and int(rc["stm_commits"]) > 0) else "cpp",
+        allow_inter_sublattice_swaps=bool(allow_inter_sublattice_swaps),
     )
 
 
@@ -3600,6 +3701,16 @@ def run_configurational_mc(
         else:
             occ0 = np.asarray(initial_structure_or_occ, dtype=np.int64).reshape(-1).copy()
     else:
+        if ens == "canonical" and species_counts is None and sublattice_species_counts is None:
+            import warnings as _warnings
+
+            _warnings.warn(
+                "Canonical Monte Carlo called without initial_structure_or_occ, species_counts, or "
+                "sublattice_species_counts: alloy composition will be drawn randomly from the RNG seed "
+                "and held fixed thereafter. Pass species_counts or sublattice_species_counts explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
         occ0 = build_random_supercell_configuration(
             mp,
             species_counts=species_counts,
@@ -3977,6 +4088,7 @@ def _run_configurational_mc_python_body(
         num_active_sites=n_act,
         stm_commits=0,
         backend="python",
+        allow_inter_sublattice_swaps=bool(allow_inter_sublattice_swaps),
     )
     if compute_free_energy:
         compute_configurational_free_energy_ti(
@@ -4256,6 +4368,9 @@ def audit_canonical_swap_detailed_balance(
 
     w_mat = np.zeros((n_st, n_st), dtype=np.float64)
     for a_id, st_key in enumerate(states):
+        if n_ch == 0:
+            w_mat[a_id, a_id] = 1.0
+            continue
         occ_a = np.array(st_key, dtype=np.int64)
         for ea, eb, sl_flt in channels:
             list_a = [
@@ -4268,6 +4383,9 @@ def audit_canonical_swap_detailed_balance(
                 for i in act
                 if site_allowed[i][int(occ_a[i])] == eb and (sl_flt is None or site_sl[i] == sl_flt)
             ]
+            if not list_a or not list_b:
+                w_mat[a_id, a_id] += 1.0 / float(n_ch)
+                continue
             q_pair = 1.0 / float(n_ch * len(list_a) * len(list_b))
             for si in list_a:
                 for sj in list_b:
@@ -4377,6 +4495,10 @@ def _extract_isolated_defect_energies_from_ce(
     mults: Dict[str, float] = {}
     s_host: Dict[str, float] = {}
     delta_s: Dict[str, float] = {}
+    model_host_map = getattr(model, "defect_host_species", None)
+    if host_species is None and defect_species is None and model_host_map:
+        host_species = model_host_map
+    warned_implicit_host = False
     for sl in sl_names:
         sl_specs = [sp for sp in specs if sp.is_active and sp.sublattice_label == sl]
         mults[sl] = float(len(sl_specs))
@@ -4403,6 +4525,17 @@ def _extract_isolated_defect_energies_from_ce(
             h_code = 1 - d_code
         else:
             h_code, d_code = 0, 1
+            if not warned_implicit_host:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"host_species was not recorded on the ClusterExpansionModel or passed to "
+                    f"evaluate_dilute_defect_equilibrium; assuming allowed_species[0]={allowed[0]!r} "
+                    f"is the host on sublattice {sl!r}. Pass host_species explicitly to avoid ambiguity.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+                warned_implicit_host = True
         s_host[sl] = float(basis2[h_code, 0])
         delta_s[sl] = float(basis2[d_code, 0]) - s_host[sl]
 

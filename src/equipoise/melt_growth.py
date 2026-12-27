@@ -897,6 +897,8 @@ class CrystallizationPathWindowResult:
     coprecipitating_phase: Optional[str]
     crystallized_liquid_fraction_before_coprecipitation: float
     terminal_melt_fractions: Dict[str, float]
+    termination_reason: str = "coprecipitation"
+    warnings: Tuple[str, ...] = ()
 
 
 def solve_phase_liquidus_temperature(
@@ -1131,7 +1133,7 @@ def compute_crystallization_path_window(
     t_min_K: float = 500.0,
     t_max_K: float = 3000.0,
     n_scan: int = 80,
-    max_crystallized_fraction: float = 0.98,
+    max_crystallized_fraction: Optional[float] = None,
     n_path_steps: int = 64,
     open_potential_fn: Optional[Callable[[float], Mapping[str, float]]] = None,
 ) -> CrystallizationPathWindowResult:
@@ -1140,9 +1142,21 @@ def compute_crystallization_path_window(
     `initial_mole_fractions` until a secondary competing solid reaches saturation
     (`Delta G_precip <= 0` at the evolving primary liquidus temperature), returning the true
     single-phase crystallization cooling window `T_onset - T_coprecip` and limiting phase.
+
+    When `max_crystallized_fraction` is `None` (default), crystallization proceeds until
+    eutectic/coprecipitation, `t_min_K`, or stoichiometric exhaustion. When an explicit
+    `max_crystallized_fraction` stops the path before a competitor saturates,
+    `coprecipitation_temperature_K` is returned as `None` with `termination_reason`
+    set to `"max_crystallized_fraction_reached"`.
     """
     if not solids:
         raise ValueError("solids must be non-empty.")
+    if max_crystallized_fraction is not None:
+        mcf_val = float(max_crystallized_fraction)
+        if not math.isfinite(mcf_val) or mcf_val <= 0.0 or mcf_val > 1.0:
+            raise ValueError(f"max_crystallized_fraction must be in (0, 1], got {max_crystallized_fraction!r}.")
+    else:
+        mcf_val = None
     x0 = liquid_model.normalize_fractions(initial_mole_fractions, min_clip=0.0)
     x0_dict = {nm: float(x0[i]) for i, nm in enumerate(liquid_model.component_names)}
 
@@ -1213,7 +1227,13 @@ def compute_crystallization_path_window(
                 terminal_melt_fractions=x0_dict,
             )
         xi_stoich = float(min(xi_stoich_limits))
-        xi_max = min(xi_stoich, float(max_crystallized_fraction) / max(1.0e-12, nu_sum))
+        if mcf_val is not None:
+            xi_cap = mcf_val / max(1.0e-12, nu_sum)
+            xi_max = min(xi_stoich, xi_cap)
+            capped_by_max_frac = xi_cap < xi_stoich - 1.0e-15
+        else:
+            xi_max = xi_stoich
+            capped_by_max_frac = False
 
         def _eval_xi(xi_val: float) -> Tuple[Optional[float], float, Optional[str], np.ndarray]:
             n_rem = np.maximum(0.0, x0 - xi_val * nu_p)
@@ -1281,25 +1301,44 @@ def compute_crystallization_path_window(
                     coprecipitating_phase=(nm_cop if found_comp else None),
                     crystallized_liquid_fraction_before_coprecipitation=f_cryst,
                     terminal_melt_fractions={nm: float(x_cop[i]) for i, nm in enumerate(liquid_model.component_names)},
+                    termination_reason=("coprecipitation" if found_comp else "t_min_reached"),
                 )
             prev_xi, prev_tl, prev_x = float(xi_k), tl_k, x_k
 
         f_cryst_end = float(max(0.0, 1.0 - np.sum(np.maximum(0.0, x0 - prev_xi * nu_p))))
+        if capped_by_max_frac:
+            warn_msg = (
+                f"Stopped at max_crystallized_fraction={mcf_val:.4g} (T={prev_tl:.1f} K) "
+                "before secondary phase coprecipitation."
+            )
+            return CrystallizationPathWindowResult(
+                primary_phase=prim.name,
+                onset_liquidus_temperature_K=t_onset,
+                coprecipitation_temperature_K=None,
+                path_primary_window_K=max(0.0, t_onset - float(prev_tl)),
+                coprecipitating_phase=None,
+                crystallized_liquid_fraction_before_coprecipitation=f_cryst_end,
+                terminal_melt_fractions={nm: float(prev_x[i]) for i, nm in enumerate(liquid_model.component_names)},
+                termination_reason="max_crystallized_fraction_reached",
+                warnings=(warn_msg,),
+            )
         return CrystallizationPathWindowResult(
             primary_phase=prim.name,
             onset_liquidus_temperature_K=t_onset,
-            coprecipitation_temperature_K=float(prev_tl),
+            coprecipitation_temperature_K=None,
             path_primary_window_K=max(0.0, t_onset - float(prev_tl)),
             coprecipitating_phase=None,
             crystallized_liquid_fraction_before_coprecipitation=f_cryst_end,
             terminal_melt_fractions={nm: float(prev_x[i]) for i, nm in enumerate(liquid_model.component_names)},
+            termination_reason="melt_exhausted_without_coprecipitation",
         )
 
     # SolidSolutionPhaseSpec: adaptive midpoint RK2 stoichiometry updates + exact final-step bisection
     n_cur = x0.copy()
     t_cur = t_onset
     max_iters = max(2000, 20 * int(n_path_steps))
-    df_target = min(0.01, float(max_crystallized_fraction) / float(max(64, int(n_path_steps))))
+    f_rem_floor = (1.0 - mcf_val) if mcf_val is not None else 0.0
+    df_target = min(0.01, (mcf_val if mcf_val is not None else 1.0) / float(max(64, int(n_path_steps))))
     prim_comp_indices = sorted(
         {
             liquid_model._comp_idx[prim.sublattice.liquid_component_map[sp]]
@@ -1307,12 +1346,15 @@ def compute_crystallization_path_window(
             if prim.sublattice.liquid_component_map[sp] in liquid_model._comp_idx
         }
     )
+    stopped_by_max_frac = False
     for _ in range(max_iters):
         # Cleanly clamp ultra-depleted trace solutes so they never stall integration
         n_cur = np.where(n_cur < 1.0e-13, 0.0, n_cur)
         tot_n = float(np.sum(n_cur))
-        f_rem_floor = 1.0 - float(max_crystallized_fraction)
-        if tot_n <= 1.0e-9 or tot_n <= f_rem_floor + 1.0e-9:
+        if mcf_val is not None and tot_n <= f_rem_floor + 1.0e-9:
+            stopped_by_max_frac = True
+            break
+        if tot_n <= 1.0e-12:
             break
         if prim_comp_indices and float(np.sum(n_cur[prim_comp_indices])) <= 1.0e-12:
             break
@@ -1411,18 +1453,36 @@ def compute_crystallization_path_window(
                 coprecipitating_phase=(nm_cop if found_comp else None),
                 crystallized_liquid_fraction_before_coprecipitation=float(max(0.0, 1.0 - np.sum(n_cop))),
                 terminal_melt_fractions={nm: float(x_cop[i]) for i, nm in enumerate(liquid_model.component_names)},
+                termination_reason=("coprecipitation" if found_comp else "t_min_reached"),
             )
         n_cur, t_cur = n_next, tl_next
 
     x_end = n_cur / max(1.0e-300, float(np.sum(n_cur)))
+    if stopped_by_max_frac:
+        warn_msg = (
+            f"Stopped at max_crystallized_fraction={mcf_val:.4g} (T={t_cur:.1f} K) "
+            "before secondary phase coprecipitation."
+        )
+        return CrystallizationPathWindowResult(
+            primary_phase=prim.name,
+            onset_liquidus_temperature_K=t_onset,
+            coprecipitation_temperature_K=None,
+            path_primary_window_K=max(0.0, t_onset - float(t_cur)),
+            coprecipitating_phase=None,
+            crystallized_liquid_fraction_before_coprecipitation=float(1.0 - np.sum(n_cur)),
+            terminal_melt_fractions={nm: float(x_end[i]) for i, nm in enumerate(liquid_model.component_names)},
+            termination_reason="max_crystallized_fraction_reached",
+            warnings=(warn_msg,),
+        )
     return CrystallizationPathWindowResult(
         primary_phase=prim.name,
         onset_liquidus_temperature_K=t_onset,
-        coprecipitation_temperature_K=float(t_cur),
+        coprecipitation_temperature_K=None,
         path_primary_window_K=max(0.0, t_onset - float(t_cur)),
         coprecipitating_phase=None,
         crystallized_liquid_fraction_before_coprecipitation=float(1.0 - np.sum(n_cur)),
         terminal_melt_fractions={nm: float(x_end[i]) for i, nm in enumerate(liquid_model.component_names)},
+        termination_reason="melt_exhausted_without_coprecipitation",
     )
 
 
@@ -2225,7 +2285,7 @@ def simulate_flux_evaporation_and_cooling(
             )
             if sub_base_cations > 1.0e-12 and m_mult_sub > sub_base_cations + 1.0e-9:
                 raise ValueError(
-                    f"Sublattice {active_sub.site_name!r} multiplicity ({m_mult_sub}) exceeds host cation count "
+                    f"Sublattice {active_sub.name!r} multiplicity ({m_mult_sub}) exceeds host cation count "
                     f"({sub_base_cations}) in {target_solid.name!r}."
                 )
             nu_fixed = nu_base.copy()

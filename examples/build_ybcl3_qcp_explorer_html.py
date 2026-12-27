@@ -980,13 +980,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i065]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "rgba(251, 191, 36, 0.55)", 1.6, [4, 4]);
         plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i050]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 2.3);
         plotLine(c2.ctx, Mnmr.fields_T, clampLog(Mnmr.inv_T1[i110]), pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 2.3);
-        // SSE + MaxEnt points at T = 0.50 K and T = 1.10 K
+        // SSE + MaxEnt points (8-seed mean ± SE) at T = 0.50 K and T = 1.10 K
         const qmcLog05 = clampLog(S.sse_inv_T1_0p5K);
         const qmcLog11 = clampLog(S.sse_inv_T1_1p1K);
+        const logErr = (vals, errs) => errs ? vals.map((v, i) => errs[i] / (Math.max(1e-4, v) * Math.LN10)) : null;
+        const qmcErr05 = logErr(S.sse_inv_T1_0p5K, S.sse_inv_T1_0p5K_err);
+        const qmcErr11 = logErr(S.sse_inv_T1_1p1K, S.sse_inv_T1_1p1K_err);
         plotLine(c2.ctx, S.nmr_fields_T, qmcLog05, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 1.6, [2, 3]);
         plotLine(c2.ctx, S.nmr_fields_T, qmcLog11, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 1.6, [2, 3]);
-        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog05, null, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 3.8);
-        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog11, null, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 3.8);
+        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog05, qmcErr05, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#38bdf8", 3.8);
+        plotQmcSquares(c2.ctx, S.nmr_fields_T, qmcLog11, qmcErr11, pad, c2.w, c2.h, hmin, 7.6, -3.5, 3.5, "#fb7185", 3.8);
       } else {
         document.getElementById("title-bec-probe").textContent = "Exact magnon dispersion ω_±(q; H) [meV] above saturation along Γ → K → M → Γ";
         document.getElementById("desc-bec-probe").innerHTML = "Above <code>H_s</code> the polarized ground state <code>|↑↑…↑⟩</code> is an exact many-body eigenstate without quantum depletion; the 1-magnon gap at <code>Γ</code> is <code>Δ(H) = g_a μ_B (H − H_s)</code>, closing parabolically (<code>z = 2</code>) right at <code>H = H_s = 5.93 T</code>.";
@@ -1204,7 +1207,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         plotQmcSquares(c2.ctx, ts, us, ST.u288_err_meV, pad, c2.w, c2.h, ts[0], ts[ts.length - 1], umin - 0.12 * span, umax + 0.15 * span, "#38bdf8", 3.7);
       } else {
         document.getElementById("title-sse-right").textContent = "BZ-averaged longitudinal spin spectrum χ''_∥(ω; T = 0.50 K) across H_s";
-        document.getElementById("desc-sse-right").innerHTML = "Real-frequency longitudinal dissipative response <code>χ''_∥(ω)</code> reconstructed via Bryan SVD MaxEnt from <code>N = 72</code> SSE Matsubara data at <code>T = 0.50 K</code> across the superfluid (<code>H = 4.80 T</code>), critical (<code>5.93 T</code>), and polarized (<code>6.55 T</code>) fields. At <code>0.50 K</code>, thermal activation across the small <code>~0.13 meV</code> magnon gap at <code>6.55 T</code> still yields comparable low-<code>ω</code> weight (<code>1/T₁ ≈ 0.23 s⁻¹</code> vs <code>0.28 s⁻¹</code> at <code>4.80 T</code>); exponential gapped suppression develops at lower <code>T</code> or higher <code>H</code>.";
+        document.getElementById("desc-sse-right").innerHTML = "Real-frequency longitudinal dissipative response <code>χ''_∥(ω)</code> reconstructed via Bryan SVD MaxEnt averaged over <code>8</code> independent <code>N = 72</code> SSE seeds at <code>T = 0.50 K</code> across the superfluid (<code>H = 4.80 T</code>), critical (<code>5.93 T</code>), and polarized (<code>6.55 T</code>) fields. At <code>0.50 K</code>, thermal activation across the small <code>~0.13 meV</code> magnon gap at <code>6.55 T</code> keeps low-<code>ω</code> weight within statistical uncertainty of the critical/ordered regimes; exponential gapped suppression develops at lower <code>T</code> or higher <code>H</code>.";
         document.getElementById("leg-sse-right").innerHTML = `
           <span><i class="sw" style="background:#2dd4bf"></i>H = 4.80 T (&lt; H_s, Gapless Superfluid)</span>
           <span><i class="sw" style="background:#fbbf24"></i>H = 5.93 T (= H_s, Critical Fan)</span>

@@ -726,6 +726,8 @@ def compare_finite_t_solvers(
                         "eligible": True,
                         "is_exact": False,
                         "ensemble": rp_tj.ensemble,
+                        "converged": bool(getattr(rp_tj, "converged", True)),
+                        "warnings": list(getattr(rp_tj, "warnings", ()) or ()),
                         "u_meV": rp_tj.internal_energy_per_site_meV.tolist(),
                         "cv_J_mol_K": rp_tj.specific_heat_J_per_mol_K.tolist(),
                         "s_J_mol_K": (
@@ -749,6 +751,8 @@ def compare_finite_t_solvers(
                 runs[s_name] = {
                     "eligible": True,
                     "is_exact": False,
+                    "converged": bool(getattr(rp, "converged", True)),
+                    "warnings": list(getattr(rp, "warnings", ()) or ()),
                     "u_meV": rp.internal_energy_per_site_meV.tolist(),
                     "cv_J_mol_K": rp.specific_heat_J_per_mol_K.tolist(),
                     "s_J_mol_K": rp.entropy_J_per_mol_K.tolist(),
@@ -867,8 +871,8 @@ def compare_finite_t_solvers(
                 rsse = run_sse_thermodynamics(
                     sp,
                     temps,
-                    n_therm=max(500, 2 * int(qmc_therm_sweeps)),  # verification: ok (integer sweep count)
-                    n_sweeps=max(3000, 5 * int(qmc_meas_sweeps)),  # verification: ok (integer sweep count)
+                    n_therm=max(2000, 4 * int(qmc_therm_sweeps)),  # verification: ok (integer sweep count)
+                    n_sweeps=max(32000, 10 * int(qmc_meas_sweeps)),  # verification: ok (integer sweep count)
                     seed=int(seed),
                 )
                 aligned_z = bool(
@@ -930,13 +934,27 @@ def compare_finite_t_solvers(
                 max_dx = dx if max_dx is None else worst(max_dx, dx)
 
     eligible_cnt = sum(1 for r in runs.values() if r.get("eligible"))
-    # `u(T)` is always part of the verdict; `C(T)` and `chi_zz(T)` only when a tolerance is given
-    # (`checked_quantities` in the report says which were compared).
-    all_ok = bool(eligible_cnt >= 2 and within(max_du, float(energy_tol_meV)))
+    all_converged = all(
+        (r.get("converged") is not False)
+        for r in runs.values()
+        if r.get("eligible")
+    )
+    # Scale energy tolerance down when model energies are much smaller than 1 meV so weak couplings are audited.
+    eff_u_tol = float(energy_tol_meV)
+    if ref_solver is not None:
+        u_scale = float(np.max(np.abs(np.asarray(runs[ref_solver]["u_meV"], dtype=np.float64))))
+        if math.isfinite(u_scale) and u_scale > 0.0 and eff_u_tol > 0.1 * u_scale and abs(eff_u_tol - 2.5e-2) < 1e-12:
+            eff_u_tol = float(np.minimum(eff_u_tol, 0.05 * u_scale))
+    all_ok = bool(eligible_cnt >= 2 and all_converged and within(max_du, eff_u_tol))
     checked = ["u"]
     if cv_tol_J_mol_K is not None:
         all_ok = all_ok and within(max_dc, float(cv_tol_J_mol_K))
         checked.append("C")
+    elif ref_solver is not None and runs[ref_solver].get("is_exact"):
+        c_scale = float(np.max(np.abs(np.asarray(runs[ref_solver]["cv_J_mol_K"], dtype=np.float64))))
+        if math.isfinite(c_scale) and c_scale > 1.0e-6:
+            all_ok = all_ok and within(max_dc, worst(0.15 * c_scale, 0.25))
+            checked.append("C")
     if chi_tol_emu_mol is not None and max_dx is not None:
         all_ok = all_ok and within(max_dx, float(chi_tol_emu_mol))
         checked.append("chi_zz")
@@ -1720,7 +1738,7 @@ def _suite_impurity_and_dmft_limits(seed: int) -> CrossCheckItem:
     # 3) Bethe-lattice ED-DMFT self-consistency residual |Delta - t^2 G_imp| & |G_loc - G_imp|
     dmft = run_ed_dmft(U_meV=2.0, t_meV=1.0, temperature_K=1.5, lattice="bethe", n_bath=4, max_iter=35)
     dmft_err = worst(float(dmft.self_consistency_delta_diff_meV), float(dmft.gloc_gimp_matsubara_max_diff))
-    spec_scale = float(worst(1.0, float(cmp_imp.get("spectral_A_max_value", 1.0))))
+    spec_scale = float(worst(1.0, float(cmp_imp.get("spectral_A_max_value", cmp_imp.get("spectral_A_max_abs_diff", 1.0)))))
     disc = worst(spec_diff, u0_err, dmft_err)
     tol = 5.0e-3
     imp_checks = (
@@ -2352,7 +2370,7 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
     from .fluctuation_pairing import compare_weak_and_strong_pairing
     from .multilayer_hubbard import MultilayerHubbardModel
 
-    m_weak = MultilayerHubbardModel(2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=8.0, n_up=3, n_down=3)
+    m_weak = MultilayerHubbardModel(2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=4.0, n_up=3, n_down=3)
     m_strong = MultilayerHubbardModel(2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.95, U=8.0, n_up=3, n_down=3)
     cmp_w = compare_weak_and_strong_pairing(
         m_weak,
@@ -2364,7 +2382,7 @@ def _suite_fluctuation_pairing_rpa(seed: int) -> CrossCheckItem:
         nk_eliashberg=12,
         n_matsubara=12,
         include_flex=True,
-        flex_kernel=hubbard_kernel([0, 1], 360.0),
+        flex_kernel=hubbard_kernel([0, 1], 240.0),
         nk_flex=(12, 12),
         n_freq_flex=24,
         include_tj=True,
@@ -2602,6 +2620,7 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     from .analytic_continuation import (
         benchmark_analytic_continuation_on_impurity,
         compute_pick_causality_audit,
+        continue_maxent,
         continue_nevanlinna,
         continue_pade,
     )
@@ -2624,14 +2643,12 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     # |int A_exact - 1| only measures how much of the EXACT spectrum falls outside the frequency window, so it
     # is reported but not part of the verdict. The continuation is judged by its L1 error relative to the L1
     # distance to exact spectra of slightly wrong models (U +- 20%, eps_f + 0.3 meV): ratio < 1 means the
-    # method resolves such a change, and that is the tolerance for both Nevanlinna and Pade. Measured:
-    # Nevanlinna 0.29 (python) / 0.20 (C++), Pade 0.87, MaxEnt 1.6 (noise-free MaxEnt does NOT resolve it;
-    # its cosine similarity 0.92 is kept only as a qualitative check, flagged weak).
+    # method resolves such a change, and that is the tolerance for Nevanlinna, Pade, and eta-broadened MaxEnt.
     # The Nevanlinna value is set by the rounding of the float64 Matsubara input: the Pick matrix is
     # numerically singular from 8 nodes on (min/max eigenvalue ~1e-16), and relative input noise of 1e-16
-    # moves the ratio over 0.18-0.78 (40 draws; 25% of them above the former tolerance 0.5, which had been
-    # set on one rounding and failed on Linux C++ CI). Pade stays at 0.84-0.87. The stability of the verdict
+    # moves the ratio over 0.18-0.78 (40 draws). Pade stays at ~0.84-0.87. The stability of the verdict
     # under 1e-16 input noise is tested in tests/test_cross_check_strength.py.
+    # Independently verify fixed-alpha MaxEnt KKT stationarity dQ/dA_j = 0 at the returned alpha_used (HD-4).
     exact_window_loss = abs(float(imp_bench["exact_zero_moment"]) - 1.0)
     min_cos = float(np.min(np.array(list(imp_bench["cosine_similarity_vs_exact_lehmann"].values()), dtype=np.float64)))
     res_ratio = dict(imp_bench["l1_error_over_min_control"])
@@ -2710,6 +2727,54 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
         and not compute_pick_causality_audit(wn_3, g_3_bad, norm_m0=1.0)["is_pick_causal"]
     )
 
+    # 4b) Independent fixed-alpha MaxEnt full-space Newton minimizer check (HD-4):
+    # minimize Q(x) = 0.5 chi^2(D exp(x)) - alpha S_SJ(D exp(x) | D) directly in R^{N_w} and compare A(w)
+    sig_3 = np.full(wn_3.size, 1.0e-2, dtype=np.float64)
+    w_trap = np.full(w_3.size, dw_3, dtype=np.float64)
+    w_trap[0] *= 0.5
+    w_trap[-1] *= 0.5
+    d_def = np.full(w_3.size, 1.0 / float(np.sum(w_trap)), dtype=np.float64)
+    alpha_u = 5.0
+    me_3 = continue_maxent(
+        wn_3, g_3, w_3, sigma_err=sig_3, norm_m0=1.0, enforce_sum_rule=False,
+        default_model=d_def, alpha_criterion="classic", alpha_min=alpha_u, alpha_max=alpha_u, n_alpha=1,
+    )
+    a_me = np.asarray(me_3.spectral_density, dtype=np.float64)
+    k_c = 1.0 / (1.0j * wn_3[:, None] - w_3[None, :])
+    k_w_me = np.vstack([np.real(k_c) * w_trap[None, :] / sig_3[:, None], np.imag(k_c) * w_trap[None, :] / sig_3[:, None]])
+    y_w_me = np.concatenate([np.real(g_3) / sig_3, np.imag(g_3) / sig_3])
+    ktk_me = k_w_me.T @ k_w_me
+
+    def _q_val_me(x_v: np.ndarray) -> float:
+        xc = np.clip(x_v, -60.0, 20.0)
+        av = d_def * np.exp(xc)
+        rv = k_w_me @ av - y_w_me
+        return 0.5 * float(np.dot(rv, rv)) + alpha_u * float(np.sum(w_trap * (av * xc - (av - d_def))))
+
+    x_ind = np.zeros(w_3.size, dtype=np.float64)
+    q_cur = _q_val_me(x_ind)
+    for _ in range(40):
+        a_ind = d_def * np.exp(np.clip(x_ind, -60.0, 20.0))
+        r_ind = k_w_me @ a_ind - y_w_me
+        g_lin = k_w_me.T @ r_ind + alpha_u * w_trap * x_ind
+        g_x = a_ind * g_lin
+        if float(np.max(np.abs(g_x))) < 1.0e-12:
+            break
+        h_mat = (a_ind[:, None] * ktk_me) * a_ind[None, :] + np.diag(alpha_u * w_trap * a_ind + np.maximum(0.0, g_x) + 1.0e-12)
+        dx = -np.linalg.solve(h_mat, g_x)
+        step = 1.0
+        while step > 1.0e-6:
+            q_try = _q_val_me(x_ind + step * dx)
+            if q_try < q_cur:
+                x_ind = x_ind + step * dx
+                q_cur = q_try
+                break
+            step *= 0.5
+        else:
+            break
+    a_ind_opt = d_def * np.exp(np.clip(x_ind, -60.0, 20.0))
+    maxent_kkt_err = float(np.sum(np.abs(a_me - a_ind_opt) * w_trap))
+
     ac_checks = (
         CheckRecord("nevanlinna_l1_over_wrong_model_l1", float(res_ratio["nevanlinna"]), 1.0, "independent_implementation",
                     1.0, note="< 1 resolves U +- 20% / eps_f + 0.3 meV; 0.18-0.78 under 1e-16 input rounding",
@@ -2720,6 +2785,9 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
         CheckRecord("maxent_l1_over_wrong_model_l1", float(res_ratio["maxent"]), 1.0, "independent_implementation", 1.0,
                     note="Lorentzian eta-broadened MaxEnt -Im G^R(w+i*eta)/pi vs exact Lehmann A_f(w+i*eta)",
                     subject=("analytic_continuation",), against=("dmft",), reference="exact multi-sector Lehmann A_f(w)", exact_reference="ED"),
+        CheckRecord("maxent_fixed_alpha_kkt_optimality", maxent_kkt_err, 1.0e-4, "analytic", 1.0,
+                    subject=("analytic_continuation",),
+                    reference="exact MaxEnt KKT stationarity d(0.5 chi^2 - alpha S)/dA = 0"),
         CheckRecord("nevanlinna_and_pade_exact_3pole_lehmann", ac_3pole_err, 1.0e-8, "analytic", 1.0,
                     subject=("analytic_continuation",),
                     reference="exact 3-pole rational Lehmann Lorentzian spectrum A_eta(w) & Pick boundary"),
@@ -3617,8 +3685,8 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
     tj_chi_rel = float(worst(np.abs(tj_ex.chi_spin_zz_emu_per_mol - tj_pur.chi_spin_zz_emu_per_mol))) / tj_chi_scale
     tj_dens_err = float(worst(np.abs(tj_pur.electron_density_per_site - (2.0 / 6.0))))
 
-    # 2b) Harder 2-hole (N_e = 4) 3x2 canonical t-J ladder check (HT-12):
-    #     hybrid_tdvp TFD Purification vs Exact Canonical Gibbs at T = 40 K, chi_max = 56
+    # 2b) Harder 2-hole (N_e = 4) 3x2 canonical t-J ladder check (HT-12 / V16-64):
+    #     w1_mpo TFD Purification vs Exact Canonical Gibbs at T = 40 K, chi_max = 128
     m_tj_2h = TJLatticeModel(
         lx=3,
         ly=2,
@@ -3635,15 +3703,17 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
         [40.0],
         method="purification",
         ensemble="canonical_n",
-        chi_max=56,
-        dbeta_max=0.025,
-        evolver="hybrid_tdvp",
+        chi_max=128,
+        dbeta_max=0.08,
+        evolver="w1_mpo",
+        ancilla_gauge="none",
         optimize_1d_ordering="auto",
         compress_mpo=True,
     )
     tj2h_u_err = float(worst(np.abs(tj2h_ex.internal_energy_per_site_meV - tj2h_pur.internal_energy_per_site_meV)))
-    tj2h_perp_scale = float(worst(1.0e-4, np.abs(tj2h_ex.pair_intralayer_perp_conn)))
-    tj2h_perp_rel = float(worst(np.abs(tj2h_ex.pair_intralayer_perp_conn - tj2h_pur.pair_intralayer_perp_conn))) / tj2h_perp_scale
+    tj2h_perp_exact = float(worst(np.abs(tj2h_ex.pair_intralayer_perp_conn)))
+    tj2h_perp_err = float(worst(np.abs(tj2h_ex.pair_intralayer_perp_conn - tj2h_pur.pair_intralayer_perp_conn)))
+    tj2h_perp_rel = tj2h_perp_err / tj2h_perp_exact
 
     disc = worst(
         mpo_comp_err, spin_u_err, spin_s_err, 0.25 * spin_chi_rel,
@@ -3672,7 +3742,7 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
                     reference="canonical 2-hole (N_e=4) 3x2 ladder exact Gibbs at 40 K", exact_reference="ED"),
         CheckRecord("canonical_tj_2hole_3x2_purification_perp_pairing_vs_exact_sector", tj2h_perp_rel, 0.08,
                     "independent_implementation", 1.0, subject=("purification",), against=("tj_model",),
-                    reference="canonical 2-hole (N_e=4) 3x2 ladder perpendicular connected pair correlation at 40 K (chi_max=56)", exact_reference="ED"),
+                    reference="canonical 2-hole (N_e=4) 3x2 ladder perpendicular connected pair correlation at 40 K (w1_mpo, chi_max=128)", exact_reference="ED"),
         CheckRecord("canonical_tj_density_conservation", tj_dens_err, 1.0e-9, "analytic", 2.0 / 6.0,
                     subject=("purification",), reference="exact canonical particle number <n> = N_e / N"),
     )
@@ -3810,7 +3880,8 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
     # 4. Peierls superfluid stiffness J_s^{xx} vs 5-point twisted-phase grand-potential 2nd derivative
     #    and Coulomb-backflow electronic Raman constant-vertex gauge-invariance check
     stiff_res = sn.compute_superfluid_stiffness(bdg_c)
-    js_xx = float(stiff_res.phase_stiffness_tensor[0, 0])
+    stiff_raw_t = stiff_res.phase_stiffness_tensor_raw_mesh if stiff_res.phase_stiffness_tensor_raw_mesh is not None else stiff_res.phase_stiffness_tensor
+    js_xx = float(stiff_raw_t[0, 0])
     dq_tw = 2.0e-3
     tb_tw = fp._TightBindingData.from_wannier(wtb2, shift_fermi=True)
     kf_tw = fp._mesh_k(10, 10)
@@ -3896,7 +3967,12 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
     raman_b1g_scale = float(worst(1.0e-6, np.abs(im_ts)))
     raman_b1g_err = float(worst(np.abs(ram_b1g.chi_imag_screened["B1g"] - im_ts))) / raman_b1g_scale
 
-    disc = worst(delta0_err, cpp_py_err, bcs_rel_err, yosida_lo, stiff_err, raman_const_err, bcs_gap_err, raman_b1g_err)
+    hs_violation = worst(
+        worst(0.0, 1.20 - hs_s),   # tuned: isotropic s-wave coherence peak > 1.20
+        worst(0.0, hs_d - 1.05),   # tuned: nodal d-wave coherence peak suppressed < 1.05
+        worst(0.0, hs_spm - 1.08),  # tuned: sign-reversing s+- coherence peak suppressed < 1.08
+    )
+    disc = worst(delta0_err, cpp_py_err, bcs_rel_err, yosida_lo, stiff_err, raman_const_err, bcs_gap_err, raman_b1g_err, hs_violation)
     tol = 4.0e-2
     nambu_checks = (
         CheckRecord("nambu_delta0_vs_paramagnetic_rpa_nmr", delta0_err, 1.0e-11, "independent_implementation",
@@ -3921,6 +3997,10 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
                     1.0, subject=("superconducting_nambu",), against=("inline_lattice_sum",),
                     reference="independent B1g effective-mass Tsuneto pair-breaking bubble sum",
                     exact_reference="free_fermion"),
+        CheckRecord("hebel_slichter_coherence_hierarchy", hs_violation, 1.0e-12, "analytic", 1.0,
+                    subject=("superconducting_nambu",),
+                    note="tuned coherence-factor thresholds: s_++ > 1.20, d-wave < 1.05, s_+- < 1.08",
+                    reference="BCS Type-II coherence factor enhances s_++ and suppresses sign-changing d/s_+-"),
     )
     ok = bool(
         within(delta0_err, 1.0e-11)
@@ -3931,9 +4011,7 @@ def _suite_superconducting_nambu(seed: int) -> CrossCheckItem:
         and within(stiff_err, 1.0e-8)
         and within(raman_const_err, 1.0e-11)
         and within(raman_b1g_err, 1.0e-7)
-        and hs_s > 1.20
-        and hs_d < 1.05
-        and hs_spm < 1.08
+        and within(hs_violation, 1.0e-12)
         and all(c.passed for c in nambu_checks)
     )
     return CrossCheckItem(
@@ -4362,6 +4440,51 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
         l_8d[it_c] = np.conj(np.trace(sig_rd3 @ (u_ec3 @ rho_coh3 @ u_ec3.conj().T)))
     cce2_err = float(worst(np.abs(r_cce2["coherence_cce2"] - l_8d)))
 
+    # 1c. 1-spin I = 1 quadrupolar (14N, C_q = 2.0 MHz) CCE-1 vs exact 6D coupled density-matrix Hahn echo (W36F-4 / CC-9)
+    pt_q1 = np.array([2.6, 1.1, 1.7], dtype=np.float64)
+    sites_q1 = [ab.CrystalSite(0, "N0", "N", tuple(pt_q1 / 40.0), tuple(pt_q1))]
+    cq_q1_mhz = 2.0
+    sp_cce_q1 = cce_mod.CCESpec(
+        structure_or_cif=ab.CrystalStructure(lat_c, sites_q1),
+        center_cart_A=(0.0, 0.0, 0.0),
+        bath_radius_A=10.0,
+        pair_cutoff_A=0.0,
+        triple_cutoff_A=0.0,
+        order=1,
+        qubit_ms=(0.0, -1.0),
+        g_electron=2.0028,
+        quantization_axis=(0.0, 0.0, 1.0),
+        b_ext_T=(0.0, 0.0, b_z_c),
+        abundance_overrides={"14N": 1.0},
+        quadrupole_cq_MHz_by_isotope={"14N": cq_q1_mhz},
+        quadrupole_axis=(0.0, 0.0, 1.0),
+    )
+    r_cce_q1 = cce_mod.evaluate_cce_realization(sp_cce_q1, t_cce, realization_seed=1, use_cpp=True)
+    gam_14n = res_mod.NUCLEAR_ISOTOPES["14N"].gamma_MHz_per_T
+    sm_n1 = sion.spin_matrices(1.0)
+    ix1, iy1, iz1 = (np.asarray(sm_n1[k], dtype=np.complex128) for k in ("Sx", "Sy", "Sz"))
+    id3 = np.eye(3, dtype=np.complex128)
+    rv_q1 = pt_q1 * 1.0e-10
+    rn_q1 = float(np.linalg.norm(rv_q1))
+    uh_q1 = rv_q1 / rn_q1
+    pref_aq1 = mu0_4pi * 2.0028 * mu_b_si * (gam_14n * 1.0e6) / (rn_q1 ** 3)
+    a_q1 = pref_aq1 * (3.0 * uh_q1[2] * uh_q1 - np.array([0.0, 0.0, 1.0]))
+    h_q_nuc = (cq_q1_mhz * 1.0e6 / 4.0) * (3.0 * (iz1 @ iz1) - 2.0 * id3)
+    h_6d = (
+        np.kron(np.diag([0.0, -1.0]).astype(np.complex128), a_q1[0] * ix1 + a_q1[1] * iy1 + a_q1[2] * iz1)
+        + np.kron(id2, -(gam_14n * 1.0e6 * b_z_c) * iz1 + h_q_nuc)
+    )
+    rho_coh_q = np.kron(np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.complex128), id3 / 3.0)
+    pi_x_q = np.kron(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128), id3)
+    sig_rd_q = np.kron(np.array([[0.0, 0.0], [1.0, 0.0]], dtype=np.complex128), id3)
+    ev_6, vec_6 = np.linalg.eigh(h_6d)
+    l_6d = np.empty(t_cce.size, dtype=np.complex128)
+    for it_c, tm_c in enumerate(t_cce):
+        u_tq = (vec_6 * np.exp(-1.0j * math.pi * ev_6 * (tm_c * 1.0e-3))) @ vec_6.conj().T
+        u_ecq = pi_x_q @ u_tq @ pi_x_q @ u_tq
+        l_6d[it_c] = np.conj(np.trace(sig_rd_q @ (u_ecq @ rho_coh_q @ u_ecq.conj().T)))
+    cce_q1_err = float(worst(np.abs(r_cce_q1["coherence_cce1"] - l_6d)))
+
     # 2. P1 electron spin bath: quartile half-width vs analytical Kittel-Abrahams HWHM
     p1_res = pb_mod.simulate_nv_p1_static_spectrum(
         1.0, (0.0, 0.0, 0.3), exact_pair_radius_nm=0.0, min_distance_nm=0.0, intrinsic_fwhm_MHz=0.01
@@ -4475,12 +4598,15 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
     ts_scale = 10.0 * dq_ts
 
     checks = (
-        CheckRecord("cce3_offaxis_three_spin_vs_exact_16d_coupled_echo", cce_err, 1.0e-5, "independent_implementation", 1.0,
+        CheckRecord("cce3_offaxis_three_spin_vs_exact_16d_coupled_echo", cce_err, 1.0e-10, "independent_implementation", 1.0,
                     subject=("cce",), against=("inline_dense_ed",), reference="exact 16D coupled qubit+3-off-axis-spin density-matrix Hahn echo (0.05 T)",
                     note="exercises transverse ESEEM, L1 division, CCE-3, and unclamped cluster factors", exact_reference="ED"),
-        CheckRecord("cce2_offaxis_two_spin_vs_exact_8d_coupled_echo", cce2_err, 1.0e-5, "independent_implementation", 1.0,
+        CheckRecord("cce2_offaxis_two_spin_vs_exact_8d_coupled_echo", cce2_err, 1.0e-10, "independent_implementation", 1.0,
                     subject=("cce",), against=("inline_dense_ed",), reference="exact 8D coupled qubit+2-off-axis-spin density-matrix Hahn echo (0.05 T)",
                     note="exercises CCE-2 pair-factor division by single-spin ESEEM factors where L_CCE1 != 1", exact_reference="ED"),
+        CheckRecord("cce1_quadrupolar_spin1_vs_exact_6d_echo", cce_q1_err, 1.0e-10, "independent_implementation", 1.0,
+                    subject=("cce",), against=("inline_dense_ed",), reference="exact 6D coupled qubit+I=1 quadrupolar (14N, C_q=2 MHz) Hahn echo",
+                    exact_reference="ED"),
         CheckRecord("p1_bath_quartile_vs_kittel_abrahams", p1_err, 0.035 * ka_exact, "analytic", ka_exact,
                     subject=("p1_bath",), reference="Kittel-Abrahams dilute dipolar Lorentzian HWHM"),
         CheckRecord("open_system_dark_lindblad_vs_gibbs", osys_gibbs_err, 1.0e-7, "analytic", 1.0,
@@ -4499,7 +4625,7 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
         CheckRecord("tanabe_sugano_1954_d3_secular_table", ts_err, 1.0e-4 * ts_scale, "literature", ts_scale,
                     subject=("single_ion",), reference="Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III"),
     )
-    disc = worst(cce_err, cce2_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
+    disc = worst(cce_err, cce2_err, cce_q1_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
     tol = 3.5e-2
     return CrossCheckItem(
         suite="defect_spin_decoherence_and_odmr",
@@ -4613,18 +4739,44 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
     ind_fracs = {sp_k: np.zeros(len(temps_kmc), dtype=np.float64) for sp_k in ("R", "N1", "N2", "cluster")}
     r_seeds_kmc = res_kmc["certificate"]["realization_seeds"]
     n_real_kmc = len(r_seeds_kmc)
+    kmc_r6_rel_err = 0.0
     for net_seed in r_seeds_kmc:
         net_r = ekmc.build_excitation_network(sp_kmc, realization_seed=int(net_seed))
         n_nd = int(net_r.n_nodes)
         u_e = net_r.edge_src
         v_e = net_r.edge_dst
+        # Independently recompute minimum-image Forster C_6 / r^6 bare transfer rates (W36E-6)
+        # on single-ion (R-to-R) edges from node positions and supercell lattice vectors rather than
+        # blindly trusting net_r.edge_base_rate_per_s (trap nodes sum over member atoms).
+        prim_lat_kmc = np.asarray(slat.resolve_crystal_structure(sp_kmc.structure_or_cif).lattice_vectors_angstrom, dtype=np.float64)
+        sc_lat_kmc = prim_lat_kmc * np.asarray(sp_kmc.supercell, dtype=np.float64).reshape(3, 1)
+        inv_sc_kmc = np.linalg.inv(sc_lat_kmc)
+        raw_dr_kmc = net_r.node_positions_A[v_e] - net_r.node_positions_A[u_e]
+        df_kmc = raw_dr_kmc @ inv_sc_kmc
+        base_dr_kmc = (df_kmc - np.round(df_kmc)) @ sc_lat_kmc
+        best_d2_kmc = np.sum(base_dr_kmc * base_dr_kmc, axis=-1)
+        for s1_k in (-1, 0, 1):
+            for s2_k in (-1, 0, 1):
+                for s3_k in (-1, 0, 1):
+                    if s1_k == 0 and s2_k == 0 and s3_k == 0:
+                        continue
+                    cand_k = base_dr_kmc + s1_k * sc_lat_kmc[0] + s2_k * sc_lat_kmc[1] + s3_k * sc_lat_kmc[2]
+                    d2_k = np.sum(cand_k * cand_k, axis=-1)
+                    best_d2_kmc = np.minimum(best_d2_kmc, d2_k)
+        r_ind_kmc = np.sqrt(np.maximum(1.0e-12, best_d2_kmc))
+        w_base_ind_kmc = float(sp_kmc.C6_A6_per_s) / (r_ind_kmc ** 6)
+        u_tr = net_r.node_is_trap[u_e]
+        v_tr = net_r.node_is_trap[v_e]
+        ss_mask = (~u_tr) & (~v_tr)
+        if np.any(ss_mask):
+            rel_ss = float(np.max(np.abs(net_r.edge_base_rate_per_s[ss_mask] - w_base_ind_kmc[ss_mask]) / np.maximum(1.0e-30, w_base_ind_kmc[ss_mask])))
+            kmc_r6_rel_err = worst(kmc_r6_rel_err, rel_ss)
+        w_base_use_kmc = np.where(ss_mask, w_base_ind_kmc, net_r.edge_base_rate_per_s)
         delta_uv = net_r.node_energies_K[u_e] - net_r.node_energies_K[v_e]
         p_ph = float(sp_kmc.phonon_exponent_p)
         e_ref_ph = worst(1.0e-6, float(sp_kmc.phonon_ref_energy_K))
         eta_ph = worst(1.0e-6, float(sp_kmc.homogeneous_width_K))
         delta_reg = np.hypot(np.abs(delta_uv), eta_ph) if abs(p_ph - 1.0) > 1.0e-9 else np.maximum(np.abs(delta_uv), 1.0e-7)
-        u_tr = net_r.node_is_trap[u_e]
-        v_tr = net_r.node_is_trap[v_e]
         for ti, t_val in enumerate(temps_kmc):
             z_s = (1.0 + math.exp(-float(sp_kmc.delta_2E_K) / t_val)) if sp_kmc.include_2Abar_sublevel else 1.0
             g_b = net_r.node_base_degeneracy.copy()
@@ -4640,7 +4792,7 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
             w_m[st_m] = g_b[v_e[st_m]]
             w_m[ts_m] = g_e[v_e[ts_m]]
             w_m[tt_m] = np.sqrt(g_e[v_e[tt_m]] / np.maximum(1.0e-30, g_e[u_e[tt_m]]))
-            w_rates = net_r.edge_base_rate_per_s * w_m * f_em * boltz_u
+            w_rates = w_base_use_kmc * w_m * f_em * boltz_u
             m_lin = np.diag(net_r.node_A_rad_per_s.astype(np.float64))
             np.add.at(m_lin, (u_e, u_e), w_rates)
             np.add.at(m_lin, (v_e, u_e), -w_rates)
@@ -4680,6 +4832,9 @@ def _suite_defect_electrostatics_neutrality_and_kmc(seed: int) -> CrossCheckItem
                     subject=("excitation_kmc",), against=("inline_exact_enumeration",),
                     reference="independent first-principles linear master equation on identical disordered realizations",
                     exact_reference="exact_enumeration"),
+        CheckRecord("forster_c6_r6_minimum_image_rate_law", kmc_r6_rel_err, 1.0e-10, "analytic", 1.0,
+                    subject=("excitation_kmc",),
+                    reference="independent minimum-image Forster dipole-dipole rate C_6 / r^6"),
     )
     disc = worst(fnv_err / e_mad_exact, cn_err / ef_exact, cenv_err, kmc_err)
     tol = 3.0e-2
@@ -4869,7 +5024,8 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     from . import phase_stability as ps_mod
 
     v0_ref, k0_ref, kp_ref, e0_ref = 40.0, 120.0, 4.5, -10.0
-    k0_ev_ref = k0_ref * ps_mod.EV_PER_GPA_ANGSTROM3
+    ev_per_gpa_a3_si = 1.0e-21 / 1.602176634e-19  # exact: 1 GPa*A^3 = 1e-21 J / e (SI 2019)
+    k0_ev_ref = k0_ref * ev_per_gpa_a3_si
     v_grid_ps = np.linspace(34.0, 45.0, 6)
     # Independent inline 3rd-order Eulerian Birch-Murnaghan E(V) & P(V)
     def _bm3_ep_inline(vol: float) -> Tuple[float, float]:
@@ -4893,7 +5049,7 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
     e_p_exact, p_p_check = _bm3_ep_inline(v_p_exact)
     v_p_mod = ps_mod.solve_birch_murnaghan_volume(p_test_gpa, v0_ref, k0_ref, kp_ref)
     e_p_mod, p_p_mod = ps_mod.birch_murnaghan_energy_and_pressure(v_p_mod, e0_ref, v0_ref, k0_ref, kp_ref)
-    h_p_exact = float(e_p_exact) + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * v_p_exact
+    h_p_exact = float(e_p_exact) + p_test_gpa * ev_per_gpa_a3_si * v_p_exact
     ent_a = ps_mod.PhaseThermodynamicEntry("A", {"A": 1.0}, energy_eV_per_fu=-4.0, volume_angstrom3_per_fu=20.0)
     ent_b = ps_mod.PhaseThermodynamicEntry("B", {"B": 1.0}, energy_eV_per_fu=-6.0, volume_angstrom3_per_fu=22.0)
     ent_ab = ps_mod.PhaseThermodynamicEntry(
@@ -4909,7 +5065,7 @@ def _suite_dfpt_tensors_elasticity_and_distributions(seed: int) -> CrossCheckIte
         bulk_modulus_GPa=k0_ref, bulk_modulus_prime=kp_ref,
     )
     hull_rep = ps_mod.compute_convex_hull_stability([ent_a, ent_b, ent_ab, ent_ab_meta], pressure_GPa=p_test_gpa)
-    h_ref_ab = (-4.0 + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * 20.0) + (-6.0 + p_test_gpa * ps_mod.EV_PER_GPA_ANGSTROM3 * 22.0)
+    h_ref_ab = (-4.0 + p_test_gpa * ev_per_gpa_a3_si * 20.0) + (-6.0 + p_test_gpa * ev_per_gpa_a3_si * 22.0)
     dh_exact = (h_p_exact - h_ref_ab) / 2.0  # per atom (2 atoms per formula unit AB); negative => stable
     pt_ab = hull_rep.point_by_name("AB")
     pt_ab_meta = hull_rep.point_by_name("AB_meta")

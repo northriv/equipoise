@@ -18,7 +18,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Equipoise — Spin-Fluctuation Pairing, Spin-Fluctuation NMR and the Mott Transition</title>
+  <title>Equipoise — Spin-Fluctuation Pairing, Spin-Fluctuation NMR, Mott DMFT &amp; Ordered Nambu Superconductivity</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; }
     html {
@@ -197,7 +197,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </div>
 
     <div class="eq-header">
-      <h1>Spin-Fluctuation Pairing, Spin-Fluctuation NMR and the Mott Transition</h1>
+      <h1>Spin-Fluctuation Pairing, Spin-Fluctuation NMR, Mott DMFT &amp; Ordered Nambu Superconductivity</h1>
       <p>Momentum-space and dynamical-mean-field correlated-electron engines: how retardation and self-energy feedback reshape Fermi-surface pairing between nodal d-wave and interlayer s±, how hyperfine form factors filter antiferromagnetic spin fluctuations in NMR, and how single-site Mott localization differs from bilayer-rung singlet formation.</p>
     </div>
 
@@ -212,7 +212,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <tr><td>1 · Fermi-surface gap <code>Δ(k_F)</code> &amp; <code>t_⊥/t</code> crossover</td><td>2D single-layer and bilayer square-lattice Hubbard models (<code>k_B T / t = 0.08</code>, <code>nk = 32, nk_fs = 48</code>)</td><td>Three diagram hierarchies on the identical Fermi-surface contour: Static <code>RPA</code> (<code>run_fluctuation_pairing</code>), Matsubara <code>Linearized Eliashberg</code> with <code>Z(iω_n)</code> renormalization (<code>run_linearized_eliashberg</code>), and conserving self-consistent <code>FLEX</code> + linearized <code>FLEX</code> gap (<code>run_flex_gap</code>)</td><td>Approximate weak-to-intermediate-coupling fluctuation diagram hierarchies (point-group irrep classification exact on the discretized Fermi surface; <code>T_c</code> claims refused until <code>λ = 1</code>)</td></tr>
           <tr><td>2 · Spin-fluctuation NMR <code>(T₁T)⁻¹</code> &amp; <code>K(T)</code></td><td>2D doped square Hubbard metal (<code>t = 250 meV, t'/t = −0.20, n = 0.86, nk = 128</code>) across <code>T = 85..460 K</code> and <code>U/t ∈ {0, 1.30, 1.60}</code></td><td><code>RPA</code> q-resolved dynamic spin spectral slope <code>lim_{ω→0} χ''(q, ω)/ω</code> contracted with site-specific hyperfine form factors <code>|F_M(q)|²</code> (on-site + 4 NN) vs <code>|F_O(q)|² ∝ cos²(q_x/2)</code> (symmetric bridging ligand)</td><td>Approximate (paramagnetic <code>RPA</code> spin susceptibility; strict Stoner stability check <code>α_S &lt; 1</code>)</td></tr>
           <tr><td>3 · Mott <code>ED-DMFT</code> vs Bilayer-Rung <code>CDMFT</code></td><td>Half-filled particle-hole-symmetric Hubbard model on the Bethe lattice (<code>D = 500 meV, T = 45 K</code>) across <code>U/D ∈ [0.4, 3.4]</code>; bilayer rung adds <code>t_⊥ = 180 meV, J_⊥ = 85 meV</code></td><td>Exact multi-sector Lehmann impurity solver (<code>n_bath = 4</code>, <code>4⁵ = 1024</code> Fock states per site/channel) iterated to DMFT / 2-site rung-CDMFT self-consistency, plus bath-pole-free Dyson Thiele Padé real-frequency continuation (<code>η = 32 meV</code>)</td><td>Impurity step is exact for the 5-orbital star bath; DMFT local-self-energy ansatz and finite-bath discretization are controlled approximations</td></tr>
-          <tr><td>4 · Ordered SC (<code>T &lt; T_inst</code>): Nambu-BdG, STM / Raman, NMR <code>1/T₁</code> &amp; 2D <code>T_BKT</code></td><td>Generic 2D square-lattice single-layer and bilayer Hubbard/exchange models calibrated to <code>k_B T_inst = 0.20</code> (<code>nk = 32</code>): bilayer <code>A₁g s_±</code>, nodal <code>B₁g d_{x²−y²}</code>, and isotropic <code>A₁g s_++</code></td><td>Self-consistent Nambu–Gor'kov BdG solver (<code>superconducting_nambu.run_nambu_bdg</code>), STM <code>dI/dV</code> (<code>compute_superconducting_spectroscopy</code>), Coulomb-screened electronic Raman <code>χ''(ω)</code> (<code>compute_superconducting_electronic_raman</code>), coherence-factor NMR <code>1/T₁(T)</code>, and Peierls 2D phase stiffness <code>J_s(T)</code> with Nelson–Kosterlitz <code>T_BKT</code> (<code>estimate_bkt_temperature</code>)</td><td>Mean-field self-consistent Nambu-BdG below <code>T_inst</code> with exact Type-II coherence factors, Coulomb backflow screening, and exact Peierls Daleckii–Krein stiffness (<code>tc_claim_refused = True</code>)</td></tr>
+          <tr><td>4 · Ordered SC (<code>T &lt; T_inst</code>): Nambu-BdG, STM / Raman, NMR <code>1/T₁</code> &amp; 2D <code>T_BKT</code></td><td>Generic 2D square-lattice single-layer and bilayer Hubbard/exchange models calibrated to <code>k_B T_inst = 0.20</code> (<code>nk = 32</code> self-consistent BdG, <code>256×256</code> DOS/Yosida, <code>96×96</code> Raman &amp; NMR <code>1/T₁</code>): bilayer <code>A₁g s_±</code>, nodal <code>B₁g d_{x²−y²}</code>, and isotropic <code>A₁g s_++</code></td><td>Self-consistent Nambu–Gor'kov BdG solver (<code>superconducting_nambu.run_nambu_bdg</code>), STM <code>dI/dV</code> (<code>compute_superconducting_spectroscopy</code>), Coulomb-screened electronic Raman <code>χ''(ω)</code> (<code>compute_superconducting_electronic_raman</code>), coherence-factor NMR <code>1/T₁(T)</code>, and Peierls 2D phase stiffness <code>J_s(T)</code> with Nelson–Kosterlitz <code>T_BKT</code> (<code>estimate_bkt_temperature</code>)</td><td>Mean-field self-consistent Nambu-BdG below <code>T_inst</code> with exact Type-II coherence factors, Coulomb backflow screening, and exact Peierls Daleckii–Krein stiffness (<code>tc_claim_refused = True</code>)</td></tr>
         </table>
       </div>
     </details>
@@ -505,9 +505,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("title-sc-fs").textContent = `2D Brillouin-zone Fermi-surface gap Δ(k_F) [${sKey.toUpperCase()}: ${symTag}]`;
       document.getElementById("meth-sc-fs").innerHTML = `<b>Model</b> <code>${P.label}</code> at <code>k_B T / t = ${DATA.tab1.kT_over_t}</code>. <b>Method</b> <code>${sKey.toUpperCase()}</code> linearized pairing eigensolver projected onto <code>${P.kx_over_pi.length}</code> Fermi-surface points. <b>Status</b> fluctuation diagram hierarchy. <b>Code</b> <code>fluctuation_pairing.classify_pairing_symmetry</code>`;
 
-      // Left canvas: square 2D BZ [-1, 1] x [-1, 1]
+      // Left canvas: square 2D BZ [-1, 1] x [-1, 1] with diverging -1..+1 colourbar
       const c1 = setupCanvas("cv-sc-fs");
-      const pad1 = { l: 76, r: 24, t: 20, b: 46 };
+      const pad1 = { l: 76, r: 68, t: 20, b: 46 };
       drawAxes(c1.ctx, c1.w, c1.h, pad1, -1.0, 1.0, -1.0, 1.0, "k_x / π", "k_y / π");
       // Draw nodal diagonals |kx| = |ky|
       const xL = pad1.l, xR = c1.w - pad1.r, yT = pad1.t, yB = c1.h - pad1.b;
@@ -526,6 +526,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         c1.ctx.arc(px, py, 3.3 + 2.1 * Math.abs(gv), 0, 2 * Math.PI);
         c1.ctx.fill();
       }
+      // Diverging colourbar (-1 .. +1) on the right margin
+      const cbX = xR + 12, cbW = 12, cbH = yB - yT;
+      for (let j = 0; j < 64; j++) {
+        const frac = 1.0 - (j + 0.5) / 64.0;
+        c1.ctx.fillStyle = gapColor(2.0 * frac - 1.0);
+        c1.ctx.fillRect(cbX, yT + (j / 64.0) * cbH, cbW, Math.ceil(cbH / 64.0) + 0.5);
+      }
+      c1.ctx.strokeStyle = cssVar("--border");
+      c1.ctx.lineWidth = 1;
+      c1.ctx.strokeRect(cbX, yT, cbW, cbH);
+      c1.ctx.fillStyle = cssVar("--muted");
+      c1.ctx.font = "11px ui-monospace, SFMono-Regular, Menlo, monospace";
+      c1.ctx.textAlign = "left";
+      c1.ctx.fillText("+1", cbX + cbW + 5, yT + 9);
+      c1.ctx.fillText("0", cbX + cbW + 5, yT + cbH / 2 + 4);
+      c1.ctx.fillText("−1", cbX + cbW + 5, yB);
 
       // Right canvas: bilayer t_perp/t crossover scan
       const c2 = setupCanvas("cv-sc-cross");
@@ -569,7 +585,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const pad2 = { l: 76, r: 22, t: 20, b: 46 };
       if (rMode === "korringa") {
         document.getElementById("title-nmr-right").textContent = "Korringa enhancement ratio K(T) = (T₁T K_s²)⁻¹ S₀";
-        document.getElementById("desc-nmr-right").innerHTML = "A Korringa ratio <code>K ≫ 1</code> signals antiferromagnetic fluctuations at finite wavevector <code>Q ≠ 0</code> (which boost <code>(T₁T)⁻¹</code> without boosting <code>K_spin</code>). Because the bridging oxygen filters out <code>Q = (π, π)</code>, its Korringa ratio stays near unity while the metal site rises sharply.";
+        document.getElementById("desc-nmr-right").innerHTML = "A Korringa ratio <code>K ≫ 1</code> signals antiferromagnetic fluctuations at finite wavevector <code>Q ≠ 0</code> (which boost <code>(T₁T)⁻¹</code> without boosting <code>K_spin</code>). Because the bridging oxygen form factor <code>|F_O(q)|² = 4A² cos²(q_x/2)</code> filters out <code>Q = (π, π)</code>, its Korringa ratio sits below unity (<code>≈ 0.46–0.55</code> even at <code>U = 0</code> from the band/form-factor geometry) while the metal site rises sharply.";
         document.getElementById("leg-nmr-right").innerHTML = `
           <span><i class="sw" style="background:#38bdf8"></i>On-Site Metal M-Site Korringa Ratio</span>
           <span><i class="sw" style="background:#2dd4bf"></i>Planar Bridging O-Site Korringa Ratio</span>
@@ -686,7 +702,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <span><i class="sw" style="background:#94a3b8"></i>Normal-State Reference = 1 (dotted)</span>
         `;
         document.getElementById("meth-nb-left").innerHTML =
-          `<b>Model</b> <code>${S.label}</code> (<code>nk = 32, k_B T_inst = ${S.kT_inst}</code>). <b>Code</b> <code>superconducting_nambu.compute_superconducting_spectroscopy</code>`;
+          `<b>Model</b> <code>${S.label}</code> (<code>nk = 32</code> self-consistent BdG, <code>256×256</code> DOS/Yosida, <code>k_B T_inst = ${S.kT_inst}</code>). <b>Code</b> <code>superconducting_nambu.compute_superconducting_spectroscopy</code>`;
         const ws = S.omegas_over_Delta0;
         const ymax1 = Math.max(1.5, ...S.dos_over_N0, ...S.didv_normalized) * 1.12;
         drawAxes(c1.ctx, c1.w, c1.h, pad1, ws[0], ws[ws.length - 1], 0, ymax1, "Bias Energy ħω / Δ₀", "Normalized DOS & STM dI/dV");
@@ -703,7 +719,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <span><i class="sw" style="background:#2dd4bf"></i>Screened B₂g (Nodal)</span>
         `;
         document.getElementById("meth-nb-left").innerHTML =
-          `<b>Method</b> exact Nambu electronic Raman with Coulomb backflow <code>χ_gg − χ_g1 χ_1g / χ_11</code>. <b>Code</b> <code>superconducting_nambu.compute_superconducting_electronic_raman</code>`;
+          `<b>Method</b> exact Nambu electronic Raman on a <code>96×96</code> mesh with Coulomb backflow <code>χ_gg − χ_g1 χ_1g / χ_11</code>. <b>Code</b> <code>superconducting_nambu.compute_superconducting_electronic_raman</code>`;
         const rw = S.raman_omegas_over_Delta0;
         const ymax1 = Math.max(1e-4, ...S.raman_A1g_screened, ...S.raman_B1g_screened, ...S.raman_B2g_screened) * 1.15;
         drawAxes(c1.ctx, c1.w, c1.h, pad1, rw[0], rw[rw.length - 1], 0, ymax1, "Raman Shift ħω / Δ₀", "Screened Raman χ''(ω)");
@@ -728,7 +744,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <span><i class="sw" style="background:#fb7185"></i>Nodal d_{x²−y²} (${allS.single_dwave.hebel_slichter_peak_ratio.toFixed(2)}×)</span>
         `;
         document.getElementById("meth-nb-right").innerHTML =
-          `<b>Method</b> exact Nambu-BdG nuclear spin-lattice relaxation <code>1/T₁(T)</code> with coherence factors. <b>Code</b> <code>superconducting_nambu.scan_superconducting_temperature_evolution</code>`;
+          `<b>Method</b> exact Nambu-BdG nuclear spin-lattice relaxation <code>1/T₁(T)</code> on a <code>96×96</code> mesh with coherence factors. <b>Code</b> <code>superconducting_nambu.superconducting_nmr_observables</code>`;
         const ymax2 = Math.max(1.2, ...allS.single_spp.inv_T1_over_T1_Tc, ...allS.bilayer_spm.inv_T1_over_T1_Tc, ...allS.single_dwave.inv_T1_over_T1_Tc) * 1.12;
         drawAxes(c2.ctx, c2.w, c2.h, pad2, xmin2, xmax2, 0, ymax2, "Reduced Temperature T / T_inst", "Normalized 1/T₁(T) / (1/T₁(T_inst))");
         plotLine(c2.ctx, [1.0, 1.0], [0, ymax2], pad2, c2.w, c2.h, xmin2, xmax2, 0, ymax2, "#94a3b8", 1.3, [4, 4]);

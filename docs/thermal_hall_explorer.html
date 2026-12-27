@@ -416,7 +416,7 @@
       const c2 = setupCanvas("cv-hall-right");
       if (modeR === "ss_dome") {
         document.getElementById("title-hall-right").textContent = "SrCu₂(BO₃)₂: thermal Hall conductance versus field at 15 K";
-        document.getElementById("desc-hall-right").innerHTML = "The signal is odd in field and vanishes at <code>B_z = 0</code>. Near <code>|B_c| ≈ 2.5 T</code> the triplon bands touch and their Chern numbers change from <code>(±2, 0, ∓2)</code> to <code>(0, 0, 0)</code>: the bands become topologically trivial.";
+        document.getElementById("desc-hall-right").innerHTML = "The signal is odd in field and vanishes at <code>B_z = 0</code>. Near <code>|B_c| ≈ 3.6 T</code> the triplon bands touch and their Chern numbers change from <code>(±2, 0, ∓2)</code> to <code>(0, 0, 0)</code>: the bands become topologically trivial.";
         document.getElementById("meth-hall-right").innerHTML = '<b>Model</b> Shastry–Sutherland dimer model with DM interaction. <b>Method</b> bond-operator theory; Chern numbers of the triplon bands. <b>Status</b> approximate (non-interacting triplons). <b>Code</b> <code>thermal_hall.ShastrySutherlandTriplonThermalHall</code>';
         const bs = H.ss_bz_scan_T;
         const ys = H.ss_bz_kxy_15K.map(v => v * 1e3);

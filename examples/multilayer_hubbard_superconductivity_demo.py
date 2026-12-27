@@ -241,7 +241,7 @@ def run_demo(*, use_cpp: bool = True, html_out: str | None = None, json_out: str
 
         jp = pathlib.Path(json_out).expanduser().resolve()
         jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(_json_clean_recursive(payload), indent=2, ensure_ascii=False), encoding="utf-8")
+        jp.write_text(json.dumps(_json_clean_recursive(payload), indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         print(f"\nSaved JSON benchmark record: {jp}")
 
     if html_out:

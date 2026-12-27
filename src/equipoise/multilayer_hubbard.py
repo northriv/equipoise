@@ -341,7 +341,10 @@ class MultilayerHubbardModel:
                 raise ValueError(
                     f"layer_potentials length ({len(layer_potentials)}) must equal n_layers ({self.n_layers})"
                 )
-            self.layer_potentials: Tuple[float, ...] = tuple(float(v) for v in layer_potentials)
+            self.layer_potentials: Tuple[float, ...] = tuple(
+                float(v) + (self.delta_eps_inner if (0 < ell < self.n_layers - 1) else 0.0)
+                for ell, v in enumerate(layer_potentials)
+            )
         else:
             # Outer planes l in {0, L_z - 1} at 0.0; inner planes 0 < l < L_z - 1 at +delta_eps_inner
             pots = [
@@ -848,43 +851,74 @@ class MultilayerHubbardModel:
 
         charge_gap: float | None = None
         if compute_charge_gap and self.n_elec >= 1 and self.n_elec + 1 <= 2 * self.n_sites:
-            # Use minimal-|S_z| ground energies E_0(N+1) + E_0(N-1) - 2 E_0(N)
-            nu_0 = (self.n_elec + 1) // 2
-            nd_0 = self.n_elec // 2
-            nu_p = (self.n_elec + 2) // 2
-            nd_p = (self.n_elec + 1) // 2
-            nu_m = self.n_elec // 2
-            nd_m = (self.n_elec - 1) // 2
-            if (
-                0 <= nu_0 <= self.n_sites
-                and 0 <= nd_0 <= self.n_sites
-                and 0 <= nu_p <= self.n_sites
-                and 0 <= nd_p <= self.n_sites
-                and 0 <= nu_m <= self.n_sites
-                and 0 <= nd_m <= self.n_sites
-            ):
-                dim_0 = math.comb(self.n_sites, nu_0) * math.comb(self.n_sites, nd_0)
-                dim_p = math.comb(self.n_sites, nu_p) * math.comb(self.n_sites, nd_p)
-                dim_m = math.comb(self.n_sites, nu_m) * math.comb(self.n_sites, nd_m)
-                if max(dim_0, dim_p, dim_m) <= self.MAX_SECTOR_ED_DIM:
-                    if (self.n_up == nu_0 and self.n_down == nd_0) or (
-                        abs(self.hz) < 1e-14
-                        and not self.has_layer_fields
-                        and self.n_up == nd_0
-                        and self.n_down == nu_0
-                    ):
-                        e0_min_sz = e0
-                    else:
-                        op_0 = self._build_sector_ops_py(nu_0, nd_0)
-                        ev_0, _, _ = _reorth_real_lanczos_lowest(
-                            op_0["matvec"], op_0["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 23
-                        )
-                        e0_min_sz = float(ev_0[0])
-                    op_p = self._build_sector_ops_py(nu_p, nd_p)
-                    op_m = self._build_sector_ops_py(nu_m, nd_m)
-                    ev_p, _, _ = _reorth_real_lanczos_lowest(op_p["matvec"], op_p["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 31)
-                    ev_m, _, _ = _reorth_real_lanczos_lowest(op_m["matvec"], op_m["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 37)
-                    charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0_min_sz
+            has_field = (abs(self.hz) > 1e-14) or self.has_layer_fields
+            if has_field:
+                def _min_energy_for_n(n_tot: int, seed_off: int) -> float | None:
+                    best_e: float | None = None
+                    u_lo = max(0, n_tot - self.n_sites)
+                    u_hi = min(self.n_sites, n_tot)
+                    for nu_s in range(u_lo, u_hi + 1):
+                        nd_s = n_tot - nu_s
+                        dim_s = math.comb(self.n_sites, nu_s) * math.comb(self.n_sites, nd_s)
+                        if dim_s > self.MAX_SECTOR_ED_DIM:
+                            return None
+                        if nu_s == self.n_up and nd_s == self.n_down:
+                            es_val = e0
+                        else:
+                            op_s = self._build_sector_ops_py(nu_s, nd_s)
+                            ev_s, _, _ = _reorth_real_lanczos_lowest(
+                                op_s["matvec"],
+                                op_s["dim"],
+                                num_eigs=1,
+                                max_iter=max_iter,
+                                tol=tol,
+                                seed=seed + seed_off + 7 * nu_s,
+                            )
+                            es_val = float(ev_s[0])
+                        if best_e is None or es_val < best_e:
+                            best_e = es_val
+                    return best_e
+
+                e_n = _min_energy_for_n(self.n_elec, 23)
+                e_p = _min_energy_for_n(self.n_elec + 1, 131)
+                e_m = _min_energy_for_n(self.n_elec - 1, 237)
+                if e_n is not None and e_p is not None and e_m is not None:
+                    charge_gap = float(e_p + e_m - 2.0 * e_n)
+            else:
+                # Zero-field SU(2) symmetric case: minimal-|S_z| ground energies E_0(N+1) + E_0(N-1) - 2 E_0(N)
+                nu_0 = (self.n_elec + 1) // 2
+                nd_0 = self.n_elec // 2
+                nu_p = (self.n_elec + 2) // 2
+                nd_p = (self.n_elec + 1) // 2
+                nu_m = self.n_elec // 2
+                nd_m = (self.n_elec - 1) // 2
+                if (
+                    0 <= nu_0 <= self.n_sites
+                    and 0 <= nd_0 <= self.n_sites
+                    and 0 <= nu_p <= self.n_sites
+                    and 0 <= nd_p <= self.n_sites
+                    and 0 <= nu_m <= self.n_sites
+                    and 0 <= nd_m <= self.n_sites
+                ):
+                    dim_0 = math.comb(self.n_sites, nu_0) * math.comb(self.n_sites, nd_0)
+                    dim_p = math.comb(self.n_sites, nu_p) * math.comb(self.n_sites, nd_p)
+                    dim_m = math.comb(self.n_sites, nu_m) * math.comb(self.n_sites, nd_m)
+                    if max(dim_0, dim_p, dim_m) <= self.MAX_SECTOR_ED_DIM:
+                        if (self.n_up == nu_0 and self.n_down == nd_0) or (
+                            self.n_up == nd_0 and self.n_down == nu_0
+                        ):
+                            e0_min_sz = e0
+                        else:
+                            op_0 = self._build_sector_ops_py(nu_0, nd_0)
+                            ev_0, _, _ = _reorth_real_lanczos_lowest(
+                                op_0["matvec"], op_0["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 23
+                            )
+                            e0_min_sz = float(ev_0[0])
+                        op_p = self._build_sector_ops_py(nu_p, nd_p)
+                        op_m = self._build_sector_ops_py(nu_m, nd_m)
+                        ev_p, _, _ = _reorth_real_lanczos_lowest(op_p["matvec"], op_p["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 31)
+                        ev_m, _, _ = _reorth_real_lanczos_lowest(op_m["matvec"], op_m["dim"], num_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 37)
+                        charge_gap = float(ev_p[0]) + float(ev_m[0]) - 2.0 * e0_min_sz
 
         obs = self._evaluate_sector_wavefunction_observables(ops0, p2d)
         obs.update(
@@ -1209,7 +1243,7 @@ class MultilayerHubbardModel:
         st_u: np.ndarray,
         st_d: np.ndarray,
     ) -> float:
-        """Exact von Neumann entanglement entropy across spatial cut `s < N_sites // 2` (`P // 2` spin-orbitals)."""
+        """Exact von Neumann entanglement entropy across whole-site half cut s < N_sites // 2."""
         la = self.n_sites // 2
         if la <= 0 or la >= self.n_sites:
             return 0.0
@@ -1446,8 +1480,10 @@ class MultilayerHubbardModel:
                 dominant_channel = "half_filled_interlayer_rung_singlet_insulator"
             else:
                 dominant_channel = "half_filled_multilayer_antiferromagnetic_mott"
-        elif mean_vr_nn > max(1e-4, dwave_nonlocal_score) and (spm_sign_verified or p_ba is None):
+        elif mean_vr_nn > max(1e-4, dwave_nonlocal_score) and spm_sign_verified:
             dominant_channel = "interlayer_singlet_spm_wave_dominant"
+        elif mean_vr_nn > max(1e-4, dwave_nonlocal_score):
+            dominant_channel = "interlayer_singlet_dominant"
         elif intralayer_dwave_sign_reversal or (not has_disjoint_perp and dwave_nonlocal_score > max(1e-4, mean_vr_nn)):
             dominant_channel = "intralayer_dwave_bond_singlet_dominant"
         elif mean_interlayer_spin < -0.35 and mean_vr_nn <= 1e-4:
@@ -1758,8 +1794,70 @@ def run_multilayer_hubbard_camps(
         elif rem == 2 * lz - 1:
             inter_col_bonds.append(float(bond_ent[q]))
 
-    half_bond_idx_ml = max(0, min(len(bond_ent) - 1, 2 * (model.n_sites // 2) - 1)) if len(bond_ent) > 0 else 0
-    s_half_ml = float(bond_ent[half_bond_idx_ml]) if len(bond_ent) > 0 else float(best_out["mps_half_cut_entropy"])
+    la_ml = model.n_sites // 2
+    if la_ml <= 0 or la_ml >= model.n_sites or len(bond_ent) == 0:
+        s_half_ml = 0.0 if (la_ml <= 0 or la_ml >= model.n_sites) else float(best_out["mps_half_cut_entropy"])
+    elif la_ml % lz == 0:
+        half_bond_idx_ml = max(0, min(len(bond_ent) - 1, (la_ml // lz) * 2 * lz - 1))
+        s_half_ml = float(bond_ent[half_bond_idx_ml])
+    elif m_norm == "mps" and lz <= 4:
+        # Exact whole-site half-cut entropy across sites 0..la_ml-1 via mixed-canonical contraction
+        # of the central column [q0, q1) with exact fermionic Koszul swap sign (-1)^(n_uB * n_dA).
+        col_cut = la_ml // lz
+        r_rem = la_ml % lz
+        q0 = col_cut * 2 * lz
+        q1 = q0 + 2 * lz
+        t_work = [np.asarray(t, dtype=np.complex128).copy() for t in best_solver.tensors]
+        for q in range(q0):
+            dl_q, _, dr_q = t_work[q].shape
+            q_mat, r_mat = np.linalg.qr(t_work[q].reshape(dl_q * 2, dr_q), mode="reduced")
+            t_work[q] = q_mat.reshape(dl_q, 2, q_mat.shape[1])
+            t_work[q + 1] = np.tensordot(r_mat, t_work[q + 1], axes=([1], [0]))
+        for q in range(model.P - 1, q1 - 1, -1):
+            dl_q, _, dr_q = t_work[q].shape
+            q_mat, r_mat = np.linalg.qr(t_work[q].reshape(dl_q, 2 * dr_q).T, mode="reduced")
+            rk_q = q_mat.shape[1]
+            t_work[q] = q_mat.T.reshape(rk_q, 2, dr_q)
+            t_work[q - 1] = np.tensordot(t_work[q - 1], r_mat.T, axes=([2], [0]))
+        chi_l = t_work[q0].shape[0]
+        chi_r = t_work[q1 - 1].shape[2]
+        dim_l = 1 << (2 * r_rem)
+        dim_r = 1 << (2 * (lz - r_rem))
+        m_cut = np.zeros((chi_l * dim_l, chi_r * dim_r), dtype=np.complex128)
+        for mask in range(1 << (2 * lz)):
+            prod = t_work[q0][:, mask & 1, :]
+            for k_b in range(1, 2 * lz):
+                prod = prod @ t_work[q0 + k_b][:, (mask >> k_b) & 1, :]
+            idx_l = 0
+            idx_r = 0
+            n_ub = 0
+            n_da = 0
+            for l_i in range(r_rem):
+                bu = (mask >> l_i) & 1
+                bd = (mask >> (lz + l_i)) & 1
+                idx_l |= (bu << l_i) | (bd << (r_rem + l_i))
+                n_da += bd
+            for l_i in range(r_rem, lz):
+                bu = (mask >> l_i) & 1
+                bd = (mask >> (lz + l_i)) & 1
+                lr_i = l_i - r_rem
+                idx_r |= (bu << lr_i) | (bd << ((lz - r_rem) + lr_i))
+                n_ub += bu
+            sgn = -1.0 if ((n_ub * n_da) & 1) else 1.0
+            m_cut[idx_l * chi_l : (idx_l + 1) * chi_l, idx_r * chi_r : (idx_r + 1) * chi_r] += sgn * prod
+        sv = np.linalg.svd(m_cut, compute_uv=False)
+        probs = sv * sv
+        p_sum = float(np.sum(probs))
+        if p_sum > 1.0e-30:
+            probs = probs / p_sum
+            probs = probs[probs > 1.0e-15]
+            s_half_ml = max(0.0, float(-np.sum(probs * np.log(probs))))
+        else:
+            s_half_ml = 0.0
+    else:
+        col_cut = max(1, model.n_plane_sites // 2)
+        half_bond_idx_ml = max(0, min(len(bond_ent) - 1, col_cut * 2 * lz - 1))
+        s_half_ml = float(bond_ent[half_bond_idx_ml])
 
     res: Dict[str, Any] = {
         "family": "multilayer_hubbard_2d",

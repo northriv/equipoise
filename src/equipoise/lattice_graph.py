@@ -351,6 +351,7 @@ class CrystalSpinGraph:
             if not (0 <= v < n_raw):
                 raise ValueError(f"vacancy site {v} out of range [0, {n_raw})")
 
+        self._has_explicit_site_positions = site_positions is not None
         if site_positions is None:
             pos = np.column_stack([np.arange(n_raw, dtype=np.float64), np.zeros(n_raw, dtype=np.float64)])
         else:
@@ -1660,12 +1661,11 @@ class FermionGraphModel:
             elif n_down is not None and n_elec is not None:
                 self.n_down = int(n_down)
                 self.n_up = int(n_elec) - self.n_down
-            elif n_up is not None:
-                self.n_up = int(n_up)
-                self.n_down = self.n_up
-            elif n_down is not None:
-                self.n_down = int(n_down)
-                self.n_up = self.n_down
+            elif n_up is not None or n_down is not None:
+                raise ValueError(
+                    "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous; "
+                    "specify both n_up and n_down, or specify n_elec."
+                )
             elif n_elec is not None:
                 ne = int(n_elec)
                 self.n_up = (ne + 1) // 2

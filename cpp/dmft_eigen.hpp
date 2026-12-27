@@ -1202,8 +1202,10 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
         use_exact = true;
     } else if (method_req == "sector_ftlm" || method_req == "ftlm") {
         use_exact = false;
-    } else {
+    } else if (method_req == "auto" || method_req.empty()) {
         use_exact = (total_hilbert_dim <= static_cast<uint64_t>(std::max(16, exact_max_total_dim)));
+    } else {
+        throw std::invalid_argument("Unsupported fermion sector Green's method: " + method_req);
     }
 
     FermionSectorGreensResultCpp out;
@@ -1287,7 +1289,8 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
         for (int ti = 0; ti < n_t; ++ti) {
             const double max_lz = log_z_sec.row(ti).maxCoeff();
             log_z_rel(ti) = max_lz + std::log((log_z_sec.row(ti).array() - max_lz).exp().sum());
-            out.log_partition_function(ti) = log_z_rel(ti) - betas(ti) * e_min;
+            // Match Python SectorThermalResult convention: log Z shifted relative to global ground energy E_0.
+            out.log_partition_function(ti) = log_z_rel(ti);
 
             double e1 = 0.0, e2 = 0.0, mz1 = 0.0, mz2 = 0.0;
             for (int q = 0; q < n_sec; ++q) {
@@ -2256,7 +2259,8 @@ inline FermionSectorGreensResultCpp solve_fermion_sector_greens_cpp(
         const double var_e = std::max(0.0, e2 - e1 * e1);
         const double var_mz = std::max(0.0, mz2 - mz1 * mz1);
         const double inv_n = 1.0 / static_cast<double>(n_orb);
-        out.log_partition_function(ti) = lzr - betas(ti) * e_min;
+        // Match Python SectorThermalResult convention: log Z shifted relative to global ground energy E_0.
+        out.log_partition_function(ti) = lzr;
         out.internal_energy_per_site_meV(ti) = (e_min + e1) * inv_n;
         out.free_energy_per_site_meV(ti) = (e_min - lzr / betas(ti)) * inv_n;
         out.entropy_J_per_mol_K(ti) = kRGasJPerMolK * (betas(ti) * e1 + lzr) * inv_n;

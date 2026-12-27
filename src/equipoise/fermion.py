@@ -798,7 +798,7 @@ class FermionicLatticeModel:
                     )
                     c0 += dc
                     terms.extend(dt)
-                if abs(self.V) > 1e-15:
+                if abs(self.V) > 1e-15 and i not in vac_set and j not in vac_set:
                     # V * (n_i - 1/2)*(n_j - 1/2) = V * (-0.5 Z_i)*(-0.5 Z_j) = +0.25 * V * Z_i Z_j
                     terms.append((+0.25 * self.V, [(i, "z"), (j, "z")]))
 
@@ -809,7 +809,7 @@ class FermionicLatticeModel:
                     )
                     c0 += dc
                     terms.extend(dt)
-                if abs(self.V_prime) > 1e-15:
+                if abs(self.V_prime) > 1e-15 and i not in vac_set and j not in vac_set:
                     terms.append((+0.25 * self.V_prime, [(i, "z"), (j, "z")]))
 
             if self.impurity_site is not None and abs(self.V_imp) > 1e-15:
@@ -1234,8 +1234,21 @@ class FermionicLatticeModel:
                     "rung_triplet_p_wave": s_tp_nl,
                 }
                 is_nonint = abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12
+                max_conn_2d = max(
+                    [0.0]
+                    + [abs(x) for x in sw_conn]
+                    + [abs(x) for x in bs_conn]
+                    + [abs(x) for x in leg_conn]
+                    + [abs(x) for x in tp_conn]
+                )
                 if is_nonint:
-                    dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    if max_conn_2d <= 1e-6:
+                        dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    else:
+                        dom_ch = (
+                            "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                            "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                        )
                 elif not is_doped_2d and self.U > 1e-9 and mean_rung_sz < -0.08 and double_occ < 0.22:
                     dom_ch = "mott_rung_singlet_insulator (half_filled)"
                 elif not is_doped_2d and self.U > 1e-9 and double_occ < 0.22 and not has_coupled_rungs:
@@ -1259,6 +1272,14 @@ class FermionicLatticeModel:
                     elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
                         dom_ch = "degenerate_or_inconclusive"
 
+                nn_ss_2d = []
+                for bi, bj in self.nn_bonds():
+                    _, sz_ij = site_pair_dens_sz(bi, bj)
+                    key_sxy = (min(bi, bj), max(bi, bj))
+                    sxy_ij = float(row_vals[cat["sxy"][key_sxy]]) if "sxy" in cat and key_sxy in cat["sxy"] else 0.0
+                    nn_ss_2d.append(sz_ij + sxy_ij)
+                mean_nn_spin_dot_2d = float(np.mean(nn_ss_2d)) if nn_ss_2d else None
+
                 return {
                     "n_up_expectation": n_up_tot,
                     "n_down_expectation": n_dn_tot,
@@ -1269,6 +1290,7 @@ class FermionicLatticeModel:
                     "local_density": local_density,
                     "local_s2_profile": local_s2,
                     "mean_rung_sz_corr": mean_rung_sz,
+                    "mean_nn_spin_dot": mean_nn_spin_dot_2d,
                     "pair_distances": sw_r,
                     "density_distances": sw_r,
                     "pair_swave_raw": sw_raw,
@@ -1319,8 +1341,20 @@ class FermionicLatticeModel:
                 "bond_singlet_extended_s_d": s_bs_nl,
                 "bond_triplet_p_wave": s_tp_nl,
             }
+            max_conn_1d = max(
+                [0.0]
+                + [abs(x) for x in sw_conn]
+                + [abs(x) for x in bs_conn]
+                + [abs(x) for x in tp_conn]
+            )
             if abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
-                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                if max_conn_1d <= 1e-6:
+                    dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                else:
+                    dom_ch = (
+                        "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                        "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                    )
             else:
                 sorted_c = sorted(channels.items(), key=lambda kv: kv[1], reverse=True)
                 dom_ch = sorted_c[0][0]
@@ -1447,8 +1481,15 @@ class FermionicLatticeModel:
             dens_conn.append(float(np.mean(dc_a)))
 
         s_pw_nl = float(sum(pw_conn[2:])) if len(pw_conn) > 2 else 0.0
+        max_conn_sl = max([0.0] + [abs(x) for x in pw_conn])
         if abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
-            dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            if max_conn_sl <= 1e-6:
+                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            else:
+                dom_ch = (
+                    "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                    "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                )
         else:
             dom_ch = "spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)"
         return {
@@ -1665,13 +1706,16 @@ class FermionicLatticeModel:
             L, self.n_elec, hop_bonds, vacancy_sites=self.vacancy_sites
         )
         occ = np.array([[(int(m) >> i) & 1 for i in range(L)] for m in masks], dtype=np.float64)
+        vac_set_ed = set(self.vacancy_sites)
         diag_v = np.zeros(dim, dtype=np.float64)
         if abs(self.V) > 1e-15:
             for i, j in self.nn_bonds():
-                diag_v += self.V * (occ[:, i] - 0.5) * (occ[:, j] - 0.5)
+                if i not in vac_set_ed and j not in vac_set_ed:
+                    diag_v += self.V * (occ[:, i] - 0.5) * (occ[:, j] - 0.5)
         if abs(self.V_prime) > 1e-15:
             for i, j in self.nnn_bonds():
-                diag_v += self.V_prime * (occ[:, i] - 0.5) * (occ[:, j] - 0.5)
+                if i not in vac_set_ed and j not in vac_set_ed:
+                    diag_v += self.V_prime * (occ[:, i] - 0.5) * (occ[:, j] - 0.5)
         if self.impurity_site is not None and abs(self.V_imp) > 1e-15:
             diag_v += self.V_imp * occ[:, int(self.impurity_site)]
 
@@ -1797,7 +1841,14 @@ class FermionicLatticeModel:
                 return empty, empty, np.zeros(0, dtype=np.float64)
             sm = masks[v]
             dm = (sm ^ (1 << i_ann)) | (1 << j_cre)
-            dst = np.array([m_map[int(x)] for x in dm], dtype=np.int64)
+            dst_raw = [m_map.get(int(x), -1) for x in dm]
+            keep_m = np.array([d >= 0 for d in dst_raw], dtype=bool)
+            if not np.any(keep_m):
+                empty = np.zeros(0, dtype=np.int64)
+                return empty, empty, np.zeros(0, dtype=np.float64)
+            v = v[keep_m]
+            sm = sm[keep_m]
+            dst = np.array([d for d in dst_raw if d >= 0], dtype=np.int64)
             par = np.bitwise_count((sm & btw).astype(np.uint64)) & 1
             sgn = np.where(par == 1, -1.0, 1.0)
             return v, dst, sgn
@@ -1891,9 +1942,15 @@ class FermionicLatticeModel:
                                 (np.bitwise_count((m3k & ((1 << j0) - 1)).astype(np.uint64)) & 1) == 1, -1.0, 1.0
                             )
                             m4k = m3k | (1 << j0)
-                            dst_k = np.array([u_map[int(x)] for x in m4k], dtype=np.int64)
-                            sg_tot = s12 * s3 * s4
-                            rv = float(np.real(np.sum(sg_tot[:, None] * np.conj(psi_mat[dst_k, :]) * psi_mat[vk, :])))
+                            dst_raw = [u_map.get(int(x), -1) for x in m4k]
+                            keep_d = np.array([d >= 0 for d in dst_raw], dtype=bool)
+                            if not np.any(keep_d):
+                                rv = 0.0
+                            else:
+                                dst_k = np.array([d for d in dst_raw if d >= 0], dtype=np.int64)
+                                sg_tot = (s12 * s3 * s4)[keep_d]
+                                vk_f = vk[keep_d]
+                                rv = float(np.real(np.sum(sg_tot[:, None] * np.conj(psi_mat[dst_k, :]) * psi_mat[vk_f, :])))
                 disc = float(g_up_mat[j0, i0] * g_up_mat[j1, i1] - g_up_mat[j0, i1] * g_up_mat[j1, i0])
                 ra.append(rv)
                 ca.append(rv - disc)
@@ -1963,8 +2020,21 @@ class FermionicLatticeModel:
                 "rung_triplet_p_wave": s_tp_nl,
             }
             is_nonint = abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12
+            max_conn_2d = max(
+                [0.0]
+                + [abs(x) for x in sw_conn]
+                + [abs(x) for x in bs_conn]
+                + [abs(x) for x in leg_conn]
+                + [abs(x) for x in tp_conn]
+            )
             if is_nonint:
-                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                if max_conn_2d <= 1e-6:
+                    dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                else:
+                    dom_ch = (
+                        "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                        "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                    )
             elif not is_doped_2d and self.U > 1e-9 and mean_rung_sz < -0.08 and double_occ < 0.22:
                 dom_ch = "mott_rung_singlet_insulator (half_filled)"
             elif not is_doped_2d and self.U > 1e-9 and double_occ < 0.22 and not has_coupled_rungs:
@@ -1988,6 +2058,15 @@ class FermionicLatticeModel:
                 elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
                     dom_ch = "degenerate_or_inconclusive"
 
+            zz_mat_2d = 0.25 * (uu_corr - ud_corr - ud_corr.T + dd_corr)
+            vac_set_2d = set(self.vacancy_sites)
+            nn_ss_2d = [
+                float(zz_mat_2d[bi, bj]) - eval_up_dn_prod(bi, bj, bj, bi)
+                for bi, bj in self.nn_bonds()
+                if bi not in vac_set_2d and bj not in vac_set_2d
+            ]
+            mean_nn_spin_dot_2d = float(np.mean(nn_ss_2d)) if nn_ss_2d else None
+
             return {
                 "n_up_expectation": float(self.n_up),
                 "n_down_expectation": float(self.n_down),
@@ -1998,6 +2077,7 @@ class FermionicLatticeModel:
                 "local_density": local_density_list,
                 "local_s2_profile": local_s2_list,
                 "mean_rung_sz_corr": mean_rung_sz,
+                "mean_nn_spin_dot": mean_nn_spin_dot_2d,
                 "pair_distances": sw_r,
                 "density_distances": sw_r,
                 "pair_swave_raw": sw_raw,
@@ -2072,8 +2152,20 @@ class FermionicLatticeModel:
             "bond_singlet_extended_s_d": s_bs_nl,
             "bond_triplet_p_wave": s_tp_nl,
         }
+        max_conn_1d = max(
+            [0.0]
+            + [abs(x) for x in sw_conn]
+            + [abs(x) for x in bs_conn]
+            + [abs(x) for x in tp_conn]
+        )
         if abs(self.U) <= 1e-12 and abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
-            dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            if max_conn_1d <= 1e-6:
+                dom_ch = "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+            else:
+                dom_ch = (
+                    "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                    "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                )
         else:
             sorted_c = sorted(channels.items(), key=lambda kv: kv[1], reverse=True)
             dom_ch = sorted_c[0][0]
@@ -2181,7 +2273,13 @@ class FermionicLatticeModel:
             if len(val) == 0:
                 return 0.0
             sm = masks[val]
-            d_idx = np.array([m_map[int((m ^ (1 << i)) | (1 << j))] for m in sm], dtype=np.int64)
+            d_raw = [m_map.get(int((m ^ (1 << i)) | (1 << j)), -1) for m in sm]
+            keep_g = np.array([d >= 0 for d in d_raw], dtype=bool)
+            if not np.any(keep_g):
+                return 0.0
+            val = val[keep_g]
+            sm = sm[keep_g]
+            d_idx = np.array([d for d in d_raw if d >= 0], dtype=np.int64)
             sgn = np.where((np.bitwise_count((sm & btw).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
             return float(np.real(np.sum(sgn * np.conj(psi_sec[d_idx]) * psi_sec[val])))
 
@@ -2216,7 +2314,9 @@ class FermionicLatticeModel:
                     # Create j0
                     s4 = -1.0 if (int(m3 & ((1 << j0) - 1)).bit_count() & 1) else 1.0
                     m4 = m3 | (1 << j0)
-                    idx_d = m_map[m4]
+                    idx_d = m_map.get(m4, -1)
+                    if idx_d < 0:
+                        continue
                     acc += float(np.real((s1 * s2 * s3 * s4) * np.conj(psi_sec[idx_d]) * psi_sec[idx_s]))
                 disc = g_1p(j0, i0) * g_1p(j1, i1) - g_1p(j0, i1) * g_1p(j1, i0)
                 ra.append(acc)
@@ -2225,6 +2325,7 @@ class FermionicLatticeModel:
             pw_conn.append(float(np.mean(ca)))
 
         s_pw_nl = float(sum(pw_conn[2:])) if len(pw_conn) > 2 else 0.0
+        max_conn_sl = max([0.0] + [abs(x) for x in pw_conn])
         return {
             "n_elec_expectation": float(self.n_elec),
             "particle_number_variance": 0.0,
@@ -2236,7 +2337,12 @@ class FermionicLatticeModel:
             "pair_triplet_pwave_conn_nonlocal_sum": s_pw_nl,
             "integrated_nonlocal_pair_conn": {"spinless_triplet_p_wave": s_pw_nl},
             "dominant_pairing_candidate": (
-                "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                (
+                    "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    if max_conn_sl <= 1e-6
+                    else "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                    "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                )
                 if (abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12)
                 else ("spinless_triplet_p_wave" if s_pw_nl > 1e-4 else "none_enhancing (Luttinger / CDW regime)")
             ),
@@ -2256,6 +2362,74 @@ class FermionicLatticeModel:
         n_free = len(free_sites)
         k_states = min(max(3, int(chi_max)), 8)
         bitstrings: List[np.ndarray] = []
+
+        # Detect disconnected hopping components (e.g. when a vacancy cuts a chain into pieces)
+        adj_c: Dict[int, List[int]] = {s: [] for s in free_sites}
+        for u_b, v_b in self.nn_bonds():
+            if u_b in adj_c and v_b in adj_c:
+                adj_c[u_b].append(v_b)
+                adj_c[v_b].append(u_b)
+        if abs(self.t_prime) > 1e-15:
+            for u_b, v_b in self.nnn_bonds():
+                if u_b in adj_c and v_b in adj_c:
+                    adj_c[u_b].append(v_b)
+                    adj_c[v_b].append(u_b)
+        comps: List[List[int]] = []
+        seen_c: set[int] = set()
+        for s0 in free_sites:
+            if s0 in seen_c:
+                continue
+            comp: List[int] = []
+            stack = [s0]
+            seen_c.add(s0)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nb in adj_c[cur]:
+                    if nb not in seen_c:
+                        seen_c.add(nb)
+                        stack.append(nb)
+            comps.append(sorted(comp))
+
+        if len(comps) >= 2:
+            def _enum_parts(sizes: List[int], total: int, cap: int = 32) -> List[Tuple[int, ...]]:
+                out_p: List[Tuple[int, ...]] = []
+                def _rec(idx: int, rem: int, cur: List[int]) -> None:
+                    if len(out_p) >= cap:
+                        return
+                    if idx == len(sizes) - 1:
+                        if 0 <= rem <= sizes[idx]:
+                            out_p.append(tuple(cur + [rem]))
+                        return
+                    hi = min(sizes[idx], rem)
+                    for k in range(hi + 1):
+                        _rec(idx + 1, rem - k, cur + [k])
+                _rec(0, total, [])
+                return out_p
+
+            c_sizes = [len(c) for c in comps]
+            if self.spinful:
+                u_parts = _enum_parts(c_sizes, self.n_up, cap=16)
+                d_parts = _enum_parts(c_sizes, self.n_down, cap=16)
+                for up_t in u_parts:
+                    for dn_t in d_parts:
+                        if len(bitstrings) >= max(k_states, min(int(chi_max), 24)):
+                            break
+                        b_p = np.zeros(P, dtype=np.uint8)
+                        for ci, comp in enumerate(comps):
+                            for s_u in comp[: up_t[ci]]:
+                                b_p[2 * s_u] = 1
+                            for s_d in comp[len(comp) - dn_t[ci] :]:
+                                b_p[2 * s_d + 1] = 1
+                        bitstrings.append(b_p)
+            else:
+                e_parts = _enum_parts(c_sizes, self.n_elec, cap=24)
+                for ep_t in e_parts:
+                    b_p = np.zeros(P, dtype=np.uint8)
+                    for ci, comp in enumerate(comps):
+                        for s_e in comp[: ep_t[ci]]:
+                            b_p[s_e] = 1
+                    bitstrings.append(b_p)
 
         def spread_positions(n_tot: int, count: int) -> List[int]:
             if count <= 0:

@@ -735,12 +735,150 @@ class SpinModelSpec:
             raise ValueError(
                 "vacancy_sites, impurity_site, and V_imp are not supported on bose_hubbard_1d."
             )
+        has_dm = any(abs(float(d)) > 1.0e-15 for d in self.Dm)
+        has_gamma = abs(float(self.Gamma)) > 1.0e-15
+        has_j3 = abs(float(self.J3)) > 1.0e-15
+        has_j = abs(float(self.J)) > 1.0e-15
+        if self.family == "kitaev_honeycomb":
+            if has_j:
+                import warnings
+
+                warnings.warn(
+                    "Heisenberg coupling J is not supported on 'kitaev_honeycomb' and is ignored by quantum Kitaev solvers; "
+                    "use family='kitaev_heisenberg' or 'jkgamma_j3'.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            if has_gamma:
+                raise ValueError(
+                    "Off-diagonal coupling Gamma is not supported on 'kitaev_honeycomb'; use family='jkgamma_j3'."
+                )
+            if has_j3:
+                raise ValueError(
+                    "Third-neighbor coupling J3 is not supported on 'kitaev_honeycomb'; use family='jkgamma_j3'."
+                )
+            if has_dm:
+                raise ValueError(
+                    "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_honeycomb'; "
+                    "use family='custom_spin_lattice'."
+                )
+        elif self.family == "kitaev_heisenberg":
+            if has_gamma:
+                raise ValueError(
+                    "Off-diagonal coupling Gamma is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
+                )
+            if has_j3:
+                raise ValueError(
+                    "Third-neighbor coupling J3 is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
+                )
+            if has_dm:
+                raise ValueError(
+                    "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_heisenberg'; "
+                    "use family='custom_spin_lattice'."
+                )
+        elif self.family in ("jkgamma_j3", "hyperhoneycomb_3d"):
+            if has_dm:
+                raise ValueError(
+                    f"Dzyaloshinskii-Moriya interaction Dm is not supported on {self.family!r}; "
+                    "use family='custom_spin_lattice'."
+                )
+        elif self.family in (
+            "triangular_2d",
+            "kagome_2d",
+            "shastry_sutherland_2d",
+            "heisenberg_xyz_chain",
+            "spin1_haldane_chain",
+        ):
+            if has_gamma:
+                raise ValueError(
+                    f"Off-diagonal coupling Gamma is not supported on {self.family!r}; "
+                    "use family='jkgamma_j3' or 'custom_spin_lattice'."
+                )
+            if has_j3:
+                raise ValueError(
+                    f"Third-neighbor coupling J3 is not supported on {self.family!r}; "
+                    "use family='custom_spin_lattice'."
+                )
+        elif (
+            self.is_fermionic
+            or self.is_impurity
+            or self.is_kondo_lattice
+            or self.is_periodic_anderson
+            or self.is_multilayer_hubbard
+            or self.is_custom_fermion_lattice
+            or self.is_bosonic
+        ):
+            if has_dm:
+                raise ValueError(f"Dzyaloshinskii-Moriya interaction Dm is not supported on {self.family!r}.")
+            if has_gamma:
+                raise ValueError(f"Off-diagonal coupling Gamma is not supported on {self.family!r}.")
+            if has_j3:
+                raise ValueError(f"Third-neighbor coupling J3 is not supported on {self.family!r}.")
 
     def _effective_explicit_keys(self) -> set[str]:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         if "explicit_keys" in meta:
             return set(str(k) for k in meta.get("explicit_keys", ()))
         return set(str(k) for k in getattr(self, "_init_explicit_keys", ()))
+
+    def _resolve_spinful_filling(
+        self,
+        n_orbitals: int,
+        *,
+        n_holes: int | None = None,
+    ) -> Tuple[int | None, int | None, int | None]:
+        eff_exp = self._effective_explicit_keys()
+        has_two_sz = self.two_sz is not None
+        has_sz_target = ("sz_target" in eff_exp) or (abs(float(self.sz_target)) > 1.0e-15)
+        req_two_sz: int | None = None
+        if has_two_sz and has_sz_target:
+            if abs(float(self.two_sz) - 2.0 * float(self.sz_target)) > 1.0e-9:
+                raise ValueError(
+                    f"Conflicting two_sz={self.two_sz} and sz_target={self.sz_target} (expected two_sz == 2 * sz_target)."
+                )
+            req_two_sz = int(self.two_sz)
+        elif has_two_sz:
+            req_two_sz = int(self.two_sz)
+        elif has_sz_target:
+            val_2sz = 2.0 * float(self.sz_target)
+            if abs(val_2sz - round(val_2sz)) > 1.0e-9:
+                raise ValueError(f"sz_target={self.sz_target} must be an integer or half-integer.")
+            req_two_sz = int(round(val_2sz))
+
+        if (self.n_up is None) != (self.n_down is None) and self.n_elec is None:
+            raise ValueError(
+                "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous; "
+                "specify both n_up and n_down, or specify n_elec."
+            )
+        if self.n_up is not None and self.n_down is not None:
+            nu, nd = int(self.n_up), int(self.n_down)
+            if self.n_elec is not None and (nu + nd != int(self.n_elec)):
+                raise ValueError(f"Inconsistent n_up={nu}, n_down={nd}, and n_elec={self.n_elec}.")
+            if req_two_sz is not None and (nu - nd != req_two_sz):
+                raise ValueError(
+                    f"Conflicting n_up={nu}, n_down={nd} (2*Sz={nu - nd}) with requested two_sz={req_two_sz}."
+                )
+            return nu, nd, self.n_elec
+        if req_two_sz is not None:
+            if self.n_elec is not None:
+                ne = int(self.n_elec)
+            elif n_holes is not None:
+                ne = int(n_orbitals) - int(n_holes)
+            else:
+                ne = int(n_orbitals)
+            if (ne + req_two_sz) % 2 != 0:
+                raise ValueError(
+                    f"Incompatible n_elec={ne} and two_sz={req_two_sz}: n_elec + two_sz must be even."
+                )
+            nu = (ne + req_two_sz) // 2
+            nd = (ne - req_two_sz) // 2
+            if nu < 0 or nd < 0 or nu > n_orbitals or nd > n_orbitals:
+                raise ValueError(
+                    f"Requested n_elec={ne}, two_sz={req_two_sz} gives invalid (n_up, n_down)=({nu}, {nd}) "
+                    f"for {n_orbitals} orbitals."
+                )
+            return nu, nd, ne
+        return self.n_up, self.n_down, self.n_elec
 
     @property
     def is_fermionic(self) -> bool:
@@ -817,7 +955,7 @@ class SpinModelSpec:
             vacancy_sites=self.vacancy_sites,
             pinning_field=self.pinning_field,
             pinning_sublattice=self.pinning_sublattice,
-            optimize_1d_ordering=bool(self.optimize_1d_ordering),
+            optimize_1d_ordering=bool(self.optimize_1d_ordering and not self.vacancy_sites),
             has_periodic_wrap_multiedges=bool(meta.get("has_periodic_wrap_multiedges", False)),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_spin_lattice"),
         )
@@ -853,9 +991,21 @@ class SpinModelSpec:
         spinful = bool(meta.get("spinful", True))
         if self.vacancy_sites:
             raise ValueError("vacancy_sites is not supported on custom_fermion_lattice; omit vacant orbitals from custom_hoppings.")
+        if abs(float(self.V)) > 1.0e-15 and not dens_in:
+            raise ValueError(
+                "Scalar V is not applied on custom_fermion_lattice; pass density-density bonds via custom_bonds instead."
+            )
+        if abs(float(self.V_prime)) > 1.0e-15 and not dens_in:
+            raise ValueError(
+                "Scalar V_prime is not applied on custom_fermion_lattice; pass density-density bonds via custom_bonds instead."
+            )
         u_arg = meta.get("U_onsite") if meta.get("U_onsite") is not None else float(self.U)
         eps_arg = meta.get("onsite_potentials") if meta.get("onsite_potentials") is not None else 0.0
         _, _, bz = self._validate_fermionic_field_and_g_overrides(spinful=spinful)
+        if spinful:
+            nu_fg, nd_fg, ne_fg = self._resolve_spinful_filling(n_orb)
+        else:
+            nu_fg, nd_fg, ne_fg = self.n_up, self.n_down, self.n_elec
         return FermionGraphModel(
             n_orb,
             hops_in,
@@ -866,17 +1016,30 @@ class SpinModelSpec:
             exchange_bonds=exch_in,
             pair_hopping_bonds=pair_in,
             hz=bz,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            n_up=nu_fg,
+            n_down=nd_fg,
+            n_elec=ne_fg,
             site_positions=self.site_positions,
             orbital_labels=meta.get("orbital_labels"),
-            optimize_1d_ordering=bool(self.optimize_1d_ordering),
+            optimize_1d_ordering=bool(self.optimize_1d_ordering and not self.vacancy_sites),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_fermion_lattice"),
         )
 
     def resolved_frustrated_2d_couplings(self) -> Tuple[float, float, float, float]:
         exp = self._effective_explicit_keys()
+        if self.Jx is not None or self.Jy is not None:
+            j_default = float(self.J) if (({"J", "J_dimer"} & exp) or abs(self.J) > 1.0e-15) else 1.0
+            jx = float(j_default if self.Jx is None else self.Jx)
+            jy = float(j_default if self.Jy is None else self.Jy)
+            if abs(jx - jy) > 1.0e-14:
+                raise ValueError(
+                    f"FrustratedSpin2DModel requires isotropic XY exchange (Jx == Jy), got Jx={jx}, Jy={jy}."
+                )
+            j_val = jx
+            jz_val = j_val if self.Jz is None else float(self.Jz)
+            jp = (0.5 if self.family == "shastry_sutherland_2d" else 0.0) if self.J_prime is None else float(self.J_prime)
+            jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
+            return j_val, jz_val, jp, jzp
         if self.family == "shastry_sutherland_2d":
             # Literature SrCu2(BO3)2 convention: J (J_dimer, default 1.0) = intradimer diagonal coupling,
             # J_prime (J_inter, default 0.5) = interdimer square-lattice coupling.
@@ -947,17 +1110,14 @@ class SpinModelSpec:
             raise ValueError("impurity_site / V_imp is not supported on multilayer_hubbard_2d.")
         _, _, bz = self._validate_fermionic_field_and_g_overrides(spinful=True)
         lx, ly, nl = self.resolved_multilayer_dims()
-        exp = set(self.metadata.get("explicit_keys", []))
         t_p = float(self.t_perp) if self.t_perp is not None else 1.0
-        bcy = self.bc_y
-        if "explicit_keys" in self.metadata and "bc_y" not in exp and "boundary" not in exp:
-            bcy = "open"
+        nu_ml, nd_ml, ne_ml = self._resolve_spinful_filling(lx * ly * nl)
         return MultilayerHubbardModel(
             lx=lx,
             ly=ly,
             n_layers=nl,
             bc_x=self.bc_x,
-            bc_y=bcy,
+            bc_y=self.bc_y,
             t=self.t,
             t_prime=self.t_prime,
             t_perp=t_p,
@@ -968,9 +1128,9 @@ class SpinModelSpec:
             delta_eps_inner=self.delta_eps_inner,
             layer_potentials=self.layer_potentials,
             hz=bz,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            n_up=nu_ml,
+            n_down=nd_ml,
+            n_elec=ne_ml,
             layer_fields=(self.metadata.get("layer_fields") if isinstance(self.metadata, Mapping) else None),
         )
 
@@ -1076,7 +1236,8 @@ class SpinModelSpec:
                 if getattr(base_m, "site_positions", None) is not None
                 else None
             )
-            return TJLatticeModel.from_custom_graph(
+            nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(len(act_sites), n_holes=nh_i)
+            compacted_tj = TJLatticeModel.from_custom_graph(
                 len(act_sites),
                 hops_act,
                 exch_act,
@@ -1089,13 +1250,17 @@ class SpinModelSpec:
                 mu=self.mu,
                 hz=bz_eff,
                 hx=bx_eff,
-                n_up=self.n_up,
-                n_down=self.n_down,
-                n_elec=self.n_elec,
+                n_up=nu_tj,
+                n_down=nd_tj,
+                n_elec=ne_tj,
                 n_holes=nh_i,
                 site_positions=pos_act,
                 label=str(self.cluster_preset or meta.get("custom_label") or "tj_vacancies"),
             )
+            compacted_tj.site_hz = np.asarray(base_m.site_hz, dtype=np.float64)[act_sites].copy()
+            compacted_tj._orig_site_indices = list(act_sites)  # type: ignore[attr-defined]
+            compacted_tj._orig_dims = (base_m.lx, base_m.ly, base_m.n_layers)  # type: ignore[attr-defined]
+            return compacted_tj
 
         custom_tj = bool(meta.get("custom_tj_mode", False)) or self.custom_hoppings is not None or self.custom_bonds is not None
         if custom_tj:
@@ -1201,8 +1366,6 @@ class SpinModelSpec:
                 else None
             )
         bcy = self.bc_y
-        if has_exp and "bc_y" not in exp and "boundary" not in exp:
-            bcy = "open"
         pots_lat = _with_impurity_potential(meta.get("onsite_potentials"), lx * ly * nl)
         if self.vacancy_sites:
             base_lat = TJLatticeModel(
@@ -1236,6 +1399,7 @@ class SpinModelSpec:
                 label=self.cluster_preset,
             )
             return _compact_tj_vacancies(base_lat)
+        nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(lx * ly * nl, n_holes=nh_i)
         return TJLatticeModel(
             lx=lx,
             ly=ly,
@@ -1261,9 +1425,9 @@ class SpinModelSpec:
             mu=self.mu,
             hz=bz_eff,
             hx=bx_eff,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            n_up=nu_tj,
+            n_down=nd_tj,
+            n_elec=ne_tj,
             n_holes=nh_i,
             site_positions=self.site_positions,
             label=self.cluster_preset,
@@ -1295,8 +1459,16 @@ class SpinModelSpec:
                 "n_up and n_down are not valid for kondo_lattice_1d; specify n_elec and two_sz / sz_target instead."
             )
         eff_exp = self._effective_explicit_keys()
-        two_sz_arg = self.two_sz if ("two_sz" in eff_exp or "sz_target" not in eff_exp) else None
-        sz_arg = float(self.sz_target) if ("sz_target" in eff_exp and two_sz_arg is None) else None
+        has_two_sz = self.two_sz is not None
+        has_sz_target = "sz_target" in eff_exp
+        if has_two_sz and has_sz_target:
+            if abs(float(self.two_sz) - 2.0 * float(self.sz_target)) > 1.0e-9:
+                raise ValueError(
+                    f"Conflicting two_sz={self.two_sz} and sz_target={self.sz_target} "
+                    "(expected two_sz == 2 * sz_target)."
+                )
+        two_sz_arg = self.two_sz if has_two_sz else None
+        sz_arg = float(self.sz_target) if (has_sz_target and two_sz_arg is None) else None
         return KondoLatticeChain(
             n_sites=self.resolved_n_sites(),
             bc=self.bc_x,
@@ -1316,8 +1488,10 @@ class SpinModelSpec:
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
             raise ValueError("impurity_site / V_imp is not supported on periodic_anderson_1d.")
         _, _, bz = self._validate_fermionic_field_and_g_overrides(spinful=True)
+        ns_pam = self.resolved_n_sites()
+        nu_pam, nd_pam, ne_pam = self._resolve_spinful_filling(2 * ns_pam)
         return PeriodicAndersonChain(
-            n_sites=self.resolved_n_sites(),
+            n_sites=ns_pam,
             bc=self.bc_x,
             t=self.t,
             t_f=self.t_f,
@@ -1325,9 +1499,9 @@ class SpinModelSpec:
             U=self.U,
             eps_f=self.eps_f,
             hz=bz,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            n_up=nu_pam,
+            n_down=nd_pam,
+            n_elec=ne_pam,
         )
 
     def to_impurity_model(self) -> SingleImpurityAndersonChain:
@@ -1336,8 +1510,10 @@ class SpinModelSpec:
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
             raise ValueError("impurity_site / V_imp is not supported on anderson_impurity_1d; use eps_f for the impurity level.")
         _, _, bz = self._validate_fermionic_field_and_g_overrides(spinful=True)
+        ns_imp = self.resolved_n_sites()
+        nu_imp, nd_imp, ne_imp = self._resolve_spinful_filling(ns_imp)
         im = SingleImpurityAndersonChain(
-            n_sites=self.resolved_n_sites(),
+            n_sites=ns_imp,
             bc=self.bc_x,
             t=self.t,
             V_hyb=self.V_hyb,
@@ -1346,11 +1522,11 @@ class SpinModelSpec:
             U_bath=self.U_bath,
             mu_bath=self.mu,
             hz_imp=self.hz_imp,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            hz=bz,
+            n_up=nu_imp,
+            n_down=nd_imp,
+            n_elec=ne_imp,
         )
-        im._uniform_hz = float(bz)  # type: ignore[attr-defined]
         return im
 
     @property
@@ -1415,6 +1591,11 @@ class SpinModelSpec:
             lx, ly, nl = self.resolved_multilayer_dims()
             return lx * ly * nl
         if self.family == "hubbard_2d":
+            if self.n_sites is not None and int(self.n_sites) != int(self.l1) * int(self.l2):
+                raise ValueError(
+                    f"hubbard_2d n_sites={self.n_sites} conflicts with l1*l2={self.l1}*{self.l2}={self.l1 * self.l2}; "
+                    "specify l1 and l2 explicitly."
+                )
             return int(self.l1) * int(self.l2)
         if self.n_sites is not None:
             return int(self.n_sites)
@@ -1436,10 +1617,15 @@ class SpinModelSpec:
 
     def to_fermionic_model(self) -> FermionicLatticeModel:
         _, _, bz = self._validate_fermionic_field_and_g_overrides()
+        ns_f = self.resolved_n_sites()
+        if self.family != "tv_chain_1d":
+            nu_f, nd_f, ne_f = self._resolve_spinful_filling(ns_f)
+        else:
+            nu_f, nd_f, ne_f = self.n_up, self.n_down, self.n_elec
         if self.family == "hubbard_2d":
             return FermionicLatticeModel(
                 family="hubbard_2d",
-                n_sites=self.resolved_n_sites(),
+                n_sites=ns_f,
                 l1=self.l1,
                 l2=self.l2,
                 bc_x=self.bc_x,
@@ -1451,16 +1637,16 @@ class SpinModelSpec:
                 V=self.V,
                 V_prime=self.V_prime,
                 hz=bz,
-                n_up=self.n_up,
-                n_down=self.n_down,
-                n_elec=self.n_elec,
+                n_up=nu_f,
+                n_down=nd_f,
+                n_elec=ne_f,
                 impurity_site=self.impurity_site,
                 V_imp=self.V_imp,
                 vacancy_sites=self.vacancy_sites,
             )
         return FermionicLatticeModel(
             family=self.family,
-            n_sites=self.resolved_n_sites(),
+            n_sites=ns_f,
             bc=self.bc_x,
             t=self.t,
             t_prime=self.t_prime,
@@ -1468,9 +1654,9 @@ class SpinModelSpec:
             V=self.V,
             V_prime=self.V_prime,
             hz=bz,
-            n_up=self.n_up,
-            n_down=self.n_down,
-            n_elec=self.n_elec,
+            n_up=nu_f,
+            n_down=nd_f,
+            n_elec=ne_f,
             impurity_site=self.impurity_site,
             V_imp=self.V_imp,
             vacancy_sites=self.vacancy_sites,
@@ -1585,6 +1771,8 @@ class SpinModelSpec:
                     f" {-tm.t_perp:+.4f} sum_{{l,r,s}} (tilde{{c}}_{{r,l,s}}^dag tilde{{c}}_{{r,l+1,s}} + h.c.)"
                     f" {tm.J_perp:+.4f} sum_{{l,r}} (S_{{r,l}}.S_{{r,l+1}} - {0.25 * tm.alpha_nn:.4f} n_{{r,l}} n_{{r,l+1}})"
                 )
+            if any(abs(float(d)) > 1e-15 for d in self.Dm):
+                s += f" + ({self.Dm[0]:+.4f},{self.Dm[1]:+.4f},{self.Dm[2]:+.4f}) . sum_<ij> (S_i x S_j)"
             if tm.include_three_site and tm.U_eff is not None:
                 s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}, wedges={len(tm.three_site_triples)})"
             if abs(tm.hz) > 1e-15:
@@ -1643,6 +1831,8 @@ class SpinModelSpec:
             )
             if abs(im.hz_imp) > 1e-15:
                 s += f" {-im.hz_imp:+.4f} S_0^z"
+            if abs(im.hz) > 1e-15:
+                s += f" {-im.hz:+.4f} sum_i S_i^z"
             if abs(im.U_bath) > 1e-15:
                 s += f" {im.U_bath:+.4f} sum_{{i>=1}} n_{{i,up}} n_{{i,dn}}"
             if abs(im.mu_bath) > 1e-15:
@@ -2119,14 +2309,10 @@ class SpinModelSpec:
             "D_aniso": self.D_aniso,
             "sz_target": self.sz_target,
             "n_max": self.n_max,
-            "n_bosons": self.to_boson_model().n_bosons if self.is_bosonic else self.n_bosons,
+            "n_bosons": self.n_bosons,
             "mu": self.mu,
             "V_hyb": self.V_hyb,
-            "eps_f": (
-                self.to_impurity_model().eps_f
-                if self.is_impurity
-                else (self.to_periodic_anderson_model().eps_f if self.is_periodic_anderson else self.eps_f)
-            ),
+            "eps_f": self.eps_f,
             "U_bath": self.U_bath,
             "hz_imp": self.hz_imp,
             "vacancy_sites": list(self.vacancy_sites),
@@ -2136,7 +2322,7 @@ class SpinModelSpec:
             "J_H": self.J_H,
             "U_c": self.U_c,
             "t_f": self.t_f,
-            "two_sz": self.to_kondo_lattice_model().two_sz if self.is_kondo_lattice else self.two_sz,
+            "two_sz": self.two_sz,
             "spectral_eta": self.spectral_eta,
             "n_layers": (
                 self.resolved_multilayer_dims()[2]
@@ -2148,13 +2334,7 @@ class SpinModelSpec:
             "V_intra": self.V_intra,
             "delta_eps_inner": self.delta_eps_inner,
             "layer_potentials": (
-                list(self.to_multilayer_hubbard_model().layer_potentials)
-                if self.is_multilayer_hubbard
-                else (
-                    list(self.to_tj_model().layer_potentials)
-                    if self.is_tj_lattice
-                    else (list(self.layer_potentials) if self.layer_potentials is not None else None)
-                )
+                list(self.layer_potentials) if self.layer_potentials is not None else None
             ),
             "J_prime": self.J_prime,
             "Jz_prime": self.Jz_prime,
@@ -2179,11 +2359,9 @@ class SpinModelSpec:
         meta_out = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
         if "explicit_keys" not in meta_out:
             init_exp = set(str(k) for k in getattr(self, "_init_explicit_keys", ()))
-            keep_exp = set(init_exp) | {"family", "l1", "l2", "bc_x", "bc_y"}
+            keep_exp = set(init_exp) | {"family"}
             if self.family == "hyperhoneycomb_3d":
                 keep_exp.add("l3")
-            if self.is_bosonic and "U" not in init_exp:
-                keep_exp.add("U")
             meta_out["explicit_keys"] = sorted(keep_exp)
         return meta_out
 
@@ -2227,11 +2405,17 @@ class SpinModelSpec:
                 unknown.append(str(k))
         if unknown:
             raise ValueError(f"Unknown key(s) in the model specification: {sorted(unknown)}.")
-        if ("hx" in data or "hz" in data) and kw.get("B_cubic") is None:
-            bx_v = float(data.get("hx") or 0.0)
-            bz_v = float(data.get("hz") or 0.0)
-            if abs(bx_v) > 0.0 or abs(bz_v) > 0.0:
-                kw["B_cubic"] = (bx_v, 0.0, bz_v)
+        if "hx" in data or "hz" in data:
+            hx_v = data.get("hx")
+            hz_v = data.get("hz")
+            if hx_v is not None or hz_v is not None:
+                cur_b = list(kw["B_cubic"]) if kw.get("B_cubic") is not None else [0.0, 0.0, 0.0]
+                if hx_v is not None:
+                    cur_b[0] = float(hx_v)
+                if hz_v is not None:
+                    cur_b[2] = float(hz_v)
+                if kw.get("B_cubic") is not None or any(abs(c) > 0.0 for c in cur_b):
+                    kw["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
         if "boundary" in data and data["boundary"] is not None:
             b = str(data["boundary"]).strip().lower()
             if b in ("torus", "periodic", "ring", "pbc"):
@@ -2248,6 +2432,19 @@ class SpinModelSpec:
         meta = dict(kw.get("metadata") or {})
         if "explicit_keys" not in meta:
             meta["explicit_keys"] = sorted(str(k) for k, v in data.items() if v is not None)
+        else:
+            exp_m = set(str(k) for k in meta.get("explicit_keys", ()))
+            if "two_sz" in data and data["two_sz"] is not None:
+                exp_m.add("two_sz")
+            if "sz_target" in data and data["sz_target"] is not None and abs(float(data["sz_target"])) > 1.0e-15:
+                exp_m.add("sz_target")
+            if "hx" in data and data["hx"] is not None:
+                exp_m.add("hx")
+            if "hz" in data and data["hz"] is not None:
+                exp_m.add("hz")
+            if "boundary" in data and data["boundary"] is not None:
+                exp_m.add("boundary")
+            meta["explicit_keys"] = sorted(exp_m)
         kw["metadata"] = meta
         return cls(**kw)
 
@@ -2260,6 +2457,33 @@ class SpinModelSpec:
         p = param_name.strip()
         meta = dict(d.get("metadata") or {})
         exp_set = set(str(k) for k in meta.get("explicit_keys", ()))
+        if self.is_custom_spin_lattice and p in ("J", "Jx", "Jy", "Jz", "J_prime", "Jz_prime"):
+            raise ValueError(
+                f"Cannot scan or override scalar parameter {p!r} on custom_spin_lattice with custom_bonds; "
+                "scale or rebuild custom_bonds directly."
+            )
+        if self.is_custom_fermion_lattice and p in ("t", "t_perp", "t_prime", "V", "V_prime"):
+            raise ValueError(
+                f"Cannot scan or override scalar parameter {p!r} on custom_fermion_lattice with custom_hoppings; "
+                "scale or rebuild custom_hoppings / custom_bonds directly."
+            )
+        if self.is_tj_lattice and (self.custom_hoppings is not None or self.custom_bonds is not None) and p in (
+            "J", "t", "t_perp", "t_prime", "J_perp", "J_prime",
+        ):
+            raise ValueError(
+                f"Cannot scan or override scalar parameter {p!r} on a custom-bond tj_lattice; "
+                "scale or rebuild custom_hoppings / custom_bonds directly."
+            )
+        if p == "K" and any(c is not None for c in (self.Kx, self.Ky, self.Kz)):
+            raise ValueError(
+                "Cannot scan or override scalar 'K' when anisotropic components Kx/Ky/Kz are set; "
+                "scan Kx, Ky, or Kz, or clear them first."
+            )
+        if p == "J" and self.family == "heisenberg_xyz_chain" and any(c is not None for c in (self.Jx, self.Jy, self.Jz)):
+            raise ValueError(
+                "Cannot scan or override scalar 'J' when anisotropic components Jx/Jy/Jz are set; "
+                "scan Jx, Jy, or Jz, or clear them first."
+            )
         if p in (
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
             "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c", "mu_b",
@@ -2271,8 +2495,6 @@ class SpinModelSpec:
             "J_prime", "Jz_prime", "pinning_field",
             "alpha_nn", "three_site_scale", "U_parent",
         ):
-            if p == "delta_eps_inner":
-                d["layer_potentials"] = None
             if p == "U" and (self.is_impurity or self.is_periodic_anderson) and "eps_f" not in exp_set:
                 d["eps_f"] = None
             if p == "U" and self.is_custom_fermion_lattice:
@@ -2295,6 +2517,9 @@ class SpinModelSpec:
                 meta.pop("allow_zero_J", None)
             if p in ("t_perp", "J_perp", "V_perp"):
                 meta[f"explicit_{p}"] = True
+            if p == "delta_eps_inner" and self.is_tj_lattice:
+                d["layer_potentials"] = None
+                exp_set.discard("layer_potentials")
             d[p] = float(value)
             exp_set.add(p)
         elif p == "include_three_site":
@@ -2327,6 +2552,9 @@ class SpinModelSpec:
             if self.is_kondo_lattice and (p == "sz_target" or (p == "n_elec" and "two_sz" not in exp_set)):
                 d["two_sz"] = None
                 exp_set.discard("two_sz")
+            if p == "two_sz":
+                d["sz_target"] = 0
+                exp_set.discard("sz_target")
             exp_set.add(p)
         elif p in ("Bx", "By", "Bz", "hx", "hz"):
             p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
@@ -2403,6 +2631,32 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         if "sz_target" in changed and "two_sz" not in changed:
             kwargs["two_sz"] = None
             explicit.discard("two_sz")
+        if "two_sz" in changed and "sz_target" not in changed:
+            kwargs["sz_target"] = 0
+            explicit.discard("sz_target")
+        if "D_aniso" in changed and "D" not in changed:
+            kwargs["D"] = None
+        if "beta_bq" in changed and "beta" not in changed:
+            kwargs["beta"] = None
+        if ("bc_x" in changed or "bc_y" in changed) and "boundary" not in changed:
+            kwargs["boundary"] = None
+        if ("hx" in changed or "hz" in changed) and "B_cubic" not in changed:
+            cur_b = list(kwargs["B_cubic"]) if kwargs.get("B_cubic") is not None else [0.0, 0.0, 0.0]
+            if "hx" in changed and kwargs.get("hx") is not None:
+                cur_b[0] = float(kwargs["hx"])
+            if "hz" in changed and kwargs.get("hz") is not None:
+                cur_b[2] = float(kwargs["hz"])
+            kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
+        if "J" in changed and "J_dimer" not in changed:
+            kwargs["J_dimer"] = None
+        if "Jz" in changed and "Jz_dimer" not in changed:
+            kwargs["Jz_dimer"] = None
+        if "J_prime" in changed and "J_inter" not in changed:
+            kwargs["J_inter"] = None
+        if "Jz_prime" in changed and "Jz_inter" not in changed:
+            kwargs["Jz_inter"] = None
+        if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
+            kwargs["n_bosons"] = None
     else:
         changed = set()
         explicit = set(kwargs.keys())
@@ -2855,26 +3109,6 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
     if fam == "anderson_impurity_1d":
         im = spec.to_impurity_model()
         _, h_tab = im.build_pauli_hamiltonian(penalty_weight=0.0)
-        u_hz = float(getattr(im, "_uniform_hz", 0.0))
-        if abs(u_hz) > 1.0e-15:
-            extra_terms: List[Tuple[float, List[Tuple[int, str]]]] = []
-            for r_i in range(h_tab.num_terms):
-                sw = float(h_tab.weights[r_i]) * (-1.0 if int(h_tab.signs[r_i]) else 1.0)
-                ops_r: List[Tuple[int, str]] = []
-                for q_i in range(h_tab.num_qubits):
-                    xb = int(h_tab.x_bits[r_i, q_i])
-                    zb = int(h_tab.z_bits[r_i, q_i])
-                    if xb and zb:
-                        ops_r.append((q_i, "y"))
-                    elif xb:
-                        ops_r.append((q_i, "x"))
-                    elif zb:
-                        ops_r.append((q_i, "z"))
-                extra_terms.append((sw, ops_r))
-            for s_i in range(im.n_sites):
-                extra_terms.append((0.25 * u_hz, [(2 * s_i, "z")]))
-                extra_terms.append((-0.25 * u_hz, [(2 * s_i + 1, "z")]))
-            h_tab = deduplicate_pauli_terms(im.P, extra_terms)
         empty_p = PauliSumTable.from_terms(im.P, [])
         return h_tab, empty_p, im
 
@@ -3086,7 +3320,7 @@ def _exact_pauli_thermal_grid_ed(
     h_mat = 0.5 * (h_mat + h_mat.conj().T)
     evals = np.linalg.eigvalsh(h_mat)
     e_min = float(evals[0])
-    e_scale = max(1.0, abs(e_min), abs(float(evals[-1])))
+    e_scale = max(1.0e-12, abs(e_min), abs(float(evals[-1])))
     deg0 = int(np.sum(evals <= e_min + 1.0e-11 * e_scale))
 
     t_list: List[float] = []
@@ -3211,8 +3445,24 @@ def _solve_tj_with_dm_exact_ed(
             monomials.append((-float(t_uv), [(2 * u + sp, True), (2 * v + sp, False)]))
             monomials.append((-float(t_uv), [(2 * v + sp, True), (2 * u + sp, False)]))
 
-    lx_v = int(getattr(native, "lx", n))
-    ly_v = int(getattr(native, "ly", 1))
+    orig_dims = getattr(native, "_orig_dims", None)
+    orig_sites = getattr(native, "_orig_site_indices", None)
+    if orig_dims is not None:
+        lx_v, ly_v, nl_v = int(orig_dims[0]), int(orig_dims[1]), int(orig_dims[2])
+    else:
+        lx_v = int(getattr(native, "lx", n))
+        ly_v = int(getattr(native, "ly", 1))
+        nl_v = int(getattr(native, "n_layers", 1))
+    is_custom_graph_dm = bool(getattr(native, "custom_mode", False)) and orig_sites is None
+    custom_dir_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
+    if is_custom_graph_dm:
+        for b_list in (getattr(native, "_custom_exch_in", None), getattr(native, "_custom_hop_in", None)):
+            if b_list:
+                for bu, bv, *_ in b_list:
+                    bu_i, bv_i = int(bu), int(bv)
+                    key_b = (min(bu_i, bv_i), max(bu_i, bv_i))
+                    if key_b not in custom_dir_map:
+                        custom_dir_map[key_b] = (bu_i, bv_i)
     alpha_nn = float(native.alpha_nn)
     for u, v, j_uv in native.exchange_bonds:
         if abs(j_uv) > 1.0e-15:
@@ -3226,9 +3476,19 @@ def _solve_tj_with_dm_exact_ed(
                     for sv in (0, 1):
                         monomials.append((c_nn, [(2 * u + su, True), (2 * u + su, False), (2 * v + sv, True), (2 * v + sv, False)]))
         i_dm, j_dm = (u, v) if u < v else (v, u)
-        if not bool(getattr(native, "is_custom_graph", False)):
-            ux, uy, ul = i_dm % lx_v, (i_dm // lx_v) % ly_v, i_dm // (lx_v * ly_v)
-            vx, vy, vl = j_dm % lx_v, (j_dm // lx_v) % ly_v, j_dm // (lx_v * ly_v)
+        if is_custom_graph_dm:
+            key_dm = (i_dm, j_dm)
+            if key_dm in custom_dir_map:
+                i_dm, j_dm = custom_dir_map[key_dm]
+        else:
+            oi = int(orig_sites[i_dm]) if orig_sites is not None else i_dm
+            oj = int(orig_sites[j_dm]) if orig_sites is not None else j_dm
+            ul = oi % nl_v
+            uy = (oi // nl_v) % ly_v
+            ux = oi // (ly_v * nl_v)
+            vl = oj % nl_v
+            vy = (oj // nl_v) % ly_v
+            vx = oj // (ly_v * nl_v)
             if ul == vl and uy == vy and lx_v > 2 and ux == 0 and vx == lx_v - 1:
                 i_dm, j_dm = j_dm, i_dm
             elif ul == vl and ux == vx and ly_v > 2 and uy == 0 and vy == ly_v - 1:
@@ -3617,8 +3877,13 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         kramers_tj = bool(tr_ok_tj and (tm.n_elec & 1) == 1)
         sec_dim_tj = tm.sector_dimension
         max_ed_tj = MAX_TJ_SECTOR_ED_DIM_CPP if (HAS_CPP and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
-        ed_ok_tj = bool(tm.u1_conserved and sec_dim_tj <= max_ed_tj)
-        mps_ok_tj = bool(n_s <= 64)
+        has_dm_tj = any(abs(float(d)) > 1.0e-15 for d in spec.Dm)
+        dm_full_dim_tj = math.comb(n_s, tm.n_elec) * (1 << tm.n_elec) if has_dm_tj else 0
+        ed_ok_tj = bool(
+            (tm.u1_conserved and sec_dim_tj <= max_ed_tj and not has_dm_tj)
+            or (has_dm_tj and dm_full_dim_tj <= 4096)
+        )
+        mps_ok_tj = bool(n_s <= 64 and not has_dm_tj)
 
         g_warns_tj: List[str] = [
             "Gutzwiller projection onto d = 3 ({|0>, |up>, |dn>}, n_i <= 1) eliminates upper-Hubbard-band double occupancy "
@@ -3675,7 +3940,11 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                     f"3-site wedges = {len(tm.three_site_triples)}) with White subspace mixing, exact <H^2> - <H>^2 variance, and "
                     f"4-point Wick-subtracted d_{{x^2-y^2}} / s_+- pairing applies at T = 0 (N = {n_s})."
                     if mps_ok_tj
-                    else f"Refused: d = 3 t-J DMRG/MPS is restricted to N <= 64 sites (got N = {n_s})."
+                    else (
+                        "Refused: Dzyaloshinskii-Moriya interaction Dm is not supported by real-valued t-J DMRG/MPS; use 'ed'."
+                        if has_dm_tj
+                        else f"Refused: d = 3 t-J DMRG/MPS is restricted to N <= 64 sites (got N = {n_s})."
+                    )
                 ),
             },
             "aklt_exact": {
@@ -4754,6 +5023,11 @@ def _run_experiment_impl(
     seed: int = 42,
     allow_refusal_dict: bool = False,
 ) -> Dict[str, Any]:
+    if spec.family == "kitaev_honeycomb" and abs(float(spec.J)) > 1.0e-15:
+        raise ValueError(
+            "Heisenberg coupling J is not supported on 'kitaev_honeycomb'; "
+            "use family='kitaev_heisenberg' or 'jkgamma_j3'."
+        )
     if not math.isfinite(float(temperature)) or float(temperature) < 0.0:
         raise ValueError(f"temperature must be finite and >= 0 (got {temperature!r}).")
     temps_arr: np.ndarray | None = None
@@ -4947,22 +5221,42 @@ def _run_experiment_impl(
         t0 = time.perf_counter()
         if temps_arr is None and t_eff > 0.0:
             temps_arr = np.array([t_eff], dtype=np.float64)
-        single_temp_requested = bool(temps_arr is not None and temps_arr.size == 1)
+        kx, ky, kz = spec.resolved_kitaev_couplings()
+        k_scale = max(abs(kx), abs(ky), abs(kz), 1.0e-12)
+        t_anchor_hi = 8.0 * k_scale
+        req_indices: List[int] | None = None
         if temps_arr is not None:
             if np.any(temps_arr <= 0.0):
                 raise ValueError("majorana_qmc requires strictly positive temperatures (T > 0).")
-            if single_temp_requested:
-                t0_req = float(temps_arr[0])
-                t_grid = np.array([t0_req, 2.0 * t0_req], dtype=np.float64)
+            req_list = [float(tv) for tv in temps_arr]
+            t_min_req = min(req_list)
+            t_max_req = max(req_list)
+            need_high_t_tail = (t_max_req < 0.95 * t_anchor_hi) or (len(req_list) < 2)
+            if need_high_t_tail:
+                # Build an internal high-T grid up to ~8 * max(|K|) so entropy integration from
+                # T_max downward is accurate and parallel tempering replicas overlap smoothly.
+                t_top = max(t_anchor_hi, 1.5 * t_max_req)
+                n_bridge = max(16, int(math.ceil(math.log(t_top / max(t_min_req, 1.0e-12)) / math.log(1.25))) + 1)
+                n_bridge = min(n_bridge, 36)
+                bridge = list(np.geomspace(t_min_req, t_top, n_bridge))
+                merged = list(req_list)
+                for tb in bridge:
+                    if not any(abs(tb - tr) <= 1.0e-9 * max(1.0, abs(tr)) for tr in merged):
+                        merged.append(float(tb))
+                merged.sort()
+                t_grid = np.asarray(merged, dtype=np.float64)
+                req_indices = [
+                    int(np.argmin(np.abs(t_grid - tr)))
+                    for tr in req_list
+                ]
             else:
                 t_grid = temps_arr
         else:
             t_grid = np.geomspace(
-                max(0.015, t_eff * 0.25 if t_eff > 0 else 0.02),
-                max(1.5, t_eff * 4.0 if t_eff > 0 else 2.0),
-                12,
+                max(0.015 * k_scale, t_eff * 0.25 if t_eff > 0 else 0.02 * k_scale),
+                max(t_anchor_hi, t_eff * 4.0 if t_eff > 0 else t_anchor_hi),
+                16,
             )
-        kx, ky, kz = spec.resolved_kitaev_couplings()
         n_th = max(20, int(n_sweeps) // 3)
         n_ms = max(40, int(n_sweeps))
         if spec.family == "hyperhoneycomb_3d":
@@ -4980,13 +5274,15 @@ def _run_experiment_impl(
             else:
                 kh = KitaevHoneycombModel(spec.l1, spec.l2, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa)
                 qres = kh.thermodynamics_majorana_qmc(t_grid, n_therm=n_th, n_sweeps=n_ms, rng=np.random.default_rng(seed))
-        if single_temp_requested:
+        if req_indices is not None:
+            n_full = int(len(t_grid))
+            idx_arr = np.asarray(req_indices, dtype=np.int64)
             qres_sliced: Dict[str, Any] = {}
             for k_q, v_q in dict(qres).items():
                 if k_q == "swap_acceptance_rate":
-                    qres_sliced[k_q] = []
-                elif isinstance(v_q, (list, tuple, np.ndarray)) and np.ndim(v_q) == 1 and len(v_q) == 2:
-                    qres_sliced[k_q] = np.asarray(v_q)[:1]
+                    qres_sliced[k_q] = [] if len(req_indices) <= 1 else list(np.asarray(v_q).ravel())
+                elif isinstance(v_q, (list, tuple, np.ndarray)) and np.ndim(v_q) == 1 and len(v_q) == n_full:
+                    qres_sliced[k_q] = np.asarray(v_q)[idx_arr]
                 else:
                     qres_sliced[k_q] = v_q
             qres = qres_sliced
@@ -5161,15 +5457,6 @@ def _run_experiment_impl(
                 else "python_anderson_impurity_lanczos"
             )
             obs = _clean_json_scalars(raw_imp)
-            u_hz = float(getattr(native, "_uniform_hz", 0.0))
-            if abs(u_hz) > 1.0e-15 and obs.get("energy") is not None:
-                z_shift = -0.5 * u_hz * float(native.n_up - native.n_down)
-                obs["energy"] = float(obs["energy"]) + z_shift
-                obs["energy_per_spin"] = float(obs["energy"]) / float(p)
-                if obs.get("energy_per_site") is not None:
-                    obs["energy_per_site"] = float(obs["energy"]) / float(native.n_sites)
-                if obs.get("first_excited_energy") is not None:
-                    obs["first_excited_energy"] = float(obs["first_excited_energy"]) + z_shift
             if obs.get("spectral_weight_sum") is not None:
                 cross_checks["spectral_zeroth_moment_sum"] = obs["spectral_weight_sum"]
                 cross_checks["spectral_first_moment_error"] = obs.get("spectral_first_moment_error")
@@ -5210,6 +5497,22 @@ def _run_experiment_impl(
                 obs = _clean_json_scalars(
                     eng_f.exact_sector_ed(compute_gap=compute_gap, compute_magic=compute_magic, seed=seed)
                 )
+                if (
+                    abs(native.U) <= 1e-12
+                    and abs(native.V) <= 1e-12
+                    and abs(native.V_prime) <= 1e-12
+                    and isinstance(obs.get("dominant_pairing_candidate"), str)
+                ):
+                    max_c_f = 0.0
+                    for ck in ("pair_swave_conn", "pair_bond_singlet_conn", "pair_triplet_pwave_conn", "pair_rung_singlet_conn", "pair_leg_singlet_conn"):
+                        arr_c = obs.get(ck)
+                        if arr_c is not None and len(arr_c) > 0:
+                            max_c_f = max(max_c_f, float(np.max(np.abs(np.asarray(arr_c, dtype=np.float64)))))
+                    if max_c_f > 1e-6:
+                        obs["dominant_pairing_candidate"] = (
+                            "none_free_fermion_degenerate (non-interacting open-shell ground state; "
+                            "connected pair correlations are non-zero in an individual degenerate eigenstate)"
+                        )
                 if native.family == "hubbard_1d" and "block_s2_profile" not in obs and native.sector_dimension <= 80_000:
                     py_f = _clean_json_scalars(native.exact_sector_ed(compute_gap=False, compute_magic=False, seed=seed))
                     for k_s2 in (
@@ -5262,6 +5565,20 @@ def _run_experiment_impl(
                 raw = native.exact_lanczos_ed(compute_gap=compute_gap, compute_magic=(compute_magic and p <= 11), seed=seed)
                 raw["elapsed_s"] = time.perf_counter() - t0
                 obs = _clean_json_scalars(raw)
+            if obs.get("converged") is None and obs.get("energy_variance") is not None and obs.get("energy") is not None:
+                e0_k = float(obs["energy"])
+                var_k = float(obs["energy_variance"])
+                if math.isfinite(var_k):
+                    res_k = math.sqrt(max(0.0, var_k))
+                    gap_k = obs.get("gap")
+                    e_sc_k = max(1.0e-12, abs(e0_k))
+                    gap_ok_k = (
+                        gap_k is None
+                        or not math.isfinite(float(gap_k))
+                        or float(gap_k) <= 1.0e-12
+                        or res_k <= 0.1 * float(gap_k)
+                    )
+                    obs["converged"] = bool(var_k <= 1.0e-8 * e_sc_k * e_sc_k and gap_ok_k)
             if analysis["solver_eligibility"]["free_majorana"]["eligible"] and obs.get("energy_per_spin") is not None:
                 e_maj = native.zero_field_majorana_ground_energy()
                 cross_checks["free_majorana_energy_per_spin"] = round(e_maj / p, 12)
@@ -5357,7 +5674,7 @@ def _run_experiment_impl(
                         all_levels.append(e0_s)
                         if sym_sz and s2 > 0:
                             all_levels.append(e0_s)
-                        if compute_gap and xxz_s.sector_dim >= 2 and r_s.get("first_excited_energy") is not None:
+                        if compute_gap and r_s.get("first_excited_energy") is not None:
                             e1_s = float(r_s["first_excited_energy"])
                             if math.isfinite(e1_s):
                                 all_levels.append(e1_s)
@@ -5596,6 +5913,12 @@ def _run_experiment_impl(
                         compute_variance=True,
                     )
                 )
+                if abs(float(native.hz)) > 1.0e-15 and obs.get("energy") is not None:
+                    z_shift = -0.5 * float(native.hz) * float(native.n_up - native.n_down)
+                    obs["energy"] = float(obs["energy"]) + z_shift
+                    obs["energy_per_spin"] = float(obs["energy"]) / float(p)
+                    if obs.get("energy_per_site") is not None:
+                        obs["energy_per_site"] = float(obs["energy"]) / float(native.n_sites)
             else:
                 imp_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
                 backend_used = (
@@ -5614,13 +5937,6 @@ def _run_experiment_impl(
                         seed=seed,
                     )
                 )
-            u_hz = float(getattr(native, "_uniform_hz", 0.0))
-            if abs(u_hz) > 1.0e-15 and obs.get("energy") is not None:
-                z_shift = -0.5 * u_hz * float(native.n_up - native.n_down)
-                obs["energy"] = float(obs["energy"]) + z_shift
-                obs["energy_per_spin"] = float(obs["energy"]) / float(p)
-                if obs.get("energy_per_site") is not None:
-                    obs["energy_per_site"] = float(obs["energy"]) / float(native.n_sites)
         elif spec.is_custom_fermion_lattice:
             fg_m = "mps" if chosen == "mps" else ("camps_u1" if chosen == "camps_u1" else "camps")
             raw_fg_c = native.run_camps(
@@ -5752,7 +6068,7 @@ def _run_experiment_impl(
                         e0_o = float(other["energy"])
                         e1_r = float(raw["first_excited_energy"])
                         e1_o = float(other["first_excited_energy"])
-                        e_sc = max(1.0, abs(e0_r))
+                        e_sc = max(1.0e-12, abs(e0_r))
                         if abs(e0_o - e0_r) <= 1e-4 * e_sc and e1_o < e1_r:
                             raw["first_excited_energy"] = e1_o
                             raw["gap"] = (e1_o - e0_r) if (e1_o - e0_r) < -1e-7 * e_sc else max(0.0, e1_o - e0_r)
@@ -5766,10 +6082,19 @@ def _run_experiment_impl(
                             raw["first_excited_energy"] = e0_o
                             raw["gap"] = max(0.0, e0_o - e0_r)
                 if compute_gap and raw.get("gap") is not None:
-                    raw["gap_is_upper_bound"] = True
                     e0_v = float(raw["energy"])
+                    e_sc_v = max(1.0e-12, abs(e0_v))
+                    gap_v = float(raw["gap"])
+                    var_v_raw = raw.get("energy_variance")
+                    raw["gap_is_upper_bound"] = bool(
+                        var_v_raw is not None
+                        and math.isfinite(float(var_v_raw))
+                        and math.isfinite(gap_v)
+                        and gap_v >= 0.0
+                        and float(var_v_raw) <= 1.0e-4 * max(gap_v * gap_v, 1.0e-12 * e_sc_v * e_sc_v)
+                    )
                     e1_v = raw.get("first_excited_energy")
-                    if e1_v is not None and math.isfinite(float(e1_v)) and float(e1_v) < e0_v - 1e-7 * max(1.0, abs(e0_v)):
+                    if e1_v is not None and math.isfinite(float(e1_v)) and float(e1_v) < e0_v - 1e-7 * e_sc_v:
                         raw["gap"] = float(e1_v) - e0_v
                         raw["ground_state_missed"] = True
                 raw["elapsed_s"] = time.perf_counter() - t0
@@ -5800,7 +6125,7 @@ def _run_experiment_impl(
                     raw["dual_frame_selected"] = "C_flux" if raw is r_flx else "I"
                 if compute_gap:
                     e0_r = float(raw["energy"])
-                    e_sc = max(1.0, abs(e0_r))
+                    e_sc = max(1.0e-12, abs(e0_r))
                     cur_e1 = float(raw.get("first_excited_energy", float("inf")))
                     cur_ov = float(raw.get("excited_overlap", 1.0))
                     if not math.isfinite(cur_e1):
@@ -5837,11 +6162,47 @@ def _run_experiment_impl(
                         raw["first_excited_energy"] = cur_e1
                         raw["excited_overlap"] = cur_ov
                         raw_gap = cur_e1 - e0_r
-                        raw["gap"] = raw_gap if raw_gap < -1e-7 * e_sc else max(0.0, raw_gap)
-                        raw["gap_is_upper_bound"] = True
+                        gap_v_py = raw_gap if raw_gap < -1e-7 * e_sc else max(0.0, raw_gap)
+                        raw["gap"] = gap_v_py
+                        var_v_py = raw.get("energy_variance")
+                        raw["gap_is_upper_bound"] = bool(
+                            var_v_py is not None
+                            and math.isfinite(float(var_v_py))
+                            and math.isfinite(gap_v_py)
+                            and gap_v_py >= 0.0
+                            and float(var_v_py) <= 1.0e-4 * max(gap_v_py * gap_v_py, 1.0e-12 * e_sc * e_sc)
+                        )
                         if raw_gap < -1e-7 * e_sc:
                             raw["ground_state_missed"] = True
                 obs = _clean_json_scalars(raw)
+            if compute_gap and analysis["solver_eligibility"]["free_majorana"]["eligible"] and obs.get("gap") is not None:
+                if p <= 12:
+                    try:
+                        if use_cpp and HAS_CPP and hasattr(_cpp, "JKGammaHoneycombCpp"):
+                            kx_g, ky_g, kz_g = spec.resolved_kitaev_couplings()
+                            eng_g_ed = _cpp.JKGammaHoneycombCpp(
+                                spec.l1, spec.l2, spec.J, kx_g, ky_g, kz_g, spec.Gamma, spec.J3,
+                                np.asarray(spec.resolved_b_cubic(), dtype=np.float64),
+                                spec.resolved_g_tensor(), spec.mu_b,
+                                spec.bc_x == "periodic", spec.bc_y == "periodic",
+                            )
+                            ed_gap_ref = eng_g_ed.exact_lanczos_ed(compute_gap=True, seed=seed)
+                        else:
+                            ed_gap_ref = native.exact_lanczos_ed(compute_gap=True, compute_magic=False, seed=seed)
+                        g_ed = float(ed_gap_ref["gap"])
+                        if math.isfinite(g_ed) and g_ed < float(obs["gap"]):
+                            obs["gap"] = max(0.0, g_ed)
+                            if ed_gap_ref.get("first_excited_energy") is not None:
+                                obs["first_excited_energy"] = float(ed_gap_ref["first_excited_energy"])
+                    except Exception:
+                        pass
+                else:
+                    warnings.warn(
+                        "CAMPS excited-state gap on a Kitaev flux-conserving cluster (P > 12) may miss "
+                        "degenerate Z_2 flux / topological sectors; verify with exact ED or Majorana spectrum.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             if analysis["solver_eligibility"]["free_majorana"]["eligible"] and obs.get("energy_per_spin") is not None:
                 e_maj = native.zero_field_majorana_ground_energy()
                 cross_checks["free_majorana_energy_per_spin"] = round(e_maj / p, 12)
@@ -5957,6 +6318,50 @@ def _run_experiment_impl(
         obs["temperatures"] = [float(x) for x in temps_arr]
     if isinstance(native, Spin1HaldaneChain) and chosen != "aklt_exact":
         native.compare_with_other_sectors(obs, seed=seed)
+    if isinstance(native, Spin1HaldaneChain) and obs.get("local_sz") is not None:
+        obs["magnetic_moment_total_muB"] = float(spec.g_c) * float(sum(float(x) for x in obs["local_sz"]))
+
+    # Remap local_sz / local_spins back to original site numbering for reordered graphs or vacancies (V16-93)
+    is_spin_half_graph = not (
+        spec.is_fermionic
+        or spec.is_bosonic
+        or spec.is_spin1
+        or spec.is_tj_lattice
+        or spec.is_impurity
+        or spec.is_kondo_lattice
+        or spec.is_periodic_anderson
+        or spec.is_multilayer_hubbard
+        or spec.is_custom_fermion_lattice
+    )
+    if is_spin_half_graph:
+        if spec.is_custom_spin_lattice and spec.optimize_1d_ordering and not spec.vacancy_sites:
+            sg_map = spec.to_spin_graph()
+            m2o = list(getattr(sg_map, "mps_to_orig", ()))
+            if m2o and isinstance(obs.get("local_sz"), list) and len(obs["local_sz"]) == len(m2o):
+                orig_lsz = [0.0] * len(m2o)
+                for q_i, orig_i in enumerate(m2o):
+                    orig_lsz[int(orig_i)] = float(obs["local_sz"][q_i])
+                obs["local_sz"] = orig_lsz
+            if m2o and isinstance(obs.get("local_spins"), list) and len(obs["local_spins"]) == len(m2o):
+                orig_lsp = [[0.0, 0.0, 0.0] for _ in range(len(m2o))]
+                for q_i, orig_i in enumerate(m2o):
+                    orig_lsp[int(orig_i)] = list(obs["local_spins"][q_i])
+                obs["local_spins"] = orig_lsp
+        elif spec.vacancy_sites:
+            vac_set_l = set(spec.vacancy_sites)
+            act_sites_l = [i for i in range(p) if i not in vac_set_l]
+            if isinstance(obs.get("local_sz"), list) and len(obs["local_sz"]) == len(act_sites_l):
+                full_lsz = [0.0] * p
+                for idx_a, orig_i in enumerate(act_sites_l):
+                    full_lsz[orig_i] = float(obs["local_sz"][idx_a])
+                obs["local_sz"] = full_lsz
+                obs["active_site_indices"] = act_sites_l
+            if isinstance(obs.get("local_spins"), list) and len(obs["local_spins"]) == len(act_sites_l):
+                full_lsp = [[0.0, 0.0, 0.0] for _ in range(p)]
+                for idx_a, orig_i in enumerate(act_sites_l):
+                    full_lsp[orig_i] = list(obs["local_spins"][idx_a])
+                obs["local_spins"] = full_lsp
+                obs["active_site_indices"] = act_sites_l
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
     elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
@@ -6143,13 +6548,13 @@ def _run_experiment_impl(
                             if spec.is_periodic_anderson
                             else (
                                 [
-                                    "All multilayer pair correlations subtract exact 4-point Wick contractions G_up*G_dn so free-electron hopping vanishes identically (P^{conn} = 0 at U = J_perp = V_perp = 0), and non-local pairing metrics restrict to strictly site-disjoint 4-site bond pairs.",
+                                    "All multilayer pair correlations subtract exact 4-point Wick contractions G_up*G_dn so free-electron hopping vanishes identically for closed-shell single-determinant ground states (open-shell degenerate eigenstates can show nonzero connected pair correlations), and non-local pairing metrics restrict to strictly site-disjoint 4-site bond pairs.",
                                     "On finite L_x x L_y x n_layers bilayers and trilayers, interlayer vertical-rung singlet enhancement with negative interband P_{BA}^{conn} < 0 (s_+- wave) vs intralayer parallel/perpendicular sign reversal (d_{x^2-y^2} wave) and trilayer outer/inner self-doping diagnose T = 0 short-range pairing competition rather than thermodynamic ODLRO without planar L_x x L_y scaling.",
                                 ]
                                 if spec.is_multilayer_hubbard or spec.is_tj_lattice
                                 else (
                                     [
-                                        "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically (P^{conn}(r) = 0 at U = V = 0).",
+                                        "Connected pair correlations P_alpha^{conn}(r) subtract single-particle Wick products so free-electron kinetic hopping vanishes identically for closed-shell single-determinant ground states (open-shell degenerate eigenstates can show nonzero connected pair correlations).",
                                         "Finite-size enhancement of P^{conn}(r) diagnoses competing pairing symmetries (e.g. singlet s-wave vs triplet p-wave vs CDW/SDW), not thermodynamic off-diagonal long-range order (ODLRO) without finite-size scaling.",
                                     ]
                                     if spec.is_fermionic
@@ -6177,7 +6582,9 @@ def _run_experiment_impl(
         certificate["qmc_min_replica_swap_rate"] = obs["min_swap_rate"]
     if chosen == "ed":
         gap_val = obs.get("gap")
-        degenerate = None if gap_val is None else bool(abs(float(gap_val)) < 1e-8)
+        intra_gap_val = obs.get("intra_sector_gap")
+        eff_gaps = [abs(float(g)) for g in (gap_val, intra_gap_val) if g is not None and math.isfinite(float(g))]
+        degenerate = None if not eff_gaps else bool(min(eff_gaps) < 1e-8)
         certificate["ground_state_degenerate"] = degenerate
         if degenerate:
             certificate["degeneracy_warning"] = (
@@ -6423,6 +6830,8 @@ def _classify_variational_eigenstate_quality(
             return "invalid_nonfinite_energy (variational solver produced non-finite energy)"
         if bool(observables.get("ground_state_missed", False)):
             return "metastable_excited_eigenstate (excited-state search found a lower energy than primary variational state)"
+        if observables.get("unchecked_sz_sectors") and observables.get("ground_state_warning"):
+            return "unverified_global_ground_sector (some S^z sectors exceeded exact-check dimension limit)"
     if var_v is None:
         return "statistical_qmc"
     if not math.isfinite(float(var_v)):
@@ -6461,7 +6870,7 @@ def _classify_variational_eigenstate_quality(
 
     # SU(2) total-spin quantization audit: <S_tot^2> must match S(S+1) when SU(2) is conserved (FK-16)
     if (
-        (spec.is_kondo_lattice or spec.is_periodic_anderson or spec.is_multilayer_hubbard)
+        (spec.is_kondo_lattice or spec.is_periodic_anderson or spec.is_multilayer_hubbard or spec.is_impurity)
         and observables.get("total_spin_s2") is not None
     ):
         bx, by, bz = spec.resolved_b_cubic()
@@ -6469,7 +6878,8 @@ def _classify_variational_eigenstate_quality(
             spec.metadata.get("layer_fields") if isinstance(spec.metadata, Mapping) else None
         )
         has_lf = bool(lf_spec and any(abs(float(v)) > 1e-14 for v in lf_spec))
-        if abs(bx) < 1e-14 and abs(by) < 1e-14 and abs(bz) < 1e-14 and not has_lf:
+        has_hz_imp = bool(spec.is_impurity and abs(float(spec.hz_imp)) > 1e-14)
+        if abs(bx) < 1e-14 and abs(by) < 1e-14 and abs(bz) < 1e-14 and not has_lf and not has_hz_imp:
             s2_val = float(observables["total_spin_s2"])
             s_near = round(2.0 * (math.sqrt(max(0.0, s2_val) + 0.25) - 0.5)) / 2.0
             s2_quant = s_near * (s_near + 1.0)
@@ -6504,7 +6914,7 @@ def _classify_variational_eigenstate_quality(
                 if fm2_chk.u1_sz_conserved and fm2_chk.P <= 18:
                     ed_chk = fm2_chk.exact_ground_ed_across_sectors(compute_gap=False, seed=42)
                     e_exact = float(ed_chk["energy"])
-                    if float(energy_val) > e_exact + 1.0e-4 * max(1.0, abs(e_exact)):
+                    if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
                         return (
                             f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
                             f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; trapped on excited eigenstate branch)"
@@ -6517,15 +6927,83 @@ def _classify_variational_eigenstate_quality(
                         p_chk, _, _ = _compact_pauli_table_vacancies(p_chk, (), spec.vacancy_sites)
                     ed_chk = _lanczos_ed_generic_pauli_table(h_chk, p_chk, compute_gap=False, seed=42)
                     e_exact = float(ed_chk["energy"])
-                    if float(energy_val) > e_exact + 1.0e-4 * max(1.0, abs(e_exact)):
+                    if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
                         return (
                             f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
                             f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; trapped on excited eigenstate branch)"
                         )
+                elif not fm2_chk.u1_sz_conserved:
+                    return (
+                        f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                        f"non-U(1) cluster exceeds P=12 automatic ED check; verify against higher chi_max / alternative seeds)"
+                    )
                 elif rel_var < 1.0e-7 and fm2_chk.P > 18:
                     return (
                         f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
                         f"verify against higher chi_max / alternative seeds to rule out trapped eigenstate branches)"
+                    )
+            except Exception:
+                if (spec.P - len(spec.vacancy_sites)) > 12:
+                    return (
+                        f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                        f"could not verify global ground state via ED on non-U(1) cluster)"
+                    )
+        elif (
+            spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3")
+            and not spec.vacancy_sites
+            and abs(float(spec.J)) < 1.0e-14
+            and abs(float(spec.Gamma)) < 1.0e-14
+            and abs(float(spec.J3)) < 1.0e-14
+            and all(abs(float(b)) < 1.0e-14 for b in spec.resolved_b_cubic())
+        ):
+            try:
+                kx_m, ky_m, kz_m = spec.resolved_kitaev_couplings()
+                if spec.bc_x == "periodic" and spec.bc_y == "periodic":
+                    kh_chk = KitaevHoneycombModel(
+                        spec.l1,
+                        spec.l2,
+                        jx=-0.25 * kx_m,
+                        jy=-0.25 * ky_m,
+                        jz=-0.25 * kz_m,
+                        kappa=spec.kappa,
+                    )
+                    e_maj = float(kh_chk.physical_ground_state_energy()["energy"])
+                elif abs(kx_m - ky_m) < 1.0e-12 and abs(kx_m - kz_m) < 1.0e-12 and abs(float(spec.kappa)) < 1.0e-15:
+                    jk_m = JKGammaJ3Honeycomb(
+                        l1=spec.l1,
+                        l2=spec.l2,
+                        J=0.0,
+                        K=kx_m,
+                        Gamma=0.0,
+                        J3=0.0,
+                        periodic_x=(spec.bc_x == "periodic"),
+                        periodic_y=(spec.bc_y == "periodic"),
+                    )
+                    e_maj = float(jk_m.zero_field_majorana_ground_energy())
+                else:
+                    e_maj = None
+                if e_maj is not None and float(energy_val) > e_maj + 1.0e-5 * max(1.0, abs(e_maj)):
+                    return (
+                        f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
+                        f"E={float(energy_val):.6f} > exact Majorana E0={e_maj:.6f}; trapped in excited Z_2 flux sector)"
+                    )
+            except Exception:
+                pass
+        elif spec.is_fermionic and spec.vacancy_sites:
+            try:
+                fm_chk = spec.to_fermionic_model()
+                if fm_chk.sector_dimension <= 50_000:
+                    ed_f = fm_chk.exact_sector_ed(compute_gap=False, seed=42)
+                    e_ex_f = float(ed_f["energy"])
+                    if float(energy_val) > e_ex_f + 1.0e-4 * max(1.0e-12, abs(e_ex_f)):
+                        return (
+                            f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
+                            f"E={float(energy_val):.6f} > exact E0={e_ex_f:.6f}; trapped in disconnected vacancy sub-sector)"
+                        )
+                else:
+                    return (
+                        f"eigenstate_unverified_disconnected_vacancy (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                        f"verify particle partitioning across disconnected vacancy components)"
                     )
             except Exception:
                 pass
@@ -6550,7 +7028,7 @@ def _classify_variational_eigenstate_quality(
                     p_chk, _, _ = _compact_pauli_table_vacancies(p_chk, (), spec.vacancy_sites)
                 ed_chk = _lanczos_ed_generic_pauli_table(h_chk, p_chk, compute_gap=False, seed=42)
                 e_exact = float(ed_chk["energy"])
-                if float(energy_val) > e_exact + 1.0e-4 * max(1.0, abs(e_exact)):
+                if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
                     return (
                         f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
                         f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; trapped on excited eigenstate branch)"
@@ -6623,7 +7101,15 @@ def _scan_parameter_impl(
     seed: int = 42,
     _progress_node: RunNode | None = None,
 ) -> Dict[str, Any]:
+    if base_spec.family == "kitaev_honeycomb" and abs(float(base_spec.J)) > 1.0e-15:
+        raise ValueError(
+            "Heisenberg coupling J is not supported on 'kitaev_honeycomb'; "
+            "use family='kitaev_heisenberg' or 'jkgamma_j3'."
+        )
     vals = [float(v) for v in values]
+    if vals:
+        # Validate param_name and spec compatibility up front (e.g. custom-bond / anisotropic-component guards)
+        _ = base_spec.with_param(param_name, vals[0])
     points: List[Dict[str, Any]] = []
     t0 = time.perf_counter()
 
@@ -6636,9 +7122,12 @@ def _scan_parameter_impl(
         and hasattr(_cpp, "FermionicCampsCpp")
         and param_name in ("U", "V", "V_prime", "V'", "t", "t_perp", "t_prime", "t'", "hz")
         and abs(float(base_spec.V_imp)) <= 1e-15
+        and not base_spec.vacancy_sites
         and len(vals) >= 2
     ):
         fm_base = base_spec.to_fermionic_model()
+        hz_scale_f = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
+        cpp_vals_f = np.asarray(vals, dtype=np.float64) * hz_scale_f
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -6650,7 +7139,7 @@ def _scan_parameter_impl(
                     t=fm_base.t,
                     t_prime=fm_base.t_prime,
                     param_name=param_name,
-                    values=np.asarray(vals, dtype=np.float64),
+                    values=cpp_vals_f,
                     base_U=fm_base.U,
                     base_V=fm_base.V,
                     base_V_prime=fm_base.V_prime,
@@ -6678,44 +7167,46 @@ def _scan_parameter_impl(
         and HAS_CPP
         and hasattr(_cpp, "Spin1HaldaneCpp")
         and not compute_gap
+        and not base_spec.vacancy_sites
         and param_name in ("D", "D_aniso", "beta_bq", "beta", "J", "hz", "Bz", "hx", "Bx")
         and len(vals) >= 2
     ):
         s1_base = base_spec.to_spin1_model()
-        cpp_p_name = (
-            "D"
-            if param_name in ("D", "D_aniso")
-            else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
-        )
-        # Convert Tesla field scan values to meV via g * mu_B matching to_spin1_model().
-        if param_name in ("Bx", "hx"):
-            g_field_scale = float(base_spec.mu_b) * float(base_spec.g_ab)
-        elif param_name in ("Bz", "hz"):
-            g_field_scale = float(base_spec.mu_b) * float(base_spec.g_c)
-        else:
-            g_field_scale = 1.0
-        cpp_vals = np.asarray(vals, dtype=np.float64) * g_field_scale
-        for s_name in solvers:
-            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
-            if resolved_s == "mps":
-                stm_batch_cache[s_name] = _cpp.Spin1HaldaneCpp.scan_parameter_stm(
-                    n_sites=s1_base.n_sites,
-                    periodic=s1_base.periodic,
-                    param_name=cpp_p_name,
-                    values=cpp_vals,
-                    base_J=s1_base.J,
-                    base_beta_bq=s1_base.beta_bq,
-                    base_D=s1_base.D,
-                    base_hz=s1_base.hz,
-                    base_hx=s1_base.hx,
-                    sz_target=s1_base.sz_target,
-                    chi_max=chi_max,
-                    n_sweeps=n_sweeps,
-                    n_trials=n_trials,
-                    coop_rounds=1,
-                    compute_variance=True,
-                    seed=seed,
-                )
+        if abs(float(s1_base.hy)) <= 1.0e-15:
+            cpp_p_name = (
+                "D"
+                if param_name in ("D", "D_aniso")
+                else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
+            )
+            # Convert Tesla field scan values to meV via g * mu_B matching to_spin1_model().
+            if param_name in ("Bx", "hx"):
+                g_field_scale = float(base_spec.mu_b) * float(base_spec.g_ab)
+            elif param_name in ("Bz", "hz"):
+                g_field_scale = float(base_spec.mu_b) * float(base_spec.g_c)
+            else:
+                g_field_scale = 1.0
+            cpp_vals = np.asarray(vals, dtype=np.float64) * g_field_scale
+            for s_name in solvers:
+                resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+                if resolved_s == "mps":
+                    stm_batch_cache[s_name] = _cpp.Spin1HaldaneCpp.scan_parameter_stm(
+                        n_sites=s1_base.n_sites,
+                        periodic=s1_base.periodic,
+                        param_name=cpp_p_name,
+                        values=cpp_vals,
+                        base_J=s1_base.J,
+                        base_beta_bq=s1_base.beta_bq,
+                        base_D=s1_base.D,
+                        base_hz=s1_base.hz,
+                        base_hx=s1_base.hx,
+                        sz_target=s1_base.sz_target,
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        n_trials=n_trials,
+                        coop_rounds=1,
+                        compute_variance=True,
+                        seed=seed,
+                    )
     elif (
         base_spec.is_bosonic
         and use_cpp
@@ -6756,34 +7247,35 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         im_base = base_spec.to_impurity_model()
-        sym_eps = "eps_f" not in set(base_spec.metadata.get("explicit_keys", []))
-        for s_name in solvers:
-            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
-            if resolved_s in ("camps", "camps_u1", "mps"):
-                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
-                stm_batch_cache[s_name] = _cpp.AndersonImpurityCpp.scan_parameter_stm(
-                    n_sites=im_base.n_sites,
-                    periodic_bath=im_base.periodic_bath,
-                    param_name=param_name,
-                    values=np.asarray(vals, dtype=np.float64),
-                    base_t=im_base.t,
-                    base_V_hyb=im_base.V_hyb,
-                    base_U=im_base.U,
-                    base_eps_f=im_base.eps_f,
-                    symmetric_eps_f=bool(sym_eps and param_name == "U"),
-                    base_U_bath=im_base.U_bath,
-                    base_mu_bath=im_base.mu_bath,
-                    base_hz_imp=im_base.hz_imp,
-                    n_up=im_base.n_up,
-                    n_down=im_base.n_down,
-                    chi_max=chi_max,
-                    n_sweeps=n_sweeps,
-                    mode=cpp_m,
-                    n_trials=n_trials,
-                    coop_rounds=1,
-                    compute_variance=True,
-                    seed=seed,
-                )
+        if abs(float(im_base.hz)) <= 1.0e-15:
+            sym_eps = "eps_f" not in base_spec._effective_explicit_keys()
+            for s_name in solvers:
+                resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+                if resolved_s in ("camps", "camps_u1", "mps"):
+                    cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                    stm_batch_cache[s_name] = _cpp.AndersonImpurityCpp.scan_parameter_stm(
+                        n_sites=im_base.n_sites,
+                        periodic_bath=im_base.periodic_bath,
+                        param_name=param_name,
+                        values=np.asarray(vals, dtype=np.float64),
+                        base_t=im_base.t,
+                        base_V_hyb=im_base.V_hyb,
+                        base_U=im_base.U,
+                        base_eps_f=im_base.eps_f,
+                        symmetric_eps_f=bool(sym_eps and param_name == "U"),
+                        base_U_bath=im_base.U_bath,
+                        base_mu_bath=im_base.mu_bath,
+                        base_hz_imp=im_base.hz_imp,
+                        n_up=im_base.n_up,
+                        n_down=im_base.n_down,
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        mode=cpp_m,
+                        n_trials=n_trials,
+                        coop_rounds=1,
+                        compute_variance=True,
+                        seed=seed,
+                    )
     elif (
         base_spec.is_kondo_lattice
         and use_cpp
@@ -6793,6 +7285,8 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         kl_base = base_spec.to_kondo_lattice_model()
+        hz_scale_k = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
+        cpp_vals_k = np.asarray(vals, dtype=np.float64) * hz_scale_k
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "mps"):
@@ -6800,7 +7294,7 @@ def _scan_parameter_impl(
                     n_sites=kl_base.n_sites,
                     periodic=(kl_base.bc == "periodic"),
                     param_name=param_name,
-                    values=np.asarray(vals, dtype=np.float64),
+                    values=cpp_vals_k,
                     base_t=kl_base.t,
                     base_J_K=kl_base.J_K,
                     base_J_H=kl_base.J_H,
@@ -6822,42 +7316,46 @@ def _scan_parameter_impl(
         and HAS_CPP
         and hasattr(_cpp, "MultilayerHubbardCpp")
         and param_name in ("t_perp", "J_perp", "U", "V_perp", "V_intra", "delta_eps_inner", "t", "t_prime", "hz")
+        and not (param_name == "delta_eps_inner" and base_spec.layer_potentials is not None)
         and len(vals) >= 2
     ):
         mm_base = base_spec.to_multilayer_hubbard_model()
-        for s_name in solvers:
-            resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
-            if resolved_s in ("camps", "camps_u1", "mps"):
-                cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
-                stm_batch_cache[s_name] = _cpp.MultilayerHubbardCpp.scan_parameter_stm(
-                    lx=mm_base.lx,
-                    ly=mm_base.ly,
-                    n_layers=mm_base.n_layers,
-                    periodic_x=mm_base.periodic_x,
-                    periodic_y=mm_base.periodic_y,
-                    param_name=param_name,
-                    values=np.asarray(vals, dtype=np.float64),
-                    base_t=mm_base.t,
-                    base_t_prime=mm_base.t_prime,
-                    base_t_perp=mm_base.t_perp,
-                    base_U=mm_base.U,
-                    base_J_perp=mm_base.J_perp,
-                    base_V_perp=mm_base.V_perp,
-                    base_V_intra=mm_base.V_intra,
-                    base_delta_eps_inner=mm_base.delta_eps_inner,
-                    base_layer_potentials=list(mm_base.layer_potentials),
-                    has_explicit_layer_potentials=bool(base_spec.layer_potentials is not None),
-                    base_hz=mm_base.hz,
-                    n_up=mm_base.n_up,
-                    n_down=mm_base.n_down,
-                    chi_max=chi_max,
-                    n_sweeps=n_sweeps,
-                    mode=cpp_m,
-                    n_trials=n_trials,
-                    coop_rounds=1,
-                    compute_variance=True,
-                    seed=seed,
-                )
+        if not mm_base.has_layer_fields:
+            hz_scale_m = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
+            cpp_vals_m = np.asarray(vals, dtype=np.float64) * hz_scale_m
+            for s_name in solvers:
+                resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
+                if resolved_s in ("camps", "camps_u1", "mps"):
+                    cpp_m = 0 if resolved_s == "mps" else (1 if resolved_s == "camps_u1" else 2)
+                    stm_batch_cache[s_name] = _cpp.MultilayerHubbardCpp.scan_parameter_stm(
+                        lx=mm_base.lx,
+                        ly=mm_base.ly,
+                        n_layers=mm_base.n_layers,
+                        periodic_x=mm_base.periodic_x,
+                        periodic_y=mm_base.periodic_y,
+                        param_name=param_name,
+                        values=cpp_vals_m,
+                        base_t=mm_base.t,
+                        base_t_prime=mm_base.t_prime,
+                        base_t_perp=mm_base.t_perp,
+                        base_U=mm_base.U,
+                        base_J_perp=mm_base.J_perp,
+                        base_V_perp=mm_base.V_perp,
+                        base_V_intra=mm_base.V_intra,
+                        base_delta_eps_inner=mm_base.delta_eps_inner,
+                        base_layer_potentials=list(mm_base.layer_potentials),
+                        has_explicit_layer_potentials=bool(base_spec.layer_potentials is not None),
+                        base_hz=mm_base.hz,
+                        n_up=mm_base.n_up,
+                        n_down=mm_base.n_down,
+                        chi_max=chi_max,
+                        n_sweeps=n_sweeps,
+                        mode=cpp_m,
+                        n_trials=n_trials,
+                        coop_rounds=1,
+                        compute_variance=True,
+                        seed=seed,
+                    )
     elif (
         base_spec.is_periodic_anderson
         and use_cpp
@@ -6867,7 +7365,9 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         pam_base = base_spec.to_periodic_anderson_model()
-        sym_eps = "eps_f" not in set(base_spec.metadata.get("explicit_keys", []))
+        sym_eps = "eps_f" not in base_spec._effective_explicit_keys()
+        hz_scale_p = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
+        cpp_vals_p = np.asarray(vals, dtype=np.float64) * hz_scale_p
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -6876,7 +7376,7 @@ def _scan_parameter_impl(
                     n_sites=pam_base.n_sites,
                     periodic=(pam_base.bc == "periodic"),
                     param_name=param_name,
-                    values=np.asarray(vals, dtype=np.float64),
+                    values=cpp_vals_p,
                     base_t=pam_base.t,
                     base_t_f=pam_base.t_f,
                     base_V_hyb=pam_base.V_hyb,
@@ -6927,6 +7427,7 @@ def _scan_parameter_impl(
         and use_cpp
         and HAS_CPP
         and hasattr(_cpp, "GenericSpinGraphCampsCpp")
+        and not base_spec.vacancy_sites
         and base_spec.P <= 256
         and len(vals) >= 2
     ):
@@ -6987,6 +7488,12 @@ def _scan_parameter_impl(
                     raw_stm_d = sp.to_periodic_anderson_model()._augment_postprocessed_observables(raw_stm_d)
                 elif sp.is_multilayer_hubbard:
                     raw_stm_d = sp.to_multilayer_hubbard_model()._augment_derived_diagnostics(raw_stm_d)
+                elif sp.is_spin1:
+                    sp.to_spin1_model().compare_with_other_sectors(raw_stm_d, seed=seed + 37 * idx)
+                    if raw_stm_d.get("local_sz") is not None:
+                        raw_stm_d["magnetic_moment_total_muB"] = float(sp.g_c) * float(
+                            sum(float(x) for x in raw_stm_d["local_sz"])
+                        )
                 ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
                 var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None

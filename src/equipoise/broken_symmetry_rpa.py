@@ -44,6 +44,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
+import warnings
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -407,11 +408,26 @@ def _build_seed_moments_per_orbital(
     l1, l2, l3 = sup.supercell
     n_prim_sites = int(sup.prim_num_sites)
     if pat in ("neel", "checkerboard", "afm_2d", "g_type"):
-        if (l1 % 2 != 0) and (l2 % 2 != 0) and (l3 % 2 != 0):
-            raise ValueError(
-                f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
-                "at least one supercell dimension must be even."
-            )
+        r_vecs = np.asarray(sup.wtb_prim.r_vectors, dtype=np.int64)
+        hr = np.asarray(sup.wtb_prim.h_r_meV, dtype=np.complex128)
+        active_axes = [
+            ax
+            for ax in range(3)
+            if np.any((r_vecs[:, ax] != 0) & (np.max(np.abs(hr), axis=(1, 2)) > 1.0e-12))
+        ]
+        if not active_axes:
+            if (l1 % 2 != 0) and (l2 % 2 != 0) and (l3 % 2 != 0):
+                raise ValueError(
+                    f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                    "at least one supercell dimension must be even."
+                )
+        else:
+            odd_active = [ax for ax in active_axes if int(sup.supercell[ax]) % 2 != 0]
+            if odd_active:
+                raise ValueError(
+                    f"Magnetic pattern {pattern!r} is not commensurate with supercell {sup.supercell}: "
+                    f"hopping-connected periodic axis/axes {odd_active} have odd supercell length."
+                )
     elif pat in ("stripe_x", "collinear_x", "pi_0"):
         if l1 % 2 != 0:
             raise ValueError(
@@ -897,18 +913,31 @@ def run_sdw_hartree_fock(
             "history": hist_loc,
         }
 
+    def _consider_candidate(cand: Dict[str, Any]) -> None:
+        nonlocal best
+        if cand["converged"] and (
+            (not best["converged"]) or (cand["free_energy"] < best["free_energy"] - 1.0e-10)
+        ):
+            best = cand
+        elif (not best["converged"]) and (not cand["converged"]) and cand["residual"] < best["residual"]:
+            best = cand
+
     cand_primary = _run_scf_candidate(diis_history, mixing, max_iter, mz_seed)
     best = cand_primary
     if int(diis_history) > 1 and int(max_iter) >= 10:
         # Compare against damped linear mixing to prevent DIIS from collapsing to the paramagnetic
         # or a higher-free-energy saddle point.
-        cand_lin = _run_scf_candidate(1, min(float(mixing), 0.45), max_iter, mz_seed)
-        if cand_lin["converged"] and (
-            (not best["converged"]) or (cand_lin["free_energy"] < best["free_energy"] - 1.0e-10)
-        ):
-            best = cand_lin
-        elif (not best["converged"]) and (not cand_lin["converged"]) and cand_lin["residual"] < best["residual"]:
-            best = cand_lin
+        _consider_candidate(_run_scf_candidate(1, min(float(mixing), 0.45), max_iter, mz_seed))
+    if int(max_iter) >= 10 and initial_moments is None and float(np.max(np.abs(mz_seed))) > 1.0e-12:
+        # Also test a high-moment seed (for deep local minima such as double stripes) and a
+        # zero-moment paramagnetic seed so the returned solution minimizes the variational free energy.
+        hi_amp = max(0.90, 2.0 * abs(float(seed_amplitude)))
+        mz_high = mz_seed * (hi_amp / max(abs(float(seed_amplitude)), 1.0e-12))
+        _consider_candidate(_run_scf_candidate(diis_history, mixing, max_iter, mz_high))
+        if int(diis_history) > 1:
+            _consider_candidate(_run_scf_candidate(1, min(float(mixing), 0.45), max_iter, mz_high))
+        mz_zero = np.zeros_like(mz_seed)
+        _consider_candidate(_run_scf_candidate(1, min(float(mixing), 0.5), min(int(max_iter), 20), mz_zero))
 
     converged = bool(best["converged"])
     it_used = int(best["iterations"])
@@ -1416,6 +1445,14 @@ def compute_sdw_generalized_rpa(
         if tau_sites.shape[1] == 2:
             tau_sites = np.column_stack([tau_sites, np.zeros(tau_sites.shape[0], dtype=np.float64)])
     else:
+        if len(uniq_prim_sites) >= 2:
+            warnings.warn(
+                "Multi-site primitive cell has >= 2 sites but prim_site_positions_frac was not supplied; "
+                "inferring intra-cell site positions from hoppings is ambiguous (including interlayer heights) "
+                "and may violate total-spin conservation at finite q. Pass prim_site_positions_frac explicitly.",
+                UserWarning,
+                stacklevel=2,
+            )
         tau_sites = _infer_prim_site_positions_frac(sup.wtb_prim)
     tau_orb = np.array([tau_sites[prim_site_rank[prim_sites_list[a]]] for a in range(m_p)], dtype=np.float64)
 

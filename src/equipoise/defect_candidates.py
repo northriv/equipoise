@@ -1146,7 +1146,8 @@ class IngestedDefectPackage:
         pair_cutoff_A: float | None = None,
     ) -> Any:
         """Builds an `F19` `CCESpec` directly from the candidate host crystal and symmetry axis."""
-        from .cce import CCESpec
+        import warnings as _warnings
+        from .cce import CCESpec, compute_recommended_cce_bath_params
 
         ax = np.asarray(self.candidate.primary_axis_cart, dtype=np.float64).reshape(3)
         ax_n = float(np.linalg.norm(ax))
@@ -1165,29 +1166,65 @@ class IngestedDefectPackage:
             if "cart_coords_angstrom" in r:
                 excl_coords.append(tuple(float(x) for x in r["cart_coords_angstrom"]))
 
-        # Classify dense vs dilute nuclear-spin baths from actual physical nuclear-spin density
-        # [magnetic spins / A^3] of the host crystal rather than a hardcoded host name whitelist.
-        from .substitutional_lattice import _ISOTOPES_BY_ELEMENT
-
         uc = self.candidate.host_unit_cell
-        vol_A3 = abs(float(np.linalg.det(np.asarray(uc.lattice_vectors_angstrom, dtype=np.float64))))
-        n_mag_cell = 0.0
-        for site in uc.sites:
-            n_mag_cell += sum(
-                max(0.0, float(iso.natural_abundance))
-                for iso in _ISOTOPES_BY_ELEMENT.get(site.element, [])
-                if iso.spin > 0.0
-            )
-        rho_spin_A3 = (n_mag_cell / vol_A3) if vol_A3 > 1.0e-12 else 0.0
-        is_dense_spin_host = rho_spin_A3 >= 0.02
-        r_bath = float(bath_radius_A) if bath_radius_A is not None else (11.5 if is_dense_spin_host else 35.0)
-        r_pair = float(pair_cutoff_A) if pair_cutoff_A is not None else (4.5 if is_dense_spin_host else 7.0)
-        m_pairs = 50000 if is_dense_spin_host else 6000
-        t_max_def = (
-            (0.12 if abs(float(b_field_T)) >= 0.5 else 0.002)
-            if is_dense_spin_host
-            else 2.0
+        rec = compute_recommended_cce_bath_params(uc, b_field_T=float(b_field_T))
+        phys = rec["physics"]
+        r_bath = float(bath_radius_A) if bath_radius_A is not None else float(rec["bath_radius_A"])
+        r_pair = float(pair_cutoff_A) if pair_cutoff_A is not None else float(rec["pair_cutoff_A"])
+        m_pairs = int(rec["max_pairs"])
+        t_max_def = float(rec["default_max_time_ms"])
+
+        # Determine host crystal lattice symmetry for nuclear electric quadrupole couplings (I >= 1)
+        lat = np.asarray(uc.lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+        lens = np.linalg.norm(lat, axis=1)
+        a_len, b_len, c_len = float(lens[0]), float(lens[1]), float(lens[2])
+        elems = {s.element for s in uc.sites}
+
+        def _angle_deg(v1: np.ndarray, v2: np.ndarray) -> float:
+            n1, n2 = float(np.linalg.norm(v1)), float(np.linalg.norm(v2))
+            if n1 <= 1.0e-12 or n2 <= 1.0e-12:
+                return 0.0
+            cos_t = max(-1.0, min(1.0, float(np.dot(v1, v2) / (n1 * n2))))
+            return math.degrees(math.acos(cos_t))
+
+        alpha_d = _angle_deg(lat[1], lat[2])
+        beta_d = _angle_deg(lat[0], lat[2])
+        gamma_d = _angle_deg(lat[0], lat[1])
+
+        is_cubic = (
+            a_len > 1.0e-9
+            and abs(b_len - a_len) / a_len < 0.02
+            and abs(c_len - a_len) / a_len < 0.02
+            and abs(alpha_d - 90.0) < 2.0
+            and abs(beta_d - 90.0) < 2.0
+            and abs(gamma_d - 90.0) < 2.0
         )
+        is_hbn = (
+            elems == {"B", "N"}
+            and a_len > 1.0e-9
+            and abs(b_len - a_len) / a_len < 0.05
+            and (abs(gamma_d - 120.0) < 5.0 or abs(gamma_d - 60.0) < 5.0)
+            and abs(alpha_d - 90.0) < 5.0
+            and abs(beta_d - 90.0) < 5.0
+            and (c_len / a_len) > 1.5
+        )
+
+        quad_cq: Dict[str, float] = {}
+        quad_ax: Tuple[float, float, float] = (0.0, 0.0, 1.0)
+        if is_hbn:
+            # Literature hBN axial nuclear quadrupole couplings along c-axis (Onizhuk & Galli 2021)
+            quad_cq = {"11B": 2.90, "10B": 6.05, "14N": 0.14}
+            c_hat = lat[2] / max(1.0e-12, c_len)
+            quad_ax = (float(c_hat[0]), float(c_hat[1]), float(c_hat[2]))
+        elif phys["quadrupolar_isotopes"] and not is_cubic:
+            _warnings.warn(
+                f"Host crystal contains quadrupolar nuclear spins (I >= 1: {phys['quadrupolar_isotopes']}) "
+                "with unparameterized nuclear quadrupole couplings (C_Q = 0); supply "
+                "quadrupole_cq_MHz_by_isotope for quantitative T2.",
+                UserWarning,
+                stacklevel=2,
+            )
+
         return CCESpec(
             preset_name=self.candidate.candidate_id,
             structure_or_cif=self.candidate.host_unit_cell,
@@ -1201,6 +1238,8 @@ class IngestedDefectPackage:
             g_electron=g_val,
             quantization_axis=(float(u_ax[0]), float(u_ax[1]), float(u_ax[2])),
             b_ext_T=(float(b_vec[0]), float(b_vec[1]), float(b_vec[2])),
+            quadrupole_cq_MHz_by_isotope=quad_cq,
+            quadrupole_axis=quad_ax,
             default_max_time_ms=t_max_def,
         )
 

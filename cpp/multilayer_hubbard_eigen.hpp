@@ -292,42 +292,80 @@ public:
         }
 
         if (compute_charge_gap && n_elec_ >= 1 && n_elec_ + 1 <= 2 * n_sites_) {
-            const int nu_0 = (n_elec_ + 1) / 2;
-            const int nd_0 = n_elec_ / 2;
-            const int nu_p = (n_elec_ + 2) / 2;
-            const int nd_p = (n_elec_ + 1) / 2;
-            const int nu_m = n_elec_ / 2;
-            const int nd_m = (n_elec_ - 1) / 2;
-            if (nu_0 >= 0 && nu_0 <= n_sites_ && nd_0 >= 0 && nd_0 <= n_sites_
-                && nu_p >= 0 && nu_p <= n_sites_ && nd_p >= 0 && nd_p <= n_sites_
-                && nu_m >= 0 && nu_m <= n_sites_ && nd_m >= 0 && nd_m <= n_sites_) {
-                const int64_t dim_0 = binom_i64_(n_sites_, nu_0) * binom_i64_(n_sites_, nd_0);
-                const int64_t dim_p = binom_i64_(n_sites_, nu_p) * binom_i64_(n_sites_, nd_p);
-                const int64_t dim_m = binom_i64_(n_sites_, nu_m) * binom_i64_(n_sites_, nd_m);
-                if (dim_0 > 0 && dim_p > 0 && dim_m > 0 && std::max({dim_0, dim_p, dim_m}) <= kMaxMultilayerSectorEdDim) {
-                    double e0_min_sz = obs.energy;
-                    if (!((n_up_ == nu_0 && n_down_ == nd_0) || (std::abs(hz_) < 1e-14 && n_up_ == nd_0 && n_down_ == nu_0))) {
-                        SectorOps op_0 = build_sector_ops_(nu_0, nd_0);
-                        auto [ev_0, _a, _b, _c, _d] = reorth_real_lanczos_lowest_diag_cpp(
-                            [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_0.apply(vin, vout); },
-                            op_0.dim, 1, max_iter, tol, seed + 23ULL
-                        );
-                        (void)_a; (void)_b; (void)_c; (void)_d;
-                        e0_min_sz = ev_0(0);
+            if (std::abs(hz_) > 1e-14) {
+                auto min_energy_for_n = [&](int n_tot, uint64_t seed_off, double& out_e) -> bool {
+                    bool found = false;
+                    double best_e = std::numeric_limits<double>::infinity();
+                    const int u_lo = std::max(0, n_tot - n_sites_);
+                    const int u_hi = std::min(n_sites_, n_tot);
+                    for (int nu_s = u_lo; nu_s <= u_hi; ++nu_s) {
+                        const int nd_s = n_tot - nu_s;
+                        const int64_t dim_s = binom_i64_(n_sites_, nu_s) * binom_i64_(n_sites_, nd_s);
+                        if (dim_s <= 0 || dim_s > kMaxMultilayerSectorEdDim) {
+                            return false;
+                        }
+                        double es_val = obs.energy;
+                        if (!(nu_s == n_up_ && nd_s == n_down_)) {
+                            SectorOps op_s = build_sector_ops_(nu_s, nd_s);
+                            auto [ev_s, _a, _b, _c, _d] = reorth_real_lanczos_lowest_diag_cpp(
+                                [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_s.apply(vin, vout); },
+                                op_s.dim, 1, max_iter, tol, seed + seed_off + 7ULL * static_cast<uint64_t>(nu_s)
+                            );
+                            (void)_a; (void)_b; (void)_c; (void)_d;
+                            es_val = ev_s(0);
+                        }
+                        if (!found || es_val < best_e) {
+                            best_e = es_val;
+                            found = true;
+                        }
                     }
-                    SectorOps op_p = build_sector_ops_(nu_p, nd_p);
-                    SectorOps op_m = build_sector_ops_(nu_m, nd_m);
-                    auto [ev_p, _p1, _p2, _p3, _p4] = reorth_real_lanczos_lowest_diag_cpp(
-                        [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_p.apply(vin, vout); },
-                        op_p.dim, 1, max_iter, tol, seed + 31ULL
-                    );
-                    auto [ev_m, _m1, _m2, _m3, _m4] = reorth_real_lanczos_lowest_diag_cpp(
-                        [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_m.apply(vin, vout); },
-                        op_m.dim, 1, max_iter, tol, seed + 37ULL
-                    );
-                    (void)_p1; (void)_p2; (void)_p3; (void)_p4;
-                    (void)_m1; (void)_m2; (void)_m3; (void)_m4;
-                    obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * e0_min_sz;
+                    out_e = best_e;
+                    return found;
+                };
+                double e_n = 0.0, e_p = 0.0, e_m = 0.0;
+                if (min_energy_for_n(n_elec_, 23ULL, e_n) &&
+                    min_energy_for_n(n_elec_ + 1, 131ULL, e_p) &&
+                    min_energy_for_n(n_elec_ - 1, 237ULL, e_m)) {
+                    obs.charge_gap = e_p + e_m - 2.0 * e_n;
+                }
+            } else {
+                const int nu_0 = (n_elec_ + 1) / 2;
+                const int nd_0 = n_elec_ / 2;
+                const int nu_p = (n_elec_ + 2) / 2;
+                const int nd_p = (n_elec_ + 1) / 2;
+                const int nu_m = n_elec_ / 2;
+                const int nd_m = (n_elec_ - 1) / 2;
+                if (nu_0 >= 0 && nu_0 <= n_sites_ && nd_0 >= 0 && nd_0 <= n_sites_
+                    && nu_p >= 0 && nu_p <= n_sites_ && nd_p >= 0 && nd_p <= n_sites_
+                    && nu_m >= 0 && nu_m <= n_sites_ && nd_m >= 0 && nd_m <= n_sites_) {
+                    const int64_t dim_0 = binom_i64_(n_sites_, nu_0) * binom_i64_(n_sites_, nd_0);
+                    const int64_t dim_p = binom_i64_(n_sites_, nu_p) * binom_i64_(n_sites_, nd_p);
+                    const int64_t dim_m = binom_i64_(n_sites_, nu_m) * binom_i64_(n_sites_, nd_m);
+                    if (dim_0 > 0 && dim_p > 0 && dim_m > 0 && std::max({dim_0, dim_p, dim_m}) <= kMaxMultilayerSectorEdDim) {
+                        double e0_min_sz = obs.energy;
+                        if (!((n_up_ == nu_0 && n_down_ == nd_0) || (n_up_ == nd_0 && n_down_ == nu_0))) {
+                            SectorOps op_0 = build_sector_ops_(nu_0, nd_0);
+                            auto [ev_0, _a, _b, _c, _d] = reorth_real_lanczos_lowest_diag_cpp(
+                                [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_0.apply(vin, vout); },
+                                op_0.dim, 1, max_iter, tol, seed + 23ULL
+                            );
+                            (void)_a; (void)_b; (void)_c; (void)_d;
+                            e0_min_sz = ev_0(0);
+                        }
+                        SectorOps op_p = build_sector_ops_(nu_p, nd_p);
+                        SectorOps op_m = build_sector_ops_(nu_m, nd_m);
+                        auto [ev_p, _p1, _p2, _p3, _p4] = reorth_real_lanczos_lowest_diag_cpp(
+                            [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_p.apply(vin, vout); },
+                            op_p.dim, 1, max_iter, tol, seed + 31ULL
+                        );
+                        auto [ev_m, _m1, _m2, _m3, _m4] = reorth_real_lanczos_lowest_diag_cpp(
+                            [&](const Eigen::Ref<const Eigen::VectorXd>& vin, Eigen::VectorXd& vout) { op_m.apply(vin, vout); },
+                            op_m.dim, 1, max_iter, tol, seed + 37ULL
+                        );
+                        (void)_p1; (void)_p2; (void)_p3; (void)_p4;
+                        (void)_m1; (void)_m2; (void)_m3; (void)_m4;
+                        obs.charge_gap = ev_p(0) + ev_m(0) - 2.0 * e0_min_sz;
+                    }
                 }
             }
         }
@@ -483,8 +521,14 @@ public:
                 lx, ly, n_layers, periodic_x, periodic_y,
                 tv, tpv, tprv, uv, jpv, vpv, viv, lp, hzv, n_up, n_down
             );
-            const double sc = std::max({1.0, std::abs(tv), std::abs(tprv), std::abs(uv), std::abs(jpv)});
-            it.lam = 6.0 * sc;
+            double max_abs_lp = 0.0;
+            for (double v : lp) max_abs_lp = std::max(max_abs_lp, std::abs(v));
+            const double sc = std::max(
+                1.0,
+                std::abs(tv) + std::abs(tpv) + std::abs(tprv) + std::abs(uv) +
+                    std::abs(jpv) + std::abs(vpv) + std::abs(viv) + std::abs(hzv) + max_abs_lp
+            );
+            it.lam = std::max(10.0, 6.0 * sc);
             it.model->build_pauli_hamiltonian_(0.0, it.h_phys, it.c_phys);
             it.model->build_pauli_hamiltonian_(it.lam, it.h_pen, it.c_pen);
             items.push_back(std::move(it));
@@ -2217,8 +2261,99 @@ private:
         obs.energy_per_spin = phys_e / static_cast<double>(P_);
         obs.mps_bond_entropies = bond_entropies;
         obs.mps_max_entropy = std::max(0.0, bond_entropies.maxCoeff());
-        const int hb_ml = std::clamp(2 * (n_sites_ / 2) - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
-        obs.half_cut_entropy = bond_entropies(hb_ml);
+        double s_half_exact = 0.0;
+        const int la_ml = n_sites_ / 2;
+        if (la_ml <= 0 || la_ml >= n_sites_) {
+            s_half_exact = 0.0;
+        } else if (la_ml % n_layers_ == 0) {
+            const int hb_ml = std::clamp((la_ml / n_layers_) * 2 * n_layers_ - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
+            s_half_exact = bond_entropies(hb_ml);
+        } else if (mode == 0 && n_layers_ <= 4) {
+            // Exact whole-site half-cut entropy across sites 0..la_ml-1 by mixed-canonical contraction
+            // of the central column [q0, q1) with exact fermionic Koszul swap sign (-1)^(n_uB * n_dA).
+            const int col_cut = la_ml / n_layers_;
+            const int r_rem = la_ml % n_layers_;
+            const int q0 = col_cut * 2 * n_layers_;
+            const int q1 = q0 + 2 * n_layers_;
+            auto t_work = tensors;
+            for (int q = 0; q < q0; ++q) {
+                const Eigen::Index dl = t_work[static_cast<size_t>(q)][0].rows();
+                const Eigen::Index dr = t_work[static_cast<size_t>(q)][0].cols();
+                Eigen::MatrixXcd m_l(2 * dl, dr);
+                m_l.topRows(dl) = t_work[static_cast<size_t>(q)][0];
+                m_l.bottomRows(dl) = t_work[static_cast<size_t>(q)][1];
+                Eigen::HouseholderQR<Eigen::MatrixXcd> qr(m_l);
+                const Eigen::Index k_r = std::min(2 * dl, dr);
+                Eigen::MatrixXcd q_mat = qr.householderQ() * Eigen::MatrixXcd::Identity(2 * dl, k_r);
+                Eigen::MatrixXcd r_mat = qr.matrixQR().topLeftCorner(k_r, dr).template triangularView<Eigen::Upper>();
+                t_work[static_cast<size_t>(q)][0] = q_mat.topRows(dl);
+                t_work[static_cast<size_t>(q)][1] = q_mat.bottomRows(dl);
+                t_work[static_cast<size_t>(q + 1)][0] = r_mat * t_work[static_cast<size_t>(q + 1)][0];
+                t_work[static_cast<size_t>(q + 1)][1] = r_mat * t_work[static_cast<size_t>(q + 1)][1];
+            }
+            for (int q = P_ - 1; q >= q1; --q) {
+                const Eigen::Index dl = t_work[static_cast<size_t>(q)][0].rows();
+                const Eigen::Index dr = t_work[static_cast<size_t>(q)][0].cols();
+                Eigen::MatrixXcd m_rt(2 * dr, dl);
+                m_rt.topRows(dr) = t_work[static_cast<size_t>(q)][0].transpose();
+                m_rt.bottomRows(dr) = t_work[static_cast<size_t>(q)][1].transpose();
+                Eigen::HouseholderQR<Eigen::MatrixXcd> qr(m_rt);
+                const Eigen::Index k_r = std::min(2 * dr, dl);
+                Eigen::MatrixXcd q_mat = qr.householderQ() * Eigen::MatrixXcd::Identity(2 * dr, k_r);
+                Eigen::MatrixXcd r_mat = qr.matrixQR().topLeftCorner(k_r, dl).template triangularView<Eigen::Upper>();
+                t_work[static_cast<size_t>(q)][0] = q_mat.topRows(dr).transpose();
+                t_work[static_cast<size_t>(q)][1] = q_mat.bottomRows(dr).transpose();
+                Eigen::MatrixXcd rt = r_mat.transpose();
+                t_work[static_cast<size_t>(q - 1)][0] = t_work[static_cast<size_t>(q - 1)][0] * rt;
+                t_work[static_cast<size_t>(q - 1)][1] = t_work[static_cast<size_t>(q - 1)][1] * rt;
+            }
+            const Eigen::Index chi_l = t_work[static_cast<size_t>(q0)][0].rows();
+            const Eigen::Index chi_r = t_work[static_cast<size_t>(q1 - 1)][0].cols();
+            const int n_left_bits = 2 * r_rem;
+            const int n_right_bits = 2 * (n_layers_ - r_rem);
+            const int dim_l = 1 << n_left_bits;
+            const int dim_r = 1 << n_right_bits;
+            Eigen::MatrixXcd m_cut = Eigen::MatrixXcd::Zero(chi_l * dim_l, chi_r * dim_r);
+            const int n_masks = 1 << (2 * n_layers_);
+            for (int mask = 0; mask < n_masks; ++mask) {
+                Eigen::MatrixXcd prod = t_work[static_cast<size_t>(q0)][mask & 1];
+                for (int k = 1; k < 2 * n_layers_; ++k) {
+                    prod = prod * t_work[static_cast<size_t>(q0 + k)][(mask >> k) & 1];
+                }
+                int idx_l = 0, idx_r = 0, n_ub = 0, n_da = 0;
+                for (int l = 0; l < r_rem; ++l) {
+                    const int bu = (mask >> l) & 1;
+                    const int bd = (mask >> (n_layers_ + l)) & 1;
+                    idx_l |= (bu << l) | (bd << (r_rem + l));
+                    n_da += bd;
+                }
+                for (int l = r_rem; l < n_layers_; ++l) {
+                    const int bu = (mask >> l) & 1;
+                    const int bd = (mask >> (n_layers_ + l)) & 1;
+                    const int lr = l - r_rem;
+                    idx_r |= (bu << lr) | (bd << ((n_layers_ - r_rem) + lr));
+                    n_ub += bu;
+                }
+                const double sgn = ((n_ub * n_da) & 1) ? -1.0 : 1.0;
+                m_cut.block(idx_l * chi_l, idx_r * chi_r, chi_l, chi_r) += sgn * prod;
+            }
+            Eigen::JacobiSVD<Eigen::MatrixXcd> svd(m_cut);
+            const Eigen::VectorXd sv = svd.singularValues();
+            Eigen::VectorXd probs = sv.array().square();
+            const double p_sum = probs.sum();
+            if (p_sum > 1e-30) {
+                probs /= p_sum;
+                double s_vn = 0.0;
+                for (Eigen::Index i = 0; i < probs.size(); ++i) {
+                    if (probs(i) > 1e-15) s_vn -= probs(i) * std::log(probs(i));
+                }
+                s_half_exact = std::max(0.0, s_vn);
+            }
+        } else {
+            const int hb_ml = std::clamp(std::max(1, n_plane_sites_ / 2) * 2 * n_layers_ - 1, 0, static_cast<int>(bond_entropies.size()) - 1);
+            s_half_exact = bond_entropies(hb_ml);
+        }
+        obs.half_cut_entropy = s_half_exact;
         obs.num_clifford_gates = static_cast<int>(clifford_gates.size());
         obs.disentangle_moves = disentangle_moves;
         int max_bd = 1;

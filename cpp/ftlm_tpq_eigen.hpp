@@ -3855,6 +3855,26 @@ inline TpqWightmanDynamicsOutputCpp run_tpq_realtime_dynamics_impl(
     const int64_t dim = sys.dim;
     const int r_samples = std::max(1, n_samples);
 
+    if (n_t <= 0) {
+        throw std::invalid_argument("temps_K must be non-empty.");
+    }
+    for (int ti = 0; ti < n_t; ++ti) {
+        if (!std::isfinite(temps_K(ti)) || temps_K(ti) <= 0.0) {
+            throw std::invalid_argument("temps_K must contain finite strictly positive temperatures.");
+        }
+    }
+    if (n_src <= 0) {
+        throw std::invalid_argument("source_sites must not be empty.");
+    }
+    for (int si = 0; si < n_src; ++si) {
+        const int r0 = source_sites[static_cast<std::size_t>(si)];
+        if (r0 < 0 || r0 >= n_sites) {
+            throw std::out_of_range(
+                "source_sites index " + std::to_string(r0) + " out of range [0, " + std::to_string(n_sites) + ")."
+            );
+        }
+    }
+
     auto apply_h_fn = [&](const VecCd& v, VecCd& w) { sys.apply_h(v, w); };
     const auto [elo, ehi] = estimate_spectral_bounds_3term(apply_h_fn, dim, seed, 36);
     const double c_center = 0.5 * (ehi + elo);

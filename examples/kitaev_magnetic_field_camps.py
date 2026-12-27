@@ -231,7 +231,7 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
     def _flush_ckpt(payload: dict) -> None:
         if save_checkpoint_path is not None:
             save_checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            save_checkpoint_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            save_checkpoint_path.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
 
     # =========================================================================
     # STAGE 1: 3x3 Cylinder (P = 18) Exact 2^18 Lanczos ED (Gap + Dynamical S(q,w))
@@ -328,7 +328,7 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
         gap_ok = (
             camps_gap_v >= 0.0
             and not bool(rch.get("ground_state_missed", False))
-            and (ed_gap_v <= 1e-4 or (0.5 < camps_gap_v / ed_gap_v < 2.0))
+            and abs(camps_gap_v - ed_gap_v) <= max(1.0e-3, 0.5 * ed_gap_v)
         )
         rec18 = {
                 "h": round(hv, 4),
@@ -363,7 +363,7 @@ def run_benchmark_suite(quick: bool = False, save_checkpoint_path: pathlib.Path 
             }
         if not gap_ok:
             rec18["note"] = (
-                "CAMPS excited-state gap is a variational upper bound / not converged to exact Lanczos gap at chi=48"
+                f"CAMPS excited-state gap is a variational upper bound / not converged to exact Lanczos gap at chi={chi_high}"
             )
         scan_18.append(rec18)
 
@@ -864,7 +864,7 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
                 e_tot = abs(float(r_row.get("energy_per_spin", 1.0))) * 36.0
                 var_tot = float(r_row.get("variance_per_spin", 0.0)) * 36.0
                 rel_v = var_tot / max(1e-12, e_tot * e_tot)
-                if rel_v > 5.0e-4:
+                if rel_v > 5.0e-4 or r_row.get("converged") is False:
                     svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.4" fill="#ffffff" stroke="{col_w}" stroke-width="1.2"/>')
                 else:
                     svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_w}"/>')
@@ -872,10 +872,17 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
                 e_tot = abs(float(r_row.get("energy_per_spin", 1.0))) * 36.0
                 var_tot = float(r_row.get("variance_per_spin", 0.0)) * 36.0
                 rel_v = var_tot / max(1e-12, e_tot * e_tot)
-                if rel_v > 5.0e-4:
+                if rel_v > 5.0e-4 or r_row.get("converged") is False:
                     svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.4" fill="#ffffff" stroke="{col_m}" stroke-width="1.2"/>')
                 else:
                     svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.2" fill="{col_m}"/>')
+        elif s_rows is scan24:
+            for r_row, (x, y) in zip(s_rows, pts_w):
+                if r_row.get("converged") is False:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.3" fill="#ffffff" stroke="{col_w}" stroke-width="1.2"/>')
+            for r_row, (x, y) in zip(s_rows, pts_m):
+                if r_row.get("converged") is False:
+                    svg.append(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="2.3" fill="#ffffff" stroke="{col_m}" stroke-width="1.2"/>')
 
     # Susceptibility dm_[111]/dh and 0.2 * (-d<W_p>/dh) on largest available cylinder
     ref_sus = scan36 if scan36 else (scan30 if scan30 else scan18)
@@ -970,10 +977,16 @@ def render_png(data: dict, out_png: pathlib.Path) -> None:
             svg.append(f'<polyline fill="none" stroke="{col}" stroke-width="1.9" points="' + " ".join(f"{x:.1f},{y:.1f}" for x, y in pts) + '"/>')
             xp, yp = map_pd(float(c_rec["peak_omega"]), boff + float(c_rec["peak_sqw"]))
             svg.append(f'<circle cx="{xp:.1f}" cy="{yp:.1f}" r="2.5" fill="{col}"/>')
+            h_lbl = (
+                f'h = {c_rec["h"]:.2f} (1 deg. GS, ω_pk = {c_rec["peak_omega"]:.2f})'
+                if abs(float(c_rec["h"])) < 1e-12
+                else f'h = {c_rec["h"]:.2f} (ω_pk = {c_rec["peak_omega"]:.2f})'
+            )
+            box_w = 166 if abs(float(c_rec["h"])) < 1e-12 else 128
             svg.append(
-                f'<rect x="{dx0 + 6:.1f}" y="{yb - 13:.1f}" width="128" height="11.5" rx="2.5" fill="#ffffff" opacity="0.84"/>'
+                f'<rect x="{dx0 + 6:.1f}" y="{yb - 13:.1f}" width="{box_w}" height="11.5" rx="2.5" fill="#ffffff" opacity="0.84"/>'
                 f'<text x="{dx0 + 9:.1f}" y="{yb - 4:.1f}" fill="{col}" font-size="8.1" font-weight="700">'
-                f'h = {c_rec["h"]:.2f} (ω_pk = {c_rec["peak_omega"]:.2f})</text>'
+                f'{h_lbl}</text>'
             )
 
     # Bottom of Panel (d): High-precision Chi-Scaling Table across Chiral QSL & Intermediate QSL
@@ -1158,6 +1171,36 @@ def refresh_converged_suite(data: dict) -> dict:
         for idx_r, r in enumerate(rows):
             r["chi_mag111"] = round(chi_m[idx_r], 5)
             r["neg_dflux_dh"] = round(dflx[idx_r], 5)
+    return _refresh_convergence_flags(data)
+
+
+def _refresh_convergence_flags(data: dict) -> dict:
+    """Apply consistent automatic convergence flags to scan_18 gaps and scan_24 variance rows."""
+    chi_hi = int(data.get("chi_high", 28))
+    for rec in data.get("scan_18", []):
+        ed_gap_v = float(rec.get("ed_gap", 0.0))
+        camps_gap_v = float(rec.get("camps_gap", 0.0))
+        gap_ok = (
+            camps_gap_v >= 0.0
+            and abs(camps_gap_v - ed_gap_v) <= max(1.0e-3, 0.5 * ed_gap_v)
+        )
+        rec["gap_converged"] = bool(gap_ok)
+        if not gap_ok:
+            rec["note"] = (
+                f"CAMPS excited-state gap is a variational upper bound / not converged to exact Lanczos gap at chi={chi_hi}"
+            )
+        else:
+            rec.pop("note", None)
+    for rec in data.get("scan_24", []):
+        var_ps = float(rec.get("variance_per_spin", 0.0))
+        rec["converged"] = bool(var_ps < 5.0e-4)
+        if not rec["converged"]:
+            rec["note"] = (
+                f"P=24 CAMPS variance_per_spin={var_ps:.5f} >= 5e-4 at chi={data.get('chi_p24', 56)} "
+                "(not converged to exact ground state in transition window)"
+            )
+        else:
+            rec.pop("note", None)
     return data
 
 
@@ -1166,6 +1209,7 @@ def main() -> None:
     parser.add_argument("--quick", action="store_true", help="Fast smoke run writing to /tmp")
     parser.add_argument("--plot-only", action="store_true", help="Re-render PNG from saved JSON")
     parser.add_argument("--refresh-converged", action="store_true", help="Refresh converged ED, DSF, P=18 gaps, P=24 transition window & h=0 susceptibility")
+    parser.add_argument("--refresh-flags", action="store_true", help="Re-evaluate convergence flags & re-render PNG from saved JSON")
     args = parser.parse_args()
 
     if args.quick:
@@ -1180,8 +1224,14 @@ def main() -> None:
         data = json.loads(json_path.read_text(encoding="utf-8"))
         data = refresh_converged_suite(data)
         data["software_provenance"] = __import__("equipoise").software_provenance()
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Saved refreshed {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
+    elif args.refresh_flags and json_path.exists():
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        data = _refresh_convergence_flags(data)
+        data["software_provenance"] = __import__("equipoise").software_provenance()
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
+        print(f"Saved flag-refreshed {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
     elif args.plot_only and json_path.exists():
         data = json.loads(json_path.read_text(encoding="utf-8"))
     else:
@@ -1189,7 +1239,7 @@ def main() -> None:
         data = run_benchmark_suite(quick=args.quick, save_checkpoint_path=ckpt)
         data["software_provenance"] = __import__("equipoise").software_provenance()
         json_path.parent.mkdir(parents=True, exist_ok=True)
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        json_path.write_text(json.dumps(data, indent=2, allow_nan=False), encoding="utf-8")
         print(f"Saved {json_path} ({json_path.stat().st_size:,d} bytes)", flush=True)
 
     render_png(data, png_path)

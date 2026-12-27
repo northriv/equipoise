@@ -2094,9 +2094,15 @@ private:
             obs.d_wave_sign_reversal_verified = (is_doped_2d && has_coupled_rungs && s_rung > 1e-2 && s_cross < -1e-2);
 
             const bool is_nonint = (std::abs(U_) <= 1e-12 && std::abs(V_) <= 1e-12 && std::abs(V_prime_) <= 1e-12);
+            double max_conn_2d = 0.0;
+            if (obs.pair_swave_conn.size() > 0) max_conn_2d = std::max(max_conn_2d, obs.pair_swave_conn.cwiseAbs().maxCoeff());
+            if (obs.pair_bond_singlet_conn.size() > 0) max_conn_2d = std::max(max_conn_2d, obs.pair_bond_singlet_conn.cwiseAbs().maxCoeff());
+            if (obs.pair_leg_singlet_conn.size() > 0) max_conn_2d = std::max(max_conn_2d, obs.pair_leg_singlet_conn.cwiseAbs().maxCoeff());
+            if (obs.pair_triplet_pwave_conn.size() > 0) max_conn_2d = std::max(max_conn_2d, obs.pair_triplet_pwave_conn.cwiseAbs().maxCoeff());
             if (is_nonint) {
-                obs.dominant_pairing_candidate =
-                    "none_free_fermion (non-interacting; connected pair correlations vanish identically)";
+                obs.dominant_pairing_candidate = (max_conn_2d <= 1e-6)
+                    ? "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    : "none_free_fermion_degenerate (non-interacting open-shell ground state; connected pair correlations are non-zero in an individual degenerate eigenstate)";
             } else if (!is_doped_2d && U_ > 1e-9 && std::isfinite(obs.mean_rung_sz_corr) &&
                        obs.mean_rung_sz_corr < -0.08 && std::isfinite(obs.double_occupancy) &&
                        obs.double_occupancy < 0.22) {
@@ -2135,9 +2141,14 @@ private:
             obs.pair_bond_singlet_conn_nonlocal_sum = s_bs;
             obs.pair_triplet_pwave_conn_nonlocal_sum = s_tp;
 
+            double max_conn_1d = 0.0;
+            if (obs.pair_swave_conn.size() > 0) max_conn_1d = std::max(max_conn_1d, obs.pair_swave_conn.cwiseAbs().maxCoeff());
+            if (obs.pair_bond_singlet_conn.size() > 0) max_conn_1d = std::max(max_conn_1d, obs.pair_bond_singlet_conn.cwiseAbs().maxCoeff());
+            if (obs.pair_triplet_pwave_conn.size() > 0) max_conn_1d = std::max(max_conn_1d, obs.pair_triplet_pwave_conn.cwiseAbs().maxCoeff());
             if (std::abs(U_) <= 1e-12 && std::abs(V_) <= 1e-12 && std::abs(V_prime_) <= 1e-12) {
-                obs.dominant_pairing_candidate =
-                    "none_free_fermion (non-interacting; connected pair correlations vanish identically)";
+                obs.dominant_pairing_candidate = (max_conn_1d <= 1e-6)
+                    ? "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    : "none_free_fermion_degenerate (non-interacting open-shell ground state; connected pair correlations are non-zero in an individual degenerate eigenstate)";
             } else {
                 std::vector<std::pair<double, std::string>> cands = {
                     {s_sw, "onsite_singlet_s_wave"},
@@ -2157,9 +2168,11 @@ private:
             double s_pw = 0.0;
             for (int r = 2; r < obs.pair_triplet_pwave_conn.size(); ++r) s_pw += obs.pair_triplet_pwave_conn(r);
             obs.pair_triplet_pwave_conn_nonlocal_sum = s_pw;
+            double max_conn_sl = (obs.pair_triplet_pwave_conn.size() > 0) ? obs.pair_triplet_pwave_conn.cwiseAbs().maxCoeff() : 0.0;
             if (std::abs(V_) <= 1e-12 && std::abs(V_prime_) <= 1e-12) {
-                obs.dominant_pairing_candidate =
-                    "none_free_fermion (non-interacting; connected pair correlations vanish identically)";
+                obs.dominant_pairing_candidate = (max_conn_sl <= 1e-6)
+                    ? "none_free_fermion (non-interacting; connected pair correlations vanish identically)"
+                    : "none_free_fermion_degenerate (non-interacting open-shell ground state; connected pair correlations are non-zero in an individual degenerate eigenstate)";
             } else {
                 obs.dominant_pairing_candidate =
                     (s_pw > 1e-4) ? "spinless_triplet_p_wave" : "none_enhancing (Luttinger / CDW regime)";

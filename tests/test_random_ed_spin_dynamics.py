@@ -619,13 +619,15 @@ def check_site_sources(led: h.Ledger, case: h.Case) -> None:
     x = exact_of(d["model"], unit, observable_g(d) if d["observable"] == "magnetic_moment" else np.eye(3))
     moment = exact_of(d["model"], unit, observable_g(d))  # the hyperfine field couples to the moment in any case
     srcs = d["sources"]
+    c_mod = cluster(d["model"])
+    orig_srcs = tuple(int(c_mod.active[v]) for v in srcs)
     chain = d["model"]["family"] == "heisenberg_xyz_chain"
     # Coldest first, against the order of cooling, so a result that ends up at the wrong temperature is seen.
     all_temps = np.array([0.5, 2.0]) * s / ref.KB_MEV_PER_K
     spec, kw = dynamics_spec(d)
     axes = ["xyz".index(a) for a in d["components"]]
     kw.update(
-        source_sites=srcs, observable=d["observable"], nmr_isotope=d["isotope"], hyperfine_T_per_muB=d["hyperfine"],
+        source_sites=orig_srcs, observable=d["observable"], nmr_isotope=d["isotope"], hyperfine_T_per_muB=d["hyperfine"],
         field_direction=d["field_axis"], larmor_freq_MHz=d["larmor"] * s / (1e-3 * UNIT_MEV["GHz"]),
         components=d["components"],
         omegas_meV=np.array([0.0, s]),  # the spectra are compared in `check_uniform_sources`; a short list saves time

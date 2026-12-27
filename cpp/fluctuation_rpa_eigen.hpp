@@ -20,6 +20,8 @@
 
 #include "flex_eigen.hpp"
 
+#include <random>
+
 namespace equipoise {
 
 namespace rpa_detail {
@@ -1545,62 +1547,211 @@ inline EliashbergCppResult solve_linearized_eliashberg_cpp(
         );
     };
 
-    const int k_max = std::min(max_iter, dim);
-    Eigen::MatrixXd q_basis(dim, k_max);
-    Eigen::VectorXd v0 = Eigen::Map<const Eigen::VectorXd>(v0_init_ptr, dim);
-    v0 /= v0.norm();
-    q_basis.col(0) = v0;
-
-    std::vector<double> alphas;
-    std::vector<double> betas;
-    alphas.reserve(static_cast<std::size_t>(k_max));
-    betas.reserve(static_cast<std::size_t>(k_max));
-    Eigen::VectorXd w(dim);
-    Eigen::VectorXd x_scaled(dim);
-
-    for (int it = 1; it <= k_max; ++it) {
-        apply_matvec(q_basis.col(it - 1), w, x_scaled);
-        alphas.push_back(q_basis.col(it - 1).dot(w));
-        auto q_cur = q_basis.leftCols(it);
-        for (int pass = 0; pass < 2; ++pass) {
-            Eigen::VectorXd ov = q_cur.transpose() * w;
-            w.noalias() -= q_cur * ov;
-        }
-        const double beta = w.norm();
-
-        Eigen::MatrixXd tri = Eigen::MatrixXd::Zero(it, it);
-        for (int j = 0; j < it; ++j) {
-            tri(j, j) = alphas[static_cast<std::size_t>(j)];
-            if (j + 1 < it) {
-                tri(j, j + 1) = betas[static_cast<std::size_t>(j)];
-                tri(j + 1, j) = betas[static_cast<std::size_t>(j)];
+    auto run_single_pass = [&](
+        const Eigen::VectorXd& v_start,
+        const Eigen::MatrixXd& deflate_cols,  // (dim, n_deflate)
+        int& out_iters,
+        Eigen::VectorXd& out_vals,
+        Eigen::MatrixXd& out_vecs,  // (take, dim)
+        Eigen::VectorXd& out_res
+    ) {
+        const int n_def = static_cast<int>(deflate_cols.cols());
+        Eigen::VectorXd v = v_start;
+        if (n_def > 0) {
+            for (int pass = 0; pass < 2; ++pass) {
+                Eigen::VectorXd ov = deflate_cols.transpose() * v;
+                v.noalias() -= deflate_cols * ov;
             }
         }
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(tri);
-        const Eigen::VectorXd& vals = eig.eigenvalues();
-        const Eigen::MatrixXd& vecs = eig.eigenvectors();
-        const int take = std::min(n_take_max, it);
-        Eigen::VectorXd ritz_res(take);
-        for (int k = 0; k < take; ++k) {
-            ritz_res(k) = std::abs(beta * vecs(it - 1, it - 1 - k));
+        const double nv = v.norm();
+        if (nv <= 1.0e-13) {
+            out_iters = 0;
+            out_vals.resize(0);
+            out_vecs.resize(0, dim);
+            out_res.resize(0);
+            return;
         }
-        const double scale = std::max(vals.cwiseAbs().maxCoeff(), 1.0e-300);
-        if ((it >= n_take_max && ritz_res.maxCoeff() <= tol * scale) || beta <= 1.0e-14 * scale || it == k_max) {
-            res.eigenvalues.resize(take);
-            res.y_vecs.resize(take, dim);
+        v /= nv;
+        const int avail = std::max(1, dim - n_def);
+        const int k_max = std::min(max_iter, avail);
+        Eigen::MatrixXd q_basis(dim, k_max);
+        q_basis.col(0) = v;
+
+        std::vector<double> alphas;
+        std::vector<double> betas;
+        alphas.reserve(static_cast<std::size_t>(k_max));
+        betas.reserve(static_cast<std::size_t>(k_max));
+        Eigen::VectorXd w(dim);
+        Eigen::VectorXd x_scaled(dim);
+
+        for (int it = 1; it <= k_max; ++it) {
+            apply_matvec(q_basis.col(it - 1), w, x_scaled);
+            if (n_def > 0) {
+                for (int pass = 0; pass < 2; ++pass) {
+                    Eigen::VectorXd ov = deflate_cols.transpose() * w;
+                    w.noalias() -= deflate_cols * ov;
+                }
+            }
+            alphas.push_back(q_basis.col(it - 1).dot(w));
+            auto q_cur = q_basis.leftCols(it);
+            for (int pass = 0; pass < 2; ++pass) {
+                Eigen::VectorXd ov = q_cur.transpose() * w;
+                w.noalias() -= q_cur * ov;
+            }
+            if (n_def > 0) {
+                Eigen::VectorXd ov = deflate_cols.transpose() * w;
+                w.noalias() -= deflate_cols * ov;
+            }
+            const double beta = w.norm();
+
+            Eigen::MatrixXd tri = Eigen::MatrixXd::Zero(it, it);
+            for (int j = 0; j < it; ++j) {
+                tri(j, j) = alphas[static_cast<std::size_t>(j)];
+                if (j + 1 < it) {
+                    tri(j, j + 1) = betas[static_cast<std::size_t>(j)];
+                    tri(j + 1, j) = betas[static_cast<std::size_t>(j)];
+                }
+            }
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig(tri);
+            const Eigen::VectorXd& vals = eig.eigenvalues();
+            const Eigen::MatrixXd& vecs = eig.eigenvectors();
+            const int take = std::min(n_take_max, it);
+            Eigen::VectorXd ritz_res(take);
             for (int k = 0; k < take; ++k) {
-                const int col = it - 1 - k;
-                res.eigenvalues(k) = vals(col);
-                res.y_vecs.row(k) = (q_cur * vecs.col(col)).transpose();
+                ritz_res(k) = std::abs(beta * vecs(it - 1, it - 1 - k));
             }
-            res.iterations = it;
-            res.residuals = ritz_res;
-            return res;
+            const double scale = std::max(vals.cwiseAbs().maxCoeff(), 1.0e-300);
+            if ((it >= n_take_max && ritz_res.maxCoeff() <= tol * scale) || beta <= 1.0e-14 * scale || it == k_max) {
+                out_vals.resize(take);
+                out_vecs.resize(take, dim);
+                for (int k = 0; k < take; ++k) {
+                    const int col = it - 1 - k;
+                    out_vals(k) = vals(col);
+                    out_vecs.row(k) = (q_cur * vecs.col(col)).transpose();
+                }
+                out_iters = it;
+                out_res = ritz_res;
+                return;
+            }
+            betas.push_back(beta);
+            q_basis.col(it) = w / beta;
         }
-        betas.push_back(beta);
-        q_basis.col(it) = w / beta;
+        throw std::runtime_error("solve_linearized_eliashberg_cpp: unreachable");
+    };
+
+    Eigen::VectorXd v0 = Eigen::Map<const Eigen::VectorXd>(v0_init_ptr, dim);
+    Eigen::MatrixXd empty_def(dim, 0);
+    int it0 = 0;
+    Eigen::VectorXd vals0;
+    Eigen::MatrixXd vecs0;
+    Eigen::VectorXd res0;
+    run_single_pass(v0, empty_def, it0, vals0, vecs0, res0);
+
+    if (n_take_max <= 1 || max_iter < 2 || vals0.size() == 0) {
+        res.eigenvalues = vals0;
+        res.y_vecs = vecs0;
+        res.iterations = it0;
+        res.residuals = res0;
+        return res;
     }
-    throw std::runtime_error("solve_linearized_eliashberg_cpp: unreachable");
+    double scale = std::max(vals0.cwiseAbs().maxCoeff(), 1.0e-300);
+    if (res0.maxCoeff() > std::max(10.0 * tol, 1.0e-4) * scale) {
+        res.eigenvalues = vals0;
+        res.y_vecs = vecs0;
+        res.iterations = it0;
+        res.residuals = res0;
+        return res;
+    }
+
+    std::vector<double> bank_vals;
+    std::vector<Eigen::VectorXd> bank_vecs;
+    std::vector<double> bank_res;
+    for (int i = 0; i < vals0.size(); ++i) {
+        bank_vals.push_back(vals0(i));
+        bank_vecs.push_back(vecs0.row(i).transpose());
+        bank_res.push_back(res0(i));
+    }
+    int total_it = it0;
+
+    for (int p_idx = 0; p_idx < n_take_max; ++p_idx) {
+        const int n_bank = static_cast<int>(bank_vecs.size());
+        if (n_bank >= dim) {
+            break;
+        }
+        Eigen::MatrixXd u_cols(dim, n_bank);
+        for (int j = 0; j < n_bank; ++j) {
+            u_cols.col(j) = bank_vecs[static_cast<std::size_t>(j)];
+        }
+        std::mt19937_64 rng(static_cast<std::uint64_t>(1009 * (p_idx + 1) + dim));
+        std::normal_distribution<double> ndist(0.0, 1.0);
+        Eigen::VectorXd v_try(dim);
+        for (int i = 0; i < dim; ++i) {
+            v_try(i) = ndist(rng);
+        }
+        int itp = 0;
+        Eigen::VectorXd vp;
+        Eigen::MatrixXd vecp;
+        Eigen::VectorXd resp;
+        run_single_pass(v_try, u_cols, itp, vp, vecp, resp);
+        total_it += itp;
+        if (vp.size() == 0) {
+            break;
+        }
+        scale = std::max(scale, vp.cwiseAbs().maxCoeff());
+        double cutoff = -std::numeric_limits<double>::infinity();
+        if (static_cast<int>(bank_vals.size()) >= n_take_max) {
+            std::vector<double> sorted_v = bank_vals;
+            std::sort(sorted_v.begin(), sorted_v.end(), std::greater<double>());
+            cutoff = sorted_v[static_cast<std::size_t>(n_take_max - 1)];
+            if (vp(0) <= cutoff - 1.0e-9 * scale) {
+                break;
+            }
+        }
+        int added = 0;
+        for (int i = 0; i < vp.size(); ++i) {
+            if (static_cast<int>(bank_vals.size()) >= n_take_max && vp(i) <= cutoff - 1.0e-9 * scale) {
+                continue;
+            }
+            Eigen::VectorXd cand = vecp.row(i).transpose();
+            const int nb_cur = static_cast<int>(bank_vecs.size());
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int j = 0; j < nb_cur; ++j) {
+                    cand.noalias() -= bank_vecs[static_cast<std::size_t>(j)].dot(cand) * bank_vecs[static_cast<std::size_t>(j)];
+                }
+            }
+            const double nc = cand.norm();
+            if (nc > 0.5) {
+                bank_vecs.push_back(cand / nc);
+                bank_vals.push_back(vp(i));
+                bank_res.push_back(resp(i));
+                ++added;
+            }
+        }
+        if (added == 0) {
+            break;
+        }
+    }
+
+    const int n_all = static_cast<int>(bank_vals.size());
+    std::vector<int> order(static_cast<std::size_t>(n_all));
+    for (int i = 0; i < n_all; ++i) {
+        order[static_cast<std::size_t>(i)] = i;
+    }
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        return bank_vals[static_cast<std::size_t>(a)] > bank_vals[static_cast<std::size_t>(b)];
+    });
+    const int n_out = std::min(n_take_max, n_all);
+    res.eigenvalues.resize(n_out);
+    res.y_vecs.resize(n_out, dim);
+    res.residuals.resize(n_out);
+    for (int k = 0; k < n_out; ++k) {
+        const int idx = order[static_cast<std::size_t>(k)];
+        res.eigenvalues(k) = bank_vals[static_cast<std::size_t>(idx)];
+        res.y_vecs.row(k) = bank_vecs[static_cast<std::size_t>(idx)].transpose();
+        res.residuals(k) = bank_res[static_cast<std::size_t>(idx)];
+    }
+    res.iterations = total_it;
+    return res;
 }
 
 }  // namespace equipoise

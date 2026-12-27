@@ -115,12 +115,16 @@ class TestStage7AuditRegressions(unittest.TestCase):
             cmc.ClassicalSpinLattice.from_spec(eq.SpinModelSpec(family="tj_2d", l1=2, l2=2, t=1.0, J=0.4, n_holes=1))
 
         # analytic: FM chain with boundary='ring' has dispersion omega(q) = h + 2|J|S(1 - cos q)
+        q_noncluster = 0.37
         sp_fm = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="ring", J=-1.0, hz=0.5)
-        lw = lswt.LinearSpinWaveModel.from_spec(sp_fm).solve_spectrum(np.array([[0.0], [math.pi]]))
+        lw = lswt.LinearSpinWaveModel.from_spec(sp_fm).solve_spectrum(np.array([[0.0], [q_noncluster], [math.pi]]))
         w_min = float(np.min(lw["omegas_meV"][0]))
-        w_max = float(np.max(lw["omegas_meV"][1]))
+        w_mid = float(np.min(lw["omegas_meV"][1]))
+        w_max = float(np.max(lw["omegas_meV"][2]))
         # analytic: gap at q=0 is h = 0.5, zone boundary at q=pi is h + 2|J|S*2 = 0.5 + 2.0 = 2.5
         self.assertTrue(within(abs(w_max - w_min - 2.0), 1.0e-8))
+        # analytic: non-cluster momentum q = 0.37 satisfies omega(q) = 0.5 + 1.0 * (1 - cos(q))
+        self.assertTrue(within(abs(w_mid - (0.5 + (1.0 - math.cos(q_noncluster)))), 1.0e-8))
 
     def test_wp25_cpp_torus_parity_and_unit_invariant_quality(self) -> None:
         # analytic: C++ Kitaev torus zero_field_majorana_ground_energy must match Python parity-projected exact energy

@@ -398,8 +398,20 @@ class TJLatticeModel:
             self.ly = int(ly)
             self.n_layers = int(n_layers)
             self.n_sites = self.lx * self.ly * self.n_layers
-            self.bc_x = "periodic" if str(bc_x).lower() in ("periodic", "pbc", "torus", "ring") else "open"
-            self.bc_y = "periodic" if str(bc_y).lower() in ("periodic", "pbc", "torus", "cylinder") else "open"
+            bcx_norm = str(bc_x).strip().lower()
+            bcy_norm = str(bc_y).strip().lower()
+            if bcx_norm in ("periodic", "pbc", "torus", "ring"):
+                self.bc_x = "periodic"
+            elif bcx_norm in ("open", "obc"):
+                self.bc_x = "open"
+            else:
+                raise ValueError(f"Unknown boundary condition bc_x={bc_x!r}; expected 'open' or 'periodic'.")
+            if bcy_norm in ("periodic", "pbc", "torus", "cylinder", "ring"):
+                self.bc_y = "periodic"
+            elif bcy_norm in ("open", "obc"):
+                self.bc_y = "open"
+            else:
+                raise ValueError(f"Unknown boundary condition bc_y={bc_y!r}; expected 'open' or 'periodic'.")
 
         self.t = float(t)
         self.t_prime = float(t_prime)
@@ -2415,7 +2427,7 @@ class TJLatticeModel:
             )
             best_mps = [np.asarray(a, dtype=np.float64) for a in cpp_out["mps_tensors"]]
             e_phys = float(cpp_out["energy"])
-            e_var = float(cpp_out["energy_variance"])
+            e_var = float(cpp_out["energy_variance"]) if compute_variance else None
             sweep_energies = np.asarray(cpp_out["sweep_energies"], dtype=np.float64).tolist()
             max_chi_used = int(cpp_out["max_bond_dim_used"])
         else:
@@ -2967,7 +2979,7 @@ class TJLatticeModel:
         method: str,
         backend_used: str,
         energy: float,
-        energy_variance: float,
+        energy_variance: float | None,
         intra_gap: float | None,
         spin_gap: float | None,
         lanczos_iters: int,
@@ -3058,8 +3070,10 @@ class TJLatticeModel:
             "energy": float(energy),
             "energy_per_site": float(energy) / float(self.n_sites),
             "energy_per_spin": float(energy) / float(self.n_sites),
-            "energy_variance": float(energy_variance),
-            "energy_variance_per_site2": float(energy_variance) / float(self.n_sites * self.n_sites),
+            "energy_variance": None if energy_variance is None else float(energy_variance),
+            "energy_variance_per_site2": (
+                None if energy_variance is None else float(energy_variance) / float(self.n_sites * self.n_sites)
+            ),
             "gap": gap_primary,
             "intra_sector_gap": intra_gap,
             "spin_gap": spin_gap,
@@ -3098,6 +3112,11 @@ def compute_tj_pair_binding(
     `Delta_pair < 0` signals a bound hole pair (attractive pairing glue, e.g. 2-leg/bilayer
     `J_perp` rung singlets or 2D `t-J` plaquettes), whereas `Delta_pair > 0` indicates hole repulsion.
     """
+    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
+        raise ValueError(
+            "Dzyaloshinskii-Moriya interaction Dm is not supported by compute_tj_pair_binding; "
+            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
+        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
@@ -3161,6 +3180,8 @@ def compute_tj_pair_binding(
     energies: Dict[int, float] = {}
     results: Dict[int, Dict[str, Any]] = {}
     slv = str(solver).strip().lower()
+    if slv not in ("auto", "ed", "mps", "dmrg"):
+        raise ValueError(f"Unknown solver={solver!r} in compute_tj_pair_binding; expected 'auto', 'ed', or 'mps'.")
     has_sz_field = bool(np.any(np.abs(base.site_hz) > 1.0e-15))
     max_ed = base.MAX_SECTOR_ED_DIM_CPP if (use_cpp and HAS_TJ_CPP) else base.MAX_SECTOR_ED_DIM_PY
     for nh in (0, 1, 2):
@@ -3800,14 +3821,19 @@ def run_tj_thermodynamics(
     from .lab import SolverRefusalError
     from .tpq import _estimate_spectral_bounds_3term_py, _scaled_bessel_i_series_py
 
+    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
+        raise ValueError(
+            "Dzyaloshinskii-Moriya interaction Dm is not supported by run_tj_thermodynamics; "
+            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
+        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
     escale = float(energy_scale_meV)
     betas = 1.0 / (KB_MEV_PER_K * temps)
     order_asc = np.argsort(betas)
@@ -4421,6 +4447,11 @@ def compute_tj_dynamical_response(
     from .lab import SolverRefusalError
     from .multilayer_hubbard import _reorth_real_lanczos
 
+    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
+        raise ValueError(
+            "Dzyaloshinskii-Moriya interaction Dm is not supported by compute_tj_dynamical_response; "
+            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
+        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")

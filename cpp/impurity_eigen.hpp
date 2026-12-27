@@ -387,7 +387,10 @@ public:
         obs.energy_per_site = e0 / static_cast<double>(L);
         obs.energy_per_spin = e0 / static_cast<double>(P_);
         obs.energy_variance = e_var;
-        obs.converged = (e_var <= std::max(1e-10, 1e-8 * std::max(1.0, e0 * e0)));
+        const double res_norm = std::sqrt(std::max(0.0, e_var));
+        const bool base_conv = (e_var <= std::max(1e-10, 1e-8 * std::max(1.0, e0 * e0)));
+        const bool gap_conv = (!std::isfinite(gap_val) || gap_val <= 1e-12 || res_norm <= 1e-2 * gap_val);
+        obs.converged = (base_conv && gap_conv);
         obs.gap = gap_val;
         obs.spin_gap = spin_gap;
         obs.half_cut_entropy = s_half;
@@ -1122,75 +1125,125 @@ private:
             return {e0, gap, std::move(psi)};
         }
 
-        const int m_max = std::min(max_iter, dim);
+        const int m_sub = std::min(dim, std::max(40, std::min(max_iter, 120)));
+        const int k_keep_max = std::min(8, std::max(2, m_sub / 4));
+        const int max_restarts = 25;
         std::mt19937_64 rng(seed);
         std::normal_distribution<double> nd(0.0, 1.0);
-        Eigen::MatrixXd V(dim, m_max);
+
+        Eigen::MatrixXd V(dim, m_sub);
         for (int i = 0; i < dim; ++i) V(i, 0) = nd(rng);
         V.col(0).normalize();
 
-        std::vector<double> alphas;
-        std::vector<double> betas;
-        alphas.reserve(static_cast<size_t>(m_max));
-        betas.reserve(static_cast<size_t>(m_max));
-        double prev_e0 = std::numeric_limits<double>::infinity();
+        Eigen::MatrixXd T = Eigen::MatrixXd::Zero(m_sub, m_sub);
         RowMajorMat w_mat(sec.du, sec.dd);
-        int used_m = 0;
 
-        for (int it = 0; it < m_max; ++it) {
-            Eigen::Map<const RowMajorMat> v_map(V.col(it).data(), sec.du, sec.dd);
-            sec.apply(v_map, w_mat);
-            Eigen::VectorXd w = Eigen::Map<const Eigen::VectorXd>(w_mat.data(), dim);
-            if (it > 0) {
-                w.noalias() -= betas[static_cast<size_t>(it - 1)] * V.col(it - 1);
-            }
-            const double a_k = V.col(it).dot(w);
-            alphas.push_back(a_k);
-            w.noalias() -= a_k * V.col(it);
-            if (it > 0) {
-                Eigen::VectorXd ov = V.leftCols(it + 1).transpose() * w;
-                w.noalias() -= V.leftCols(it + 1) * ov;
-            }
-            const double b_k = w.norm();
-            used_m = it + 1;
-            if (b_k < 1e-13 || it == m_max - 1) {
-                break;
-            }
-            betas.push_back(b_k);
-            V.col(it + 1) = w / b_k;
+        double best_e0 = 0.0;
+        double best_gap = compute_gap ? 0.0 : std::numeric_limits<double>::quiet_NaN();
+        Eigen::VectorXd best_psi = V.col(0);
 
-            if (it >= 10 && it % 5 == 0) {
-                Eigen::MatrixXd tri = Eigen::MatrixXd::Zero(used_m, used_m);
-                for (int r = 0; r < used_m; ++r) tri(r, r) = alphas[static_cast<size_t>(r)];
-                for (int r = 0; r < used_m - 1; ++r) {
-                    tri(r, r + 1) = betas[static_cast<size_t>(r)];
-                    tri(r + 1, r) = betas[static_cast<size_t>(r)];
+        int start_it = 0;
+        for (int restart = 0; restart <= max_restarts; ++restart) {
+            int used_m = start_it;
+            double b_last = 0.0;
+            Eigen::VectorXd w_last = Eigen::VectorXd::Zero(dim);
+
+            for (int it = start_it; it < m_sub; ++it) {
+                Eigen::Map<const RowMajorMat> v_map(V.col(it).data(), sec.du, sec.dd);
+                sec.apply(v_map, w_mat);
+                Eigen::VectorXd w = Eigen::Map<const Eigen::VectorXd>(w_mat.data(), dim);
+
+                // Project against current orthonormal basis V(:, 0..it) (CGS2 for full reorthogonalization)
+                Eigen::VectorXd h_col = V.leftCols(it + 1).transpose() * w;
+                w.noalias() -= V.leftCols(it + 1) * h_col;
+                Eigen::VectorXd corr = V.leftCols(it + 1).transpose() * w;
+                w.noalias() -= V.leftCols(it + 1) * corr;
+                h_col += corr;
+
+                for (int r = 0; r <= it; ++r) {
+                    T(r, it) = h_col(r);
+                    T(it, r) = h_col(r);
                 }
-                Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tri, Eigen::EigenvaluesOnly);
-                const double cur_e0 = ts.eigenvalues()(0);
-                if (!compute_gap && std::abs(cur_e0 - prev_e0) < tol) {
+
+                used_m = it + 1;
+                b_last = w.norm();
+                if (b_last < 1e-13 || it == m_sub - 1) {
+                    w_last = w;
                     break;
                 }
-                prev_e0 = cur_e0;
+                T(it + 1, it) = b_last;
+                T(it, it + 1) = b_last;
+                V.col(it + 1) = w / b_last;
             }
+
+            Eigen::MatrixXd T_sub = 0.5 * (T.topLeftCorner(used_m, used_m) + T.topLeftCorner(used_m, used_m).transpose());
+            Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(T_sub);
+            const Eigen::VectorXd& ev = ts.eigenvalues();
+            const Eigen::MatrixXd& U = ts.eigenvectors();
+
+            best_e0 = ev(0);
+            const double gap_est = (used_m >= 2) ? std::max(0.0, ev(1) - ev(0)) : 0.0;
+            best_gap = compute_gap ? gap_est : std::numeric_limits<double>::quiet_NaN();
+            best_psi = V.leftCols(used_m) * U.col(0);
+            best_psi.normalize();
+
+            const double res0 = b_last * std::abs(U(used_m - 1, 0));
+            const double res1 = (used_m >= 2) ? (b_last * std::abs(U(used_m - 1, 1))) : 0.0;
+            const double scale_e = std::max(1.0, std::abs(best_e0));
+            const double res_tol = std::max(
+                1e-12 * scale_e,
+                std::min(std::max(tol, 1e-10) * scale_e, 1e-3 * std::max(gap_est, 1e-8))
+            );
+            const bool conv0 = (res0 <= res_tol);
+            const bool conv1 = (!compute_gap || used_m < 2 || res1 <= 10.0 * res_tol);
+            if (conv0 && conv1) {
+                break;
+            }
+            if (restart == max_restarts || used_m >= dim) {
+                break;
+            }
+
+            // Thick restart: keep lowest k_keep Ritz vectors + normalized residual vector
+            const int k_keep = std::min(k_keep_max, used_m - 2);
+            if (k_keep < 1) {
+                break;
+            }
+            Eigen::MatrixXd V_new = V.leftCols(used_m) * U.leftCols(k_keep);
+            V.leftCols(k_keep) = V_new;
+            if (b_last < 1e-13) {
+                // Lucky invariant subspace; inject a fresh orthogonal random vector to catch missed sectors
+                Eigen::VectorXd fresh(dim);
+                for (int i = 0; i < dim; ++i) fresh(i) = nd(rng);
+                Eigen::VectorXd ov = V.leftCols(k_keep).transpose() * fresh;
+                fresh.noalias() -= V.leftCols(k_keep) * ov;
+                ov = V.leftCols(k_keep).transpose() * fresh;
+                fresh.noalias() -= V.leftCols(k_keep) * ov;
+                const double fn = fresh.norm();
+                if (fn < 1e-13) break;
+                V.col(k_keep) = fresh / fn;
+                T.setZero();
+                for (int r = 0; r < k_keep; ++r) T(r, r) = ev(r);
+            } else {
+                Eigen::VectorXd r_vec = w_last / b_last;
+                Eigen::VectorXd ov = V.leftCols(k_keep).transpose() * r_vec;
+                r_vec.noalias() -= V.leftCols(k_keep) * ov;
+                const double rn = r_vec.norm();
+                if (rn < 1e-13) break;
+                V.col(k_keep) = r_vec / rn;
+                T.setZero();
+                for (int r = 0; r < k_keep; ++r) {
+                    T(r, r) = ev(r);
+                    const double coup = b_last * U(used_m - 1, r);
+                    T(r, k_keep) = coup;
+                    T(k_keep, r) = coup;
+                }
+            }
+            start_it = k_keep;
         }
 
-        Eigen::MatrixXd tri = Eigen::MatrixXd::Zero(used_m, used_m);
-        for (int r = 0; r < used_m; ++r) tri(r, r) = alphas[static_cast<size_t>(r)];
-        for (int r = 0; r < static_cast<int>(betas.size()) && r + 1 < used_m; ++r) {
-            tri(r, r + 1) = betas[static_cast<size_t>(r)];
-            tri(r + 1, r) = betas[static_cast<size_t>(r)];
-        }
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> ts(tri);
-        const double e0 = ts.eigenvalues()(0);
-        const double gap = compute_gap
-                               ? ((used_m >= 2) ? std::max(0.0, ts.eigenvalues()(1) - e0) : 0.0)
-                               : std::numeric_limits<double>::quiet_NaN();
-        Eigen::VectorXd psi_vec = V.leftCols(used_m) * ts.eigenvectors().col(0);
-        psi_vec.normalize();
         RowMajorMat psi_out(sec.du, sec.dd);
-        Eigen::Map<Eigen::VectorXd>(psi_out.data(), dim) = psi_vec;
-        return {e0, gap, std::move(psi_out)};
+        Eigen::Map<Eigen::VectorXd>(psi_out.data(), dim) = best_psi;
+        return {best_e0, best_gap, std::move(psi_out)};
     }
 
     static void append_lanczos_poles_(

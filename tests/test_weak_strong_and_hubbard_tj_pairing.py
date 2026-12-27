@@ -108,7 +108,7 @@ def _run_hubbard_to_tj_pair_binding_and_pairing_convergence() -> None:
 def _run_weak_vs_strong_bilayer_five_solver_crossover() -> None:
     """RPA, Eliashberg, FLEX, Hubbard ED, and t-J ED all track the bilayer d_{x^2-y^2} -> s+- crossover."""
     m_weak = MultilayerHubbardModel(
-        2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=8.0, n_up=3, n_down=3
+        2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=4.0, n_up=3, n_down=3
     )
     m_strong = MultilayerHubbardModel(
         2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.95, U=8.0, n_up=3, n_down=3
@@ -123,7 +123,7 @@ def _run_weak_vs_strong_bilayer_five_solver_crossover() -> None:
         nk_eliashberg=12,
         n_matsubara=12,
         include_flex=True,
-        flex_kernel=hubbard_kernel([0, 1], 360.0),
+        flex_kernel=hubbard_kernel([0, 1], 240.0),
         nk_flex=(12, 12),
         n_freq_flex=24,
         include_tj=True,

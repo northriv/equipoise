@@ -145,6 +145,8 @@ class ClassicalSpinLattice:
         spin_length: float = 0.5,
         onsite_anisotropy_meV: np.ndarray | None = None,
         eff_field_meV: np.ndarray | Sequence[float] = (0.0, 0.0, 0.0),
+        pinned_field_meV: np.ndarray | Sequence[float] | None = None,
+        uniform_field_meV: np.ndarray | Sequence[float] | None = None,
         g_tensor: np.ndarray | None = None,
         g_tensors: np.ndarray | None = None,
         site_positions: np.ndarray | None = None,
@@ -199,6 +201,24 @@ class ClassicalSpinLattice:
             self.eff_field_meV = np.broadcast_to(hf[None, :], (self.num_sites, 3)).copy()
         else:
             self.eff_field_meV = hf.reshape(self.num_sites, 3).copy()
+
+        if pinned_field_meV is None:
+            self.pinned_field_meV = np.zeros((self.num_sites, 3), dtype=np.float64)
+        else:
+            pf = np.asarray(pinned_field_meV, dtype=np.float64)
+            if pf.shape == (3,):
+                self.pinned_field_meV = np.broadcast_to(pf[None, :], (self.num_sites, 3)).copy()
+            else:
+                self.pinned_field_meV = pf.reshape(self.num_sites, 3).copy()
+
+        if uniform_field_meV is None:
+            self.uniform_field_meV = self.eff_field_meV - self.pinned_field_meV
+        else:
+            uf = np.asarray(uniform_field_meV, dtype=np.float64)
+            if uf.shape == (3,):
+                self.uniform_field_meV = np.broadcast_to(uf[None, :], (self.num_sites, 3)).copy()
+            else:
+                self.uniform_field_meV = uf.reshape(self.num_sites, 3).copy()
 
         self.g_tensor = (
             2.0 * np.eye(3, dtype=np.float64)
@@ -366,7 +386,8 @@ class ClassicalSpinLattice:
         if sp.family == "custom_spin_lattice":
             od = sp.metadata.get("operator_dictionary", {}) if isinstance(sp.metadata, Mapping) else {}
             site_g = od.get("site_g_tensors") if isinstance(od, Mapping) else None
-            return sp.to_spin_graph().to_classical_spin_lattice(
+            g_custom = sp.to_spin_graph()
+            cl_custom = g_custom.to_classical_spin_lattice(
                 spin_length=s_len,
                 energy_unit=u_str,
                 energy_scale_meV=e_scale,
@@ -374,6 +395,16 @@ class ClassicalSpinLattice:
                 g_tensor_override=g_tensor_override,
                 site_g_tensors=site_g,
             )
+            vac_set_c = set(g_custom.vacancy_sites)
+            act_c = [i for i in range(g_custom.num_sites) if i not in vac_set_c]
+            pinned_c = np.zeros((len(act_c), 3), dtype=np.float64)
+            for idx_a, orig_i in enumerate(act_c):
+                pinned_c[idx_a] += e_scale * g_custom.local_fields[orig_i]
+                if abs(g_custom.pinning_field) > 1.0e-15 and int(g_custom.three_color_labels[orig_i]) == g_custom.pinning_sublattice:
+                    pinned_c[idx_a, 2] += e_scale * g_custom.pinning_field
+            cl_custom.pinned_field_meV = pinned_c
+            cl_custom.uniform_field_meV = cl_custom.eff_field_meV - pinned_c
+            return cl_custom
 
         if sp.is_frustrated_2d_spin:
             has_xy_aniso = (sp.Jx is not None or sp.Jy is not None) and (
@@ -393,11 +424,13 @@ class ClassicalSpinLattice:
             n_sites = len(act)
             pos = fm2.site_positions[act]
             sub_lbl = fm2.three_color_labels[act]
-            h_eff = np.broadcast_to(h_eff_base[None, :], (n_sites, 3)).copy()
+            h_uniform = np.broadcast_to(h_eff_base[None, :], (n_sites, 3)).copy()
+            h_pinned = np.zeros((n_sites, 3), dtype=np.float64)
             if abs(fm2.pinning_field) > 1.0e-15:
                 for idx_a, s_orig in enumerate(act):
                     if int(fm2.three_color_labels[s_orig]) == int(fm2.pinning_sublattice):
-                        h_eff[idx_a, 2] += e_scale * fm2.pinning_field
+                        h_pinned[idx_a, 2] += e_scale * fm2.pinning_field
+            h_eff = h_uniform + h_pinned
             for b in fm2.bonds:
                 if b.u in s_map and b.v in s_map:
                     if jx_ov is not None and jy_ov is not None and b.kind in ("nn", "dimer"):
@@ -411,6 +444,8 @@ class ClassicalSpinLattice:
                 bonds_mev,
                 spin_length=s_len,
                 eff_field_meV=h_eff,
+                pinned_field_meV=h_pinned,
+                uniform_field_meV=h_uniform,
                 g_tensor=g_phys,
                 site_positions=pos,
                 sublattice_labels=sub_lbl,
@@ -886,14 +921,17 @@ def run_classical_spin_mc(
                 else lat.g_tensor
             )
             new_gt = None if g_tensor_override is not None else (lat.g_tensors if lat.has_site_g_tensors else None)
+            new_pinned = ratio * lat.pinned_field_meV
             if field_tesla is not None:
                 b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
                 if new_gt is not None:
                     h_zeeman = MUB_MEV_PER_T * np.einsum("a,nab->nb", b_t, new_gt)
                 else:
                     h_zeeman = np.broadcast_to((MUB_MEV_PER_T * (b_t @ new_g))[None, :], (lat.num_sites, 3)).copy()
-                new_h = ratio * lat.eff_field_meV + h_zeeman
+                new_uniform = h_zeeman
+                new_h = new_pinned + new_uniform
             else:
+                new_uniform = ratio * lat.uniform_field_meV
                 new_h = ratio * lat.eff_field_meV
             lat = ClassicalSpinLattice(
                 lat.num_sites,
@@ -901,6 +939,8 @@ def run_classical_spin_mc(
                 spin_length=new_s,
                 onsite_anisotropy_meV=(ratio * lat.onsite_K_meV if lat.has_onsite_anisotropy else None),
                 eff_field_meV=new_h,
+                pinned_field_meV=new_pinned,
+                uniform_field_meV=new_uniform,
                 g_tensor=new_g,
                 g_tensors=new_gt,
                 site_positions=lat.site_positions,

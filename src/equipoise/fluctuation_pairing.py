@@ -577,7 +577,15 @@ def hubbard_kernel(
     sites = [int(s) for s in orbital_site_indices]
     if len(set(sites)) != len(sites):
         raise ValueError("hubbard_kernel needs one orbital per site; use local_interaction_kernel otherwise.")
-    u_vals = [float(U)] * len(sites) if isinstance(U, (int, float, np.floating)) else [float(v) for v in U]
+    if isinstance(U, (int, float, np.integer, np.floating)):
+        u_vals = [float(U)] * len(sites)
+    else:
+        u_vals = [float(v) for v in U]
+        if len(u_vals) != len(sites):
+            raise ValueError(
+                f"hubbard_kernel received {len(u_vals)} U values for {len(sites)} orbital(s); "
+                "pass a scalar or one U value per orbital."
+            )
     tensors = {s: np.full((1, 1, 1, 1), u_vals[a], dtype=np.complex128) for a, s in enumerate(sites)}
     return local_interaction_kernel(sites, tensors, pairs=pairs, description="on-site Hubbard U")
 
@@ -1719,7 +1727,7 @@ _IRREP_HINTS = {
 }
 
 
-def _op_type(g: np.ndarray) -> str:
+def _op_type(g: np.ndarray, *, hexagonal: bool = False) -> str:
     det = int(round(g[0, 0] * g[1, 1] - g[0, 1] * g[1, 0]))
     tr = int(g[0, 0] + g[1, 1])
     if det == 1:
@@ -1729,7 +1737,18 @@ def _op_type(g: np.ndarray) -> str:
             return "C2"
         if tr == 0:
             return "C4"
+        if tr == 1:
+            return "C6"
+        if tr == -1:
+            return "C3"
         return "Cn"
+    if hexagonal:
+        for v in ((1, 0), (0, 1), (1, 1)):
+            gv = (int(g[0, 0] * v[0] + g[0, 1] * v[1]), int(g[1, 0] * v[0] + g[1, 1] * v[1]))
+            if gv == v:
+                return "sv"
+            if gv == (-v[0], -v[1]):
+                return "sh"
     if g[0, 1] == 0 and g[1, 0] == 0:
         return "sx" if g[0, 0] == -1 else "sy"
     if g[0, 0] == 0 and g[1, 1] == 0:
@@ -1738,7 +1757,7 @@ def _op_type(g: np.ndarray) -> str:
 
 
 def _character_table(types: Sequence[str]) -> Tuple[str, Dict[str, Dict[str, float]]]:
-    """Group name and character table keyed by irrep -> op type, for the square-lattice subgroups handled."""
+    """Group name and character table keyed by irrep -> op type, for square and hexagonal subgroups."""
     ts = sorted(types)
     if ts == sorted(["E", "C2", "C4", "C4", "sx", "sy", "sd", "sd"]):
         return "C4v", {
@@ -1747,6 +1766,25 @@ def _character_table(types: Sequence[str]) -> Tuple[str, Dict[str, Dict[str, flo
             "B1g": {"E": 1, "C2": 1, "C4": -1, "sx": 1, "sy": 1, "sd": -1},
             "B2g": {"E": 1, "C2": 1, "C4": -1, "sx": -1, "sy": -1, "sd": 1},
             "Eu": {"E": 2, "C2": -2, "C4": 0, "sx": 0, "sy": 0, "sd": 0},
+        }
+    if len(ts) == 12 and ts.count("E") == 1 and ts.count("C2") == 1 and ts.count("C3") == 2 and ts.count("C6") == 2:
+        ref_types = sorted({t for t in ts if t not in ("E", "C2", "C3", "C6")})
+        if len(ref_types) == 2 and all(ts.count(rt) == 3 for rt in ref_types):
+            r1, r2 = ref_types[0], ref_types[1]
+            return "C6v", {
+                "A1g": {"E": 1, "C2": 1, "C3": 1, "C6": 1, r1: 1, r2: 1},
+                "A2g": {"E": 1, "C2": 1, "C3": 1, "C6": 1, r1: -1, r2: -1},
+                "B1u": {"E": 1, "C2": -1, "C3": 1, "C6": -1, r1: 1, r2: -1},
+                "B2u": {"E": 1, "C2": -1, "C3": 1, "C6": -1, r1: -1, r2: 1},
+                "E2g": {"E": 2, "C2": 2, "C3": -1, "C6": -1, r1: 0, r2: 0},
+                "E1u": {"E": 2, "C2": -2, "C3": -1, "C6": 1, r1: 0, r2: 0},
+            }
+    if ts == sorted(["E", "C2", "C3", "C3", "C6", "C6"]):
+        return "C6", {
+            "Ag": {"E": 1, "C2": 1, "C3": 1, "C6": 1},
+            "Bu": {"E": 1, "C2": -1, "C3": 1, "C6": -1},
+            "E2g": {"E": 2, "C2": 2, "C3": -1, "C6": -1},
+            "E1u": {"E": 2, "C2": -2, "C3": -1, "C6": 1},
         }
     if ts == sorted(["E", "C2", "sx", "sy"]):
         return "C2v", {
@@ -1839,8 +1877,13 @@ def classify_pairing_symmetry(
     form factor: it means `A1g`/`Ag` with opposite signs of the sheet-averaged gap on different
     Fermi-surface sheets.
     """
-    ops = detect_point_group(ns, elementwise=False)
-    types = [_op_type(g) for g in ops]
+    ops_strict = detect_point_group(ns, elementwise=False)
+    ops_wide = detect_point_group(ns, tol=1.0e-3, elementwise=False)
+    symmetry_weakly_broken = len(ops_wide) > len(ops_strict)
+    ops = ops_wide if symmetry_weakly_broken else ops_strict
+    deg_tol_eff = max(float(degeneracy_tol), 5.0e-3) if symmetry_weakly_broken else float(degeneracy_tol)
+    is_hex = len(ops) == 12
+    types = [_op_type(g, hexagonal=is_hex) for g in ops]
     group, table = _character_table(types)
     perms = [_fs_permutation(fs, g) for g in ops]
     map_err = max((e for _p, e in perms), default=0.0)
@@ -1849,7 +1892,7 @@ def classify_pairing_symmetry(
     scale = max(float(np.max(np.abs(vals))), 1.0e-300)
     levels: List[List[int]] = []
     for a in range(vals.shape[0]):
-        if levels and abs(vals[a] - vals[levels[-1][-1]]) <= degeneracy_tol * scale:
+        if levels and abs(vals[a] - vals[levels[-1][-1]]) <= deg_tol_eff * scale:
             levels[-1].append(a)
         else:
             levels.append([a])
@@ -1859,9 +1902,12 @@ def classify_pairing_symmetry(
         y = solution.gaps[:, members] * sw[:, None]
         chars: List[float] = []
         for perm, _e in perms:
-            moved = np.zeros_like(y)
-            moved[perm] = y
-            chars.append(float(np.real(np.sum(np.conj(y) * moved))))
+            moved = y[perm]
+            if len(members) == 1:
+                denom_c = float(np.linalg.norm(y) * np.linalg.norm(moved))
+                chars.append(float(np.real(np.sum(np.conj(y) * moved))) / max(denom_c, 1.0e-300))
+            else:
+                chars.append(float(np.real(np.sum(np.conj(y) * moved))))
         mult: Dict[str, float] = {}
         sub_dim: Dict[str, float] = {}
         for irrep, row in table.items():
@@ -1903,24 +1949,66 @@ def classify_pairing_symmetry(
             sign_reversal = bool(strong and min(strong) < 0.0 < max(strong))
             entry["sheets"] = sheet_info
             entry["sheet_sign_reversal"] = sign_reversal
-            entry["is_s_plus_minus"] = bool(sign_reversal and label in ("A1g", "Ag", "A"))
+            totally_symmetric = bool(chars) and all(c > 0.9 for c in chars)
+            entry["is_s_plus_minus"] = bool(sign_reversal and totally_symmetric)
             amps = real_space_pair_amplitudes(fs, g)
+            # Unit-cell-gauge invariant inter/intra-site pair weights: for each orbital pair (a, b),
+            # center the 5-vector real-space window on the strongest-hopping lattice offset R0(a, b).
             m = ns.num_orb
+            r2_tb = ns.tb.r2
+            hr_tb = ns.tb.h_r
+            base_offsets = ((0, 0), (1, 0), (0, 1), (1, 1), (1, -1))
+            r0_pair: Dict[Tuple[int, int], Tuple[int, int]] = {}
+            extra_rs: set[Tuple[int, int]] = set(base_offsets)
+            for a in range(m):
+                for b in range(m):
+                    if a == b:
+                        r0_pair[(a, b)] = (0, 0)
+                    else:
+                        mags = np.abs(hr_tb[:, a, b])
+                        mx = float(np.max(mags)) if mags.size > 0 else 0.0
+                        if mx > 1.0e-12:
+                            cand_idx = np.nonzero(mags >= (1.0 - 1.0e-6) * mx)[0]
+                            best_i = min(
+                                cand_idx,
+                                key=lambda idx: (
+                                    int(r2_tb[idx, 0]) ** 2 + int(r2_tb[idx, 1]) ** 2,
+                                    int(r2_tb[idx, 0]),
+                                    int(r2_tb[idx, 1]),
+                                ),
+                            )
+                            r0 = (int(r2_tb[best_i, 0]), int(r2_tb[best_i, 1]))
+                        else:
+                            r0 = (0, 0)
+                        r0_pair[(a, b)] = r0
+                        for dr in base_offsets:
+                            extra_rs.add((-r0[0] + dr[0], -r0[1] + dr[1]))
+            missing_rs = [r for r in extra_rs if r not in amps]
+            if missing_rs:
+                amps_all = dict(amps)
+                amps_all.update(real_space_pair_amplitudes(fs, g, r_list=missing_rs))
+            else:
+                amps_all = amps
             sites = ns.orbital_site_indices
             w_same = w_diff = 0.0
-            for _r, mat in amps.items():
-                for a in range(m):
-                    for b in range(m):
-                        if sites[a] == sites[b]:
-                            w_same += abs(mat[a, b]) ** 2
-                        else:
-                            w_diff += abs(mat[a, b]) ** 2
+            for a in range(m):
+                for b in range(m):
+                    r0 = r0_pair[(a, b)]
+                    val_ab = sum(abs(amps_all[(-r0[0] + dr[0], -r0[1] + dr[1])][a, b]) ** 2 for dr in base_offsets)
+                    if sites[a] == sites[b]:
+                        w_same += val_ab
+                    else:
+                        w_diff += val_ab
             tot = max(w_same + w_diff, 1.0e-300)
             labels = ns.orbital_labels
             by_pair: Dict[str, float] = {}
             for a in range(m):
                 for b in range(a, m):
-                    val = sum(abs(mat[a, b]) ** 2 + (abs(mat[b, a]) ** 2 if a != b else 0.0) for mat in amps.values())
+                    r0_ab = r0_pair[(a, b)]
+                    val = sum(abs(amps_all[(-r0_ab[0] + dr[0], -r0_ab[1] + dr[1])][a, b]) ** 2 for dr in base_offsets)
+                    if a != b:
+                        r0_ba = r0_pair[(b, a)]
+                        val += sum(abs(amps_all[(-r0_ba[0] + dr[0], -r0_ba[1] + dr[1])][b, a]) ** 2 for dr in base_offsets)
                     by_pair[f"{labels[a]}|{labels[b]}"] = float(val / tot)
             entry["pair_weight_by_orbitals"] = by_pair
             entry["intra_site_pair_weight"] = float(w_same / tot)
@@ -1931,6 +2019,8 @@ def classify_pairing_symmetry(
         out.append(entry)
     for e in out:
         e["fs_symmetry_mapping_error"] = float(map_err)
+        e["symmetry_weakly_broken"] = bool(symmetry_weakly_broken)
+        e["strict_point_group_order"] = len(ops_strict)
     return out
 
 
@@ -2146,6 +2236,17 @@ def run_fluctuation_pairing(
         vert = pairing_vertex(fs, bare, kern, channel=channel)
         sol = solve_linearized_gap(fs, vert.total, channel=channel, n_eig=n_eig)
         classification = classify_pairing_symmetry(ns, fs, sol, degeneracy_tol=degeneracy_tol)
+        if classification and classification[0].get("symmetry_weakly_broken"):
+            warnings.append(
+                f"Point-group symmetry is weakly broken at 1e-6 tolerance "
+                f"(strict order {classification[0].get('strict_point_group_order')} vs "
+                f"approximate group {classification[0].get('point_group')}); irrep labels use widened tolerance."
+            )
+        if classification and float(classification[0].get("fs_symmetry_mapping_error", 0.0)) > 0.25 / float(max(min(nkfs), 1)):
+            warnings.append(
+                f"Fermi-surface symmetry mapping error {classification[0]['fs_symmetry_mapping_error']:.3g} "
+                f"is large for nk_fs={nkfs} (e.g. anisotropic mesh); irrep purity may be degraded."
+            )
         parts = [("spin_plus_bare", vert.spin + vert.bare), ("charge_plus_bare", vert.charge + vert.bare), ("spin_only", vert.spin)]
         if kern.q_dependent is not None:
             parts += [
@@ -2205,22 +2306,21 @@ def run_fluctuation_pairing(
                 if not convergence["converged"]:
                     warnings.append("Mesh convergence not reached (numerical non-convergence, distinct from a Stoner instability).")
         else:
-            # Lightweight Fermi-surface mesh resolution audit reusing already-computed X0(q)
-            nkfs_coarse = (max(6, (3 * nkfs[0]) // 4), max(6, (3 * nkfs[1]) // 4))
-            if nkfs_coarse != nkfs:
-                try:
-                    fs_c = fermi_surface(ns, nk_fs=nkfs_coarse)
-                    vert_c = pairing_vertex(fs_c, bare, kern, channel=channel)
-                    sol_c = solve_linearized_gap(fs_c, vert_c.total, channel=channel, n_eig=1)
-                    l_f, l_c = float(sol.eigenvalues[0]), float(sol_c.eigenvalues[0])
-                    rel_fs = abs(l_f - l_c) / max(abs(l_f), 1.0e-300)
-                    if rel_fs > max(float(convergence_tol), 0.05):
-                        warnings.append(
-                            f"Fermi-surface mesh nk_fs={nkfs} may be under-resolved: leading eigenvalue changed by "
-                            f"{rel_fs:.1%} vs nk_fs={nkfs_coarse} ({l_f:.4g} vs {l_c:.4g}); increase nk_fs."
-                        )
-                except Exception:
-                    pass
+            # Lightweight Fermi-surface mesh resolution audit against 2x finer nk_fs reusing already-computed X0(q)
+            nkfs_fine = (2 * nkfs[0], 2 * nkfs[1])
+            try:
+                fs_f = fermi_surface(ns, nk_fs=nkfs_fine)
+                vert_f = pairing_vertex(fs_f, bare, kern, channel=channel)
+                sol_f = solve_linearized_gap(fs_f, vert_f.total, channel=channel, n_eig=1)
+                l_cur, l_fine = float(sol.eigenvalues[0]), float(sol_f.eigenvalues[0])
+                rel_fs = abs(l_fine - l_cur) / max(abs(l_fine), 1.0e-300)
+                if rel_fs > max(float(convergence_tol), 0.05):
+                    warnings.append(
+                        f"Fermi-surface mesh nk_fs={nkfs} is under-resolved: leading eigenvalue changed by "
+                        f"{rel_fs:.1%} vs 2x finer nk_fs={nkfs_fine} ({l_cur:.4g} vs {l_fine:.4g}); increase nk_fs."
+                    )
+            except Exception:
+                pass
     else:
         warnings.append("Paramagnetic RPA refused: Stoner instability (see instabilities). No pairing computed.")
 
@@ -2450,9 +2550,17 @@ def pairing_sensitivity_map(
             else:
                 lev = res.classification
                 conv = cert.mesh_convergence
-                row["status"] = "not_converged" if (conv is not None and not conv.get("converged", False)) else "ok"
+                lam1 = float(lev[0]["eigenvalues"][0])
+                if not cert.passed:
+                    row["status"] = "certificate_failed"
+                elif conv is not None and not conv.get("converged", False):
+                    row["status"] = "not_converged"
+                elif lam1 <= 1.0e-10:
+                    row["status"] = "no_pairing_signal"
+                else:
+                    row["status"] = "ok"
                 row["leading"] = _leading_label(lev[0])
-                row["lambda_1"] = float(lev[0]["eigenvalues"][0])
+                row["lambda_1"] = lam1
                 row["second"] = _leading_label(lev[1]) if len(lev) > 1 else None
                 row["lambda_2"] = float(lev[1]["eigenvalues"][0]) if len(lev) > 1 else None
                 row["lambda_gap"] = None if row["lambda_2"] is None else row["lambda_1"] - row["lambda_2"]
@@ -2671,7 +2779,20 @@ def compare_rpa_with_cluster_ed(
             "The RPA eigenvalue and cluster pair correlations are different physical quantities; only symmetry, signs and trends are compared.",
             "The cluster has a handful of k points and, unless Lx = Ly, no C4 symmetry, so its d-wave / s+- discrimination is weak.",
             "If the RPA paramagnet is unstable at the model's U, the weak-coupling ranking exists only at a reduced interaction (fixed alpha_S).",
-        ],
+        ]
+        + (
+            [
+                "Magnetic fields (hz / layer_fields) present on the MultilayerHubbardModel are omitted in the paramagnetic RPA calculation."
+            ]
+            if (
+                abs(float(getattr(model, "hz", 0.0))) > 1.0e-12
+                or (
+                    getattr(model, "layer_fields", None) is not None
+                    and any(abs(float(v)) > 1.0e-12 for v in getattr(model, "layer_fields"))
+                )
+            )
+            else []
+        ),
     }
     if cdmft_kwargs is not None:
         from .dmft import run_bilayer_rung_cdmft
@@ -2792,11 +2913,18 @@ def compare_weak_and_strong_pairing(
                     fermi_energy_meV=wtb.fermi_energy_meV,
                     spread_angstrom2=wtb.spread_angstrom2,
                 )
+        hz_m = float(getattr(mh_ref_model, "hz", 0.0))
+        lf_m = getattr(mh_ref_model, "layer_fields", None)
+        if abs(hz_m) > 1.0e-12 or (lf_m is not None and any(abs(float(v)) > 1.0e-12 for v in lf_m)):
+            extra_caveats.append(
+                "Magnetic fields (hz / layer_fields) on MultilayerHubbardModel are omitted in paramagnetic "
+                "RPA/Eliashberg/FLEX and cluster_ftlm (only hubbard_ed retains them)."
+            )
         dens = float(mh_ref_model.n_elec) / float(mh_ref_model.lx * mh_ref_model.ly) if density is None else float(density)
         if kernel is None:
             kern = hubbard_kernel(list(range(n_layers)), e_scale * float(mh_ref_model.U))
             jp_val = float(getattr(mh_ref_model, "J_perp", 0.0))
-            v_in = float(getattr(mh_ref_model, "V", 0.0))
+            v_in = float(getattr(mh_ref_model, "V_intra", 0.0))
             v_perp = float(getattr(mh_ref_model, "V_perp", 0.0))
             ex_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
             den_bonds: List[Tuple[int, int, Tuple[int, int], float]] = []
@@ -2850,8 +2978,9 @@ def compare_weak_and_strong_pairing(
 
     if include_eliashberg:
         kt_el = float(kT_rpa * 1.25 if kT_eliashberg is None else kT_eliashberg)
+        el_int_scale = 0.95 * float(rpa_scaled.interaction_scale)
         ns_el = normal_state(wtb, nk=nk_eliashberg, kT=kt_el, density=dens)
-        kern_el = _scale_interaction_kernel(kern, 0.95 * float(rpa_scaled.interaction_scale))
+        kern_el = _scale_interaction_kernel(kern, el_int_scale)
         el_res = run_linearized_eliashberg(
             ns_el,
             kern_el,
@@ -2862,6 +2991,8 @@ def compare_weak_and_strong_pairing(
         el_lead = el_res["classification"][0] if el_res.get("classification") else None
         el_ch = _channel_from_classification(el_lead)
         weak_out["eliashberg"] = {
+            "kT": kt_el,
+            "interaction_scale": el_int_scale,
             "leading_channel": el_ch,
             "irrep": None if el_lead is None else el_lead.get("irrep"),
             "is_s_plus_minus": None if el_lead is None else el_lead.get("is_s_plus_minus"),
@@ -2871,6 +3002,7 @@ def compare_weak_and_strong_pairing(
 
     if include_flex:
         kt_fl = float(kT_rpa * 1.5 if kT_flex is None else kT_flex)
+        fl_int_scale = 1.0 if (flex_kernel is not None or rpa_fixed.stable) else float(rpa_scaled.interaction_scale)
         kern_fl = (
             flex_kernel
             if flex_kernel is not None
@@ -2900,6 +3032,8 @@ def compare_weak_and_strong_pairing(
         fg_lead = dyn_ent.get("leading_fermi_surface_even")
         fg_ch = _channel_from_classification(fg_lead)
         weak_out["flex"] = {
+            "kT": kt_fl,
+            "interaction_scale": fl_int_scale,
             "converged": bool(fl_res.converged),
             "alpha_spin": float(fl_res.alpha_spin),
             "alpha_charge": float(fl_res.alpha_charge),
@@ -2965,6 +3099,7 @@ def compare_weak_and_strong_pairing(
     site_keys = sorted(site_to_orbs.keys())
 
     inplane_quads: List[Tuple[int, int, int, int]] = []
+    inplane_perp_quads: List[Tuple[int, int, int, int]] = []
     rung_quads: List[Tuple[int, int, int, int]] = []
     spin_bonds: List[Tuple[int, int]] = []
     if (0, 0) in cell_of and (1, 0) in cell_of:
@@ -2974,6 +3109,10 @@ def compare_weak_and_strong_pairing(
         for a_i in range(m_orb):
             inplane_quads.append((_orb(0, 0, a_i), _orb(1, 0, a_i), _orb(0, 1, a_i), _orb(1, 1, a_i)))
             inplane_quads.append((_orb(0, 0, a_i), _orb(0, 1, a_i), _orb(1, 0, a_i), _orb(1, 1, a_i)))
+            inplane_perp_quads.append((_orb(0, 0, a_i), _orb(1, 0, a_i), _orb(0, 0, a_i), _orb(0, 1, a_i)))
+            inplane_perp_quads.append((_orb(0, 0, a_i), _orb(1, 0, a_i), _orb(1, 0, a_i), _orb(1, 1, a_i)))
+            inplane_perp_quads.append((_orb(0, 1, a_i), _orb(1, 1, a_i), _orb(0, 0, a_i), _orb(0, 1, a_i)))
+            inplane_perp_quads.append((_orb(0, 1, a_i), _orb(1, 1, a_i), _orb(1, 0, a_i), _orb(1, 1, a_i)))
     n_inplane_spin = len(spin_bonds)
     if len(site_keys) >= 2:
         s0, s1 = site_keys[0], site_keys[1]
@@ -2988,7 +3127,7 @@ def compare_weak_and_strong_pairing(
                     c1, c2 = coords_list[i_c], coords_list[j_c]
                     rung_quads.append((_orb(c1[0], c1[1], a0), _orb(c1[0], c1[1], a1), _orb(c2[0], c2[1], a0), _orb(c2[0], c2[1], a1)))
 
-    all_quads = inplane_quads + rung_quads
+    all_quads = inplane_quads + inplane_perp_quads + rung_quads
     t_cl_k = float(cluster_temperature_K if cluster_temperature_K is not None else max(10.0, float(kT_rpa) / KB_MEV_PER_K))
     ftlm_res = run_fermion_ftlm_thermodynamics(
         c_model,
@@ -3004,8 +3143,12 @@ def compare_weak_and_strong_pairing(
     p_conn_0 = ftlm_res.pair_singlet_conn[0] if all_quads else np.zeros(0, dtype=np.float64)
     sp_0 = ftlm_res.spin_bond_corr[0] if spin_bonds else np.zeros(0, dtype=np.float64)
     n_in_q = len(inplane_quads)
-    mean_in_p = float(np.mean(p_conn_0[:n_in_q])) if n_in_q > 0 else 0.0
-    mean_rung_p = float(np.mean(p_conn_0[n_in_q:])) if len(rung_quads) > 0 else None
+    n_perp_q = len(inplane_perp_quads)
+    mean_in_p = float(np.mean(p_conn_0[:n_in_q])) if n_in_q > 0 else None
+    mean_in_perp_p = float(np.mean(p_conn_0[n_in_q : n_in_q + n_perp_q])) if n_perp_q > 0 else None
+    mean_dwave_ftlm = (0.5 * (mean_in_p - mean_in_perp_p)) if (mean_in_p is not None and mean_in_perp_p is not None) else None
+    mean_exts_ftlm = (0.5 * (mean_in_p + mean_in_perp_p)) if (mean_in_p is not None and mean_in_perp_p is not None) else None
+    mean_rung_p = float(np.mean(p_conn_0[n_in_q + n_perp_q :])) if len(rung_quads) > 0 else None
     mean_in_sp = float(np.mean(sp_0[:n_inplane_spin])) if n_inplane_spin > 0 else None
     mean_rung_sp = float(np.mean(sp_0[n_inplane_spin:])) if len(spin_bonds) > n_inplane_spin else None
 
@@ -3017,6 +3160,8 @@ def compare_weak_and_strong_pairing(
             "n_orbitals": int(c_model.n_orbitals),
             "n_physical_sites": int(c_model.n_physical_sites),
             "mean_intralayer_parallel_pair_conn": mean_in_p,
+            "mean_intralayer_dwave_pair_conn": mean_dwave_ftlm,
+            "mean_intralayer_ext_s_pair_conn": mean_exts_ftlm,
             "mean_interlayer_rung_pair_conn": mean_rung_p,
             "mean_inplane_spin_corr": mean_in_sp,
             "mean_interlayer_rung_spin_corr": mean_rung_sp,
@@ -3034,6 +3179,9 @@ def compare_weak_and_strong_pairing(
             tperp_v = float(mh_ref_model.t_perp)
             u_v = float(mh_ref_model.U)
             jp_bare = float(mh_ref_model.J_perp)
+            v_in_m = float(getattr(mh_ref_model, "V_intra", 0.0))
+            v_perp_m = float(getattr(mh_ref_model, "V_perp", 0.0))
+            lp_m = getattr(mh_ref_model, "layer_potentials", None)
             lx_m, ly_m, nl_m = int(mh_ref_model.lx), int(mh_ref_model.ly), int(mh_ref_model.n_layers)
             bcx_m, bcy_m = str(mh_ref_model.bc_x), str(mh_ref_model.bc_y)
             nu_m, nd_m = int(mh_ref_model.n_up), int(mh_ref_model.n_down)
@@ -3043,12 +3191,24 @@ def compare_weak_and_strong_pairing(
             bcx_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[0])
             bcy_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[1])
             r_10 = wtb._find_r_index((1, 0, 0))
+            r_01 = wtb._find_r_index((0, 1, 0))
             t_v = abs(float(np.real(wtb.h_r_meV[r_10, 0, 0] / wtb.ndegen[r_10]))) if r_10 is not None else 1.0
+            t_y = abs(float(np.real(wtb.h_r_meV[r_01, 0, 0] / wtb.ndegen[r_01]))) if r_01 is not None else t_v
             if t_v <= 1.0e-12:
                 t_v = 1.0
+            if abs(t_y - t_v) > 1.0e-6 * max(t_v, t_y, 1.0):
+                extra_caveats.append(
+                    f"Anisotropic in-plane hopping (t_x={t_v:.4g}, t_y={t_y:.4g}) cannot be represented "
+                    "by isotropic MultilayerHubbardModel / TJLatticeModel; hubbard_ed and tj_ed use t=t_x."
+                )
             r_11 = wtb._find_r_index((1, 1, 0))
             tp_v = -float(np.real(wtb.h_r_meV[r_11, 0, 0] / wtb.ndegen[r_11])) if r_11 is not None else 0.0
             r_00 = wtb._find_r_index((0, 0, 0))
+            lp_m = None
+            if r_00 is not None and wtb.num_wann >= nl_m:
+                diag_00 = [float(np.real(wtb.h_r_meV[r_00, l_i, l_i] / wtb.ndegen[r_00])) for l_i in range(nl_m)]
+                if any(abs(v - diag_00[0]) > 1.0e-12 for v in diag_00):
+                    lp_m = tuple(v - diag_00[0] for v in diag_00)
             if nl_m >= 2 and r_00 is not None and wtb.num_wann >= 2:
                 tperp_v = abs(float(np.real(wtb.h_r_meV[r_00, 0, 1] / wtb.ndegen[r_00])))
             else:
@@ -3056,22 +3216,57 @@ def compare_weak_and_strong_pairing(
             dens_idx_k = kern_str.pairs.density_indices()
             u_diag = np.real(np.diag(kern_str.u_spin)[dens_idx_k])
             u_v = float(np.mean(u_diag)) if (u_diag.size > 0 and float(np.mean(u_diag)) > 1.0e-12) else float(strong_hubbard_u_over_t) * t_v
+            if u_diag.size > 1 and float(np.ptp(u_diag)) > 1.0e-6 * max(u_v, 1.0):
+                extra_caveats.append(
+                    f"Layer-dependent Hubbard U ({u_diag.tolist()}) is averaged to U={u_v:.4g} in "
+                    "MultilayerHubbardModel / TJLatticeModel."
+                )
             jp_bare = 0.0
             for _a, _b, _r, _jv in kern_str.metadata.get("intersite_exchange_bonds", ()):
                 if tuple(_r) == (0, 0) and _a != _b:
                     jp_bare = float(_jv)
                     break
+            v_in_vals: List[float] = []
+            v_perp_vals: List[float] = []
+            for _a, _b, _r, _vv in kern_str.metadata.get("intersite_density_bonds", ()):
+                if _a == _b and tuple(_r) in ((1, 0), (0, 1), (-1, 0), (0, -1)):
+                    v_in_vals.append(float(_vv))
+                elif _a != _b and tuple(_r) == (0, 0):
+                    v_perp_vals.append(float(_vv))
+            v_in_m = float(np.mean(v_in_vals)) if v_in_vals else 0.0
+            v_perp_m = float(np.mean(v_perp_vals)) if v_perp_vals else 0.0
             nu_m = (n_elec_int + (n_elec_int & 1)) // 2
             nd_m = n_elec_int - nu_m
-            mh_tmp = MultilayerHubbardModel(lx_m, ly_m, nl_m, bc_x=bcx_m, bc_y=bcy_m, t=t_v, t_prime=tp_v, t_perp=tperp_v, U=u_v, J_perp=jp_bare, n_up=nu_m, n_down=nd_m)
+            mh_tmp = MultilayerHubbardModel(
+                lx_m,
+                ly_m,
+                nl_m,
+                bc_x=bcx_m,
+                bc_y=bcy_m,
+                t=t_v,
+                t_prime=tp_v,
+                t_perp=tperp_v,
+                U=u_v,
+                J_perp=jp_bare,
+                V_intra=v_in_m,
+                V_perp=v_perp_m,
+                layer_potentials=lp_m,
+                n_up=nu_m,
+                n_down=nd_m,
+            )
             mh_ed = dict(mh_tmp.exact_sector_ed(compute_gap=False, use_cpp=True))
 
+        def _opt_float(d: Mapping[str, Any], key: str) -> float | None:
+            v = d.get(key)
+            return None if v is None else float(v)
+
         strong_out["hubbard_ed"] = {
-            "pair_plaquette_dwave_conn_mean": float(mh_ed.get("pair_plaquette_dwave_conn_mean", 0.0)),
-            "pair_interlayer_nonlocal_nn_mean": float(mh_ed.get("pair_interlayer_nonlocal_nn_mean", 0.0)),
-            "pair_interband_BA_conn": float(mh_ed.get("pair_interband_BA_conn", 0.0)),
-            "mean_interlayer_rung_spin_corr": float(mh_ed.get("mean_interlayer_rung_spin_corr", 0.0)),
-            "mean_intralayer_nn_spin_corr": float(mh_ed.get("mean_intralayer_nn_spin_corr", 0.0)),
+            "pair_plaquette_dwave_conn_mean": _opt_float(mh_ed, "pair_plaquette_dwave_conn_mean"),
+            "pair_plaquette_ext_s_conn_mean": _opt_float(mh_ed, "pair_plaquette_ext_s_conn_mean"),
+            "pair_interlayer_nonlocal_nn_mean": _opt_float(mh_ed, "pair_interlayer_nonlocal_nn_mean"),
+            "pair_interband_BA_conn": _opt_float(mh_ed, "pair_interband_BA_conn"),
+            "mean_interlayer_rung_spin_corr": _opt_float(mh_ed, "mean_interlayer_rung_spin_corr"),
+            "mean_intralayer_nn_spin_corr": _opt_float(mh_ed, "mean_intralayer_nn_spin_corr"),
         }
         if include_tj and (nu_m + nd_m) <= lx_m * ly_m * nl_m:
             tj_m = TJLatticeModel(
@@ -3086,7 +3281,9 @@ def compare_weak_and_strong_pairing(
                 J=4.0 * (t_v ** 2) / u_v,
                 J_prime=4.0 * (tp_v ** 2) / u_v,
                 J_perp=jp_bare + (4.0 * (tperp_v ** 2) / u_v if nl_m >= 2 else 0.0),
-                V_perp=(0.25 * jp_bare if nl_m >= 2 else 0.0),
+                V_intra=v_in_m,
+                V_perp=(v_perp_m + 0.25 * jp_bare if nl_m >= 2 else 0.0),
+                layer_potentials=lp_m,
                 include_three_site=True,
                 U_parent=u_v,
                 n_up=nu_m,
@@ -3094,25 +3291,37 @@ def compare_weak_and_strong_pairing(
             )
             tj_ed = dict(tj_m.exact_sector_ed(compute_gap=False, compute_pairing=True, use_cpp=True))
             strong_out["tj_ed"] = {
-                "pair_intralayer_parallel_disjoint_mean": float(tj_ed.get("pair_intralayer_parallel_disjoint_mean", 0.0)),
-                "pair_interlayer_nonlocal_nn_mean": float(tj_ed.get("pair_interlayer_nonlocal_nn_mean", 0.0)),
-                "pair_interband_BA_conn": float(tj_ed.get("pair_interband_BA_conn", 0.0)),
-                "mean_interlayer_rung_spin_corr": float(tj_ed.get("mean_interlayer_rung_spin_corr", 0.0)),
-                "mean_intralayer_nn_spin_corr": float(tj_ed.get("mean_intralayer_nn_spin_corr", 0.0)),
+                "pair_intralayer_parallel_disjoint_mean": _opt_float(tj_ed, "pair_intralayer_parallel_disjoint_mean"),
+                "pair_interlayer_nonlocal_nn_mean": _opt_float(tj_ed, "pair_interlayer_nonlocal_nn_mean"),
+                "pair_interband_BA_conn": _opt_float(tj_ed, "pair_interband_BA_conn"),
+                "mean_interlayer_rung_spin_corr": _opt_float(tj_ed, "mean_interlayer_rung_spin_corr"),
+                "mean_intralayer_nn_spin_corr": _opt_float(tj_ed, "mean_intralayer_nn_spin_corr"),
             }
 
     weak_regime = "s_pm_interlayer" if rpa_ch == "s+-" else ("d_wave_intralayer" if rpa_ch == "B1g" else rpa_ch)
+    strong_candidates: Dict[str, float] = {}
     if "hubbard_ed" in strong_out:
         hd = strong_out["hubbard_ed"]
-        strong_regime = (
-            "s_pm_interlayer"
-            if hd["pair_interlayer_nonlocal_nn_mean"] > hd["pair_plaquette_dwave_conn_mean"]
-            else "d_wave_intralayer"
-        )
-    elif mean_rung_p is not None:
-        strong_regime = "s_pm_interlayer" if mean_rung_p > mean_in_p else "d_wave_intralayer"
+        d_val = hd.get("pair_plaquette_dwave_conn_mean")
+        s_val = hd.get("pair_plaquette_ext_s_conn_mean")
+        r_val = hd.get("pair_interlayer_nonlocal_nn_mean")
+        if lx_m >= 2 and ly_m >= 2:
+            if d_val is not None and d_val > 0.0:
+                strong_candidates["d_wave_intralayer"] = float(d_val)
+            if s_val is not None and s_val > 0.0:
+                strong_candidates["extended_s_intralayer"] = float(s_val)
+        if nl_m >= 2 and r_val is not None and r_val > 0.0:
+            strong_candidates["s_pm_interlayer"] = float(r_val)
     else:
-        strong_regime = "d_wave_intralayer"
+        if mean_dwave_ftlm is not None and mean_dwave_ftlm > 0.0:
+            strong_candidates["d_wave_intralayer"] = float(mean_dwave_ftlm)
+        if mean_exts_ftlm is not None and mean_exts_ftlm > 0.0:
+            strong_candidates["extended_s_intralayer"] = float(mean_exts_ftlm)
+        if mean_rung_p is not None and mean_rung_p > 0.0:
+            strong_candidates["s_pm_interlayer"] = float(mean_rung_p)
+    strong_regime = (
+        max(strong_candidates.items(), key=lambda kv: kv[1])[0] if strong_candidates else "indeterminate"
+    )
 
     return {
         "density_per_cell": dens,
@@ -3121,7 +3330,7 @@ def compare_weak_and_strong_pairing(
         "weak_methods_agree": bool(weak_agree),
         "weak_dominant_regime": weak_regime,
         "strong_dominant_regime": strong_regime,
-        "regimes_consistent": bool(weak_regime == strong_regime),
+        "regimes_consistent": bool(strong_regime != "indeterminate" and weak_regime == strong_regime),
         "caveats": [
             "Weak-coupling pairing eigenvalues lambda(T) and finite-cluster pair correlations P^{conn}(r) are distinct observables; only dominant symmetry, correlation signs, and parameter-response trends are compared.",
             "Finite clusters have discrete momentum grids; compare trends across interlayer coupling or interaction strength rather than single-point magnitudes.",

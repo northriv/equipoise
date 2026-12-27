@@ -332,8 +332,9 @@ class TestSuperconductingNambu(unittest.TestCase):
         om0 = _omega_q(0.0, 0.0)
         d2_xx = (-_omega_q(2.0 * dq, 0.0) + 16.0 * _omega_q(dq, 0.0) - 30.0 * om0 + 16.0 * _omega_q(-dq, 0.0) - _omega_q(-2.0 * dq, 0.0)) / (12.0 * dq * dq)
         d2_yy = (-_omega_q(0.0, 2.0 * dq) + 16.0 * _omega_q(0.0, dq) - 30.0 * om0 + 16.0 * _omega_q(0.0, -dq) - _omega_q(0.0, -2.0 * dq)) / (12.0 * dq * dq)
-        self.assertLess(abs(st2.phase_stiffness_tensor[0, 0] - d2_xx), 1.0e-9)
-        self.assertLess(abs(st2.phase_stiffness_tensor[1, 1] - d2_yy), 1.0e-9)
+        st2_raw = st2.phase_stiffness_tensor_raw_mesh if st2.phase_stiffness_tensor_raw_mesh is not None else st2.phase_stiffness_tensor
+        self.assertLess(abs(st2_raw[0, 0] - d2_xx), 1.0e-9)
+        self.assertLess(abs(st2_raw[1, 1] - d2_yy), 1.0e-9)
 
         # 2. Exact vanishing in the normal state (Delta = 0) on a thermally resolved mesh (L * kT >> v_F)
         wtb1 = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2)

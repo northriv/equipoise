@@ -49,14 +49,15 @@ from .units import convert_energy
 
 
 # ============================================================================
-# 1. Standard-Air Edlén (1966) Wavelength <-> Vacuum Wavenumber Conversion
+# 1. Standard-Air Birch & Downs (1993/1994) Wavelength <-> Vacuum Wavenumber Conversion
 # ============================================================================
 
 
 def edlen_air_refractive_index(wavelength_vac_nm: float | np.ndarray) -> float | np.ndarray:
     r"""
-    Standard dry-air refractive index `n_{\mathrm{air}}` at `15 degC`, `101.325 kPa` (Edlén,
-    *Metrologia* **2**, 71 (1966)), valid across `200 - 2000 nm`:
+    Standard dry-air refractive index `n_{\mathrm{air}}` at `15 degC`, `101.325 kPa` (updated
+    Edlén equation: Birch & Downs, *Metrologia* **30**, 155 (1993); erratum *Metrologia* **31**,
+    315 (1994)), valid across `200 - 2000 nm`:
         `(n - 1) * 10^8 = 8342.54 + 2406147 / (130 - sigma^2) + 15998 / (38.9 - sigma^2)`,
     where `sigma = 1 / lambda_{\mathrm{vac, \mu m}}` [`\mu m^{-1}`].
     """
@@ -172,6 +173,12 @@ def _evaluate_row_predicate(row: Mapping[str, Any], rule_col: str, expr: Any) ->
         return bool(expr(row))
 
     s_expr = str(expr).strip()
+    # Reject malformed operators (e.g. '=>', '=<') or compound boolean predicates (e.g. '>= 2 and < 4')
+    if re.search(r"(=>|=<|\band\b|\bor\b)", s_expr, flags=re.IGNORECASE):
+        raise ValueError(
+            f"Unparseable or compound row predicate {expr!r} on column {rule_col!r}; "
+            "use a single comparison such as '> 2000', '>= 2', '== tup', or '!= true'."
+        )
     # Match "[col_name] <op> <rhs>" or "<op> <rhs>" or exact string match
     m_full = re.match(r"^([A-Za-z_][A-Za-z0-9_/\+\-\(\)]*)\s*(>=|<=|!=|==|>|<)\s*(.+)$", s_expr)
     if m_full:
@@ -185,10 +192,30 @@ def _evaluate_row_predicate(row: Mapping[str, Any], rule_col: str, expr: Any) ->
             op_s = m_short.group(1)
             rhs_s = m_short.group(2).strip().strip("'\"")
         else:
+            if re.search(r"(>=|<=|!=|==|>|<|=)", s_expr):
+                raise ValueError(
+                    f"Unparseable row predicate {expr!r} on column {rule_col!r}."
+                )
             # Bare value equality on rule_col (e.g. "true" or "tup")
             if s_expr.lower() in ("true", "false"):
                 return _to_bool(row.get(rule_col, False)) == (s_expr.lower() == "true")
             return str(row.get(rule_col, "")).strip() == s_expr.strip("'\"")
+
+    if re.search(r"(>=|<=|!=|==|>|<)", rhs_s):
+        raise ValueError(
+            f"Compound row predicate {expr!r} on column {rule_col!r} is not supported."
+        )
+    if op_s in (">", ">=", "<", "<="):
+        try:
+            rhs_num_chk = float(rhs_s)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Non-numeric right-hand side {rhs_s!r} in ordering predicate {expr!r} on column {rule_col!r}."
+            ) from exc
+        if not math.isfinite(rhs_num_chk):
+            raise ValueError(
+                f"Non-finite right-hand side {rhs_s!r} in ordering predicate {expr!r} on column {rule_col!r}."
+            )
 
     if col_use not in row:
         # If column is absent (e.g. manifest declares `"N2_val > 10000"` on an already-aggregated CSV
@@ -537,16 +564,6 @@ def load_dataset(
     for r in parsed_raw_rows:
         excluded_reason: str | None = None
         for ex_key, ex_rule in exclude_cfg.items():
-            # Honor boolean `saturated` column when ex_key == 'saturated' and ex_rule is a threshold expression on another column
-            if (
-                ex_key == "saturated"
-                and ex_key in r
-                and isinstance(r[ex_key], bool)
-                and r[ex_key] is True
-                and not isinstance(ex_rule, bool)
-            ):
-                excluded_reason = str(ex_key)
-                break
             if _evaluate_row_predicate(r, str(ex_key), ex_rule):
                 excluded_reason = str(ex_key)
                 break
@@ -678,31 +695,46 @@ def _finite_difference_jacobian(
     *,
     centered: bool = False,
     rel_step: float | None = None,
+    x_scale: np.ndarray | None = None,
+    r_roundoff_scale: np.ndarray | None = None,
 ) -> np.ndarray:
     """Computes bounded forward (`O(h)`) or centered (`O(h^2)`) finite-difference Jacobian `dr / dx`."""
     p = x.size
     n = r0.size
     j_mat = np.zeros((n, p), dtype=np.float64)
     step_fac = float(rel_step if rel_step is not None else (1.0e-6 if centered else 1.4901161193847656e-8))
+    ref_r = (
+        np.maximum(1.0e-300, np.maximum(np.asarray(r_roundoff_scale, dtype=np.float64).reshape(-1), np.abs(r0)))
+        if (r_roundoff_scale is not None and n > 0)
+        else None
+    )
     for k in range(p):
         xk = float(x[k])
-        h = step_fac * abs(xk) if abs(xk) > 1.0e-30 else step_fac
+        ref_mag = abs(xk)
+        if x_scale is not None and k < x_scale.size:
+            ref_mag = max(ref_mag, abs(float(x_scale[k])))
+        h = step_fac * ref_mag if ref_mag > 1.0e-30 else max(step_fac, 1.0e-6)
         lo_k, hi_k = float(lower[k]), float(upper[k])
+        dr: np.ndarray | None = None
+        denom = 1.0
         if centered and (xk - h >= lo_k) and (xk + h <= hi_k):
             xp = x.copy()
             xm = x.copy()
             xp[k] = xk + h
             xm[k] = xk - h
-            j_mat[:, k] = (resid_fn(xp) - resid_fn(xm)) / (2.0 * h)
+            dr = resid_fn(xp) - resid_fn(xm)
+            denom = 2.0 * h
         else:
             if xk + h <= hi_k:
                 xp = x.copy()
                 xp[k] = xk + h
-                j_mat[:, k] = (resid_fn(xp) - r0) / h
+                dr = resid_fn(xp) - r0
+                denom = h
             elif xk - h >= lo_k:
                 xm = x.copy()
                 xm[k] = xk - h
-                j_mat[:, k] = (r0 - resid_fn(xm)) / h
+                dr = r0 - resid_fn(xm)
+                denom = h
             else:
                 span = hi_k - lo_k
                 if span > 1.0e-15:
@@ -710,7 +742,13 @@ def _finite_difference_jacobian(
                     xm = x.copy()
                     xp[k] = hi_k
                     xm[k] = lo_k
-                    j_mat[:, k] = (resid_fn(xp) - resid_fn(xm)) / span
+                    dr = resid_fn(xp) - resid_fn(xm)
+                    denom = span
+        if dr is not None:
+            if ref_r is not None and float(np.max(np.abs(dr) / ref_r)) <= 5.0e-15:
+                j_mat[:, k] = 0.0
+            else:
+                j_mat[:, k] = dr / denom
     return j_mat
 
 
@@ -788,7 +826,12 @@ def nelder_mead_minimize(
     converged = False
     n_done = 0
     has_bounds = bounds is not None and (bool(np.any(np.isfinite(lo))) or bool(np.any(np.isfinite(hi))))
-    restarts_left = 4 if has_bounds else 0
+    box_scale = np.where(
+        np.isfinite(lo) & np.isfinite(hi),
+        np.maximum(hi - lo, 0.0),
+        np.maximum(np.abs(steps), np.maximum(np.abs(x_init), 1.0)),
+    )
+    box_scale = np.where(box_scale > 0.0, box_scale, 1.0)
 
     for it in range(int(max_iter)):
         order = np.argsort(f_vals)
@@ -797,43 +840,47 @@ def nelder_mead_minimize(
         if float(np.max(np.abs(f_vals - f_vals[0]))) <= tol and float(np.max(np.abs(simplex[1:] - simplex[0]))) <= tol:
             if has_bounds:
                 # Guard against boundary simplex collapse: probe feasible coordinate directions
+                # using box-span-relative step sizes, restarting until no further descent exists.
                 xb = simplex[0].copy()
                 fb = float(f_vals[0])
                 improved = False
-                probe_h = max(1.0e-5, 10.0 * tol)
                 for k in range(n_dim):
+                    bk = float(box_scale[k])
+                    move_tol_k = 1.0e-12 * bk
+                    probe_scales = (max(1.0e-5 * bk, 10.0 * tol), max(1.0e-8 * bk, 0.5 * tol))
                     for sgn in (1.0, -1.0):
-                        xk_val = float(np.clip(xb[k] + sgn * probe_h, lo[k], hi[k]))
-                        if abs(xk_val - xb[k]) <= 1.0e-12:
-                            continue
-                        xt = xb.copy()
-                        xt[k] = xk_val
-                        ft = _f(xt)
-                        if ft < fb - tol * max(1.0, abs(fb)):
-                            # Coordinate line search along improving feasible direction
-                            step_ls = sgn * max(probe_h, 0.1 * abs(float(steps[k])))
-                            while abs(step_ls) >= 0.5 * tol:
-                                xt2 = xb.copy()
-                                xt2[k] = float(np.clip(xb[k] + step_ls, lo[k], hi[k]))
-                                if abs(xt2[k] - xb[k]) > 1.0e-12:
-                                    ft2 = _f(xt2)
-                                    if ft2 < fb:
-                                        xb, fb = xt2, ft2
-                                        step_ls *= 1.5
-                                        continue
-                                step_ls *= 0.4
-                            improved = True
+                        found_dir = False
+                        for ph in probe_scales:
+                            xk_val = float(np.clip(xb[k] + sgn * ph, lo[k], hi[k]))
+                            if abs(xk_val - xb[k]) <= move_tol_k:
+                                continue
+                            xt = xb.copy()
+                            xt[k] = xk_val
+                            ft = _f(xt)
+                            if ft < fb - 1.0e-12 * max(1.0, abs(fb)):
+                                xb, fb = xt, ft
+                                step_ls = sgn * max(ph, 0.1 * abs(float(steps[k])))
+                                min_ls = max(0.5 * tol, 1.0e-10 * bk)
+                                while abs(step_ls) >= min_ls:
+                                    xt2 = xb.copy()
+                                    xt2[k] = float(np.clip(xb[k] + step_ls, lo[k], hi[k]))
+                                    if abs(xt2[k] - xb[k]) > move_tol_k:
+                                        ft2 = _f(xt2)
+                                        if ft2 < fb:
+                                            xb, fb = xt2, ft2
+                                            step_ls *= 1.5
+                                            continue
+                                    step_ls *= 0.4
+                                improved = True
+                                found_dir = True
+                                break
+                        if found_dir:
                             break
                 if improved:
-                    if restarts_left > 0:
-                        restarts_left -= 1
-                        cur_steps = np.maximum(1.0e-3, 0.25 * np.abs(steps))
-                        simplex, f_vals = _make_simplex(xb, cur_steps)
-                        continue
-                    else:
-                        simplex[0], f_vals[0] = xb, fb
-                        converged = False
-                        break
+                    cur_steps = np.maximum(1.0e-3 * box_scale, 0.25 * np.abs(steps))
+                    simplex, f_vals = _make_simplex(xb, cur_steps)
+                    n_done += 1
+                    continue
             converged = True
             break
         centroid = np.mean(simplex[:-1], axis=0)
@@ -880,6 +927,7 @@ def levenberg_marquardt_least_squares(
     xtol: float = 1.0e-11,
     gtol: float = 1.0e-11,
     subspace_svd_tol: float | None = None,
+    r_roundoff_scale: np.ndarray | None = None,
 ) -> Dict[str, Any]:
     """
     Shared pure-NumPy box-constrained damped Levenberg-Marquardt nonlinear least-squares solver
@@ -909,7 +957,12 @@ def levenberg_marquardt_least_squares(
             "n_iter": 0,
         }
 
-    j_mat = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=(subspace_svd_tol is not None))
+    x_init_ref = x.copy()
+    x_scale = np.abs(x_init_ref)
+    j_mat = _finite_difference_jacobian(
+        resid_fn, x, r, lo, hi, centered=(subspace_svd_tol is not None), x_scale=x_scale,
+        r_roundoff_scale=r_roundoff_scale,
+    )
     lam = 1.0e-3
     nu = 2.0
     converged = False
@@ -917,17 +970,20 @@ def levenberg_marquardt_least_squares(
 
     for it in range(1, int(max_iter) + 1):
         it_used = it
+        x_scale = np.maximum(x_scale, np.abs(x))
         grad = j_mat.T @ r
         col_norms = np.linalg.norm(j_mat, axis=0)
         r_norm = float(np.linalg.norm(r))
 
-        # Active-bound KKT projected gradient
+        # Active-bound KKT projected gradient (parameter-scale-relative, never absolute 1e-12)
         lo_fin = np.isfinite(lo)
         hi_fin = np.isfinite(hi)
         lo_safe = np.where(lo_fin, lo, 0.0)
         hi_safe = np.where(hi_fin, hi, 0.0)
-        at_lo = lo_fin & (x <= lo_safe + 1.0e-12 * np.maximum(1.0, np.abs(lo_safe)))
-        at_hi = hi_fin & (x >= hi_safe - 1.0e-12 * np.maximum(1.0, np.abs(hi_safe)))
+        bound_scale_lo = np.maximum(np.abs(lo_safe), x_scale)
+        bound_scale_hi = np.maximum(np.abs(hi_safe), x_scale)
+        at_lo = lo_fin & ((x <= lo_safe) | (x <= lo_safe + 1.0e-12 * bound_scale_lo))
+        at_hi = hi_fin & ((x >= hi_safe) | (x >= hi_safe - 1.0e-12 * bound_scale_hi))
         pinned = (at_lo & (grad >= 0.0)) | (at_hi & (grad <= 0.0))
         free_mask = ~pinned
         g_proj = np.where(free_mask, grad, 0.0)
@@ -977,8 +1033,12 @@ def levenberg_marquardt_least_squares(
 
         x_cand = np.clip(x + step, lo, hi)
         d_eff = x_cand - x
-        rel_step = float(np.max(np.abs(d_eff) / np.maximum(1.0e-30, np.abs(x) + 1.0e-12))) if p > 0 else 0.0
-        if float(np.linalg.norm(d_eff)) <= xtol * max(1.0e-30, float(np.linalg.norm(x))) and rel_step <= xtol:
+        rel_step = (
+            float(np.max(np.abs(d_eff) / np.maximum(1.0e-300, np.maximum(np.abs(x), x_scale))))
+            if p > 0
+            else 0.0
+        )
+        if float(np.linalg.norm(d_eff)) <= xtol * max(1.0e-300, float(np.linalg.norm(x))) and rel_step <= xtol:
             converged = True
             break
 
@@ -1012,7 +1072,11 @@ def levenberg_marquardt_least_squares(
             nu = 2.0
             # Switch to centered Jacobian when close to optimum for superlinear final polish
             use_cent = (subspace_svd_tol is not None) or (actual_red < 1.0e-5 * max(1.0e-30, prev_cost))
-            j_mat = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=use_cent)
+            x_scale = np.maximum(x_scale, np.abs(x))
+            j_mat = _finite_difference_jacobian(
+                resid_fn, x, r, lo, hi, centered=use_cent, x_scale=x_scale,
+                r_roundoff_scale=r_roundoff_scale,
+            )
         else:
             lam *= nu
             nu = min(64.0, nu * 2.0)
@@ -1020,7 +1084,10 @@ def levenberg_marquardt_least_squares(
                 break
 
     # Final O(h^2) centered Jacobian at optimum
-    j_final = _finite_difference_jacobian(resid_fn, x, r, lo, hi, centered=True)
+    x_scale = np.maximum(x_scale, np.abs(x))
+    j_final = _finite_difference_jacobian(
+        resid_fn, x, r, lo, hi, centered=True, x_scale=x_scale, r_roundoff_scale=r_roundoff_scale
+    )
     return {
         "x": x,
         "fun": r,
@@ -1062,19 +1129,17 @@ def _audit_jacobian_identifiability(
         }
 
     scales = np.where(np.abs(x_phys) > 1.0e-30, np.abs(x_phys), 1.0)
-    j_scaled = j_phys * scales[None, :]
-    col_norms = np.linalg.norm(j_scaled, axis=0)
-    max_cn = float(np.max(col_norms)) if col_norms.size > 0 else 0.0
-    inact_thresh = float(rank_tol) * max(1.0e-30, max_cn)
-
-    inactive_idx = [i for i in range(p) if col_norms[i] <= inact_thresh]
-    active_idx = [i for i in range(p) if col_norms[i] > inact_thresh]
+    raw_col_norms = np.linalg.norm(j_phys, axis=0)
+    # A column is inactive only when its derivative is genuinely zero / buried in numerical roundoff,
+    # NEVER because |x_phys[k]| is near zero or because another parameter has different physical units!
+    inactive_idx = [i for i in range(p) if not math.isfinite(float(raw_col_norms[i])) or float(raw_col_norms[i]) <= 1.0e-300]
+    active_idx = [i for i in range(p) if i not in set(inactive_idx)]
     inactive_names = tuple(free_names[i] for i in inactive_idx)
 
-    # Column-normalize active columns for scale-invariant collinearity / rank audit
-    j_colnorm = np.zeros_like(j_scaled)
+    # Column-normalize active columns directly by their own physical norm for unit- & zero-invariant collinearity audit
+    j_colnorm = np.zeros_like(j_phys)
     if active_idx:
-        j_colnorm[:, active_idx] = j_scaled[:, active_idx] / col_norms[active_idx][None, :]
+        j_colnorm[:, active_idx] = j_phys[:, active_idx] / raw_col_norms[active_idx][None, :]
     _, s_all, vh_all = np.linalg.svd(j_colnorm, full_matrices=True)
     s_max = float(s_all[0]) if s_all.size > 0 else 0.0
     rank_tot = int(np.sum(s_all > float(rank_tol) * max(1.0e-15, s_max)))
@@ -1085,13 +1150,19 @@ def _audit_jacobian_identifiability(
     suggested_fix: List[str] = list(inactive_names)
 
     if active_idx:
-        j_act = j_scaled[:, active_idx]
+        j_act = j_colnorm[:, active_idx]
         _, s_act, vh_act = np.linalg.svd(j_act, full_matrices=True)
         s_act_max = float(s_act[0]) if s_act.size > 0 else 0.0
-        rank_act = int(np.sum(s_act > float(rank_tol) * max(1.0e-12, s_act_max)))
+        rank_act = int(np.sum(s_act > float(rank_tol) * max(1.0e-15, s_act_max)))
         if rank_act < len(active_idx):
+            cn_act = raw_col_norms[active_idx]
+            scales_act = scales[active_idx]
+            # Convert unit-column nullvectors u (with sum_k u_k J_k / ||J_k|| = 0) to physical d theta_k = u_k / ||J_k||
+            vh_phys_raw = vh_act[rank_act:, :] / cn_act[None, :]
             # 1) Relative-perturbation RREF (d theta_k / s_k) cleanly isolates product degeneracies theta_i * theta_j
-            vh_null_rel = _rref_nullspace_clean(vh_act[rank_act:, :], tol=1.0e-3)
+            vh_rel_raw = vh_phys_raw / scales_act[None, :]
+            rel_norms = np.maximum(1.0e-300, np.linalg.norm(vh_rel_raw, axis=1, keepdims=True))
+            vh_null_rel = _rref_nullspace_clean(vh_rel_raw / rel_norms, tol=1.0e-3)
             for row_v in vh_null_rel:
                 nz_rel = [
                     (free_names[active_idx[k]], float(row_v[k]), abs(float(x_phys[active_idx[k]])) > 1.0e-4)
@@ -1105,10 +1176,8 @@ def _audit_jacobian_identifiability(
                         if pair_s not in prod_deg:
                             prod_deg.append(pair_s)
 
-            # 2) Physical-perturbation RREF (d theta_k = s_k * u_k) cleanly isolates additive/trace & component degeneracies
-            scales_act = scales[active_idx]
-            vh_phys_raw = vh_act[rank_act:, :] * scales_act[None, :]
-            row_norms = np.maximum(1.0e-15, np.linalg.norm(vh_phys_raw, axis=1, keepdims=True))
+            # 2) Physical-perturbation RREF (d theta_k) cleanly isolates additive/trace & component degeneracies
+            row_norms = np.maximum(1.0e-300, np.linalg.norm(vh_phys_raw, axis=1, keepdims=True))
             vh_null_phys = _rref_nullspace_clean(vh_phys_raw / row_norms, tol=1.0e-3)
             for row_p in vh_null_phys:
                 nz = [
@@ -1119,7 +1188,6 @@ def _audit_jacobian_identifiability(
                 if not nz:
                     continue
                 unidentifiable.append({nm: round(val, 6) for nm, val in nz})
-                # Pick the trailing non-zero parameter in each RREF nullvector as the natural candidate to fix
                 cand_fix = nz[-1][0]
                 if cand_fix not in suggested_fix:
                     suggested_fix.append(cand_fix)
@@ -1183,19 +1251,71 @@ def _match_single_ion_level_by_label(
     s = str(target_label).strip()
     s_low = s.lower()
 
-    # Special ground-state ZFS 2D observable: E(4A2, 2Abar) - E(4A2, Ebar) in C3 symmetry,
-    # or lowest-quartet splitting E_2 - E_0 for general (tetragonal / orthorhombic) symmetry.
+    # Special ground-state ZFS 2D observable: E(+-3/2) - E(+-1/2) along the principal axis
+    # of the projected S = 3/2 ^4A_2 ZFS tensor (refusing non-^4A_2 ground multiplets).
     if "zfs" in s_low or "2d" in s_low:
+        evals_mev = np.asarray(ion_res.energies_meV, dtype=np.float64)
+        if evals_mev.size < 4:
+            raise ValueError(
+                f"Label {target_label!r} requires a 4-state S = 3/2 (^4A_2) ground quartet, "
+                f"got Hilbert dimension {evals_mev.size}."
+            )
+        # Verify the ground manifold is an isolated S = 3/2 (^4A_2) quartet
+        quartet_spread = float(evals_mev[3] - evals_mev[0])
+        if evals_mev.size > 4:
+            gap_above = float(evals_mev[4] - evals_mev[3])
+            if gap_above <= 5.0 * max(1.0e-4, quartet_spread):
+                raise ValueError(
+                    f"Label {target_label!r} requires an isolated 4-state ^4A_2 (S = 3/2) ground quartet, "
+                    f"but the 5th level lies only {gap_above:.4g} meV above the 4th (quartet spread {quartet_spread:.4g} meV)."
+                )
+        v4 = np.asarray(ion_res.eigenvectors[:, :4], dtype=np.complex128)
+        s_full = getattr(ion_res.model, "spin_operators", None)
+        if s_full is None and all(hasattr(ion_res.model, ax) for ax in ("Sx", "Sy", "Sz")):
+            s_full = (ion_res.model.Sx, ion_res.model.Sy, ion_res.model.Sz)
+        if s_full is None:
+            raise ValueError(
+                f"Label {target_label!r} requires physical spin operators on the single-ion model to identify S = 3/2 (^4A_2)."
+            )
+        s4 = [0.5 * ((v4.conj().T @ s_full[a] @ v4) + (v4.conj().T @ s_full[a] @ v4).conj().T) for a in range(3)]
+        s2_op = s4[0] @ s4[0] + s4[1] @ s4[1] + s4[2] @ s4[2]
+        s2_evals = np.linalg.eigvalsh(0.5 * (s2_op + s2_op.conj().T))
+        if float(np.max(np.abs(s2_evals - 3.75))) > 0.35:
+            raise ValueError(
+                f"Label {target_label!r} requires a ^4A_2 (S = 3/2, S(S+1) = 3.75) ground multiplet, "
+                f"got projected S^2 eigenvalues {np.round(s2_evals, 3).tolist()}."
+            )
+        # Check C3 label match first if present, otherwise extract signed 2D from the projected S = 3/2 ZFS tensor
         eb_row = next((r for r in lt[:3] if r.get("cubic_parent") == "4A2" and r.get("c3_irrep") == "Ebar"), None)
         ab_row = next((r for r in lt[:3] if r.get("cubic_parent") == "4A2" and r.get("c3_irrep") == "2Abar"), None)
         if eb_row is not None and ab_row is not None:
             de_mev = float(ab_row["energy_meV"] - eb_row["energy_meV"])
             return convert_energy(de_mev, "meV", unit), int(ab_row["multiplet_index"])
-        evals_mev = np.asarray(ion_res.energies_meV, dtype=np.float64)
-        if evals_mev.size >= 4:
-            de_mev = float(evals_mev[2] - evals_mev[0])
-            return convert_energy(de_mev, "meV", unit), 1
-        raise KeyError(f"Could not determine ground-state ZFS 2D for label {target_label!r}.")
+
+        h4 = np.diag(evals_mev[:4].astype(np.complex128))
+        h4_tr = h4 - (np.trace(h4) / 4.0) * np.eye(4, dtype=np.complex128)
+        d_ten = np.zeros((3, 3), dtype=np.float64)
+        for a in range(3):
+            d_ten[a, a] = float(np.real(np.trace(h4_tr @ (s4[a] @ s4[a])))) / 6.0
+            for b in range(a + 1, 3):
+                ab = float(np.real(np.trace(h4_tr @ (s4[a] @ s4[b] + s4[b] @ s4[a])))) / 12.0
+                d_ten[a, b] = d_ten[b, a] = ab
+        if float(np.linalg.norm(d_ten)) <= 1.0e-15:
+            return 0.0, 1
+        d_evals, d_vecs = np.linalg.eigh(d_ten)
+        gaps_p = [
+            abs(d_evals[0] - 0.5 * (d_evals[1] + d_evals[2])),
+            abs(d_evals[1] - 0.5 * (d_evals[0] + d_evals[2])),
+            abs(d_evals[2] - 0.5 * (d_evals[0] + d_evals[1])),
+        ]
+        n_ax = d_vecs[:, int(np.argmax(gaps_p))]
+        sn = n_ax[0] * s4[0] + n_ax[1] * s4[1] + n_ax[2] * s4[2]
+        sn2_diag = np.real(np.diag(sn @ sn))
+        ord_sn2 = np.argsort(sn2_diag)
+        e_half = 0.5 * float(evals_mev[ord_sn2[0]] + evals_mev[ord_sn2[1]])
+        e_three_half = 0.5 * float(evals_mev[ord_sn2[2]] + evals_mev[ord_sn2[3]])
+        de_mev = e_three_half - e_half
+        return convert_energy(de_mev, "meV", unit), 1
 
     # Parse target (cubic_parent, optional c3_irrep, optional occurrence rank)
     want_parent: str | None = None
@@ -1263,6 +1383,16 @@ def run_declarative_fit(
     }
     ```
     """
+    valid_top_keys = {
+        "parameters", "datasets", "residual", "priors",
+        "n_starts", "initial_guesses", "name", "description", "metadata",
+    }
+    unk_top = sorted(set(spec.keys()) - valid_top_keys)
+    if unk_top:
+        raise ValueError(
+            f"Unknown top-level key(s) in run_declarative_fit spec: {unk_top}; "
+            f"supported keys: {sorted(valid_top_keys)}."
+        )
     raw_params = spec.get("parameters")
     if not isinstance(raw_params, Mapping) or len(raw_params) == 0:
         raise ValueError("run_declarative_fit spec['parameters'] must be a non-empty mapping.")
@@ -1270,19 +1400,24 @@ def run_declarative_fit(
     if not isinstance(raw_datasets, Sequence) or len(raw_datasets) == 0:
         raise ValueError("run_declarative_fit spec['datasets'] must be a non-empty sequence.")
 
+    def _parse_residual_mode(val: Any, context: str) -> Tuple[str, str | None]:
+        if isinstance(val, Mapping):
+            valid_res_keys = {"mode", "cov_scaling", "scale_cov"}
+            unk_rk = sorted(set(val.keys()) - valid_res_keys)
+            if unk_rk:
+                raise ValueError(f"Unknown key(s) in {context}: {unk_rk}; expected {sorted(valid_res_keys)}.")
+            mode_s = str(val.get("mode", "linear")).strip().lower()
+            cov_s = str(val.get("cov_scaling", val.get("scale_cov", "auto"))).strip().lower()
+        else:
+            mode_s = str(val).strip().lower()
+            cov_s = None
+        if mode_s not in ("linear", "log"):
+            raise ValueError(f"Unsupported residual mode {mode_s!r} in {context}; expected 'linear' or 'log'.")
+        return mode_s, cov_s
+
     res_cfg = spec.get("residual", "linear")
-    if isinstance(res_cfg, Mapping):
-        valid_res_keys = {"mode", "cov_scaling", "scale_cov"}
-        unk_rk = sorted(set(res_cfg.keys()) - valid_res_keys)
-        if unk_rk:
-            raise ValueError(f"Unknown key(s) in spec['residual']: {unk_rk}; expected {sorted(valid_res_keys)}.")
-        res_mode = str(res_cfg.get("mode", "linear")).strip().lower()
-        cov_scaling = str(res_cfg.get("cov_scaling", res_cfg.get("scale_cov", "auto"))).strip().lower()
-    else:
-        res_mode = str(res_cfg).strip().lower()
-        cov_scaling = "auto"
-    if res_mode not in ("linear", "log"):
-        raise ValueError(f"Unsupported residual mode {res_mode!r}; expected 'linear' or 'log'.")
+    res_mode, cov_s_opt = _parse_residual_mode(res_cfg, "spec['residual']")
+    cov_scaling = cov_s_opt if cov_s_opt is not None else "auto"
     if cov_scaling not in ("auto", "none", "mean", "chi2_red"):
         raise ValueError(f"Unsupported cov_scaling {cov_scaling!r}; expected 'auto', 'none', 'mean', or 'chi2_red'.")
 
@@ -1292,8 +1427,19 @@ def run_declarative_fit(
     expanded_ds: List[Dict[str, Any]] = []
     any_explicit_sigma = False
 
+    valid_ds_keys = {
+        "name", "data", "x", "y", "value", "T_K", "sigma", "weights", "labels",
+        "x_col", "y_col", "sigma_col", "group_col", "scope_key", "filter",
+        "model", "observable", "residual",
+    }
     for idx_d, ds_entry_raw in enumerate(raw_datasets):
         dse = dict(ds_entry_raw)
+        unk_ds = sorted(set(dse.keys()) - valid_ds_keys)
+        if unk_ds:
+            raise ValueError(
+                f"Unknown key(s) in dataset {idx_d}: {unk_ds}; supported keys: {sorted(valid_ds_keys)}."
+            )
+        ds_res_mode, _ = _parse_residual_mode(dse.get("residual", res_mode), f"datasets[{idx_d}]['residual']")
         data_src = dse.get("data")
         loaded_obj: LoadedDataset | None = None
         if isinstance(data_src, LoadedDataset):
@@ -1337,7 +1483,7 @@ def run_declarative_fit(
                     "weights": dse.get("weights"),
                     "model": dse["model"],
                     "observable": dse.get("observable"),
-                    "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                    "residual": ds_res_mode,
                 }
             )
             continue
@@ -1346,7 +1492,12 @@ def run_declarative_fit(
             sub_datasets: List[Tuple[str, LoadedDataset]] = []
             rs_filter = dse.get("filter")
             ds_work = loaded_obj.filter_rows(**rs_filter) if isinstance(rs_filter, Mapping) else loaded_obj
-            if group_col and group_col in ds_work.columns:
+            if group_col:
+                if str(group_col) not in ds_work.columns:
+                    raise KeyError(
+                        f"Declared group_col {group_col!r} not found in dataset {base_name!r}; "
+                        f"available columns: {list(ds_work.columns)}."
+                    )
                 for gv in ds_work.group_values(str(group_col)):
                     sub_datasets.append((str(gv), ds_work.filter_rows(**{str(group_col): gv})))
             else:
@@ -1389,7 +1540,7 @@ def run_declarative_fit(
                         "weights": dse.get("weights"),
                         "model": dse["model"],
                         "observable": dse.get("observable"),
-                        "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                        "residual": ds_res_mode,
                     }
                 )
         else:
@@ -1440,7 +1591,12 @@ def run_declarative_fit(
                     )
                 any_explicit_sigma = True
             weights_raw = src_map.get("weights", dse.get("weights"))
-            if group_col and str(group_col) in src_map and labels_in is None:
+            if group_col and labels_in is None:
+                if str(group_col) not in src_map:
+                    raise KeyError(
+                        f"Declared group_col {group_col!r} not found in inline dataset {base_name!r}; "
+                        f"available keys: {sorted(src_map.keys())}."
+                    )
                 g_col_arr = np.asarray([str(v) for v in src_map[str(group_col)]])
                 g_vals = list(dict.fromkeys(g_col_arr.tolist()))
                 w_arr = (
@@ -1469,7 +1625,7 @@ def run_declarative_fit(
                             "weights": w_sub,
                             "model": dse["model"],
                             "observable": dse.get("observable"),
-                            "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                            "residual": ds_res_mode,
                         }
                     )
             else:
@@ -1486,7 +1642,7 @@ def run_declarative_fit(
                         "weights": weights_raw,
                         "model": dse["model"],
                         "observable": dse.get("observable"),
-                        "residual": str(dse.get("residual", res_mode)).strip().lower(),
+                        "residual": ds_res_mode,
                     }
                 )
 
@@ -1518,6 +1674,13 @@ def run_declarative_fit(
             if unk_pk:
                 raise ValueError(
                     f"Unknown parameter key(s) for {p_name!r}: {unk_pk}; supported keys: {sorted(valid_param_keys)}."
+                )
+            has_pm = p_cfg.get("prior_mean") is not None
+            has_ps = p_cfg.get("prior_sigma") is not None
+            if has_pm != has_ps:
+                raise ValueError(
+                    f"Parameter {p_name!r} specifies {'prior_mean' if has_pm else 'prior_sigma'} "
+                    f"without {'prior_sigma' if has_pm else 'prior_mean'}; both are required for a parameter prior."
                 )
         else:
             raise TypeError(f"Parameter {p_name!r} spec must be a float or mapping, got {type(p_raw).__name__}.")
@@ -1738,11 +1901,11 @@ def run_declarative_fit(
                 raw_r = np.log(y_pred) - np.log(y_obs)
                 if sig is not None:
                     # Relative error sigma_log = sigma / y_obs
-                    raw_r = raw_r / np.maximum(1.0e-15, sig / y_obs)
+                    raw_r = raw_r / (sig / y_obs)
             else:
                 raw_r = y_pred - y_obs
                 if sig is not None:
-                    raw_r = raw_r / np.maximum(1.0e-15, sig)
+                    raw_r = raw_r / sig
             if wts is not None:
                 w_arr = np.asarray(wts, dtype=np.float64)
                 raw_r = raw_r * np.sqrt(np.maximum(0.0, w_arr))
@@ -1786,6 +1949,62 @@ def run_declarative_fit(
     z_lo = np.where(is_log, np.where(lo_phys > 0.0, np.log(np.maximum(1.0e-300, lo_phys)), -np.inf), lo_phys)
     z_hi = np.where(is_log, np.where(np.isfinite(hi_phys), np.log(np.maximum(1.0e-300, hi_phys)), np.inf), hi_phys)
 
+    # If some datasets have explicit sigma and others do not, estimate per-group empirical noise
+    # for each unweighted dataset (with a warning), or refuse if estimation is not possible,
+    # so the combined fit never silently mixes weighted and unweighted units.
+    has_sig_flags = [eds["sigma"] is not None for eds in expanded_ds]
+    if len(expanded_ds) > 1 and any(has_sig_flags) and not all(has_sig_flags):
+        for idx_unw, eds in enumerate(expanded_ds):
+            if eds["sigma"] is not None:
+                continue
+            n_u = int(eds["y"].size)
+            if n_u <= n_free:
+                raise FitRefusalError(
+                    f"Mixed weighted and unweighted datasets: dataset {eds['name']!r} has no sigma "
+                    f"and too few points ({n_u} <= n_free={n_free}) to estimate its noise scale; "
+                    "provide sigma on all datasets or omit sigma on all datasets."
+                )
+
+            def _single_ds_resid(z_vec: np.ndarray, _idx: int = idx_unw, _eds: Dict[str, Any] = eds) -> np.ndarray:
+                xp = _z_to_phys(z_vec)
+                all_p = _unpack_all_params(xp)
+                loc_p = _local_params_for_scope(all_p, _eds["scope_key"])
+                yp = _predict_dataset(_idx, _eds, loc_p, record_baseline=False)
+                yo = _eds["y"]
+                if _eds["residual"] == "log":
+                    return np.log(yp) - np.log(yo)
+                return yp - yo
+
+            try:
+                sol_u = levenberg_marquardt_least_squares(
+                    _single_ds_resid,
+                    z0,
+                    lower=z_lo,
+                    upper=z_hi,
+                    max_iter=min(60, max_iter),
+                    subspace_svd_tol=float(rank_tol),
+                )
+                r_u = np.asarray(sol_u["fun"], dtype=np.float64)
+                sig_u = math.sqrt(float(np.dot(r_u, r_u)) / float(max(1, n_u - n_free)))
+            except Exception as exc:
+                raise FitRefusalError(
+                    f"Mixed weighted and unweighted datasets: failed to estimate empirical noise "
+                    f"for unweighted dataset {eds['name']!r} ({exc}); provide sigma on all datasets."
+                ) from exc
+            if not (math.isfinite(sig_u) and sig_u > 0.0):
+                raise FitRefusalError(
+                    f"Mixed weighted and unweighted datasets: estimated noise scale for unweighted "
+                    f"dataset {eds['name']!r} is non-positive ({sig_u}); provide sigma on all datasets."
+                )
+            if eds["residual"] == "log":
+                eds["sigma"] = sig_u * np.abs(eds["y"])
+            else:
+                eds["sigma"] = np.full(n_u, sig_u, dtype=np.float64)
+            warnings_all.append(
+                f"mixed_weighted_and_unweighted_datasets: dataset {eds['name']!r} had no explicit sigma; "
+                f"estimated empirical noise scale sigma_hat={sig_u:.4g} from a preliminary single-dataset fit."
+            )
+
     # If priors are combined with unweighted data (no explicit sigma on any dataset), estimate an
     # empirical noise scale sigma_hat from a preliminary data-only fit so prior weighting is unit-invariant.
     if prior_entries and not any_data_sigma and n_data > n_free:
@@ -1805,7 +2024,10 @@ def run_declarative_fit(
         if sig_hat > 1.0e-30 and math.isfinite(sig_hat):
             for eds in expanded_ds:
                 if eds["sigma"] is None:
-                    eds["sigma"] = np.full(eds["y"].size, sig_hat, dtype=np.float64)
+                    if eds["residual"] == "log":
+                        eds["sigma"] = sig_hat * np.abs(eds["y"])
+                    else:
+                        eds["sigma"] = np.full(eds["y"].size, sig_hat, dtype=np.float64)
             warnings_all.append(
                 f"unweighted_data_with_priors: estimated empirical data noise scale sigma_hat={sig_hat:.4g} "
                 "from preliminary data-only fit so prior weighting is invariant to data units."
@@ -1817,9 +2039,53 @@ def run_declarative_fit(
             )
 
     # Record initial level-ordering baseline & audit initial Jacobian rank BEFORE running long iterations
+    def _build_r_roundoff_scale(x_phys_vec: np.ndarray) -> np.ndarray:
+        s_blocks: List[np.ndarray] = []
+        for eds in expanded_ds:
+            y_abs = np.abs(eds["y"])
+            sig = eds["sigma"]
+            wts = eds["weights"]
+            if eds["residual"] == "log":
+                blk = 1.0 + np.abs(np.log(np.maximum(1.0e-300, y_abs)))
+                if sig is not None:
+                    blk = blk / (sig / np.maximum(1.0e-300, y_abs))
+            else:
+                blk = y_abs.copy()
+                if sig is not None:
+                    blk = blk / sig
+            if wts is not None:
+                blk = blk * np.sqrt(np.maximum(0.0, np.asarray(wts, dtype=np.float64)))
+            if blk.size > 0:
+                blk_max = max(1.0e-300, float(np.max(blk)))
+                blk = np.where(blk > 0.0, blk, blk_max)
+            s_blocks.append(blk)
+        if prior_entries:
+            s_blocks.append(
+                np.array(
+                    [
+                        (abs(float(x_phys_vec[pe["free_idx"]])) + abs(float(pe["mean"])) + float(pe["sigma"]))
+                        / float(pe["sigma"])
+                        for pe in prior_entries
+                    ],
+                    dtype=np.float64,
+                )
+            )
+        return np.concatenate(s_blocks) if s_blocks else np.zeros(0, dtype=np.float64)
+
+    _span_phys = hi_phys - lo_phys
+    _fallback_scale = np.where(
+        np.isfinite(_span_phys) & (_span_phys > 0.0),
+        np.minimum(1.0, 0.1 * _span_phys),
+        1.0,
+    )
+    x_scale_ref = np.where(np.abs(x0_phys) > 0.0, np.abs(x0_phys), _fallback_scale)
     r0_data_init = np.concatenate(_eval_residual_blocks(x0_phys, record_baseline=True))
     r0_init = np.concatenate([r0_data_init, _eval_prior_residuals(x0_phys)]) if prior_entries else r0_data_init
-    j0_phys = _finite_difference_jacobian(_eval_flat_phys, x0_phys, r0_init, lo_phys, hi_phys, centered=True)
+    r_round_init = _build_r_roundoff_scale(x0_phys)
+    j0_phys = _finite_difference_jacobian(
+        _eval_flat_phys, x0_phys, r0_init, lo_phys, hi_phys, centered=True, x_scale=x_scale_ref,
+        r_roundoff_scale=r_round_init,
+    )
     id_init = _audit_jacobian_identifiability(j0_phys, free_names, x0_phys, rank_tol=rank_tol)
 
     if refuse_on_rank_deficiency and not id_init["is_full_rank"]:
@@ -1858,7 +2124,8 @@ def run_declarative_fit(
     else:
         for _ in range(max(0, n_st - 1)):
             jitter = rng.normal(0.0, 0.15, size=n_free)
-            z_cand = z0 + np.where(is_log, jitter, jitter * np.maximum(0.1, np.abs(z0)))
+            z_step_scale = np.where(np.abs(z0) > 0.0, np.abs(z0), 1.0)
+            z_cand = z0 + np.where(is_log, jitter, jitter * z_step_scale)
             z_starts.append(np.clip(z_cand, z_lo, z_hi))
 
     sub_tol = None if refuse_on_rank_deficiency else float(rank_tol)
@@ -1872,6 +2139,7 @@ def run_declarative_fit(
                 upper=z_hi,
                 max_iter=max_iter,
                 subspace_svd_tol=sub_tol,
+                r_roundoff_scale=r_round_init,
             )
             solutions.append(sol)
         except Exception:
@@ -1887,7 +2155,11 @@ def run_declarative_fit(
     r_data_opt = np.concatenate(r_blocks_opt)
     r_prior_opt = _eval_prior_residuals(x_opt_phys)
     r_opt = np.concatenate([r_data_opt, r_prior_opt]) if prior_entries else r_data_opt
-    j_opt_phys = _finite_difference_jacobian(_eval_flat_phys, x_opt_phys, r_opt, lo_phys, hi_phys, centered=True)
+    x_scale_opt = np.maximum(x_scale_ref, np.abs(x_opt_phys))
+    j_opt_phys = _finite_difference_jacobian(
+        _eval_flat_phys, x_opt_phys, r_opt, lo_phys, hi_phys, centered=True, x_scale=x_scale_opt,
+        r_roundoff_scale=_build_r_roundoff_scale(x_opt_phys),
+    )
 
     # Audit Jacobian identifiability at converged optimum (and data-only identifiability when priors are present!)
     id_opt = _audit_jacobian_identifiability(j_opt_phys, free_names, x_opt_phys, rank_tol=rank_tol)
@@ -1960,8 +2232,7 @@ def run_declarative_fit(
         # Column-normalized SVD covariance so parameters of widely different scales are never truncated,
         # and genuinely unmeasured / nullspace parameters receive SE = inf (not 0) plus a warning.
         c_norms = np.linalg.norm(j_opt_phys, axis=0)
-        max_cn_opt = float(np.max(c_norms)) if c_norms.size > 0 else 0.0
-        act_col = c_norms > 1.0e-12 * max(1.0e-30, max_cn_opt)
+        act_col = np.isfinite(c_norms) & (c_norms > 1.0e-300)
         cov_mat = np.zeros((n_free, n_free), dtype=np.float64)
         se_vec = np.full(n_free, float("inf"), dtype=np.float64)
         unmeasured_names: List[str] = [free_names[i] for i in range(n_free) if not act_col[i]]
@@ -2000,7 +2271,7 @@ def run_declarative_fit(
                 "their standard errors are reported as inf."
             )
         denom_c = np.outer(se_vec, se_vec)
-        finite_denom = np.isfinite(denom_c) & (denom_c > 1.0e-30) & np.isfinite(cov_mat)
+        finite_denom = np.isfinite(denom_c) & (denom_c > 0.0) & np.isfinite(cov_mat)
         corr_mat = np.where(finite_denom, cov_mat / np.where(finite_denom, denom_c, 1.0), np.eye(n_free))
         np.fill_diagonal(corr_mat, 1.0)
     else:
@@ -2015,22 +2286,34 @@ def run_declarative_fit(
         se_v = float(se_vec[idx_p])
         val_v = float(x_opt_phys[idx_p])
         se_dict[nm_p] = se_v
-        rel_se_dict[nm_p] = se_v / abs(val_v) if abs(val_v) > 1.0e-15 else float("nan")
+        rel_se_dict[nm_p] = se_v / abs(val_v) if abs(val_v) > 0.0 else float("nan")
 
     fixed_or_tied = {k: v for k, v in all_params_opt.items() if k not in se_dict}
 
-    # Multi-start dispersion across starts within 5% of best cost (or all starts if >= 2)
-    near_best = [
-        _z_to_phys(s["x"])
-        for s in solutions
-        if float(s["cost"]) <= max(1.0e-24, 1.05 * float(best_sol["cost"])) + 1.0e-12
-    ]
+    # Multi-start dispersion across converged starts within 5% of best cost (scale-invariant)
+    y_sq_scale = 0.0
+    for eds in expanded_ds:
+        if eds["sigma"] is not None or eds["residual"] == "log":
+            y_sq_scale += float(eds["y"].size)
+        else:
+            y_sq_scale += float(np.dot(eds["y"], eds["y"]))
+    converged_sols = [s for s in solutions if bool(s.get("converged", False))]
+    if converged_sols:
+        best_conv_cost = min(float(s["cost"]) for s in converged_sols)
+        cost_thresh = 1.05 * best_conv_cost + 1.0e-20 * max(0.0, y_sq_scale)
+        near_best = [
+            _z_to_phys(s["x"])
+            for s in converged_sols
+            if float(s["cost"]) <= cost_thresh
+        ]
+    else:
+        near_best = []
     if len(near_best) >= 2 and n_free > 0:
         arr_nb = np.asarray(near_best, dtype=np.float64)
         disp_vec = np.std(arr_nb, axis=0)
         disp_dict = {free_names[i]: float(disp_vec[i]) for i in range(n_free)}
     else:
-        disp_dict = {nm_p: 0.0 for nm_p in free_names}
+        disp_dict = {nm_p: None for nm_p in free_names}
 
     band_rms_ds: Dict[str, Dict[str, float]] = {}
     for eds, r_blk in zip(expanded_ds, r_blocks_opt):
@@ -2091,6 +2374,7 @@ def fit_rotation_pattern_tensors(
     initial_nu_Q_MHz: np.ndarray | None = None,
     priors: Mapping[str, Mapping[str, Any]] | None = None,
     rank_tol: float = 1.0e-6,
+    n_starts: int | None = None,
 ) -> Dict[str, Any]:
     """
     Inverts single-crystal NMR angular rotation frequency data (`F15` `NMRProbe.rotation_pattern`
@@ -2112,40 +2396,154 @@ def fit_rotation_pattern_tensors(
     exact `Z_2` ambiguity is recorded in `result["discrete_ambiguities"]`.
     """
     user_q0 = initial_nu_Q_MHz is not None
+    user_k0 = initial_K is not None
     k0 = np.zeros((3, 3), dtype=np.float64) if initial_K is None else np.asarray(initial_K, dtype=np.float64).reshape(3, 3)
+    probe_ref = NMRProbe(isotope)
+    spin_I = float(probe_ref.isotope.spin)
+    gamma_ref = float(probe_ref.isotope.gamma_MHz_per_T)
+
+    # Gather all field directions and first-order K / nu_Q estimates across sweeps
+    all_b_dirs: List[np.ndarray] = []
+    all_line_spacings: List[float] = []
+    k_design_rows: List[np.ndarray] = []
+    k_rhs_vals: List[float] = []
+    q_scale_est = 0.05
+    for sw in rotation_sweeps:
+        ang_s = np.asarray(sw["angles_deg"], dtype=np.float64).reshape(-1)
+        b_mag_s = float(sw.get("b_ext_T", 10.0))
+        rp_s = probe_ref.rotation_pattern(
+            ang_s,
+            rotation_axis=tuple(float(x) for x in sw.get("rotation_axis", (0.0, 0.0, 1.0))),
+            b_ext_T=b_mag_s,
+            initial_direction=(
+                tuple(float(x) for x in sw["initial_direction"])
+                if sw.get("initial_direction") is not None
+                else None
+            ),
+            rotate=str(sw.get("rotate", "field")),
+        )
+        b_vecs_s = np.asarray(rp_s["field_vectors_T"], dtype=np.float64)
+        b_norms_s = np.maximum(1.0e-15, np.linalg.norm(b_vecs_s, axis=1, keepdims=True))
+        u_dirs_s = b_vecs_s / b_norms_s
+        f_obs_s = np.asarray(sw["frequencies_MHz"], dtype=np.float64)
+        if f_obs_s.ndim == 1:
+            f_obs_s = f_obs_s[:, None]
+        for ia in range(u_dirs_s.shape[0]):
+            u = u_dirs_s[ia]
+            all_b_dirs.append(u)
+            if f_obs_s.shape[1] > 1:
+                ptp_a = float(np.ptp(f_obs_s[ia]))
+                all_line_spacings.append(ptp_a / float(max(1, f_obs_s.shape[1] - 1)))
+            if gamma_ref > 0.0 and b_mag_s > 0.0:
+                f_mean = float(np.mean(f_obs_s[ia]))
+                k_design_rows.append(
+                    np.array(
+                        [u[0] * u[0], u[1] * u[1], u[2] * u[2], 2.0 * u[0] * u[1], 2.0 * u[1] * u[2], 2.0 * u[0] * u[2]],
+                        dtype=np.float64,
+                    )
+                )
+                k_rhs_vals.append(f_mean / (gamma_ref * b_mag_s) - 1.0)
+
+    if fit_knight_shift and not user_k0 and len(k_design_rows) >= 6:
+        a_k = np.asarray(k_design_rows, dtype=np.float64)
+        b_k = np.asarray(k_rhs_vals, dtype=np.float64)
+        try:
+            k_vec, _, _, _ = np.linalg.lstsq(a_k, b_k, rcond=1.0e-6)
+            if np.all(np.isfinite(k_vec)):
+                k0 = np.array(
+                    [
+                        [k_vec[0], k_vec[3], k_vec[5]],
+                        [k_vec[3], k_vec[1], k_vec[4]],
+                        [k_vec[5], k_vec[4], k_vec[2]],
+                    ],
+                    dtype=np.float64,
+                )
+        except Exception:
+            pass
+
+    if all_line_spacings:
+        # First-order quadrupole splitting: outermost line separation ~ (2I - 1) * |u^T Q u|
+        q_scale_est = max(1.0e-3, float(np.max(all_line_spacings)))
+        typical_spacing = float(np.median(all_line_spacings))
+    else:
+        typical_spacing = 0.0
+
     if user_q0:
         q0 = np.asarray(initial_nu_Q_MHz, dtype=np.float64).reshape(3, 3)
     else:
         q0 = np.zeros((3, 3), dtype=np.float64)
-        if fit_quadrupole and len(rotation_sweeps) > 0:
-            # Build a strictly traceless, in-subspace symmetry-breaking seed s * (b0 b0^T - b1 b1^T)
-            # so LM starts away from the exact Q = 0 Z_2 saddle without leaking into unmeasured axes.
-            sw0 = rotation_sweeps[0]
-            f0_arr = np.asarray(sw0["frequencies_MHz"], dtype=np.float64)
-            spread = float(np.ptp(f0_arr[0])) if (f0_arr.ndim == 2 and f0_arr.shape[1] > 1) else 0.05
-            s_est = max(1.0e-3, 0.25 * spread)
-            probe_tmp = NMRProbe(isotope)
-            ang0 = np.asarray(sw0["angles_deg"], dtype=np.float64).reshape(-1)
-            rp_tmp = probe_tmp.rotation_pattern(
-                ang0[: min(ang0.size, 4)],
-                rotation_axis=tuple(float(x) for x in sw0.get("rotation_axis", (0.0, 0.0, 1.0))),
-                b_ext_T=float(sw0.get("b_ext_T", 10.0)),
-                initial_direction=(
-                    tuple(float(x) for x in sw0["initial_direction"])
-                    if sw0.get("initial_direction") is not None
-                    else None
-                ),
-                rotate=str(sw0.get("rotate", "field")),
+        if fit_quadrupole and len(all_b_dirs) >= 2:
+            b_dirs_arr = np.asarray(all_b_dirs, dtype=np.float64)
+            b_a = b_dirs_arr[0]
+            dots = np.abs(b_dirs_arr @ b_a)
+            b_b = b_dirs_arr[int(np.argmin(dots))]
+            q0 = (0.5 * q_scale_est) * (np.outer(b_a, b_a) - np.outer(b_b, b_b))
+
+    # Build >= 12 orientation-seeded traceless initial guesses for nu_Q (within observed field span
+    # so single-axis sweeps remain strictly inside the identifiable subspace).
+    rot_initial_guesses: List[Dict[str, float]] | None = None
+    eff_n_starts = int(n_starts) if n_starts is not None else (14 if (fit_quadrupole and not user_q0 and len(all_b_dirs) >= 2) else 1)
+    if fit_quadrupole and not user_q0 and eff_n_starts > 1 and len(all_b_dirs) >= 2:
+        b_dirs_arr = np.asarray(all_b_dirs, dtype=np.float64)
+        _, sv_b, vt_b = np.linalg.svd(b_dirs_arr, full_matrices=False)
+        spans_3d = sv_b.size >= 3 and float(sv_b[2]) > 0.1 * float(sv_b[0])
+        seed_q_mats: List[np.ndarray] = []
+        if spans_3d:
+            # 13 well-spaced SO(3) principal axes: 3 cubic + 6 face-diagonals + 4 body-diagonals
+            s2 = 1.0 / math.sqrt(2.0)
+            s3 = 1.0 / math.sqrt(3.0)
+            axes_3d = [
+                np.array([1.0, 0.0, 0.0]),
+                np.array([0.0, 1.0, 0.0]),
+                np.array([0.0, 0.0, 1.0]),
+                np.array([s2, s2, 0.0]),
+                np.array([s2, -s2, 0.0]),
+                np.array([s2, 0.0, s2]),
+                np.array([s2, 0.0, -s2]),
+                np.array([0.0, s2, s2]),
+                np.array([0.0, s2, -s2]),
+                np.array([s3, s3, s3]),
+                np.array([s3, s3, -s3]),
+                np.array([s3, -s3, s3]),
+                np.array([-s3, s3, s3]),
+            ]
+            for ax_e in axes_3d[: max(0, eff_n_starts - 1)]:
+                seed_q_mats.append(q_scale_est * (1.5 * np.outer(ax_e, ax_e) - 0.5 * np.eye(3)))
+        else:
+            # 2D sweep plane: stay strictly inside the observed plane spanned by vt_b[0], vt_b[1]
+            e1, e2 = vt_b[0], vt_b[1]
+            n_ang_s = max(12, eff_n_starts - 1)
+            for k_ang in range(n_ang_s):
+                th_k = math.pi * float(k_ang) / float(n_ang_s)
+                u_k = math.cos(th_k) * e1 + math.sin(th_k) * e2
+                v_k = -math.sin(th_k) * e1 + math.cos(th_k) * e2
+                seed_q_mats.append((0.5 * q_scale_est) * (np.outer(u_k, u_k) - np.outer(v_k, v_k)))
+        rot_initial_guesses = []
+        for q_seed in seed_q_mats:
+            g_dict: Dict[str, float] = {}
+            if fit_knight_shift:
+                g_dict.update(
+                    {
+                        "K_xx": float(k0[0, 0]),
+                        "K_yy": float(k0[1, 1]),
+                        "K_zz": float(k0[2, 2]),
+                        "K_xy": float(k0[0, 1]),
+                        "K_yz": float(k0[1, 2]),
+                        "K_xz": float(k0[0, 2]),
+                    }
+                )
+            g_dict.update(
+                {
+                    "nu_Q_xx": float(q_seed[0, 0]),
+                    "nu_Q_yy": float(q_seed[1, 1]),
+                    "nu_Q_xy": float(q_seed[0, 1]),
+                    "nu_Q_yz": float(q_seed[1, 2]),
+                    "nu_Q_xz": float(q_seed[0, 2]),
+                }
             )
-            b_vecs = np.asarray(rp_tmp["field_vectors_T"], dtype=np.float64)
-            b_norms = np.maximum(1.0e-15, np.linalg.norm(b_vecs, axis=1, keepdims=True))
-            b_dirs = b_vecs / b_norms
-            if b_dirs.shape[0] >= 2:
-                b_a = b_dirs[0]
-                # Pick the direction least collinear with b_a
-                dots = np.abs(b_dirs @ b_a)
-                b_b = b_dirs[int(np.argmin(dots))]
-                q0 = s_est * (np.outer(b_a, b_a) - np.outer(b_b, b_b))
+            if not enforce_traceless_nu_Q:
+                g_dict["nu_Q_zz"] = float(q_seed[2, 2])
+            rot_initial_guesses.append(g_dict)
 
     params_spec: Dict[str, Any] = {}
     if fit_knight_shift:
@@ -2257,6 +2655,8 @@ def fit_rotation_pattern_tensors(
         "datasets": datasets_spec,
         "residual": "linear",
     }
+    if rot_initial_guesses:
+        fit_spec_rot["initial_guesses"] = rot_initial_guesses
     if priors:
         fit_spec_rot["priors"] = dict(priors)
 
@@ -2266,6 +2666,11 @@ def fit_rotation_pattern_tensors(
         rank_tol=rank_tol,
         x_bands=(),
     )
+    if typical_spacing > 0.0 and cert.rms_residual > 0.05 * typical_spacing:
+        cert.warnings.append(
+            f"large_rotation_pattern_residual: rms_residual={cert.rms_residual:.4g} MHz exceeds "
+            f"5% of the typical line spacing ({typical_spacing:.4g} MHz); the fit may have settled in a local minimum."
+        )
     prm_f = cert.parameters
     k_rec = np.array(
         [

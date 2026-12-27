@@ -273,12 +273,14 @@ def _build_ensemble_audit(
     if u_ctpq is not None and u_mtpq_can is not None and cv_ctpq is not None and cv_mtpq_can is not None:
         du = np.abs(u_ctpq - u_mtpq_can)
         dcv = np.abs(cv_ctpq - cv_mtpq_can)
-        sigma_u = np.sqrt(
-            np.maximum(0.0, (u_err_ctpq ** 2 if u_err_ctpq is not None else 0.0))
-            + np.maximum(0.0, (u_err_mtpq_can ** 2 if u_err_mtpq_can is not None else 0.0))
+        e_scale_t = np.maximum(
+            KB_MEV_PER_K * np.asarray(temps_K, dtype=np.float64),
+            np.maximum(np.abs(u_ctpq), np.abs(u_mtpq_can)),
         )
-        tol_u = np.maximum(5.0e-3, 4.0 * sigma_u)
-        consistent = bool(np.all(du <= tol_u))
+        tol_u = np.maximum(1.0e-3 * e_scale_t, 1.0e-12)
+        cv_scale_t = np.maximum(np.maximum(np.abs(cv_ctpq), np.abs(cv_mtpq_can)), 1.0e-2)
+        tol_cv = 0.05 * cv_scale_t
+        consistent = bool(np.all(du <= tol_u) and np.all(dcv <= tol_cv))
         audit["audited"] = True
         # NOTE: cTPQ and mTPQ are run on the *same* random vectors |psi_0>, so their sampling errors are
         # fully correlated and `du` measures only the algorithmic difference (Chebyshev cooling vs mTPQ
@@ -815,11 +817,16 @@ def run_tpq_thermodynamics(
             cust_mean: Dict[str, np.ndarray] = {}
             cust_err: Dict[str, np.ndarray] = {}
             if obs_names and "custom_obs_mean" in rc:
-                cm = np.asarray(rc["custom_obs_mean"], dtype=np.float64)
-                ce = np.asarray(rc["custom_obs_err"], dtype=np.float64)
-                for idx_o, nm in enumerate(obs_names):
-                    cust_mean[nm] = cm[:, idx_o].copy()
-                    cust_err[nm] = ce[:, idx_o].copy()
+                if ens in ("ctpq", "both"):
+                    cm = np.asarray(rc["custom_obs_mean"], dtype=np.float64)
+                    ce = np.asarray(rc["custom_obs_err"], dtype=np.float64)
+                    for idx_o, nm in enumerate(obs_names):
+                        cust_mean[nm] = cm[:, idx_o].copy()
+                        cust_err[nm] = ce[:, idx_o].copy()
+                else:
+                    for nm in obs_names:
+                        cust_mean[nm] = np.full(temps.size, np.nan, dtype=np.float64)
+                        cust_err[nm] = np.full(temps.size, np.nan, dtype=np.float64)
 
             u_c = np.asarray(rc["internal_energy_per_site_meV"], dtype=np.float64)
             ue_c = np.asarray(rc["internal_energy_err_meV"], dtype=np.float64)
@@ -1313,12 +1320,15 @@ def run_tpq_thermodynamics(
             u_c, ue_c = mt_u, mt_ue
             cv_c, cve_c = mt_cv, mt_cve
             s_c, se_c = mt_s, mt_se
-            mag_c = np.zeros((n_t, 3), dtype=np.float64)
-            mage_c = np.zeros((n_t, 3), dtype=np.float64)
-            chi_c = np.zeros((n_t, 3, 3), dtype=np.float64)
-            chie_c = np.zeros((n_t, 3, 3), dtype=np.float64)
-            chi_iso_c = np.zeros(n_t, dtype=np.float64)
-            chi_isoe_c = np.zeros(n_t, dtype=np.float64)
+            mag_c = np.full((n_t, 3), np.nan, dtype=np.float64)
+            mage_c = np.full((n_t, 3), np.nan, dtype=np.float64)
+            chi_c = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+            chie_c = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
+            chi_iso_c = np.full(n_t, np.nan, dtype=np.float64)
+            chi_isoe_c = np.full(n_t, np.nan, dtype=np.float64)
+            for nm in obs_names:
+                cust_mean_out[nm] = np.full(n_t, np.nan, dtype=np.float64)
+                cust_err_out[nm] = np.full(n_t, np.nan, dtype=np.float64)
 
     audit = _build_ensemble_audit(
         temps,
@@ -2268,9 +2278,18 @@ def run_fermion_tpq_thermodynamics(
             elapsed_s=time.perf_counter() - t0,
         )
 
+    if ens in ("mtpq", "both") and not use_ex:
+        import warnings as _warnings
+
+        _warnings.warn(
+            "Pure-Python fermion TPQ path does not implement mTPQ; falling back to cTPQ.",
+            UserWarning,
+            stacklevel=2,
+        )
     rp = _run_fermion_sector_tpq_python(
         n_orb, n_up, n_dn, hops, u_vec, eps_vec, v_bonds, j_bonds, p_bonds,
-        hz_meV, sp_bonds_int, p_quads_int, temps, ens, use_ex, n_samples, n_deflate, mtpq_max_steps, seed,
+        hz_meV, sp_bonds_int, p_quads_int, temps, ("ctpq" if (ens in ("mtpq", "both") and not use_ex) else ens),
+        use_ex, n_samples, n_deflate, mtpq_max_steps, seed,
         hz_site_vec=hz_site_vec,
     )
     est, err = rp["est"], rp["err"]
@@ -2470,8 +2489,8 @@ def run_tpq_dynamical_correlations(
     else:
         sp = SpinModelSpec.from_dict(dict(spec))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
 
     if energy_unit is not None:
         e_unit = str(energy_unit)
@@ -2485,27 +2504,37 @@ def run_tpq_dynamical_correlations(
     n_sites = ext.num_sites
     d_loc = ext.local_space.dim
 
+    from .thermo_dynamics import (
+        _check_eta_vs_kt_warning,
+        _get_cluster_period_vectors,
+        _is_translation_invariant_cluster,
+        _resolve_hyperfine_site_clusters,
+        _resolve_source_sites,
+    )
+
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
         qs = qs[:, None]
-    if isinstance(source_sites, str):
-        sl = source_sites.strip().lower()
-        if sl == "all":
-            srcs = tuple(range(n_sites))
-        elif sl in ("auto", "unit_cell"):
-            srcs = auto_srcs
-        elif sl == "center":
-            srcs = (n_sites // 2,)
-        else:
-            raise ValueError(f"Unknown source_sites mode {source_sites!r}")
-    else:
-        srcs = tuple(int(s) for s in source_sites)
-    if not srcs:
-        raise ValueError("source_sites must not be empty.")
+    has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+    srcs, _ = _resolve_source_sites(
+        sp,
+        n_sites,
+        source_sites,
+        auto_srcs,
+        warn_non_ti_subset=(not has_nmr_req),
+    )
+    nmr_srcs_tpq = (
+        auto_srcs
+        if (isinstance(source_sites, str) and source_sites.strip().lower() in ("auto", "unit_cell"))
+        else srcs
+    )
+    src_idx_map_tpq = {int(s): i for i, s in enumerate(srcs)}
+    nmr_src_idxs_tpq = [src_idx_map_tpq[int(s)] for s in nmr_srcs_tpq if int(s) in src_idx_map_tpq] or list(range(len(srcs)))
+    period_vecs_tpq = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
+    is_ti_tpq = _is_translation_invariant_cluster(sp, n_sites)
 
     comp_names, comp_idxs = _resolve_component_indices(components)
-    has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
     n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
@@ -2522,6 +2551,27 @@ def run_tpq_dynamical_correlations(
     n_src = len(srcs)
     n_q = qs.shape[0]
     r_samples = max(1, int(n_samples))
+
+    is_mag_obs = str(observable).strip().lower().startswith("mag")
+    g_resolved_tpq = _resolve_spin_g_tensor(
+        sp, g_tensor, is_spin1=getattr(sp, "is_spin1", False)
+    )
+    g_spin_tpq = None if is_mag_obs else g_resolved_tpq
+    calc_srcs_list = list(srcs)
+    clusters_tpq: List[List[Tuple[int, np.ndarray]]] | None = None
+    if has_nmr_req and hyperfine_bonds is not None:
+        clusters_tpq = _resolve_hyperfine_site_clusters(
+            pos, nmr_srcs_tpq, n_sites, hyperfine_bonds, period_vecs_tpq, g_spin_mat=g_spin_tpq
+        )
+        if clusters_tpq is not None:
+            seen_c = set(calc_srcs_list)
+            for matched_c in clusters_tpq:
+                for j_m, _ in matched_c:
+                    if j_m not in seen_c:
+                        seen_c.add(j_m)
+                        calc_srcs_list.append(j_m)
+    calc_srcs = tuple(calc_srcs_list)
+    n_calc_src = len(calc_srcs)
 
     can_use_cpp = bool(use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_realtime_dynamics_cpp"))
     if can_use_cpp:
@@ -2541,11 +2591,11 @@ def run_tpq_dynamical_correlations(
         else:
             site_ops_arg = [[np.asarray(ops_xyz[a][j], dtype=np.complex128) for j in range(n_sites)] for a in range(3)]
 
-        gw_ten_st = np.asarray(
+        gw_ten_st_all = np.asarray(
             _cpp.run_tpq_realtime_dynamics_cpp(
                 cpp_spec_d,
                 site_ops_arg,
-                [int(s) for s in srcs],
+                [int(s) for s in calc_srcs],
                 temps,
                 float(dt_meV_inv),
                 int(n_steps),
@@ -2576,7 +2626,7 @@ def run_tpq_dynamical_correlations(
 
         log_z_s = np.zeros((r_samples, n_t), dtype=np.float64)
         st_mean_s = np.zeros((r_samples, n_t, 3, n_sites), dtype=np.float64)
-        raw_gw_s = np.zeros((r_samples, n_t, 3, 3, n_src, n_steps + 1, n_sites), dtype=np.complex128)
+        raw_gw_s = np.zeros((r_samples, n_t, 3, 3, n_calc_src, n_steps + 1, n_sites), dtype=np.complex128)
 
         for s_i in range(r_samples):
             psi0 = rng.standard_normal(dim) + 1j * rng.standard_normal(dim)
@@ -2592,7 +2642,7 @@ def run_tpq_dynamical_correlations(
 
                 psi_r_map: Dict[Tuple[int, int], Tuple[float, np.ndarray]] = {}
                 for b_src in range(3):
-                    for si, r0 in enumerate(srcs):
+                    for si, r0 in enumerate(calc_srcs):
                         u_v = _apply_site_py(b_src, r0, psi_b)
                         ru = float(np.linalg.norm(u_v))
                         if ru <= 1.0e-30:
@@ -2612,32 +2662,41 @@ def run_tpq_dynamical_correlations(
                                     psi_lt, _apply_site_py(a_tgt, j, pr)
                                 )
 
-        gw_ten_st = np.zeros((n_t, 3, 3, n_src, n_steps + 1, n_sites), dtype=np.complex128)
+        gw_ten_st_all = np.zeros((n_t, 3, 3, n_calc_src, n_steps + 1, n_sites), dtype=np.complex128)
         for ti in range(n_t):
             lmax = float(np.max(log_z_s[:, ti]))
             ws = np.exp(np.maximum(-700.0, log_z_s[:, ti] - lmax))
             z_sum = max(1.0e-300, float(np.sum(ws)))
             m_st = np.tensordot(ws, st_mean_s[:, ti], axes=([0], [0])) / z_sum  # (3, n_sites)
-            gw_t = np.tensordot(ws, raw_gw_s[:, ti], axes=([0], [0])) / z_sum  # (3, 3, n_src, n_steps+1, n_sites)
+            gw_t = np.tensordot(ws, raw_gw_s[:, ti], axes=([0], [0])) / z_sum  # (3, 3, n_calc_src, n_steps+1, n_sites)
             for a_tgt in range(3):
                 for b_src in range(3):
-                    for si, r0 in enumerate(srcs):
+                    for si, r0 in enumerate(calc_srcs):
                         disc = m_st[a_tgt, :][None, :] * float(m_st[b_src, r0])
                         gw_t[a_tgt, b_src, si] -= disc
-            gw_ten_st[ti] = gw_t
+            gw_ten_st_all[ti] = gw_t
 
-    # Spatial Fourier transform & standard FDT / Moriya NMR 1/T_1 pipeline
+    gw_ten_st = gw_ten_st_all[:, :, :, :n_src, :, :]
+
+    # Spatial Fourier transform (both +q and -q for exact chi''(q, w)!) & standard FDT / Moriya NMR 1/T_1 pipeline
     phases_by_src = [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs]
+    phases_neg_by_src = [np.conj(ph) for ph in phases_by_src]
     gw_ten_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128)
+    gw_ten_neg_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128)
     for ti in range(n_t):
         for a_tgt in range(3):
             for b_src in range(3):
                 acc_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
+                acc_neg_ab = np.zeros((n_q, n_steps + 1), dtype=np.complex128)
                 for si in range(n_src):
-                    acc_ab += phases_by_src[si] @ gw_ten_st[ti, a_tgt, b_src, si].T
+                    st_t = gw_ten_st[ti, a_tgt, b_src, si].T
+                    acc_ab += phases_by_src[si] @ st_t
+                    acc_neg_ab += phases_neg_by_src[si] @ st_t
                 gw_ten_qt[ti, a_tgt, b_src] = acc_ab / float(n_src)
+                gw_ten_neg_qt[ti, a_tgt, b_src] = acc_neg_ab / float(n_src)
 
     gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax] for ax in comp_idxs], axis=1)
+    gw_qt_neg_sel = np.stack([gw_ten_neg_qt[:, ax, ax] for ax in comp_idxs], axis=1)
     gw_st_sel = np.stack([gw_ten_st[:, ax, ax] for ax in comp_idxs], axis=1)
     gw_loc_sel = np.stack(
         [
@@ -2647,7 +2706,9 @@ def run_tpq_dynamical_correlations(
         axis=1,
     )
 
-    is_mag_obs = str(observable).strip().lower().startswith("mag")
+    if float(np.min(np.linalg.norm(qs, axis=1))) <= 1.0e-7:
+        _check_eta_vs_kt_warning(eta_val, temps, "run_tpq_dynamical_correlations")
+
     vv_full33 = (
         np.asarray(ext.van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
         if is_mag_obs
@@ -2663,6 +2724,7 @@ def run_tpq_dynamical_correlations(
         eta_meV=eta_val,
         spectral_bandwidth_meV=bandwidth_est,
         vv_diag_emu_per_mol=vv_diag,
+        wightman_neg_qt=gw_qt_neg_sel,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
     sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
@@ -2673,16 +2735,24 @@ def run_tpq_dynamical_correlations(
         q_vectors=qs,
         eta_meV=eta_val,
         vv_tensor_emu_per_mol=vv_full33,
+        wightman_tensor_neg_qt=gw_ten_neg_qt,
     )
     w3_full = np.stack([gw_ten_qt[:, a, a] for a in (0, 1, 2)], axis=1)
 
-    g_resolved_tpq = _resolve_spin_g_tensor(
-        sp, g_tensor, is_spin1=getattr(sp, "is_spin1", False)
-    )
     gw_loc_ten = np.mean(
-        np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in range(n_src)], axis=0),
+        np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_tpq], axis=0),
         axis=0,
     )  # (n_T, 3, 3, n_steps + 1)
+    gw_hf_field_tpq: np.ndarray | None = None
+    if has_nmr_req and hyperfine_bonds is not None and clusters_tpq is not None:
+        calc_src_to_idx = {int(s): i for i, s in enumerate(calc_srcs)}
+        hf_acc_tpq = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
+        for matched_s0 in clusters_tpq:
+            for j_a, a_mat in matched_s0:
+                for j_b, b_mat in matched_s0:
+                    c_jb_ja = gw_ten_st_all[:, :, :, calc_src_to_idx[j_b], :, j_a]
+                    hf_acc_tpq += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
+        gw_hf_field_tpq = hf_acc_tpq / float(len(clusters_tpq))
     nmr_iso_out = nmr_ff = nmr_t1 = nmr_t1t = nmr_t1_diag = nmr_t1_off = None
     if has_nmr_req:
         t1_d = _compute_si_moriya_nmr_t1(
@@ -2693,6 +2763,7 @@ def run_tpq_dynamical_correlations(
             wightman_qt_3=w3_full,
             wightman_tensor_qt_33=gw_ten_qt,
             wightman_loc_tensor_33=gw_loc_ten,
+            wightman_hyperfine_field_33=gw_hf_field_tpq,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=times,
             eta_meV=eta_val,
@@ -2701,7 +2772,7 @@ def run_tpq_dynamical_correlations(
             hyperfine_T_per_muB=hyperfine_T_per_muB,
             field_direction=field_direction,
             larmor_freq_MHz=larmor_freq_MHz,
-            g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved_tpq),
+            g_tensor_for_spin_obs=g_spin_tpq,
         )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
@@ -2756,6 +2827,9 @@ def run_tpq_dynamical_correlations(
         _wightman_tensor_qt_full33=gw_ten_qt,
         _wightman_loc_tensor33=gw_loc_ten,
         _resolved_g_tensor=g_resolved_tpq,
+        _site_positions=pos.copy(),
+        _period_vecs=period_vecs_tpq,
+        _is_ti_cluster=is_ti_tpq,
     )
 
 
@@ -3731,8 +3805,8 @@ def _run_fermion_ftlm_thermodynamics_impl(
     t0: float,
 ) -> FermionFTLMResult:
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
     nt = int(temps.size)
     betas = 1.0 / (KB_MEV_PER_K * temps)
     e_scale = float(energy_to_mev(1.0, energy_unit))
@@ -3825,15 +3899,31 @@ def _run_fermion_ftlm_thermodynamics_impl(
     n_pp = len(p_quads)
 
     n_target = float(n_up_0 + n_dn_0) if target_n_elec is None else float(target_n_elec)
-    spin_sym = abs(hz_meV) <= 1.0e-15 and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops)
+    has_site_hz = hz_site_vec is not None and any(abs(float(x)) > 1.0e-15 for x in hz_site_vec)
+    spin_sym = (
+        (not has_site_hz)
+        and abs(hz_meV) <= 1.0e-15
+        and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops)
+    )
 
     # Assemble sector list `(nu, nd, multiplicity)`
     sector_specs: List[Tuple[int, int, int]] = []
     sectors_all: List[Tuple[int, int]] = []
     if ens == "fixed_sector":
+        if target_n_elec is not None and abs(float(target_n_elec) - float(n_up_0 + n_dn_0)) > 1.0e-9:
+            raise ValueError(
+                f"ensemble='fixed_sector' fixes the model sector (n_up={n_up_0}, n_down={n_dn_0}, "
+                f"N={n_up_0 + n_dn_0}), which conflicts with target_n_elec={float(target_n_elec):g}."
+            )
+        n_target = float(n_up_0 + n_dn_0)
         sector_specs.append((n_up_0, n_dn_0, 1))
         sectors_all.append((n_up_0, n_dn_0))
     elif ens == "canonical_n":
+        if not math.isfinite(n_target) or abs(n_target - round(n_target)) > 1.0e-9:
+            raise ValueError(
+                f"ensemble='canonical_n' requires an integer target_n_elec (got {n_target:g}); "
+                "use ensemble='grand_canonical' for non-integer average fillings."
+            )
         n_int = int(round(n_target))
         if not (0 <= n_int <= 2 * n_orb):
             raise ValueError(f"target_n_elec={n_target:g} out of range [0, {2 * n_orb}].")
@@ -4215,8 +4305,8 @@ def _run_twist_averaged_fermion_thermodynamics_impl(
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if temps.size == 0 or np.any(temps <= 0.0):
-        raise ValueError("temperatures_K must be non-empty and strictly positive.")
+    if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
+        raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
     nt = int(temps.size)
     betas = 1.0 / (KB_MEV_PER_K * temps)
 
@@ -4420,45 +4510,103 @@ def _run_twist_averaged_fermion_thermodynamics_impl(
         if q_arr is not None:
             cell_coords = np.asarray(cells_3d, dtype=np.float64)[:, :dim_in]
 
-    # Boundary-wrap integer vectors W_quad[iq] for Bloch twist phases on pair probes crossing periodic boundaries
+    # Boundary-wrap integer vectors W_quad[iq] for Bloch twist phases on pair probes crossing periodic boundaries.
+    # Build the directed supercell hopping graph from `wtb` so multi-site unit cells resolve the true
+    # connected periodic image for each bond and minimum-hop inter-bond separation (V16-184).
     pair_wrap_vecs: List[Tuple[int, ...]] = []
     if need_obs and n_pp > 0:
-        def _min_img_signed(r_from: Tuple[int, int, int], r_to: Tuple[int, int, int]) -> Tuple[int, int, int]:
-            out_d = []
-            for ax in range(3):
-                d = int(r_to[ax] - r_from[ax])
-                if ax < dim_in and bc_flags[ax]:
-                    L_ax = int(shp_raw[ax])
-                    if d > 0.5 * L_ax:
-                        d -= L_ax
-                    elif d < -0.5 * L_ax:
-                        d += L_ax
-                out_d.append(d)
-            return (out_d[0], out_d[1], out_d[2])
+        import heapq
 
-        def _canon_bond(u_o: int, v_o: int) -> Tuple[Tuple[int, int, int], Tuple[int, int, int]]:
+        cell_to_idx: Dict[Tuple[int, int, int], int] = {rc: ci for ci, rc in enumerate(cells_3d)}
+        adj_hop: List[List[Tuple[int, Tuple[int, ...]]]] = [[] for _ in range(n_orb_tot)]
+        if hasattr(wtb, "r_vectors") and hasattr(wtb, "h_r_meV"):
+            r_vecs_tb = np.asarray(wtb.r_vectors, dtype=np.int64)
+            h_r_tb = np.asarray(wtb.h_r_meV)
+            for ci, r_c in enumerate(cells_3d):
+                for ri in range(r_vecs_tb.shape[0]):
+                    rv = r_vecs_tb[ri]
+                    hm = h_r_tb[ri]
+                    r_tgt = [int(r_c[ax]) + int(rv[ax]) for ax in range(3)]
+                    valid_edge = True
+                    r_wrap = [0, 0, 0]
+                    w_edge = [0] * dim_in
+                    for ax in range(3):
+                        if ax < dim_in and bc_flags[ax]:
+                            L_ax = int(shp_raw[ax])
+                            w_edge[ax] = r_tgt[ax] // L_ax
+                            r_wrap[ax] = r_tgt[ax] % L_ax
+                        else:
+                            if not (0 <= r_tgt[ax] < int(shp3[ax])):
+                                valid_edge = False
+                                break
+                            r_wrap[ax] = r_tgt[ax]
+                    if not valid_edge:
+                        continue
+                    tgt_ci = cell_to_idx.get((r_wrap[0], r_wrap[1], r_wrap[2]))
+                    if tgt_ci is None:
+                        continue
+                    w_t = tuple(w_edge)
+                    for a_o in range(m_orb):
+                        for b_o in range(m_orb):
+                            if abs(complex(hm[a_o, b_o])) > 1.0e-12:
+                                u_o = ci * m_orb + a_o
+                                v_o = tgt_ci * m_orb + b_o
+                                if u_o == v_o and all(x == 0 for x in w_t):
+                                    continue
+                                adj_hop[u_o].append((v_o, w_t))
+
+        def _min_img_cell_wrap(u_o: int, v_o: int) -> Tuple[int, ...]:
             cu = cells_3d[u_o // m_orb]
             cv = cells_3d[v_o // m_orb]
-            dr = _min_img_signed(cu, cv)
-            if dr < (0, 0, 0):
-                return cv, (-dr[0], -dr[1], -dr[2])
-            return cu, dr
-
-        for oa, ob, oc, od in p_quads:
-            r1, dr1 = _canon_bond(oa, ob)
-            r2, dr2 = _canon_bond(oc, od)
-            dR = _min_img_signed(r1, r2)
-            w_q: List[int] = []
+            out_w: List[int] = []
             for ax in range(dim_in):
                 if bc_flags[ax]:
                     L_ax = int(shp_raw[ax])
-                    wb = (r1[ax] + dr1[ax]) // L_ax
-                    wc = (r1[ax] + dR[ax]) // L_ax
-                    wd = (r1[ax] + dR[ax] + dr2[ax]) // L_ax
-                    w_q.append(int(wc + wd - wb))
+                    d = int(cv[ax] - cu[ax])
+                    if d > 0.5 * L_ax:
+                        out_w.append(-1)
+                    elif d < -0.5 * L_ax:
+                        out_w.append(1)
+                    else:
+                        out_w.append(0)
                 else:
-                    w_q.append(0)
-            pair_wrap_vecs.append(tuple(w_q))
+                    out_w.append(0)
+            return tuple(out_w)
+
+        _hop_cache: Dict[int, Dict[int, Tuple[int, int, Tuple[int, ...]]]] = {}
+
+        def _hop_wrap(u_o: int, v_o: int) -> Tuple[int, ...]:
+            if u_o == v_o:
+                return tuple(0 for _ in range(dim_in))
+            if u_o not in _hop_cache:
+                zero_w = tuple(0 for _ in range(dim_in))
+                best: Dict[int, Tuple[int, int, Tuple[int, ...]]] = {u_o: (0, 0, zero_w)}
+                pq: List[Tuple[int, int, Tuple[int, ...], int]] = [(0, 0, zero_w, u_o)]
+                while pq:
+                    dist_u, norm_u, w_u, node_u = heapq.heappop(pq)
+                    cur_b = best.get(node_u)
+                    if cur_b is not None and (dist_u, norm_u, w_u) > cur_b:
+                        continue
+                    for nbr, w_e in adj_hop[node_u]:
+                        w_n = tuple(w_u[ax] + w_e[ax] for ax in range(dim_in))
+                        cand = (dist_u + 1, sum(abs(x) for x in w_n), w_n)
+                        prev = best.get(nbr)
+                        if prev is None or cand < prev:
+                            best[nbr] = cand
+                            heapq.heappush(pq, (cand[0], cand[1], cand[2], nbr))
+                _hop_cache[u_o] = best
+            found = _hop_cache[u_o].get(v_o)
+            if found is not None:
+                return found[2]
+            return _min_img_cell_wrap(u_o, v_o)
+
+        for oa, ob, oc, od in p_quads:
+            w_b = _hop_wrap(oa, ob)
+            w_c = _hop_wrap(oa, oc)
+            w_cd = _hop_wrap(oc, od)
+            w_d = tuple(w_c[ax] + w_cd[ax] for ax in range(dim_in))
+            w_q = tuple(int(w_c[ax] + w_d[ax] - w_b[ax]) for ax in range(dim_in))
+            pair_wrap_vecs.append(w_q)
 
     mu_out = np.zeros(nt, dtype=np.float64)
     dens_out = np.zeros(nt, dtype=np.float64)

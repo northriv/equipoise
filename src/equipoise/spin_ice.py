@@ -270,12 +270,12 @@ class PyrochloreSpinIceModel:
         ly: int | None = None,
         lz: int | None = None,
         *,
-        J_global_K: float = -3.72,
-        D_dipolar_K: float = 1.41,
+        J_global_K: float | None = None,
+        D_dipolar_K: float | None = None,
         J_nn_override_K: float | None = None,
         field_tesla: Sequence[float] = (0.0, 0.0, 0.0),
-        mu_eff_muB: float = 10.0,
-        lattice_a_angstrom: float = 10.124,
+        mu_eff_muB: float | None = None,
+        lattice_a_angstrom: float | None = None,
         material_preset: str | None = None,
         ewald_alpha: float | None = None,
     ) -> None:
@@ -286,12 +286,18 @@ class PyrochloreSpinIceModel:
                     f"Unknown material_preset={material_preset!r}; supported: {sorted(SPIN_ICE_MATERIAL_PRESETS)}"
                 )
             p_cfg = SPIN_ICE_MATERIAL_PRESETS[key]
-            J_global_K = float(p_cfg["J_global_K"])
-            D_dipolar_K = float(p_cfg["D_dipolar_K"])
-            mu_eff_muB = float(p_cfg["mu_eff_muB"])
-            lattice_a_angstrom = float(p_cfg["lattice_a_angstrom"])
+            J_global_K = float(p_cfg["J_global_K"]) if J_global_K is None else float(J_global_K)
+            D_dipolar_K = float(p_cfg["D_dipolar_K"]) if D_dipolar_K is None else float(D_dipolar_K)
+            mu_eff_muB = float(p_cfg["mu_eff_muB"]) if mu_eff_muB is None else float(mu_eff_muB)
+            lattice_a_angstrom = (
+                float(p_cfg["lattice_a_angstrom"]) if lattice_a_angstrom is None else float(lattice_a_angstrom)
+            )
             self.preset_name = str(p_cfg["name"])
         else:
+            J_global_K = -3.72 if J_global_K is None else float(J_global_K)
+            D_dipolar_K = 1.41 if D_dipolar_K is None else float(D_dipolar_K)
+            mu_eff_muB = 10.0 if mu_eff_muB is None else float(mu_eff_muB)
+            lattice_a_angstrom = 10.124 if lattice_a_angstrom is None else float(lattice_a_angstrom)
             self.preset_name = "custom_pyrochlore_spin_ice"
 
         self.lx = int(lx)
@@ -1758,19 +1764,42 @@ def simulate_spin_ice_17o_nmr(
     def _kde_1d(vals: np.ndarray, weights: np.ndarray | None, denom_total: float) -> np.ndarray:
         if vals.size == 0 or denom_total <= 0.0:
             return np.zeros_like(f_grid)
-        # Chunk over 4096 transitions to keep temporary memory tiny
-        acc = np.zeros_like(f_grid)
         vf = vals.reshape(-1)
-        wf = None if weights is None else weights.reshape(-1)
+        wf = np.ones(vf.size, dtype=np.float64) if weights is None else weights.reshape(-1).astype(np.float64, copy=False)
+        # Fast O(N_lines + N_grid * N_kern) linear-binned histogram + single Gaussian convolution
+        # whenever f_grid is uniformly spaced with df <= 0.5 * sigma_f (W33-6).
+        if f_grid.size >= 4:
+            diffs = np.diff(f_grid)
+            df = float(diffs[0])
+            if df > 0.0 and df <= 0.5 * sigma_f and bool(np.allclose(diffs, df, rtol=1.0e-5, atol=1.0e-12)):
+                half_w = int(math.ceil(5.5 * sigma_f / df))
+                n_grid = int(f_grid.size)
+                n_pad = n_grid + 2 * half_w
+                f0_pad = float(f_grid[0]) - half_w * df
+                pos = (vf - f0_pad) / df
+                idx0 = np.floor(pos).astype(np.int64)
+                frac = pos - idx0
+                hist = np.zeros(n_pad, dtype=np.float64)
+                m0 = (idx0 >= 0) & (idx0 < n_pad)
+                if np.any(m0):
+                    np.add.at(hist, idx0[m0], wf[m0] * (1.0 - frac[m0]))
+                idx1 = idx0 + 1
+                m1 = (idx1 >= 0) & (idx1 < n_pad)
+                if np.any(m1):
+                    np.add.at(hist, idx1[m1], wf[m1] * frac[m1])
+                kx = np.arange(-half_w, half_w + 1, dtype=np.float64) * (df / sigma_f)
+                kern_1d = np.exp(-0.5 * (kx * kx))
+                conv_full = np.convolve(hist, kern_1d, mode="same")
+                acc = conv_full[half_w : half_w + n_grid]
+                return inv_g_norm * (acc / float(denom_total))
+        # Fallback for non-uniform or coarse custom frequency grids
+        acc = np.zeros_like(f_grid)
         step = 4096
         for start in range(0, vf.size, step):
             end = min(vf.size, start + step)
             d_chunk = (f_grid[None, :] - vf[start:end, None]) / sigma_f
             kern = np.exp(-0.5 * (d_chunk * d_chunk))
-            if wf is None:
-                acc += np.sum(kern, axis=0)
-            else:
-                acc += wf[start:end] @ kern
+            acc += wf[start:end] @ kern
         return inv_g_norm * (acc / float(denom_total))
 
     # Assemble per-temperature outputs + BPP monopole/Orbach 1/T_1(T)

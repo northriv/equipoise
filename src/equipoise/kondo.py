@@ -974,7 +974,7 @@ class KondoLatticeChain:
         block-decomposed Lanczos ED (`dim <= 800,000`), evaluating:
           - Ground energy `energy`, `energy_per_cell`, `intra_sector_gap`,
           - Inter-sector `spin_gap` (`E_0(N_c, two_sz + 2) - E_0(N_c, two_sz)` when `hz == 0`)
-            and half-filling `charge_gap` `(E_0(L+1, +1/2) + E_0(L-1, +1/2) - 2 E_0(L, 0)) / 2`,
+            and half-filling `charge_gap` `E_0(L+1, +1/2) + E_0(L-1, +1/2) - 2 E_0(L, 0)`,
           - Full `L x L` spin-correlation matrices `C_ff`, `C_cc`, `C_cf`, exact total spin
             `<S_tot^2>` (`effective_total_spin_S`), local Kondo singlet `<s_c . S_f>`,
             nearest-neighbor RKKY `<S_{f,i} . S_{f,i+1}>`, momentum structure factors

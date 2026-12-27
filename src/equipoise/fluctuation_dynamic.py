@@ -409,6 +409,12 @@ def matsubara_rpa(
     `chi_s(q, i Omega_j) = [1 - X0 U^s]^{-1} X0` and `chi_c = [1 + X0 U^c]^{-1} X0` at every stored
     frequency. Refused when the paramagnet is unstable in the static limit.
     """
+    if dyn.omegas.size == 0 or abs(float(dyn.omegas[0])) > 1.0e-12 * max(float(dyn.kT), 1.0):
+        raise ValueError(
+            "matsubara_rpa requires the static bosonic frequency Omega_0 = 0 as the first entry "
+            f"(got omegas[0] = {float(dyn.omegas[0]) if dyn.omegas.size else 'empty'}); "
+            "call matsubara_bare_susceptibility with m_start=0."
+        )
     n1, n2 = dyn.x0.shape[1:3]
     u_s, u_c = kernel.matrices_at(_q_grid(n1, n2))
     cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None

@@ -252,7 +252,7 @@ inline void find_ground_manifold_lanczos(
     uint64_t seed,
     double& e0_out,
     std::vector<Eigen::VectorXcd>& gs_vecs,
-    int max_deg = 12
+    int max_deg = 256
 ) {
     const int dim = static_cast<int>(h_act.dim);
     const int m_gs = std::min(std::max(130, n_krylov), dim);
@@ -406,7 +406,7 @@ inline PauliOperatorLanczosOut run_pauli_operator_lanczos_spectrum_impl(
 
     // Matrix-free deflated multi-start Lanczos ground-state manifold for `10 <= P <= 18`
     std::vector<Eigen::VectorXcd> gs_vecs;
-    find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed, out.e0, gs_vecs, 12);
+    find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed, out.e0, gs_vecs, 256);
     out.gs_degeneracy = std::max(1, static_cast<int>(gs_vecs.size()));
     const double inv_deg = 1.0 / static_cast<double>(out.gs_degeneracy);
     const double el_pole_tol = 1.0e-7 * std::max({1.0e-12, std::abs(out.e0), e_scale});
@@ -481,7 +481,12 @@ inline CampsOperatorChebyshevOut run_camps_pauli_operator_chebyshev_impl(
         h_phys, stab_phys, chi_gs, gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, seed
     );
 
-    const double w_hi = std::max(1.0, prep.e_weyl_upper - prep.e0);
+    const double e_scale_ref = std::max(
+        std::abs(prep.e0),
+        std::max(std::abs(prep.e_weyl_upper), std::abs(prep.e_weyl_lower))
+    );
+    const double e_span_min = std::max(1.0e-12, 1.0e-6 * e_scale_ref);
+    const double w_hi = std::max(e_span_min, prep.e_weyl_upper - prep.e0);
     const double w_lo = std::min(0.0, prep.e_weyl_lower - prep.e0);
     constexpr double eps_margin = 0.03;
     const double b_shift = 0.5 * (w_hi + w_lo);
@@ -852,7 +857,7 @@ inline KramersHeisenbergRixsCppOut run_kramers_heisenberg_rixs_ed_impl(
             }
         }
     } else {
-        find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed ^ 0x517CC1B727220A95ULL, out.e0, gs_vecs, 12);
+        find_ground_manifold_lanczos(h_act, e_scale, n_krylov, seed ^ 0x517CC1B727220A95ULL, out.e0, gs_vecs, 256);
     }
     out.gs_degeneracy = std::max(1, static_cast<int>(gs_vecs.size()));
     const double inv_deg = 1.0 / static_cast<double>(out.gs_degeneracy);

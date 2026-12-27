@@ -195,7 +195,7 @@ def main() -> None:
     if args.json_out:
         jp = Path(args.json_out)
         jp.parent.mkdir(parents=True, exist_ok=True)
-        jp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        jp.write_text(json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False), encoding="utf-8")
         print(f"Saved JSON summary -> {jp}")
 
 
