@@ -3428,6 +3428,8 @@ def _run_tj_purification_thermodynamics_impl(
     )
 
     gauge_in = str(ancilla_gauge).strip().lower()
+    super_site_dq: Tuple[int, ...] | None = None
+    init_bond_charges: List[np.ndarray] | None = None
     if ens_norm == "canonical_n":
         init_tensors, init_ln_z0 = build_canonical_tj_tfd_super_mps(ns, base.n_elec)
         u1_ch_anc = (0, 1, 1)  # Conserves ancilla electron number n(a_L) + n(a_R) even when hx != 0!
@@ -3435,10 +3437,56 @@ def _run_tj_purification_thermodynamics_impl(
         if gauge_used in ("hauschild", "hauschild_u4"):
             # Upgrade automatically to electron-number-conserving U(1)xU(4)xU(4) Hauschild gauge
             gauge_used = "hauschild_u1"
+        q_phys = (0, 1, 1)
+        if gauge_used in ("none", "identity", "hauschild_u1"):
+            m_pack = ns + 1
+            super_site_dq = tuple(m_pack * q_phys[p] + q_phys[a] for p in range(3) for a in range(3))
+            init_bond_charges = [
+                np.array(
+                    [(m_pack + 1) * q for q in range(max(0, base.n_elec - (ns - k)), min(k, base.n_elec) + 1)],
+                    dtype=np.int64,
+                )
+                for k in range(ns + 1)
+            ]
+        else:
+            super_site_dq = tuple(q_phys[p] for p in range(3) for a in range(3))
+            init_bond_charges = [
+                np.array(
+                    [q for q in range(max(0, base.n_elec - (ns - k)), min(k, base.n_elec) + 1)],
+                    dtype=np.int64,
+                )
+                for k in range(ns + 1)
+            ]
     elif ens_norm == "fixed_sector":
         init_tensors, init_ln_z0 = build_fixed_sector_tj_tfd_super_mps(ns, base.n_up, base.n_down)
         u1_ch_anc = (0, 1001, 999)  # Conserves both ancilla (N_up, N_down) simultaneously!
         gauge_used = "hauschild_u1" if gauge_in in ("auto", "hauschild", "hauschild_u4") else gauge_in
+        b_pack = ns + 1
+        q_site = (0, b_pack, 1)
+        nu_f, nd_f = int(base.n_up), int(base.n_down)
+
+        def _valid_fs_states(k_idx: int) -> List[Tuple[int, int]]:
+            m_rem = ns - k_idx
+            out_s: List[Tuple[int, int]] = []
+            for qu in range(max(0, nu_f - m_rem), min(k_idx, nu_f) + 1):
+                for qd in range(max(0, nd_f - m_rem), min(k_idx - qu, nd_f) + 1):
+                    if (nu_f - qu) + (nd_f - qd) <= m_rem:
+                        out_s.append((qu, qd))
+            return out_s
+
+        if gauge_used in ("none", "identity", "hauschild_u1"):
+            m_pack = ns * b_pack + 1
+            super_site_dq = tuple(m_pack * q_site[p] + q_site[a] for p in range(3) for a in range(3))
+            init_bond_charges = [
+                np.array([(m_pack + 1) * (b_pack * qu + qd) for qu, qd in _valid_fs_states(k)], dtype=np.int64)
+                for k in range(ns + 1)
+            ]
+        else:
+            super_site_dq = tuple(q_site[p] for p in range(3) for a in range(3))
+            init_bond_charges = [
+                np.array([b_pack * qu + qd for qu, qd in _valid_fs_states(k)], dtype=np.int64)
+                for k in range(ns + 1)
+            ]
     else:
         init_tensors, init_ln_z0 = None, None
         u1_ch_anc = (0, 1, -1)
@@ -3455,6 +3503,8 @@ def _run_tj_purification_thermodynamics_impl(
     ext0.local_space = sp_anc
     ext0.init_tensors = init_tensors
     ext0.init_ln_z0 = init_ln_z0
+    ext0.super_site_dq = super_site_dq
+    ext0.init_bond_charges = init_bond_charges
 
     ev_in = str(evolver).strip().lower()
     if ev_in == "auto":
@@ -3489,6 +3539,8 @@ def _run_tj_purification_thermodynamics_impl(
         ext_pz.local_space = sp_anc
         ext_pz.init_tensors = init_tensors
         ext_pz.init_ln_z0 = init_ln_z0
+        ext_pz.super_site_dq = super_site_dq
+        ext_pz.init_bond_charges = init_bond_charges
         traj_exts.append(("plus_z", ext_pz))
         if has_z_bias:
             ext_mz = base.to_extracted_purification_hamiltonian(
@@ -3501,6 +3553,8 @@ def _run_tj_purification_thermodynamics_impl(
             ext_mz.local_space = sp_anc
             ext_mz.init_tensors = init_tensors
             ext_mz.init_ln_z0 = init_ln_z0
+            ext_mz.super_site_dq = super_site_dq
+            ext_mz.init_bond_charges = init_bond_charges
             traj_exts.append(("minus_z", ext_mz))
 
     cpp_gauges = ("none", "standard", "identity", "hauschild_u4", "hauschild_u1")

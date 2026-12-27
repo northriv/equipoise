@@ -122,6 +122,7 @@ class ExcitationKMCSpec:
 
     # Optional F7 RubyPairModel acceptor ground-spin & excited-manifold hooks {channel_name: RubyPairSpec | str | dict}
     f7_acceptor_models: Mapping[str, Any] | None = None
+    # (1, 2): ground spins with lines that keep the total spin; use (0, 1, 2, 3) for a pair with single_ion_strength > 0
     f7_allowed_spins: Tuple[int, ...] = (1, 2)
     f7_spin_floor: float = 0.05
     f7_excited_models: Mapping[str, Any] | None = None

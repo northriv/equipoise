@@ -153,6 +153,22 @@ PurificationHamiltonianInputCpp parse_purif_ham_from_py(const py::dict& d_in) {
         h.has_init_ln_z0 = true;
         h.init_ln_z0 = py::cast<double>(d_in["init_ln_z0"]);
     }
+    if (d_in.contains("super_site_dq") && !d_in["super_site_dq"].is_none()) {
+        py::sequence seq_dq = py::cast<py::sequence>(d_in["super_site_dq"]);
+        h.super_site_dq.reserve(py::len(seq_dq));
+        for (auto q_it : seq_dq) h.super_site_dq.push_back(py::cast<int>(q_it));
+    }
+    if (d_in.contains("init_bond_charges") && !d_in["init_bond_charges"].is_none()) {
+        py::sequence seq_bc = py::cast<py::sequence>(d_in["init_bond_charges"]);
+        h.init_bond_charges.reserve(py::len(seq_bc));
+        for (auto bc_it : seq_bc) {
+            py::sequence row_s = py::cast<py::sequence>(bc_it);
+            std::vector<int> row_v;
+            row_v.reserve(py::len(row_s));
+            for (auto q_it : row_s) row_v.push_back(py::cast<int>(q_it));
+            h.init_bond_charges.push_back(std::move(row_v));
+        }
+    }
     return h;
 }
 

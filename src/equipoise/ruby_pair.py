@@ -4,10 +4,11 @@ r"""
 Phenomenological Exchange-Coupled `Cr^3+–Cr^3+` Pair Model (`F7`) (`equipoise.ruby_pair`)
 =========================================================================================
 
-Implements the phenomenological ground- and excited-state pair Hamiltonians, exact `\Delta S = 0`
-Tanabe-Moriya-Sugano exchange-dipole `N`-line transitions, thermal sublevel occupancies, 1st–4th
-nearest-neighbor presets (`RubyPairRegistry`), `RateEquationEngine` (`F9` / `F10`) acceptor
-thermal occupancy hooks (§1.1 candidate (b)), and `run_declarative_fit` (`F6`) prediction hooks:
+Implements the phenomenological ground- and excited-state pair Hamiltonians, `N`-line transitions
+(exact `\Delta S = 0` Tanabe-Moriya-Sugano exchange-dipole part and optional single-ion part with
+`\Delta S = 0, \pm 1`), thermal sublevel occupancies, 1st–4th nearest-neighbor presets
+(`RubyPairRegistry`), `RateEquationEngine` (`F9` / `F10`) acceptor thermal occupancy hooks
+(§1.1 candidate (b)), and `run_declarative_fit` (`F6`) prediction hooks:
 
 1. **Ground Manifold (`^4A_2 \otimes ^4A_2`, `S_1 = S_2 = 3/2`, 16 states)**:
    $$
@@ -32,6 +33,19 @@ thermal occupancy hooks (§1.1 candidate (b)), and `run_declarative_fit` (`F6`) 
      partner `^4A_2` axial ZFS `D_g (s_{g,z}^2 - 5/4)`, homonuclear exciton resonance transfer
      `(V_{\mathrm{res}} I + V_{\mathrm{res}, z}\tau_z + V_{\mathrm{res}, x}\tau_x)\hat{P}_{\mathrm{ex}}`
      splitting symmetric (`+`) and antisymmetric (`-`) pair states, and Zeeman coupling.
+
+3. **Transition strengths** `W = W_{\mathrm{TMS}} + \frac{5}{4} R\, W_{\mathrm{SI}}`:
+   - `W_{\mathrm{TMS}}`: exchange-induced dipole, `\Delta S = 0` only.
+   - `W_{\mathrm{SI}}`: single-ion electric dipole of `^4A_2 \leftrightarrow {}^2E` (odd crystal field and
+     spin-orbit coupling to first order), a spin tensor of rank 1 on the excited ion, `\Delta S = 0, \pm 1`.
+   - `R` (`single_ion_strength`, default 0) is the ratio of the two total strengths over all `16 \times 32`
+     state pairs. The strengths are added without interference: exact for `\Delta S = \pm 1` lines between states
+     of pure spin and for sums over whole multiplets, an average otherwise.
+   - All components `tau` and `q` have the same weight: an unpolarised average, not a statement about single
+     polarisations.
+   - For a pair whose midpoint is an inversion centre (only `2nn`), the dipole operator is `[T_A, -P_{12} T_A]`:
+     `dipole_weight_sym = 0`, `dipole_weight_antisym = 2`. Excited states of exciton parity `-1` then emit only to
+     `S = 3, 1`, those of parity `+1` only to `S = 2, 0`.
 """
 
 from __future__ import annotations
@@ -261,8 +275,33 @@ def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.
     return ops_out
 
 
+def _build_single_ion_transition_operators() -> Dict[Tuple[str, int, int], np.ndarray]:
+    r"""
+    Constructs the `16_{gnd} x 16_{exc_sector}` single-ion electric-dipole operators `T_{sector, tau, q}`
+    for `sector in ('A', 'B')`, `tau_idx in (0, 1)` and `q in (-1, 0, 1)`: a spin tensor of rank 1 on the
+    excited ion, `<tau| x V_q x 1_4` with `<3/2 M|V_q|1/2 m> = <1/2 m; 1 q|3/2 M>`.
+    Sector B is `P12_gnd @ T_A`, as in `_build_delta_s_zero_transition_operators`.
+    """
+    ops_out: Dict[Tuple[str, int, int], np.ndarray] = {}
+    for q in (-1, 0, 1):
+        v_q = np.zeros((4, 2), dtype=np.complex128)
+        for me_idx, m_e in enumerate((0.5, -0.5)):
+            # Clebsch-Gordan <1/2 m; 1 q|3/2 m+q>: 1 for M = +-3/2, sqrt(2/3) for q = 0, sqrt(1/3) otherwise
+            cg2 = 2.0 / 3.0 if q == 0 else (1.0 if q * m_e > 0.0 else 1.0 / 3.0)
+            v_q[int(1.5 - (m_e + q)), me_idx] = math.sqrt(cg2)
+        for tau_idx in (0, 1):
+            t_mat_a = np.kron(np.kron(_I2[tau_idx : tau_idx + 1], v_q), _I4)
+            ops_out[("A", tau_idx, q)] = t_mat_a
+            ops_out[("B", tau_idx, q)] = _GND_P12 @ t_mat_a
+    return ops_out
+
+
 with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
     _TMS_OPS_16 = _build_delta_s_zero_transition_operators()
+    _SINGLE_ION_OPS_16 = _build_single_ion_transition_operators()
+
+# Total TMS strength over total single-ion strength (80 / 64), so that `single_ion_strength` is their ratio
+_SINGLE_ION_NORM: float = 1.25
 
 
 # ============================================================================
@@ -303,8 +342,11 @@ class RubyPairSpec:
     V_res_x_cm_inv: float = 33.65
     g_exc_spin: float = 1.98
     g_exc_orb_z: float = 0.46
+    # Weights of the dipole operators [T_A, +P12 T_A] and [T_A, -P12 T_A]; (0, 2) if the pair midpoint is an inversion centre
     dipole_weight_sym: float = 1.0
     dipole_weight_antisym: float = 1.0
+    # R = total single-ion strength (Delta S = 0, +-1) / total exchange-induced strength (Delta S = 0)
+    single_ion_strength: float = 0.0
 
     # External magnetic field (in Tesla, crystal frame with z || c-axis)
     b_ext_T: Tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -314,6 +356,18 @@ class RubyPairSpec:
     convention: str = "H_gnd = +J (S1.S2) + j (S1.S2)^2 + sum_i D_i (S_iz^2 - 5/4); J>0 AFM, J<0 FM"
     reference: str = "Imbusch, Phys. Rev. 153, 326 (1967); Kisliuk et al., Phys. Rev. 184, 367 (1969)"
     notes: str = ""
+
+    def __post_init__(self) -> None:
+        for name in ("dipole_weight_sym", "dipole_weight_antisym", "single_ion_strength"):
+            raw = getattr(self, name)
+            if raw is None or isinstance(raw, bool):
+                raise ValueError(f"RubyPairSpec.{name} must be finite and >= 0, got {raw!r}.")
+            try:
+                val = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"RubyPairSpec.{name} must be finite and >= 0, got {raw!r}.") from exc
+            if not (math.isfinite(val) and val >= 0.0):
+                raise ValueError(f"RubyPairSpec.{name} must be finite and >= 0, got {val!r}.")
 
     def with_updates(
         self,
@@ -393,10 +447,11 @@ class RubyPairSpec:
 class RubyPairModel:
     """
     Diagonalizes the ground (`16 x 16`) and excited (`32 x 32` or `16 x 16`) `Cr^3+–Cr^3+` pair
-    Hamiltonians (`F7`), providing spin/symmetry-labeled energy tables, exact `Delta S = 0`
-    `N`-line transition positions & Boltzmann strengths, temperature-dependent thermal occupancies,
-    `RateEquationEngine` (`F9`/`F10`) acceptor thermal factors, and `run_declarative_fit` (`F6`)
-    observables.
+    Hamiltonians (`F7`), providing spin/symmetry-labeled energy tables, `N`-line transition
+    positions & Boltzmann strengths (exchange-induced `Delta S = 0` part plus, for
+    `single_ion_strength > 0`, the single-ion `Delta S = 0, +-1` part), temperature-dependent
+    thermal occupancies, `RateEquationEngine` (`F9`/`F10`) acceptor thermal factors, and
+    `run_declarative_fit` (`F6`) observables.
     """
 
     def __init__(self, spec: RubyPairSpec | Mapping[str, Any] | str = "4nn") -> None:
@@ -624,23 +679,28 @@ class RubyPairModel:
                 }
             )
 
-        # Exact Delta S = 0, Delta M_S = 0 transition weight matrix W_dS0[i_gnd, f_exc]
+        def _dipole_weights(ta: np.ndarray, tb: np.ndarray) -> np.ndarray:
+            if not sp.homonuclear_resonance:
+                return np.abs(vg.conj().T @ ta @ ve) ** 2
+            m_sym = vg.conj().T @ (np.hstack([ta, tb]) / math.sqrt(2.0)) @ ve
+            m_anti = vg.conj().T @ (np.hstack([ta, -tb]) / math.sqrt(2.0)) @ ve
+            return float(sp.dipole_weight_sym) * (np.abs(m_sym) ** 2) + float(sp.dipole_weight_antisym) * (
+                np.abs(m_anti) ** 2
+            )
+
+        # Exact Delta S = 0, Delta M_S = 0 (exchange-induced) transition weight matrix W_dS0[i_gnd, f_exc]
         w_ds0 = np.zeros((16, n_exc), dtype=np.float64)
         for s_val in (1, 2):
             for tau_idx in (0, 1):
-                ta = _TMS_OPS_16[("A", tau_idx, s_val)]
-                if sp.homonuclear_resonance:
-                    tb = _TMS_OPS_16[("B", tau_idx, s_val)]
-                    t_sym = np.hstack([ta, tb]) / math.sqrt(2.0)
-                    t_anti = np.hstack([ta, -tb]) / math.sqrt(2.0)
-                    m_sym = vg.conj().T @ t_sym @ ve
-                    m_anti = vg.conj().T @ t_anti @ ve
-                    w_ds0 += float(sp.dipole_weight_sym) * (np.abs(m_sym) ** 2) + float(sp.dipole_weight_antisym) * (
-                        np.abs(m_anti) ** 2
-                    )
-                else:
-                    m_single = vg.conj().T @ ta @ ve
-                    w_ds0 += np.abs(m_single) ** 2
+                w_ds0 += _dipole_weights(_TMS_OPS_16[("A", tau_idx, s_val)], _TMS_OPS_16[("B", tau_idx, s_val)])
+
+        # Single-ion (Delta S = 0, +-1) weight matrix, added without interference with the exchange-induced part
+        w_si = np.zeros((16, n_exc), dtype=np.float64)
+        if float(sp.single_ion_strength) > 0.0:
+            for tau_idx in (0, 1):
+                for q in (-1, 0, 1):
+                    w_si += _dipole_weights(_SINGLE_ION_OPS_16[("A", tau_idx, q)], _SINGLE_ION_OPS_16[("B", tau_idx, q)])
+            w_si *= _SINGLE_ION_NORM * float(sp.single_ion_strength)
 
         self._cache = {
             "ground_evals_cm_inv": eg_raw,
@@ -652,6 +712,8 @@ class RubyPairModel:
             "excited_levels": exc_levels,
             "excited_spin_weights": exc_s_weights,
             "delta_s0_weight_matrix": w_ds0,
+            "single_ion_weight_matrix": w_si,
+            "transition_weight_matrix": w_ds0 + w_si,
         }
         return self._cache
 
@@ -718,10 +780,12 @@ class RubyPairModel:
         group_tol_cm_inv: float | None = 1.0e-4,
     ) -> List[Dict[str, Any]]:
         """
-        Returns all `Delta S = 0` exchange-dipole `N`-line transitions between the excited and
-        ground pair manifolds, reporting vacuum `cm^-1`, `meV`, `K`, explicit `medium` (`'air'` or
-        `'vacuum'`) wavelength in `nm`, `delta_s0_weight`, and Boltzmann-weighted emission &
-        absorption intensities at `temperature_K`.
+        Returns all `N`-line transitions between the excited and ground pair manifolds, reporting
+        vacuum `cm^-1`, `meV`, `K`, explicit `medium` (`'air'` or `'vacuum'`) wavelength in `nm`,
+        the total strength `transition_weight` and its two parts `delta_s0_weight` (exchange-induced,
+        `Delta S = 0`) and `single_ion_weight` (`Delta S = 0, +-1`; zero for `single_ion_strength = 0`),
+        and Boltzmann-weighted emission & absorption intensities (total strength) at `temperature_K`.
+        `min_weight` applies to the total strength.
 
         When `group_tol_cm_inv` is set (default `1e-4 cm^-1`), degenerate `(M_S)` Zeeman/multiplet
         components at identical transition energy are summed into a single spectroscopic line.
@@ -731,7 +795,9 @@ class RubyPairModel:
         ee = sol["excited_evals_cm_inv"]
         gl = sol["ground_levels"]
         el = sol["excited_levels"]
-        w_mat = sol["delta_s0_weight_matrix"]
+        w_mat = sol["transition_weight_matrix"]
+        w_ds0 = sol["delta_s0_weight_matrix"]
+        w_si = sol["single_ion_weight_matrix"]
 
         p_gnd = np.asarray(self.thermal_populations(float(temperature_K), side="ground")["level_populations"])
         p_exc = np.asarray(self.thermal_populations(float(temperature_K), side="excited")["level_populations"])
@@ -756,7 +822,9 @@ class RubyPairModel:
                         "ground_label": str(gl[i]["label"]),
                         "excited_label": str(el[f]["label"]),
                         "energy_cm_inv": wn_cm,
-                        "delta_s0_weight": w_if,
+                        "transition_weight": w_if,
+                        "delta_s0_weight": float(w_ds0[i, f]),
+                        "single_ion_weight": float(w_si[i, f]),
                         "emission_intensity": float(p_exc[f]) * w_if,
                         "absorption_intensity": float(p_gnd[i]) * w_if,
                     }
@@ -775,12 +843,14 @@ class RubyPairModel:
                     and ln["exciton_branch"] == grouped[-1]["exciton_branch"]
                 ):
                     g_prev = grouped[-1]
-                    w_tot = g_prev["delta_s0_weight"] + ln["delta_s0_weight"]
+                    w_tot = g_prev["transition_weight"] + ln["transition_weight"]
                     g_prev["energy_cm_inv"] = (
-                        g_prev["energy_cm_inv"] * g_prev["delta_s0_weight"]
-                        + ln["energy_cm_inv"] * ln["delta_s0_weight"]
+                        g_prev["energy_cm_inv"] * g_prev["transition_weight"]
+                        + ln["energy_cm_inv"] * ln["transition_weight"]
                     ) / max(1.0e-30, w_tot)
-                    g_prev["delta_s0_weight"] = w_tot
+                    g_prev["transition_weight"] = w_tot
+                    g_prev["delta_s0_weight"] += ln["delta_s0_weight"]
+                    g_prev["single_ion_weight"] += ln["single_ion_weight"]
                     g_prev["emission_intensity"] += ln["emission_intensity"]
                     g_prev["absorption_intensity"] += ln["absorption_intensity"]
                     g_prev["multiplicity"] += 1
@@ -820,6 +890,8 @@ class RubyPairModel:
         SOC-enabled floor `floor` (`float` or parameter name in `params`):
             `f_acc(T) = floor + sum_{S} w_S P_{gnd, S}(T)` (or `(1 - floor) * sum_S w_S P_S + floor`
             when `spin_weights` are normalized to `<= 1`).
+        This factor does not use `single_ion_strength`. If it is `> 0`, ground spins `S = 0` and `3` also
+        absorb (`Delta S = +-1`); include them through `allowed_spins` or `spin_weights` if needed.
         """
         w_map: Dict[int, float] = (
             {int(k): float(v) for k, v in spin_weights.items()}
@@ -891,7 +963,8 @@ class RubyPairModel:
         r"""
         Returns a callable `b_zpl(T_K, params) -> float` in `(0, 1]` giving the thermal fraction
         of excited-pair radiative emission originating within `window_cm_inv` above the lowest
-        bright (`Delta S = 0`) excited level.
+        bright excited level. With `weight_by_delta_s0=True` each level is weighted by its total
+        strength (exchange-induced plus single-ion part; the argument name predates the second part).
         """
         win = max(0.0, float(window_cm_inv))
 
@@ -899,7 +972,7 @@ class RubyPairModel:
             sol = mod.solve()
             ee = sol["excited_evals_cm_inv"]
             w_f = (
-                np.sum(sol["delta_s0_weight_matrix"], axis=0)
+                np.sum(sol["transition_weight_matrix"], axis=0)
                 if weight_by_delta_s0
                 else np.ones(ee.size, dtype=np.float64)
             )
@@ -936,21 +1009,21 @@ class RubyPairModel:
         narrow zero-phonon-line (`zpl_channel`) vs thermally excited (`hot_channel`) emission.
 
         When `hot_channel` is provided, per-level radiative rates are scaled proportionally to
-        the `Delta S = 0` exchange-dipole transition weights (`w_f = sum_g |<g|T|f>|^2`,
-        normalized to the lowest bright level so the ZPL rate at `T -> 0+` equals `A_rad_per_s`).
-        Note that weighting by `w_f` makes the thermally averaged total radiative rate mildly
-        temperature-dependent (unlike the constant-`A_rad` KMC approximation). When
-        `hot_channel is None`, all sublevels retain the uniform rate `A_rad_per_s` so the total
-        manifold radiative rate remains identically `A_rad_per_s`.
+        the total transition weights (`w_f = sum_g W_{g,f}`, exchange-induced plus single-ion part),
+        normalized to `max(w_f)` so the brightest level has rate `A_rad_per_s` and dark lowest levels
+        (e.g., `2nn` at `single_ion_strength=0`) never divide by zero. Note that weighting by `w_f`
+        makes the thermally averaged total radiative rate mildly temperature-dependent (unlike the
+        constant-`A_rad` KMC approximation). When `hot_channel is None`, all sublevels retain the
+        uniform rate `A_rad_per_s` so the total manifold radiative rate remains identically `A_rad_per_s`.
         """
         sol = self.solve()
         ee = sol["excited_evals_cm_inv"]
         e0 = float(ee[0])
         rel_cm = ee - e0
-        w_f = np.sum(sol["delta_s0_weight_matrix"], axis=0)
+        w_f = np.sum(sol["transition_weight_matrix"], axis=0)
         bright = np.where(w_f > 1.0e-8)[0]
         e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else e0
-        w_ref = float(w_f[int(bright[0])]) if bright.size > 0 else 1.0
+        w_max = float(np.max(w_f)) if w_f.size > 0 else 0.0
 
         tol = max(0.0, float(group_tol_cm_inv))
         win = max(0.0, float(zpl_window_cm_inv))
@@ -974,8 +1047,8 @@ class RubyPairModel:
                 if (hot_channel is None or (mean_abs_cm - e_bright_0) <= win + 1.0e-12)
                 else str(hot_channel)
             )
-            if hot_channel is not None and w_ref > 1.0e-12:
-                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_ref)
+            if hot_channel is not None:
+                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_max) if w_max > 1.0e-12 else 0.0
             else:
                 a_lvl = float(A_rad_per_s)
             manifold[f"exc_{c_idx}"] = {
@@ -1039,13 +1112,13 @@ class RubyPairModel:
         group_tol_cm_inv: float | None = 1.0e-4,
     ) -> List[Dict[str, Any]]:
         """
-        Returns the `Delta S = 0` transitions originating within `window_cm_inv` above the lowest
-        bright excited level (zero-phonon-line manifold), annotated with `is_zpl` and the total
-        ZPL thermal branching fraction at `temperature_K`.
+        Returns the transitions originating within `window_cm_inv` above the lowest bright excited
+        level (zero-phonon-line manifold), annotated with `is_zpl` and the total ZPL thermal
+        branching fraction at `temperature_K`.
         """
         sol = self.solve()
         ee = sol["excited_evals_cm_inv"]
-        w_f = np.sum(sol["delta_s0_weight_matrix"], axis=0)
+        w_f = np.sum(sol["transition_weight_matrix"], axis=0)
         bright = np.where(w_f > 1.0e-8)[0]
         e_bright_0 = float(ee[int(bright[0])]) if bright.size > 0 else float(ee[0])
         win = max(0.0, float(window_cm_inv))
@@ -1145,7 +1218,7 @@ class RubyPairModel:
 
         lines = self.n_transitions(temperature_K=temperature_K, medium="air", min_weight=1.0e-8)
         if not lines:
-            raise ValueError(f"No allowed Delta S = 0 N-transitions found on pair {self.spec.pair_type!r}.")
+            raise ValueError(f"No allowed N-transitions found on pair {self.spec.pair_type!r}.")
 
         # 3) Main / centroid / N1 / N2 lowest-excited dominant emission line
         if s_low in ("n_main", "n_lowest", "n1", "n2", "n_centroid", "n1_c", "n2_c"):
@@ -1159,7 +1232,7 @@ class RubyPairModel:
 
         # 4) Transition terminating on a specific ground S from lowest bright excited manifold:
         #    e.g. "N(gnd:S=2)", "N(S=2)", "N(exc:lowest -> gnd:S=1)", "N(exc:sym -> gnd:S=2)"
-        m_tr = re.search(r"s\s*=\s*([12])", s_low)
+        m_tr = re.search(r"s\s*=\s*([0-3])", s_low)
         if m_tr:
             want_s = int(m_tr.group(1))
             want_branch: str | None = None
@@ -1181,19 +1254,19 @@ class RubyPairModel:
                 and (want_kr is None or ln["kramers_parent"] == want_kr)
             ]
             if not cands:
-                raise KeyError(f"No Delta S = 0 N-transition matching label {label!r} on pair {self.spec.pair_type!r}.")
+                raise KeyError(f"No N-transition matching label {label!r} on pair {self.spec.pair_type!r}.")
             if "high" in s_low:
                 return float(max(cands, key=lambda d: d["energy_cm_inv"])["energy_cm_inv"])
             if "bright" in s_low or "em" in s_low or "low" in s_low:
-                # Lowest-energy excited state with strong Delta S = 0 weight into `want_s`
-                cands_sorted = sorted(cands, key=lambda d: (d["excited_index"], -d["delta_s0_weight"]))
+                # Lowest-energy excited state with a line into `want_s`, strongest line first
+                cands_sorted = sorted(cands, key=lambda d: (d["excited_index"], -d["transition_weight"]))
                 return float(cands_sorted[0]["energy_cm_inv"])
             cands_sorted = sorted(cands, key=lambda d: (-d["emission_intensity"], d["excited_index"]))
             return float(cands_sorted[0]["energy_cm_inv"])
 
         raise KeyError(
             f"Unrecognized RubyPairModel label {label!r}; supported forms include "
-            "'N_main', 'N1_c', 'N2_c', 'N(S=1)', 'N(S=2)', 'N(sym,S=2)', 'gnd(S=2)', 'gnd(S=2)-gnd(S=1)'."
+            "'N_main', 'N1_c', 'N2_c', 'N(S=0)' to 'N(S=3)', 'N(sym,S=2)', 'gnd(S=2)', 'gnd(S=2)-gnd(S=1)'."
         )
 
     def predict_for_fit(
@@ -1231,7 +1304,7 @@ class RubyPairModel:
             sol = mod.solve()
             eg = sol["ground_evals_cm_inv"]
             ee = sol["excited_evals_cm_inv"]
-            w_mat = sol["delta_s0_weight_matrix"]
+            w_mat = sol["transition_weight_matrix"]
             wn_mat = ee[None, :] - eg[:, None]  # (16, n_exc)
             p_exc_all = np.asarray(mod.thermal_populations(t_arr, side="excited")["level_populations"])
             if p_exc_all.ndim == 1:
@@ -1288,21 +1361,31 @@ class RubyPairRegistry:
             J_cm_inv=83.6,
             j_cm_inv=-9.7,
             D1_cm_inv=-0.19,
-            E0_cm_inv=13635.80,
+            E0_cm_inv=13686.5,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=48.0,
+            J_a_cm_inv=-26.0,
             J_b_cm_inv=0.0,
-            J_c_cm_inv=0.0,
-            V_res_cm_inv=-12.0,
-            V_res_x_cm_inv=0.0,
+            J_c_cm_inv=-52.0,
+            V_res_cm_inv=26.6,
+            V_res_x_cm_inv=130.0,
+            dipole_weight_sym=0.0,
+            dipole_weight_antisym=2.0,
+            single_ion_strength=1.0,
             source="empirical_fit_kisliuk_1969",
-            reference="Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at 721.4 nm)",
+            reference=(
+                "Kisliuk et al., Phys. Rev. 184, 367 (1969), Table III (ground J=83.6, j=-9.7 cm^-1; 4 K emission at "
+                "745.2 nm to S=3 and 721.4 nm to S=1) and Table II (4 K absorption at 699.4 nm)"
+            ),
             notes=(
-                "2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 "
-                "(S=0,1,2,3 at 0, 146.65, 381.75, 588.9 cm^-1); lowest excited level (S*=1) at 14004.9 cm^-1 "
-                "above S=0 emitting at 721.4 nm. Note (OS-27): the Delta S = 0 exchange-dipole operator "
-                "reproduces only the 721.4 nm (S*=1 -> S=1) emission line and does not include the Delta S = 1 "
-                "745.2 nm (-> S=3) line reported in Kisliuk et al. (1969) Table III."
+                "2nd-nn edge-sharing pair (r ~ 2.79 A, z_2 = 3); antiferromagnetic J=83.6, j=-9.7 cm^-1 (S=0,1,2,3 at "
+                "0, 146.65, 381.75, 588.9 cm^-1). The pair midpoint is an inversion centre: dipole weights (0, 2), so "
+                "'antisym' levels emit only to S=3, 1 and 'sym' levels only to S=2, 0. Excited parameters chosen on "
+                "Tables II and III, not unique: lowest level S*=2 (antisym, 5 states) at 14004.4-14004.8 cm^-1 above S=0, "
+                "emitting at 745.2 nm (S=3) and 721.4 nm (S=1); mixed S*=1, 2 (sym) near 14096 cm^-1 (729.0 nm to S=2, "
+                "709.2 nm to S=0); S*=1 (sym) at 14294 cm^-1 (699.4 nm to S=0). single_ion_strength = 1 is an "
+                "assumption: the data fix neither it nor the intensity ratio 721.4/745.2. 716.1 nm to S=1 is 0.2 nm above the line "
+                "of the paper (715.9 nm). Not reproduced: 728.2, 711.9, 702.4, 691.2, 686.5, 685.3, 685.2 nm. "
+                "Lines at 77 K that the paper does not list: 723.9, 712.6, 735.7 nm."
             ),
         ),
         "3nn": RubyPairSpec(
@@ -1310,22 +1393,21 @@ class RubyPairRegistry:
             J_cm_inv=11.60,
             j_cm_inv=0.12,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14256.22,
+            E0_cm_inv=14257.90,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=-56.23,
+            J_a_cm_inv=-54.13,
             J_b_cm_inv=0.0,
-            J_c_cm_inv=6.39,
-            Jz_exc_cm_inv=3.96,
-            Dg_exc_cm_inv=0.97,
-            V_res_cm_inv=-7.01,
-            V_res_x_cm_inv=-28.69,
+            J_c_cm_inv=-3.79,
+            Dg_exc_cm_inv=2.88,
+            V_res_cm_inv=8.49,
+            V_res_x_cm_inv=-28.33,
             source="empirical_fit_kisliuk_1969",
             reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969) Table I",
             notes=(
                 "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), N1 (~704.06 nm air, 14199.4 cm^-1 vac) "
                 "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; time-reversal-invariant "
-                "excited manifold fitted to Kisliuk et al. (1969) Table I (lowest 5 states within 0.3 cm^-1 of "
-                "14233.1-14234.2 cm^-1, S*=1 triplet manifold within 0.7 cm^-1 of Table I)."
+                "excited manifold fitted to Kisliuk et al. (1969) Table I (lowest 5 states at 14233.16-14234.21 cm^-1, "
+                "S*=1 triplet manifold within 1.2 cm^-1 of Table I)."
             ),
         ),
         "4nn": RubyPairSpec(

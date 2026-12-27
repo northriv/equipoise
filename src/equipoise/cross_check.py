@@ -3658,7 +3658,7 @@ def _suite_purification_2d_rcm_and_tj(seed: int) -> CrossCheckItem:
         J=0.65,
         include_three_site=True,
         U_parent=8.0,
-        n_holes=4,  # N = 6, N_e = 2 (exact canonical Schmidt rank <= 36 -> < 1% on both par & perp 4-pt pairing)
+        n_holes=4,  # N = 6, N_e = 2 (exact (N_phys, N_anc) charge-block conservation under truncation)
     )
     temps_tj = [6.0, 16.0]
     tj_ex = run_tj_thermodynamics(m_tj, temps_tj, method="exact_gibbs", ensemble="canonical_n")
@@ -4304,6 +4304,30 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
     )
 
 
+def _ruby_single_ion_strength_error(rank: int = 1) -> float:
+    """
+    Largest error of the single-ion line strengths `S* -> S` of `RubyPairModel` against the 6j formula for a spin
+    tensor of the given `rank` on the excited ion, `4 (2S+1)(2S*+1) {3/2 S 3/2; S* 1/2 k}^2` (one orbital state, one
+    parity). The operator has rank 1; `rank=2` is the negative control.
+    """
+    from .ruby_pair import RubyPairModel
+    from .single_ion import wigner_6j
+
+    # D = Delta_2E = 0: S and S* are good quantum numbers
+    pm = RubyPairModel({"pair_type": "single_ion", "J": 44.6, "j": 0.0, "D": 0.0, "Dg_exc": 0.0, "Delta_2E": 0.0,
+                        "single_ion_strength": 1.0})
+    sol = pm.solve()
+    s_g = np.array([row["S_nearest"] for row in sol["ground_levels"]])
+    s_e = np.array([row["S_nearest"] for row in sol["excited_levels"]])
+    errs = []
+    for se in (1, 2):
+        for sg in range(4):
+            ref = 4.0 * (2 * sg + 1) * (2 * se + 1) * wigner_6j(1.5, sg, 1.5, se, 0.5, rank) ** 2
+            # 2 orbital states x 2 parities, scaled by 5/4 (R = 1: total equal to the exchange-induced total)
+            errs.append(abs(float(np.sum(sol["single_ion_weight_matrix"][np.ix_(s_g == sg, s_e == se)])) / (4.0 * 1.25) - ref))
+    return float(worst(errs))
+
+
 def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
     """
     25th canonical cross-verification suite covering solid-state defect spin decoherence, ODMR,
@@ -4579,6 +4603,10 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
     rp_errs = [abs(float(row["energy_cm_inv"]) - 0.5 * j_rp * (int(row["S_nearest"]) * (int(row["S_nearest"]) + 1) - 7.5)) for row in pm_rp.ground_levels()]
     rp_err = float(worst(rp_errs))
     rp_scale = 0.5 * j_rp * (12.0 - 7.5)
+    #    Single-ion (Delta S = 0, +-1) line strengths against 6j symbols; negative control: rank-2 tensor
+    rp_si_scale = 7.0  # largest strength, S* = 2 -> S = 3
+    rp_si_err = _ruby_single_ion_strength_error()
+    rp_si_neg_ctrl = _ruby_single_ion_strength_error(rank=2)
 
     # 8. Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III d^3 octahedral secular matrices
     b_ts, c_ts, dq_ts = 650.0, 3120.0, 1800.0
@@ -4622,10 +4650,13 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
                     reference="exact 3x3 diagonalization of D0 S_z^2 + H_stress", exact_reference="ED"),
         CheckRecord("ruby_pair_lande_interval_rule", rp_err, 1.0e-10 * rp_scale, "analytic", rp_scale,
                     subject=("ruby_pair",), reference="isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]"),
+        CheckRecord("ruby_pair_single_ion_strengths_vs_6j", rp_si_err, 1.0e-10 * rp_si_scale, "analytic", rp_si_scale,
+                    subject=("ruby_pair",), reference="rank-1 spin tensor: 4 (2S+1)(2S*+1) {3/2 S 3/2; S* 1/2 1}^2",
+                    note="the strengths of a rank-2 tensor are rejected (negative control)"),
         CheckRecord("tanabe_sugano_1954_d3_secular_table", ts_err, 1.0e-4 * ts_scale, "literature", ts_scale,
                     subject=("single_ion",), reference="Tanabe & Sugano, J. Phys. Soc. Jpn. 9, 753 (1954), Table III"),
     )
-    disc = worst(cce_err, cce2_err, cce_q1_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, ts_err / ts_scale)
+    disc = worst(cce_err, cce2_err, cce_q1_err, p1_err / ka_exact, osys_gibbs_err, rabi_err, odmr_u_err / abs(fd_od), stress_err / stress_scale, rp_err / rp_scale, rp_si_err / rp_si_scale, ts_err / ts_scale)
     tol = 3.5e-2
     return CrossCheckItem(
         suite="defect_spin_decoherence_and_odmr",
@@ -4634,7 +4665,7 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
         metric_name="max relative discrepancy across CCE-2, P1 bath, Lindblad/Rabi, ODMR Jacobian, stress & Lande/TS1954",
         measured_discrepancy=disc,
         tolerance=tol,
-        passed=bool(cce1_neg_ctrl > 0.25 and all(c.passed for c in checks) and within(disc, tol)),
+        passed=bool(cce1_neg_ctrl > 0.25 and rp_si_neg_ctrl > 0.1 * rp_si_scale and all(c.passed for c in checks) and within(disc, tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=checks,
         details={
@@ -4647,6 +4678,8 @@ def _suite_defect_spin_decoherence_and_odmr(seed: int) -> CrossCheckItem:
             "odmr_u_fd_rel_err": odmr_u_err / abs(fd_od),
             "stress_ed_err_MHz": stress_err,
             "ruby_pair_lande_err_cm1": rp_err,
+            "ruby_pair_single_ion_strength_err": rp_si_err,
+            "ruby_pair_single_ion_rank2_negative_control_err": rp_si_neg_ctrl,
             "tanabe_sugano_err_cm1": ts_err,
         },
     )
