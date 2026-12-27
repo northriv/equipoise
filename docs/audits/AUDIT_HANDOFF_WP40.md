@@ -79,4 +79,4 @@ AUDIT_SEED=1 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp40.py V19-1    
 git apply docs/audits/candidate_fixes_wp40.patch
 ```
 
-`V19-1`〜`V19-13` は、4 つの種（19、1、7、2027）で通ります。既存のテストは、`test_melt_growth`、`test_synthesis_suite`、`test_vapor_growth`、`test_flex_occupation_pin_and_guards`、`test_fluctuation_flex_hf`、`test_fluctuation_flex_gap`、`test_fluctuation_streaming_and_instability`（C++ 拡張が要る 1 件を除く） が、純 Python で通ります。以前の合格判定のうち、これらの関数を使う 51 件（`audit_repro.py` の 40 件と `V16-*` の 11 件）も通ります。 それ以外のテストと、C++ 拡張つきの実行は確かめていません。採用するときは、`V19-6` と `V19-7` の判定の境（標準誤差 0.1）と、`V19-2` の「平均の配合を返す」という決め方を見直してください。
+`V19-1`〜`V19-13` は、4 つの種（19、1、7、2027）で通ります。既存のテストは、`test_melt_growth`、`test_synthesis_suite`、`test_vapor_growth`、`test_flex_occupation_pin_and_guards`、`test_fluctuation_flex_hf`、`test_fluctuation_flex_gap`、`test_fluctuation_streaming_and_instability` が、純 Python で通ります（`test_fluctuation_flex_hf` と `test_fluctuation_streaming_and_instability` では、C++ 拡張が要る 1 件ずつが飛ばされます）。以前の合格判定のうち、これらの関数を使う 51 件（`audit_repro.py` の 40 件と `V16-*` の 11 件）も通ります。それ以外のテストと、C++ 拡張つきの実行は確かめていません。採用するときは、`V19-6` と `V19-7` の判定の境（標準誤差 0.1）と、`V19-2` の「平均の配合を返す」という決め方を見直してください。
