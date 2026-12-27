@@ -827,7 +827,7 @@ inline bool apply_hauschild_disentangler_in_place(
 }
 
 // Splits 2-site super-tensor `theta_mat` (cl * d^2, d^2 * cr) into A_L(cl, d, d, keep) and A_R(keep, d, d, cr),
-// with optional U(1) charge-block-diagonal SVD (`q_phys - q_anc`).
+// with optional U(1) charge-block-diagonal SVD (`q_phys - q_anc` or explicit `super_site_dq`).
 inline void svd_split_super_two_site_cpp(
     const RowMatXcd& theta_mat,
     int cl,
@@ -845,7 +845,8 @@ inline void svd_split_super_two_site_cpp(
     double& s_vn_out,
     std::vector<int>& q_mid_out,
     double svd_cutoff = 1.0e-13,
-    double* discarded_weight_out = nullptr
+    double* discarded_weight_out = nullptr,
+    const std::vector<int>* super_site_dq_opt = nullptr
 ) {
     const int d2 = d * d;
     const double raw_norm = theta_mat.norm();
@@ -854,7 +855,11 @@ inline void svd_split_super_two_site_cpp(
     }
     RowMatXcd mat = theta_mat / raw_norm;
 
-    if (!use_u1 || u1_site_charges.empty()) {
+    const bool has_custom_dq = (super_site_dq_opt != nullptr && static_cast<int>(super_site_dq_opt->size()) == d2);
+    const bool do_block_u1 = (use_u1 && (!u1_site_charges.empty() || has_custom_dq) && !q_right_bond.empty() &&
+                              (!q_left_bond.empty() || !right_dir));
+
+    if (!do_block_u1) {
         RowMatXcd u_m, vh_m;
         Eigen::VectorXd sv;
         thin_svd_rowmat(mat, u_m, sv, vh_m);
@@ -906,19 +911,26 @@ inline void svd_split_super_two_site_cpp(
         return;
     }
 
-    // Charge-block-diagonal U(1) SVD: super-site charge dq(p * d + a) = q(p) - q(a)
+    // Charge-block-diagonal U(1) SVD: super-site charge dq(p * d + a)
     std::vector<int> dq(static_cast<size_t>(d2));
-    for (int p = 0; p < d; ++p) {
-        for (int a = 0; a < d; ++a) {
-            dq[static_cast<size_t>(p * d + a)] = u1_site_charges[static_cast<size_t>(p)] - u1_site_charges[static_cast<size_t>(a)];
+    if (has_custom_dq) {
+        dq = *super_site_dq_opt;
+    } else {
+        for (int p = 0; p < d; ++p) {
+            for (int a = 0; a < d; ++a) {
+                dq[static_cast<size_t>(p * d + a)] = u1_site_charges[static_cast<size_t>(p)] - u1_site_charges[static_cast<size_t>(a)];
+            }
         }
     }
     const int n_rows = cl * d2;
     const int n_cols = d2 * cr;
     std::map<int, std::vector<int>> rows_by_q, cols_by_q;
-    for (int l = 0; l < cl; ++l) {
-        for (int pa = 0; pa < d2; ++pa) {
-            rows_by_q[q_left_bond[static_cast<size_t>(l)] + dq[static_cast<size_t>(pa)]].push_back(l * d2 + pa);
+    const bool has_left_q = !q_left_bond.empty();
+    if (has_left_q) {
+        for (int l = 0; l < cl; ++l) {
+            for (int pa = 0; pa < d2; ++pa) {
+                rows_by_q[q_left_bond[static_cast<size_t>(l)] + dq[static_cast<size_t>(pa)]].push_back(l * d2 + pa);
+            }
         }
     }
     for (int pa = 0; pa < d2; ++pa) {
@@ -942,11 +954,20 @@ inline void svd_split_super_two_site_cpp(
     std::vector<BlockSvdData> blocks;
     std::vector<ModeEntry> modes;
     double max_sv = 0.0;
+    std::vector<int> all_rows;
+    if (!has_left_q) {
+        all_rows.resize(static_cast<size_t>(n_rows));
+        for (int r = 0; r < n_rows; ++r) all_rows[static_cast<size_t>(r)] = r;
+    }
 
-    for (const auto& [q_val, r_idx] : rows_by_q) {
-        auto it_c = cols_by_q.find(q_val);
-        if (it_c == cols_by_q.end()) continue;
-        const auto& c_idx = it_c->second;
+    for (const auto& [q_val, c_idx] : cols_by_q) {
+        const std::vector<int>* r_ptr = &all_rows;
+        if (has_left_q) {
+            auto it_r = rows_by_q.find(q_val);
+            if (it_r == rows_by_q.end()) continue;
+            r_ptr = &it_r->second;
+        }
+        const auto& r_idx = *r_ptr;
         RowMatXcd sub(static_cast<Eigen::Index>(r_idx.size()), static_cast<Eigen::Index>(c_idx.size()));
         for (size_t ri = 0; ri < r_idx.size(); ++ri) {
             for (size_t ci = 0; ci < c_idx.size(); ++ci) {
@@ -982,6 +1003,16 @@ inline void svd_split_super_two_site_cpp(
         if (modes[i].sv > thresh) ++keep;
     }
     keep = std::max(1, keep);
+    if (keep < static_cast<int>(modes.size())) {
+        int k_trim = keep;
+        const int min_trim = std::max(1, chi_max / 2);
+        while (k_trim > min_trim && modes[static_cast<size_t>(k_trim)].sv > (1.0 - 1.0e-7) * modes[static_cast<size_t>(k_trim - 1)].sv) {
+            --k_trim;
+        }
+        if (modes[static_cast<size_t>(k_trim)].sv <= (1.0 - 1.0e-7) * modes[static_cast<size_t>(k_trim - 1)].sv) {
+            keep = k_trim;
+        }
+    }
 
     Eigen::VectorXd s_k(keep);
     q_mid_out.resize(static_cast<size_t>(keep));
@@ -1628,7 +1659,9 @@ inline void w1_zipup_super_sweep_cpp(
     int& moves_out,
     int chi_zip_override = -1,
     double* max_disc_out = nullptr,
-    double* cum_disc_out = nullptr
+    double* cum_disc_out = nullptr,
+    std::vector<std::vector<int>>* bond_charges_opt = nullptr,
+    const std::vector<int>* super_site_dq_opt = nullptr
 ) {
     const int n = static_cast<int>(tensors.size());
     const int d = tensors[0].d;
@@ -1726,7 +1759,11 @@ inline void w1_zipup_super_sweep_cpp(
     }
 
     ents_out.assign(static_cast<size_t>(n - 1), 0.0);
-    std::vector<int> dummy_q;
+    std::vector<int> q_mid_buf;
+    const bool use_q = (bond_charges_opt != nullptr && super_site_dq_opt != nullptr &&
+                        static_cast<int>(super_site_dq_opt->size()) == d2 &&
+                        static_cast<int>(bond_charges_opt->size()) == n + 1);
+    const std::vector<int> empty_q;
     for (int i = n - 2; i >= 0; --i) {
         const auto& al = cur_list[static_cast<size_t>(i)];
         const auto& ar = cur_list[static_cast<size_t>(i + 1)];
@@ -1738,7 +1775,14 @@ inline void w1_zipup_super_sweep_cpp(
         }
         SuperSiteTensorCpp nl, nr;
         double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
-        svd_split_super_two_site_cpp(theta, al.cl, d, ar.cr, chi_max, false, false, {}, {}, {}, nl, nr, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (use_q) {
+            const auto& ql = (i == 0) ? (*bond_charges_opt)[0] : empty_q;
+            const auto& qr = (*bond_charges_opt)[static_cast<size_t>(i + 2)];
+            svd_split_super_two_site_cpp(theta, al.cl, d, ar.cr, chi_max, false, true, empty_q, ql, qr, nl, nr, nrm_s, s_vn, q_mid_buf, 1.0e-13, &disc_w, super_site_dq_opt);
+            if (!q_mid_buf.empty()) (*bond_charges_opt)[static_cast<size_t>(i + 1)] = q_mid_buf;
+        } else {
+            svd_split_super_two_site_cpp(theta, al.cl, d, ar.cr, chi_max, false, false, empty_q, empty_q, empty_q, nl, nr, nrm_s, s_vn, q_mid_buf, 1.0e-13, &disc_w);
+        }
         if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
         if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
@@ -1766,7 +1810,9 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
     std::vector<double>& ents_out,
     int& moves_out,
     double* max_disc_out = nullptr,
-    double* cum_disc_out = nullptr
+    double* cum_disc_out = nullptr,
+    std::vector<std::vector<int>>* bond_charges_opt = nullptr,
+    const std::vector<int>* super_site_dq_opt = nullptr
 ) {
     const int n = static_cast<int>(tensors.size());
     const int d = tensors[0].d;
@@ -1775,6 +1821,10 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
     log_norm_out = 0.0;
     moves_out = 0;
     ents_out.assign(static_cast<size_t>(n - 1), 0.0);
+    const bool use_q = (bond_charges_opt != nullptr && super_site_dq_opt != nullptr &&
+                        static_cast<int>(super_site_dq_opt->size()) == d2 &&
+                        static_cast<int>(bond_charges_opt->size()) == n + 1);
+    const std::vector<int> empty_q;
 
     std::vector<Env3TensorCpp> r_phys(static_cast<size_t>(n + 1), Env3TensorCpp(1, 1, 1, cd_t(1.0, 0.0)));
     std::vector<Env3TensorCpp> l_phys(static_cast<size_t>(n + 1), Env3TensorCpp(1, 1, 1, cd_t(1.0, 0.0)));
@@ -1824,7 +1874,16 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
         Eigen::Map<const RowMatXcd> th_ev_map(th_ev.data(), cl * d2, d2 * cr);
         SuperSiteTensorCpp a_l, a_r;
         double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
-        svd_split_super_two_site_cpp(th_ev_map, cl, d, cr, chi_max, true, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (use_q) {
+            svd_split_super_two_site_cpp(
+                th_ev_map, cl, d, cr, chi_max, true, true, empty_q,
+                (*bond_charges_opt)[static_cast<size_t>(i)], (*bond_charges_opt)[static_cast<size_t>(i + 2)],
+                a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w, super_site_dq_opt
+            );
+            if (!dummy_q.empty()) (*bond_charges_opt)[static_cast<size_t>(i + 1)] = dummy_q;
+        } else {
+            svd_split_super_two_site_cpp(th_ev_map, cl, d, cr, chi_max, true, false, empty_q, empty_q, empty_q, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        }
         if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
         if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
@@ -1892,7 +1951,16 @@ inline void tdvp2_super_symmetric_sweep_sparse_cpp(
         }
         SuperSiteTensorCpp a_l, a_r;
         double nrm_s = 1.0, s_vn = 0.0, disc_w = 0.0;
-        svd_split_super_two_site_cpp(th_ev_mat, cl, d, cr, chi_max, false, false, {}, {}, {}, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        if (use_q) {
+            svd_split_super_two_site_cpp(
+                th_ev_mat, cl, d, cr, chi_max, false, true, empty_q,
+                (*bond_charges_opt)[static_cast<size_t>(i)], (*bond_charges_opt)[static_cast<size_t>(i + 2)],
+                a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w, super_site_dq_opt
+            );
+            if (!dummy_q.empty()) (*bond_charges_opt)[static_cast<size_t>(i + 1)] = dummy_q;
+        } else {
+            svd_split_super_two_site_cpp(th_ev_mat, cl, d, cr, chi_max, false, false, empty_q, empty_q, empty_q, a_l, a_r, nrm_s, s_vn, dummy_q, 1.0e-13, &disc_w);
+        }
         if (max_disc_out != nullptr && disc_w > *max_disc_out) *max_disc_out = disc_w;
         if (cum_disc_out != nullptr) *cum_disc_out += disc_w;
         log_norm_out += std::log(nrm_s);
@@ -1970,7 +2038,9 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
     double step_total,
     bool barthel_realtime,
     double& log_norm_out,
-    std::vector<double>& ents_out
+    std::vector<double>& ents_out,
+    std::vector<std::vector<int>>* bond_charges_opt = nullptr,
+    const std::vector<int>* super_site_dq_opt = nullptr
 ) {
     const int n = static_cast<int>(tensors.size());
     const int d = tensors[0].d;
@@ -1978,6 +2048,64 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
     const cd_t coeff_half = barthel_realtime ? cd_t(0.0, 0.5 * step_total) : cd_t(0.5 * step_total, 0.0);
     log_norm_out = 0.0;
     ents_out.assign(static_cast<size_t>(std::max(0, n - 1)), 0.0);
+    const bool use_q = (bond_charges_opt != nullptr && super_site_dq_opt != nullptr &&
+                        static_cast<int>(super_site_dq_opt->size()) == d2 &&
+                        static_cast<int>(bond_charges_opt->size()) == n + 1);
+
+    auto block_thin_svd = [&](const RowMatXcd& mat, const std::vector<int>& row_q, const std::vector<int>& col_q,
+                              RowMatXcd& u_out, Eigen::VectorXd& sv_out, RowMatXcd& vh_out, std::vector<int>& q_out) {
+        std::map<int, std::vector<int>> r_by_q, c_by_q;
+        for (size_t r = 0; r < row_q.size(); ++r) r_by_q[row_q[r]].push_back(static_cast<int>(r));
+        for (size_t c = 0; c < col_q.size(); ++c) c_by_q[col_q[c]].push_back(static_cast<int>(c));
+        struct Blk {
+            std::vector<int> r_idx, c_idx;
+            RowMatXcd ub, vhb;
+            Eigen::VectorXd sb;
+            int q;
+        };
+        std::vector<Blk> blks;
+        int tot_k = 0;
+        for (const auto& [qv, r_idx] : r_by_q) {
+            auto it_c = c_by_q.find(qv);
+            if (it_c == c_by_q.end()) continue;
+            const auto& c_idx = it_c->second;
+            RowMatXcd sub(static_cast<Eigen::Index>(r_idx.size()), static_cast<Eigen::Index>(c_idx.size()));
+            for (size_t ri = 0; ri < r_idx.size(); ++ri) {
+                for (size_t ci = 0; ci < c_idx.size(); ++ci) {
+                    sub(static_cast<Eigen::Index>(ri), static_cast<Eigen::Index>(ci)) = mat(r_idx[ri], c_idx[ci]);
+                }
+            }
+            RowMatXcd ub, vhb;
+            Eigen::VectorXd sb;
+            thin_svd_rowmat(sub, ub, sb, vhb);
+            tot_k += static_cast<int>(sb.size());
+            blks.push_back({r_idx, c_idx, std::move(ub), std::move(vhb), std::move(sb), qv});
+        }
+        if (tot_k == 0) {
+            thin_svd_rowmat(mat, u_out, sv_out, vh_out);
+            q_out.assign(static_cast<size_t>(sv_out.size()), 0);
+            return;
+        }
+        u_out = RowMatXcd::Zero(mat.rows(), tot_k);
+        vh_out = RowMatXcd::Zero(tot_k, mat.cols());
+        sv_out.resize(tot_k);
+        q_out.resize(static_cast<size_t>(tot_k));
+        int off = 0;
+        for (const auto& b : blks) {
+            const int kb = static_cast<int>(b.sb.size());
+            for (size_t ri = 0; ri < b.r_idx.size(); ++ri) {
+                for (int k = 0; k < kb; ++k) u_out(b.r_idx[ri], off + k) = b.ub(static_cast<Eigen::Index>(ri), k);
+            }
+            for (int k = 0; k < kb; ++k) {
+                sv_out(off + k) = b.sb(k);
+                q_out[static_cast<size_t>(off + k)] = b.q;
+                for (size_t ci = 0; ci < b.c_idx.size(); ++ci) {
+                    vh_out(off + k, b.c_idx[ci]) = b.vhb(k, static_cast<Eigen::Index>(ci));
+                }
+            }
+            off += kb;
+        }
+    };
 
     std::vector<Env3TensorCpp> r_phys(static_cast<size_t>(n + 1), Env3TensorCpp(1, 1, 1, cd_t(1.0, 0.0)));
     std::vector<Env3TensorCpp> l_phys(static_cast<size_t>(n + 1), Env3TensorCpp(1, 1, 1, cd_t(1.0, 0.0)));
@@ -2022,7 +2150,19 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
             Eigen::Map<const RowMatXcd> m_map(a_ev.data(), cl * d2, cr);
             RowMatXcd u_m, vh_m;
             Eigen::VectorXd sv;
-            thin_svd_rowmat(m_map, u_m, sv, vh_m);
+            std::vector<int> q_new;
+            if (use_q) {
+                std::vector<int> row_q(static_cast<size_t>(cl * d2));
+                const auto& ql = (*bond_charges_opt)[static_cast<size_t>(i)];
+                for (int l = 0; l < cl; ++l) {
+                    for (int pa = 0; pa < d2; ++pa) {
+                        row_q[static_cast<size_t>(l * d2 + pa)] = ql[static_cast<size_t>(l)] + (*super_site_dq_opt)[static_cast<size_t>(pa)];
+                    }
+                }
+                block_thin_svd(m_map, row_q, (*bond_charges_opt)[static_cast<size_t>(i + 1)], u_m, sv, vh_m, q_new);
+            } else {
+                thin_svd_rowmat(m_map, u_m, sv, vh_m);
+            }
             const int kp = static_cast<int>(sv.size());  // untruncated full rank <= cr
             const double sn = sv.norm();
             if (sn <= 1.0e-30) throw std::runtime_error("Zero norm in C++20 TDVP1 L->R split.");
@@ -2062,6 +2202,17 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
                 }
             };
             log_norm_out += krylov_exp_hermitian_vec(mv0, c_vec, -coeff_half, c_back);
+            if (use_q) {
+                const auto& qr = (*bond_charges_opt)[static_cast<size_t>(i + 1)];
+                for (int r = 0; r < kp; ++r) {
+                    for (int c = 0; c < cr; ++c) {
+                        if (q_new[static_cast<size_t>(r)] != qr[static_cast<size_t>(c)]) {
+                            c_back[static_cast<size_t>(r * cr + c)] = cd_t(0.0, 0.0);
+                        }
+                    }
+                }
+                (*bond_charges_opt)[static_cast<size_t>(i + 1)] = q_new;
+            }
 
             const int cr_next = tensors[static_cast<size_t>(i + 1)].cr;
             Eigen::Map<const RowMatXcd> cb_map(c_back.data(), kp, cr);
@@ -2098,7 +2249,19 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
             Eigen::Map<const RowMatXcd> m_map(a_ev.data(), cl, d2 * cr);
             RowMatXcd u_m, vh_m;
             Eigen::VectorXd sv;
-            thin_svd_rowmat(m_map, u_m, sv, vh_m);
+            std::vector<int> q_new;
+            if (use_q) {
+                std::vector<int> col_q(static_cast<size_t>(d2 * cr));
+                const auto& qr = (*bond_charges_opt)[static_cast<size_t>(i + 1)];
+                for (int pa = 0; pa < d2; ++pa) {
+                    for (int r = 0; r < cr; ++r) {
+                        col_q[static_cast<size_t>(pa * cr + r)] = qr[static_cast<size_t>(r)] - (*super_site_dq_opt)[static_cast<size_t>(pa)];
+                    }
+                }
+                block_thin_svd(m_map, (*bond_charges_opt)[static_cast<size_t>(i)], col_q, u_m, sv, vh_m, q_new);
+            } else {
+                thin_svd_rowmat(m_map, u_m, sv, vh_m);
+            }
             const int kp = static_cast<int>(sv.size());
             const double sn = sv.norm();
             if (sn <= 1.0e-30) throw std::runtime_error("Zero norm in C++20 TDVP1 R->L split.");
@@ -2138,6 +2301,17 @@ inline void tdvp1_super_symmetric_sweep_sparse_cpp(
                 }
             };
             log_norm_out += krylov_exp_hermitian_vec(mv0, c_vec, -coeff_half, c_back);
+            if (use_q) {
+                const auto& ql = (*bond_charges_opt)[static_cast<size_t>(i)];
+                for (int r = 0; r < cl; ++r) {
+                    for (int c = 0; c < kp; ++c) {
+                        if (ql[static_cast<size_t>(r)] != q_new[static_cast<size_t>(c)]) {
+                            c_back[static_cast<size_t>(r * kp + c)] = cd_t(0.0, 0.0);
+                        }
+                    }
+                }
+                (*bond_charges_opt)[static_cast<size_t>(i)] = q_new;
+            }
 
             const int cl_prev = tensors[static_cast<size_t>(i - 1)].cl;
             Eigen::Map<const RowMatXcd> ap_map(tensors[static_cast<size_t>(i - 1)].data.data(), cl_prev * d2, cl);
@@ -3301,6 +3475,8 @@ struct PurificationHamiltonianInputCpp {
     std::vector<SuperSiteTensorCpp> init_tensors;
     bool has_init_ln_z0 = false;
     double init_ln_z0 = 0.0;
+    std::vector<int> super_site_dq;
+    std::vector<std::vector<int>> init_bond_charges;
 };
 
 struct PurificationTrajectoryOutCpp {
@@ -3360,6 +3536,13 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
     }
     const double ln_z_0 = ham.has_init_ln_z0 ? ham.init_ln_z0 : (static_cast<double>(n) * std::log(static_cast<double>(d)));
     std::vector<std::vector<int>> bond_charges(static_cast<size_t>(n + 1), std::vector<int>{0});
+    const bool use_charge_blocks = (static_cast<int>(ham.super_site_dq.size()) == d2 &&
+                                    static_cast<int>(ham.init_bond_charges.size()) == n + 1);
+    if (use_charge_blocks) {
+        bond_charges = ham.init_bond_charges;
+    }
+    std::vector<std::vector<int>>* bc_ptr = use_charge_blocks ? &bond_charges : nullptr;
+    const std::vector<int>* dq_ptr = use_charge_blocks ? &ham.super_site_dq : nullptr;
 
     // Pre-index sparse MPO representations once per trajectory!
     const auto sp_mpo_sites = build_sparse_mpo_sites_cpp(ham.mpo_sites);
@@ -3558,11 +3741,11 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                     const auto wp2 = detail_thermo::build_zaletel_w1_mpo_cpp(ham.mpo_sites, cd_t(0.5 * sub_dt, -0.5 * sub_dt));
                     detail_thermo::w1_zipup_super_sweep_cpp(
                         tensors, wp1, c1_inter, "none", u1_anc_sec, 0, dl1, e1, mv1, cz_ov,
-                        &out.max_discarded_weight, &out.cumulative_discarded_weight
+                        &out.max_discarded_weight, &out.cumulative_discarded_weight, bc_ptr, dq_ptr
                     );
                     detail_thermo::w1_zipup_super_sweep_cpp(
                         tensors, wp2, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl2, last_ents, mv2, cz_ov,
-                        &out.max_discarded_weight, &out.cumulative_discarded_weight
+                        &out.max_discarded_weight, &out.cumulative_discarded_weight, bc_ptr, dq_ptr
                     );
                     log_psi_norm += dl1 + dl2;
                     out.moves += mv1 + mv2;
@@ -3578,7 +3761,8 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 }
                 double dl = 0.0;
                 detail_thermo::tdvp1_super_symmetric_sweep_sparse_cpp(
-                    tensors, sp_mpo_sites, nullptr, dtau, false, dl, last_ents
+                    tensors, sp_mpo_sites, nullptr, dtau, false, dl, last_ents,
+                    (use_tdvp1_only ? nullptr : bc_ptr), (use_tdvp1_only ? nullptr : dq_ptr)
                 );
                 log_psi_norm += dl;
                 ++tdvp_saturated_steps;
@@ -3587,7 +3771,7 @@ inline PurificationTrajectoryOutCpp cool_purification_trajectory_cpp(
                 int mv = 0;
                 detail_thermo::tdvp2_super_symmetric_sweep_sparse_cpp(
                     tensors, sp_mpo_sites, nullptr, dtau, false, chi_max, active_g, u1_anc_sec, n_disentangle_iters, dl, last_ents, mv,
-                    &out.max_discarded_weight, &out.cumulative_discarded_weight
+                    &out.max_discarded_weight, &out.cumulative_discarded_weight, bc_ptr, dq_ptr
                 );
                 log_psi_norm += dl;
                 out.moves += mv;

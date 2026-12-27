@@ -3988,6 +3988,7 @@ class ExcitedPairExchangeResult:
         mev_to_cm = float(convert_energy(1.0, "meV", "cm^-1"))
         j_gnd_iso = float(np.trace(ground_exchange.exchange_tensor_meV) / 3.0)
         gnd_mean_shift = float(getattr(ground_exchange, "mean_energy_shift_meV", 0.0))
+        is_2nn = str(pair_type).strip().lower() == "2nn"
         return RubyPairSpec(
             pair_type=str(pair_type),
             J_cm_inv=j_gnd_iso * mev_to_cm,
@@ -3999,6 +4000,8 @@ class ExcitedPairExchangeResult:
             J_b_cm_inv=float(self.J_exc_orbital_diff_meV) * mev_to_cm,
             V_res_cm_inv=float(self.V_res_scalar_meV) * mev_to_cm,
             homonuclear_resonance=True,
+            dipole_weight_sym=0.0 if is_2nn else 1.0,
+            dipole_weight_antisym=2.0 if is_2nn else 1.0,
             source="downfolded_f8",
             reference="Microscopic two-site Slater-Koster / Schrieffer-Wolff downfolding (F8)",
         )

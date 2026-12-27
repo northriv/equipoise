@@ -170,6 +170,60 @@ class TestWP38AuditRegressions(unittest.TestCase):
         w_pk = float(w_grid[int(np.argmax(r_me.spectral_density))])
         self.assertTrue(within(abs(w_pk - 0.5), 0.15))
 
+    def test_canonical_tj_purification_conserves_particle_number_under_truncation(self) -> None:
+        # analytic: exact canonical particle number <n> == N_e / N across bond-dimension caps
+        from equipoise.tj_model import HAS_TJ_CPP, TJLatticeModel, run_tj_thermodynamics
+
+        m_tj = TJLatticeModel(
+            lx=2,
+            ly=3,
+            n_layers=1,
+            bc_x="open",
+            bc_y="open",
+            t=1.0,
+            J=0.65,
+            include_three_site=True,
+            U_parent=8.0,
+            n_holes=4,
+        )
+        target_n = 2.0 / 6.0
+        for use_cpp in (True, False):
+            if use_cpp and not HAS_TJ_CPP:
+                continue
+            r_can = run_tj_thermodynamics(
+                m_tj,
+                [16.0],
+                method="purification",
+                ensemble="canonical_n",
+                chi_max=48,
+                dbeta_max=0.05,
+                evolver="hybrid_tdvp",
+                optimize_1d_ordering="auto",
+                compress_mpo=True,
+                use_cpp=use_cpp,
+            )
+            r_gc = run_tj_thermodynamics(
+                m_tj,
+                [16.0],
+                method="purification",
+                ensemble="grand_canonical",
+                chi_max=48,
+                dbeta_max=0.05,
+                evolver="hybrid_tdvp",
+                optimize_1d_ordering="auto",
+                compress_mpo=True,
+                use_cpp=use_cpp,
+            )
+            assert r_can.electron_density_per_site is not None and r_gc.electron_density_per_site is not None
+            err_can = float(np.max(np.abs(r_can.electron_density_per_site - target_n)))
+            err_gc = float(np.max(np.abs(r_gc.electron_density_per_site - target_n)))
+            assert_falsifiable(
+                lambda err: within(err, 1.0e-12),
+                err_can,
+                err_gc,
+                what=f"canonical t-J particle conservation (use_cpp={use_cpp})",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

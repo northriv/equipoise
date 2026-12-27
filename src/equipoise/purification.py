@@ -340,6 +340,8 @@ class _ExtractedPhysicalHamiltonian:
     mpo_bond_dim_compressed: int = 1
     init_tensors: List[np.ndarray] | None = None
     init_ln_z0: float | None = None
+    super_site_dq: Tuple[int, ...] | None = None
+    init_bond_charges: List[np.ndarray] | None = None
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:
@@ -1080,6 +1082,7 @@ def _svd_split_super_two_site(
     direction: str,
     svd_cutoff: float = 1.0e-13,
     u1_charges_site: Sequence[int] | None = None,
+    super_site_dq: Sequence[int] | None = None,
     q_left_bond: np.ndarray | None = None,
     q_right_bond: np.ndarray | None = None,
     disc_acc: List[float] | None = None,
@@ -1089,8 +1092,8 @@ def _svd_split_super_two_site(
       - `direction == "right"`: `A_L` left-isometric `(chi_L, d, d, chi_new)`, `A_R = S Vh` normalized
       - `direction == "left"`: `A_L = U S` normalized, `A_R` right-isometric `(chi_new, d, d, chi_R)`
     Returns `(A_L, A_R, pre_trunc_norm, bond_vn_entropy, q_mid_bond)`.
-    When `u1_charges_site` and `(q_left_bond, q_right_bond)` are supplied, executes an **explicit
-    U(1) charge-block-diagonal SVD** (`Q_mid = Q_L + q(p_L) - q(a_L)`)!
+    When `super_site_dq` (or `u1_charges_site`) and bond charges are supplied, executes an **explicit
+    charge-block-diagonal SVD** so distinct conserved-charge sectors never mix under truncation.
     """
     cl, d, _, _, _, cr = theta_6.shape
     d2 = d * d
@@ -1100,11 +1103,8 @@ def _svd_split_super_two_site(
         raise RuntimeError("Purification state collapsed to zero norm during imaginary-time evolution.")
     mat = mat / raw_norm
 
-    use_u1 = (
-        u1_charges_site is not None
-        and q_left_bond is not None
-        and q_right_bond is not None
-    )
+    has_dq = (super_site_dq is not None) or (u1_charges_site is not None)
+    use_u1 = has_dq and (q_right_bond is not None) and (q_left_bond is not None or direction == "left")
 
     if not use_u1:
         u_m, sv, vh_m = safe_svd(mat)
@@ -1122,25 +1122,35 @@ def _svd_split_super_two_site(
         vh_k = vh_m[:keep, :]
         q_mid: np.ndarray | None = None
     else:
-        assert u1_charges_site is not None and q_left_bond is not None and q_right_bond is not None
-        # Super-site charge delta_q(p, a) = q(p) - q(a)
-        dq = np.array(
-            [int(u1_charges_site[p]) - int(u1_charges_site[a]) for p in range(d) for a in range(d)],
-            dtype=np.int64,
-        )
-        # Left row charge: q_L[alpha_L] + dq[s_L]; Right col incoming charge: q_R[alpha_R] - dq[s_R]
-        row_q = (q_left_bond[:, None] + dq[None, :]).reshape(-1)
+        assert q_right_bond is not None
+        if super_site_dq is not None:
+            dq = np.asarray(super_site_dq, dtype=np.int64).reshape(d2)
+        else:
+            assert u1_charges_site is not None
+            dq = np.array(
+                [int(u1_charges_site[p]) - int(u1_charges_site[a]) for p in range(d) for a in range(d)],
+                dtype=np.int64,
+            )
         col_q = (q_right_bond[None, :] - dq[:, None]).reshape(-1)
+        if q_left_bond is not None:
+            row_q = (q_left_bond[:, None] + dq[None, :]).reshape(-1)
+            uniq_q = np.intersect1d(np.unique(row_q), np.unique(col_q))
+        else:
+            row_q = None
+            r_all = np.arange(cl * d2, dtype=np.int64)
+            uniq_q = np.unique(col_q)
 
-        uniq_q = np.intersect1d(np.unique(row_q), np.unique(col_q))
-        blk_records: List[Tuple[float, int, np.ndarray, np.ndarray, int]] = []
         block_u_list: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = []
         all_sv: List[Tuple[float, int, int]] = []  # (sv_val, blk_idx, col_in_blk)
 
-        for b_idx, q_val in enumerate(uniq_q):
-            r_idx = np.flatnonzero(row_q == q_val)
+        for q_val in uniq_q:
             c_idx = np.flatnonzero(col_q == q_val)
-            sub = mat[np.ix_(r_idx, c_idx)]
+            if row_q is not None:
+                r_idx = np.flatnonzero(row_q == q_val)
+                sub = mat[np.ix_(r_idx, c_idx)]
+            else:
+                r_idx = r_all
+                sub = mat[:, c_idx]
             if float(np.linalg.norm(sub)) <= 1.0e-16:
                 continue
             ub, sb, vhb = safe_svd(sub)
@@ -1164,9 +1174,17 @@ def _svd_split_super_two_site(
         selected = [t for t in all_sv[: int(chi_max)] if t[0] > svd_cutoff * s0]
         if not selected:
             selected = [all_sv[0]]
-
-        # Group selected singular triplets by block for contiguous charge ordering
         keep = len(selected)
+        if keep < len(all_sv):
+            k_trim = keep
+            min_trim = max(1, int(chi_max) // 2)
+            while k_trim > min_trim and all_sv[k_trim][0] > (1.0 - 1.0e-7) * all_sv[k_trim - 1][0]:
+                k_trim -= 1
+            if all_sv[k_trim][0] <= (1.0 - 1.0e-7) * all_sv[k_trim - 1][0]:
+                keep = k_trim
+                selected = all_sv[:keep]
+
+        # Group selected singular triplets by block
         u_k = np.zeros((cl * d2, keep), dtype=np.complex128)
         vh_k = np.zeros((keep, d2 * cr), dtype=np.complex128)
         s_k = np.empty(keep, dtype=np.float64)
@@ -1177,7 +1195,6 @@ def _svd_split_super_two_site(
             vh_k[out_col, c_idx] = vhb[k_in, :]
             s_k[out_col] = sval
             q_mid[out_col] = q_val
-        _ = blk_records
 
     s_norm = float(np.linalg.norm(s_k))
     if disc_acc is not None:
@@ -1575,6 +1592,8 @@ def _apply_mpo_zipup_and_compress(
     n_disentangle_iters: int,
     chi_zip_override: int | None = None,
     disc_acc: List[float] | None = None,
+    bond_charges: List[np.ndarray] | None = None,
+    super_site_dq: Sequence[int] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Applies a physical propagator MPO `w_prop` `(wl, p_out, p_in, wr)` to `tensors` `(cl, p_in, anc, cr)`
@@ -1645,9 +1664,17 @@ def _apply_mpo_zipup_and_compress(
         )
         if did_move:
             moves += 1
-        a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            theta, chi_max=chi_max, direction="left", disc_acc=disc_acc
+        a_l, a_r, nrm_svd, s_vn, q_mid = _svd_split_super_two_site(
+            theta,
+            chi_max=chi_max,
+            direction="left",
+            super_site_dq=super_site_dq,
+            q_left_bond=(bond_charges[0] if (bond_charges is not None and i == 0) else None),
+            q_right_bond=(bond_charges[i + 2] if bond_charges is not None else None),
+            disc_acc=disc_acc,
         )
+        if bond_charges is not None and q_mid is not None:
+            bond_charges[i + 1] = q_mid
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
         cur_list[i] = a_l
@@ -1670,6 +1697,8 @@ def _w1_complex_2nd_order_sweep(
     chi_inter_override: int | None = None,
     chi_zip_override: int | None = None,
     disc_acc: List[float] | None = None,
+    bond_charges: List[np.ndarray] | None = None,
+    super_site_dq: Sequence[int] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     2nd-order complex-step Zaletel `W^I` step `W^I(((1+i)/2) dtau) * W^I(((1-i)/2) dtau) = exp(-dtau H) + O(dtau^3)`.
@@ -1688,6 +1717,8 @@ def _w1_complex_2nd_order_sweep(
         n_disentangle_iters=n_disentangle_iters,
         chi_zip_override=chi_zip_override,
         disc_acc=disc_acc,
+        bond_charges=bond_charges,
+        super_site_dq=super_site_dq,
     )
     dl2, ents2, mv2 = _apply_mpo_zipup_and_compress(
         tensors,
@@ -1698,6 +1729,8 @@ def _w1_complex_2nd_order_sweep(
         n_disentangle_iters=n_disentangle_iters,
         chi_zip_override=chi_zip_override,
         disc_acc=disc_acc,
+        bond_charges=bond_charges,
+        super_site_dq=super_site_dq,
     )
     return dl1 + dl2, ents2, mv1 + mv2
 
@@ -1712,6 +1745,8 @@ def _tdvp2_symmetric_sweep(
     u1_anc_sectors: Sequence[np.ndarray] | None,
     n_disentangle_iters: int,
     disc_acc: List[float] | None = None,
+    bond_charges: List[np.ndarray] | None = None,
+    super_site_dq: Sequence[int] | None = None,
 ) -> Tuple[float, np.ndarray, int]:
     """
     Advances `|Psi> -> exp(-dtau_total * H_phys) |Psi>` via one symmetric 2-site TDVP sweep
@@ -1740,9 +1775,17 @@ def _tdvp2_symmetric_sweep(
             dt_half,
         )
         log_norm += dl_2
-        a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            th_ev, chi_max=chi_max, direction="right", disc_acc=disc_acc
+        a_l, a_r, nrm_svd, s_vn, q_mid = _svd_split_super_two_site(
+            th_ev,
+            chi_max=chi_max,
+            direction="right",
+            super_site_dq=super_site_dq,
+            q_left_bond=(bond_charges[i] if bond_charges is not None else None),
+            q_right_bond=(bond_charges[i + 2] if bond_charges is not None else None),
+            disc_acc=disc_acc,
         )
+        if bond_charges is not None and q_mid is not None:
+            bond_charges[i + 1] = q_mid
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
         tensors[i] = a_l
@@ -1778,9 +1821,17 @@ def _tdvp2_symmetric_sweep(
         )
         if did_move:
             moves += 1
-        a_l, a_r, nrm_svd, s_vn, _ = _svd_split_super_two_site(
-            th_ev, chi_max=chi_max, direction="left", disc_acc=disc_acc
+        a_l, a_r, nrm_svd, s_vn, q_mid = _svd_split_super_two_site(
+            th_ev,
+            chi_max=chi_max,
+            direction="left",
+            super_site_dq=super_site_dq,
+            q_left_bond=(bond_charges[i] if bond_charges is not None else None),
+            q_right_bond=(bond_charges[i + 2] if bond_charges is not None else None),
+            disc_acc=disc_acc,
         )
+        if bond_charges is not None and q_mid is not None:
+            bond_charges[i + 1] = q_mid
         log_norm += math.log(nrm_svd)
         entropies[i] = s_vn
         tensors[i + 1] = a_r
@@ -1806,6 +1857,8 @@ def _tdvp1_symmetric_sweep(
     mpo: LocalOperatorMPO,
     *,
     dtau_total: float,
+    bond_charges: List[np.ndarray] | None = None,
+    super_site_dq: Sequence[int] | None = None,
 ) -> Tuple[float, np.ndarray]:
     """
     Subspace-stabilized symmetric 1-site Dirac-Frenkel TDVP sweep (`L -> R` + `R -> L` half-steps
@@ -1815,11 +1868,42 @@ def _tdvp1_symmetric_sweep(
     dt_half = 0.5 * float(dtau_total)
     log_norm = 0.0
     entropies = np.zeros(max(0, n - 1), dtype=np.float64)
+    use_q = bond_charges is not None and super_site_dq is not None
+    dq_arr = np.asarray(super_site_dq, dtype=np.int64) if use_q else None
 
     r_envs: List[np.ndarray] = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
     for k in range(n - 1, 0, -1):
         r_envs[k] = _update_right_mpo_env(r_envs[k + 1], tensors[k], mpo.tensors[k])
     l_envs: List[np.ndarray] = [np.ones((1, 1, 1), dtype=np.complex128) for _ in range(n + 1)]
+
+    def _block_thin_svd(
+        mat: np.ndarray, row_q: np.ndarray, col_q: np.ndarray
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        uniq_q = np.intersect1d(np.unique(row_q), np.unique(col_q))
+        blks: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]] = []
+        tot_k = 0
+        for qv in uniq_q:
+            r_idx = np.flatnonzero(row_q == qv)
+            c_idx = np.flatnonzero(col_q == qv)
+            ub, sb, vhb = safe_svd(mat[np.ix_(r_idx, c_idx)])
+            blks.append((r_idx, c_idx, ub, sb, vhb, int(qv)))
+            tot_k += int(sb.size)
+        if tot_k == 0:
+            u_m, sv, vh_m = safe_svd(mat)
+            return u_m, sv, vh_m, np.zeros(int(sv.size), dtype=np.int64)
+        u_out = np.zeros((mat.shape[0], tot_k), dtype=np.complex128)
+        vh_out = np.zeros((tot_k, mat.shape[1]), dtype=np.complex128)
+        sv_out = np.empty(tot_k, dtype=np.float64)
+        q_out = np.empty(tot_k, dtype=np.int64)
+        off = 0
+        for r_idx, c_idx, ub, sb, vhb, qv in blks:
+            kb = int(sb.size)
+            u_out[r_idx, off : off + kb] = ub
+            vh_out[off : off + kb, c_idx] = vhb
+            sv_out[off : off + kb] = sb
+            q_out[off : off + kb] = qv
+            off += kb
+        return u_out, sv_out, vh_out, q_out
 
     # 1. Left-to-right half-sweep
     for i in range(n):
@@ -1832,7 +1916,15 @@ def _tdvp1_symmetric_sweep(
         log_norm += dl_1
         if i < n - 1:
             cl, d, _, cr = a_ev.shape
-            u_m, sv, vh_m = safe_svd(a_ev.reshape(cl * d * d, cr))
+            mat_lr = a_ev.reshape(cl * d * d, cr)
+            if use_q:
+                assert bond_charges is not None and dq_arr is not None
+                row_q = (bond_charges[i][:, None] + dq_arr[None, :]).reshape(-1)
+                col_q = bond_charges[i + 1]
+                u_m, sv, vh_m, q_new = _block_thin_svd(mat_lr, row_q, col_q)
+            else:
+                u_m, sv, vh_m = safe_svd(mat_lr)
+                q_new = None
             kp = int(sv.size)
             sn = float(np.linalg.norm(sv))
             if sn <= 1.0e-30:
@@ -1851,6 +1943,10 @@ def _tdvp1_symmetric_sweep(
                 c_mat,
                 -dt_half,
             )
+            if use_q and q_new is not None:
+                assert bond_charges is not None
+                c_back = np.where(q_new[:, None] == bond_charges[i + 1][None, :], c_back, 0.0)
+                bond_charges[i + 1] = q_new
             log_norm += dl_0
             tensors[i + 1] = np.tensordot(c_back, tensors[i + 1], axes=([1], [0]))
         else:
@@ -1867,7 +1963,15 @@ def _tdvp1_symmetric_sweep(
         log_norm += dl_1
         if i > 0:
             cl, d, _, cr = a_ev.shape
-            u_m, sv, vh_m = safe_svd(a_ev.reshape(cl, d * d * cr))
+            mat_rl = a_ev.reshape(cl, d * d * cr)
+            if use_q:
+                assert bond_charges is not None and dq_arr is not None
+                row_q = bond_charges[i]
+                col_q = (bond_charges[i + 1][None, :] - dq_arr[:, None]).reshape(-1)
+                u_m, sv, vh_m, q_new = _block_thin_svd(mat_rl, row_q, col_q)
+            else:
+                u_m, sv, vh_m = safe_svd(mat_rl)
+                q_new = None
             kp = int(sv.size)
             sn = float(np.linalg.norm(sv))
             if sn <= 1.0e-30:
@@ -1886,6 +1990,10 @@ def _tdvp1_symmetric_sweep(
                 c_mat,
                 -dt_half,
             )
+            if use_q and q_new is not None:
+                assert bond_charges is not None
+                c_back = np.where(bond_charges[i][:, None] == q_new[None, :], c_back, 0.0)
+                bond_charges[i] = q_new
             log_norm += dl_0
             tensors[i - 1] = np.tensordot(tensors[i - 1], c_back, axes=([3], [0]))
         else:
@@ -2239,6 +2347,10 @@ def _ext_to_cpp_ham_dict(
         d_out["init_tensors"] = [np.ascontiguousarray(t, dtype=np.complex128) for t in ext.init_tensors]
     if ext.init_ln_z0 is not None:
         d_out["init_ln_z0"] = float(ext.init_ln_z0)
+    if ext.super_site_dq is not None:
+        d_out["super_site_dq"] = [int(q) for q in ext.super_site_dq]
+    if ext.init_bond_charges is not None:
+        d_out["init_bond_charges"] = [[int(q) for q in row] for row in ext.init_bond_charges]
     return d_out
 
 
@@ -2268,11 +2380,16 @@ def _cool_single_trajectory(
     d = ext.local_space.dim
     if ext.init_tensors is not None:
         tensors = [np.array(t, dtype=np.complex128, copy=True) for t in ext.init_tensors]
-        bond_charges = [np.zeros(t.shape[0], dtype=np.int64) for t in tensors] + [np.zeros(1, dtype=np.int64)]
+        if ext.init_bond_charges is not None:
+            bond_charges = [np.array(q, dtype=np.int64, copy=True) for q in ext.init_bond_charges]
+        else:
+            bond_charges = [np.zeros(t.shape[0], dtype=np.int64) for t in tensors] + [np.zeros(1, dtype=np.int64)]
         has_custom_init = True
     else:
         tensors, bond_charges = _init_tfd_super_mps(n, ext.local_space)
         has_custom_init = False
+    super_site_dq = ext.super_site_dq
+    use_charge_blocks = (super_site_dq is not None) and (ext.init_bond_charges is not None)
     ln_z_0 = float(ext.init_ln_z0) if ext.init_ln_z0 is not None else (float(n) * math.log(float(d)))
     u1_charges = ext.local_space.u1_charges
     u1_anc_sec = _u1_block_sectors(u1_charges) if u1_charges is not None else None
@@ -2430,6 +2547,8 @@ def _cool_single_trajectory(
                         chi_inter_override=c1_ov,
                         chi_zip_override=cz_ov,
                         disc_acc=disc_acc,
+                        bond_charges=(bond_charges if use_charge_blocks else None),
+                        super_site_dq=(super_site_dq if use_charge_blocks else None),
                     )
                     log_psi_norm += dl
                     total_moves += mv
@@ -2446,6 +2565,8 @@ def _cool_single_trajectory(
                     tensors,
                     ext.mpo_meV,
                     dtau_total=dtau,
+                    bond_charges=(bond_charges if (use_charge_blocks and not use_tdvp1_only) else None),
+                    super_site_dq=(super_site_dq if (use_charge_blocks and not use_tdvp1_only) else None),
                 )
                 log_psi_norm += dl
                 tdvp_saturated_steps += 1
@@ -2459,6 +2580,8 @@ def _cool_single_trajectory(
                     u1_anc_sectors=u1_anc_sec,
                     n_disentangle_iters=n_disentangle_iters,
                     disc_acc=disc_acc,
+                    bond_charges=(bond_charges if use_charge_blocks else None),
+                    super_site_dq=(super_site_dq if use_charge_blocks else None),
                 )
                 log_psi_norm += dl
                 total_moves += mv

@@ -46,7 +46,7 @@
 <circle cx="669.0" cy="610.6" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → analytic_continuation
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 681.0 612.5 Q 521.5 524.2 598.6 689.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.7 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.5 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 522.4 247.5 Q 488.1 422.9 490.1 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
@@ -134,7 +134,7 @@
 <path d="M 598.6 689.5 Q 512.9 532.8 612.5 681.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>dmft → impurity
 [impurity_and_dmft] finite_t_sector_lehmann_vs_zero_t_lanczos_A vs T = 0 continued-fraction Lanczos: 1.3e-14 / 5.0e-03</title></path>
 <path d="M 598.6 689.5 Q 517.0 531.0 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>dmft → analytic
-[impurity_and_dmft] u0_greens_vs_resolvent vs independent closed-form non-interacting resolvent (G_0^-1 = i w_n + mu - eps_f - Delta): 1.5e-16 / 3.4e-12</title></path>
+[impurity_and_dmft] u0_greens_vs_resolvent vs independent closed-form non-interacting resolvent (G_0^-1 = i w_n + mu - eps_f - Delta): 2.4e-16 / 3.4e-12</title></path>
 <path d="M 650.3 650.3 Q 532.4 508.1 716.5 522.4" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>lswt → plateaus
 [plateaus_lswt_classical] bernu12_1magnon_ed_vs_colpa_lswt vs 1-magnon sector ED (LSWT is exact above saturation): 1.1e-13 / 1.0e-11</title></path>
 <path d="M 490.1 244.1 Q 484.4 397.4 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>lab → analytic
@@ -181,11 +181,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 708.8 410.0 Q 537.2 460.2 696.9 379.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 708.8 410.0 Q 537.2 485.8 696.9 584.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="584.0" cy="684.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -276,7 +276,7 @@
 <path d="M 661.4 325.6 Q 524.0 440.0 638.4 302.6" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>effective_models → multilayer_hubbard
 [tj_lattice_and_sw_limit] hubbard_to_tj_interlayer_pairing_convergence vs parent bilayer Hubbard exact sector ED at U/t = 256 (O(t/U) undressed-operator SW residual): 4.8e-05 / 3.4e-04</title></path>
 <path d="M 716.5 441.6 Q 552.4 456.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>purification → analytic
-[purification_2d_rcm_and_tj] canonical_tj_density_conservation vs exact canonical particle number &lt;n&gt; = N_e / N: 1.8e-11 / 1.0e-09</title></path>
+[purification_2d_rcm_and_tj] canonical_tj_density_conservation vs exact canonical particle number &lt;n&gt; = N_e / N: 5.6e-17 / 1.0e-09</title></path>
 <path d="M 425.7 713.2 Q 487.7 537.8 584.2 696.9" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_pairing
 [superconducting_nambu] nambu_delta0_vs_paramagnetic_rpa_nmr vs paramagnetic bare X0 and spin spectral slope Y0 at Delta=0: 1.4e-16 / 1.0e-11</title></path>
 <path d="M 425.7 713.2 Q 471.9 540.5 457.7 718.8" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>superconducting_nambu → fluctuation_nmr
@@ -334,8 +334,9 @@
 [defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 1.4e-12 / 2.9e-03</title></path>
 <path d="M 338.2 292.4 Q 452.1 434.7 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>spin_stress → inline
 [defect_spin_decoherence_and_odmr] nv_and_spin_stress_vs_hamiltonian_ed vs exact 3x3 diagonalization of D0 S_z^2 + H_stress: 1.4e-12 / 2.9e-03</title></path>
-<path d="M 379.8 267.1 Q 451.3 404.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>ruby_pair → analytic
-[defect_spin_decoherence_and_odmr] ruby_pair_lande_interval_rule vs isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]: 7.1e-14 / 1.0e-08</title></path>
+<path d="M 379.8 267.1 Q 451.3 404.3 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>ruby_pair → analytic
+[defect_spin_decoherence_and_odmr] ruby_pair_lande_interval_rule vs isotropic Heisenberg Lande rule E(S) = (J/2)[S(S+1) - 15/2]: 7.1e-14 / 1.0e-08
+[defect_spin_decoherence_and_odmr] ruby_pair_single_ion_strengths_vs_6j vs rank-1 spin tensor: 4 (2S+1)(2S*+1) {3/2 S 3/2; S* 1/2 1}^2: 7.5e-15 / 7.0e-10</title></path>
 <path d="M 255.2 410.0 Q 400.7 470.0 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="1.4" opacity="0.75"><title>defect_candidates → literature
 [defect_electrostatics_neutrality_and_kmc] fnv_cubic_makov_payne_1995_madelung vs Makov &amp; Payne, PRB 51, 4014 (1995): simple-cubic Madelung alpha_SC = 2.837297479: 6.1e-11 / 3.6e-06</title></path>
 <path d="M 267.1 379.8 Q 417.5 438.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" opacity="0.75"><title>charge_neutrality → analytic
@@ -512,17 +513,17 @@
 <g class="vm-node"><title>spin_stress: 1 strong, 0 weak checks; reference for 0</title><circle cx="338.2" cy="292.4" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="326.1" y="276.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(412.8 326.1 276.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_stress</text></g>
 <g class="vm-node"><title>p1_bath: 1 strong, 0 weak checks; reference for 0</title><circle cx="351.5" cy="283.0" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="340.5" y="266.3" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(416.7 340.5 266.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">p1_bath</text></g>
 <g class="vm-node"><title>cce: 4 strong, 0 weak checks; reference for 0</title><circle cx="365.4" cy="274.5" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="355.6" y="257.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(420.7 355.6 257.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">cce</text></g>
-<g class="vm-node"><title>ruby_pair: 1 strong, 0 weak checks; reference for 0</title><circle cx="379.8" cy="267.1" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="371.2" y="249.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(424.6 371.2 249.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ruby_pair</text></g>
+<g class="vm-node"><title>ruby_pair: 2 strong, 0 weak checks; reference for 0</title><circle cx="379.8" cy="267.1" r="5.5" fill="#65a30d" stroke="#65a30d" stroke-width="2"/><text x="371.2" y="249.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(424.6 371.2 249.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">ruby_pair</text></g>
 <g class="vm-node"><title>clifford: 3 strong, 0 weak checks; reference for 0</title><circle cx="410.0" cy="255.2" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="404.0" y="236.1" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(432.4 404.0 236.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">clifford</text></g>
 <g class="vm-node"><title>frames: 1 strong, 0 weak checks; reference for 0</title><circle cx="425.7" cy="250.8" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="420.9" y="231.3" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(436.3 420.9 231.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frames</text></g>
 <g class="vm-node"><title>versor: 1 strong, 0 weak checks; reference for 0</title><circle cx="441.6" cy="247.5" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="438.2" y="227.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(440.2 438.2 227.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">versor</text></g>
 <g class="vm-node"><title>frame_benchmark: 1 strong, 0 weak checks; reference for 0</title><circle cx="457.7" cy="245.2" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="455.6" y="225.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(444.1 455.6 225.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frame_benchmark</text></g>
 <text x="975" y="52" font-size="20" font-weight="700" fill="#0f172a">Equipoise の検証マップ</text>
-<text x="975" y="76" font-size="12.5" fill="#475569">29 スイート・203 チェック · 85</text>
+<text x="975" y="76" font-size="12.5" fill="#475569">29 スイート・204 チェック · 85</text>
 <text x="975" y="93" font-size="12.5" fill="#475569">モジュール中 85 が強いチェックで検証</text>
 <text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">参照の種類</text>
 <line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
-<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (73)</text>
+<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (74)</text>
 <line x1="975" y1="168" x2="1009" y2="168" stroke="#ea580c" stroke-width="3"/>
 <text x="1017" y="172" font-size="12.5" fill="#1e293b">独立実装：厳密計算 (83)</text>
 <line x1="975" y1="188" x2="1009" y2="188" stroke="#2563eb" stroke-width="3"/>
@@ -554,5 +555,5 @@
 <text x="1017" y="516" font-size="12.5" fill="#1e293b">参照としてのみ使用 (0)</text>
 <circle cx="992" cy="533" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="538" font-size="12.5" fill="#1e293b">相互検証スイートなし（単体テストのみ） (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-51-g628f590 · 2026-12-27T10:22:02Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-53-g638dd77 · 2026-12-27T12:02:05Z</text>
 </svg>
