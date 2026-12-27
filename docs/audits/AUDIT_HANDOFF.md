@@ -1,8 +1,13 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
-- **追記（2026-12-26、v0.17.1 を受け取った時点）**: main は v0.17.1（`dc8a5ff`）です。
+- **追記（2026-12-27、v0.18.0 と `612a1ec` を受け取った時点）**: main は `612a1ec`（v0.18.0 のあとに、ルビーの第 2 近接対、t-J の純粋化、スピンの軸の修正、結晶成長と FLEX の修正が入ったもの）です。
+  - WP38（v0.18.0）の修正を、別の条件と独立な計算で確かめました。292 件のうち、**直っていたのは 194 件**です。90 件は一部だけ、8 件は前より悪くなっています。新しい不具合も 87 件（ほかに 1 名だけの確認が 36 件）見つかりました。
+  - 計算結果か判定を変えるものを **WP39** にまとめ、合格判定 `V18-1`〜`V18-95` を付けました（`AUDIT_HANDOFF_WP39.md` と `audit_repro_wp39.py`）。**次は WP39 から始めてください。**
+  - `candidate_fixes_ruby_2nn.patch` と `candidate_fixes_spin_frame.patch` の内容は、main に入りました（`638dd77` と `db93115`）。**もう当てないでください。** ただし、第 3 近接対の既定値は、試作にない変更で悪くなったので、v0.18.0 の値に戻します（`V18-71`）。
+  - `11e34b2` と `612a1ec`（結晶成長、FLEX、固相合成、粉末 X 線回折、気相成長の修正）は、合格判定を通しただけで、別の条件ではまだ確かめていません。
+- **追記（2026-12-26、v0.17.1 を受け取った時点。着手の順番は、もう使いません）**: main は v0.17.1（`dc8a5ff`）でした。
   - WP27〜WP36（v0.14.0 と v0.15.0）の修正を、別の条件と独立な計算で確かめました。付録 J と K の 285 件のうち、**直っていたのは 115 件**です。132 件は一部だけ、30 件はそのまま、4 件は前より悪くなっています。新しい不具合も 139 件（ほかに 1 名だけの確認が 49 件）見つかりました。
-  - 計算結果か判定を変えるものを **WP38** にまとめ、合格判定 `V16-1`〜`V16-292` を付けました。分量が多いので、別のファイル（`AUDIT_HANDOFF_WP38.md` と `audit_repro_wp38.py`）にしました。**次は WP38 から始めてください。**
+  - 計算結果か判定を変えるものを **WP38** にまとめ、合格判定 `V16-1`〜`V16-292` を付けました。分量が多いので、別のファイル（`AUDIT_HANDOFF_WP38.md` と `audit_repro_wp38.py`）にしました。着手の順番は、もう使いません。
   - **利用者の決定（2026-12-26）**: ルビーの第 2 近接対に、全スピンが 1 変わる遷移を加えます。式、既定値、変更箇所は `AUDIT_HANDOFF_WP38.md` の「第 2 近接対に、全スピンの変わる遷移を加える」、合格判定は `V16-287`〜`V16-292`、試作は `candidate_fixes_ruby_2nn.patch` です。
   - 以前の合格判定 588 件は、v0.17.0 でも v0.17.1 でもすべて PASS です（Linux、C++ 拡張つき）。それでも完全に直っていたのは 4 割でした。`V16-*` は 1 件につき 2 つ以上の条件を調べます。
 - **追記（2026-12-26、v0.16.0 を受け取った時点。着手の順番は、もう使いません）**: main は v0.16.0（`549aaba`）でした。
@@ -15,8 +20,8 @@
   - CHANGELOG の「398/398」は、Linux では 396 件です。`CP-2`（CAMPS の gap）は、種 2 で 0.7103 になります。`DW-16` は、`jkgamma.py` :746-747 の条件 `abs(self.J) > 1e-15` が、丸め誤差の J（150 meV と 155 meV で例外）に当たって止まります。このファイルは v0.13.0 から変わっていません。どちらも丸めや乱数で結果が変わるので、別の計算機では通ることがあります。条件を K に対する相対値にしてください。
   - v0.13.0 では、合格判定に書いた数値の条件だけを満たし、少し違う条件では誤ったままの修正が目立ちました。合格判定を通したあとに、別の大きさ、別の値、別の経路でも、厳密解や手計算と比べてください。CHANGELOG の「すべて直した」は、実際と合っていません。
 - **v0.12.0 のときの状態（2026-12-24。着手の順番は、もう使いません）**: WP1〜WP10 は v0.12.0（`4374c79`。監査には、計算コードが同じ次のコミット `e4946f7` を使用）で実装されました。それ以後に main で変わったのは、監査文書と、README と公開ページの注記（とその生成スクリプト）だけで、`src`、`cpp`、`tests` は `e4946f7` と同じです。WP1〜WP10 の合格判定 24 件はすべて PASS です。ただし、直し残しと、修正で新しく入った不具合があります。**次は WP21 から始めてください。** 続いて WP22 と WP16（入力の受け渡し）、公開図に影響する WP27〜WP29、誤った値を「厳密」や「収束」と返す WP30 と WP35、そのあとに WP11〜WP15、WP17〜WP20、WP23〜WP26、WP31〜WP34 です。
-- **基準コミット**: WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
+- **基準コミット**: WP39 と付録 N の行番号は `21e9c95`（v0.18.0 の 2 つあと）、WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(N) v0.18.0 の修正の確認、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
 - **範囲外（未監査）**: 次のモジュールは、全体を通した監査をしていません。`kitaev`、`kitaev3d`、`spin1`、`metts`、`cli` は、無作為テスト（付録 L）と v0.14.0 以後の修正の確認（付録 M）で、一部の経路だけを見ました。12/12 ごろに入った欠陥と材料のモジュールも含みます。
   - 模型とソルバ: `kitaev`（`kitaev_eigen.hpp` を含む）、`kitaev3d`、`spin1`（同 `spin1_eigen.hpp`）、`boson`（同 `boson_eigen.hpp`）、`bec_qcp`、`thermal_hall`、`disorder`、`stm`、`metts`、`frames`、`frame_benchmark`、`versor` と `clifford` と `statevector`（それぞれの `*_eigen.hpp` を含む）、`lattice_graph_components`、`symmetry_eigen.hpp`、`plateaus_eigen.hpp`
   - 欠陥、材料、センサー: `p1_bath`、`odmr_uncertainty`、`nv_stress`、`spin_stress`、`dfpt`、`elasticity`、`property_tensors`、`charge_neutrality`、`charge_environment`、`defect_screening`、`cef_superposition`
@@ -31,13 +36,15 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
-| `AUDIT_HANDOFF_WP38.md` | WP38 の作業表。症状、原因、直し方、重要度 |
-| `audit_repro_wp38.py` | WP38 の合格判定 `V16-1`〜`V16-292`。v0.17.1 では、C++ 拡張つきで全件 FAIL です（種 16、7、2027）。純 Python では 284 件が FAIL、8 件（`V16-2`、`V16-12`、`V16-13`、`V16-46`、`V16-57`、`V16-89`、`V16-90`、`V16-206`）が PASS です。この 8 件は、C++ の経路だけの不具合です。環境変数 `AUDIT_SEED` で無作為な条件が変わる |
+| `AUDIT_HANDOFF_WP39.md` | WP39 の作業表。症状、原因、直し方、重要度 |
+| `audit_repro_wp39.py` | WP39 の合格判定 `V18-1`〜`V18-95`。`612a1ec` では、C++ 拡張つきで 94 件が FAIL です（種 18、7、2027）。`V18-93` は、直った項目の見張り用で PASS します。純 Python では `V18-53` も PASS です（C++ の経路だけの不具合）。`audit_repro_wp38.py` の補助関数を使う。環境変数 `AUDIT_SEED`（既定は 18）で無作為な条件が変わる |
+| `AUDIT_HANDOFF_WP38.md` | WP38 の作業表。症状、原因、直し方、重要度。v0.18.0 で実装、残りは WP39 |
+| `audit_repro_wp38.py` | WP38 の合格判定 `V16-1`〜`V16-292`。v0.18.0 では、`V16-49`（遅いだけ。種によって通る）と `V16-287`〜`V16-292` を除いて PASS、`612a1ec` ではすべて PASS（C++ 拡張つき）。以下は v0.17.1 での状態。C++ 拡張つきで全件 FAIL です（種 16、7、2027）。純 Python では 284 件が FAIL、8 件（`V16-2`、`V16-12`、`V16-13`、`V16-46`、`V16-57`、`V16-89`、`V16-90`、`V16-206`）が PASS です。この 8 件は、C++ の経路だけの不具合です。環境変数 `AUDIT_SEED` で無作為な条件が変わる |
 | `audit_repro.py` | WP1〜WP37 の再現と合格判定。588 件。v0.17.0 と v0.17.1 では、C++ 拡張つきですべて PASS。以下は、それ以前の状態。WP37 の 53 件は v0.15.0（`772f95f`）と v0.16.0 で書いたもので、v0.16.0 では 41 件が PASS、12 件が FAIL。残りの 535 件は、v0.16.0 ではすべて PASS。以下は、その 535 件を書いた当時の状態。WP1〜WP35 の 398 件は `e4946f7` で書いたもので、当時は WP1〜WP10 の 24 件だけが PASS。WP36 の 137 件は `4fdcdbd` で書いたもので、当時はすべて FAIL。v0.14.0 では、398 件のうち 396 件（`CP-2` と `DW-16` 以外）と、WP36 の 4 件が PASS |
 | `candidate_fixes.patch` | WP1、WP2 と WP4 の一部の試作。`6c83ea9` に `git apply docs/audits/candidate_fixes.patch` で当てられる |
 | `candidate_fixes_wp37.patch` | WP37 のうち 10 件の試作（Python だけ）。`549aaba` に `git apply docs/audits/candidate_fixes_wp37.patch` で当てられる |
-| `candidate_fixes_ruby_2nn.patch` | ルビーの第 2 近接対に、全スピンの変わる遷移を加える試作（`V16-287`〜`V16-292`。Python だけ、テストつき）。v0.18.0（`7f760b2`）に `git apply docs/audits/candidate_fixes_ruby_2nn.patch` で当てられる |
-| `candidate_fixes_spin_frame.patch` | **CI を止めている不具合の修正案**（v0.18.0 で入ったもの。Python だけ、厳密対角化と比べるテストつき）。`build_lattice_spec_from_downfolding` は、スピン 1 の鎖と XYZ 鎖で、スピンの軸を `spin_frame_rotation` で回す。ところが、第 5 段階の磁化、磁化率、ナイトシフトは回転を戻さず、Ni²⁺ の鎖では磁化が磁場と逆を向く。修正案は、仕様に書く g テンソルを `g·R` に直す。`test_stage5_pipeline_auto_purification_beyond_ftlm_p20_and_spin1_l10` が通ることを C++ 版で確認した。`main` の `21e9c95` に `git apply docs/audits/candidate_fixes_spin_frame.patch` で当てられる |
+| `candidate_fixes_ruby_2nn.patch` | **main に入ったので、当てないこと**（`638dd77`）。ルビーの第 2 近接対に、全スピンの変わる遷移を加える試作（`V16-287`〜`V16-292`）。v0.18.0（`7f760b2`）用。放射の速さを確かめるテストは、main に取り込まれていない（:756、`X7M-3`） |
+| `candidate_fixes_spin_frame.patch` | **main に入ったので、当てないこと**（`db93115`）。スピンの軸を回した鎖の g テンソルを直す修正案。CI の `test_stage5_pipeline_auto_purification_beyond_ftlm_p20_and_spin1_l10` は、これで通る |
 | `audit_findings_appendix.md` | 全指摘の詳細（英語）。ID で検索する |
 
 ```bash
@@ -50,7 +57,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro.py PS-2 MG-3  # ID を指定
 ## 2. 守ること
 
 1. `CLAUDE.md` と `docs/verification_policy.md` に従う。期待値にタグを付け、判定には `worst()` と `within()` を使い、負の対照を入れる。push 前に `python tools/check_verification_rules.py --diff-base origin/main` を実行する。
-2. **`audit_repro.py` と `audit_repro_wp38.py` の期待値や許容誤差を、コードに合わせて変えない。** 期待値は手計算、保存則、文献値です。期待値が誤りだと考えた場合は、変える前に根拠を示して利用者に確認する。
+2. **`audit_repro.py`、`audit_repro_wp38.py`、`audit_repro_wp39.py` の期待値や許容誤差を、コードに合わせて変えない。** 期待値は手計算、保存則、文献値です。期待値が誤りだと考えた場合は、変える前に根拠を示して利用者に確認する。
 3. リポジトリに入れるテストは、同じ条件を写すだけでなく、別の数値でも確かめる。
 4. 答えられない入力には、もっともらしい値ではなく例外か「未評価」を返す。
 5. 公開関数の戻り値や既定値を変えたら CHANGELOG に書く。
@@ -971,11 +978,20 @@ EQUIPOISE_RANDOM_ED_SEED=7 PYTHONPATH=src:cpp python -m unittest tests.test_rand
 
 純 Python で確かめるときは、ビルドした `.so` を `cpp/` から外してください。`import equipoise` は、`cpp/` に `.so` があると自分で読み込みます。`RE-5` と `RE-18` の判定には C++ 拡張が必要です。`RE-44` は拡張だけの不具合なので、純 Python では PASS です。
 
-### WP38. v0.14.0〜v0.17.1 の修正の手直し（v0.17.1、最優先）
+### WP39. v0.18.0 の修正の手直し（最優先）
+
+作業表は [`AUDIT_HANDOFF_WP39.md`](AUDIT_HANDOFF_WP39.md)、合格判定は `audit_repro_wp39.py`、全指摘の詳細は付録 N にあります。先に直すものと進め方は、作業表のはじめに書きました。
+
+```bash
+PYTHONPATH=src:cpp python docs/audits/audit_repro_wp39.py V18-1                 # ID を指定
+AUDIT_SEED=1 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp39.py V18-1    # 無作為な条件を変える。3 つ以上の種で通す
+```
+
+### WP38. v0.14.0〜v0.17.1 の修正の手直し（v0.18.0 で実装、残りは WP39 と付録 N）
 
 作業表は [`AUDIT_HANDOFF_WP38.md`](AUDIT_HANDOFF_WP38.md)、合格判定は `audit_repro_wp38.py`、全指摘の詳細は付録 M にあります。v0.17.1 では、C++ 拡張つきで全件 FAIL です（種 16、7、2027）。純 Python では 284 件が FAIL、8 件（`V16-2`、`V16-12`、`V16-13`、`V16-46`、`V16-57`、`V16-89`、`V16-90`、`V16-206`）が PASS です。この 8 件は、C++ の経路だけの不具合です。
 
-先に直すもの:
+v0.17.1 の時点で、先に直すとしたもの:
 
 1. **よく使う操作で、模型の一部が黙って消えるもの**: `V16-12`、`V16-89`（`scan_parameter` で空孔、磁場、`eps_f` が消える）、`V16-9`（保存した模型の値を変えても、元の答えが返る）、`V16-50`（三角格子とカゴメ格子で `Jx`、`Jy` を無視する）、`V16-26`（はしごと平面の t-J 模型で DM ベクトルの向きが違う）、`V16-27`、`V16-28`（t-J 模型の有限温度計算で正孔の数を無視する）、`V16-1`（不純物鎖の磁場を無視する）。
 2. **既定の設定で値が違うもの**: `V16-80`、`V16-53`（端や空孔のあるクラスターの S(q,ω)）、`V16-81`、`V16-82`（隣のスピンを感じる核の 1/T₁）、`V16-42`、`V16-43`（磁場中のスピン 1 の鎖のギャップと基底状態）、`V16-104`、`V16-105`、`V16-106`、`V16-107`（位相剛性と BKT 温度）、`V16-139`、`V16-140`（van Hove 特異点の近くの対形成の固有値）、`V16-71`、`V16-72`、`V16-73`（CCE の T₂）、`V16-238`（パルス ODMR の π パルス）、`V16-5`（`SymmetryReducedSolver` の電子模型の 1 サイトあたりのエネルギー）、`V16-171`、`V16-172`、`V16-173`、`V16-180`（結晶成長の平衡計算の析出量と駆動力、容器の判定）、`V16-137`（NMR の 1/(T₁T)）、`V16-245`、`V16-247`（欠陥の緩和率と占有数を求める `evaluate_defect_relaxometry_and_nmr_bridge`）、`V16-83`（動力学から求めた低温の磁化率）、`V16-36`（Raman と RIXS の既定の周波数の格子）、`V16-215`（2 次元の周期系のスピン波）。
@@ -989,7 +1005,14 @@ AUDIT_SEED=1 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp38.py V16-1    
 
 ### 公開している図への影響（WP13〜35）
 
-**v0.17.1 の公開ページの状態**（今も残っている誤り。直し方は `AUDIT_HANDOFF_WP38.md` の公開ページの表）:
+**v0.18.0 の公開ページの状態**（今も残っている誤り。直し方は `AUDIT_HANDOFF_WP39.md` の「テスト、判定、文書」の表）:
+
+| 場所 | まだ誤っているもの |
+|---|---|
+| `fluctuation_sc_dmft_explorer.html` | NMR の緩和率が 6〜14 % 小さい。2 層の s± 波に「コヒーレンスピークあり」の印があり、本文では逆を書いている。版は 0.17.1（未コミットの作業木）のまま |
+| README の Kitaev の図（24 スピン）と JSON | h = 0.73 の磁束が 0.406（正しくは 0.221）のまま。JSON には、収束していない点の印が付いた（h = 0.55〜1.20 の 13 点）。README の注記は 3 点しか挙げていない。18 スピンの h = 0.70 のギャップは、21 % 大きいのに収束とされる |
+
+**v0.17.1 の公開ページの状態**（この表は当時のものです。上の表にない誤りは、v0.18.0 で直りました）:
 
 | 場所 | まだ誤っているもの | 合格条件 |
 |---|---|---|
