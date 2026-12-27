@@ -1764,6 +1764,20 @@ def downfold_two_site_exchange(
 # ============================================================================
 
 
+def _rotate_g_metadata_to_lattice_spin_frame(meta: Dict[str, Any], r_spin: np.ndarray) -> None:
+    """
+    Records the spin-frame rotation `S = R S'` of a lattice spec and rewrites its g tensors to `g R`, so that every solver
+    that forms moments as `g <S'>` or `g chi_S' g^T` returns them in the crystal (cubic) frame.
+    """
+    r = np.asarray(r_spin, dtype=np.float64).reshape(3, 3)
+    od = dict(meta["operator_dictionary"])
+    for key in ("g_tensor", "g_tensor_signed"):
+        if od.get(key) is not None:
+            od[key] = (np.asarray(od[key], dtype=np.float64).reshape(3, 3) @ r).tolist()
+    meta["operator_dictionary"] = od
+    meta["spin_frame_rotation"] = r.tolist()
+
+
 def build_lattice_spec_from_downfolding(
     projection: ProjectedMultipletResult,
     bonds: Mapping[str, BondExchangeResult],
@@ -1957,7 +1971,7 @@ def build_lattice_spec_from_downfolding(
                 r_spin[:, -1] *= -1.0
             jx_val, jy_val, jz_val = float(j_eigs[0]), float(j_eigs[1]), float(j_eigs[2])
             dm_rot = r_spin.T @ dm_vec
-            provenance_meta["spin_frame_rotation"] = r_spin.tolist()
+            _rotate_g_metadata_to_lattice_spin_frame(provenance_meta, r_spin)
         else:
             r_spin = np.eye(3, dtype=np.float64)
             jx_val, jy_val, jz_val = float(j_sym[0, 0]), float(j_sym[1, 1]), float(j_sym[2, 2])
@@ -2023,7 +2037,7 @@ def build_lattice_spec_from_downfolding(
                 if float(np.linalg.det(r_spin)) < 0.0:
                     r_spin[:, 0] *= -1.0
                 if float(np.linalg.norm(r_spin - np.eye(3))) > 1.0e-10:
-                    provenance_meta["spin_frame_rotation"] = r_spin.tolist()
+                    _rotate_g_metadata_to_lattice_spin_frame(provenance_meta, r_spin)
 
         j_s1_avg = float(np.mean([float(b.J_spin1_haldane_meV) for b in rep_bonds]))
         jbq_avg = float(np.mean([float(b.J_spin1_haldane_meV) * float(b.beta_bq) for b in rep_bonds]))
