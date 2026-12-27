@@ -7,11 +7,18 @@ washing window discovery (Persson et al., PRB 85, 235438, 2012) in pure Python +
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Dict, List, Literal, Mapping, Optional, Sequence, Tuple
 
-from .phase_stability import KB_EV_PER_K, PhaseThermodynamicEntry, compute_convex_hull_stability
+import numpy as np
+
+from .phase_stability import (
+    KB_EV_PER_K,
+    PhaseThermodynamicEntry,
+    _solve_nonnegative_lp_simplex,
+    compute_convex_hull_stability,
+)
 from .vapor_growth import EV_PER_J_MOL
 
 # Standard liquid H2O(l) Gibbs formation energy at 298.15 K: -237.14 kJ/mol (NBS / CODATA)
@@ -226,21 +233,61 @@ def evaluate_pourbaix_species_potential(
 def _missing_aqueous_elements_for(
     species_pool: Sequence[PourbaixSpeciesSpec],
     phases: Sequence[PourbaixSpeciesSpec],
+    available_ligand_elements: Sequence[str] = (),
 ) -> Tuple[str, ...]:
-    aq_els = {
-        el
-        for sp in species_pool
-        if sp.phase_type == "aqueous"
-        for el, cnt in sp.composition.items()
-        if el not in ("O", "H") and float(cnt) > 0.0
-    }
-    req_els = {
-        el
-        for sp in phases
-        for el, cnt in sp.composition.items()
-        if el not in ("O", "H") and float(cnt) > 0.0
-    }
-    return tuple(sorted(req_els - aq_els))
+    """
+    Return non-(O, H) elements of `phases` that cannot be dissolved into reachable aqueous species
+    from `species_pool` (checking stoichiometric feasibility via non-negative LP so complexed ions
+    such as `AX(aq)` with no available source of ligand `X` do not falsely satisfy coverage).
+    """
+    lig_set = {str(el) for el in available_ligand_elements if str(el) not in ("O", "H")}
+    missing: set[str] = set()
+    aq_species = [sp for sp in species_pool if sp.phase_type == "aqueous"]
+
+    for ph in phases:
+        ph_els = {el: float(cnt) for el, cnt in ph.composition.items() if el not in ("O", "H") and float(cnt) > 0.0}
+        if not ph_els:
+            continue
+        allowed_els = set(ph_els.keys()) | lig_set
+        reachable_aq = [
+            sp
+            for sp in aq_species
+            if (
+                (sp_els := {el for el, cnt in sp.composition.items() if el not in ("O", "H") and float(cnt) > 0.0})
+                and sp_els <= allowed_els
+            )
+        ]
+        covered_els = {
+            el
+            for sp in reachable_aq
+            for el, cnt in sp.composition.items()
+            if el not in ("O", "H") and float(cnt) > 0.0
+        }
+        el_missing = set(ph_els.keys()) - covered_els
+        if el_missing:
+            missing.update(el_missing)
+            continue
+
+        # Verify stoichiometric aqueous dissolution feasibility:
+        #   sum_k w_k * comp_non_OH(aq_k) - sum_{l in lig_set} s_l * e_l = comp_non_OH(ph),  w_k, s_l >= 0
+        all_els = sorted(allowed_els)
+        el_idx = {el: i for i, el in enumerate(all_els)}
+        lig_list = sorted(lig_set)
+        a_lp = np.zeros((len(all_els), len(reachable_aq) + len(lig_list)), dtype=np.float64)
+        for j, sp in enumerate(reachable_aq):
+            for el, cnt in sp.composition.items():
+                if el in el_idx and float(cnt) > 0.0:
+                    a_lp[el_idx[el], j] = float(cnt)
+        for j, l_el in enumerate(lig_list):
+            a_lp[el_idx[l_el], len(reachable_aq) + j] = -1.0
+        b_lp = np.zeros(len(all_els), dtype=np.float64)
+        for el, cnt in ph_els.items():
+            b_lp[el_idx[el]] = cnt
+        lp_res = _solve_nonnegative_lp_simplex(a_lp, b_lp, np.zeros(a_lp.shape[1], dtype=np.float64))
+        if not lp_res.get("feasible", False):
+            missing.update(ph_els.keys())
+
+    return tuple(sorted(missing))
 
 
 @dataclass(frozen=True)
@@ -258,6 +305,7 @@ class PourbaixPointReport:
     solid_decomposition_products: Tuple[str, ...] = ()
     missing_aqueous_elements: Tuple[str, ...] = ()
     has_complete_aqueous_coverage: bool = True
+    competing_hull_assemblage: Dict[str, float] = field(default_factory=dict)
 
 
 def evaluate_pourbaix_stability_point(
@@ -269,6 +317,7 @@ def evaluate_pourbaix_stability_point(
     temperature_K: float = 298.15,
     aqueous_activity_M: float = 1.0e-6,
     h2o_gibbs_eV: float = H2O_LIQUID_GIBBS_298_EV,
+    available_ligand_elements: Sequence[str] = (),
 ) -> PourbaixPointReport:
     """
     Evaluate the exact multi-element Pourbaix decomposition driving force `Delta G_pbx(pH, E_h)`
@@ -298,10 +347,53 @@ def evaluate_pourbaix_stability_point(
 
     rep = compute_convex_hull_stability(entries)
     pt = rep.point_by_name(query_phase)
-    decomp = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
-    aq_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "aqueous"))
-    sol_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "solid"))
-    missing_aq = _missing_aqueous_elements_for(species_pool, [by_name[query_phase]])
+    decomp_raw = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
+
+    if pt.is_stable:
+        competing_assemblage = dict(decomp_raw)
+        decomp: Dict[str, float] = {}
+        aq_prods: Tuple[str, ...] = ()
+        sol_prods: Tuple[str, ...] = ()
+    else:
+        # Tie-breaking LP preferring maximum solid residue among iso-energetic hull assemblages
+        # (prevents reporting 100% aqueous dissolution right on an exact solid/aqueous boundary).
+        q_ent = next(e for e in entries if e.name == query_phase)
+        all_els = sorted({el for e in entries for el in e.composition})
+        el_idx = {el: i for i, el in enumerate(all_els)}
+        a_tie = np.zeros((len(all_els), len(entries)), dtype=np.float64)
+        c_tie = np.zeros(len(entries), dtype=np.float64)
+        for j, ent in enumerate(entries):
+            for el, cnt in ent.composition.items():
+                a_tie[el_idx[el], j] = float(cnt)
+            is_sol = 1.0 if (ent.name in by_name and by_name[ent.name].phase_type == "solid") else 0.0
+            c_tie[j] = float(ent.energy_eV_per_fu) - 1.0e-10 * is_sol * float(ent.atoms_per_fu)
+        b_tie = np.zeros(len(all_els), dtype=np.float64)
+        for el, cnt in q_ent.composition.items():
+            b_tie[el_idx[el]] = float(cnt)
+        lp_tie = _solve_nonnegative_lp_simplex(a_tie, b_tie, c_tie)
+        if lp_tie.get("feasible", False):
+            w_tie = np.asarray(lp_tie["weights"], dtype=np.float64)
+            e_tie = float(sum(w_tie[j] * float(entries[j].energy_eV_per_fu) for j in range(len(entries))))
+            e_hull_fu = float(q_ent.energy_eV_per_fu) - (float(pt.energy_above_pourbaix_hull_meV_per_atom if hasattr(pt, "energy_above_pourbaix_hull_meV_per_atom") else pt.energy_above_hull_meV_per_atom) / 1000.0) * float(q_ent.atoms_per_fu)
+            if e_tie <= e_hull_fu + 1.0e-7 * max(1.0, float(q_ent.atoms_per_fu)):
+                decomp = {
+                    entries[j].name: float(w_tie[j])
+                    for j in range(len(entries))
+                    if float(w_tie[j]) > 1.0e-9
+                }
+            else:
+                decomp = dict(decomp_raw)
+        else:
+            decomp = dict(decomp_raw)
+        competing_assemblage = dict(decomp)
+        aq_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "aqueous"))
+        sol_prods = tuple(sorted(k for k in decomp if k in by_name and by_name[k].phase_type == "solid"))
+
+    missing_aq = _missing_aqueous_elements_for(
+        species_pool,
+        [by_name[query_phase]],
+        available_ligand_elements=available_ligand_elements,
+    )
     # Amphoteric elements require anionic aqueous species at high pH (pH >= 11) for complete coverage (FS-10 / V12-12)
     _amphoteric = {"Al", "Zn", "Sn", "Pb", "Ga", "Be", "Cr"}
     has_full_cov = len(missing_aq) == 0
@@ -331,6 +423,7 @@ def evaluate_pourbaix_stability_point(
         solid_decomposition_products=sol_prods,
         missing_aqueous_elements=missing_aq,
         has_complete_aqueous_coverage=has_full_cov,
+        competing_hull_assemblage=competing_assemblage,
     )
 
 
@@ -363,6 +456,8 @@ def find_selective_leaching_window(
     max_target_corrosion_meV_per_atom: float = 50.0,
     min_flux_dissolution_meV_per_atom: float = 50.0,
     include_builtin_aqueous_ions: bool = False,
+    h2o_gibbs_eV: float = H2O_LIQUID_GIBBS_298_EV,
+    available_ligand_elements: Sequence[str] = (),
 ) -> SelectiveLeachingWindowReport:
     """
     Scan `pH_values` (defaulting to aerated open-circuit water potential `E_OER(pH) - 0.35 V`)
@@ -402,7 +497,11 @@ def find_selective_leaching_window(
                 pool.append(ion)
                 by_name[nm] = ion
 
-    missing_aq = _missing_aqueous_elements_for(pool, [by_name[target_phase], by_name[flux_phase]])
+    missing_aq = _missing_aqueous_elements_for(
+        pool,
+        [by_name[target_phase], by_name[flux_phase]],
+        available_ligand_elements=available_ligand_elements,
+    )
     if missing_aq:
         raise ValueError(
             f"Missing aqueous ion species in species_pool for element(s) {list(missing_aq)}; "
@@ -424,7 +523,9 @@ def find_selective_leaching_window(
         if callable(eh_V_for_pH_fn):
             eh_f = float(eh_V_for_pH_fn(ph_f))
         else:
-            _e_her, e_oer = water_electrochemical_window_V(ph_f, temperature_K=temperature_K)
+            _e_her, e_oer = water_electrochemical_window_V(
+                ph_f, temperature_K=temperature_K, h2o_gibbs_eV=h2o_gibbs_eV
+            )
             eh_f = e_oer - 0.35
 
         r_tgt = evaluate_pourbaix_stability_point(
@@ -434,6 +535,8 @@ def find_selective_leaching_window(
             eh_f,
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
+            h2o_gibbs_eV=h2o_gibbs_eV,
+            available_ligand_elements=available_ligand_elements,
         )
         r_flx = evaluate_pourbaix_stability_point(
             pool,
@@ -442,6 +545,8 @@ def find_selective_leaching_window(
             eh_f,
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
+            h2o_gibbs_eV=h2o_gibbs_eV,
+            available_ligand_elements=available_ligand_elements,
         )
         # Flux is genuinely dissolved ONLY if its equilibrium hull products are 100% aqueous
         # (no secondary insoluble solid precipitate such as Sn -> SnO2(s))
@@ -457,6 +562,8 @@ def find_selective_leaching_window(
             eh_f,
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
+            h2o_gibbs_eV=h2o_gibbs_eV,
+            available_ligand_elements=available_ligand_elements,
         )
         net_flx_aq_e = (
             r_flx.energy_above_pourbaix_hull_meV_per_atom

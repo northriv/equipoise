@@ -333,6 +333,7 @@ class PowderXRDPattern:
     w_caglioti: float = 0.015
     pseudo_voigt_eta: float = 0.5
     crystallite_size_nm: Optional[float] = None
+    _profile_reflections: Tuple[XRDReflection, ...] = ()
 
 
 def _render_pattern_profile_on_grid(
@@ -366,7 +367,7 @@ def _render_pattern_profile_on_grid(
     w_sc = max(1.0e-3, float(width_scale))
 
     def _add_peak(tt0_deg: float, area: float, lam_use: float) -> None:
-        if tt0_deg < tt_min - 2.0 or tt0_deg > tt_max + 2.0 or area <= 0.0:
+        if tt0_deg < tt_min - 15.0 or tt0_deg > tt_max + 15.0 or area <= 0.0:
             return
         th = math.radians(0.5 * tt0_deg)
         tan_th = math.tan(th)
@@ -377,6 +378,8 @@ def _render_pattern_profile_on_grid(
             beta_sch = math.degrees(0.9 * lam_use / (l_a * max(1.0e-6, math.cos(th))))
             fwhm = math.sqrt(fwhm * fwhm + beta_sch * beta_sch)
         win = 15.0 * fwhm
+        if tt0_deg + win < tt_min or tt0_deg - win > tt_max:
+            return
         sig = fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
         gam = 0.5 * fwhm
         if is_ascending:
@@ -406,17 +409,15 @@ def _render_pattern_profile_on_grid(
         if 0.0 < sin_th < 1.0:
             th = math.asin(sin_th)
             tt_deg = math.degrees(2.0 * th)
-            if tt_min <= tt_deg <= tt_max:
-                lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
-                _add_peak(tt_deg, (f2_sum / v2) * lp * w_ka1, wavelength_angstrom)
+            lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
+            _add_peak(tt_deg, (f2_sum / v2) * lp * w_ka1, wavelength_angstrom)
         if include_ka2_doublet:
             sin_th2 = ka2_wavelength_angstrom / (2.0 * d_g)
             if 0.0 < sin_th2 < 1.0:
                 th2 = math.asin(sin_th2)
                 tt2_deg = math.degrees(2.0 * th2)
-                if tt_min <= tt2_deg <= tt_max:
-                    lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
-                    _add_peak(tt2_deg, (f2_sum / v2) * lp2 * w_ka2, ka2_wavelength_angstrom)
+                lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
+                _add_peak(tt2_deg, (f2_sum / v2) * lp2 * w_ka2, ka2_wavelength_angstrom)
     return profile
 
 
@@ -486,12 +487,14 @@ def simulate_powder_xrd(
         raise ValueError("CrystalStructure has zero or singular cell volume.")
 
     # Reciprocal lattice row matrix B = 2 pi (C^{-1})^T => G_hkl = h @ B
+    # Pad reflection enumeration by +-3 deg so tails of boundary-adjacent peaks are rendered accurately.
     b_mat = 2.0 * math.pi * np.linalg.inv(c_mat).T
+    tt_min_pad = max(0.5, tt_min - 3.0)
+    tt_max_pad = min(179.5, tt_max + 3.0)
     lam_min = min(lam, ka2_lam) if include_ka2_doublet else lam
-    g_max = (4.0 * math.pi / lam_min) * math.sin(math.radians(0.5 * tt_max))
-    g_min = (4.0 * math.pi / (max(lam, ka2_lam) if include_ka2_doublet else lam)) * math.sin(
-        math.radians(0.5 * tt_min)
-    )
+    lam_max = max(lam, ka2_lam) if include_ka2_doublet else lam
+    g_max = (4.0 * math.pi / lam_min) * math.sin(math.radians(0.5 * tt_max_pad))
+    g_min = (4.0 * math.pi / lam_max) * math.sin(math.radians(0.5 * tt_min_pad))
 
     b_inv = np.linalg.inv(b_mat)
     h_bounds = [int(math.ceil(g_max * float(np.linalg.norm(b_inv[:, k])))) + 1 for k in range(3)]
@@ -570,16 +573,40 @@ def simulate_powder_xrd(
     tt_grid = np.linspace(tt_min, tt_max, n_grid, dtype=np.float64)
 
     refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float]] = []
+    prof_refl_raw: List[Tuple[Tuple[int, int, int], int, float, float, float, float]] = []
     v2 = v_cell * v_cell
     for hkl_g, mult_g, d_g, f2_sum in groups:
         sin_th = lam / (2.0 * d_g)
+        in_win = False
+        in_pad = False
+        tt_deg = math.nan
+        i_abs = 0.0
         if 0.0 < sin_th < 1.0:
             th = math.asin(sin_th)
             tt_deg = math.degrees(2.0 * th)
+            lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
+            i_abs = (f2_sum / v2) * lp
             if tt_min <= tt_deg <= tt_max:
-                lp = (1.0 + math.cos(2.0 * th) ** 2) / (sin_th * sin_th * math.cos(th))
-                i_abs = (f2_sum / v2) * lp
-                refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
+                in_win = True
+            if tt_min_pad <= tt_deg <= tt_max_pad:
+                in_pad = True
+        if include_ka2_doublet:
+            sin_th2 = ka2_lam / (2.0 * d_g)
+            if 0.0 < sin_th2 < 1.0:
+                th2 = math.asin(sin_th2)
+                tt2_deg = math.degrees(2.0 * th2)
+                if tt_min <= tt2_deg <= tt_max:
+                    in_win = True
+                if tt_min_pad <= tt2_deg <= tt_max_pad:
+                    in_pad = True
+                if not math.isfinite(tt_deg):
+                    tt_deg = tt2_deg
+                    lp2 = (1.0 + math.cos(2.0 * th2) ** 2) / (sin_th2 * sin_th2 * math.cos(th2))
+                    i_abs = (f2_sum / v2) * lp2
+        if in_pad and math.isfinite(tt_deg):
+            prof_refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
+        if in_win and math.isfinite(tt_deg):
+            refl_raw.append((hkl_g, mult_g, d_g, tt_deg, f2_sum, i_abs))
 
     max_i = max((r[5] for r in refl_raw), default=1.0)
     reflections = tuple(
@@ -594,10 +621,23 @@ def simulate_powder_xrd(
         )
         for r in refl_raw
     )
+    max_i_prof = max((r[5] for r in prof_refl_raw), default=1.0)
+    profile_reflections = tuple(
+        XRDReflection(
+            hkl=r[0],
+            multiplicity=r[1],
+            d_spacing_angstrom=r[2],
+            two_theta_deg=r[3],
+            structure_factor_sq_sum=r[4],
+            absolute_intensity_per_vol2=r[5],
+            relative_intensity_100=100.0 * r[5] / max(1.0e-300, max_i_prof),
+        )
+        for r in prof_refl_raw
+    )
 
     profile_abs = _render_pattern_profile_on_grid(
         tt_grid,
-        reflections,
+        profile_reflections,
         v_cell,
         lam,
         lattice_scale_eta=1.0,
@@ -630,6 +670,7 @@ def simulate_powder_xrd(
         w_caglioti=w_caglioti,
         pseudo_voigt_eta=eta,
         crystallite_size_nm=crystallite_size_nm,
+        _profile_reflections=profile_reflections,
     )
 
 
@@ -676,6 +717,9 @@ class PhaseUnmixingResult:
     fitted_intensity: np.ndarray
     refined_lattice_scales: Dict[str, float] = field(default_factory=dict)
     refined_width_scale: float = 1.0
+    is_identifiable: bool = True
+    condition_number: float = 1.0
+    warnings: Tuple[str, ...] = ()
 
 
 def unmix_multiphase_xrd_weights(
@@ -742,10 +786,11 @@ def unmix_multiphase_xrd_weights(
         y_proj = y_obs
 
     def _col_for(pat: PowderXRDPattern, eta_p: float, w_scale: float = 1.0) -> np.ndarray:
-        if pat.reflections:
+        use_refls = pat._profile_reflections if pat._profile_reflections else pat.reflections
+        if use_refls:
             return _render_pattern_profile_on_grid(
                 tt,
-                pat.reflections,
+                use_refls,
                 pat.cell_volume_angstrom3,
                 pat.wavelength_angstrom,
                 lattice_scale_eta=eta_p,
@@ -1000,6 +1045,37 @@ def unmix_multiphase_xrd_weights(
     eta_canon = {names[i]: float(etas[i]) for i in range(n_ph)}
     r_wp = float(np.linalg.norm(y_obs - y_fit) / max(1.0e-300, float(np.linalg.norm(y_obs))))
 
+    # SVD identifiability / collinearity diagnostic on column-normalized final design matrix
+    unmix_warnings: List[str] = []
+    a_diag = np.column_stack(cols)
+    if fit_linear_background:
+        assert q_bg is not None
+        a_diag = a_diag - q_bg @ (q_bg.T @ a_diag)
+    col_norms = np.linalg.norm(a_diag, axis=0)
+    if np.any(col_norms <= 1.0e-15):
+        cond_num = math.inf
+        is_ident = False
+        zero_nms = [names[i] for i in range(n_ph) if col_norms[i] <= 1.0e-15]
+        unmix_warnings.append(
+            f"Reference pattern(s) {zero_nms} have zero signal on the observed 2-theta grid; "
+            "phase fractions are not uniquely identifiable."
+        )
+    elif n_ph >= 2:
+        a_norm = a_diag / col_norms[None, :]
+        svals = np.linalg.svd(a_norm, compute_uv=False)
+        s_max = float(svals[0]) if svals.size else 1.0
+        s_min = float(svals[-1]) if svals.size else 0.0
+        cond_num = float(s_max / s_min) if s_min > 1.0e-300 else math.inf
+        is_ident = bool(math.isfinite(cond_num) and cond_num <= 1.0e4)
+        if not is_ident:
+            unmix_warnings.append(
+                f"Ill-conditioned or collinear reference PXRD patterns (condition_number={cond_num:.3e}); "
+                "individual phase fractions are not uniquely identifiable."
+            )
+    else:
+        cond_num = 1.0
+        is_ident = True
+
     return PhaseUnmixingResult(
         phase_names=orig_names,
         volume_fractions={nm: vol_canon[nm] for nm in orig_names},
@@ -1009,6 +1085,9 @@ def unmix_multiphase_xrd_weights(
         fitted_intensity=y_fit,
         refined_lattice_scales={nm: eta_canon[nm] for nm in orig_names},
         refined_width_scale=float(width_scale),
+        is_identifiable=is_ident,
+        condition_number=cond_num,
+        warnings=tuple(unmix_warnings),
     )
 
 

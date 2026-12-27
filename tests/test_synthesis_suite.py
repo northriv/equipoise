@@ -23,6 +23,7 @@ from equipoise import (
     BUILTIN_CONTAINERS,
     BUILTIN_SOLID_GETTERS,
     BrouwerDefectSpec,
+    ContainerMaterialSpec,
     CrystalSite,
     CrystalStructure,
     EV_PER_J_MOL,
@@ -526,6 +527,129 @@ class TestPourbaixAndTTTKinetics(unittest.TestCase):
                 atomic_volume_angstrom3=15.0,
                 diffusion_activation_eV=1.0,
             )
+
+    def test_synthesis_audit_regressions(self) -> None:
+        """Regressions for C1/C3/C4, S2/S3, L1/L2/L3, A2, T1/T2/T3, and X1/X3."""
+        # C1: unformable cross-element product (extra absent element C) must leave status='unknown'
+        wall = ContainerMaterialSpec("wall", {"A": 1.0}, 2000.0, 1800.0, 1800.0)
+        samp = SynthesisPhaseSpec("s", {"B": 1.0}, 0.0)
+        abc = SynthesisPhaseSpec("ABC", {"A": 1.0, "B": 1.0, "C": 1.0}, -1.0)
+        ab = SynthesisPhaseSpec("AB", {"A": 1.0, "B": 1.0}, 0.1)
+        r_unk = audit_container_compatibility(wall, "s", [samp, abc], 800.0)
+        r_ok = audit_container_compatibility(wall, "s", [samp, ab], 800.0)
+        self.assertEqual(r_unk.status, "unknown")
+        self.assertEqual(r_ok.status, "safe")
+
+        # C3: ContainerMaterialSpec rejects NaN limits and service limits above melting_point_K
+        with self.assertRaises(ValueError):
+            ContainerMaterialSpec("bad_nan", {"A": 1.0}, 2000.0, float("nan"), 1800.0)
+        with self.assertRaises(ValueError):
+            ContainerMaterialSpec("bad_tm", {"A": 1.0}, 700.0, 1800.0, 1800.0)
+
+        # C4: external pressure > internal pressure reports is_safe=None (buckling not evaluated)
+        amp_ext = audit_sealed_ampoule_pressure_safety(
+            inner_diameter_mm=10.0, outer_diameter_mm=11.0, temperature_K=300.0,
+            internal_pressure_bar=0.01, external_pressure_bar=1.0,
+        )
+        self.assertIsNone(amp_ext.is_safe)
+        self.assertFalse(amp_ext.buckling_evaluated)
+        self.assertTrue(len(amp_ext.warnings) > 0)
+
+        # S2: underdetermined precursor set with inert bystander finds non-negative balance & active pair
+        ph_s2 = [
+            SynthesisPhaseSpec("A", {"A": 1.0}, 0.0),
+            SynthesisPhaseSpec("B", {"B": 1.0}, 0.0),
+            SynthesisPhaseSpec("C", {"A": 1.0, "B": 1.0, "Z": 1.0}, 0.0),
+            SynthesisPhaseSpec("AB", {"A": 1.0, "B": 1.0}, -1.0),
+        ]
+        (a_s2,) = rank_precursor_reaction_pathways(ph_s2, "AB", [("A", "B", "C")], 800.0)
+        self.assertEqual(a_s2.most_reactive_pair, ("A", "B"))
+        self.assertTrue(within(abs(a_s2.stoichiometric_coefficients["C"]), 1.0e-12))
+
+        # S3: small-kt Jander & GB inversion without catastrophic cancellation
+        kt_tiny = 1.0e-18
+        h_exact = math.sqrt(kt_tiny)
+        a_exact_j = h_exact * (3.0 - 3.0 * h_exact + h_exact * h_exact)
+        a_j = invert_spherical_diffusion_alpha(kt_tiny, model="jander")
+        self.assertTrue(within(abs(a_j / a_exact_j - 1.0), 1.0e-10))
+        a_gb = invert_spherical_diffusion_alpha(kt_tiny, model="ginstling_brounshtein")
+        self.assertTrue(within(abs(spherical_diffusion_g_of_alpha(a_gb, model="ginstling_brounshtein") / kt_tiny - 1.0), 1.0e-8))
+
+        # L1: unreachable complexed aqueous ion AX(aq) without source of X still raises ValueError
+        pbx_pool = [
+            PourbaixSpeciesSpec("T", "solid", {"A": 1.0}, -1.0),
+            PourbaixSpeciesSpec("F", "solid", {"B": 1.0}, 0.0),
+            PourbaixSpeciesSpec("Baq", "aqueous", {"B": 1.0}, -1.0),
+            PourbaixSpeciesSpec("AXaq", "aqueous", {"A": 1.0, "X": 1.0}, 1.0),
+        ]
+        with self.assertRaises(ValueError):
+            find_selective_leaching_window(pbx_pool, "T", "F", [7.0], aqueous_activity_M=1.0)
+
+        # L2/L3: stable phase has empty decomposition_products & tie-breaking prefers solid residue
+        tie_pool = [
+            PourbaixSpeciesSpec("AB", "solid", {"A": 1.0, "B": 1.0}, -2.0),
+            PourbaixSpeciesSpec("Aaq", "aqueous", {"A": 1.0}, -1.0),
+            PourbaixSpeciesSpec("Baq", "aqueous", {"B": 1.0}, -1.0),
+            PourbaixSpeciesSpec("Bs", "solid", {"B": 1.0}, -1.0),
+        ]
+        r_stable = evaluate_pourbaix_stability_point(tie_pool, "AB", 7.0, 0.2, aqueous_activity_M=1.0)
+        self.assertTrue(r_stable.is_thermodynamically_stable)
+        self.assertEqual(r_stable.decomposition_products, {})
+        self.assertEqual(r_stable.dissolved_aqueous_products, ())
+
+        # A2: non-isothermal TR-BDF2 achieves 2nd-order temporal convergence
+        errs = []
+        for n_sub in (48, 96, 192):
+            res_a2 = simulate_fickian_annealing_profile(
+                half_dimension_um=100.0, d0_cm2_per_s=1.0e-5, activation_energy_eV=0.5,
+                times_s=[0.0, 100.0], temperatures_K=[700.0, 1100.0],
+                equilibrium_surface_concentrations=[1.0, 1.0], initial_concentration=0.0,
+                geometry="slab", n_radial_cells=60, n_time_substeps_per_segment=n_sub,
+            )
+            errs.append(res_a2.volume_average_concentration)
+        ref_a2 = simulate_fickian_annealing_profile(
+            half_dimension_um=100.0, d0_cm2_per_s=1.0e-5, activation_energy_eV=0.5,
+            times_s=[0.0, 100.0], temperatures_K=[700.0, 1100.0],
+            equilibrium_surface_concentrations=[1.0, 1.0], initial_concentration=0.0,
+            geometry="slab", n_radial_cells=60, n_time_substeps_per_segment=768,
+        ).volume_average_concentration
+        order_a2 = math.log2(abs(errs[0] - ref_a2) / abs(errs[1] - ref_a2))
+        self.assertGreater(order_a2, 1.8)
+
+        # T1/T2/T3: extreme nucleation barrier without exp(-700) floor, tiny onset_fraction, unsorted temperatures
+        kw_t = dict(
+            equilibrium_temperature_K=1200.0, transformation_enthalpy_eV_per_atom=0.15,
+            interfacial_energy_eV_per_angstrom2=0.025, atomic_volume_angstrom3=15.0,
+            diffusion_activation_eV=1.2,
+        )
+        pt_hi_b = evaluate_cnt_jmak_point(temperature_K=1050.0, **kw_t)
+        self.assertGreater(pt_hi_b.nucleation_barrier_over_kBT, 700.0)
+        self.assertGreater(math.log10(pt_hi_b.time_to_50pct_s), 50.0)
+        t_sorted = compute_ttt_diagram(temperatures_K=[400.0, 500.0, 600.0, 800.0, 1000.0], **kw_t)
+        t_unsort = compute_ttt_diagram(temperatures_K=[600.0, 400.0, 500.0, 800.0, 1000.0], **kw_t)
+        self.assertTrue(within(abs(t_sorted.nose_temperature_K - t_unsort.nose_temperature_K), 1.0e-3))
+
+        # X1 & X3: boundary-adjacent peak tails preserved across nested windows & collinear unmixing flagged
+        s_x = CrystalStructure(
+            np.diag([4.0, 4.0, 4.0]),
+            [CrystalSite(0, "Al0", "Al", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))],
+            formula="Al",
+        )
+        p_wide = simulate_powder_xrd(s_x, two_theta_min_deg=15.0, two_theta_max_deg=45.0, step_deg=0.05)
+        p_narrow = simulate_powder_xrd(s_x, two_theta_min_deg=22.4, two_theta_max_deg=45.0, step_deg=0.05)
+        idx_w = int(np.argmin(np.abs(p_wide.two_theta_grid_deg - p_narrow.two_theta_grid_deg[0])))
+        self.assertTrue(
+            within(
+                abs(p_narrow.absolute_profile_intensity[0] - p_wide.absolute_profile_intensity[idx_w]),
+                1.0e-5 * max(1.0, float(p_wide.absolute_profile_intensity[idx_w])),
+            )
+        )
+        unmix_dup = unmix_multiphase_xrd_weights(
+            p_wide.two_theta_grid_deg, p_wide.absolute_profile_intensity, [p_wide, p_wide],
+            phase_names=["P", "Q"], refine_lattice_strain=False, refine_peak_width=False,
+        )
+        self.assertFalse(unmix_dup.is_identifiable)
+        self.assertTrue(len(unmix_dup.warnings) > 0)
 
 
 if __name__ == "__main__":

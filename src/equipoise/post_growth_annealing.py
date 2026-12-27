@@ -563,8 +563,8 @@ def simulate_fickian_annealing_profile(
             rhs1[-1] += h_half * b1 * (c_eq_0 + c_eq_g)
             c_gam = _solve_tridiagonal(-h_half * l1, 1.0 - h_half * d1, -h_half * u1, rhs1)
 
-            # Stage 2: L-stable BDF2 step from (f0, fg) -> f1
-            tk_2 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * (0.5 * (fg + f1))
+            # Stage 2: L-stable BDF2 step from (f0, fg) -> f1 (operator evaluated at endpoint f1)
+            tk_2 = temps[seg - 1] + (temps[seg] - temps[seg - 1]) * f1
             l2, d2, u2, b2, _, _ = _build_fv_operator(tk_2)
             h_bdf = b2_bdf * dt
             rhs2 = a1_bdf * c_gam - a0_bdf * c_vec

@@ -13,9 +13,12 @@ from dataclasses import dataclass
 import math
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
+import numpy as np
+
 from .phase_stability import (
     KB_EV_PER_K,
     PhaseThermodynamicEntry,
+    _solve_nonnegative_lp_simplex,
     compute_convex_hull_stability,
     compute_grand_potential_hull_stability,
     ideal_diatomic_gas_delta_mu_eV,
@@ -57,6 +60,26 @@ class ContainerMaterialSpec:
     entropy_298_eV_per_fu_K: float = 0.0
     tensile_strength_MPa: Optional[float] = None
     oxidizes_in_air: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name or not str(self.name).strip():
+            raise ValueError("ContainerMaterialSpec.name must be non-empty.")
+        if not self.composition or any(
+            (not math.isfinite(float(v))) or float(v) <= 0.0 for v in self.composition.values()
+        ):
+            raise ValueError(f"ContainerMaterialSpec {self.name!r} requires positive finite composition counts.")
+        tm = _check_positive_finite(self.melting_point_K, f"melting_point_K ({self.name})")
+        t_air = _check_positive_finite(self.max_service_temp_air_K, f"max_service_temp_air_K ({self.name})")
+        t_inert = _check_positive_finite(self.max_service_temp_inert_K, f"max_service_temp_inert_K ({self.name})")
+        if t_air > tm + 1.0e-9 or t_inert > tm + 1.0e-9:
+            raise ValueError(
+                f"ContainerMaterialSpec {self.name!r} service limits (air={t_air} K, inert={t_inert} K) "
+                f"cannot exceed melting_point_K ({tm} K)."
+            )
+        _check_finite(self.formation_enthalpy_298_eV_per_fu, f"formation_enthalpy_298_eV_per_fu ({self.name})")
+        _check_finite(self.entropy_298_eV_per_fu_K, f"entropy_298_eV_per_fu_K ({self.name})")
+        if self.tensile_strength_MPa is not None:
+            _check_positive_finite(self.tensile_strength_MPa, f"tensile_strength_MPa ({self.name})")
 
     def to_synthesis_phase(self) -> SynthesisPhaseSpec:
         return SynthesisPhaseSpec(
@@ -166,7 +189,10 @@ def audit_container_compatibility(
         cont = container
 
     is_oxidizing = po2 > 1.0e-5
-    t_limit = cont.max_service_temp_air_K if is_oxidizing else cont.max_service_temp_inert_K
+    t_limit = min(
+        float(cont.melting_point_K),
+        float(cont.max_service_temp_air_K if is_oxidizing else cont.max_service_temp_inert_K),
+    )
     margin_k = float(t_limit - t_k)
 
     warnings: List[str] = []
@@ -324,21 +350,54 @@ def audit_container_compatibility(
     present_els_in_hull = {el for e in hull_entries for el, v in e.composition.items() if float(v) > 0.0}
     eff_open_mu = {el: mu for el, mu in eff_open_mu.items() if el in present_els_in_hull}
 
-    # Check whether phase_pool actually provides candidate cross-element reaction products
-    if cont_non_o and samp_non_o and not (cont_non_o == samp_non_o):
-        distinct_samp = samp_non_o - cont_non_o
-        distinct_cont = cont_non_o - samp_non_o
+    # Check whether phase_pool actually provides formable cross-element reaction products
+    # on conserved (non-open) elements via exact non-negative LP stoichiometric balance.
+    open_els_set = set(eff_open_mu.keys())
+    cont_cons = {el for el, cnt in cont_entry.composition.items() if el not in open_els_set and float(cnt) > 0.0}
+    samp_cons = {el for el, cnt in sample_entry.composition.items() if el not in open_els_set and float(cnt) > 0.0}
+    if cont_cons and samp_cons and not (cont_cons == samp_cons):
+        sym_diff = cont_cons ^ samp_cons
+        all_cons_els = sorted(
+            {el for e in hull_entries for el, cnt in e.composition.items() if el not in open_els_set and float(cnt) > 0.0}
+        )
+        el_idx_c = {el: i for i, el in enumerate(all_cons_els)}
+        n_el_c = len(all_cons_els)
+        v_cont = np.zeros(n_el_c, dtype=np.float64)
+        v_samp = np.zeros(n_el_c, dtype=np.float64)
+        for el, cnt in cont_entry.composition.items():
+            if el in el_idx_c and float(cnt) > 0.0:
+                v_cont[el_idx_c[el]] = float(cnt)
+        for el, cnt in sample_entry.composition.items():
+            if el in el_idx_c and float(cnt) > 0.0:
+                v_samp[el_idx_c[el]] = float(cnt)
+
         has_cross_data = False
-        for ent in entries:
+        for ent in hull_entries:
             if ent.name in (cont.name, sample_phase):
                 continue
-            els = {el for el, cnt in ent.composition.items() if el != "O" and float(cnt) > 0.0}
-            if (els & cont_non_o) and (els & (distinct_samp if distinct_samp else samp_non_o)):
-                has_cross_data = True
-                break
-            if distinct_cont and (els & distinct_cont) and (els & samp_non_o):
-                has_cross_data = True
-                break
+            els_p = {el for el, cnt in ent.composition.items() if el not in open_els_set and float(cnt) > 0.0}
+            if not ((els_p & cont_cons) and (els_p & samp_cons) and (els_p & sym_diff)):
+                continue
+            # Test whether `ent` can form with positive coefficient (w_P = 1) from a*cont + b*sample:
+            #   a * comp(cont) + b * comp(sample) - sum_{j != cont, sample, ent} w_j * comp(j) = comp(ent)
+            others = [e for e in hull_entries if e.name not in (cont.name, sample_phase, ent.name)]
+            a_lp = np.zeros((n_el_c, 2 + len(others)), dtype=np.float64)
+            a_lp[:, 0] = v_cont
+            a_lp[:, 1] = v_samp
+            for j, oe in enumerate(others):
+                for el, cnt in oe.composition.items():
+                    if el in el_idx_c and float(cnt) > 0.0:
+                        a_lp[el_idx_c[el], 2 + j] = -float(cnt)
+            b_lp = np.zeros(n_el_c, dtype=np.float64)
+            for el, cnt in ent.composition.items():
+                if el in el_idx_c and float(cnt) > 0.0:
+                    b_lp[el_idx_c[el]] = float(cnt)
+            lp_res = _solve_nonnegative_lp_simplex(a_lp, b_lp, np.zeros(a_lp.shape[1], dtype=np.float64))
+            if lp_res.get("feasible", False):
+                w_sol = lp_res["weights"]
+                if float(w_sol[0]) > 1.0e-12 and float(w_sol[1]) > 1.0e-12:
+                    has_cross_data = True
+                    break
     else:
         has_cross_data = True
 
@@ -547,7 +606,10 @@ class AmpoulePressureSafetyReport:
     allowable_tensile_strength_MPa: float
     safety_factor: float
     is_below_softening_point: bool
-    is_safe: bool
+    is_safe: Optional[bool]
+    passes_burst_check: bool = True
+    buckling_evaluated: bool = False
+    warnings: Tuple[str, ...] = ()
 
 
 def evaluate_lame_cylinder_stresses_MPa(
@@ -636,7 +698,16 @@ def audit_sealed_ampoule_pressure_safety(
 
     sf = math.inf if max_tensile <= 1.0e-12 else float(allow_sig / max_tensile)
     below_soft = bool(t_k < t_soft)
-    is_safe = bool(below_soft and sf >= sf_min)
+    passes_burst = bool(below_soft and sf >= sf_min)
+    amp_warnings: List[str] = []
+    if p_ext > p_in:
+        is_safe: Optional[bool] = None
+        amp_warnings.append(
+            f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar); "
+            "external-pressure buckling/collapse is not evaluated, so overall safety is unknown (is_safe=None)."
+        )
+    else:
+        is_safe = passes_burst
 
     return AmpoulePressureSafetyReport(
         inner_radius_mm=float(ri),
@@ -654,6 +725,9 @@ def audit_sealed_ampoule_pressure_safety(
         safety_factor=sf,
         is_below_softening_point=below_soft,
         is_safe=is_safe,
+        passes_burst_check=passes_burst,
+        buckling_evaluated=False,
+        warnings=tuple(amp_warnings),
     )
 
 

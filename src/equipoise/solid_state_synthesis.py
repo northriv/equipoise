@@ -8,7 +8,7 @@ Ginstling-Brounshtein, and Carter models) in pure Python + NumPy.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -18,6 +18,7 @@ from .melt_growth import SolidPhaseSpec
 from .phase_stability import (
     KB_EV_PER_K,
     PhaseThermodynamicEntry,
+    _solve_nonnegative_lp_simplex,
     compute_convex_hull_stability,
     compute_grand_potential_hull_stability,
 )
@@ -269,6 +270,7 @@ class PrecursorPathwayAssessment:
     target_energy_above_hull_meV_per_atom: float = 0.0
     is_thermodynamically_uphill: bool = False
     warnings: Tuple[str, ...] = ()
+    stoichiometric_coefficients: Dict[str, float] = field(default_factory=dict)
 
 
 def rank_precursor_reaction_pathways(
@@ -328,7 +330,9 @@ def rank_precursor_reaction_pathways(
         precs = tuple(str(p) for p in prec_seq)
         if len(precs) < 1 or any(p not in by_name for p in precs):
             raise ValueError(f"Invalid precursor set {precs!r}; all precursors must exist in phases.")
-        # Solve stoichiometric balance of precursors -> 1 f.u. target on conserved elements
+        # Solve exact non-negative stoichiometric balance of precursors -> 1 f.u. target via LP
+        # (convex-averaging extreme-vertex balances so redundant sets are permutation-invariant
+        # and inert bystander precursors receive exact zero weight).
         prec_els = sorted({el for p in precs for el in _closed_composition(by_name[p].composition, open_els)} | set(cl_els))
         a_mat = np.zeros((len(prec_els), len(precs)), dtype=np.float64)
         b_vec = np.zeros(len(prec_els), dtype=np.float64)
@@ -336,37 +340,51 @@ def rank_precursor_reaction_pathways(
             b_vec[i] = float(tgt_cl.get(el, 0.0))
             for j, p in enumerate(precs):
                 a_mat[i, j] = float(_closed_composition(by_name[p].composition, open_els).get(el, 0.0))
-        coeffs, _, _, _ = np.linalg.lstsq(a_mat, b_vec, rcond=1.0e-12)
-        res = float(np.max(np.abs(a_mat @ coeffs - b_vec)))
-        if res > 1.0e-7 or np.any(coeffs < -1.0e-8):
+        lp_feas = _solve_nonnegative_lp_simplex(a_mat, b_vec, np.zeros(len(precs), dtype=np.float64))
+        if not lp_feas.get("feasible", False):
             raise ValueError(f"Precursor set {precs!r} cannot balance target {target_phase!r} non-negatively.")
+        vertex_sols: List[np.ndarray] = []
+        for j in range(len(precs)):
+            c_dir = np.zeros(len(precs), dtype=np.float64)
+            c_dir[j] = -1.0
+            lp_j = _solve_nonnegative_lp_simplex(a_mat, b_vec, c_dir)
+            if lp_j.get("feasible", False):
+                vertex_sols.append(np.asarray(lp_j["weights"], dtype=np.float64))
+        coeffs = (
+            np.mean(vertex_sols, axis=0)
+            if vertex_sols
+            else np.asarray(lp_feas["weights"], dtype=np.float64)
+        )
+        coeffs = np.where(np.abs(coeffs) <= 1.0e-11, 0.0, coeffs)
+        stoich_map = {precs[j]: float(coeffs[j]) for j in range(len(precs))}
         g_prec_at = sum(float(coeffs[j]) * _grand_energy_eV_per_fu(by_name[precs[j]], open_mu) for j in range(len(precs))) / n_tgt
         dg_total_mev = 1000.0 * (g_tgt_at - g_prec_at)
 
-        # Pairwise interfacial reactions among all precursor pairs
+        # Pairwise interfacial reactions among active (positively weighted) precursors only
+        active_precs = tuple(precs[j] for j in range(len(precs)) if float(coeffs[j]) > 1.0e-9)
         best_pair: Optional[Tuple[str, str]] = None
         best_iface: Optional[InterfacialReactionResult] = None
-        for i in range(len(precs)):
-            for j in range(i + 1, len(precs)):
+        for i in range(len(active_precs)):
+            for j in range(i + 1, len(active_precs)):
                 ir = evaluate_interfacial_pair_reaction(
                     entries,
-                    precs[i],
-                    precs[j],
+                    active_precs[i],
+                    active_precs[j],
                     temperature_K,
                     open_chemical_potentials_eV=open_mu if open_mu else None,
                 )
                 if best_iface is None or ir.max_driving_force_meV_per_atom < best_iface.max_driving_force_meV_per_atom:
                     best_iface = ir
-                    best_pair = (precs[i], precs[j])
+                    best_pair = (active_precs[i], active_precs[j])
 
         if best_iface is not None:
             first_prods = best_iface.dominant_products
             first_dg = best_iface.max_driving_force_meV_per_atom
             forms_tgt = target_phase in first_prods
         else:
-            first_prods = precs
+            first_prods = active_precs if active_precs else precs
             first_dg = dg_total_mev
-            forms_tgt = target_phase in precs
+            forms_tgt = target_phase in first_prods
 
         is_uphill = bool(dg_total_mev >= -1.0e-6 or not target_on_hull)
         final_dg = dg_total_mev if (forms_tgt and target_on_hull) else inv_depth_mev
@@ -406,6 +424,7 @@ def rank_precursor_reaction_pathways(
                 target_energy_above_hull_meV_per_atom=e_above_mev,
                 is_thermodynamically_uphill=is_uphill,
                 warnings=tuple(pw_warnings),
+                stoichiometric_coefficients=stoich_map,
             )
         )
 
@@ -444,21 +463,57 @@ def spherical_diffusion_g_of_alpha(
         raise ValueError(f"alpha must lie in [0, 1], got {a}.")
     m = str(model).strip().lower()
     if m == "jander":
-        return float((1.0 - (1.0 - a) ** (1.0 / 3.0)) ** 2)
+        if a == 0.0:
+            return 0.0
+        if a == 1.0:
+            return 1.0
+        u = -math.expm1(math.log1p(-a) / 3.0)
+        return float(u * u)
     if m == "ginstling_brounshtein":
+        if a <= 1.0e-3:
+            # Exact cancellation-free Taylor series for 1 - (2/3)a - (1 - a)^(2/3)
+            return float(
+                (a * a)
+                * (
+                    (1.0 / 9.0)
+                    + a
+                    * (
+                        (4.0 / 81.0)
+                        + a
+                        * (
+                            (7.0 / 243.0)
+                            + a * ((14.0 / 729.0) + a * ((91.0 / 6561.0) + a * (208.0 / 19683.0)))
+                        )
+                    )
+                )
+            )
         return float(1.0 - (2.0 / 3.0) * a - (1.0 - a) ** (2.0 / 3.0))
     if m == "carter":
         z = _check_positive_finite(volume_ratio_z, "volume_ratio_z")
         eps = z - 1.0
-        if abs(eps) < 1.0e-6:
-            # Smooth Taylor expansion around z = 1:
-            # ([1 + eps a]^(2/3) - 1 - (2/3) eps a) / (-eps) + g_GB(a)
-            # = g_GB(a) + (1/9) eps a^2 - (4/81) eps^2 a^3 + (7/243) eps^3 a^4
-            g_gb = 1.0 - (2.0 / 3.0) * a - (1.0 - a) ** (2.0 / 3.0)
-            return float(
-                g_gb + (1.0 / 9.0) * eps * (a ** 2) - (4.0 / 81.0) * (eps ** 2) * (a ** 3) + (7.0 / 243.0) * (eps ** 3) * (a ** 4)
+        g_gb = spherical_diffusion_g_of_alpha(a, model="ginstling_brounshtein")
+        ea = eps * a
+        if abs(ea) <= 1.0e-3:
+            # Exact cancellation-free decomposition:
+            # g_Carter(a; z) = g_GB(a) - ([1 + eps*a]^(2/3) - 1 - (2/3)*eps*a) / eps
+            corr = (
+                eps
+                * (a * a)
+                * (
+                    (1.0 / 9.0)
+                    - ea
+                    * (
+                        (4.0 / 81.0)
+                        - ea
+                        * (
+                            (7.0 / 243.0)
+                            - ea * ((14.0 / 729.0) - ea * ((91.0 / 6561.0) - ea * (208.0 / 19683.0)))
+                        )
+                    )
+                )
             )
-        num = ((1.0 + eps * a) ** (2.0 / 3.0)) + eps * ((1.0 - a) ** (2.0 / 3.0)) - z
+            return float(g_gb + corr)
+        num = ((1.0 + ea) ** (2.0 / 3.0)) + eps * ((1.0 - a) ** (2.0 / 3.0)) - z
         return float(num / (-eps))
     raise ValueError(f"Unknown spherical diffusion model {model!r}; use 'jander', 'ginstling_brounshtein', or 'carter'.")
 
@@ -476,15 +531,24 @@ def invert_spherical_diffusion_alpha(
         raise ValueError(f"kt_dimensionless must be non-negative, got {kt}.")
     if kt == 0.0:
         return 0.0
-    g_max = spherical_diffusion_g_of_alpha(1.0, model=model, volume_ratio_z=volume_ratio_z)
+    m = str(model).strip().lower()
+    g_max = spherical_diffusion_g_of_alpha(1.0, model=m, volume_ratio_z=volume_ratio_z)
     if kt >= g_max:
         return 1.0
+    if m == "jander":
+        # Exact closed-form cancellation-free inverse: 1 - (1 - sqrt(kt))^3 = h*(3 - 3*h + h^2)
+        h = math.sqrt(kt)
+        return float(min(1.0, h * (3.0 - 3.0 * h + h * h)))
 
-    lo, hi = 0.0, 1.0
-    for _ in range(80):
+    z_eff = float(volume_ratio_z) if m == "carter" else 1.0
+    lo = 0.0
+    hi = min(1.0, max(1.0e-15, 6.0 * math.sqrt(kt / max(1.0e-12, z_eff))))
+    while hi < 1.0 and spherical_diffusion_g_of_alpha(hi, model=m, volume_ratio_z=volume_ratio_z) < kt:
+        hi = min(1.0, hi * 2.0)
+    for _ in range(120):
         mid = 0.5 * (lo + hi)
-        gm = spherical_diffusion_g_of_alpha(mid, model=model, volume_ratio_z=volume_ratio_z)
-        if abs(gm - kt) <= float(tol) * max(1.0, g_max) or (hi - lo) <= float(tol):
+        gm = spherical_diffusion_g_of_alpha(mid, model=m, volume_ratio_z=volume_ratio_z)
+        if abs(gm - kt) <= float(tol) * max(kt, 1.0e-300) or (hi - lo) <= float(tol) * max(mid, 1.0e-300):
             return float(mid)
         if gm < kt:
             lo = mid

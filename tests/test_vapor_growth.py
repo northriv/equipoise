@@ -765,6 +765,26 @@ class TestBCFEpitaxyAndGuards(unittest.TestCase):
                 precursor_to_solid_stoich_ratio=1.0,
             )
 
+    def test_inverse_vapor_feed_rejects_duplicate_vapor_species_v3(self) -> None:
+        """V3: solve_inverse_vapor_feed_for_target_crystal must reject duplicate vapor_species_map targets."""
+        gas = IdealGasMixtureModel(
+            [
+                GasSpeciesSpec("A_g", {"A": 1.0}),
+                GasSpeciesSpec("B_g", {"B": 1.0}),
+            ]
+        )
+        sub_dup = VaporSublatticePartitionSpec(
+            name="AB_dup",
+            site_multiplicity=1.0,
+            species=("A", "B"),
+            vapor_species_map={"A": "A_g", "B": "A_g"},
+            site_energies_eV={"A": 0.0, "B": 0.0},
+        )
+        with self.assertRaises(ValueError):
+            solve_inverse_vapor_feed_for_target_crystal(
+                gas, sub_dup, {"A": 0.5, "B": 0.5}, 1000.0, total_precursor_pressure_bar=1.0
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

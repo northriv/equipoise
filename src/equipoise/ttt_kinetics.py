@@ -60,6 +60,7 @@ class TTTPoint:
     time_to_1pct_s: float
     time_to_50pct_s: float
     time_to_99pct_s: float
+    log_jmak_rate_k: float = -math.inf
 
 
 def evaluate_cnt_jmak_point(
@@ -123,28 +124,33 @@ def evaluate_cnt_jmak_point(
     a0_m = a0_A * 1.0e-10
     n_sites_m3 = 1.0 / (omega_a3 * 1.0e-30)
 
-    jump_exp = math.exp(-min(700.0, e_diff / kbt))
-    beta_star = 4.0 * math.pi * ((r_star / a0_A) ** 2) * nu0 * jump_exp
-    nuc_exp = math.exp(-min(700.0, dg_star / kbt))
-    i_nuc = n_sites_m3 * z_zeld * beta_star * nuc_exp
+    log_jump = -e_diff / kbt
+    log_beta = math.log(4.0 * math.pi * ((r_star / a0_A) ** 2) * nu0) + log_jump
+    log_i_nuc = math.log(n_sites_m3 * z_zeld) + log_beta - dg_star / kbt
+    i_nuc = math.exp(log_i_nuc) if log_i_nuc > -745.0 else 0.0
 
-    wf_drive = 1.0 - math.exp(-min(700.0, dg_at / kbt))
-    u_grow = a0_m * nu0 * jump_exp * wf_drive
+    wf_drive = -math.expm1(-dg_at / kbt)
+    log_u_grow = math.log(a0_m * nu0) + log_jump + math.log(wf_drive) if wf_drive > 0.0 else -math.inf
+    u_grow = math.exp(log_u_grow) if log_u_grow > -745.0 else 0.0
 
     if preexisting_nuclei_per_m3 is not None:
         n0 = _check_positive_finite(preexisting_nuclei_per_m3, "preexisting_nuclei_per_m3")
         n_av = 3.0
-        k_pow = (4.0 * math.pi / 3.0) * n0 * (u_grow ** 3)
-        k_jmak = k_pow ** (1.0 / 3.0) if k_pow > 0.0 else 0.0
+        log_k_jmak = (math.log((4.0 * math.pi / 3.0) * n0) + 3.0 * log_u_grow) / 3.0 if math.isfinite(log_u_grow) else -math.inf
     else:
         n_av = 4.0
-        k_pow = (math.pi / 3.0) * i_nuc * (u_grow ** 3)
-        k_jmak = k_pow ** 0.25 if k_pow > 0.0 else 0.0
+        log_k_jmak = (
+            (math.log(math.pi / 3.0) + log_i_nuc + 3.0 * log_u_grow) / 4.0
+            if (math.isfinite(log_i_nuc) and math.isfinite(log_u_grow))
+            else -math.inf
+        )
+    k_jmak = math.exp(log_k_jmak) if log_k_jmak > -745.0 else 0.0
 
     def _tau(x_frac: float) -> float:
-        if k_jmak <= 1.0e-300:
+        if not math.isfinite(log_k_jmak):
             return math.inf
-        return float(((-math.log(1.0 - x_frac)) ** (1.0 / n_av)) / k_jmak)
+        log_tau = (math.log(-math.log1p(-x_frac)) / n_av) - log_k_jmak
+        return float(math.exp(log_tau)) if log_tau < 709.0 else math.inf
 
     return TTTPoint(
         temperature_K=t_k,
@@ -160,6 +166,7 @@ def evaluate_cnt_jmak_point(
         time_to_1pct_s=_tau(0.01),
         time_to_50pct_s=_tau(0.50),
         time_to_99pct_s=_tau(0.99),
+        log_jmak_rate_k=float(log_k_jmak),
     )
 
 
@@ -174,9 +181,12 @@ class TTTDiagramResult:
 
 
 def _tau_for_fraction(pt: TTTPoint, x_frac: float) -> float:
+    if math.isfinite(pt.log_jmak_rate_k):
+        log_tau = (math.log(-math.log1p(-x_frac)) / pt.avrami_exponent) - pt.log_jmak_rate_k
+        return float(math.exp(log_tau)) if log_tau < 709.0 else math.inf
     if pt.jmak_rate_k_per_s <= 1.0e-300:
         return math.inf
-    return float(((-math.log(1.0 - x_frac)) ** (1.0 / pt.avrami_exponent)) / pt.jmak_rate_k_per_s)
+    return float(((-math.log1p(-x_frac)) ** (1.0 / pt.avrami_exponent)) / pt.jmak_rate_k_per_s)
 
 
 def compute_ttt_diagram(
@@ -215,15 +225,21 @@ def compute_ttt_diagram(
         )
 
     pts = tuple(_eval(float(tk)) for tk in temperatures_K)
-    taus = [_tau_for_fraction(p, x_on) for p in pts]
-    best_i = int(np.argmin(taus))
-    t_nose = pts[best_i].temperature_K
-    tau_nose = taus[best_i]
+    # Sort & deduplicate by temperature for nose bracketing while preserving `pts` order
+    unique_by_t: dict[float, TTTPoint] = {}
+    for p in pts:
+        if p.temperature_K not in unique_by_t:
+            unique_by_t[p.temperature_K] = p
+    pts_sorted = [unique_by_t[t] for t in sorted(unique_by_t.keys())]
+    taus_sorted = [_tau_for_fraction(p, x_on) for p in pts_sorted]
+    best_i = int(np.argmin(taus_sorted))
+    t_nose = pts_sorted[best_i].temperature_K
+    tau_nose = taus_sorted[best_i]
 
     # Golden-section refinement around the interior grid minimum
-    if 0 < best_i < len(pts) - 1 and math.isfinite(tau_nose):
-        a_t = min(pts[best_i - 1].temperature_K, pts[best_i + 1].temperature_K)
-        b_t = max(pts[best_i - 1].temperature_K, pts[best_i + 1].temperature_K)
+    if 0 < best_i < len(pts_sorted) - 1 and math.isfinite(tau_nose):
+        a_t = pts_sorted[best_i - 1].temperature_K
+        b_t = pts_sorted[best_i + 1].temperature_K
         phi = 0.5 * (math.sqrt(5.0) - 1.0)
         c_t = b_t - phi * (b_t - a_t)
         d_t = a_t + phi * (b_t - a_t)
@@ -376,8 +392,8 @@ def evaluate_cct_and_critical_cooling_rate(
                         s_acc += (dt_sub * float(uw)) / tau
         traj_s = float(s_acc)
         # Isokinetic JMAK mapping: X = 1 - exp(ln(1 - X_onset) * S^n_av)
-        x_ext = (-math.log(1.0 - x_on)) * (s_acc ** n_av)
-        traj_x = float(1.0 - math.exp(-min(700.0, x_ext)))
+        x_ext = (-math.log1p(-x_on)) * (s_acc ** n_av)
+        traj_x = float(-math.expm1(-x_ext)) if x_ext < 700.0 else 1.0
         traj_ok = bool(s_acc < 1.0)
 
     return CCTQuenchReport(

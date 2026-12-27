@@ -3356,12 +3356,16 @@ def solve_inverse_vapor_feed_for_target_crystal(
     kbt = KB_EV_PER_K * t_k
     mu_ex = sublattice.excess_chemical_potentials_eV(y_tgt)
     log_p_rel = np.zeros(len(sublattice.species), dtype=np.float64)
-    vap_names: List[str] = []
+    vap_names: List[str] = [sublattice.vapor_species_map[sp] for sp in sublattice.species]
+    if len(set(vap_names)) != len(vap_names):
+        raise ValueError(
+            f"solve_inverse_vapor_feed_for_target_crystal requires distinct vapor_species_map entries "
+            f"for each sublattice species; got duplicate vapor species in {sublattice.vapor_species_map!r}."
+        )
 
     for idx, sp in enumerate(sublattice.species):
-        vc = sublattice.vapor_species_map[sp]
+        vc = vap_names[idx]
         g_sp = gas_model.species_by_name(vc)
-        vap_names.append(vc)
         comp_off = (
             _check_finite(sublattice.companion_offset_fn(sp, t_k), f"companion_offset_fn({sp})")
             if sublattice.companion_offset_fn is not None
