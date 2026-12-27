@@ -205,11 +205,21 @@ def build_octahedral_hopping_matrix(
     scale = energy_to_mev(1.0, str(bond_spec.get("energy_unit", energy_unit)))
 
     if "matrix" in bond_spec and bond_spec["matrix"] is not None:
+        amp_conflict = [
+            k for k in ("t", "t1", "t2", "t3", "t4", "t_eg", "t_pi", "t_sigma", "t_t2g")
+            if k in bond_spec and bond_spec[k] is not None
+        ]
+        if amp_conflict:
+            raise ValueError(
+                f"Contradictory bond_spec: explicit 'matrix' cannot be combined with template amplitude(s) {amp_conflict}."
+            )
         mat = np.asarray(bond_spec["matrix"], dtype=np.complex128) * scale
         if mat.shape != (n_orb, n_orb):
             raise ValueError(
                 f"Explicit bond hopping matrix shape {mat.shape} does not match n_orb = {n_orb}."
             )
+        if not np.all(np.isfinite(mat)):
+            raise ValueError("Explicit bond hopping 'matrix' contains non-finite (NaN/Inf) entries.")
         return mat, axis
 
     if "wannier_tb" in bond_spec or "wannier_hr_text" in bond_spec:
@@ -278,6 +288,8 @@ def build_octahedral_hopping_matrix(
         )
     if "angle" in bond_spec and bond_spec["angle"] is not None:
         angle = float(bond_spec["angle"])
+        if not math.isfinite(angle):
+            raise ValueError(f"Octahedral bond angle must be finite, got {bond_spec['angle']!r}.")
         if abs(angle - 90.0) >= 15.0 and abs(angle - 180.0) >= 15.0:
             raise ValueError(
                 f"Unsupported octahedral bond angle {angle} deg; analytic templates only support ~90 deg "
@@ -294,6 +306,18 @@ def build_octahedral_hopping_matrix(
         angle = 90.0 if ("180" not in geom and "corner" not in geom) else 180.0
     is_180 = ("180" in geom) or ("corner" in geom) or (abs(angle - 180.0) < 15.0)
 
+    all_amp_keys = ("t", "t1", "t2", "t3", "t4", "t_eg", "t_pi", "t_sigma", "t_t2g")
+    present_amp_keys = [k for k in all_amp_keys if k in bond_spec and bond_spec[k] is not None]
+    if not present_amp_keys:
+        raise ValueError(
+            "Octahedral bond_spec must specify at least one hopping amplitude "
+            "(e.g., 't2'/'t'/'t1'..'t4' for edge_90, or 't_pi'/'t_sigma'/'t' for corner_180)."
+        )
+    for ak in present_amp_keys:
+        val_a = float(bond_spec[ak])
+        if not math.isfinite(val_a):
+            raise ValueError(f"Hopping amplitude {ak!r} must be finite, got {bond_spec[ak]!r}.")
+
     unused_keys = (
         ("t1", "t2", "t3", "t4") + (("t_sigma", "t_eg") if n_orb == 3 else ())
         if is_180
@@ -305,6 +329,22 @@ def build_octahedral_hopping_matrix(
             raise ValueError(
                 f"Hopping amplitude {uk!r}={bond_spec[uk]!r} is not used by {geom_desc} octahedral geometry (n_orb={n_orb})."
             )
+
+    if not is_180:
+        if "t" in bond_spec and bond_spec["t"] is not None and "t2" in bond_spec and bond_spec["t2"] is not None:
+            raise ValueError(
+                f"Contradictory 90-degree edge-sharing bond_spec: both 't'={bond_spec['t']!r} and "
+                f"'t2'={bond_spec['t2']!r} refer to the same oxygen-pi hopping amplitude."
+            )
+    else:
+        for k_a, k_b in (("t", "t_pi"), ("t", "t_t2g"), ("t_pi", "t_t2g")):
+            if (
+                k_a in bond_spec and bond_spec[k_a] is not None
+                and k_b in bond_spec and bond_spec[k_b] is not None
+            ):
+                raise ValueError(
+                    f"Contradictory 180-degree corner-sharing bond_spec: both {k_a!r} and {k_b!r} are set."
+                )
 
     t_mat = np.zeros((n_orb, n_orb), dtype=np.complex128)
     # Cyclic index permutation mapping z-bond {0:yz, 1:zx, 2:xy} -> x-bond {1:zx, 2:xy, 0:yz} or y-bond {2:xy, 0:yz, 1:zx}
@@ -1134,13 +1174,48 @@ def _su2_from_so3(r_mat: np.ndarray) -> np.ndarray:
     )
 
 
+def _spin_rotation_from_so3(
+    r_mat: np.ndarray, spin_ops: Sequence[np.ndarray]
+) -> np.ndarray:
+    """
+    Returns the unitary operator `W = exp(-i theta n . S)` for a 3x3 orthogonal
+    relative frame transformation `R = R_1^T R_2` (taking improper rotations to
+    `det(R) * R` since spin is an axial vector), satisfying
+    `W S_b W^dag = sum_a R_proper[a, b] S_a`.
+    """
+    r = np.asarray(r_mat, dtype=np.float64).reshape(3, 3)
+    if float(np.linalg.det(r)) < 0.0:
+        r = -r
+    d = int(spin_ops[0].shape[0])
+    if float(np.linalg.norm(r - np.eye(3))) <= 1.0e-12:
+        return np.eye(d, dtype=np.complex128)
+    u2 = _su2_from_so3(r)
+    cos_half = float(np.clip(np.real(u2[0, 0]), -1.0, 1.0))
+    nx = -float(np.imag(u2[0, 1]))
+    ny = -float(np.real(u2[0, 1]))
+    nz = -float(np.imag(u2[0, 0]))
+    sin_half = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if sin_half <= 1.0e-15:
+        return np.eye(d, dtype=np.complex128)
+    theta = 2.0 * math.atan2(sin_half, cos_half)
+    gen = (
+        (nx / sin_half) * np.asarray(spin_ops[0], dtype=np.complex128)
+        + (ny / sin_half) * np.asarray(spin_ops[1], dtype=np.complex128)
+        + (nz / sin_half) * np.asarray(spin_ops[2], dtype=np.complex128)
+    )
+    gen = 0.5 * (gen + gen.conj().T)
+    w_eig, v_eig = np.linalg.eigh(gen)
+    return (v_eig * np.exp(-1j * theta * w_eig)[None, :]) @ v_eig.conj().T
+
+
 def _build_spin_orbital_hopping_matrix(
     bond_spec: Mapping[str, Any],
     *,
     n_orb: int,
     default_axis: str = "z",
     energy_unit: str = "meV",
-) -> Tuple[np.ndarray, np.ndarray, str]:
+    return_r_rel: bool = False,
+) -> Tuple[Any, ...]:
     """
     Shared two-site frame-rotation helper: builds both the `(n_orb, n_orb)` orbital hopping
     matrix `T_orb` and the `(2*n_orb, 2*n_orb)` spin-orbital hopping matrix
@@ -1152,6 +1227,7 @@ def _build_spin_orbital_hopping_matrix(
         bond_spec, n_orb=n_orb, default_axis=default_axis, energy_unit=energy_unit
     )
     u_spin = np.eye(2, dtype=np.complex128)
+    r_rel = np.eye(3, dtype=np.float64)
     geom_b = str(bond_spec.get("geometry", "")).strip().lower()
     if (
         "matrix" not in bond_spec
@@ -1182,9 +1258,15 @@ def _build_spin_orbital_hopping_matrix(
         r_f1 = np.asarray(sk_meta["site1_local_cubic_frame"], dtype=np.float64)
         r_f2 = np.asarray(sk_meta["site2_local_cubic_frame"], dtype=np.float64)
         r_rel = r_f1.T @ r_f2
+        if float(np.linalg.det(r_rel)) < 0.0:
+            r_rel = -r_rel
         if float(np.linalg.norm(r_rel - np.eye(3))) > 1.0e-10:
             u_spin = _su2_from_so3(r_rel)
+        else:
+            r_rel = np.eye(3, dtype=np.float64)
     t_so = np.kron(t_orb, u_spin)
+    if return_r_rel:
+        return t_orb, t_so, axis, r_rel
     return t_orb, t_so, axis
 
 
@@ -1196,9 +1278,9 @@ def _block_krylov_two_site_sector_factored(
     v2: np.ndarray,
     n_eig: int,
     *,
-    n_extra_rand: int = 3,
-    max_block_steps: int = 20,
-    tol: float = 1.0e-11,
+    n_extra_rand: int = 4,
+    max_block_steps: int = 36,
+    tol: float = 1.0e-10,
     seed: int = 42,
     return_diagnostics: bool = False,
 ) -> Tuple[Any, ...]:
@@ -1389,19 +1471,39 @@ def _block_krylov_two_site_sector_factored(
         return out
 
     # Embed reference V_0 = V_1 otimes V_2 directly into the neutral (m1.n_elec, m2.n_elec) block
-    d12 = v1.shape[1] * v2.shape[1]
+    # Also seed lowest excited neutral product states (1st excited ion state on site 1 or 2) so
+    # the first excluded eigenstate (index d12) converges rapidly and reliably for excitation_gap_meV!
+    d1, d2 = v1.shape[1], v2.shape[1]
+    d12 = d1 * d2
     v0 = np.zeros((d_cluster, d12), dtype=np.complex128)
+    exc_seeds: List[np.ndarray] = []
     for n1_s, n2_s, d1_s, d2_s, off_s in sectors:
         if n1_s == m1.n_elec and n2_s == m2.n_elec:
             v0[off_s : off_s + d1_s * d2_s, :] = np.kron(v1, v2)
+            # Construct lowest excited single-ion vectors orthogonal to v1 / v2
+            w_i1, u_i1 = np.linalg.eigh(m1.H_ion_meV)
+            w_i2, u_i2 = (w_i1, u_i1) if m1 is m2 else np.linalg.eigh(m2.H_ion_meV)
+            u_e1 = u_i1[:, d1 : min(d1_s, d1 + 2)]
+            u_e2 = u_i2[:, d2 : min(d2_s, d2 + 2)]
+            if u_e1.shape[1] > 0:
+                blk1 = np.zeros((d_cluster, u_e1.shape[1] * min(d2, 2)), dtype=np.complex128)
+                blk1[off_s : off_s + d1_s * d2_s, :] = np.kron(u_e1, v2[:, : min(d2, 2)])
+                exc_seeds.append(blk1)
+            if u_e2.shape[1] > 0:
+                blk2 = np.zeros((d_cluster, min(d1, 2) * u_e2.shape[1]), dtype=np.complex128)
+                blk2[off_s : off_s + d1_s * d2_s, :] = np.kron(v1[:, : min(d1, 2)], u_e2)
+                exc_seeds.append(blk2)
             break
 
     rng = np.random.default_rng(seed)
     r_extra = rng.standard_normal((d_cluster, n_extra_rand)) + 1j * rng.standard_normal(
         (d_cluster, n_extra_rand)
     )
-    seed_blk = np.hstack([v0, r_extra])
-    q_basis, _ = np.linalg.qr(seed_blk)
+    seed_parts = [v0] + exc_seeds + [r_extra]
+    seed_blk = np.hstack(seed_parts)
+    q_basis, r_seed = np.linalg.qr(seed_blk)
+    keep_s = [j for j in range(q_basis.shape[1]) if abs(r_seed[j, j]) > 1.0e-12]
+    q_basis = q_basis[:, keep_s]
     b_width = q_basis.shape[1]
 
     basis_blocks: List[np.ndarray] = [q_basis]
@@ -1414,6 +1516,7 @@ def _block_krylov_two_site_sector_factored(
     prev_gap = float("nan")
     gap_rel_change = float("inf")
     krylov_converged = False
+    n_check = min(n_eig, d12 + 1)
 
     for _ in range(max_block_steps):
         cur_q = basis_blocks[-1]
@@ -1429,7 +1532,6 @@ def _block_krylov_two_site_sector_factored(
         hr_vecs = hq_all @ ev[:, :k_use]
         res_vecs = hr_vecs - r_vecs * ew[None, :k_use]
         res_norms = np.linalg.norm(res_vecs, axis=0)
-        max_res = float(np.max(res_norms))
         w_best = ew[:k_use] + mean_d
         v_best = r_vecs
         if k_use > d12:
@@ -1438,8 +1540,19 @@ def _block_krylov_two_site_sector_factored(
                 gap_rel_change = abs(cur_gap - prev_gap) / max(1.0, abs(cur_gap))
             prev_gap = cur_gap
         else:
+            cur_gap = float("inf")
             gap_rel_change = 0.0
-        if max_res <= tol and k_use >= n_eig:
+        k_chk = min(n_check, k_use)
+        ret_res = float(np.max(res_norms[: min(d12, k_use)]))
+        gap_res_now = float(res_norms[d12]) if k_use > d12 else 0.0
+        if (
+            k_use >= n_eig
+            and ret_res <= max(tol, 1.0e-7)
+            and (
+                gap_res_now <= max(tol, 1.0e-4 * max(1.0, abs(cur_gap)))
+                or (gap_res_now <= 1.0e-2 * max(1.0, abs(cur_gap)) and gap_rel_change <= 1.0e-5)
+            )
+        ):
             krylov_converged = True
             break
         if q_all.shape[1] + b_width >= d_cluster:
@@ -1448,12 +1561,18 @@ def _block_krylov_two_site_sector_factored(
 
         w_next = hq - q_all @ (q_all.conj().T @ hq)
         w_next = w_next - q_all @ (q_all.conj().T @ w_next)
-        q_next, r_mat = np.linalg.qr(w_next)
-        keep_cols = [j for j in range(q_next.shape[1]) if abs(r_mat[j, j]) > 1.0e-12]
-        if not keep_cols:
+        u_n, s_n, _ = np.linalg.svd(w_next, full_matrices=False)
+        s_thresh = 1.0e-10 * max(1.0, float(np.linalg.norm(hq, ord="fro")))
+        q_next = u_n[:, s_n > s_thresh]
+        if q_next.shape[1] == 0:
             krylov_converged = True
             break
-        q_next = q_next[:, keep_cols]
+        q_next = q_next - q_all @ (q_all.conj().T @ q_next)
+        u_n2, s_n2, _ = np.linalg.svd(q_next, full_matrices=False)
+        q_next = u_n2[:, s_n2 > 0.5]
+        if q_next.shape[1] == 0:
+            krylov_converged = True
+            break
         basis_blocks.append(q_next)
         q_all = np.hstack([q_all, q_next])
 
@@ -1530,8 +1649,8 @@ def downfold_two_site_exchange(
     else:
         b_dict = bond_spec
     default_ax = bond_label.strip().lower() if bond_label.strip().lower() in ("x", "y", "z") else "z"
-    t_mat_meV, t_so_meV, axis = _build_spin_orbital_hopping_matrix(
-        b_dict, n_orb=m1.n_orb, default_axis=default_ax, energy_unit=energy_unit
+    t_mat_meV, t_so_meV, axis, r_rel = _build_spin_orbital_hopping_matrix(
+        b_dict, n_orb=m1.n_orb, default_axis=default_ax, energy_unit=energy_unit, return_r_rel=True
     )
 
     tot_modes = 2 * (2 * m1.n_orb)
@@ -1563,6 +1682,14 @@ def downfold_two_site_exchange(
 
     # Always compute exact full-multiplet 2nd-order SW resolvent (< 15 ms even for d^5-d^5)
     h_sw, leak_sw, ct_gap_sw = _second_order_sw_superexchange(p1, p2, t_so_meV)
+    # Rotate site 2's spin basis back into site 1's frame so both spins share one common frame!
+    u_site2_common: np.ndarray | None = None
+    if float(np.linalg.norm(r_rel - np.eye(3))) > 1.0e-10:
+        sm2_rot = spin_matrices(s2)
+        w2_rot = _spin_rotation_from_so3(r_rel, (sm2_rot["Sx"], sm2_rot["Sy"], sm2_rot["Sz"]))
+        u_site2_common = np.kron(np.eye(d1, dtype=np.complex128), w2_rot)
+        h_sw = u_site2_common @ h_sw @ u_site2_common.conj().T
+        h_sw = 0.5 * (h_sw + h_sw.conj().T)
     dec_sw = _decompose_two_site_spin_hamiltonian(h_sw, s1, s2, bond_axis=axis)
     j_sw_mat = dec_sw["exchange_tensor_meV"]
 
@@ -1662,6 +1789,8 @@ def downfold_two_site_exchange(
         leak_w = max(0.0, float(1.0 - np.sum(sig_s * sig_s) / float(d12)))
         u_eff = u_s @ wt_s
         h_eff = u_eff @ np.diag(e_rel_low.astype(np.complex128)) @ u_eff.conj().T
+        if u_site2_common is not None:
+            h_eff = u_site2_common @ h_eff @ u_site2_common.conj().T
         h_eff = 0.5 * (h_eff + h_eff.conj().T)
 
         # Measure covalent bond magnetic-moment dressing: compare dressed V_tilde = Psi_low U_eff^dag
@@ -1815,20 +1944,29 @@ def build_lattice_spec_from_downfolding(
     lat_warnings: List[str] = []
 
     # Extract external magnetic field in Tesla (supports B_cubic_T / B_T / B_cryst_T / B_spherical_cryst_T)
-    b_cub_t = lattice_stage.get("B_cubic_T", lattice_stage.get("B_T", lattice_stage.get("B_cubic")))
-    b_cry_t = lattice_stage.get("B_cryst_T", lattice_stage.get("B_cryst"))
-    b_sph_t = lattice_stage.get("B_spherical_cryst_T", lattice_stage.get("B_spherical_cryst"))
-
-    b_cubic_vec_T = np.zeros(3, dtype=np.float64)
-    if b_cub_t is not None:
-        b_cubic_vec_T = np.asarray(b_cub_t, dtype=np.float64).reshape(3)
-    elif b_cry_t is not None:
-        b_cubic_vec_T = CRYST_TO_CUBIC_MATRIX @ np.asarray(b_cry_t, dtype=np.float64).reshape(3)
-    elif b_sph_t is not None:
-        bm, th_d, ph_d = float(b_sph_t[0]), float(b_sph_t[1]), float(b_sph_t[2])
-        th, ph = math.radians(th_d), math.radians(ph_d)
-        bc = bm * np.array([math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)])
-        b_cubic_vec_T = CRYST_TO_CUBIC_MATRIX @ bc
+    field_specs: List[Tuple[str, np.ndarray]] = []
+    for fk in ("B_cubic_T", "B_T", "B_cubic"):
+        if fk in lattice_stage and lattice_stage[fk] is not None:
+            field_specs.append((fk, np.asarray(lattice_stage[fk], dtype=np.float64).reshape(3)))
+    for fk in ("B_cryst_T", "B_cryst"):
+        if fk in lattice_stage and lattice_stage[fk] is not None:
+            field_specs.append((fk, CRYST_TO_CUBIC_MATRIX @ np.asarray(lattice_stage[fk], dtype=np.float64).reshape(3)))
+    for fk in ("B_spherical_cryst_T", "B_spherical_cryst"):
+        if fk in lattice_stage and lattice_stage[fk] is not None:
+            b_sph_v = lattice_stage[fk]
+            bm, th_d, ph_d = float(b_sph_v[0]), float(b_sph_v[1]), float(b_sph_v[2])
+            th, ph = math.radians(th_d), math.radians(ph_d)
+            bc = bm * np.array([math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)])
+            field_specs.append((fk, CRYST_TO_CUBIC_MATRIX @ bc))
+    if len(field_specs) > 1:
+        ref_k, ref_v = field_specs[0]
+        for fk, fv in field_specs[1:]:
+            if float(np.linalg.norm(fv - ref_v)) > 1.0e-9:
+                raise ValueError(
+                    f"Conflicting magnetic field specifications in lattice stage: "
+                    f"{ref_k}={ref_v.tolist()} vs {fk}={fv.tolist()} (cubic frame, T)."
+                )
+    b_cubic_vec_T = field_specs[0][1] if field_specs else np.zeros(3, dtype=np.float64)
 
     # Common geometry args forwarded to SpinModelSpec
     geom_kwargs: Dict[str, Any] = {}
@@ -1948,12 +2086,8 @@ def build_lattice_spec_from_downfolding(
             spec_kwargs["Ky"] = float(nn_bonds["y"].K_meV)
             spec_kwargs["Kz"] = float(nn_bonds["z"].K_meV)
 
-        if b_cub_t is not None:
+        if field_specs:
             spec_kwargs["B_cubic"] = tuple(float(x) for x in b_cubic_vec_T)
-        elif b_cry_t is not None:
-            spec_kwargs["B_cryst"] = tuple(float(x) for x in b_cry_t)
-        elif b_sph_t is not None:
-            spec_kwargs["B_spherical_cryst"] = tuple(float(x) for x in b_sph_t)
         return SpinModelSpec(**spec_kwargs)
 
     if fam_raw in ("heisenberg_xyz_chain", "heisenberg", "xyz", "heisenberg_chain"):
@@ -2042,6 +2176,21 @@ def build_lattice_spec_from_downfolding(
         j_s1_avg = float(np.mean([float(b.J_spin1_haldane_meV) for b in rep_bonds]))
         jbq_avg = float(np.mean([float(b.J_spin1_haldane_meV) * float(b.beta_bq) for b in rep_bonds]))
         beta_s1_avg = (jbq_avg / j_s1_avg) if abs(j_s1_avg) > 1.0e-15 else 0.0
+
+        # Warn if non-negligible exchange anisotropy or DM interaction is dropped by isotropic spin1_haldane_chain
+        max_aniso_dropped = 0.0
+        max_dm_dropped = 0.0
+        for b in rep_bonds:
+            j_ten_b = np.asarray(b.exchange_tensor_meV, dtype=np.float64)
+            j_iso_b = float(np.trace(j_ten_b)) / 3.0
+            max_aniso_dropped = max(max_aniso_dropped, float(np.linalg.norm(j_ten_b - j_iso_b * np.eye(3))))
+            max_dm_dropped = max(max_dm_dropped, float(np.linalg.norm(np.asarray(b.dm_vector_meV, dtype=np.float64))))
+        if max(max_aniso_dropped, max_dm_dropped) > 1.0e-3 * max(1.0e-6, abs(j_s1_avg)):
+            lat_warnings.append(
+                f"spin1_haldane_chain supports only isotropic bilinear/biquadratic exchange (J={j_s1_avg:.4g} meV); "
+                f"dropped anisotropic exchange (||J_aniso||_F={max_aniso_dropped:.4g} meV) and DM vector "
+                f"(||D||={max_dm_dropped:.4g} meV)."
+            )
 
         h_eff_mev = MUB_MEV_PER_T * (b_cubic_vec_T @ od.g_tensor)
         h_eff_rot = r_spin.T @ h_eff_mev
@@ -2270,7 +2419,7 @@ def _execute_observe_stage(
         "thermo_method", "thermo_chi_max", "ftlm", "ftlm_method", "purification",
         "metts", "metts_n_samples", "metts_n_warmup", "sector", "sectors",
         "ancilla_gauge", "physical_frame", "unkept_cef_thermal_mode", "use_cpp",
-        "nmr", "esr", "odmr", "dynamics", "ins",
+        "nmr", "esr", "odmr", "dynamics",
     }
     unk_obs = sorted(set(obs_cfg.keys()) - valid_obs_keys)
     if unk_obs:
@@ -2278,9 +2427,22 @@ def _execute_observe_stage(
             f"Unknown key(s) in observe stage: {unk_obs}; supported keys: {sorted(valid_obs_keys)}."
         )
 
+    valid_quants = {
+        "chi_t", "chi", "susceptibility", "thermodynamics",
+        "c_t", "s_t", "specific_heat", "entropy",
+        "m_h", "magnetization",
+        "nmr", "esr", "odmr",
+        "dynamics", "sqw", "s_qw", "spin_dynamics", "t1", "nmr_t1",
+    }
     raw_quants = obs_cfg.get("quantities", None)
     if raw_quants is not None:
         quants = {str(q).strip().lower() for q in raw_quants}
+        unk_quants = sorted(quants - valid_quants)
+        if unk_quants:
+            raise ValueError(
+                f"Unknown quantity name(s) in observe stage 'quantities': {unk_quants}; "
+                f"supported quantities: {sorted(valid_quants)}."
+            )
     else:
         quants = set()
         if "temperatures_K" in obs_cfg or any(k in obs_cfg for k in ("ftlm", "purification", "metts", "thermo_method")):
@@ -2290,6 +2452,45 @@ def _execute_observe_stage(
         for k_sub in ("nmr", "esr", "odmr", "dynamics"):
             if k_sub in obs_cfg and obs_cfg[k_sub] is not None:
                 quants.add(k_sub)
+
+    # Validate nested sub-dictionary keys in nmr, esr, odmr, dynamics
+    _nested_valid = {
+        "nmr": {
+            "isotope", "knight_shift_tensor", "hyperfine_T_per_muB", "hyperfine_bonds",
+            "K_orbital", "temperature_index", "b_ext_T", "b_int_T",
+            "nu_Q_MHz", "eta", "K_iso", "K_ax", "K_aniso", "efg_rotation",
+            "freqs_MHz", "powder_orientations", "fwhm_MHz",
+            "compute_t1", "larmor_freq_MHz",
+        },
+        "esr": {
+            "full_ion", "temperature_K", "freq_GHz", "freq_MHz", "fields_T",
+            "direction", "powder_orientations", "fwhm_T", "freqs_GHz", "freqs_MHz",
+            "b_ext_T", "fwhm_MHz",
+        },
+        "odmr": {
+            "defect", "host_nitrogen", "zfs_E_GHz", "zfs_D_GHz", "spin", "g_tensor",
+            "b_ext_T", "b_int_T", "dipole_displacement_angstrom",
+            "freqs_GHz", "freqs_MHz", "fwhm_MHz",
+            "standoff_distance_angstrom", "compute_t1",
+        },
+        "dynamics": {
+            "temperatures_K", "omegas_meV", "t_max_meV_inv", "dt_meV_inv",
+            "eta_broadening_meV", "chi_cool", "chi_dyn", "method",
+            "exact_dim_threshold", "evolver", "q_vectors", "source_sites",
+            "nmr_isotope", "hyperfine_bonds", "hyperfine_T_per_muB",
+            "field_direction", "larmor_freq_MHz", "nv_standoff_angstrom",
+            "use_off_diagonal_correlations", "use_cpp",
+        },
+    }
+    for sub_name, sub_valid in _nested_valid.items():
+        sub_dict = obs_cfg.get(sub_name)
+        if isinstance(sub_dict, Mapping):
+            unk_sub = sorted(set(sub_dict.keys()) - sub_valid)
+            if unk_sub:
+                raise ValueError(
+                    f"Unknown key(s) in observe stage '{sub_name}': {unk_sub}; "
+                    f"supported keys: {sorted(sub_valid)}."
+                )
 
     want_chi = bool(
         {"chi_t", "chi", "susceptibility", "thermodynamics"} & quants
@@ -2569,9 +2770,19 @@ def _execute_observe_stage(
         k_vs_t_list: List[float] | None = None
         k_ten_vs_t_list: List[List[List[float]]] | None = None
 
+        has_explicit_temp_or_chi = (
+            ("temperatures_K" in obs_cfg and obs_cfg["temperatures_K"] is not None)
+            or bool({"chi_t", "chi", "susceptibility", "thermodynamics"} & quants)
+        )
+        knight_from_chi = False
         if "knight_shift_tensor" in nmr_cfg and nmr_cfg["knight_shift_tensor"] is not None:
             k_ten_active = np.asarray(nmr_cfg["knight_shift_tensor"], dtype=np.float64)
-        elif "hyperfine_T_per_muB" in nmr_cfg and chi_tensors_vs_T is not None:
+        elif (
+            "hyperfine_T_per_muB" in nmr_cfg
+            and nmr_cfg["hyperfine_T_per_muB"] is not None
+            and chi_tensors_vs_T is not None
+            and has_explicit_temp_or_chi
+        ):
             a_hf_raw = nmr_cfg["hyperfine_T_per_muB"]
             a_hf_arr = np.asarray(a_hf_raw, dtype=np.float64)
             a_hf_mat = (
@@ -2588,6 +2799,7 @@ def _execute_observe_stage(
             k_ten_vs_t_list = k_ten_t.tolist()
             t_idx = int(nmr_cfg.get("temperature_index", 0))
             k_ten_active = k_ten_t[max(0, min(t_idx, k_ten_t.shape[0] - 1))]
+            knight_from_chi = True
 
         b_ext_nmr = np.asarray(
             nmr_cfg.get("b_ext_T", exp_obs.get("applied_field_cubic_T", (0.0, 0.0, 0.0))),
@@ -2596,13 +2808,18 @@ def _execute_observe_stage(
 
         if "b_int_T" in nmr_cfg and nmr_cfg["b_int_T"] is not None:
             b_int_nmr = np.asarray(nmr_cfg["b_int_T"], dtype=np.float64).reshape(3)
+        elif knight_from_chi:
+            # Induced paramagnetic field A chi(T) B_ext is already encoded in K(T);
+            # do not double-count with the T=0 ground-state moment m_site_muB.
+            b_int_nmr = np.zeros(3, dtype=np.float64)
         elif "hyperfine_T_per_muB" in nmr_cfg and nmr_cfg["hyperfine_T_per_muB"] is not None:
             if m_raw_muB is None:
                 if float(np.linalg.norm(b_ext_nmr)) > 1.0e-12:
                     raise ProjectionRefusalError(
                         "NMR internal hyperfine field requested via 'hyperfine_T_per_muB', "
                         "but Stage 4 did not compute 'magnetic_moment_total_muB'; "
-                        "provide 'b_int_T' explicitly or use a solver that computes the static magnetic moment."
+                        "provide 'b_int_T' explicitly, supply 'temperatures_K' for finite-T Knight shift K(T), "
+                        "or use a solver that computes the static magnetic moment."
                     )
                 b_int_nmr = np.zeros(3, dtype=np.float64)
             else:
@@ -4071,8 +4288,8 @@ def downfold_excited_pair_exchange(
         b_dict: Mapping[str, Any] = {"matrix": bond_spec, "axis": "z"}
     else:
         b_dict = bond_spec
-    t_mat_meV, t_so_meV, _ = _build_spin_orbital_hopping_matrix(
-        b_dict, n_orb=m.n_orb, default_axis="z", energy_unit=energy_unit
+    t_mat_meV, t_so_meV, _, r_rel_exc = _build_spin_orbital_hopping_matrix(
+        b_dict, n_orb=m.n_orb, default_axis="z", energy_unit=energy_unit, return_r_rel=True
     )
 
     n_o = m.n_orb
@@ -4239,12 +4456,6 @@ def downfold_excited_pair_exchange(
         gap_mev = min_ct_gap
         used_method = "second_order_sw"
 
-    w_32 = np.linalg.eigvalsh(h_eff_32)
-    e_rel_32 = np.asarray(w_32 - float(w_32[0]), dtype=np.float64)
-    h_aa = h_eff_32[:d_sec, :d_sec]
-    h_bb = h_eff_32[d_sec:, d_sec:]
-    h_ab = h_eff_32[:d_sec, d_sec:]
-
     # Extract isotropic excited-ground spin exchange J_a and orbital anisotropy J_b using projected physical spins
     se_ops = [
         p_exc.operator_dictionary.effective_operators["S_phys_x"],
@@ -4256,6 +4467,21 @@ def downfold_excited_pair_exchange(
         p_gnd.operator_dictionary.effective_operators["S_phys_y"],
         p_gnd.operator_dictionary.effective_operators["S_phys_z"],
     ]
+    # Rotate site 2's spin basis back into site 1's frame across both (E_1 x G_2) and (G_1 x E_2) blocks
+    if float(np.linalg.norm(r_rel_exc - np.eye(3))) > 1.0e-10:
+        w2_g = _spin_rotation_from_so3(r_rel_exc, sg_ops)
+        w2_e = _spin_rotation_from_so3(r_rel_exc, se_ops)
+        u_32 = np.zeros((d_tot, d_tot), dtype=np.complex128)
+        u_32[:d_sec, :d_sec] = np.kron(np.eye(d_e, dtype=np.complex128), w2_g)
+        u_32[d_sec:, d_sec:] = np.kron(np.eye(d_g, dtype=np.complex128), w2_e)
+        h_eff_32 = u_32 @ h_eff_32 @ u_32.conj().T
+        h_eff_32 = 0.5 * (h_eff_32 + h_eff_32.conj().T)
+
+    w_32 = np.linalg.eigvalsh(h_eff_32)
+    e_rel_32 = np.asarray(w_32 - float(w_32[0]), dtype=np.float64)
+    h_aa = h_eff_32[:d_sec, :d_sec]
+    h_bb = h_eff_32[d_sec:, d_sec:]
+    h_ab = h_eff_32[:d_sec, d_sec:]
     se_dot_sg = (
         np.kron(se_ops[0], sg_ops[0])
         + np.kron(se_ops[1], sg_ops[1])

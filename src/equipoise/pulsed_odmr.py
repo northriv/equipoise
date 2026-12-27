@@ -373,16 +373,12 @@ def run_pulsed_protocol(
     _n_norm = float(np.linalg.norm(_n_hat_coil))
     _n_hat_coil = (_n_hat_coil / _n_norm) if _n_norm > 1.0e-12 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
     if _auto_tf_enabled and g_man.dim_spin > 1:
-        _h_g = cycle._manifold_electronic_hamiltonian_MHz(g_man, be)
+        _h_g = cycle._manifold_spin_nuclear_hamiltonian_MHz(g_man, be)
         _h_g_evals, _h_g_evecs = np.linalg.eigh(_h_g)
-        _sx_g, _sy_g, _sz_g = cycle._elec_spin_ops[g_man.name]
-        _op_drive = 2.0 * (_n_hat_coil[0] * _sx_g + _n_hat_coil[1] * _sy_g + _n_hat_coil[2] * _sz_g)
+        _op_drive = 2.0 * cycle._manifold_drive_operator(g_man, _n_hat_coil)
         _o_eig_abs = np.abs(_h_g_evecs.conj().T @ _op_drive @ _h_g_evecs)
-        _rho0_g = rho0_cached[g_s0:g_s1, g_s0:g_s1].reshape(
-            g_man.dim_spin, cycle.dim_nuc, g_man.dim_spin, cycle.dim_nuc
-        )
-        _rho0_e = np.einsum("aibi->ab", _rho0_g)
-        _rho0_eig_pops = np.real(np.diag(_h_g_evecs.conj().T @ _rho0_e @ _h_g_evecs))
+        _rho0_g = rho0_cached[g_s0:g_s1, g_s0:g_s1]
+        _rho0_eig_pops = np.real(np.diag(_h_g_evecs.conj().T @ _rho0_g @ _h_g_evecs))
 
     def _transition_rabi_factor_for_freq(f_mhz: float, rabi_mhz: float) -> float:
         if _h_g_evals is None or _o_eig_abs is None:
@@ -405,12 +401,15 @@ def run_pulsed_protocol(
         res_pairs = {(a, b) for _, a, b, _ in res}
         has_ladder = any((b, c) in res_pairs for a, b in res_pairs for c in range(b + 1, d_g))
         if has_ladder:
+            v_vec = 0.5 * (_n_hat_coil @ g_man.g_matrix)
+            v_norm2 = float(np.dot(v_vec, v_vec))
             b_vec_arr = np.asarray(be, dtype=np.float64).reshape(3)
-            b_norm = float(np.linalg.norm(b_vec_arr))
+            b_eff = b_vec_arr @ g_man.g_matrix
+            b_norm = float(np.linalg.norm(b_eff))
             if b_norm > 1.0e-12:
-                b_hat = b_vec_arr / b_norm
-                return math.sqrt(max(1.0e-12, 1.0 - float(np.dot(_n_hat_coil, b_hat)) ** 2))
-            return 1.0
+                b_hat = b_eff / b_norm
+                return math.sqrt(max(1.0e-12, v_norm2 - float(np.dot(v_vec, b_hat)) ** 2))
+            return math.sqrt(max(1.0e-12, v_norm2))
         # Otherwise single transition or degenerate V/Lambda doublet: RSS of couplings at the active node
         nodes = sorted({u for _, a, b, _ in res for u in (a, b)})
         best_tf = 1.0

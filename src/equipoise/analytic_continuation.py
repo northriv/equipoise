@@ -348,6 +348,25 @@ def _reconstruct_matsubara_from_density(
     return y_rec[:n_iw] + 1j * y_rec[n_iw:]
 
 
+def _build_internal_causal_grid(wn_full: np.ndarray) -> np.ndarray:
+    """
+    Build an output-window-independent, energy-scale-invariant non-uniform real-frequency grid
+    for causal-cone projection and adaptive Padé depth selection:
+    dense near omega = 0 (step <= first positive Matsubara frequency w_0) and logarithmic out
+    to 1.5 * max(wn_full), so long Matsubara sets retain full low-frequency spectral resolution.
+    """
+    w0 = float(wn_full[1]) if (wn_full.size > 1 and wn_full[0] <= 1.0e-12) else max(1.0e-30, float(wn_full[0]))
+    w_max = max(1.5 * float(wn_full[-1]), 16.0 * w0)
+    w_core = min(w_max, 60.0 * w0)
+    pos_core = np.linspace(0.0, w_core, 91, dtype=np.float64)
+    if w_max > 1.01 * w_core:
+        pos_tail = np.geomspace(w_core, w_max, 70, dtype=np.float64)[1:]
+        pos_all = np.concatenate([pos_core, pos_tail])
+    else:
+        pos_all = pos_core
+    return np.concatenate([-pos_all[:0:-1], pos_all])
+
+
 def project_onto_causal_cone(
     matsubara_omegas_meV: Sequence[float] | np.ndarray,
     matsubara_data: Sequence[complex] | np.ndarray,
@@ -511,11 +530,12 @@ def continue_nevanlinna(
     ):
         if project_noisy:
             projected = True
+            w_int_nev = _build_internal_causal_grid(wn_full)
             gv_work, _, _ = project_onto_causal_cone(
                 wn_full,
                 gv_full,
                 statistics="fermionic",
-                omegas_aux_meV=w_real,
+                omegas_aux_meV=w_int_nev,
                 sigma_err=se_2n,
                 target_m0=m0,
             )
@@ -696,7 +716,7 @@ def _build_default_model(
     shape: str = "gaussian",
     symmetric: bool = False,
 ) -> np.ndarray:
-    sig = max(0.25, float(width_meV))
+    sig = max(1.0e-30, float(width_meV))
     x = (omegas - (0.0 if symmetric else float(center_meV))) / sig
     if str(shape).strip().lower() == "lorentzian":
         raw = 1.0 / (1.0 + x * x)
@@ -857,7 +877,8 @@ def continue_maxent(
         d_mod *= m0 / max(1.0e-30, float(np.sum(dw * d_mod)))
     else:
         w_span = 0.25 * float(w_real[-1] - w_real[0])
-        wid = float(default_width_meV) if default_width_meV is not None else max(0.5, w_span)
+        w0_scale_me = float(wn[1]) if (wn.size > 1 and wn[0] <= 1.0e-12) else max(1.0e-30, float(wn[0]))
+        wid = float(default_width_meV) if default_width_meV is not None else max(1.0e-30, w_span, 2.0 * w0_scale_me)
         d_mod = _build_default_model(
             w_real,
             dw,
@@ -897,7 +918,8 @@ def continue_maxent(
     bb_t = b_mat @ b_mat.T  # (s_b, s_b) symmetric PSD (`K_white^T K_white` restricted to `U_basis`!)
     b_vt_y = b_mat @ (v_k.T @ y_white)  # `U_basis^T @ K_white^T @ y_white`
 
-    w_sum_sigma = max(1.0e-4 * m0, float(np.min(se_vec)))
+    gv_scale_me = max(1.0e-30, float(np.max(np.abs(gv))))
+    w_sum_sigma = max(1.0e-4, float(np.min(se_vec)) / gv_scale_me) * m0
     c_one_u = np.sum(u_basis, axis=0)  # `U_basis^T @ 1` (exact gradient of `sum(dw * a) = 1^T wa` w.r.t. `wa`!)
 
     alphas = np.geomspace(float(alpha_max), float(alpha_min), max(12, int(n_alpha)))
@@ -1233,11 +1255,10 @@ def continue_pade(
         _warnings.warn(msg_b0, UserWarning, stacklevel=2)
 
     se_2n = _normalize_sigma_err_2n(sigma_err, int(wn_full.size))
-    # Build an output-window-independent internal grid derived strictly from Matsubara frequencies
-    # so both causal-cone projection and adaptive Padé depth selection are invariant to `omegas_meV`.
-    w_pos_scale = float(wn_full[1]) if (wn_full.size > 1 and wn_full[0] <= 1.0e-12) else max(1.0e-30, float(wn_full[0]))
-    w_sel_max = max(1.5 * float(wn_full[-1]), 8.0 * w_pos_scale)
-    w_sel = np.linspace(-w_sel_max, +w_sel_max, 241, dtype=np.float64)
+    # Build an output-window-independent non-uniform internal grid derived strictly from Matsubara
+    # frequencies so both causal-cone projection and adaptive Padé depth selection are invariant to
+    # `omegas_meV` and keep low-frequency step <= w_0 even for long Matsubara sets.
+    w_sel = _build_internal_causal_grid(wn_full)
     dw_sel = _trapezoid_weights(w_sel)
 
     gv_work = gv_full.copy()
@@ -1342,6 +1363,7 @@ def continue_pade(
             gv_scale = max(1.0e-30, float(np.max(np.abs(gv_work))))
             best_score = (1, float("inf"), float("inf"))
             best_m = m_max_cf
+            w_sel_max = float(np.maximum(1.0e-12, float(np.max(np.abs(w_sel)))))
             for d_cand in cand_depths:
                 ret_c = _eval_cf(d_cand, z_sel_dec)
                 if not np.all(np.isfinite(ret_c)):
@@ -1787,7 +1809,7 @@ def _continue_scalar_self_energy(
         statistics="fermionic",
         eta_meV=eta_meV,
         norm_m0=sig_1,
-        project_noisy=True,
+        project_noisy=False,
     )
     if warnings_out is not None:
         for w_msg in (res.causality_audit.get("warnings") or ()):
@@ -2046,7 +2068,7 @@ def flex_real_frequency_arpes(
             )
         else:
             rc = continue_matsubara(
-                wn_pos, s_mean, w_real, method=method, statistics="fermionic", eta_meV=eta, norm_m0=1.0
+                wn_pos, s_mean, w_real, method=method, statistics="fermionic", eta_meV=eta, norm_m0=1.0, project_noisy=False
             )
             for w_msg in (rc.causality_audit.get("warnings") or ()):
                 inner_warnings_raw.append(str(w_msg))
@@ -2171,6 +2193,14 @@ def flex_real_frequency_arpes(
         # (`-df/d_nu` has FWHM ~ 3.53 kT and decays exponentially beyond +-12 kT).
         i0_w = int(np.argmin(np.abs(w_real)))
         dw_local = float(dw[i0_w]) if n_w > 1 else 0.0
+        if n_w >= 2 and (float(w_real[0]) > -2.0 * kt or float(w_real[-1]) < 2.0 * kt):
+            msg_win_dc = (
+                f"omegas_meV [{float(w_real[0]):.3g}, {float(w_real[-1]):.3g}] meV does not bracket "
+                f"omega = 0 by at least +-2*kT (+-{2.0 * kt:.3g} meV); DC and low-frequency optical "
+                "conductivity integrals will be truncated."
+            )
+            flex_warnings.append(msg_win_dc)
+            _warnings.warn(msg_win_dc, UserWarning, stacklevel=2)
         use_fine_dc = bool(n_w >= 2 and dw_local > 0.5 * kt and w_real[0] < 0.0 < w_real[-1])
         if use_fine_dc:
             w_dc_lo = max(float(w_real[0]), -12.0 * kt)
@@ -2224,8 +2254,30 @@ def flex_real_frequency_arpes(
                     vs_shift = (1.0 - alpha_i)[None, :, None, None] * va_spec[:, idx_lo] + alpha_i[None, :, None, None] * va_spec[:, idx_hi]
                     vs_base = va_spec[:, in_win]
                     tr_w = np.real(np.einsum("kwab,kwba->w", vs_base, vs_shift)) / float(n_k)
-                    f_diff = (f_nu[in_win] - _fermi_nu(w_shift[in_win])) / om_f
-                    opt_sig[ax, io] = prefactor * float(np.sum(dw[in_win] * f_diff * tr_w))
+                    if use_fine_dc and int(np.sum(in_win)) >= 2:
+                        w_in = w_real[in_win]
+                        w_opt_lo = max(float(w_in[0]), -om_f - 12.0 * kt)
+                        w_opt_hi = min(float(w_in[-1]), +12.0 * kt)
+                        if w_opt_hi > w_opt_lo + 1.0e-12:
+                            n_of = min(2001, max(81, int(math.ceil((w_opt_hi - w_opt_lo) / (0.25 * kt))) + 1))
+                            w_of = np.linspace(w_opt_lo, w_opt_hi, n_of, dtype=np.float64)
+                            dw_of = _trapezoid_weights(w_of)
+                            if w_in.size >= 4:
+                                try:
+                                    from scipy.interpolate import CubicSpline
+
+                                    tr_of = np.maximum(0.0, CubicSpline(w_in, tr_w)(w_of))
+                                except Exception:
+                                    tr_of = np.maximum(0.0, np.interp(w_of, w_in, tr_w))
+                            else:
+                                tr_of = np.maximum(0.0, np.interp(w_of, w_in, tr_w))
+                            f_diff_of = (_fermi_nu(w_of) - _fermi_nu(w_of + om_f)) / om_f
+                            opt_sig[ax, io] = prefactor * float(np.sum(dw_of * f_diff_of * tr_of))
+                        else:
+                            opt_sig[ax, io] = 0.0
+                    else:
+                        f_diff = (f_nu[in_win] - _fermi_nu(w_shift[in_win])) / om_f
+                        opt_sig[ax, io] = prefactor * float(np.sum(dw[in_win] * f_diff * tr_w))
             raw_opt_min = min(raw_opt_min, float(np.min(opt_sig[ax])) / max(1.0e-300, float(np.max(np.abs(opt_sig[ax])))))
             opt_sig[ax] = np.maximum(0.0, opt_sig[ax])
 
@@ -2539,11 +2591,16 @@ def continue_dynamic_susceptibility(
                 c2_fit, c4_fit = float(coef_m[0]), float(coef_m[1])
                 if c2_fit > 1.0e-30 and c4_fit > 0.0:
                     w_bw_est = max(w_bw_est, math.sqrt(c4_fit / c2_fit))
-        w_wm_floor = 0.45 * float(np.max(wm)) if wm.size > 1 else 0.0
-        w_lim = max(3.5 * w_char_est, 2.5 * w_bw_est, w_wm_floor)
+        w_lim = max(3.5 * w_char_est, 2.5 * w_bw_est)
+        if w_lim <= 0.0:
+            w_lim = 0.45 * float(np.max(wm)) if wm.size > 1 else 100.0
         if w_lim <= 0.0:
             w_lim = 100.0
-        w_real = np.linspace(-w_lim, +w_lim, 301, dtype=np.float64)
+        if w_char_est > 0.0:
+            n_def = min(1201, max(301, 2 * int(math.ceil(w_lim / max(1.0e-12, 0.15 * w_char_est))) + 1))
+        else:
+            n_def = 301
+        w_real = np.linspace(-w_lim, +w_lim, n_def, dtype=np.float64)
     else:
         w_real = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     n_q = len(q_list)

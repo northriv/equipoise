@@ -107,6 +107,8 @@ def _run_hubbard_to_tj_pair_binding_and_pairing_convergence() -> None:
 
 def _run_weak_vs_strong_bilayer_five_solver_crossover() -> None:
     """RPA, Eliashberg, FLEX, Hubbard ED, and t-J ED all track the bilayer d_{x^2-y^2} -> s+- crossover."""
+    # tuned: U=4.0 at t_perp=0.12t keeps weak and strong-coupling 2x2x2 clusters in the same d-wave regime;
+    # at stronger U=6, 8, 12 on this 2x2x2 cluster, finite-size extended-s fluctuations compete with d-wave (X8-11).
     m_weak = MultilayerHubbardModel(
         2, 2, 2, bc_x="open", bc_y="open", t=1.0, t_prime=-0.15, t_perp=0.12, U=4.0, n_up=3, n_down=3
     )

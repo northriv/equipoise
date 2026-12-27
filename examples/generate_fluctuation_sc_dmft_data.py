@@ -517,8 +517,6 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
             if r_val < 1.0 and bdg_by_r[r_val].superconducting
         ]
         hs_peak_ratio = max(sc_ratios) if sc_ratios else 1.0
-        has_hs_peak = bool(hs_peak_ratio > 1.08)
-
         # Low-T spectroscopy at T / T_inst = 0.18 (kT = 0.036) on fine 256x256 mesh
         kT_low = 0.18 * kT_inst
         bdg_low_32 = run_nambu_bdg(
@@ -589,6 +587,12 @@ def build_tab4_nambu_sc() -> Dict[str, Any]:
         )
         bkt_pts = bkt["points"]
         cls = bdg_low_32.symmetry_classification or {}
+        coherence_sign_preserving = bool(
+            not bool(cls.get("is_s_plus_minus", False))
+            and str(cls.get("irrep", "A1g")) in ("A1g", "Ag", "A")
+            and str(spec.gap_morphology) != "nodal_v_shaped"
+        )
+        has_hs_peak = bool(coherence_sign_preserving and hs_peak_ratio > 1.15)
         states_out[key] = {
             "key": key,
             "label": label,

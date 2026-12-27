@@ -1272,8 +1272,11 @@ class FermionicLatticeModel:
                     elif len(sorted_c) > 1 and abs(sorted_c[0][1] - sorted_c[1][1]) <= 1e-9:
                         dom_ch = "degenerate_or_inconclusive"
 
+                vac_set_2d = set(self.vacancy_sites)
                 nn_ss_2d = []
                 for bi, bj in self.nn_bonds():
+                    if bi in vac_set_2d or bj in vac_set_2d:
+                        continue
                     _, sz_ij = site_pair_dens_sz(bi, bj)
                     key_sxy = (min(bi, bj), max(bi, bj))
                     sxy_ij = float(row_vals[cat["sxy"][key_sxy]]) if "sxy" in cat and key_sxy in cat["sxy"] else 0.0
@@ -2408,12 +2411,15 @@ class FermionicLatticeModel:
                 return out_p
 
             c_sizes = [len(c) for c in comps]
+            max_comp_states = max(k_states, min(int(chi_max), 24))
             if self.spinful:
                 u_parts = _enum_parts(c_sizes, self.n_up, cap=16)
                 d_parts = _enum_parts(c_sizes, self.n_down, cap=16)
                 for up_t in u_parts:
+                    if len(bitstrings) >= max_comp_states:
+                        break
                     for dn_t in d_parts:
-                        if len(bitstrings) >= max(k_states, min(int(chi_max), 24)):
+                        if len(bitstrings) >= max_comp_states:
                             break
                         b_p = np.zeros(P, dtype=np.uint8)
                         for ci, comp in enumerate(comps):
@@ -2423,8 +2429,10 @@ class FermionicLatticeModel:
                                 b_p[2 * s_d + 1] = 1
                         bitstrings.append(b_p)
             else:
-                e_parts = _enum_parts(c_sizes, self.n_elec, cap=24)
+                e_parts = _enum_parts(c_sizes, self.n_elec, cap=max_comp_states)
                 for ep_t in e_parts:
+                    if len(bitstrings) >= max_comp_states:
+                        break
                     b_p = np.zeros(P, dtype=np.uint8)
                     for ci, comp in enumerate(comps):
                         for s_e in comp[: ep_t[ci]]:
@@ -2557,7 +2565,8 @@ class FermionicLatticeModel:
                 bitstrings.append(bk)
 
         # Build direct-sum rank-K MPS with random complex amplitudes
-        amps = rng.normal(size=k_states) + 0.3j * rng.normal(size=k_states)
+        n_states = len(bitstrings)
+        amps = rng.normal(size=n_states) + 0.3j * rng.normal(size=n_states)
         amps[0] = 1.5 + 0.0j
         amps /= float(np.linalg.norm(amps))
 
@@ -2567,8 +2576,8 @@ class FermionicLatticeModel:
 
         tensors: List[np.ndarray] = []
         for q in range(P):
-            dl = 1 if q == 0 else k_states
-            dr = 1 if q == P - 1 else k_states
+            dl = 1 if q == 0 else n_states
+            dr = 1 if q == P - 1 else n_states
             ten = np.zeros((dl, 2, dr), dtype=np.complex128)
             for k_i, bs in enumerate(bitstrings):
                 occ_b = int(bs[q])

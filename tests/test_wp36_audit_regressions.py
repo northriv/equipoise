@@ -54,10 +54,11 @@ class TestWP36AuditRegressions(unittest.TestCase):
         self.assertGreater(diff_rl_lr, 1.0e-3)
 
         # analytic: uniform 1000x energy-unit rescaling leaves dimensionless intensity*scale invariant in chebyshev_mps
+        # Use a 2D triangular cluster so the Fleury-Loudon Raman operator does not commute with H (X2-11).
         scale = 1000.0
         w_ch = np.linspace(0.2, 3.0, 29)
-        sp_c1 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0)
-        sp_c2 = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=scale)
+        sp_c1 = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=1.0)
+        sp_c2 = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=scale)
         rc1 = rr.compute_magnetic_raman(
             sp_c1, omegas_meV=w_ch, polarization="xx", method="camps_chebyshev",
             eta_broadening_meV=0.25, chi_gs=12, chi_dyn=16, n_cheb=40,
@@ -66,9 +67,11 @@ class TestWP36AuditRegressions(unittest.TestCase):
             sp_c2, omegas_meV=scale * w_ch, polarization="xx", method="camps_chebyshev",
             eta_broadening_meV=scale * 0.25, chi_gs=12, chi_dyn=16, n_cheb=40,
         )
+        # analytic: Fleury-Loudon R ~ J S_i.S_j so I(w) = |<n|R|0>|^2 delta(w - E_n) scales as J^2 / J = J
         i1 = np.asarray(rc1.intensity_per_site, dtype=np.float64)
-        i2 = scale * np.asarray(rc2.intensity_per_site, dtype=np.float64)
-        self.assertTrue(within(float(worst(np.abs(i1 - i2))) / max(1.0e-12, float(worst(np.abs(i1)))), 1.0e-2))
+        i2 = np.asarray(rc2.intensity_per_site, dtype=np.float64) / scale
+        self.assertGreater(float(worst(np.abs(i1))), 1.0e-3)
+        self.assertTrue(within(float(worst(np.abs(i1 - i2))) / float(worst(np.abs(i1))), 1.0e-2))
 
         # definition: UCL outside fast-collision regime (gamma_core < 3 * W_int) must emit UserWarning
         sp_ring = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=2.0)

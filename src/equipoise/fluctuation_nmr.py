@@ -343,8 +343,10 @@ def nmr_observables(
     `energy_unit_eV` is the model's energy unit in eV (e.g. `1e-3` for meV, or the value of `t` for
     a model in units of `t`); it fixes the temperature `T = kT / k_B` and the absolute rates.
     `mirror_permutation` (orbital permutation of a layer mirror) splits each rate into contributions
-    of mirror-even and mirror-odd spin fluctuations. With `check_broadening`, the rates are
-    recomputed at `2 eta` and the relative change is reported.
+    of mirror-even and mirror-odd spin fluctuations. When `eta` is `None`, the default broadening is
+    linearly Richardson-extrapolated to `eta -> 0` using `(eta, 2 eta)` for both the total rate and
+    any mirror-parity decomposition (independently of `check_broadening`). With `check_broadening`,
+    the relative change between `eta` and `2 eta` is also reported in `broadening_sensitivity_rel`.
     """
     unit = float(energy_unit_eV)
     if unit <= 0.0:
@@ -353,8 +355,9 @@ def nmr_observables(
     n1, n2 = ns.nk
     nq = n1 * n2
     m = ns.num_orb
+    also_compute_wide = bool(check_broadening) or (eta is None)
     slope = rpa_spin_spectral_slope(
-        ns, kernel, eta=eta, bare=bare, also_compute_wide_eta=bool(check_broadening), use_cpp=use_cpp
+        ns, kernel, eta=eta, bare=bare, also_compute_wide_eta=also_compute_wide, use_cpp=use_cpp
     )
     pb: PairBasis = slope["pairs"]
     dens = np.asarray(pb.density_indices(), dtype=np.int64)
@@ -413,6 +416,7 @@ def nmr_observables(
         inv_t1t_bare_raw = rate(y_bare)
         inv_t1t = inv_t1t_raw
         inv_t1t_bare = inv_t1t_bare_raw
+        used_extrap = False
         broadening_sens_rel: float | None = None
         if y_wide is not None:
             inv_t1t_wide = rate(y_wide)
@@ -422,6 +426,7 @@ def nmr_observables(
                 extrap = 2.0 * inv_t1t_raw - inv_t1t_wide
                 if extrap > 0.0:
                     inv_t1t = extrap
+                    used_extrap = True
                 if y_bare_wide is not None:
                     extrap_bare = 2.0 * inv_t1t_bare_raw - rate(y_bare_wide)
                     if extrap_bare > 0.0:
@@ -461,11 +466,12 @@ def nmr_observables(
             "mean_form_factor_perp_T2_per_muB2": float(np.real(np.einsum("qaa->", g_ab))) / float(nq) * 2.0,
             "note": site.note,
         }
-        if broadening_sens_rel is not None:
+        if check_broadening and broadening_sens_rel is not None:
             entry["broadening_sensitivity_rel"] = broadening_sens_rel
         if projectors:
+            y_parity = (2.0 * y_rpa - y_wide) if (used_extrap and y_wide is not None) else y_rpa
             parts = {
-                name: rate(y_rpa, p, p) for name, p in projectors.items()
+                name: rate(y_parity, p, p) for name, p in projectors.items()
             }
             cross = inv_t1t - parts["even"] - parts["odd"]
             ff = {name: float(np.real(np.einsum("qab,ba->", g_ab, p))) for name, p in projectors.items()}

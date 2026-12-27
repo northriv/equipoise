@@ -8039,6 +8039,34 @@ def parse_qe_atomic_proj_wannier(
                         raise ValueError(f"Degenerate <K-POINT> grid along axis {ax} in atomic_proj.xml.")
                     active_axes.append(ax)
                     b_rows.append(b_ax)
+            # On a 2-point axis, pw.x writes the zone boundary as -1/2 instead of +1/2, which reverses
+            # the sign of step_v = kg[1] - kg[0]. For a 3D mesh with a single 2-point axis, enforcing
+            # right-handedness det(b_full) > 0 uniquely recovers the true reciprocal axis sign.
+            two_pt_indices = [idx_a for idx_a, ax in enumerate(active_axes) if n_dims[ax] == 2]
+            if len(active_axes) == 3 and len(two_pt_indices) == 1:
+                b_try = np.vstack(b_rows)
+                if float(np.linalg.det(b_try)) < -1.0e-12:
+                    b_rows[two_pt_indices[0]] = -b_rows[two_pt_indices[0]]
+            elif two_pt_indices:
+                non_orth_two_pt = False
+                for i2 in two_pt_indices:
+                    n_i2 = float(np.linalg.norm(b_rows[i2]))
+                    for j_o in range(len(b_rows)):
+                        if j_o == i2:
+                            continue
+                        n_jo = float(np.linalg.norm(b_rows[j_o]))
+                        if abs(float(np.dot(b_rows[i2], b_rows[j_o]))) > 1.0e-6 * n_i2 * n_jo:
+                            non_orth_two_pt = True
+                            break
+                if non_orth_two_pt:
+                    import warnings
+
+                    warnings.warn(
+                        "Crystal structure was not provided and the k-mesh has a 2-point axis on a non-orthogonal cell; "
+                        "the sign of the +/-1/2 zone-boundary step is ambiguous without `structure`.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             # Infer real-space metric (up to scalar alat) from reciprocal basis vectors for Wigner-Seitz selection
             if len(active_axes) == 3:
                 b_full = np.vstack(b_rows)
@@ -8115,7 +8143,7 @@ def parse_qe_atomic_proj_wannier(
         ph = np.exp(sgn * 2.0j * math.pi * np.einsum("kc,abc->kab", k_cryst_raw, df))
         return hk_all * ph
 
-    def _max_imag_hr_eV(hk_c: np.ndarray) -> float:
+    def _hr_and_max_imag_eV(hk_c: np.ndarray) -> Tuple[np.ndarray, float]:
         hr_c = np.fft.fftn(hk_c.reshape(nkx, nky, nkz, n_orb, n_orb), axes=(0, 1, 2)) / float(nk)
         if float(np.max(np.abs(k0_shift))) > 1.0e-12:
             rx_i = np.fft.fftfreq(nkx, d=1.0 / nkx)
@@ -8129,18 +8157,56 @@ def parse_qe_atomic_proj_wannier(
                 )
             )
             hr_c = hr_c * ph_s[:, :, :, None, None]
-        return float(np.max(np.abs(hr_c.imag)))
+        return hr_c, float(np.max(np.abs(hr_c.imag)))
+
+    def _max_imag_hr_eV(hk_c: np.ndarray) -> float:
+        return _hr_and_max_imag_eV(hk_c)[1]
+
+    def _real_space_spread(hr_c: np.ndarray) -> float:
+        # Second moment of real-space hoppings weighted by physical distance |R + f_b - f_a|^2.
+        # Disambiguates sublattice gauge on inversion-symmetric odd meshes (-1/2..1/2) where
+        # all three gauges produce purely real H(R) (max_imag == 0).
+        rx_i = np.fft.fftfreq(nkx, d=1.0 / nkx)
+        ry_i = np.fft.fftfreq(nky, d=1.0 / nky)
+        rz_i = np.fft.fftfreq(nkz, d=1.0 / nkz)
+        rx_g, ry_g, rz_g = np.meshgrid(rx_i, ry_i, rz_i, indexing="ij")
+        r_vec = np.stack([rx_g, ry_g, rz_g], axis=-1)  # (nkx, nky, nkz, 3)
+        f_use = f_orb if f_orb is not None else np.zeros((n_orb, 3), dtype=np.float64)
+        df_ba = f_use[None, :, :] - f_use[:, None, :]  # (n_orb, n_orb, 3): f_b - f_a
+        disp = r_vec[:, :, :, None, None, :] + df_ba[None, None, None, :, :, :]
+        cell_ref = None
+        if structure is not None:
+            cell_ref = np.asarray(structure.lattice_vectors_angstrom, dtype=np.float64)
+        elif cell_ws_inferred is not None:
+            cell_ref = np.asarray(cell_ws_inferred, dtype=np.float64)
+        if cell_ref is not None:
+            disp_c = np.einsum("...c,cd->...d", disp, cell_ref)
+            d2 = np.sum(disp_c * disp_c, axis=-1)
+        else:
+            d2 = np.sum(disp * disp, axis=-1)
+        w2 = np.abs(hr_c) ** 2
+        return float(np.sum(d2 * w2))
 
     gauge_sign = {"none": 0.0, "strip_plus": 1.0, "strip_minus": -1.0}
     gauge_scores: Dict[str, float] = {}
     if sublattice_gauge == "auto":
+        hr_cands: Dict[str, np.ndarray] = {}
         for name in ("none", "strip_plus", "strip_minus"):
-            gauge_scores[name] = _max_imag_hr_eV(_apply_sgn(gauge_sign[name]))
+            hr_cand, im_sc = _hr_and_max_imag_eV(_apply_sgn(gauge_sign[name]))
+            hr_cands[name] = hr_cand
+            gauge_scores[name] = im_sc
         gauge_chosen = "none"
         for name in ("strip_plus", "strip_minus"):
             # A strip gauge has to be better than "none" by more than rounding noise to be taken.
             if gauge_scores[name] < gauge_scores[gauge_chosen] - 1.0e-9:
                 gauge_chosen = name
+        # If all candidates tie on reality (e.g. odd inversion-symmetric -1/2..1/2 mesh),
+        # choose the gauge minimizing physical real-space hopping spread |R + f_b - f_a|^2.
+        if max(gauge_scores.values()) - min(gauge_scores.values()) <= 1.0e-9:
+            spreads = {name: _real_space_spread(hr_cands[name]) for name in ("none", "strip_plus", "strip_minus")}
+            best_sp_name = min(("none", "strip_plus", "strip_minus"), key=lambda nm: spreads[nm])
+            if spreads[best_sp_name] < spreads["none"] * (1.0 - 1.0e-6):
+                gauge_chosen = best_sp_name
     else:
         gauge_chosen = str(sublattice_gauge)
     sgn_chosen = gauge_sign[gauge_chosen]

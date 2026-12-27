@@ -460,6 +460,33 @@ class LinearSpinWaveModel:
                     "ring",
                 ):
                     pvecs_unknown = True
+                elif cl.num_sites >= 3 and len(cl.bonds) >= 3:
+                    pos_c = np.asarray(cl.site_positions, dtype=np.float64)
+                    if pos_c.ndim == 1:
+                        pos_c = pos_c[:, None]
+                    pos_c3 = np.zeros((cl.num_sites, 3), dtype=np.float64)
+                    pos_c3[:, : min(3, pos_c.shape[1])] = pos_c[:, : min(3, pos_c.shape[1])]
+                    bond_info: List[Tuple[float, float, np.ndarray]] = []
+                    for u_b, v_b, j_b in cl.bonds:
+                        j_norm = float(np.linalg.norm(j_b))
+                        if j_norm <= 1.0e-12:
+                            continue
+                        dv = pos_c3[v_b] - pos_c3[u_b]
+                        dist = float(np.linalg.norm(dv))
+                        if dist > 1.0e-12:
+                            bond_info.append((dist, j_norm, dv / dist))
+                    if len(bond_info) >= 3:
+                        dists = np.array([x[0] for x in bond_info], dtype=np.float64)
+                        min_d = float(np.min(dists))
+                        short_j = [x[1] for x in bond_info if x[0] <= 1.25 * min_d]
+                        ref_j = float(np.median(short_j)) if short_j else 0.0
+                        for dist, j_norm, u_hat in bond_info:
+                            if dist >= 1.8 * min_d and j_norm >= 0.5 * ref_j:
+                                proj = pos_c3 @ u_hat
+                                span = float(np.max(proj) - np.min(proj))
+                                if span > 1.0e-12 and dist >= 0.9 * span:
+                                    pvecs_unknown = True
+                                    break
 
         return cls.from_classical_lattice(
             cl,

@@ -604,9 +604,8 @@ class TestSSEQuantitativeValidation(unittest.TestCase):
         U(1)-sector cTPQ reference on the identical cluster (`_HONEYCOMB18_CTPQ_REF`), within 4 combined sigma.
 
         In-field chi is not compared against `_HONEYCOMB18_CTPQ_REF` here: that stored historical reference
-        predates the v0.18.0 finite-field longitudinal `FTLM`/`cTPQ` `chi_zz` canonical-subtraction fix
-        (`V16-77`; previously biased low along a finite conserved field), so in-field chi is validated
-        against exact ED (12 sites), exact few-magnon sectors (72 sites), exact dimers and the
+        came from few-sample stochastic cTPQ runs with larger Monte Carlo variance, so in-field chi is
+        validated against exact ED (12 sites), exact few-magnon sectors (72 sites), exact dimers and the
         `int chi dh = Delta M` identity instead.
         """
         temps = np.asarray(_HONEYCOMB18_T_K)

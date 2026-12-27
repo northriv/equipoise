@@ -418,19 +418,45 @@ def _is_mott_insulating_self_energy(
     u_meV: float,
     occ: float,
     d_bw: float,
+    g_loc_iw: np.ndarray | None = None,
+    w0_meV: float | None = None,
 ) -> bool:
     """
     Classifies a single-band DMFT solution as a Mott insulator vs metallic Fermi liquid
-    from the low-Matsubara self-energy divergence ``-Im Sigma(i*omega_0) > -Im Sigma(i*omega_1)``
-    at half filling (temperature-scale-invariant, unlike fixed quasiparticle-weight Z cutoffs).
+    at half filling by comparing the low-Matsubara local spectral weight
+    ``-Im G(i*omega_0)`` against the non-interacting Bethe-lattice reference
+    ``-Im G_0(i*omega_0) = 2 / (omega_0 + sqrt(omega_0^2 + D^2))`` at the same
+    temperature, with strong-scattering self-energy divergence as a tie-breaker in
+    the crossover regime.
+
+    This handles both:
+    - Weakly coupled metals at high temperature (``kT > D/8``), where second-order
+      perturbation theory gives ``-Im Sigma(i*w_0) > -Im Sigma(i*w_1)`` while the
+      Fermi-level spectral weight remains close to the non-interacting value; and
+    - Mott insulators with chemical potential shifted off ``U/2`` inside the gap,
+      where the self-energy pole moves away from ``omega = 0`` while ``-Im G(i*w_0)``
+      remains strongly suppressed.
     """
     if abs(float(u_meV)) <= 1.0e-12 or float(d_bw) <= 1.0e-12:
         return False
     if sig_iw.size < 2 or abs(float(occ) - 1.0) >= 0.08:
         return False
+    d_val = float(d_bw)
+    if g_loc_iw is not None and g_loc_iw.size >= 1 and w0_meV is not None and float(w0_meV) > 0.0:
+        w0 = float(w0_meV)
+        neg_im_g0 = 2.0 / (w0 + math.hypot(w0, d_val))
+        neg_im_g = -float(np.imag(g_loc_iw[0]))
+        spectral_ratio = neg_im_g / max(1.0e-30, neg_im_g0)
+        if spectral_ratio < 0.20:
+            return True
+        if spectral_ratio > 0.45:
+            return False
+        neg_im0 = -float(np.imag(sig_iw[0]))
+        neg_im1 = -float(np.imag(sig_iw[1]))
+        return bool(neg_im0 > 0.25 * d_val and neg_im0 > 1.02 * neg_im1)
     neg_im0 = -float(np.imag(sig_iw[0]))
     neg_im1 = -float(np.imag(sig_iw[1]))
-    return bool(neg_im0 > 1.0e-9 * float(d_bw) and neg_im0 > 1.02 * neg_im1)
+    return bool(neg_im0 > 0.25 * d_val and neg_im0 > 1.02 * neg_im1)
 
 
 def _validate_dmft_fit_target(fit_target: str) -> str:
@@ -1749,7 +1775,9 @@ def run_ed_dmft(
             phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
         elif abs(u_val) <= 1.0e-12:
             phase = "noninteracting_metal"
-        elif _is_mott_insulating_self_energy(sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw):
+        elif _is_mott_insulating_self_energy(
+            sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw, g_loc_iw=g_loc_fin, w0_meV=float(wn[0])
+        ):
             phase = "mott_insulator"
         else:
             phase = "correlated_fermi_liquid"
@@ -1979,8 +2007,10 @@ def run_ed_dmft(
         phase = "atomic_local_moment_insulator" if (abs(u_val) > 1.0e-12 and abs(occ_fin - 1.0) < 0.12) else "atomic_limit"
     elif abs(u_val) <= 1.0e-12:
         phase = "noninteracting_metal"
-    elif _is_mott_insulating_self_energy(sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw):
-        # In a Mott insulator -Im Sigma(i*w_0) ~ C / w_0 diverges as w_n -> 0
+    elif _is_mott_insulating_self_energy(
+        sig_fin, u_meV=u_val, occ=occ_fin, d_bw=d_bw, g_loc_iw=g_loc_fin, w0_meV=float(wn[0])
+    ):
+        # In a Mott insulator low-frequency spectral weight -Im G(i*w_0) is suppressed relative to U=0
         phase = "mott_insulator"
     else:
         phase = "correlated_fermi_liquid"
@@ -3227,7 +3257,14 @@ def scan_ed_dmft_stm(
             sig_p = (1j * wn_p + mu_p - delta_p) - (1.0 / imp_p.greens_f_matsubara[0])
             branch_p = (
                 "insulating"
-                if _is_mott_insulating_self_energy(sig_p, u_meV=u_p, occ=float(p["occupancy"]), d_bw=d_bw_scan)
+                if _is_mott_insulating_self_energy(
+                    sig_p,
+                    u_meV=u_p,
+                    occ=float(p["occupancy"]),
+                    d_bw=d_bw_scan,
+                    g_loc_iw=imp_p.greens_f_matsubara[0],
+                    w0_meV=float(wn_p[0]),
+                )
                 else "metallic"
             )
             pts_out.append(
@@ -3305,6 +3342,8 @@ def scan_ed_dmft_stm(
                         u_meV=u_i,
                         occ=r_i.occupancy,
                         d_bw=r_i.half_bandwidth_meV,
+                        g_loc_iw=r_i.g_loc_matsubara,
+                        w0_meV=float(r_i.matsubara_omegas_meV[0]),
                     )
                     else "metallic"
                 ),

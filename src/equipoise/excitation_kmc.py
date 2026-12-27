@@ -1736,7 +1736,7 @@ def build_matched_mean_field_f9_engine(
     ji_spec = build_jamison_imbusch_ruby_spec(
         include_2Abar_channel=False,
         normalize_at_K=sp.normalize_at_K,
-        detailed_balance_convention="strict_manifold" if sp.include_2Abar_sublevel else "ji_single_level",
+        detailed_balance_convention="strict_manifold",
         f7_excited_models=sp.f7_excited_models,
         zpl_window_cm_inv=sp.f7_zpl_window_cm_inv,
         A_rad_R_per_s=float(sp.A_rad_R_per_s),
@@ -1744,8 +1744,14 @@ def build_matched_mean_field_f9_engine(
         A_rad_N2_per_s=float(sp.A_rad_N2_per_s),
         A_rad_cluster_per_s=float(sp.A_rad_cluster_per_s),
     )
-    ji_spec["levels"]["S"]["manifold"] = {"Ebar": 0.0, "2Abar": float(sp.delta_2E_K)}
-    ji_spec["levels"]["S"]["A_rad"] = float(sp.A_rad_R_per_s)
+    if sp.include_2Abar_sublevel:
+        ji_spec["levels"]["S"]["manifold"] = {"Ebar": 0.0, "2Abar": float(sp.delta_2E_K)}
+        ji_spec["levels"]["S"]["A_rad"] = float(sp.A_rad_R_per_s)
+    else:
+        ji_spec["levels"]["S"] = {"E": 0.0, "A_rad": float(sp.A_rad_R_per_s), "emits": "R"}
+        for tr in ji_spec["transfers"]:
+            if str(tr.get("from", "")) == "S" and "channel_weight" in tr:
+                tr.pop("channel_weight", None)
     if "manifold" not in ji_spec["levels"]["pair2nn"]:
         ji_spec["levels"]["pair2nn"]["A_rad"] = float(sp.A_rad_N1_per_s)
     if "manifold" not in ji_spec["levels"]["pair4nn"]:

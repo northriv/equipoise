@@ -599,6 +599,8 @@ def _extract_raw_spin_half_bonds_and_geometry(
                         float(np.max(np.abs(exp_map[k] - gsp_map[k]))) <= 1.0e-11 * max_j_ref
                         for k in exp_map
                     )
+            a_pinv = np.linalg.pinv(a_3)  # (3, dim_lat)
+            axis_has_cell_crossing = [False] * dim_lat
             if use_explicit and explicit_bonds is not None:
                 for u_orig, v_orig, jm_raw, dv_raw in explicit_bonds:
                     u_i, v_i = int(u_orig), int(v_orig)
@@ -609,6 +611,13 @@ def _extract_raw_spin_half_bonds_and_geometry(
                     dr_3 = np.zeros(3, dtype=np.float64)
                     dr_3[: min(3, dv_a.size)] = dv_a[: min(3, dv_a.size)]
                     bonds_out.append((s_map[u_i], s_map[v_i], e_scale * jm, dr_3))
+                    if float(np.max(np.abs(jm))) > 1.0e-15:
+                        su = int(g_sp.sublattice_labels[u_i])
+                        sv = int(g_sp.sublattice_labels[v_i])
+                        dc_f = (dr_3 - (taus_3[sv] - taus_3[su])) @ a_pinv
+                        for ax in range(dim_lat):
+                            if abs(float(dc_f[ax])) > 1.0e-6:
+                                axis_has_cell_crossing[ax] = True
             else:
                 for u_orig, v_orig, jm, _ in g_sp.bonds:
                     if u_orig not in s_map or v_orig not in s_map:
@@ -633,21 +642,18 @@ def _extract_raw_spin_half_bonds_and_geometry(
                     for ch_ax in dc_choices:
                         combos = [prev + [val] for prev in combos for val in ch_ax]
                     w_split = 1.0 / float(len(combos))
+                    has_j = float(np.max(np.abs(jm))) > 1.0e-15
                     for dc_vec in combos:
                         dr_3 = np.asarray(dc_vec, dtype=np.float64) @ a_3 + (taus_3[sv] - taus_3[su])
                         bonds_out.append((s_map[u_orig], s_map[v_orig], (e_scale * w_split) * jm, dr_3))
+                        if has_j:
+                            for ax in range(dim_lat):
+                                if dc_vec[ax] != 0:
+                                    axis_has_cell_crossing[ax] = True
 
-            # Exclude periodic axes that have zero bonds projecting along them from stiffness averaging & area!
-            a_pinv = np.linalg.pinv(a_3)  # (3, dim_lat)
-            axis_has_bond = [False] * dim_lat
-            for _u_b, _v_b, _jm_b, _dr_b in bonds_out:
-                if float(np.max(np.abs(_jm_b))) <= 1.0e-15:
-                    continue
-                frac_b = _dr_b @ a_pinv
-                for ax in range(dim_lat):
-                    if abs(float(frac_b[ax])) > 1.0e-9:
-                        axis_has_bond[ax] = True
-            p_idx_active = [ax for ax in p_idx if axis_has_bond[ax]]
+            # Only count periodic axes that actually have bonds crossing unit-cell boundaries along them
+            # (intra-cell buckling or bilayer rungs have zero cell offset and carry no winding along stacking).
+            p_idx_active = [ax for ax in p_idx if axis_has_cell_crossing[ax]]
             p_axes = (
                 0 in p_idx_active,
                 1 in p_idx_active,
@@ -659,6 +665,9 @@ def _extract_raw_spin_half_bonds_and_geometry(
             elif len(p_idx_active) == 1:
                 ax0 = p_idx_active[0]
                 area_2d = float(shp[ax0]) * float(np.linalg.norm(a_3[ax0]))
+            elif len(p_idx_active) == 3:
+                vol_3d = float(shp[0] * shp[1] * shp[2]) * abs(float(np.linalg.det(a_3)))
+                area_2d = vol_3d ** (2.0 / 3.0) if vol_3d > 1.0e-18 else float(n_sites)
             elif dim_lat == 2:
                 area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
             elif dim_lat == 1:
@@ -2009,7 +2018,13 @@ def run_sse_thermodynamics(
         chi_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_par * g_par)
         chi_perp_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_perp * g_perp)
         active_p_axes = [ax for ax in range(3) if lat.periodic_axes[ax]]
-        b_mag_T = float(np.linalg.norm(np.asarray(field_tesla, dtype=np.float64).reshape(3))) if field_tesla is not None else 0.0
+        if field_tesla is not None:
+            b_mag_T = float(np.linalg.norm(np.asarray(field_tesla, dtype=np.float64).reshape(3)))
+        elif abs(float(lat.chi_vv_parallel_emu_per_mol)) > 0.0 and abs(g_par) > 1.0e-12:
+            # Recover effective applied field along quantization axis from spec's Zeeman field
+            b_mag_T = float(np.mean(lat.site_fields_z_meV)) / (g_par * MUB_MEV_PER_T)
+        else:
+            b_mag_T = 0.0
         emu_to_mub_per_t = float(MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
         m_vv_muB = float(lat.chi_vv_parallel_emu_per_mol) * emu_to_mub_per_t * b_mag_T
 
@@ -2795,7 +2810,14 @@ def estimate_quasi2d_neel_temperature(
             and float(szz_L[0]) > 1.25 * max(1.0e-12, float(szz_L[-1]))
             and float(chizz_L[0]) > 1.50 * max(1.0e-12, float(chizz_L[-1]))
         )
-        if ising_growing:
+        ising_dominant = (
+            float(np.max(chizz_L)) >= chi_crit
+            or (
+                float(np.max(szz_L)) > 0.5
+                and float(np.max(chizz_L)) > 2.0 * max(1.0e-12, float(np.max(chi_L)))
+            )
+        )
+        if ising_growing or ising_dominant:
             import warnings as _warnings
             _warnings.warn(
                 "Longitudinal staggered S^z correlations grow on cooling (easy-axis Ising-like regime); "
@@ -3206,9 +3228,15 @@ def reconstruct_sse_thermodynamic_curves(
         sol, u_fit_j, gamma_fit, s_fit, chi2_u, a_eff = _solve_reg(reg_eff)
 
     c_fit = t_arr * gamma_fit
-    # Propagate statistical covariance `(A^T A)^{-1}` (including `S(T_0)` offset) and regularization bias onto `S(T)`
+    # Propagate statistical covariance `(A^T A)^{-1}` (including `S(T_0)` offset) and regularization bias onto `S(T)`.
+    # Symmetrically equilibrate columns to unit diagonal before `pinv` so mixed physical units (`u_0`, `S(T_0)`, `gamma_i`)
+    # remain scale-invariant across arbitrary exchange energy scales `J`.
     ata_eff = a_eff.T @ a_eff
-    cov_sol = np.linalg.pinv(ata_eff, rcond=1.0e-10)
+    diag_ata = np.diag(ata_eff)
+    scale_inv = np.where(diag_ata > 0.0, 1.0 / np.sqrt(np.maximum(diag_ata, 1.0e-300)), 0.0)
+    ata_scaled = (ata_eff * scale_inv[:, None]) * scale_inv[None, :]
+    cov_scaled = np.linalg.pinv(ata_scaled, rcond=1.0e-10)
+    cov_sol = (cov_scaled * scale_inv[:, None]) * scale_inv[None, :]
     cov_sg = cov_sol[1:, 1:]
     s_var_stat = np.maximum(0.0, np.einsum("ij,jk,ik->i", w_s_full, cov_sg, w_s_full)) * max(1.0, chi2_u)
     s_bias = np.abs(s_fit - s_ref)

@@ -1524,13 +1524,8 @@ def _solve_multiphase_cvd_equilibrium(
         f_sub = float(np.dot(y_v, g_sites) + kbt * ent + 0.5 * float(y_v @ (om_mat @ y_v)))
         return float(sol_s.base_gibbs_eV_per_fu(temperature_K) + float(sub.site_multiplicity) * f_sub)
 
-    def _binary_binodal(sol_s: SolidSolutionPhaseSpec) -> Optional[Tuple[float, float]]:
+    def _pair_binodal(om: float) -> Optional[Tuple[float, float]]:
         """Exact symmetric regular-solution binodal `(y_lo, y_hi)` when `omega > 2 k_B T`."""
-        sub = sol_s.sublattice
-        if len(sub.species) != 2:
-            return None
-        om_mat = sub.interaction_matrix()
-        om = float(om_mat[0, 1])
         if om <= 2.0 * kbt * (1.0 + 1.0e-7):
             return None
         w_om = om / kbt
@@ -1544,13 +1539,26 @@ def _solve_multiphase_cvd_equilibrium(
         y_lo = 0.5 * (lo + hi)
         return (y_lo, 1.0 - y_lo)
 
+    def _binary_binodal(sol_s: SolidSolutionPhaseSpec) -> Optional[Tuple[float, float]]:
+        """Exact symmetric regular-solution binodal `(y_lo, y_hi)` when `omega > 2 k_B T`."""
+        sub = sol_s.sublattice
+        if len(sub.species) != 2:
+            return None
+        om_mat = sub.interaction_matrix()
+        return _pair_binodal(float(om_mat[0, 1]))
+
     def _gas_from_lam(lam_red: np.ndarray, eta: float) -> Tuple[np.ndarray, float]:
         log_x = a_red.T @ lam_red - g_gas_red_kbt
         x = np.exp(np.clip(log_x, -700.0, 50.0))
         n_g = math.exp(max(-700.0, min(50.0, float(eta))))
         return x, n_g
 
-    def _build_gas_result(lam_red: np.ndarray, eta: float) -> GasEquilibriumResult:
+    def _build_gas_result(
+        lam_red: np.ndarray,
+        eta: float,
+        *,
+        element_conservation_max_error: float = 0.0,
+    ) -> GasEquilibriumResult:
         x, n_g = _gas_from_lam(lam_red, eta)
         x_sum = max(1.0e-300, float(np.sum(x)))
         x_norm = x / x_sum
@@ -1600,7 +1608,7 @@ def _solve_multiphase_cvd_equilibrium(
             element_potentials_eV=el_pots,
             gibbs_free_energy_eV=float(g_ev),
             helmholtz_free_energy_eV=float(f_ev),
-            element_conservation_max_error=0.0,
+            element_conservation_max_error=float(element_conservation_max_error),
             kkt_max_residual_eV=float(kkt_res),
         )
 
@@ -1950,47 +1958,81 @@ def _solve_multiphase_cvd_equilibrium(
                 m_vec = np.concatenate(m_parts) if m_parts else np.zeros(0, dtype=np.float64)
                 continue
 
-            # Check miscibility-gap splitting for any active continuous binary solid solution
+            # Check miscibility-gap splitting for any active continuous solid solution
+            # (handles both strict binaries and multicomponent solutions with absent/dilute extra species)
             split_happened = False
             new_items: List[Dict[str, Any]] = []
             new_m_parts: List[np.ndarray] = []
             for it, mp in zip(active_items, m_parts):
-                if it["kind"] == "ss":
-                    binodal = _binary_binodal(it["sol"])
-                    if binodal is not None and len(it["species"]) == 2:
-                        y_lo, y_hi = binodal
-                        m_tot = float(np.sum(mp))
-                        y1 = float(mp[1]) / max(1.0e-300, m_tot)
-                        if y_lo + 1.0e-5 < y1 < y_hi - 1.0e-5:
-                            sol_s = it["sol"]
-                            sp0, sp1 = it["species"][0], it["species"][1]
-                            s_frac = (y1 - y_lo) / (y_hi - y_lo)
-                            y_map_lo = {sp0: 1.0 - y_lo, sp1: y_lo}
-                            y_map_hi = {sp0: 1.0 - y_hi, sp1: y_hi}
-                            it_lo = _make_fixed_item(
-                                sol_s.name,
-                                sol_s.composition_for_site_fractions(y_map_lo),
-                                _ss_gibbs_eV_per_fu(sol_s, y_map_lo),
-                                site_fracs=y_map_lo,
-                                binodal_parent=sol_s.name,
-                            )
-                            it_hi = _make_fixed_item(
-                                sol_s.name,
-                                sol_s.composition_for_site_fractions(y_map_hi),
-                                _ss_gibbs_eV_per_fu(sol_s, y_map_hi),
-                                site_fracs=y_map_hi,
-                                binodal_parent=sol_s.name,
-                            )
-                            if it_lo is not None and it_hi is not None:
-                                new_items.extend([it_lo, it_hi])
-                                new_m_parts.extend(
-                                    [
-                                        np.array([max(1.0e-10, (1.0 - s_frac) * m_tot)], dtype=np.float64),
-                                        np.array([max(1.0e-10, s_frac * m_tot)], dtype=np.float64),
-                                    ]
-                                )
-                                split_happened = True
+                if it["kind"] == "ss" and len(it["species"]) >= 2:
+                    sol_s = it["sol"]
+                    sub_s = sol_s.sublattice
+                    sp_act = list(it["species"])
+                    all_sp = list(it["all_species"])
+                    om_mat_s = sub_s.interaction_matrix()
+                    sp_to_sub_idx = {s: idx_sub for idx_sub, s in enumerate(sub_s.species)}
+                    m_tot = float(np.sum(mp))
+                    y_act = mp / max(1.0e-300, m_tot)
+                    # Find dominant pair (a, b) with omega_ab > 2 k_B T whose conditional fraction lies inside the binodal
+                    best_split = None
+                    best_dg_split = -1.0e-7
+                    y_curr_full = {s: 0.0 for s in all_sp}
+                    for i_a, s_a in enumerate(sp_act):
+                        y_curr_full[s_a] = float(y_act[i_a])
+                    g_curr = _ss_gibbs_eV_per_fu(sol_s, y_curr_full)
+                    for i_a in range(len(sp_act)):
+                        for i_b in range(i_a + 1, len(sp_act)):
+                            sa, sb = sp_act[i_a], sp_act[i_b]
+                            pair_sum = float(y_act[i_a] + y_act[i_b])
+                            if pair_sum < 0.85:
                                 continue
+                            om_ab = float(om_mat_s[sp_to_sub_idx[sa], sp_to_sub_idx[sb]])
+                            binodal = _pair_binodal(om_ab)
+                            if binodal is None:
+                                continue
+                            y_lo, y_hi = binodal
+                            y_rel_b = float(y_act[i_b]) / max(1.0e-300, pair_sum)
+                            if not (y_lo + 1.0e-5 < y_rel_b < y_hi - 1.0e-5):
+                                continue
+                            s_frac = (y_rel_b - y_lo) / (y_hi - y_lo)
+                            y_map_lo = {s: float(y_curr_full[s]) for s in all_sp}
+                            y_map_hi = {s: float(y_curr_full[s]) for s in all_sp}
+                            y_map_lo[sa] = pair_sum * (1.0 - y_lo)
+                            y_map_lo[sb] = pair_sum * y_lo
+                            y_map_hi[sa] = pair_sum * (1.0 - y_hi)
+                            y_map_hi[sb] = pair_sum * y_hi
+                            g_lo = _ss_gibbs_eV_per_fu(sol_s, y_map_lo)
+                            g_hi = _ss_gibbs_eV_per_fu(sol_s, y_map_hi)
+                            dg_split = ((1.0 - s_frac) * g_lo + s_frac * g_hi) - g_curr
+                            if dg_split < best_dg_split:
+                                best_dg_split = dg_split
+                                best_split = (s_frac, y_map_lo, g_lo, y_map_hi, g_hi)
+                    if best_split is not None:
+                        s_frac, y_map_lo, g_lo, y_map_hi, g_hi = best_split
+                        it_lo = _make_fixed_item(
+                            sol_s.name,
+                            sol_s.composition_for_site_fractions(y_map_lo),
+                            g_lo,
+                            site_fracs=y_map_lo,
+                            binodal_parent=sol_s.name,
+                        )
+                        it_hi = _make_fixed_item(
+                            sol_s.name,
+                            sol_s.composition_for_site_fractions(y_map_hi),
+                            g_hi,
+                            site_fracs=y_map_hi,
+                            binodal_parent=sol_s.name,
+                        )
+                        if it_lo is not None and it_hi is not None:
+                            new_items.extend([it_lo, it_hi])
+                            new_m_parts.extend(
+                                [
+                                    np.array([max(1.0e-10, (1.0 - s_frac) * m_tot)], dtype=np.float64),
+                                    np.array([max(1.0e-10, s_frac * m_tot)], dtype=np.float64),
+                                ]
+                            )
+                            split_happened = True
+                            continue
                 new_items.append(it)
                 new_m_parts.append(mp)
             if split_happened:
@@ -2194,16 +2236,21 @@ def _solve_multiphase_cvd_equilibrium(
         m_vec = np.concatenate(m_parts)
 
     # Assemble final equilibrium gas state, deposited moles, solid-solution fractions, and immiscible splits
-    eq_final = _build_gas_result(lam_red, eta_gas)
+    eq_final_raw = _build_gas_result(lam_red, eta_gas)
     dep_moles: Dict[str, float] = {}
     ss_active_cols: Dict[str, List[Tuple[float, Dict[str, float]]]] = {}
     m_parts_final = _split_m_by_item(active_items, m_vec)
+    solid_els_phys = np.zeros(len(active_els), dtype=np.float64)
     for it, mp in zip(active_items, m_parts_final):
         nm = it["name"]
         m_phys = float(np.sum(mp) * b_scale)
         if m_phys <= 1.0e-11 * b_scale:
             continue
         dep_moles[nm] = dep_moles.get(nm, 0.0) + m_phys
+        if it["kind"] == "fixed":
+            solid_els_phys += it["nu_act"] * (float(mp[0]) * b_scale)
+        else:
+            solid_els_phys += (it["nu_act_mat"] @ mp) * b_scale
         if it["kind"] == "ss":
             mt = float(np.sum(mp))
             y_map = {s: 0.0 for s in it["all_species"]}
@@ -2212,6 +2259,29 @@ def _solve_multiphase_cvd_equilibrium(
             ss_active_cols.setdefault(nm, []).append((m_phys, y_map))
         elif it["site_fracs"] is not None:
             ss_active_cols.setdefault(nm, []).append((m_phys, dict(it["site_fracs"])))
+
+    # Compute actual element conservation error across gas + deposited solids vs feed
+    gas_els_phys = np.zeros(len(active_els), dtype=np.float64)
+    for col, sp_idx in enumerate(active_sp_indices):
+        nm_g = gas_model.species_names[sp_idx]
+        n_g_sp = float(eq_final_raw.species_moles.get(nm_g, 0.0))
+        if n_g_sp > 0.0:
+            gas_els_phys += a_act[:, col] * n_g_sp
+    b_target_phys = b0 * b_scale
+    el_cons_err = float(
+        np.max(np.abs((gas_els_phys + solid_els_phys) - b_target_phys) / np.maximum(1.0e-30, b_target_phys))
+    ) if len(active_els) > 0 else 0.0
+    eq_final = _build_gas_result(lam_red, eta_gas, element_conservation_max_error=el_cons_err)
+    if el_cons_err > 1.0e-3:
+        import warnings
+
+        warnings.warn(
+            f"Coupled gas-solid equilibrium at T={float(temperature_K):.1f} K, P={p_tot:.3e} bar "
+            f"did not achieve element balance (max relative error {el_cons_err:.3e}, "
+            f"KKT residual {eq_final.kkt_max_residual_eV:.3e} eV).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     has_immiscible_split = False
     immiscible_splits: Dict[str, Tuple[Tuple[float, Dict[str, float]], ...]] = {}

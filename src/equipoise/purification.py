@@ -3185,7 +3185,7 @@ def run_purification_thermodynamics(
         conv_warnings: List[str] = []
         is_converged = True
         max_chi_used_all = int(np.max(base_traj["max_chi"])) if base_traj["max_chi"].size > 0 else 1
-        if max_disc > 1.0e-4 or cum_disc > 5.0e-3:
+        if max_disc > 4.0e-5 or cum_disc > 5.0e-3:
             is_converged = False
             conv_warnings.append(
                 f"SVD truncation exceeded threshold at chi_max={int(chi_max)} "

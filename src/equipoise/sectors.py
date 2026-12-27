@@ -433,7 +433,22 @@ class SectorDecomposition:
             sec_idx += 1
 
         # Lattice coordinates
-        if sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+        has_explicit_positions = True
+        if sp.site_positions is not None:
+            pos_raw = np.asarray(sp.site_positions, dtype=np.float64)
+            if pos_raw.ndim == 1:
+                pos_raw = pos_raw.reshape(-1, 1)
+            vac = set(int(v) for v in (sp.vacancy_sites or ()))
+            if vac and pos_raw.shape[0] == n_sites + len(vac):
+                active = [i for i in range(pos_raw.shape[0]) if i not in vac]
+                pos = pos_raw[active].copy()
+            elif pos_raw.shape[0] == n_sites:
+                pos = pos_raw.copy()
+            else:
+                raise ValueError(
+                    f"site_positions has {pos_raw.shape[0]} rows, expected {n_sites} active sites."
+                )
+        elif sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
             hc = KitaevHoneycombModel(sp.l1, sp.l2)
             a1 = np.array([1.0, 0.0], dtype=np.float64)
             a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
@@ -445,6 +460,9 @@ class SectorDecomposition:
                     pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
         elif sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
             pos = sp.to_frustrated_2d_model().site_positions.copy()
+        elif sp.family in ("custom_spin_lattice", "custom_graph"):
+            has_explicit_positions = False
+            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
         else:
             pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
 
@@ -459,7 +477,7 @@ class SectorDecomposition:
             site_positions=pos,
             g_tensor=g_mat,
             van_vleck_chi_emu_per_mol=vv_mat,
-            metadata={"family": sp.family, "inv_pos": inv_pos},
+            metadata={"family": sp.family, "inv_pos": inv_pos, "has_explicit_positions": has_explicit_positions},
         )
 
     @classmethod
@@ -1782,6 +1800,10 @@ class InterSectorOperator:
     ) -> "InterSectorOperator":
         """Momentum-space spin raising operator `S_q^+ = N^{-1/2} sum_j exp(-i q . r_j) S_j^+` (`Delta S^z = +1`)."""
         qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        if not decomp.metadata.get("has_explicit_positions", True) and float(np.linalg.norm(qv)) > 1.0e-12:
+            raise ValueError(
+                "Cannot evaluate momentum-space spin operator at q != 0 for a custom spin graph without explicit site_positions."
+            )
         phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
         return cls._u1_ladder_or_z_weights(
             decomp, site_weights=phases, delta_two_sz=+2, op_name=f"S^+(q={qv.tolist()})"
@@ -1795,6 +1817,10 @@ class InterSectorOperator:
     ) -> "InterSectorOperator":
         """Momentum-space spin lowering operator `S_q^- = N^{-1/2} sum_j exp(-i q . r_j) S_j^-` (`Delta S^z = -1`)."""
         qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        if not decomp.metadata.get("has_explicit_positions", True) and float(np.linalg.norm(qv)) > 1.0e-12:
+            raise ValueError(
+                "Cannot evaluate momentum-space spin operator at q != 0 for a custom spin graph without explicit site_positions."
+            )
         phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
         return cls._u1_ladder_or_z_weights(
             decomp, site_weights=phases, delta_two_sz=-2, op_name=f"S^-(q={qv.tolist()})"
@@ -1808,6 +1834,10 @@ class InterSectorOperator:
     ) -> "InterSectorOperator":
         """Momentum-space longitudinal spin `S_q^z = N^{-1/2} sum_j exp(-i q . r_j) S_j^z` (`Delta S^z = 0`)."""
         qv = np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+        if not decomp.metadata.get("has_explicit_positions", True) and float(np.linalg.norm(qv)) > 1.0e-12:
+            raise ValueError(
+                "Cannot evaluate momentum-space spin operator at q != 0 for a custom spin graph without explicit site_positions."
+            )
         phases = np.exp(-1j * (decomp.site_positions @ qv)) / math.sqrt(float(decomp.num_sites))
         return cls._u1_ladder_or_z_weights(
             decomp, site_weights=phases, delta_two_sz=0, op_name=f"S^z(q={qv.tolist()})"
@@ -1839,6 +1869,10 @@ class InterSectorOperator:
             q_Zero = True
         else:
             qv = np.zeros(decomp.site_positions.shape[1]) if q_vector is None else np.atleast_1d(np.asarray(q_vector, dtype=np.float64))
+            if not decomp.metadata.get("has_explicit_positions", True) and float(np.linalg.norm(qv)) > 1.0e-12:
+                raise ValueError(
+                    "Cannot evaluate momentum-space magnetic moment at q != 0 for a custom spin graph without explicit site_positions."
+                )
             norm_f = 1.0 if total_sum else (1.0 / math.sqrt(float(n)))
             base_w = np.exp(-1j * (decomp.site_positions @ qv)) * norm_f
             q_Zero = bool(np.linalg.norm(qv) <= 1.0e-12)
@@ -2949,7 +2983,11 @@ class SectorResolvedThermalSolver:
             active_transition_blocks=n_active_blks,
             elapsed_s=time.perf_counter() - t0,
             g_tensor=np.asarray(self.decomp.g_tensor, dtype=np.float64).copy(),
-            site_positions=np.asarray(self.decomp.site_positions, dtype=np.float64).copy(),
+            site_positions=(
+                np.asarray(self.decomp.site_positions, dtype=np.float64).copy()
+                if self.decomp.metadata.get("has_explicit_positions", True)
+                else None
+            ),
             site_resolved_chi_tensor_ion_meV_inv=site_chi_out,
         )
 
@@ -3597,7 +3635,11 @@ class SectorResolvedThermalSolver:
             active_transition_blocks=n_active_blks,
             elapsed_s=time.perf_counter() - t0,
             g_tensor=np.asarray(self.decomp.g_tensor, dtype=np.float64).copy(),
-            site_positions=np.asarray(self.decomp.site_positions, dtype=np.float64).copy(),
+            site_positions=(
+                np.asarray(self.decomp.site_positions, dtype=np.float64).copy()
+                if self.decomp.metadata.get("has_explicit_positions", True)
+                else None
+            ),
         )
 
     def solve_fermionic_greens(

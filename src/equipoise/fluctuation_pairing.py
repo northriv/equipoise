@@ -1896,36 +1896,77 @@ def classify_pairing_symmetry(
             levels[-1].append(a)
         else:
             levels.append([a])
-    sheets = np.unique(fs.sheet)
-    out: List[Dict[str, Any]] = []
-    for members in levels:
+    def _project_subspace(members: List[int]) -> Tuple[List[float], Dict[str, float], Dict[str, float], str, float]:
         y = solution.gaps[:, members] * sw[:, None]
-        chars: List[float] = []
+        chars_loc: List[float] = []
         for perm, _e in perms:
             moved = y[perm]
             if len(members) == 1:
                 denom_c = float(np.linalg.norm(y) * np.linalg.norm(moved))
-                chars.append(float(np.real(np.sum(np.conj(y) * moved))) / max(denom_c, 1.0e-300))
+                chars_loc.append(float(np.real(np.sum(np.conj(y) * moved))) / max(denom_c, 1.0e-300))
             else:
-                chars.append(float(np.real(np.sum(np.conj(y) * moved))))
-        mult: Dict[str, float] = {}
-        sub_dim: Dict[str, float] = {}
+                chars_loc.append(float(np.real(np.sum(np.conj(y) * moved))))
+        mult_loc: Dict[str, float] = {}
+        sub_dim_loc: Dict[str, float] = {}
         for irrep, row in table.items():
-            mult[irrep] = float(sum(row[t] * c for t, c in zip(types, chars))) / float(len(ops))
-            sub_dim[irrep] = float(row["E"]) * mult[irrep]
-        label = "+".join(f"{k}" for k, v in sub_dim.items() if v > 0.5) if sub_dim else "unlabelled"
-        purity = max(sub_dim.values()) / max(sum(abs(v) for v in sub_dim.values()), 1.0e-300) if sub_dim else 0.0
+            mult_loc[irrep] = float(sum(row[t] * c for t, c in zip(types, chars_loc))) / float(len(ops))
+            sub_dim_loc[irrep] = float(row["E"]) * mult_loc[irrep]
+        lbl_loc = "+".join(f"{k}" for k, v in sub_dim_loc.items() if v > 0.5) if sub_dim_loc else "unlabelled"
+        pur_loc = (
+            max(sub_dim_loc.values()) / max(sum(abs(v) for v in sub_dim_loc.values()), 1.0e-300)
+            if sub_dim_loc
+            else 0.0
+        )
+        return chars_loc, mult_loc, sub_dim_loc, (lbl_loc or "unlabelled"), float(pur_loc)
+
+    # Merge adjacent singleton levels that both project onto the same 2D irrep (e.g. E2g on hexagonal
+    # lattices where rectangular k-mesh discretization splits the degenerate doublet by ~0.5-3%).
+    merged_levels: List[List[int]] = []
+    idx_l = 0
+    while idx_l < len(levels):
+        cur = levels[idx_l]
+        if len(cur) == 1 and idx_l + 1 < len(levels) and len(levels[idx_l + 1]) == 1:
+            nxt = levels[idx_l + 1]
+            _, _, _, lbl_cur, pur_cur = _project_subspace(cur)
+            _, _, _, lbl_nxt, pur_nxt = _project_subspace(nxt)
+            if (
+                lbl_cur == lbl_nxt
+                and lbl_cur in table
+                and int(table[lbl_cur]["E"]) == 2
+                and pur_cur > 0.75
+                and pur_nxt > 0.75
+                and abs(vals[cur[0]] - vals[nxt[0]]) <= 0.15 * max(abs(vals[cur[0]]), abs(vals[nxt[0]]), scale)
+            ):
+                merged_levels.append([cur[0], nxt[0]])
+                idx_l += 2
+                continue
+        merged_levels.append(cur)
+        idx_l += 1
+
+    sheets = np.unique(fs.sheet)
+    out: List[Dict[str, Any]] = []
+    for members in merged_levels:
+        chars, mult, sub_dim, label, purity = _project_subspace(members)
+        ev_list = [float(vals[a]) for a in members]
+        split_abs = float(max(ev_list) - min(ev_list)) if len(ev_list) > 1 else 0.0
+        split_rel = split_abs / max(abs(ev_list[0]), scale, 1.0e-300) if len(ev_list) > 1 else 0.0
         entry: Dict[str, Any] = {
             "indices": list(members),
-            "eigenvalues": [float(vals[a]) for a in members],
+            "eigenvalues": ev_list,
             "degeneracy": len(members),
             "point_group": group,
-            "irrep": label or "unlabelled",
+            "irrep": label,
             "irrep_multiplicities": mult,
             "irrep_purity": float(purity),
             "characters": dict(zip([f"{t}#{i}" for i, t in enumerate(types)], chars)),
             "hint": _IRREP_HINTS.get(label, ""),
+            "mesh_splitting": split_abs,
+            "mesh_splitting_rel": float(split_rel),
         }
+        if len(members) > 1 and split_abs > deg_tol_eff * scale:
+            entry["mesh_splitting_note"] = (
+                f"Degenerate irrep {label} split by {split_abs:.4g} ({split_rel:.2%}) due to finite k-mesh discretization."
+            )
         if len(members) == 1:
             g = solution.gaps[:, members[0]]
             gmax = max(float(np.max(np.abs(g))), 1.0e-300)
@@ -3172,6 +3213,7 @@ def compare_weak_and_strong_pairing(
         from .multilayer_hubbard import MultilayerHubbardModel
         from .tj_model import TJLatticeModel
 
+        can_build_mh = True
         if mh_ref_model is not None:
             mh_ed = dict(mh_ref_model.exact_sector_ed(compute_gap=False, use_cpp=True))
             t_v = float(mh_ref_model.t)
@@ -3190,19 +3232,22 @@ def compare_weak_and_strong_pairing(
             lx_m, ly_m = int(shp[0]), int(shp[1] if len(shp) > 1 else 1)
             bcx_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[0])
             bcy_m = str(cluster_bc if isinstance(cluster_bc, str) else cluster_bc[1])
+            unrep_reasons: List[str] = []
+            if int(wtb.num_wann) != nl_m:
+                unrep_reasons.append(f"multi-orbital model (num_wann={wtb.num_wann} != n_layers={nl_m})")
             r_10 = wtb._find_r_index((1, 0, 0))
             r_01 = wtb._find_r_index((0, 1, 0))
-            t_v = abs(float(np.real(wtb.h_r_meV[r_10, 0, 0] / wtb.ndegen[r_10]))) if r_10 is not None else 1.0
+            h10_00 = float(np.real(wtb.h_r_meV[r_10, 0, 0] / wtb.ndegen[r_10])) if r_10 is not None else -1.0
+            t_v = abs(h10_00) if r_10 is not None else 1.0
             t_y = abs(float(np.real(wtb.h_r_meV[r_01, 0, 0] / wtb.ndegen[r_01]))) if r_01 is not None else t_v
             if t_v <= 1.0e-12:
                 t_v = 1.0
-            if abs(t_y - t_v) > 1.0e-6 * max(t_v, t_y, 1.0):
-                extra_caveats.append(
-                    f"Anisotropic in-plane hopping (t_x={t_v:.4g}, t_y={t_y:.4g}) cannot be represented "
-                    "by isotropic MultilayerHubbardModel / TJLatticeModel; hubbard_ed and tj_ed use t=t_x."
-                )
+            tol_h = 1.0e-6 * max(t_v, t_y, 1.0)
+            if abs(t_y - t_v) > tol_h:
+                unrep_reasons.append(f"anisotropic in-plane hopping (t_x={t_v:.4g}, t_y={t_y:.4g})")
             r_11 = wtb._find_r_index((1, 1, 0))
-            tp_v = -float(np.real(wtb.h_r_meV[r_11, 0, 0] / wtb.ndegen[r_11])) if r_11 is not None else 0.0
+            h11_00 = float(np.real(wtb.h_r_meV[r_11, 0, 0] / wtb.ndegen[r_11])) if r_11 is not None else 0.0
+            tp_v = -h11_00
             r_00 = wtb._find_r_index((0, 0, 0))
             lp_m = None
             if r_00 is not None and wtb.num_wann >= nl_m:
@@ -3210,95 +3255,202 @@ def compare_weak_and_strong_pairing(
                 if any(abs(v - diag_00[0]) > 1.0e-12 for v in diag_00):
                     lp_m = tuple(v - diag_00[0] for v in diag_00)
             if nl_m >= 2 and r_00 is not None and wtb.num_wann >= 2:
-                tperp_v = abs(float(np.real(wtb.h_r_meV[r_00, 0, 1] / wtb.ndegen[r_00])))
+                h00_01 = float(np.real(wtb.h_r_meV[r_00, 0, 1] / wtb.ndegen[r_00]))
+                tperp_v = abs(h00_01)
             else:
+                h00_01 = 0.0
                 tperp_v = 0.0
+
+            # Audit every hopping term in wtb.h_r_meV for exact representability by MultilayerHubbardModel
+            nn_vecs = {(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)}
+            nnn_vecs = {(1, 1, 0), (1, -1, 0), (-1, 1, 0), (-1, -1, 0)}
+            has_layer_diff_t = False
+            has_diag_interlayer = False
+            has_other_hop = False
+            has_complex_hop = False
+            nn_seen: Dict[Tuple[int, Tuple[int, int, int]], float] = {}
+            nnn_seen: Dict[Tuple[int, Tuple[int, int, int]], float] = {}
+            for r_idx in range(len(wtb.r_vectors)):
+                rv = (int(wtb.r_vectors[r_idx, 0]), int(wtb.r_vectors[r_idx, 1]), int(wtb.r_vectors[r_idx, 2]))
+                h_mat = wtb.h_r_meV[r_idx] / float(wtb.ndegen[r_idx])
+                if float(np.max(np.abs(np.imag(h_mat)))) > tol_h:
+                    has_complex_hop = True
+                h_re = np.real(h_mat)
+                for i_o in range(int(wtb.num_wann)):
+                    for j_o in range(int(wtb.num_wann)):
+                        v_ij = float(h_re[i_o, j_o])
+                        if rv == (0, 0, 0):
+                            if i_o == j_o:
+                                continue
+                            if abs(i_o - j_o) == 1:
+                                if abs(v_ij - h00_01) > tol_h:
+                                    has_layer_diff_t = True
+                            elif abs(v_ij) > tol_h:
+                                has_other_hop = True
+                        elif rv in nn_vecs:
+                            if i_o == j_o:
+                                nn_seen[(i_o, rv)] = v_ij
+                            elif abs(v_ij) > tol_h:
+                                has_diag_interlayer = True
+                        elif rv in nnn_vecs:
+                            if i_o == j_o:
+                                nnn_seen[(i_o, rv)] = v_ij
+                            elif abs(v_ij) > tol_h:
+                                has_diag_interlayer = True
+                        else:
+                            if abs(v_ij) > tol_h:
+                                has_other_hop = True
+            for l_i in range(nl_m):
+                for rv in nn_vecs:
+                    if abs(nn_seen.get((l_i, rv), 0.0) - h10_00) > tol_h:
+                        has_layer_diff_t = True
+                for rv in nnn_vecs:
+                    if abs(nnn_seen.get((l_i, rv), 0.0) - h11_00) > tol_h:
+                        has_layer_diff_t = True
+            if has_complex_hop:
+                unrep_reasons.append("complex hopping matrix elements")
+            if has_diag_interlayer:
+                unrep_reasons.append("off-vertical/diagonal interlayer hopping")
+            if has_layer_diff_t:
+                unrep_reasons.append("layer-dependent or anisotropic intralayer/interlayer hopping")
+            if has_other_hop:
+                unrep_reasons.append("longer-range or non-adjacent-layer hopping")
+
             dens_idx_k = kern_str.pairs.density_indices()
             u_diag = np.real(np.diag(kern_str.u_spin)[dens_idx_k])
             u_v = float(np.mean(u_diag)) if (u_diag.size > 0 and float(np.mean(u_diag)) > 1.0e-12) else float(strong_hubbard_u_over_t) * t_v
             if u_diag.size > 1 and float(np.ptp(u_diag)) > 1.0e-6 * max(u_v, 1.0):
-                extra_caveats.append(
-                    f"Layer-dependent Hubbard U ({u_diag.tolist()}) is averaged to U={u_v:.4g} in "
-                    "MultilayerHubbardModel / TJLatticeModel."
-                )
-            jp_bare = 0.0
+                unrep_reasons.append(f"layer-dependent Hubbard U ({u_diag.tolist()})")
+
+            jp_by_rung: Dict[int, float] = {l_i: 0.0 for l_i in range(max(0, nl_m - 1))}
+            has_unrep_ex = False
             for _a, _b, _r, _jv in kern_str.metadata.get("intersite_exchange_bonds", ()):
-                if tuple(_r) == (0, 0) and _a != _b:
-                    jp_bare = float(_jv)
-                    break
-            v_in_vals: List[float] = []
-            v_perp_vals: List[float] = []
+                jv_f = float(_jv)
+                if abs(jv_f) <= 1.0e-12:
+                    continue
+                if tuple(_r) == (0, 0) and abs(int(_a) - int(_b)) == 1:
+                    rk = min(int(_a), int(_b))
+                    jp_by_rung[rk] = jp_by_rung.get(rk, 0.0) + jv_f
+                else:
+                    has_unrep_ex = True
+            jp_vals = list(jp_by_rung.values())
+            jp_bare = float(jp_vals[0]) if jp_vals else 0.0
+            if jp_vals and any(abs(v - jp_bare) > 1.0e-6 * max(abs(jp_bare), 1.0) for v in jp_vals):
+                has_unrep_ex = True
+            if has_unrep_ex:
+                unrep_reasons.append("in-plane or non-uniform intersite exchange bonds")
+
+            vx_by_l: List[float] = [0.0] * nl_m
+            vy_by_l: List[float] = [0.0] * nl_m
+            vp_by_rung: Dict[int, float] = {l_i: 0.0 for l_i in range(max(0, nl_m - 1))}
+            has_unrep_v = False
             for _a, _b, _r, _vv in kern_str.metadata.get("intersite_density_bonds", ()):
-                if _a == _b and tuple(_r) in ((1, 0), (0, 1), (-1, 0), (0, -1)):
-                    v_in_vals.append(float(_vv))
-                elif _a != _b and tuple(_r) == (0, 0):
-                    v_perp_vals.append(float(_vv))
-            v_in_m = float(np.mean(v_in_vals)) if v_in_vals else 0.0
-            v_perp_m = float(np.mean(v_perp_vals)) if v_perp_vals else 0.0
-            nu_m = (n_elec_int + (n_elec_int & 1)) // 2
-            nd_m = n_elec_int - nu_m
-            mh_tmp = MultilayerHubbardModel(
-                lx_m,
-                ly_m,
-                nl_m,
-                bc_x=bcx_m,
-                bc_y=bcy_m,
-                t=t_v,
-                t_prime=tp_v,
-                t_perp=tperp_v,
-                U=u_v,
-                J_perp=jp_bare,
-                V_intra=v_in_m,
-                V_perp=v_perp_m,
-                layer_potentials=lp_m,
-                n_up=nu_m,
-                n_down=nd_m,
-            )
-            mh_ed = dict(mh_tmp.exact_sector_ed(compute_gap=False, use_cpp=True))
+                vv_f = float(_vv)
+                if abs(vv_f) <= 1.0e-12:
+                    continue
+                ia, ib, rt = int(_a), int(_b), tuple(_r)
+                if ia == ib and 0 <= ia < nl_m and rt in ((1, 0), (-1, 0)):
+                    vx_by_l[ia] += vv_f
+                elif ia == ib and 0 <= ia < nl_m and rt in ((0, 1), (0, -1)):
+                    vy_by_l[ia] += vv_f
+                elif abs(ia - ib) == 1 and rt == (0, 0):
+                    rk = min(ia, ib)
+                    vp_by_rung[rk] = vp_by_rung.get(rk, 0.0) + vv_f
+                else:
+                    has_unrep_v = True
+            v_in_all = vx_by_l + vy_by_l
+            v_in_m = float(v_in_all[0]) if v_in_all else 0.0
+            if v_in_all and any(abs(v - v_in_m) > 1.0e-6 * max(abs(v_in_m), 1.0) for v in v_in_all):
+                has_unrep_v = True
+            vp_vals = list(vp_by_rung.values())
+            v_perp_m = float(vp_vals[0]) if vp_vals else 0.0
+            if vp_vals and any(abs(v - v_perp_m) > 1.0e-6 * max(abs(v_perp_m), 1.0) for v in vp_vals):
+                has_unrep_v = True
+            if has_unrep_v:
+                unrep_reasons.append("anisotropic, layer-dependent, or non-standard intersite density interaction V")
+
+            if unrep_reasons:
+                can_build_mh = False
+                extra_caveats.append(
+                    "Omitted isotropic MultilayerHubbardModel / TJLatticeModel hubbard_ed and tj_ed entries "
+                    "because the Wannier/kernel model contains terms they cannot faithfully represent: "
+                    + "; ".join(unrep_reasons)
+                    + ". Full cluster_ftlm results retain all model terms."
+                )
+            else:
+                nu_m = (n_elec_int + (n_elec_int & 1)) // 2
+                nd_m = n_elec_int - nu_m
+                mh_tmp = MultilayerHubbardModel(
+                    lx_m,
+                    ly_m,
+                    nl_m,
+                    bc_x=bcx_m,
+                    bc_y=bcy_m,
+                    t=t_v,
+                    t_prime=tp_v,
+                    t_perp=tperp_v,
+                    U=u_v,
+                    J_perp=jp_bare,
+                    V_intra=v_in_m,
+                    V_perp=v_perp_m,
+                    layer_potentials=lp_m,
+                    n_up=nu_m,
+                    n_down=nd_m,
+                )
+                mh_ed = dict(mh_tmp.exact_sector_ed(compute_gap=False, use_cpp=True))
 
         def _opt_float(d: Mapping[str, Any], key: str) -> float | None:
             v = d.get(key)
             return None if v is None else float(v)
 
-        strong_out["hubbard_ed"] = {
-            "pair_plaquette_dwave_conn_mean": _opt_float(mh_ed, "pair_plaquette_dwave_conn_mean"),
-            "pair_plaquette_ext_s_conn_mean": _opt_float(mh_ed, "pair_plaquette_ext_s_conn_mean"),
-            "pair_interlayer_nonlocal_nn_mean": _opt_float(mh_ed, "pair_interlayer_nonlocal_nn_mean"),
-            "pair_interband_BA_conn": _opt_float(mh_ed, "pair_interband_BA_conn"),
-            "mean_interlayer_rung_spin_corr": _opt_float(mh_ed, "mean_interlayer_rung_spin_corr"),
-            "mean_intralayer_nn_spin_corr": _opt_float(mh_ed, "mean_intralayer_nn_spin_corr"),
-        }
-        if include_tj and (nu_m + nd_m) <= lx_m * ly_m * nl_m:
-            tj_m = TJLatticeModel(
-                lx=lx_m,
-                ly=ly_m,
-                n_layers=nl_m,
-                bc_x=bcx_m,
-                bc_y=bcy_m,
-                t=t_v,
-                t_prime=tp_v,
-                t_perp=tperp_v,
-                J=4.0 * (t_v ** 2) / u_v,
-                J_prime=4.0 * (tp_v ** 2) / u_v,
-                J_perp=jp_bare + (4.0 * (tperp_v ** 2) / u_v if nl_m >= 2 else 0.0),
-                V_intra=v_in_m,
-                V_perp=(v_perp_m + 0.25 * jp_bare if nl_m >= 2 else 0.0),
-                layer_potentials=lp_m,
-                include_three_site=True,
-                U_parent=u_v,
-                n_up=nu_m,
-                n_down=nd_m,
-            )
-            tj_ed = dict(tj_m.exact_sector_ed(compute_gap=False, compute_pairing=True, use_cpp=True))
-            strong_out["tj_ed"] = {
-                "pair_intralayer_parallel_disjoint_mean": _opt_float(tj_ed, "pair_intralayer_parallel_disjoint_mean"),
-                "pair_interlayer_nonlocal_nn_mean": _opt_float(tj_ed, "pair_interlayer_nonlocal_nn_mean"),
-                "pair_interband_BA_conn": _opt_float(tj_ed, "pair_interband_BA_conn"),
-                "mean_interlayer_rung_spin_corr": _opt_float(tj_ed, "mean_interlayer_rung_spin_corr"),
-                "mean_intralayer_nn_spin_corr": _opt_float(tj_ed, "mean_intralayer_nn_spin_corr"),
+        if can_build_mh:
+            strong_out["hubbard_ed"] = {
+                "pair_plaquette_dwave_conn_mean": _opt_float(mh_ed, "pair_plaquette_dwave_conn_mean"),
+                "pair_plaquette_ext_s_conn_mean": _opt_float(mh_ed, "pair_plaquette_ext_s_conn_mean"),
+                "pair_interlayer_nonlocal_nn_mean": _opt_float(mh_ed, "pair_interlayer_nonlocal_nn_mean"),
+                "pair_interband_BA_conn": _opt_float(mh_ed, "pair_interband_BA_conn"),
+                "mean_interlayer_rung_spin_corr": _opt_float(mh_ed, "mean_interlayer_rung_spin_corr"),
+                "mean_intralayer_nn_spin_corr": _opt_float(mh_ed, "mean_intralayer_nn_spin_corr"),
             }
+            if include_tj and (nu_m + nd_m) <= lx_m * ly_m * nl_m:
+                tj_m = TJLatticeModel(
+                    lx=lx_m,
+                    ly=ly_m,
+                    n_layers=nl_m,
+                    bc_x=bcx_m,
+                    bc_y=bcy_m,
+                    t=t_v,
+                    t_prime=tp_v,
+                    t_perp=tperp_v,
+                    J=4.0 * (t_v ** 2) / u_v,
+                    J_prime=4.0 * (tp_v ** 2) / u_v,
+                    J_perp=jp_bare + (4.0 * (tperp_v ** 2) / u_v if nl_m >= 2 else 0.0),
+                    V_intra=v_in_m,
+                    V_perp=(v_perp_m + 0.25 * jp_bare if nl_m >= 2 else 0.0),
+                    layer_potentials=lp_m,
+                    include_three_site=True,
+                    U_parent=u_v,
+                    n_up=nu_m,
+                    n_down=nd_m,
+                )
+                tj_ed = dict(tj_m.exact_sector_ed(compute_gap=False, compute_pairing=True, use_cpp=True))
+                strong_out["tj_ed"] = {
+                    "pair_intralayer_parallel_disjoint_mean": _opt_float(tj_ed, "pair_intralayer_parallel_disjoint_mean"),
+                    "pair_interlayer_nonlocal_nn_mean": _opt_float(tj_ed, "pair_interlayer_nonlocal_nn_mean"),
+                    "pair_interband_BA_conn": _opt_float(tj_ed, "pair_interband_BA_conn"),
+                    "mean_interlayer_rung_spin_corr": _opt_float(tj_ed, "mean_interlayer_rung_spin_corr"),
+                    "mean_intralayer_nn_spin_corr": _opt_float(tj_ed, "mean_intralayer_nn_spin_corr"),
+                }
 
-    weak_regime = "s_pm_interlayer" if rpa_ch == "s+-" else ("d_wave_intralayer" if rpa_ch == "B1g" else rpa_ch)
+    weak_regime = (
+        "s_pm_interlayer"
+        if rpa_ch == "s+-"
+        else (
+            "d_wave_intralayer"
+            if rpa_ch == "B1g"
+            else ("extended_s_intralayer" if rpa_ch in ("A1g", "Ag", "A") else rpa_ch)
+        )
+    )
     strong_candidates: Dict[str, float] = {}
     if "hubbard_ed" in strong_out:
         hd = strong_out["hubbard_ed"]

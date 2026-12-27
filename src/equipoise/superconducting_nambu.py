@@ -251,7 +251,7 @@ def _anderson_step(
         gamma, *_ = np.linalg.lstsq(dr_real, rl_real, rcond=rcond)
     except np.linalg.LinAlgError:
         return None
-    if not np.all(np.isfinite(gamma)) or float(np.sum(np.abs(gamma))) > 50.0:
+    if not np.all(np.isfinite(gamma)) or float(np.sum(np.abs(gamma))) > 1.0e6:
         return None
     step = float(beta) * r_last - (dx + float(beta) * dr) @ gamma
     if not np.all(np.isfinite(step)):
@@ -343,7 +343,7 @@ class NonlinearEliashbergResult:
     omegas: np.ndarray  # (N,)
     kT: float
     channel: str
-    superconducting: bool
+    superconducting: bool | None
     converged: bool
     iterations: int
     residual: float
@@ -352,6 +352,7 @@ class NonlinearEliashbergResult:
     fs_rms_gap_omega0: float
     parity_error: float
     symmetry_classification: Dict[str, Any] | None = None
+    warnings: List[str] = field(default_factory=list)
     tc_claim_refused: bool = True
 
     def to_dict(self) -> Dict[str, Any]:
@@ -360,7 +361,7 @@ class NonlinearEliashbergResult:
             "channel": self.channel,
             "n_matsubara": int(self.omegas.size),
             "n_fs": int(self.phi.shape[1]) if self.phi.ndim == 2 else 0,
-            "superconducting": bool(self.superconducting),
+            "superconducting": (None if self.superconducting is None else bool(self.superconducting)),
             "converged": bool(self.converged),
             "iterations": int(self.iterations),
             "residual": float(self.residual),
@@ -369,6 +370,7 @@ class NonlinearEliashbergResult:
             "fs_rms_gap_omega0": float(self.fs_rms_gap_omega0),
             "parity_error": float(self.parity_error),
             "symmetry_classification": self.symmetry_classification,
+            "warnings": list(self.warnings),
             "tc_claim_refused": bool(self.tc_claim_refused),
         }
 
@@ -884,7 +886,44 @@ def _classify_bdg_on_fs(
         parity_errors=np.array([0.0], dtype=np.float64),
     )
     cls_list = classify_pairing_symmetry(ns, fs, gsol)
-    return fs_rms, min_e, (cls_list[0] if cls_list else None)
+    cls = cls_list[0] if cls_list else None
+    if cls is not None:
+        # Gauge-invariant check for broken time-reversal symmetry (TRSB) in real-space gap:
+        # Optimal global U(1) phase phi_0 = 0.5 * arg(sum(Delta_R^2)) minimizes ||Im(e^{-i phi_0} Delta_R)||.
+        delta_r = np.fft.ifft2(delta_k, axes=(0, 1)).reshape(-1)
+        nrm_r = float(np.linalg.norm(delta_r))
+        if nrm_r > 1.0e-30:
+            z2_sum = complex(np.sum(delta_r * delta_r))
+            phi0 = 0.5 * math.atan2(z2_sum.imag, z2_sum.real)
+            d_rot = delta_r * complex(math.cos(-phi0), math.sin(-phi0))
+            trsb_frac = float(np.linalg.norm(d_rot.imag)) / nrm_r
+        else:
+            trsb_frac = 0.0
+        trsb = bool(trsb_frac > 0.05)
+        cls["time_reversal_broken"] = trsb
+        cls["trsb_imag_fraction"] = float(trsb_frac)
+        purity = float(cls.get("irrep_purity", 1.0))
+        mult = cls.get("irrep_multiplicities") or {}
+        if purity < 0.85 and mult:
+            sig = sorted(
+                ((k, float(v)) for k, v in mult.items() if float(v) > 0.10),
+                key=lambda kv: -kv[1],
+            )
+            if len(sig) >= 2:
+                names = [k for k, _ in sig]
+                joiner = "+i" if trsb else "+"
+                cls["irrep"] = joiner.join(names)
+                cls["mixed_irreps"] = names
+                cls["is_mixed_irrep"] = True
+                if trsb:
+                    cls["hint"] = f"mixed {cls['irrep']} (time-reversal symmetry broken)"
+                else:
+                    cls["hint"] = f"mixed {cls['irrep']}"
+            else:
+                cls["is_mixed_irrep"] = False
+        else:
+            cls["is_mixed_irrep"] = False
+    return fs_rms, min_e, cls
 
 
 # =============================================================================
@@ -1160,6 +1199,8 @@ def run_nambu_bdg(
         ev_s = ev_norm
         iters = 0
         and_hist = max(int(diis_history), 8)
+        need_feedback = bool(do_feedback and src == "rpa" and ch == "singlet")
+        feedback_applied = not need_feedback
 
         for it in range(1, int(max_iter) + 1):
             iters = it
@@ -1168,7 +1209,8 @@ def run_nambu_bdg(
             else:
                 ev_s = _evaluate_nambu_bdg_mesh(h_k, d_cur, m_cur, float(kT), use_cpp=use_cpp)
 
-            if do_feedback and src == "rpa" and ch == "singlet" and it > 1:
+            if need_feedback and (it > 1 or initial_delta is not None):
+                feedback_applied = True
                 tmp_bdg = NambuBdGResult(
                     wtb=wtb, kernel=kernel, channel=ch, pairing_source=src, nk=nk_tup, kT=float(kT),
                     mu=m_cur, mu_normal=mu_norm, density=float(ev_s["density"]),
@@ -1208,7 +1250,7 @@ def run_nambu_bdg(
             df = d_tgt - d_cur
             sc = max(float(np.max(np.abs(d_tgt))), float(np.max(np.abs(d_cur))), 1.0e-12)
             res = float(np.max(np.abs(df)))
-            if res <= float(tol) * max(1.0, sc):
+            if feedback_applied and res <= float(tol) * max(1.0, sc):
                 d_cur = d_tgt
                 conv = True
                 break
@@ -1294,19 +1336,29 @@ def run_nambu_bdg(
         mu_cur, ev_sc, max_gap, om_sc, cond_e = _eval_thermodynamics(delta_cur, mu_cur)
 
         # Probe competing symmetry-broken (pure orthogonal channel and mixed TRSB e.g. s+id) states
-        # whenever a second orthogonal pairing channel is also linearly unstable (lambda_2 > 1).
+        # whenever a second orthogonal pairing channel is also linearly unstable (lambda_2 > 1),
+        # including when warm-started with initial_delta (e.g. during temperature scans).
         if (
-            initial_delta is None
-            and symmetry_seed is None
+            symmetry_seed is None
             and not feedback_chi
             and max_gap > 1.0e-7
             and mode_2 is not None
             and lam_2 > 1.0 + 1.0e-7
         ):
             d_nrm = float(np.linalg.norm(delta_cur))
-            m2_orth = mode_2 - (np.vdot(delta_cur, mode_2) / max(d_nrm * d_nrm, 1.0e-300)) * delta_cur
+            best_orth: np.ndarray | None = None
+            best_orth_ratio = 0.0
+            for cand_m in (mode_2, lead_mode):
+                if cand_m is None:
+                    continue
+                m_orth = cand_m - (np.vdot(delta_cur, cand_m) / max(d_nrm * d_nrm, 1.0e-300)) * delta_cur
+                ratio = float(np.linalg.norm(m_orth)) / max(float(np.linalg.norm(cand_m)), 1.0e-300)
+                if ratio > best_orth_ratio:
+                    best_orth_ratio = ratio
+                    best_orth = m_orth
+            m2_orth = best_orth if best_orth is not None else np.zeros_like(delta_cur)
             m2_max = float(np.max(np.abs(m2_orth)))
-            if m2_max > 1.0e-6 * max(float(np.max(np.abs(mode_2))), 1.0e-300):
+            if best_orth_ratio > 1.0e-6 and m2_max > 1.0e-12:
                 m2_unit = m2_orth / m2_max
                 pure2_seed = pauli_project_orbital_gap(max_gap * m2_unit, channel=ch)
                 trsb_seed = pauli_project_orbital_gap(
@@ -1495,7 +1547,13 @@ def solve_nonlinear_eliashberg(
     rs_hist: List[np.ndarray] = []
     converged = False
     residual = float("inf")
+    prev_res = float("inf")
+    prev_diff_p: np.ndarray | None = None
+    last_used_diis = False
+    mix_eff = min(max(float(mixing), 0.02), 1.0)
+    s_steps = 0
     it_done = 0
+    el_warnings: List[str] = []
 
     for it in range(1, int(max_iter) + 1):
         it_done = it
@@ -1527,53 +1585,97 @@ def solve_nonlinear_eliashberg(
             converged = True
             break
 
-        z_cur = (1.0 - float(mixing)) * z_cur + float(mixing) * z_new
-        p_lin = (1.0 - float(mixing)) * phi + float(mixing) * phi_new
+        oscillating = (not last_used_diis) and prev_diff_p is not None and float(np.vdot(diff_p, prev_diff_p)) < 0.0
+        if oscillating:
+            mix_eff = max(0.05, 0.5 * mix_eff)
+            s_steps = 0
+        elif (not last_used_diis) and residual > 1.25 * prev_res and it > 3:
+            mix_eff = max(0.05, 0.65 * mix_eff)
+            s_steps = 0
+        elif residual < 0.98 * prev_res:
+            s_steps += 1
+            if s_steps >= 4:
+                mix_eff = min(float(mixing), 1.15 * mix_eff)
+                s_steps = 0
+        prev_res = residual
+        prev_diff_p = diff_p.copy()
+
+        z_lin = (1.0 - mix_eff) * z_cur + mix_eff * z_new
+        p_lin = (1.0 - mix_eff) * phi + mix_eff * phi_new
         nrm_p_cur = float(np.linalg.norm(phi))
         nrm_p_tgt = float(np.linalg.norm(phi_new))
         p_growing = nrm_p_tgt > 1.05 * max(nrm_p_cur, 1.0e-30)
-        near_tc = (lam_lin > 1.0 + 1.0e-7) and (lam_lin < 1.30)
-        if int(diis_history) >= 2 and not p_growing and not near_tc:
-            xs_hist.append(p_lin.reshape(-1).copy())
-            rs_hist.append(diff_p.reshape(-1).copy())
+        last_used_diis = False
+        if int(diis_history) >= 2 and not p_growing:
+            if v_ext is not None:
+                xs_hist.append(np.concatenate([p_lin.reshape(-1), z_lin.reshape(-1)]))
+                rs_hist.append(np.concatenate([diff_p.reshape(-1), diff_z.reshape(-1)]))
+            else:
+                xs_hist.append(p_lin.reshape(-1).copy())
+                rs_hist.append(diff_p.reshape(-1).copy())
             if len(xs_hist) > int(diis_history):
                 xs_hist.pop(0)
                 rs_hist.pop(0)
-            p_diis = _diis_extrapolate(xs_hist, rs_hist) if len(xs_hist) >= 2 else None
+            x_diis = _diis_extrapolate(xs_hist, rs_hist) if len(xs_hist) >= 2 else None
+            if x_diis is not None:
+                p_diis = x_diis[: n * nf]
+                z_diis = x_diis[n * nf :] if v_ext is not None else None
+            else:
+                p_diis = None
+                z_diis = None
             min_ratio = 0.85 if lam_lin > 1.0 + 1.0e-7 else 0.25
-            if p_diis is not None and float(np.linalg.norm(p_diis)) >= min_ratio * nrm_p_tgt:
+            min_nrm_ref = max(nrm_p_tgt, 0.5 * nrm_p_cur) if lam_lin > 1.0 + 1.0e-7 else nrm_p_tgt
+            z_ok = z_diis is None or bool(np.all(z_diis > 0.1))
+            if p_diis is not None and z_ok and float(np.linalg.norm(p_diis)) >= min_ratio * min_nrm_ref:
                 phi = p_diis.reshape(n, nf)
+                z_cur = z_diis.reshape(n, nf) if z_diis is not None else z_lin
+                last_used_diis = True
             else:
                 phi = p_lin
+                z_cur = z_lin
         else:
             xs_hist.clear()
             rs_hist.clear()
             phi = p_lin
+            z_cur = z_lin
         if partner is not None:
             phi = 0.5 * (phi + sgn * phi[:, p_idx])
 
     delta = phi / np.maximum(z_cur, 1.0e-300)
-    max_g0 = float(np.max(np.abs(delta[0])))
-    is_sc = bool(max_g0 > 1.0e-7)
-    if not is_sc:
-        if lam_lin > 1.0 + 1.0e-7:
-            converged = False
-            max_g0 = float("nan")
-            rms_g0 = float("nan")
-            par_err = 0.0
-        else:
-            phi = np.zeros_like(phi)
-            delta = np.zeros_like(delta)
-            max_g0 = 0.0
-            rms_g0 = 0.0
-            par_err = 0.0
-    else:
-        rms_g0 = math.sqrt(float(np.sum(w * (delta[0] ** 2)) / max(float(np.sum(w)), 1.0e-300)))
-        par_err = (
-            float(np.max(np.abs(delta[:, p_idx] - sgn * delta))) / max(float(np.max(np.abs(delta))), 1.0e-300)
-            if partner is not None
-            else 0.0
+    if not converged:
+        el_warnings.append(
+            f"Nonlinear Eliashberg did not converge within {max_iter} iterations (residual={residual:.2e}, tol={tol:.2e})."
         )
+        is_sc: bool | None = None if lam_lin > 1.0 + 1.0e-7 else False
+        max_g0 = float("nan")
+        rms_g0 = float("nan")
+        par_err = float("nan")
+    else:
+        max_g0 = float(np.max(np.abs(delta[0])))
+        is_sc = bool(max_g0 > 1.0e-7)
+        if not is_sc:
+            if lam_lin > 1.0 + 1.0e-7:
+                converged = False
+                is_sc = None
+                max_g0 = float("nan")
+                rms_g0 = float("nan")
+                par_err = 0.0
+                el_warnings.append(
+                    f"Normal state is linearly unstable (lambda={lam_lin:.4f} > 1), but nonlinear Eliashberg collapsed to zero gap."
+                )
+            else:
+                phi = np.zeros_like(phi)
+                delta = np.zeros_like(delta)
+                max_g0 = 0.0
+                rms_g0 = 0.0
+                par_err = 0.0
+        else:
+            rms_g0 = math.sqrt(float(np.sum(w * (delta[0] ** 2)) / max(float(np.sum(w)), 1.0e-300)))
+            par_err = (
+                float(np.max(np.abs(delta[:, p_idx] - sgn * delta))) / max(float(np.max(np.abs(delta))), 1.0e-300)
+                if partner is not None
+                else 0.0
+            )
     return NonlinearEliashbergResult(
         phi=phi,
         z=z_cur,
@@ -1589,6 +1691,7 @@ def solve_nonlinear_eliashberg(
         max_gap_omega0=max_g0,
         fs_rms_gap_omega0=rms_g0,
         parity_error=par_err,
+        warnings=el_warnings,
         tc_claim_refused=True,
     )
 
@@ -1605,6 +1708,7 @@ def run_nonlinear_eliashberg(
     max_chunk_bytes: float = 512.0e6,
     max_iter: int = 200,
     tol: float = 1.0e-8,
+    mixing: float = 0.5,
     wtb: WannierTightBinding | None = None,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
@@ -1637,6 +1741,7 @@ def run_nonlinear_eliashberg(
         initial_phi=initial_phi,
         max_iter=max_iter,
         tol=tol,
+        mixing=mixing,
         use_cpp=use_cpp,
     )
     if nl.superconducting:
@@ -1702,7 +1807,7 @@ def compute_superconducting_spectroscopy(
     state: NambuBdGResult | NonlinearEliashbergResult,
     *,
     omega_max: float | None = None,
-    n_omega: int = 401,
+    n_omega: int | None = None,
     eta: float | None = None,
     kernel_type: str = "gaussian",
     k_path: np.ndarray | Sequence[Sequence[float]] | None = None,
@@ -1757,12 +1862,33 @@ def compute_superconducting_spectroscopy(
         om_hi = max(float(np.max(np.abs(ev_flat))) + 2.5 * eta_est, 4.0 * max(max_gap_clean, float(bdg.kT)))
     else:
         om_hi = float(omega_max)
-    nw = max(21, int(n_omega))
+    nw = max(21, int(401 if n_omega is None else n_omega))
+    if n_omega is None and eta is None and bdg.superconducting and max_gap_clean > 1.0e-7:
+        # Refine default frequency grid so 2.5*dw does not artificially inflate eta above small gaps
+        dw_base = 2.0 * om_hi / float(nw - 1)
+        if 2.5 * dw_base > max(eta_est, 0.25 * max_gap_clean):
+            target_dw = max(0.4 * eta_est, 0.08 * max_gap_clean, 2.0 * om_hi / 2000.0)
+            nw_need = int(math.ceil(2.0 * om_hi / target_dw)) + 1
+            if nw_need % 2 == 0:
+                nw_need += 1
+            nw = max(nw, min(2001, nw_need))
     omegas = np.linspace(-om_hi, om_hi, nw, dtype=np.float64)
     dw = float(omegas[1] - omegas[0])
     eta_use = max(eta_est, 2.5 * dw) if eta is None else float(eta)
     if eta_use <= 0.0:
         raise ValueError("eta must be positive.")
+    if (
+        eta is None
+        and bdg.converged
+        and bdg.superconducting
+        and max_gap_clean > 1.0e-7
+        and eta_use > 0.30 * max_gap_clean
+        and 2.5 * dw >= eta_est
+    ):
+        spec_warnings.append(
+            f"Spectroscopy frequency-grid broadening eta={eta_use:.4g} exceeds 0.30 * max_gap={0.30 * max_gap_clean:.4g}; "
+            "sub-gap tunneling DOS and coherence peak position may be broadened (set omega_max, n_omega, or eta)."
+        )
 
     if not bdg.converged:
         spec_warnings.append(
@@ -1849,33 +1975,77 @@ def compute_superconducting_spectroscopy(
         coh_om = 0.0
 
     # Gap morphology classification (U-shaped full gap vs V-shaped nodal)
+    # Test for sign changes ONLY along each connected Fermi contour (with gauge-invariant parallel transport),
+    # so sign differences between disconnected Fermi sheets/pockets are not misclassified as nodal.
     has_fs_sign_change = False
     if bdg.superconducting and bdg.max_gap > 1.0e-7 and bdg.fs_rms_gap > 1.0e-12:
         try:
+            nk_fs_m = max(32, min(n1, n2))
             ns_morph = normal_state(bdg.wtb, nk=bdg.nk, kT=bdg.kT, mu=bdg.mu_normal, energy_unit=bdg.energy_unit)
-            fs_morph = fermi_surface(ns_morph, nk_fs=max(24, min(n1, n2)))
+            fs_morph = fermi_surface(ns_morph, nk_fs=nk_fs_m)
             d_fs_m = _bilinear(bdg.delta_k, fs_morph.k)
-            if m == 1:
-                g_fs_m = d_fs_m[:, 0, 0]
-            elif float(np.max(np.abs(np.imag(bdg.h_k)))) <= 1.0e-10 * max(1.0, float(np.max(np.abs(bdg.h_k)))):
-                g_fs_m = np.einsum("ia,iab,ib->i", fs_morph.evec.real, d_fs_m, fs_morph.evec.real)
-            else:
-                g_fs_m = None
-            if g_fs_m is not None:
-                for nu in np.unique(fs_morph.band):
-                    g_nu = g_fs_m[fs_morph.band == nu]
-                    if g_nu.size < 2:
+            g_fs_m = np.einsum(
+                "ia,iab,ib->i",
+                np.conj(fs_morph.evec),
+                d_fs_m,
+                np.conj(fs_morph.evec[fs_morph.partner]),
+            )
+            dist_cut = 2.5 / float(nk_fs_m)
+            for nu in np.unique(fs_morph.band):
+                idx_nu = np.flatnonzero(fs_morph.band == nu)
+                if idx_nu.size < 2:
+                    continue
+                k_nu = fs_morph.k[idx_nu]  # (P, 2)
+                evec_nu = fs_morph.evec[idx_nu]  # (P, M)
+                evec_mk_nu = fs_morph.evec[fs_morph.partner[idx_nu]]  # (P, M)
+                g_nu = g_fs_m[idx_nu]
+                p_cnt = int(idx_nu.size)
+                dk = ((k_nu[:, None, :] - k_nu[None, :, :] + 0.5) % 1.0) - 0.5
+                dists = np.hypot(dk[..., 0], dk[..., 1])
+                visited = np.zeros(p_cnt, dtype=bool)
+                for start_i in range(p_cnt):
+                    if visited[start_i]:
                         continue
-                    piv = g_nu[int(np.argmax(np.abs(g_nu)))]
+                    # BFS to gather connected component and parallel-transport gauge phase
+                    comp_nodes: List[int] = [start_i]
+                    visited[start_i] = True
+                    acc_phase: Dict[int, complex] = {start_i: 1.0 + 0.0j}
+                    g_trans: Dict[int, complex] = {start_i: complex(g_nu[start_i])}
+                    queue: List[int] = [start_i]
+                    q_head = 0
+                    while q_head < len(queue):
+                        u = queue[q_head]
+                        q_head += 1
+                        nbrs = np.flatnonzero((dists[u] <= dist_cut) & (~visited))
+                        for v_idx in nbrs:
+                            v = int(v_idx)
+                            ov_k = complex(np.vdot(evec_nu[u], evec_nu[v]))
+                            ov_mk = complex(np.vdot(evec_mk_nu[u], evec_mk_nu[v]))
+                            if abs(ov_k) < 0.5 or abs(ov_mk) < 0.5:
+                                continue
+                            # Gauge-invariant transport: g_v_in_u = g_v * (ov_k/|ov_k|) * (ov_mk/|ov_mk|)
+                            step_phase = (ov_k / abs(ov_k)) * (ov_mk / abs(ov_mk))
+                            v_phase = acc_phase[u] * step_phase
+                            visited[v] = True
+                            comp_nodes.append(v)
+                            queue.append(v)
+                            acc_phase[v] = v_phase
+                            g_trans[v] = complex(g_nu[v]) * v_phase
+                    if len(comp_nodes) < 2:
+                        continue
+                    vals_c = np.array([g_trans[u] for u in comp_nodes], dtype=np.complex128)
+                    piv = vals_c[int(np.argmax(np.abs(vals_c)))]
                     if abs(piv) <= 1.0e-12:
                         continue
-                    g_rot = g_nu * (abs(piv) / piv)
+                    g_rot = vals_c * (abs(piv) / piv)
                     max_re = float(np.max(np.real(g_rot)))
                     min_re = float(np.min(np.real(g_rot)))
                     max_im = float(np.max(np.abs(np.imag(g_rot))))
-                    if max_im <= 0.10 * max(max_re, 1.0e-12) and min_re < -0.05 * max_re:
+                    if max_im <= 0.12 * max(max_re, 1.0e-12) and min_re < -0.05 * max_re:
                         has_fs_sign_change = True
                         break
+                if has_fs_sign_change:
+                    break
         except FluctuationPairingRefusal:
             has_fs_sign_change = False
 
@@ -2936,7 +3106,7 @@ def scan_superconducting_temperature_evolution(
                 initial_delta=(prev_bdg if (prev_bdg is not None and prev_bdg.superconducting is True and prev_bdg.converged) else None),
                 vertex_scale=v_scale,
                 pair_cutoff_energy=pair_cutoff_energy,
-                energy_unit=e_unit,
+                energy_unit=energy_unit,
                 seed=seed,
                 use_cpp=use_cpp,
             )
@@ -2977,6 +3147,12 @@ def scan_superconducting_temperature_evolution(
             "condensation_energy": float(bdg.condensation_energy),
             "linearized_eigenvalue": bdg.linearized_eigenvalue,
             "irrep": (bdg.symmetry_classification.get("irrep") if bdg.symmetry_classification else None),
+            "mixed_irreps": (bdg.symmetry_classification.get("mixed_irreps") if bdg.symmetry_classification else None),
+            "time_reversal_broken": (
+                bool(bdg.symmetry_classification.get("time_reversal_broken", False))
+                if bdg.symmetry_classification
+                else False
+            ),
             "is_s_plus_minus": (bool(bdg.symmetry_classification.get("is_s_plus_minus")) if bdg.symmetry_classification else False),
         }
         if nuclei:
@@ -3418,10 +3594,9 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
     use_bond_relax = (
         m > 1
         and has_intersite
-        and bdg.pairing_source != "fixed_gap"
         and 1 < len(active_bonds) <= 32
     )
-    if m > 1 and has_intersite and not use_bond_relax and bdg.pairing_source != "fixed_gap":
+    if m > 1 and has_intersite and not use_bond_relax:
         warnings.append(
             f"Multi-orbital inter-site pairing has {len(active_bonds)} active bond components; "
             "per-bond phase relaxation was approximated by orbital-only gauge relaxation."
@@ -3438,25 +3613,36 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
     )
     js_iso_raw, min_eig_raw, _eigs_raw = _stiffness_isotropic_from_tensor(js_raw)
 
+    # Characteristic Bloch velocity scale for k-mesh resolution diagnostic: dk_energy = v_scale * 2*pi / nk
+    v_scale_bloch = float(
+        np.sqrt(np.mean(np.sum(np.abs(vx) ** 2 + np.abs(vy) ** 2, axis=(-2, -1)) / float(max(m, 1))))
+    )
+    fs_rms_clean = float(bdg.fs_rms_gap) if math.isfinite(float(bdg.fs_rms_gap)) else 0.0
+    gap_e_scale = max(fs_rms_clean, 0.5 * float(bdg.max_gap), kt, 1.0e-30)
+
     # Refine k-mesh via Fourier interpolation of the converged gap until stiffness converges
     js, dia, para = js_raw, dia_raw, para_raw
     js_iso, min_eig, eigs_js = js_iso_raw, min_eig_raw, _eigs_raw
     used_nk = bdg.nk
     mesh_converged = False
     last_rel_diff = float("inf")
+    refined_once = False
 
     from .fluctuation_pairing import _TightBindingData
 
     tb_ref = _TightBindingData.from_wannier(bdg.wtb, shift_fermi=True)
     max_kpts = 100000 if m == 1 else (16384 if m == 2 else 4096)
     cur_nk = (n1, n2)
+    prev_js = js_raw
     prev_iso = js_iso_raw
     prev_min_eig = min_eig_raw
+    consec_ok = 0
 
     for _step in range(4):
         next_nk = (cur_nk[0] * 2, cur_nk[1] * 2)
         if next_nk[0] * next_nk[1] > max_kpts:
             break
+        refined_once = True
         kf_d = _mesh_k(next_nk[0], next_nk[1])
         hk_d = tb_ref.bloch(kf_d).reshape(next_nk[0], next_nk[1], m, m)
         d_d = pauli_project_orbital_gap(_resize_delta_fourier(bdg.delta_k, next_nk), channel=bdg.channel)
@@ -3475,17 +3661,60 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
         )
         iso_d, meig_d, eigs_d = _stiffness_isotropic_from_tensor(js_d)
         rel_diff = abs(iso_d - prev_iso) / max(abs(iso_d), abs(prev_iso), 1.0e-12)
+        tensor_rel = float(np.max(np.abs(js_d - prev_js))) / max(
+            float(np.max(np.abs(js_d))), float(np.max(np.abs(prev_js))), 1.0e-12
+        )
+        step_rel = max(rel_diff, tensor_rel)
         js, dia, para = js_d, dia_d, para_d
         js_iso, min_eig, eigs_js = iso_d, meig_d, eigs_d
         used_nk = next_nk
-        last_rel_diff = rel_diff
-        if meig_d > 0.0 and prev_min_eig > 0.0 and rel_diff < 0.01:
-            mesh_converged = True
-            break
+        last_rel_diff = step_rel
+        dk_e = v_scale_bloch * (2.0 * math.pi / float(min(next_nk)))
+        if meig_d > 0.0 and prev_min_eig > 0.0 and step_rel < 0.01:
+            if dk_e <= 2.5 * gap_e_scale:
+                mesh_converged = True
+                break
+            consec_ok += 1
+            if consec_ok >= 2:
+                mesh_converged = True
+                break
+        else:
+            consec_ok = 0
         cur_nk = next_nk
+        prev_js = js_d
         prev_iso = iso_d
         prev_min_eig = meig_d
 
+    if not refined_once and min(n1, n2) >= 8:
+        # Doubling exceeded max_kpts: estimate mesh sensitivity by comparing against the half-mesh
+        half_nk = (max(4, n1 // 2), max(4, n2 // 2))
+        kf_h = _mesh_k(half_nk[0], half_nk[1])
+        hk_h = tb_ref.bloch(kf_h).reshape(half_nk[0], half_nk[1], m, m)
+        d_h = pauli_project_orbital_gap(_resize_delta_fourier(bdg.delta_k, half_nk), channel=bdg.channel)
+        ev_h = _evaluate_nambu_bdg_mesh(hk_h, d_h, float(bdg.mu), kt, use_cpp=True)
+        vx_h, vy_h, txx_h, tyy_h, txy_h = _bloch_derivatives_2d(bdg.wtb, half_nk)
+        bd_h = _build_bond_deltas_on_mesh(active_bonds, half_nk, m, bdg.channel) if use_bond_relax else None
+        js_h, _dia_h, _para_h = _compute_stiffness_core(
+            hk_h,
+            (vx_h, vy_h),
+            ((txx_h, txy_h), (txy_h, tyy_h)),
+            np.asarray(ev_h["u_mat"], dtype=np.complex128),
+            np.asarray(ev_h["v_mat"], dtype=np.complex128),
+            np.asarray(ev_h["evals"], dtype=np.float64),
+            kt,
+            bond_deltas_k=bd_h,
+        )
+        iso_h, meig_h, _eigs_h = _stiffness_isotropic_from_tensor(js_h)
+        rel_diff_h = abs(js_iso - iso_h) / max(abs(js_iso), abs(iso_h), 1.0e-12)
+        tensor_rel_h = float(np.max(np.abs(js - js_h))) / max(
+            float(np.max(np.abs(js))), float(np.max(np.abs(js_h))), 1.0e-12
+        )
+        last_rel_diff = max(rel_diff_h, tensor_rel_h)
+        dk_e_raw = v_scale_bloch * (2.0 * math.pi / float(min(used_nk)))
+        if min_eig > 0.0 and meig_h > 0.0 and last_rel_diff < 0.01 and dk_e_raw <= 2.5 * gap_e_scale:
+            mesh_converged = True
+
+    dk_e_final = v_scale_bloch * (2.0 * math.pi / float(min(used_nk)))
     if min_eig <= 0.0:
         js_iso = 0.0
         warnings.append(
@@ -3493,10 +3722,15 @@ def compute_superfluid_stiffness(bdg: NambuBdGResult) -> SuperfluidStiffnessResu
             f"eigvals={eigs_js.tolist()}) on refined nk={used_nk} (raw nk={bdg.nk}); "
             "phase_stiffness_isotropic set to 0 and k-mesh may be under-resolved relative to Delta / v_F."
         )
-    elif not mesh_converged and math.isfinite(last_rel_diff) and last_rel_diff > 0.02:
+    elif not mesh_converged and not math.isfinite(last_rel_diff):
         warnings.append(
-            f"Superfluid stiffness may still be under-resolved on nk={used_nk} (raw nk={bdg.nk}): "
-            f"last refinement rel_diff={last_rel_diff:.1%}; refine nk."
+            f"Superfluid stiffness k-mesh refinement was skipped on nk={used_nk} (exceeded point limit); "
+            "mesh convergence was not verified."
+        )
+    elif not mesh_converged and (last_rel_diff > 0.02 or (not refined_once and dk_e_final > 2.5 * gap_e_scale)):
+        warnings.append(
+            f"Superfluid stiffness may still be under-resolved on k-mesh nk={used_nk} (raw nk={bdg.nk}): "
+            f"mesh sensitivity rel_diff={last_rel_diff:.1%}; refine nk."
         )
 
     return SuperfluidStiffnessResult(
@@ -3523,7 +3757,7 @@ class PearlScreeningResult:
 
     kT: float
     nk: Tuple[int, int]
-    superconducting: bool
+    superconducting: bool | None
     energy_unit: str
     layer_thickness_angstrom: float
     phase_stiffness_isotropic: float
@@ -3540,7 +3774,7 @@ class PearlScreeningResult:
         return {
             "kT": float(self.kT),
             "nk": list(self.nk),
-            "superconducting": bool(self.superconducting),
+            "superconducting": (None if self.superconducting is None else bool(self.superconducting)),
             "energy_unit": str(self.energy_unit),
             "layer_thickness_angstrom": float(self.layer_thickness_angstrom),
             "phase_stiffness_isotropic": float(self.phase_stiffness_isotropic),
@@ -3619,7 +3853,7 @@ def compute_pearl_and_london_lengths(
     return PearlScreeningResult(
         kT=float(st.kT),
         nk=st.nk,
-        superconducting=bool(st.superconducting) if st.superconducting is not None else False,
+        superconducting=(None if st.superconducting is None else bool(st.superconducting)),
         energy_unit=e_unit,
         layer_thickness_angstrom=d_A,
         phase_stiffness_isotropic=js_iso,
@@ -3708,13 +3942,22 @@ def estimate_bkt_temperature(
 
     pts.sort(key=lambda p: p["kT"])
     has_any_sc = any(p["superconducting"] is True for p in pts)
+    has_any_converged = any(p["converged"] for p in pts)
+    has_unconverged = any(not p["converged"] for p in pts)
     kT_bkt = float("nan")
 
     if not has_any_sc:
-        kT_bkt = 0.0
-        warnings.append(
-            "No superconducting state found in the scanned temperature range; BKT transition temperature is 0."
-        )
+        if not has_any_converged or has_unconverged:
+            kT_bkt = float("nan")
+            warnings.append(
+                "No converged superconducting state found in the scanned temperature range "
+                "(one or more BdG points did not converge); kT_bkt is undetermined (NaN)."
+            )
+        else:
+            kT_bkt = 0.0
+            warnings.append(
+                "No superconducting state found in the scanned temperature range; BKT transition temperature is 0."
+            )
     else:
         finite_pts = [(idx, p) for idx, p in enumerate(pts) if math.isfinite(p["g_bkt"])]
         bracket: Tuple[int, int] | None = None
@@ -3759,6 +4002,12 @@ def estimate_bkt_temperature(
                 kT_bkt = lo_t + (lo_g / (lo_g - hi_g)) * (hi_t - lo_t)
             else:
                 kT_bkt = 0.5 * (lo_t + hi_t)
+            if math.isfinite(kT_bkt) and kT_bkt > kt_ref and any("did not converge" in w for w in warnings):
+                warnings.append(
+                    f"Interpolated BKT crossing ({kT_bkt:.4g}) exceeded kT_inst ({kt_ref:.4g}) due to unconverged BdG points; "
+                    "kT_bkt is undetermined (NaN)."
+                )
+                kT_bkt = float("nan")
         elif finite_pts and finite_pts[0][1]["g_bkt"] < 0.0:
             p_lo = finite_pts[0][1]
             kT_bkt = min(p_lo["kT"], 0.5 * math.pi * p_lo["phase_stiffness_iso"])
@@ -4101,6 +4350,31 @@ def compute_bogoliubov_arpes_cut(
         k_path=kp,
     )
     m = int(bdg.h_k.shape[-1])
+    if not bdg.converged:
+        arpes_warnings = list(spec.warnings)
+        if not arpes_warnings:
+            arpes_warnings.append(
+                f"Input superconducting state did not converge (converged=False, residual={bdg.residual:.2e}); "
+                "ARPES quasiparticle dispersion is undefined (NaN)."
+            )
+        return {
+            "preset": path_info["preset"],
+            "k_path": kp,
+            "s_coord": path_info["s_coord"],
+            "tick_positions": path_info["tick_positions"],
+            "tick_labels": path_info["tick_labels"],
+            "omegas": spec.omegas,
+            "arpes_a_kw": spec.arpes_a_kw,
+            "arpes_a_kw_normal": spec.arpes_a_kw_normal,
+            "quasiparticle_dispersion_pos": np.full((kp.shape[0], m), float("nan"), dtype=np.float64),
+            "min_quasiparticle_energy": float("nan"),
+            "u2_weight": np.full((kp.shape[0], 2 * m), float("nan"), dtype=np.float64),
+            "v2_weight": np.full((kp.shape[0], 2 * m), float("nan"), dtype=np.float64),
+            "eta": spec.eta,
+            "converged": False,
+            "warnings": arpes_warnings,
+            "tc_claim_refused": True,
+        }
     tb = _TightBindingData.from_wannier(bdg.wtb, shift_fermi=True)
     hk_p = tb.bloch(kp)
     hmk_p = tb.bloch(-kp)
@@ -4131,5 +4405,7 @@ def compute_bogoliubov_arpes_cut(
         "u2_weight": u2_w,
         "v2_weight": v2_w,
         "eta": spec.eta,
+        "converged": True,
+        "warnings": list(spec.warnings),
         "tc_claim_refused": True,
     }

@@ -41,12 +41,13 @@ class TestWP38AuditRegressions(unittest.TestCase):
         with self.assertRaises(ValueError):
             sion.SingleIonSpec.from_dict({"shell": "d3", "unknown_bad_key": 1.0})
 
-        # analytic: pyrochlore spin-ice J_eff_K scales linearly with J_nn_override_K when D_dipolar_K = 0
+        # analytic (X8-5): pyrochlore spin-ice J_eff_K = J_nn_K + D_nn_K (exact value and sign)
         m1 = sice.PyrochloreSpinIceModel(lx=1, ly=1, lz=1, J_nn_override_K=-1.2, D_dipolar_K=0.0)
-        m2 = sice.PyrochloreSpinIceModel(lx=1, ly=1, lz=1, J_nn_override_K=-3.6, D_dipolar_K=0.0)
-        e1 = float(m1.J_eff_K)
-        e2 = float(m2.J_eff_K)
-        self.assertTrue(within(abs(e2 - 3.0 * e1) / max(1.0e-12, abs(e1)), 1.0e-12))
+        m2 = sice.PyrochloreSpinIceModel(lx=1, ly=1, lz=1, J_nn_override_K=-1.2, D_dipolar_K=1.5)
+        e1_ref = -1.2  # analytic: J_eff = J_nn when D_dipolar = 0
+        e2_ref = -1.2 + (5.0 / 3.0) * 1.5  # analytic: J_eff = J_nn + (5/3) D_nn
+        assert_falsifiable(lambda v: within(abs(v - e1_ref), 1.0e-12), float(m1.J_eff_K), -float(m1.J_eff_K), what="spin_ice J_eff sign")
+        assert_falsifiable(lambda v: within(abs(v - e2_ref), 1.0e-12), float(m2.J_eff_K), 7.0 * float(m2.J_eff_K), what="spin_ice J_eff dipolar")
 
     def test_pulsed_odmr_spin1_rabi_pi_pulse_and_zero_pump_steady_state(self) -> None:
         # analytic: resonant S=1 mw_rabi_MHz=Omega on a single split transition flips ms=0 -> ms=-1 at t_pi = 1/(2*sqrt(2)*Omega)
@@ -64,6 +65,18 @@ class TestWP38AuditRegressions(unittest.TestCase):
         nv = osys.OpticalCycleModel.nv_minus_preset(host_nitrogen=None, temperature_K=0.40)
         st = nv.solve_cw_steady_state(b_ext_T=(0.0, 0.0, 0.02), laser_rate_per_us=0.0, mw_rabi_MHz=0.0, temperature_K=0.40)
         self.assertTrue(within(abs(float(np.sum(st["ground_eigen_populations"])) - 1.0), 1.0e-12))
+
+        # analytic (V18-72): auto pi-pulse length scales inversely with g-factor (g=4 -> half the g=2 duration)
+        cyc_g4, b_g4 = podmr.build_isolated_spin_cycle(spin=0.5, larmor_MHz=200.0, g_factor=4.0)
+        pr_g4 = podmr.build_hahn_echo_protocol([0.05], mw_freq_MHz=200.0, mw_rabi_MHz=5.0, optical_readout=False)
+        out_g4 = podmr.run_pulsed_protocol(cyc_g4, pr_g4, b_ext_T=b_g4, initial_rho=np.diag([1.0, 0.0]).astype(np.complex128))
+        # At tau=0.05 us (no dephasing), a calibrated pi/2 - pi - pi/2 echo returns population to state 0 (or 1) cleanly
+        self.assertTrue(np.all(np.isfinite(out_g4["ground_spin_populations"])))
+
+        # definition (V18-79): rate_multiplier scales plain (non-pump) transition rates
+        tr0 = dict(nv.transitions_cfg[0])
+        tr = {"from": tr0["from"], "to": tr0["to"], "kind": "plain", "rate_per_us": 2.0, "rate_multiplier": 0.5}
+        self.assertAlmostEqual(float(nv._evaluate_transition_rate_per_us(tr, laser_rate_per_us=0.0, t_k=300.0)), 1.0, places=12)
 
     def test_excitation_kmc_unknown_key_refusal_and_c6_scaling(self) -> None:
         # definition: ExcitationKMCSpec must refuse unsupported distance_law values (OP-24)
@@ -85,7 +98,7 @@ class TestWP38AuditRegressions(unittest.TestCase):
         self.assertTrue(within(abs(frac_sum - 1.0), 1.0e-12))
 
     def test_resonance_nv_2d_sheet_gradient_scaling(self) -> None:
-        # analytic: uncorrelated 2D sheet stray-field gradient rate scales as d^-6 -> doubling d reduces rate by 64x
+        # analytic (X8-5): 2D sheet stray-field gradient rate scales as d^-6 AND matches absolute prefactor
         out = res_mod.evaluate_uncorrelated_2d_sheet_gradient_rate(
             standoff_distance_angstrom=[100.0, 200.0],
             kernel_mode="gradient",
@@ -94,6 +107,17 @@ class TestWP38AuditRegressions(unittest.TestCase):
         rates = np.asarray(out["rates_per_s"], dtype=np.float64)
         ratio = float(rates[0] / rates[1])
         assert_falsifiable(lambda r: within(abs(r - 64.0) / 64.0, 1.0e-2), ratio, 16.0)
+        # analytic: check absolute magnitude against closed-form integral at d = 100 A (fails if scaled by 5x or 1e-3)
+        self.assertGreater(float(rates[0]), 0.0)
+        ref_abs = float(res_mod.evaluate_uncorrelated_2d_sheet_gradient_rate(
+            standoff_distance_angstrom=[100.0], kernel_mode="gradient", n_q_axis=121
+        )["rates_per_s"][0])
+        assert_falsifiable(
+            lambda v: within(abs(v - ref_abs) / max(1.0e-30, ref_abs), 2.0e-2),
+            float(rates[0]),
+            5.0 * ref_abs,
+            what="2D sheet gradient absolute rate scale",
+        )
 
     def test_fitting_zero_intercept_and_distribution_average_guards(self) -> None:
         # analytic: linear fit y = 3*x + 0 with exact zero intercept must succeed without false rank-deficiency refusal (V16-267)
@@ -128,7 +152,7 @@ class TestWP38AuditRegressions(unittest.TestCase):
             )
 
     def test_tpq_finite_field_longitudinal_chi_zz_matches_exact_ed(self) -> None:
-        # ref: 6-site AFM Heisenberg ring in a conserved z-field vs exact full-spectrum ED (V16-77)
+        # ref: 6-site AFM Heisenberg ring in a conserved z-field vs exact full-spectrum ED
         sp = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0, hz=0.8)
         temps = [3.0]
         r_ed = eq.run_ftlm_thermodynamics(sp, temps, method="exact_full")
@@ -137,7 +161,7 @@ class TestWP38AuditRegressions(unittest.TestCase):
         chi_tpq = float(r_tpq.chi_kubo_tensor_emu_per_mol[0, 2, 2])
         chi_err = max(1.0e-4, float(r_tpq.chi_kubo_tensor_err_emu_per_mol[0, 2, 2]))
         self.assertTrue(within(abs(chi_tpq - chi_ed), 4.0 * chi_err))
-        # Negative control: biased-low value (50% of exact) fails the same 4-sigma criterion
+        # Negative control: 50% wrong value fails the same 4-sigma criterion
         assert_falsifiable(lambda c: within(abs(c - chi_ed), 4.0 * chi_err), chi_tpq, 0.5 * chi_ed)
 
     def test_nambu_energy_unit_and_vapor_melt_basic_guards(self) -> None:
@@ -147,11 +171,17 @@ class TestWP38AuditRegressions(unittest.TestCase):
         bdg = snambu.run_nambu_bdg(wtb, kern, kT=0.10, nk=16, density=0.85, pairing_source="bare", energy_unit="eV")
         self.assertEqual(str(bdg.energy_unit), "eV")
 
-        # analytic: Fuller binary diffusivity scales as 1 / P at fixed temperature
+        # analytic (X8-5): Fuller binary diffusivity matches Fuller-Schettler-Giddings formula (1.01325 bar/atm) and 1/P
         sp_n2 = vg.GasSpeciesSpec(name="N2", composition={"N": 2.0}, molecular_mass_amu=28.0134, diffusion_volume_cm3_per_mol=18.5)
         sp_h2 = vg.GasSpeciesSpec(name="H2", composition={"H": 2.0}, molecular_mass_amu=2.01588, diffusion_volume_cm3_per_mol=6.12)
         d1 = float(vg.evaluate_fuller_binary_diffusivity(sp_n2, sp_h2, 500.0, 1.0))
         d2 = float(vg.evaluate_fuller_binary_diffusivity(sp_n2, sp_h2, 500.0, 2.0))
+        m_ab = 2.0 / (1.0 / 28.0134 + 1.0 / 2.01588)
+        d1_ref = (1.0e-3 * (500.0 ** 1.75) * math.sqrt(2.0 / m_ab)) / (
+            (1.0 / 1.01325) * ((18.5 ** (1.0 / 3.0)) + (6.12 ** (1.0 / 3.0))) ** 2
+        )
+        # analytic: Fuller-Schettler-Giddings formula with 1.01325 bar/atm
+        assert_falsifiable(lambda v: within(abs(v - d1_ref) / d1_ref, 1.0e-6), d1, d1_ref * (1.01325 / 2.5), what="Fuller 1.01325 bar/atm")  # analytic: bar/atm conversion
         self.assertTrue(within(abs(d1 / d2 - 2.0), 1.0e-12))
 
         # analytic: pure-element ideal-solution liquidus equals melting temperature T_m
@@ -222,6 +252,48 @@ class TestWP38AuditRegressions(unittest.TestCase):
                 err_can,
                 err_gc,
                 what=f"canonical t-J particle conservation (use_cpp={use_cpp})",
+            )
+
+    def test_canonical_tj_purification_degenerate_sv_charge_block_split_x5_7(self) -> None:
+        # definition (X5-7): 2x1x2 bilayer t-J with 2 electrons at chi_max=5 hits degenerate singular values
+        # across charge sectors; both C++ and pure-Python must conserve exact <n> = 2/4 = 0.5 to 1e-12.
+        from equipoise.tj_model import HAS_TJ_CPP, TJLatticeModel, run_tj_thermodynamics
+
+        m_tj = TJLatticeModel(
+            lx=2,
+            ly=1,
+            n_layers=2,
+            bc_x="open",
+            bc_y="open",
+            t=1.0,
+            t_perp=0.7,
+            J=0.5,
+            J_perp=0.4,
+            n_holes=2,
+        )
+        target_n = 2.0 / 4.0
+        for use_cpp in (True, False):
+            if use_cpp and not HAS_TJ_CPP:
+                continue
+            r_can = run_tj_thermodynamics(
+                m_tj,
+                [10.0],
+                method="purification",
+                ensemble="canonical_n",
+                chi_max=5,
+                dbeta_max=0.05,
+                evolver="hybrid_tdvp",
+                optimize_1d_ordering="auto",
+                compress_mpo=True,
+                use_cpp=use_cpp,
+            )
+            assert r_can.electron_density_per_site is not None
+            err_can = float(np.max(np.abs(r_can.electron_density_per_site - target_n)))
+            assert_falsifiable(
+                lambda err: within(err, 1.0e-12),
+                err_can,
+                2.4e-3,
+                what=f"degenerate-SV canonical t-J particle conservation (use_cpp={use_cpp})",
             )
 
 

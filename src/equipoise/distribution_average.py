@@ -439,7 +439,7 @@ def average_over_distributions(
         # Scale-invariant guard against narrow unresolved features missed by coarse quadrature nodes:
         # compare against an independent dense shifted 1-D grid for each continuous scalar distribution.
         if converged and items:
-            probe_tol = max(float(rtol), 1.0e-2)
+            probe_tol = float(rtol)
             for idx_d, (p_name, p_spec) in enumerate(items):
                 probe = _dense_probe_rule_1d(p_spec)
                 if probe is None:
@@ -469,11 +469,16 @@ def average_over_distributions(
                     and atol > 0.0
                     and all(float(np.max(np.abs(probe_mean[k] - ref_slice[k]))) <= atol for k in probe_mean)
                 )
+                if probe_finite and math.isfinite(probe_change):
+                    change = max(change, probe_change)
+                    if len(items) == 1:
+                        mean = probe_mean
                 if not probe_finite or not math.isfinite(probe_change) or (
                     probe_change > probe_tol and not probe_atol_ok
                 ):
                     converged = False
-                    change = float("nan") if (not probe_finite or not math.isfinite(probe_change)) else max(change, probe_change)
+                    if not probe_finite or not math.isfinite(probe_change):
+                        change = float("nan")
                     break
         if not converged and warn:
             warnings.warn(

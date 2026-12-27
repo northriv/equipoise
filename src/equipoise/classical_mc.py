@@ -135,6 +135,15 @@ class ClassicalSpinLattice:
     Compiled classical vector-spin Hamiltonian (`|S_i| = spin_length`) in `meV`:
 
         H = \sum_{(u,v)} S_u^T J_{uv} S_v + \sum_i S_i^T K_i S_i - \sum_i h_{eff, i} \cdot S_i.
+
+    Field arguments:
+        - ``eff_field_meV``: total per-site effective Zeeman field ``h_eff,i`` in meV (shape ``(3,)`` or ``(N, 3)``).
+        - ``pinned_field_meV``: fixed site-dependent/pinning/staggered field component preserved when
+          ``run_classical_spin_mc(..., field_tesla=...)`` overrides the external field.
+        - ``uniform_field_meV``: external/uniform field component replaced when ``field_tesla`` is passed.
+          If both ``pinned_field_meV`` and ``uniform_field_meV`` are omitted and ``eff_field_meV`` varies
+          across sites, its spatial mean is stored as ``uniform_field_meV`` and the zero-mean site-dependent
+          deviation as ``pinned_field_meV``.
     """
 
     def __init__(
@@ -202,23 +211,34 @@ class ClassicalSpinLattice:
         else:
             self.eff_field_meV = hf.reshape(self.num_sites, 3).copy()
 
-        if pinned_field_meV is None:
-            self.pinned_field_meV = np.zeros((self.num_sites, 3), dtype=np.float64)
-        else:
-            pf = np.asarray(pinned_field_meV, dtype=np.float64)
-            if pf.shape == (3,):
-                self.pinned_field_meV = np.broadcast_to(pf[None, :], (self.num_sites, 3)).copy()
+        if pinned_field_meV is None and uniform_field_meV is None:
+            if self.num_sites > 1 and not np.allclose(
+                self.eff_field_meV, self.eff_field_meV[0:1], atol=1.0e-12, rtol=0.0
+            ):
+                mean_h = np.mean(self.eff_field_meV, axis=0, keepdims=True)
+                self.uniform_field_meV = np.broadcast_to(mean_h, (self.num_sites, 3)).copy()
+                self.pinned_field_meV = self.eff_field_meV - self.uniform_field_meV
             else:
-                self.pinned_field_meV = pf.reshape(self.num_sites, 3).copy()
+                self.pinned_field_meV = np.zeros((self.num_sites, 3), dtype=np.float64)
+                self.uniform_field_meV = self.eff_field_meV.copy()
+        else:
+            if pinned_field_meV is None:
+                self.pinned_field_meV = np.zeros((self.num_sites, 3), dtype=np.float64)
+            else:
+                pf = np.asarray(pinned_field_meV, dtype=np.float64)
+                if pf.shape == (3,):
+                    self.pinned_field_meV = np.broadcast_to(pf[None, :], (self.num_sites, 3)).copy()
+                else:
+                    self.pinned_field_meV = pf.reshape(self.num_sites, 3).copy()
 
-        if uniform_field_meV is None:
-            self.uniform_field_meV = self.eff_field_meV - self.pinned_field_meV
-        else:
-            uf = np.asarray(uniform_field_meV, dtype=np.float64)
-            if uf.shape == (3,):
-                self.uniform_field_meV = np.broadcast_to(uf[None, :], (self.num_sites, 3)).copy()
+            if uniform_field_meV is None:
+                self.uniform_field_meV = self.eff_field_meV - self.pinned_field_meV
             else:
-                self.uniform_field_meV = uf.reshape(self.num_sites, 3).copy()
+                uf = np.asarray(uniform_field_meV, dtype=np.float64)
+                if uf.shape == (3,):
+                    self.uniform_field_meV = np.broadcast_to(uf[None, :], (self.num_sites, 3)).copy()
+                else:
+                    self.uniform_field_meV = uf.reshape(self.num_sites, 3).copy()
 
         self.g_tensor = (
             2.0 * np.eye(3, dtype=np.float64)

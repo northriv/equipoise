@@ -636,8 +636,9 @@ def _exact_lanczos_zero_t_sqw(
     static_sq = np.zeros((n_q, 3, 3), dtype=np.complex128)
     sqw_ten = np.zeros((n_q, 3, 3, w_grid.size), dtype=np.complex128)
     site_spin_exp_mean = np.zeros((p, 3), dtype=np.float64)
+    gs_spin_mat = np.zeros((deg, deg, p, 3), dtype=np.complex128)
 
-    for psi0 in gs_vecs:
+    for b_gs, psi0 in enumerate(gs_vecs):
         sig_psi0: List[List[np.ndarray]] = []
         for j in range(p):
             row_l: List[np.ndarray] = []
@@ -645,6 +646,8 @@ def _exact_lanczos_zero_t_sqw(
                 v_jb = pauli_tabs[j][b].apply_to_statevector(psi0)
                 row_l.append(v_jb)
                 site_spin_exp_mean[j, b] += inv_deg * 0.5 * float(np.real(np.vdot(psi0, v_jb)))
+                for a_gs, bra_g in enumerate(gs_vecs):
+                    gs_spin_mat[a_gs, b_gs, j, b] = 0.5 * complex(np.vdot(bra_g, v_jb))
             sig_psi0.append(row_l)
 
         for iq in range(n_q):
@@ -740,6 +743,7 @@ def _exact_lanczos_zero_t_sqw(
             "gs_degeneracy": deg,
             "gs_degeneracy_truncated": deg_truncated,
             "site_spin_expectation": site_spin_exp_mean,
+            "gs_spin_matrix": gs_spin_mat,
         },
         elapsed_s=time.perf_counter() - t0,
     )
@@ -1596,6 +1600,8 @@ def run_zero_t_mps_dynamical_structure_factor(
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
         if w_grid.size < 2:
             raise ValueError(f"omegas_meV must contain at least 2 frequency points, got {w_grid.size}.")
+        if not np.all(np.isfinite(w_grid)):
+            raise ValueError("omegas_meV must contain only finite values.")
     dw = np.gradient(w_grid)
 
     meth = str(method).strip().lower()
@@ -1630,13 +1636,23 @@ def run_zero_t_mps_dynamical_structure_factor(
         if s_low == "all":
             srcs = tuple(range(p))
         elif s_low in ("auto", "unit_cell"):
+            from .thermo_dynamics import _all_q_commensurate_with_periods, _get_cluster_period_vectors
+
             bc_x_per = str(getattr(sp, "bc_x", "open")).strip().lower() == "periodic"
             bc_y_per = str(getattr(sp, "bc_y", "open")).strip().lower() == "periodic"
             is_1d_fam = sp.family == "heisenberg_xyz_chain"
             is_3d_fam = sp.family == "hyperhoneycomb_3d"
             has_open_bc = (not bc_x_per) if is_1d_fam else ((not (bc_x_per and bc_y_per)) if not is_3d_fam else False)
             has_pinning = abs(float(getattr(sp, "pinning_field", 0.0))) > 1.0e-15
-            unverified_equiv = bool(getattr(sp, "is_custom_spin_lattice", False)) or bool(vac_set) or has_open_bc or has_pinning
+            period_vecs_0t = _get_cluster_period_vectors(sp, p, d_pos)
+            q_commensurate = _all_q_commensurate_with_periods(qs, period_vecs_0t)
+            unverified_equiv = (
+                bool(getattr(sp, "is_custom_spin_lattice", False))
+                or bool(vac_set)
+                or has_open_bc
+                or has_pinning
+                or not q_commensurate
+            )
             if unverified_equiv:
                 srcs = tuple(range(p))
             else:

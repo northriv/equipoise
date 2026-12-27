@@ -695,10 +695,6 @@ class SpinModelSpec:
             self.layer_potentials = tuple(float(x) for x in self.layer_potentials)
         if self.J_dimer is not None:
             self.J = float(self.J_dimer)
-            ek = list(self.metadata.get("explicit_keys", []))
-            if "J_dimer" not in ek:
-                ek.append("J_dimer")
-                self.metadata["explicit_keys"] = sorted(set(ek))
         if self.Jz_dimer is not None:
             self.Jz = float(self.Jz_dimer)
         if self.J_inter is not None:
@@ -725,6 +721,15 @@ class SpinModelSpec:
                 float(self.B_spherical_cryst[1]),
                 float(self.B_spherical_cryst[2]),
             )
+        if self.is_tj_lattice and self.custom_bonds is None and self.custom_hoppings is None:
+            init_exp_tj = self._effective_explicit_keys()
+            if (
+                "J" not in init_exp_tj
+                and "U" not in init_exp_tj
+                and abs(float(self.J)) < 1.0e-15
+                and not bool((self.metadata or {}).get("allow_zero_J", False))
+            ):
+                self.J = 0.4
         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
         if self.is_bosonic and (
@@ -826,6 +831,7 @@ class SpinModelSpec:
         n_orbitals: int,
         *,
         n_holes: int | None = None,
+        default_n_elec: int | None = None,
     ) -> Tuple[int | None, int | None, int | None]:
         eff_exp = self._effective_explicit_keys()
         has_two_sz = self.two_sz is not None
@@ -850,6 +856,32 @@ class SpinModelSpec:
                 "Partial spin-sector specification (only n_up or only n_down without n_elec) is ambiguous; "
                 "specify both n_up and n_down, or specify n_elec."
             )
+        if self.n_up is not None and self.n_down is None and self.n_elec is not None:
+            nu = int(self.n_up)
+            nd = int(self.n_elec) - nu
+            if nu < 0 or nd < 0 or nu > n_orbitals or nd > n_orbitals:
+                raise ValueError(
+                    f"Invalid (n_up={nu}, n_down={nd}) from n_up={nu}, n_elec={self.n_elec} for {n_orbitals} orbitals."
+                )
+            if req_two_sz is not None and (nu - nd != req_two_sz):
+                raise ValueError(
+                    f"Conflicting n_up={nu}, n_elec={self.n_elec} (implies n_down={nd}, 2*Sz={nu - nd}) "
+                    f"with requested two_sz={req_two_sz}."
+                )
+            return nu, nd, int(self.n_elec)
+        if self.n_down is not None and self.n_up is None and self.n_elec is not None:
+            nd = int(self.n_down)
+            nu = int(self.n_elec) - nd
+            if nu < 0 or nd < 0 or nu > n_orbitals or nd > n_orbitals:
+                raise ValueError(
+                    f"Invalid (n_up={nu}, n_down={nd}) from n_down={nd}, n_elec={self.n_elec} for {n_orbitals} orbitals."
+                )
+            if req_two_sz is not None and (nu - nd != req_two_sz):
+                raise ValueError(
+                    f"Conflicting n_down={nd}, n_elec={self.n_elec} (implies n_up={nu}, 2*Sz={nu - nd}) "
+                    f"with requested two_sz={req_two_sz}."
+                )
+            return nu, nd, int(self.n_elec)
         if self.n_up is not None and self.n_down is not None:
             nu, nd = int(self.n_up), int(self.n_down)
             if self.n_elec is not None and (nu + nd != int(self.n_elec)):
@@ -864,6 +896,8 @@ class SpinModelSpec:
                 ne = int(self.n_elec)
             elif n_holes is not None:
                 ne = int(n_orbitals) - int(n_holes)
+            elif default_n_elec is not None:
+                ne = int(default_n_elec)
             else:
                 ne = int(n_orbitals)
             if (ne + req_two_sz) % 2 != 0:
@@ -1055,12 +1089,16 @@ class SpinModelSpec:
         return j_val, jz_val, jp, jzp
 
     def resolved_frustrated_2d_dims(self) -> Tuple[int, int]:
-        if "explicit_keys" in self.metadata and self.family in ("kagome_2d", "shastry_sutherland_2d"):
-            exp = set(self.metadata.get("explicit_keys", []))
-            l1_r = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
-            l2_r = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
-            return l1_r, l2_r
-        return int(self.l1), int(self.l2)
+        l1_r, l2_r = int(self.l1), int(self.l2)
+        if self.n_sites is not None or self.num_spins is not None:
+            ns_explicit = int(self.n_sites if self.n_sites is not None else self.num_spins)
+            uc = 3 if self.family == "kagome_2d" else (4 if self.family == "shastry_sutherland_2d" else 1)
+            if ns_explicit != l1_r * l2_r * uc:
+                raise ValueError(
+                    f"{self.family} n_sites={ns_explicit} conflicts with l1*l2*{uc}={l1_r}*{l2_r}*{uc}={l1_r * l2_r * uc}; "
+                    "specify l1 and l2 explicitly."
+                )
+        return l1_r, l2_r
 
     def to_frustrated_2d_model(self) -> FrustratedSpin2DModel:
         if self.is_custom_spin_lattice:
@@ -1096,12 +1134,15 @@ class SpinModelSpec:
 
     def resolved_multilayer_dims(self) -> Tuple[int, int, int]:
         nl = int(self.n_layers) if self.n_layers is not None else max(2, int(self.l3))
-        if "explicit_keys" in self.metadata:
-            exp = set(self.metadata.get("explicit_keys", []))
-            lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
-            ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
-            return lx, ly, nl
-        return int(self.l1), int(self.l2), nl
+        lx, ly = int(self.l1), int(self.l2)
+        if self.n_sites is not None or self.num_spins is not None:
+            ns_explicit = int(self.n_sites if self.n_sites is not None else self.num_spins)
+            if ns_explicit != lx * ly * nl:
+                raise ValueError(
+                    f"multilayer_hubbard_2d n_sites={ns_explicit} conflicts with "
+                    f"l1*l2*n_layers={lx}*{ly}*{nl}={lx * ly * nl}; specify l1, l2, and n_layers explicitly."
+                )
+        return lx, ly, nl
 
     def to_multilayer_hubbard_model(self) -> MultilayerHubbardModel:
         if self.vacancy_sites:
@@ -1136,26 +1177,21 @@ class SpinModelSpec:
 
     def resolved_tj_dims(self) -> Tuple[int, int, int]:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        exp = set(meta.get("explicit_keys", []))
-        has_exp = "explicit_keys" in meta
-        nl = int(self.n_layers) if self.n_layers is not None else (int(self.l3) if (has_exp and "l3" in exp) else 1)
+        eff_exp = self._effective_explicit_keys()
+        nl = int(self.n_layers) if self.n_layers is not None else (int(self.l3) if "l3" in eff_exp else 1)
         if self.n_sites is not None or self.num_spins is not None:
             ns_explicit = int(self.n_sites if self.n_sites is not None else self.num_spins)
-            if nl == 1 and (not has_exp or "l2" not in exp):
-                return ns_explicit, 1, 1
+            if nl >= 2 or ("l1" in eff_exp) or ("l2" in eff_exp):
+                lx_e, ly_e = int(self.l1), int(self.l2)
+                if ns_explicit != lx_e * ly_e * nl:
+                    raise ValueError(
+                        f"{self.family} n_sites={ns_explicit} conflicts with "
+                        f"l1*l2*n_layers={lx_e}*{ly_e}*{nl}={lx_e * ly_e * nl}; specify matching dimensions."
+                    )
+                return lx_e, ly_e, nl
+            return ns_explicit, 1, 1
         if meta.get("tj_dim_hint") == "1d" and nl == 1:
-            lx_1d = 8 if (has_exp and "l1" not in exp and self.l1 == 3) else int(self.l1)
-            return lx_1d, 1, 1
-        if has_exp:
-            if nl >= 2:
-                lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
-                ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
-                return lx, ly, nl
-            if "l1" in exp and "l2" not in exp:
-                return int(self.l1), 1, 1
-            lx = 2 if ("l1" not in exp and self.l1 == 3) else int(self.l1)
-            ly = 2 if ("l2" not in exp and self.l2 == 3) else int(self.l2)
-            return lx, ly, 1
+            return int(self.l1), 1, 1
         return int(self.l1), int(self.l2), nl
 
     def to_tj_model(self) -> TJLatticeModel:
@@ -1205,6 +1241,10 @@ class SpinModelSpec:
             arr[imp_i] += float(self.V_imp)
             return arr
 
+        def _tj_default_n_elec(n_act: int) -> int:
+            default_nh = 2 if n_act >= 6 else (1 if n_act >= 3 else 0)
+            return max(0, n_act - default_nh)
+
         def _compact_tj_vacancies(base_m: TJLatticeModel) -> TJLatticeModel:
             n_tot = int(base_m.n_sites)
             for v_s in self.vacancy_sites:
@@ -1215,15 +1255,18 @@ class SpinModelSpec:
             if not act_sites:
                 raise ValueError("Cannot remove all sites of tj_lattice via vacancy_sites.")
             old_to_new = {orig: idx for idx, orig in enumerate(act_sites)}
+            was_custom = bool(getattr(base_m, "custom_mode", False))
+            raw_hops = getattr(base_m, "_custom_hop_in", None) if was_custom else None
+            raw_exch = getattr(base_m, "_custom_exch_in", None) if was_custom else None
             hops_act = [
-                (old_to_new[u], old_to_new[v], float(tv))
-                for u, v, tv in base_m.hop_bonds
-                if u in old_to_new and v in old_to_new
+                (old_to_new[int(u)], old_to_new[int(v)], float(tv))
+                for u, v, tv in (raw_hops if raw_hops is not None else base_m.hop_bonds)
+                if int(u) in old_to_new and int(v) in old_to_new
             ]
             exch_act = [
-                (old_to_new[u], old_to_new[v], float(jv))
-                for u, v, jv in base_m.exchange_bonds
-                if u in old_to_new and v in old_to_new
+                (old_to_new[int(u)], old_to_new[int(v)], float(jv))
+                for u, v, jv in (raw_exch if raw_exch is not None else base_m.exchange_bonds)
+                if int(u) in old_to_new and int(v) in old_to_new
             ]
             dens_act = [
                 (old_to_new[u], old_to_new[v], float(vv))
@@ -1236,7 +1279,9 @@ class SpinModelSpec:
                 if getattr(base_m, "site_positions", None) is not None
                 else None
             )
-            nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(len(act_sites), n_holes=nh_i)
+            nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(
+                len(act_sites), n_holes=nh_i, default_n_elec=_tj_default_n_elec(len(act_sites))
+            )
             compacted_tj = TJLatticeModel.from_custom_graph(
                 len(act_sites),
                 hops_act,
@@ -1260,6 +1305,7 @@ class SpinModelSpec:
             compacted_tj.site_hz = np.asarray(base_m.site_hz, dtype=np.float64)[act_sites].copy()
             compacted_tj._orig_site_indices = list(act_sites)  # type: ignore[attr-defined]
             compacted_tj._orig_dims = (base_m.lx, base_m.ly, base_m.n_layers)  # type: ignore[attr-defined]
+            compacted_tj._was_custom_graph = was_custom  # type: ignore[attr-defined]
             return compacted_tj
 
         custom_tj = bool(meta.get("custom_tj_mode", False)) or self.custom_hoppings is not None or self.custom_bonds is not None
@@ -1314,6 +1360,9 @@ class SpinModelSpec:
                     label=str(self.cluster_preset or meta.get("custom_label") or "tj_custom_graph"),
                 )
                 return _compact_tj_vacancies(base_c)
+            nu_c, nd_c, ne_c = self._resolve_spinful_filling(
+                ns_c, n_holes=nh_i, default_n_elec=_tj_default_n_elec(ns_c)
+            )
             return TJLatticeModel.from_custom_graph(
                 ns_c,
                 hops_t,
@@ -1327,21 +1376,23 @@ class SpinModelSpec:
                 mu=self.mu,
                 hz=bz_eff,
                 hx=bx_eff,
-                n_up=self.n_up,
-                n_down=self.n_down,
-                n_elec=self.n_elec,
+                n_up=nu_c,
+                n_down=nd_c,
+                n_elec=ne_c,
                 n_holes=nh_i,
                 site_positions=self.site_positions,
                 label=str(self.cluster_preset or meta.get("custom_label") or "tj_custom_graph"),
             )
 
         lx, ly, nl = self.resolved_tj_dims()
-        if "J" in eff_exp or abs(self.J) > 1.0e-15 or bool(meta.get("allow_zero_J", False)):
+        if "J" in eff_exp or bool(meta.get("allow_zero_J", False)):
             j_val = float(self.J)
         elif "U" in eff_exp and self.U > 0.0:
             j_val = 4.0 * (float(self.t) ** 2) / float(self.U)
             if u_par_f is None:
                 u_par_f = float(self.U)
+        elif abs(self.J) > 1.0e-15:
+            j_val = float(self.J)
         else:
             j_val = 0.4
         jp_val = 0.0 if self.J_prime is None else float(self.J_prime)
@@ -1399,7 +1450,9 @@ class SpinModelSpec:
                 label=self.cluster_preset,
             )
             return _compact_tj_vacancies(base_lat)
-        nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(lx * ly * nl, n_holes=nh_i)
+        nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(
+            lx * ly * nl, n_holes=nh_i, default_n_elec=_tj_default_n_elec(lx * ly * nl)
+        )
         return TJLatticeModel(
             lx=lx,
             ly=ly,
@@ -1536,8 +1589,6 @@ class SpinModelSpec:
         return 3 if (self.is_spin1 or self.is_tj_lattice) else 2
 
     def resolved_boson_u(self) -> float:
-        if "explicit_keys" in self.metadata and "U" not in set(self.metadata.get("explicit_keys", [])):
-            return 0.0 if self.n_max == 1 else 2.0
         return float(self.U)
 
     def to_boson_model(self) -> BoseHubbardChain:
@@ -1566,18 +1617,49 @@ class SpinModelSpec:
     def to_spin1_model(self) -> Spin1HaldaneChain:
         if any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
+        eff_exp = self._effective_explicit_keys()
+        j_iso = self.resolved_spin1_j()
+        if self.Jx is not None or self.Jy is not None or self.Jz is not None:
+            j_ref = float(
+                self.Jx
+                if self.Jx is not None
+                else (self.Jy if self.Jy is not None else j_iso)
+            )
+            if (
+                (self.Jx is not None and abs(float(self.Jx) - j_ref) > 1.0e-12)
+                or (self.Jy is not None and abs(float(self.Jy) - j_ref) > 1.0e-12)
+                or (self.Jz is not None and abs(float(self.Jz) - j_ref) > 1.0e-12)
+                or (("J" in eff_exp or abs(self.J) > 1.0e-15) and abs(j_iso - j_ref) > 1.0e-12)
+            ):
+                raise ValueError(
+                    "Anisotropic exchange (Jx, Jy, Jz) is not supported on spin1_haldane_chain; "
+                    "specify isotropic J (or equal Jx = Jy = Jz) and single-ion anisotropy D_aniso."
+                )
+            j_iso = j_ref
+        sz_t = self.sz_target
+        if self.two_sz is not None:
+            if int(self.two_sz) % 2 != 0:
+                raise ValueError(
+                    f"spin1_haldane_chain requires even two_sz (integer S^z), got two_sz={self.two_sz}."
+                )
+            sz_from_two = int(self.two_sz) // 2
+            if ("sz_target" in eff_exp or abs(float(self.sz_target)) > 1.0e-15) and int(round(float(self.sz_target))) != sz_from_two:
+                raise ValueError(
+                    f"Conflicting two_sz={self.two_sz} and sz_target={self.sz_target} on spin1_haldane_chain."
+                )
+            sz_t = sz_from_two
         b_vec = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
         eff_b = float(self.mu_b) * (b_vec @ self.resolved_g_tensor())
         return Spin1HaldaneChain(
             n_sites=self.resolved_n_sites(),
             bc=self.bc_x,
-            J=self.resolved_spin1_j(),
+            J=j_iso,
             beta_bq=self.beta_bq,
             D=self.D_aniso,
             hz=float(eff_b[2]),
             hx=float(eff_b[0]),
             hy=float(eff_b[1]),
-            sz_target=self.sz_target,
+            sz_target=sz_t,
             vacancy_sites=self.vacancy_sites,
         )
 
@@ -1587,6 +1669,12 @@ class SpinModelSpec:
                 return int(self.to_tj_model().n_sites)
             lx, ly, nl = self.resolved_tj_dims()
             return lx * ly * nl
+        if self.is_custom_fermion_lattice:
+            if self.n_sites is not None:
+                return int(self.n_sites)
+            if self.num_spins is not None:
+                return int(self.num_spins)
+            return int(self.to_fermion_graph().n_sites)
         if self.family == "multilayer_hubbard_2d":
             lx, ly, nl = self.resolved_multilayer_dims()
             return lx * ly * nl
@@ -1601,16 +1689,17 @@ class SpinModelSpec:
             return int(self.n_sites)
         if self.num_spins is not None:
             return int(self.num_spins)
+        eff_exp = self._effective_explicit_keys()
         if (
             self.family in ("kondo_lattice_1d", "periodic_anderson_1d")
             and self.l1 == 3
-            and "l1" not in self.metadata.get("explicit_keys", [])
+            and "l1" not in eff_exp
         ):
             return 4
         if (
             self.family in ("spin1_haldane_chain", "bose_hubbard_1d", "anderson_impurity_1d")
             and self.l1 == 3
-            and "l1" not in self.metadata.get("explicit_keys", [])
+            and "l1" not in eff_exp
         ):
             return 8
         return int(self.l1)
@@ -2307,7 +2396,15 @@ class SpinModelSpec:
             "n_elec": self.n_elec,
             "beta_bq": self.beta_bq,
             "D_aniso": self.D_aniso,
-            "sz_target": self.sz_target,
+            "sz_target": (
+                (float(self.two_sz) / 2.0)
+                if (
+                    self.two_sz is not None
+                    and "sz_target" not in self._effective_explicit_keys()
+                    and abs(float(self.sz_target)) < 1.0e-15
+                )
+                else self.sz_target
+            ),
             "n_max": self.n_max,
             "n_bosons": self.n_bosons,
             "mu": self.mu,
@@ -2363,6 +2460,55 @@ class SpinModelSpec:
             if self.family == "hyperhoneycomb_3d":
                 keep_exp.add("l3")
             meta_out["explicit_keys"] = sorted(keep_exp)
+        sz_ser = (
+            (float(self.two_sz) / 2.0)
+            if (
+                self.two_sz is not None
+                and "sz_target" not in self._effective_explicit_keys()
+                and abs(float(self.sz_target)) < 1.0e-15
+            )
+            else self.sz_target
+        )
+        meta_out["_saved_values"] = {
+            "J": self.J,
+            "U": self.U,
+            "t": self.t,
+            "t_perp": self.t_perp,
+            "t_prime": self.t_prime,
+            "V": self.V,
+            "V_prime": self.V_prime,
+            "K": self.K,
+            "Kx": self.Kx,
+            "Ky": self.Ky,
+            "Kz": self.Kz,
+            "Jx": self.Jx,
+            "Jy": self.Jy,
+            "Jz": self.Jz,
+            "J_prime": self.J_prime,
+            "Jz_prime": self.Jz_prime,
+            "Gamma": self.Gamma,
+            "J3": self.J3,
+            "kappa": self.kappa,
+            "eps_f": self.eps_f,
+            "D_aniso": self.D_aniso,
+            "beta_bq": self.beta_bq,
+            "sz_target": sz_ser,
+            "two_sz": self.two_sz,
+            "n_elec": self.n_elec,
+            "n_up": self.n_up,
+            "n_down": self.n_down,
+            "n_holes": self.n_holes,
+            "delta_eps_inner": self.delta_eps_inner,
+            "layer_potentials": (
+                list(self.layer_potentials) if self.layer_potentials is not None else None
+            ),
+            "l1": self.l1,
+            "l2": self.l2,
+            "l3": self.l3,
+            "n_sites": self.n_sites,
+            "bc_x": self.bc_x,
+            "bc_y": self.bc_y,
+        }
         return meta_out
 
     @classmethod
@@ -2430,14 +2576,56 @@ class SpinModelSpec:
                     "'torus', 'cylinder', 'open', 'periodic', 'ring', 'pbc'."
                 )
         meta = dict(kw.get("metadata") or {})
+        saved_vals = meta.pop("_saved_values", None)
         if "explicit_keys" not in meta:
             meta["explicit_keys"] = sorted(str(k) for k, v in data.items() if v is not None)
         else:
             exp_m = set(str(k) for k in meta.get("explicit_keys", ()))
-            if "two_sz" in data and data["two_sz"] is not None:
-                exp_m.add("two_sz")
-            if "sz_target" in data and data["sz_target"] is not None and abs(float(data["sz_target"])) > 1.0e-15:
-                exp_m.add("sz_target")
+            if isinstance(saved_vals, Mapping):
+                def _val_changed(v_new: Any, v_old: Any) -> bool:
+                    if v_new is None and v_old is None:
+                        return False
+                    if (v_new is None) != (v_old is None):
+                        return True
+                    if isinstance(v_new, (int, float)) and isinstance(v_old, (int, float)):
+                        return abs(float(v_new) - float(v_old)) > 1.0e-12
+                    if isinstance(v_new, (list, tuple)) and isinstance(v_old, (list, tuple)):
+                        return list(v_new) != list(v_old)
+                    return v_new != v_old
+
+                changed_keys: set[str] = set()
+                for sk, sv_old in saved_vals.items():
+                    if sk in kw and _val_changed(kw[sk], sv_old):
+                        exp_m.add(sk)
+                        changed_keys.add(sk)
+                # If sz_target was edited (including to 0) while two_sz was not edited, let sz_target win (V16-10).
+                if "sz_target" in changed_keys and "two_sz" not in changed_keys:
+                    kw.pop("two_sz", None)
+                    exp_m.discard("two_sz")
+                elif "two_sz" in changed_keys and "sz_target" not in changed_keys:
+                    kw["sz_target"] = 0
+                    exp_m.discard("sz_target")
+            else:
+                # Legacy v0.17.1 dict without _saved_values:
+                # Drop resolved layer_potentials if it equals the old delta_eps_inner pattern and was not explicit (V18-13).
+                if (
+                    kw.get("family") == "multilayer_hubbard_2d"
+                    and kw.get("layer_potentials") is not None
+                    and "layer_potentials" not in exp_m
+                    and abs(float(kw.get("delta_eps_inner", 0.0))) > 1.0e-15
+                ):
+                    lp_raw = [float(x) for x in kw["layer_potentials"]]
+                    nl_old = int(kw.get("n_layers") or len(lp_raw))
+                    d_old = float(kw["delta_eps_inner"])
+                    expected_old = [
+                        (d_old if (0 < ell < nl_old - 1) else 0.0) for ell in range(nl_old)
+                    ]
+                    if len(lp_raw) == nl_old and all(abs(a - b) < 1.0e-12 for a, b in zip(lp_raw, expected_old)):
+                        kw.pop("layer_potentials", None)
+                if "two_sz" in data and data["two_sz"] is not None:
+                    exp_m.add("two_sz")
+                if "sz_target" in data and data["sz_target"] is not None and abs(float(data["sz_target"])) > 1.0e-15:
+                    exp_m.add("sz_target")
             if "hx" in data and data["hx"] is not None:
                 exp_m.add("hx")
             if "hz" in data and data["hz"] is not None:
@@ -2457,18 +2645,25 @@ class SpinModelSpec:
         p = param_name.strip()
         meta = dict(d.get("metadata") or {})
         exp_set = set(str(k) for k in meta.get("explicit_keys", ()))
-        if self.is_custom_spin_lattice and p in ("J", "Jx", "Jy", "Jz", "J_prime", "Jz_prime"):
+        if self.is_custom_spin_lattice and p in (
+            "J", "Jx", "Jy", "Jz", "J_prime", "Jz_prime",
+            "K", "Kx", "Ky", "Kz", "Gamma", "J3", "U", "V", "V_intra", "V_perp",
+        ):
             raise ValueError(
                 f"Cannot scan or override scalar parameter {p!r} on custom_spin_lattice with custom_bonds; "
                 "scale or rebuild custom_bonds directly."
             )
-        if self.is_custom_fermion_lattice and p in ("t", "t_perp", "t_prime", "V", "V_prime"):
+        if self.is_custom_fermion_lattice and p in (
+            "t", "t_perp", "t_prime", "V", "V_prime",
+            "J", "Jx", "Jy", "Jz", "K", "Gamma", "J3",
+        ):
             raise ValueError(
                 f"Cannot scan or override scalar parameter {p!r} on custom_fermion_lattice with custom_hoppings; "
                 "scale or rebuild custom_hoppings / custom_bonds directly."
             )
         if self.is_tj_lattice and (self.custom_hoppings is not None or self.custom_bonds is not None) and p in (
-            "J", "t", "t_perp", "t_prime", "J_perp", "J_prime",
+            "J", "Jx", "Jy", "Jz", "t", "t_perp", "t_prime", "J_perp", "J_prime",
+            "V", "V_intra", "V_perp", "Gamma", "J3", "K",
         ):
             raise ValueError(
                 f"Cannot scan or override scalar parameter {p!r} on a custom-bond tj_lattice; "
@@ -2483,6 +2678,13 @@ class SpinModelSpec:
             raise ValueError(
                 "Cannot scan or override scalar 'J' when anisotropic components Jx/Jy/Jz are set; "
                 "scan Jx, Jy, or Jz, or clear them first."
+            )
+        if p == "J" and self.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d") and any(
+            c is not None for c in (self.Jx, self.Jy)
+        ):
+            raise ValueError(
+                f"Cannot scan or override scalar 'J' on {self.family!r} when explicit Jx/Jy are set; "
+                "scan Jx/Jy or construct the spec with J and Jz."
             )
         if p in (
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
@@ -2537,7 +2739,16 @@ class SpinModelSpec:
             d[mapped_p] = float(value)
             exp_set.add(mapped_p)
         elif p in ("n_elec", "n_up", "n_down", "n_holes", "sz_target", "two_sz", "n_bosons", "n_max"):
-            if p == "sz_target" and self.is_kondo_lattice and abs(float(value) - round(float(value))) > 1e-9:
+            allows_half_sz = (
+                self.is_kondo_lattice
+                or self.is_fermionic
+                or self.is_tj_lattice
+                or self.is_impurity
+                or self.is_periodic_anderson
+                or self.is_multilayer_hubbard
+                or self.is_custom_fermion_lattice
+            )
+            if p == "sz_target" and allows_half_sz and abs(float(value) - round(float(value))) > 1e-9:
                 d[p] = float(value)
             else:
                 d[p] = int(round(value))
@@ -2549,7 +2760,7 @@ class SpinModelSpec:
             elif p in ("n_elec", "n_up", "n_down"):
                 d["n_holes"] = None
                 meta.pop("n_holes", None)
-            if self.is_kondo_lattice and (p == "sz_target" or (p == "n_elec" and "two_sz" not in exp_set)):
+            if allows_half_sz and (p == "sz_target" or (p == "n_elec" and "two_sz" not in exp_set)):
                 d["two_sz"] = None
                 exp_set.discard("two_sz")
             if p == "two_sz":
@@ -3453,7 +3664,9 @@ def _solve_tj_with_dm_exact_ed(
         lx_v = int(getattr(native, "lx", n))
         ly_v = int(getattr(native, "ly", 1))
         nl_v = int(getattr(native, "n_layers", 1))
-    is_custom_graph_dm = bool(getattr(native, "custom_mode", False)) and orig_sites is None
+    is_custom_graph_dm = bool(getattr(native, "custom_mode", False)) and (
+        orig_sites is None or bool(getattr(native, "_was_custom_graph", False))
+    )
     custom_dir_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
     if is_custom_graph_dm:
         for b_list in (getattr(native, "_custom_exch_in", None), getattr(native, "_custom_hop_in", None)):
@@ -3489,9 +3702,9 @@ def _solve_tj_with_dm_exact_ed(
             vl = oj % nl_v
             vy = (oj // nl_v) % ly_v
             vx = oj // (ly_v * nl_v)
-            if ul == vl and uy == vy and lx_v > 2 and ux == 0 and vx == lx_v - 1:
+            if ul == vl and lx_v > 2 and ux == 0 and vx == lx_v - 1:
                 i_dm, j_dm = j_dm, i_dm
-            elif ul == vl and ux == vx and ly_v > 2 and uy == 0 and vy == ly_v - 1:
+            elif ul == vl and ly_v > 2 and uy == 0 and vy == ly_v - 1:
                 i_dm, j_dm = j_dm, i_dm
         for comp, (a_ax, b_ax) in zip((dx, dy, dz), ((1, 2), (2, 0), (0, 1))):
             if abs(comp) <= 1.0e-15:
@@ -3878,10 +4091,15 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         sec_dim_tj = tm.sector_dimension
         max_ed_tj = MAX_TJ_SECTOR_ED_DIM_CPP if (HAS_CPP and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
         has_dm_tj = any(abs(float(d)) > 1.0e-15 for d in spec.Dm)
-        dm_full_dim_tj = math.comb(n_s, tm.n_elec) * (1 << tm.n_elec) if has_dm_tj else 0
+        dm_breaks_sz_tj = abs(float(spec.Dm[0])) > 1.0e-15 or abs(float(spec.Dm[1])) > 1.0e-15
+        dm_ed_dim_tj = (
+            math.comb(n_s, tm.n_elec) * (1 << tm.n_elec)
+            if (dm_breaks_sz_tj or not tm.u1_conserved)
+            else sec_dim_tj
+        )
         ed_ok_tj = bool(
             (tm.u1_conserved and sec_dim_tj <= max_ed_tj and not has_dm_tj)
-            or (has_dm_tj and dm_full_dim_tj <= 4096)
+            or (has_dm_tj and dm_ed_dim_tj <= 4096)
         )
         mps_ok_tj = bool(n_s <= 64 and not has_dm_tj)
 
@@ -3916,12 +4134,16 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "eligible": ed_ok_tj,
                 "reason": (
                     f"Combinadic-factored (D_occ = {tm.occ_dimension:,d}, D_spin = {tm.spin_dimension:,d}) canonical (N_up={tm.n_up}, N_dn={tm.n_down}) "
-                    f"Lanczos ED applies (N = {n_s} in 3^{n_s} space, sector dim = {sec_dim_tj:,d} <= {max_ed_tj:,d})."
+                    f"Lanczos ED applies (N = {n_s} in 3^{n_s} space, sector dim = {sec_dim_tj:,d} <= {4096 if has_dm_tj else max_ed_tj:,d})."
                     if ed_ok_tj
                     else (
-                        "Refused: transverse field hx != 0 breaks U(1)_{Sz} sector conservation in combinadic t-J ED; use 'mps' (d = 3 FSA-MPO DMRG)."
-                        if not tm.u1_conserved
-                        else f"Refused (t-J canonical sector Hilbert-space wall): sector dim = {sec_dim_tj:,d} exceeds {max_ed_tj:,d}; use 'mps' (graded-JW d = 3 FSA-MPO 2-site DMRG up to N = 64)."
+                        f"Refused (t-J dense DM ED Hilbert-space wall): DM ED dim = {dm_ed_dim_tj:,d} exceeds 4,096."
+                        if has_dm_tj
+                        else (
+                            "Refused: transverse field hx != 0 breaks U(1)_{Sz} sector conservation in combinadic t-J ED; use 'mps' (d = 3 FSA-MPO DMRG)."
+                            if not tm.u1_conserved
+                            else f"Refused (t-J canonical sector Hilbert-space wall): sector dim = {sec_dim_tj:,d} exceeds {max_ed_tj:,d}; use 'mps' (graded-JW d = 3 FSA-MPO 2-site DMRG up to N = 64)."
+                        )
                     )
                 ),
             },
@@ -4932,6 +5154,74 @@ def _clean_json_scalars(d: Mapping[str, Any]) -> Dict[str, Any]:
         elif isinstance(v, dict):
             out[k] = _clean_json_scalars(v)
     return out
+
+
+def _remap_spin_half_site_observables(spec: SpinModelSpec, obs: Dict[str, Any]) -> None:
+    """Remaps `local_sz` and `local_spins` (both nested `(n, 3)` and flat `3*n`) back to original site order."""
+    is_spin_half_graph = not (
+        spec.is_fermionic
+        or spec.is_bosonic
+        or spec.is_spin1
+        or spec.is_tj_lattice
+        or spec.is_impurity
+        or spec.is_kondo_lattice
+        or spec.is_periodic_anderson
+        or spec.is_multilayer_hubbard
+        or spec.is_custom_fermion_lattice
+    )
+    if not is_spin_half_graph:
+        return
+
+    def _remap_local_spins(raw_lsp: Any, n_in: int, n_out: int, pairs: Sequence[Tuple[int, int]]) -> Any:
+        if raw_lsp is None:
+            return None
+        try:
+            arr = np.asarray(raw_lsp, dtype=np.float64)
+        except Exception:
+            return raw_lsp
+        if arr.ndim == 1 and arr.size == 3 * n_in:
+            arr2 = arr.reshape(n_in, 3)
+            was_flat = True
+        elif arr.ndim == 2 and arr.shape == (n_in, 3):
+            arr2 = arr
+            was_flat = False
+        else:
+            return raw_lsp
+        out = np.zeros((n_out, 3), dtype=np.float64)
+        for i_in, i_out in pairs:
+            out[int(i_out)] = arr2[int(i_in)]
+        return out.ravel().tolist() if was_flat else out.tolist()
+
+    if spec.is_custom_spin_lattice and spec.optimize_1d_ordering and not spec.vacancy_sites:
+        sg_map = spec.to_spin_graph()
+        m2o = list(getattr(sg_map, "mps_to_orig", ()))
+        n_m = len(m2o)
+        if n_m > 0:
+            pairs = [(q_i, int(orig_i)) for q_i, orig_i in enumerate(m2o)]
+            if isinstance(obs.get("local_sz"), (list, np.ndarray)) and len(obs["local_sz"]) == n_m:
+                orig_lsz = [0.0] * n_m
+                for q_i, orig_i in pairs:
+                    orig_lsz[orig_i] = float(obs["local_sz"][q_i])
+                obs["local_sz"] = orig_lsz
+            if obs.get("local_spins") is not None:
+                obs["local_spins"] = _remap_local_spins(obs["local_spins"], n_m, n_m, pairs)
+    elif spec.vacancy_sites:
+        p = int(spec.P)
+        vac_set_l = set(spec.vacancy_sites)
+        act_sites_l = [i for i in range(p) if i not in vac_set_l]
+        n_act = len(act_sites_l)
+        pairs = [(idx_a, orig_i) for idx_a, orig_i in enumerate(act_sites_l)]
+        if isinstance(obs.get("local_sz"), (list, np.ndarray)) and len(obs["local_sz"]) == n_act:
+            full_lsz = [0.0] * p
+            for idx_a, orig_i in pairs:
+                full_lsz[orig_i] = float(obs["local_sz"][idx_a])
+            obs["local_sz"] = full_lsz
+            obs["active_site_indices"] = act_sites_l
+        if obs.get("local_spins") is not None:
+            remapped_lsp = _remap_local_spins(obs["local_spins"], n_act, p, pairs)
+            if remapped_lsp is not obs["local_spins"]:
+                obs["local_spins"] = remapped_lsp
+                obs["active_site_indices"] = act_sites_l
 
 
 def run_experiment(
@@ -6321,47 +6611,8 @@ def _run_experiment_impl(
     if isinstance(native, Spin1HaldaneChain) and obs.get("local_sz") is not None:
         obs["magnetic_moment_total_muB"] = float(spec.g_c) * float(sum(float(x) for x in obs["local_sz"]))
 
-    # Remap local_sz / local_spins back to original site numbering for reordered graphs or vacancies (V16-93)
-    is_spin_half_graph = not (
-        spec.is_fermionic
-        or spec.is_bosonic
-        or spec.is_spin1
-        or spec.is_tj_lattice
-        or spec.is_impurity
-        or spec.is_kondo_lattice
-        or spec.is_periodic_anderson
-        or spec.is_multilayer_hubbard
-        or spec.is_custom_fermion_lattice
-    )
-    if is_spin_half_graph:
-        if spec.is_custom_spin_lattice and spec.optimize_1d_ordering and not spec.vacancy_sites:
-            sg_map = spec.to_spin_graph()
-            m2o = list(getattr(sg_map, "mps_to_orig", ()))
-            if m2o and isinstance(obs.get("local_sz"), list) and len(obs["local_sz"]) == len(m2o):
-                orig_lsz = [0.0] * len(m2o)
-                for q_i, orig_i in enumerate(m2o):
-                    orig_lsz[int(orig_i)] = float(obs["local_sz"][q_i])
-                obs["local_sz"] = orig_lsz
-            if m2o and isinstance(obs.get("local_spins"), list) and len(obs["local_spins"]) == len(m2o):
-                orig_lsp = [[0.0, 0.0, 0.0] for _ in range(len(m2o))]
-                for q_i, orig_i in enumerate(m2o):
-                    orig_lsp[int(orig_i)] = list(obs["local_spins"][q_i])
-                obs["local_spins"] = orig_lsp
-        elif spec.vacancy_sites:
-            vac_set_l = set(spec.vacancy_sites)
-            act_sites_l = [i for i in range(p) if i not in vac_set_l]
-            if isinstance(obs.get("local_sz"), list) and len(obs["local_sz"]) == len(act_sites_l):
-                full_lsz = [0.0] * p
-                for idx_a, orig_i in enumerate(act_sites_l):
-                    full_lsz[orig_i] = float(obs["local_sz"][idx_a])
-                obs["local_sz"] = full_lsz
-                obs["active_site_indices"] = act_sites_l
-            if isinstance(obs.get("local_spins"), list) and len(obs["local_spins"]) == len(act_sites_l):
-                full_lsp = [[0.0, 0.0, 0.0] for _ in range(p)]
-                for idx_a, orig_i in enumerate(act_sites_l):
-                    full_lsp[orig_i] = list(obs["local_spins"][idx_a])
-                obs["local_spins"] = full_lsp
-                obs["active_site_indices"] = act_sites_l
+    # Remap local_sz / local_spins back to original site numbering for reordered graphs or vacancies (V16-93 / V18-16)
+    _remap_spin_half_site_observables(spec, obs)
     var_val = obs.get("energy_variance")
     var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
     elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
@@ -6868,20 +7119,41 @@ def _classify_variational_eigenstate_quality(
             if target_tsz is not None and meas_tsz is not None and abs(float(meas_tsz) - float(target_tsz)) > 1e-2:
                 return f"wrong_sector (measured 2*S_z={float(meas_tsz):.3f} != requested {int(target_tsz)})"
 
-    # SU(2) total-spin quantization audit: <S_tot^2> must match S(S+1) when SU(2) is conserved (FK-16)
+    # SU(2) total-spin quantization audit: <S_tot^2> must match S(S+1) whenever S^2 is conserved (FK-16 / V16-4).
+    # Note: a uniform Zeeman field hz along z commutes with S_tot^2, so only transverse fields or site/layer-dependent fields break S^2.
     if (
         (spec.is_kondo_lattice or spec.is_periodic_anderson or spec.is_multilayer_hubbard or spec.is_impurity)
         and observables.get("total_spin_s2") is not None
     ):
-        bx, by, bz = spec.resolved_b_cubic()
+        bx, by, _bz = spec.resolved_b_cubic()
         lf_spec = getattr(spec, "layer_fields", None) or (
             spec.metadata.get("layer_fields") if isinstance(spec.metadata, Mapping) else None
         )
         has_lf = bool(lf_spec and any(abs(float(v)) > 1e-14 for v in lf_spec))
         has_hz_imp = bool(spec.is_impurity and abs(float(spec.hz_imp)) > 1e-14)
-        if abs(bx) < 1e-14 and abs(by) < 1e-14 and abs(bz) < 1e-14 and not has_lf and not has_hz_imp:
+        if abs(bx) < 1e-14 and abs(by) < 1e-14 and not has_lf and not has_hz_imp:
             s2_val = float(observables["total_spin_s2"])
-            s_near = round(2.0 * (math.sqrt(max(0.0, s2_val) + 0.25) - 0.5)) / 2.0
+            s_cont = math.sqrt(max(0.0, s2_val) + 0.25) - 0.5
+            n_e_obs = observables.get("n_elec_expectation")
+            n_e_int: int | None = None
+            if isinstance(n_e_obs, (int, float)) and abs(float(n_e_obs) - round(float(n_e_obs))) < 0.05:
+                n_e_int = int(round(float(n_e_obs)))
+            elif spec.n_elec is not None:
+                n_e_int = int(spec.n_elec)
+            elif spec.n_up is not None and spec.n_down is not None:
+                n_e_int = int(spec.n_up) + int(spec.n_down)
+            if spec.is_kondo_lattice and n_e_int is not None:
+                # Total spin includes L local spin-1/2 moments in addition to conduction electrons.
+                n_spins_tot = n_e_int + int(spec.resolved_n_sites())
+            else:
+                n_spins_tot = n_e_int
+            if n_spins_tot is not None:
+                if (n_spins_tot & 1) == 0:
+                    s_near = float(max(0, int(round(s_cont))))
+                else:
+                    s_near = float(max(0, int(round(s_cont - 0.5)))) + 0.5
+            else:
+                s_near = round(2.0 * s_cont) / 2.0
             s2_quant = s_near * (s_near + 1.0)
             if abs(s2_val - s2_quant) > 0.05:
                 return (
@@ -6948,47 +7220,77 @@ def _classify_variational_eigenstate_quality(
                         f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
                         f"could not verify global ground state via ED on non-U(1) cluster)"
                     )
-        elif (
-            spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3")
-            and not spec.vacancy_sites
-            and abs(float(spec.J)) < 1.0e-14
-            and abs(float(spec.Gamma)) < 1.0e-14
-            and abs(float(spec.J3)) < 1.0e-14
-            and all(abs(float(b)) < 1.0e-14 for b in spec.resolved_b_cubic())
-        ):
-            try:
-                kx_m, ky_m, kz_m = spec.resolved_kitaev_couplings()
-                if spec.bc_x == "periodic" and spec.bc_y == "periodic":
-                    kh_chk = KitaevHoneycombModel(
-                        spec.l1,
-                        spec.l2,
-                        jx=-0.25 * kx_m,
-                        jy=-0.25 * ky_m,
-                        jz=-0.25 * kz_m,
-                        kappa=spec.kappa,
-                    )
-                    e_maj = float(kh_chk.physical_ground_state_energy()["energy"])
-                elif abs(kx_m - ky_m) < 1.0e-12 and abs(kx_m - kz_m) < 1.0e-12 and abs(float(spec.kappa)) < 1.0e-15:
-                    jk_m = JKGammaJ3Honeycomb(
-                        l1=spec.l1,
-                        l2=spec.l2,
-                        J=0.0,
-                        K=kx_m,
-                        Gamma=0.0,
-                        J3=0.0,
-                        periodic_x=(spec.bc_x == "periodic"),
-                        periodic_y=(spec.bc_y == "periodic"),
-                    )
-                    e_maj = float(jk_m.zero_field_majorana_ground_energy())
-                else:
+        elif spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+            pure_kitaev = (
+                not spec.vacancy_sites
+                and abs(float(spec.J)) < 1.0e-14
+                and abs(float(spec.Gamma)) < 1.0e-14
+                and abs(float(spec.J3)) < 1.0e-14
+                and all(abs(float(b)) < 1.0e-14 for b in spec.resolved_b_cubic())
+            )
+            e_maj: float | None = None
+            if pure_kitaev:
+                try:
+                    kx_m, ky_m, kz_m = spec.resolved_kitaev_couplings()
+                    if spec.bc_x == "periodic" and spec.bc_y == "periodic":
+                        kh_chk = KitaevHoneycombModel(
+                            spec.l1,
+                            spec.l2,
+                            jx=-0.25 * kx_m,
+                            jy=-0.25 * ky_m,
+                            jz=-0.25 * kz_m,
+                            kappa=spec.kappa,
+                        )
+                        e_maj = float(kh_chk.physical_ground_state_energy()["energy"])
+                    elif (
+                        abs(kx_m - ky_m) < 1.0e-12
+                        and abs(kx_m - kz_m) < 1.0e-12
+                        and abs(float(spec.kappa)) < 1.0e-15
+                    ):
+                        jk_m = JKGammaJ3Honeycomb(
+                            l1=spec.l1,
+                            l2=spec.l2,
+                            J=0.0,
+                            K=kx_m,
+                            Gamma=0.0,
+                            J3=0.0,
+                            bc_x=spec.bc_x,
+                            bc_y=spec.bc_y,
+                        )
+                        e_maj = float(jk_m.zero_field_majorana_ground_energy())
+                except Exception:
                     e_maj = None
-                if e_maj is not None and float(energy_val) > e_maj + 1.0e-5 * max(1.0, abs(e_maj)):
+            if e_maj is not None:
+                if float(energy_val) > e_maj + 1.0e-4 * max(1.0e-12, abs(e_maj)):
                     return (
                         f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
                         f"E={float(energy_val):.6f} > exact Majorana E0={e_maj:.6f}; trapped in excited Z_2 flux sector)"
                     )
-            except Exception:
-                pass
+            elif (spec.P - len(spec.vacancy_sites)) <= 12:
+                try:
+                    h_chk, p_chk, _ = build_pauli_hamiltonian(spec)
+                    if spec.vacancy_sites and h_chk.num_qubits == spec.P:
+                        h_chk, _, _ = _compact_pauli_table_vacancies(h_chk, (), spec.vacancy_sites)
+                    if spec.vacancy_sites and p_chk.num_qubits == spec.P:
+                        p_chk, _, _ = _compact_pauli_table_vacancies(p_chk, (), spec.vacancy_sites)
+                    ed_chk = _lanczos_ed_generic_pauli_table(h_chk, p_chk, compute_gap=False, seed=42)
+                    e_exact = float(ed_chk["energy"])
+                    if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
+                        return (
+                            f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
+                            f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; trapped on excited eigenstate branch)"
+                        )
+                except Exception:
+                    return (
+                        f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                        f"could not verify global ground state on Kitaev cluster)"
+                    )
+            else:
+                return (
+                    f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; "
+                    f"no exact Majorana/ED reference available for P={spec.P - len(spec.vacancy_sites)} Kitaev cluster; "
+                    f"verify against higher chi_max / alternative seeds to rule out trapped flux sectors)"
+                )
         elif spec.is_fermionic and spec.vacancy_sites:
             try:
                 fm_chk = spec.to_fermionic_model()
@@ -7490,10 +7792,14 @@ def _scan_parameter_impl(
                     raw_stm_d = sp.to_multilayer_hubbard_model()._augment_derived_diagnostics(raw_stm_d)
                 elif sp.is_spin1:
                     sp.to_spin1_model().compare_with_other_sectors(raw_stm_d, seed=seed + 37 * idx)
+                    if sp.vacancy_sites and raw_stm_d.get("energy") is not None:
+                        n_act_s1 = max(1, sp.resolved_n_sites() - len(sp.vacancy_sites))
+                        raw_stm_d["energy_per_spin"] = float(raw_stm_d["energy"]) / float(n_act_s1)
                     if raw_stm_d.get("local_sz") is not None:
                         raw_stm_d["magnetic_moment_total_muB"] = float(sp.g_c) * float(
                             sum(float(x) for x in raw_stm_d["local_sz"])
                         )
+                _remap_spin_half_site_observables(sp, raw_stm_d)
                 ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
                 var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None

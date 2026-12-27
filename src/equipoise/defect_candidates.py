@@ -1144,6 +1144,7 @@ class IngestedDefectPackage:
         b_field_T: float = 0.05,
         bath_radius_A: float | None = None,
         pair_cutoff_A: float | None = None,
+        abundance_overrides: Mapping[str, float] | None = None,
     ) -> Any:
         """Builds an `F19` `CCESpec` directly from the candidate host crystal and symmetry axis."""
         import warnings as _warnings
@@ -1167,7 +1168,11 @@ class IngestedDefectPackage:
                 excl_coords.append(tuple(float(x) for x in r["cart_coords_angstrom"]))
 
         uc = self.candidate.host_unit_cell
-        rec = compute_recommended_cce_bath_params(uc, b_field_T=float(b_field_T))
+        rec = compute_recommended_cce_bath_params(
+            uc,
+            b_field_T=float(b_field_T),
+            abundance_overrides=abundance_overrides,
+        )
         phys = rec["physics"]
         r_bath = float(bath_radius_A) if bath_radius_A is not None else float(rec["bath_radius_A"])
         r_pair = float(pair_cutoff_A) if pair_cutoff_A is not None else float(rec["pair_cutoff_A"])
@@ -1241,6 +1246,7 @@ class IngestedDefectPackage:
             quadrupole_cq_MHz_by_isotope=quad_cq,
             quadrupole_axis=quad_ax,
             default_max_time_ms=t_max_def,
+            abundance_overrides=dict(abundance_overrides) if abundance_overrides else None,
         )
 
     def to_optical_cycle_model(self) -> Any:

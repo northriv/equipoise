@@ -3314,6 +3314,8 @@ class TJThermodynamicsResult:
     mpo_bond_dim_raw: int | None = None
     mpo_bond_dim_compressed: int | None = None
     used_rcm_ordering: bool = False
+    converged: bool = True
+    warnings: Tuple[str, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         d: Dict[str, Any] = {
@@ -3334,6 +3336,8 @@ class TJThermodynamicsResult:
             "pair_interlayer_rung_conn": self.pair_interlayer_rung_conn.tolist(),
             "wall_time_s": float(self.wall_time_s),
             "used_rcm_ordering": bool(self.used_rcm_ordering),
+            "converged": bool(self.converged),
+            "warnings": list(self.warnings),
         }
         if self.entropy_J_per_mol_K is not None:
             d["entropy_J_per_mol_K"] = self.entropy_J_per_mol_K.tolist()
@@ -3731,9 +3735,10 @@ def _run_tj_purification_thermodynamics_impl(
     )
 
     dens_asc = np.zeros(nt, dtype=np.float64)
-    p_par_asc = np.zeros(nt, dtype=np.float64)
-    p_perp_asc = np.zeros(nt, dtype=np.float64)
-    p_rung_asc = np.zeros(nt, dtype=np.float64)
+    p_fill = 0.0 if compute_pairing else float("nan")
+    p_par_asc = np.full(nt, p_fill, dtype=np.float64)
+    p_perp_asc = np.full(nt, p_fill, dtype=np.float64)
+    p_rung_asc = np.full(nt, p_fill, dtype=np.float64)
 
     for m_idx in range(nt):
         row_v = batch_vals_asc[m_idx]
@@ -3799,15 +3804,16 @@ def _run_tj_purification_thermodynamics_impl(
     cv_mol = (R_GAS_J_PER_MOL_K / float(ns)) * (betas_in * betas_in * var_h)
     s_mol = (R_GAS_J_PER_MOL_K / float(ns)) * np.maximum(0.0, ln_z + betas_in * u_tot)
     chi_sat = max_chi_asc[inv_order] >= int(chi_max)
+    purif_warnings: List[str] = []
     if np.any(chi_sat):
         import warnings as _warnings
 
-        _warnings.warn(
+        w_msg = (
             f"t-J purification reached bond-dimension cap chi_max={chi_max}; "
-            "low-temperature energy, specific heat, and connected pair correlations may carry truncation error.",
-            UserWarning,
-            stacklevel=2,
+            "low-temperature energy, specific heat, and connected pair correlations may carry truncation error."
         )
+        purif_warnings.append(w_msg)
+        _warnings.warn(w_msg, UserWarning, stacklevel=2)
     z_err = np.where(chi_sat, float("nan"), 0.0)
 
     return TJThermodynamicsResult(
@@ -3835,6 +3841,8 @@ def _run_tj_purification_thermodynamics_impl(
         mpo_bond_dim_raw=int(ext0.mpo_bond_dim_raw),
         mpo_bond_dim_compressed=int(ext0.mpo_bond_dim_compressed),
         used_rcm_ordering=bool(ext0.used_rcm_ordering),
+        converged=not bool(np.any(chi_sat)),
+        warnings=tuple(purif_warnings),
     )
 
 

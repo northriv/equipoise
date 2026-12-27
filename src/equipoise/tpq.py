@@ -2513,22 +2513,29 @@ def run_tpq_dynamical_correlations(
     )
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    d_pos_tpq = int(pos.shape[1])
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
-        qs = qs[:, None]
+        if d_pos_tpq == 1:
+            qs = qs[:, None]
+        else:
+            raise ValueError(
+                f"1D q_vectors of shape {qs.shape} is ambiguous for a {d_pos_tpq}D lattice; "
+                f"pass a 2D array of shape (N_q, {d_pos_tpq})."
+            )
+    if not np.all(np.isfinite(qs)):
+        raise ValueError("q_vectors must contain only finite values.")
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
-    srcs, _ = _resolve_source_sites(
+    explicit_src_tpq = not isinstance(source_sites, str)
+    srcs, reported_srcs_tpq = _resolve_source_sites(
         sp,
         n_sites,
         source_sites,
         auto_srcs,
         warn_non_ti_subset=(not has_nmr_req),
+        q_vectors=qs,
     )
-    nmr_srcs_tpq = (
-        auto_srcs
-        if (isinstance(source_sites, str) and source_sites.strip().lower() in ("auto", "unit_cell"))
-        else srcs
-    )
+    nmr_srcs_tpq = srcs
     src_idx_map_tpq = {int(s): i for i, s in enumerate(srcs)}
     nmr_src_idxs_tpq = [src_idx_map_tpq[int(s)] for s in nmr_srcs_tpq if int(s) in src_idx_map_tpq] or list(range(len(srcs)))
     period_vecs_tpq = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
@@ -2539,13 +2546,21 @@ def run_tpq_dynamical_correlations(
 
     n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
     times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
-    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(float(times[-1]), 0.5))
+    if eta_broadening_meV is not None:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
+        eta_val = eta_chk
+    else:
+        eta_val = 2.6 / max(float(times[-1]), 0.5)
     bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
     if omegas_meV is None:
         w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(omegas)):
+            raise ValueError("omegas_meV must contain only finite values.")
 
     n_t = temps.size
     n_src = len(srcs)
@@ -2561,7 +2576,13 @@ def run_tpq_dynamical_correlations(
     clusters_tpq: List[List[Tuple[int, np.ndarray]]] | None = None
     if has_nmr_req and hyperfine_bonds is not None:
         clusters_tpq = _resolve_hyperfine_site_clusters(
-            pos, nmr_srcs_tpq, n_sites, hyperfine_bonds, period_vecs_tpq, g_spin_mat=g_spin_tpq
+            pos,
+            nmr_srcs_tpq,
+            n_sites,
+            hyperfine_bonds,
+            period_vecs_tpq,
+            g_spin_mat=g_spin_tpq,
+            explicit_source_sites=explicit_src_tpq,
         )
         if clusters_tpq is not None:
             seen_c = set(calc_srcs_list)
@@ -2794,7 +2815,7 @@ def run_tpq_dynamical_correlations(
         times_meV_inv=times,
         omegas_meV=omegas,
         q_vectors=qs,
-        source_sites=srcs,
+        source_sites=reported_srcs_tpq,
         components=comp_names,
         eta_broadening_meV=eta_val,
         wightman_qt=gw_qt_sel,
@@ -2830,6 +2851,7 @@ def run_tpq_dynamical_correlations(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tpq,
         _is_ti_cluster=is_ti_tpq,
+        _compact_source_sites=srcs,
     )
 
 

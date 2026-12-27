@@ -307,6 +307,14 @@ def _extract_lattice_geometry(
         if vac and pos_raw.shape[0] > num_sites:
             pos_raw = np.asarray([pos_raw[i] for i in range(pos_raw.shape[0]) if i not in vac], dtype=np.float64)
         pos_d = pos_raw.reshape(num_sites, -1)
+        if fam == "custom_spin_lattice" and getattr(spec, "optimize_1d_ordering", False) and not vac:
+            try:
+                g_ord = spec.to_spin_graph()
+                m2o = getattr(g_ord, "mps_to_orig", None)
+                if m2o is not None and len(m2o) == num_sites:
+                    pos_d = pos_d[np.asarray(m2o, dtype=np.int64)]
+            except Exception:
+                pass
         s_dim = pos_d.shape[1]
         # Build symmetric reciprocal grid spanning [-pi, pi) across active spatial axes
         spans = np.ptp(pos_d, axis=0)
@@ -340,6 +348,15 @@ def _extract_lattice_geometry(
     if fam is not None and fam not in supported_1d:
         raise ValueError(
             f"Cannot extract lattice geometry for family={fam!r} without explicit site_positions."
+        )
+    if fam in ("custom_spin_lattice", "custom_fermion_lattice") and not getattr(spec, "site_positions", None):
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"{fam} has no site_positions; falling back to placeholder 1D coordinates [0, 1, ..., {num_sites - 1}] "
+            "for momentum-space phases exp(i q . r).",
+            UserWarning,
+            stacklevel=3,
         )
     is_ring_1d = str(spec.bc_x) == "periodic"
     if getattr(spec, "vacancy_sites", None):
@@ -391,11 +408,22 @@ def _is_translation_invariant_cluster(spec: Any, num_sites: int) -> bool:
     """Return True iff the cluster is translation-invariant (no vacancies, periodic BCs, uniform graph)."""
     if getattr(spec, "vacancy_sites", None):
         return False
+    if abs(float(getattr(spec, "pinning_field", 0.0) or 0.0)) > 1.0e-12:
+        return False
     fam = getattr(spec, "family", None)
     if fam in ("custom_spin_lattice", "custom_fermion_lattice", "ab_initio_material"):
         return False
     if fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
         if getattr(spec, "custom_bonds", None) or getattr(spec, "custom_hoppings", None):
+            return False
+        if getattr(spec, "impurity_site", None) is not None:
+            return False
+        if int(getattr(spec, "n_layers", 1) or 1) > 1:
+            return False
+        if abs(float(getattr(spec, "delta_eps_inner", 0.0) or 0.0)) > 1.0e-12:
+            return False
+        lp_tj = getattr(spec, "layer_potentials", None)
+        if lp_tj is not None and len(lp_tj) > 1 and float(np.ptp(np.asarray(lp_tj, dtype=np.float64))) > 1.0e-12:
             return False
         bc_x = str(getattr(spec, "bc_x", "open")).strip().lower()
         bc_y = str(getattr(spec, "bc_y", "open")).strip().lower()
@@ -410,6 +438,30 @@ def _is_translation_invariant_cluster(spec: Any, num_sites: int) -> bool:
     return bc_x in ("periodic", "ring", "torus")
 
 
+def _all_q_commensurate_with_periods(
+    qs: np.ndarray,
+    period_vecs: Sequence[np.ndarray],
+    tol: float = 1.0e-5,
+) -> bool:
+    """Returns True iff every wave vector q in `qs` satisfies exp(i q . L) == 1 for all period vectors L."""
+    if not period_vecs:
+        return True
+    q_arr = np.asarray(qs, dtype=np.float64)
+    if q_arr.ndim == 1:
+        q_arr = q_arr[:, None]
+    if q_arr.size == 0:
+        return True
+    for pv in period_vecs:
+        pv_a = np.asarray(pv, dtype=np.float64).reshape(-1)
+        d_min = min(q_arr.shape[1], pv_a.size)
+        if d_min <= 0:
+            continue
+        frac = (q_arr[:, :d_min] @ pv_a[:d_min]) / (2.0 * math.pi)
+        if float(np.max(np.abs(frac - np.rint(frac)))) > tol:
+            return False
+    return True
+
+
 def _resolve_source_sites(
     spec: Any,
     num_sites: int,
@@ -417,15 +469,16 @@ def _resolve_source_sites(
     auto_srcs: Tuple[int, ...],
     *,
     warn_non_ti_subset: bool = True,
+    q_vectors: np.ndarray | None = None,
 ) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
     """
     Resolves `source_sites` into `(compact_srcs, reported_srcs)`.
 
-    - On non-translation-invariant clusters (vacancies, open chains/cylinders, custom graphs),
-      `source_sites="auto"` defaults to ALL active sites for accurate cluster-averaged spectra.
-    - Explicit integer `source_sites` on vacancy-diluted models are interpreted in the original
-      pre-vacancy site numbering (matching `vacancy_sites`); requesting a vacant or out-of-range
-      site raises `ValueError`.
+    - On non-translation-invariant clusters (vacancies, open chains/cylinders, custom graphs)
+      or when any requested `q_vectors` is not commensurate with the cluster's periodic boundary
+      conditions, `source_sites="auto"` defaults to ALL active sites for accurate spectra.
+    - Explicit integer `source_sites` on vacancy-diluted or `optimize_1d_ordering=True` models are
+      interpreted in the original user site numbering, and `reported_srcs` preserves that numbering.
     """
     vac_set = set(int(v) for v in (getattr(spec, "vacancy_sites", None) or ()))
     if vac_set:
@@ -456,19 +509,36 @@ def _resolve_source_sites(
                 n_orig = num_sites
                 active_orig = list(range(num_sites))
         orig_to_compact = {orig: comp for comp, orig in enumerate(active_orig)}
+    elif getattr(spec, "family", None) == "custom_spin_lattice" and getattr(spec, "optimize_1d_ordering", False):
+        n_orig = num_sites
+        active_orig = list(range(num_sites))
+        try:
+            g_ord = spec.to_spin_graph()
+            m2o = getattr(g_ord, "mps_to_orig", None)
+            if m2o is not None and len(m2o) == num_sites:
+                active_orig = [int(x) for x in m2o]
+        except Exception:
+            pass
+        orig_to_compact = {orig: comp for comp, orig in enumerate(active_orig)}
     else:
         n_orig = num_sites
         active_orig = list(range(num_sites))
         orig_to_compact = {i: i for i in range(num_sites)}
 
     is_ti = _is_translation_invariant_cluster(spec, num_sites)
+    q_comm = True
+    if is_ti and q_vectors is not None:
+        q_arr_chk = np.asarray(q_vectors, dtype=np.float64)
+        q_dim_chk = 1 if q_arr_chk.ndim == 1 else int(q_arr_chk.shape[1])
+        p_vecs_chk = _get_cluster_period_vectors(spec, num_sites, q_dim_chk)
+        q_comm = _all_q_commensurate_with_periods(q_arr_chk, p_vecs_chk)
     explicit_subset = False
     if isinstance(source_sites, str):
         s_low = source_sites.strip().lower()
         if s_low == "all":
             srcs_compact = tuple(range(num_sites))
         elif s_low in ("auto", "unit_cell"):
-            srcs_compact = auto_srcs if is_ti else tuple(range(num_sites))
+            srcs_compact = auto_srcs if (is_ti and q_comm) else tuple(range(num_sites))
         elif s_low == "center":
             srcs_compact = (num_sites // 2,)
             explicit_subset = not is_ti and len(srcs_compact) < num_sites
@@ -490,17 +560,18 @@ def _resolve_source_sites(
         srcs_compact = tuple(mapped)
         explicit_subset = not is_ti and len(set(srcs_compact)) < num_sites
 
+    reported_srcs = tuple(active_orig[c] for c in srcs_compact)
     if explicit_subset and warn_non_ti_subset:
         import warnings as _warnings
 
         _warnings.warn(
-            f"Using a proper subset of source_sites={srcs_compact} on a non-translation-invariant "
+            f"Using a proper subset of source_sites={reported_srcs} on a non-translation-invariant "
             f"cluster ({num_sites} active sites): S(q, omega) reflects the source-site-averaged "
             "correlator rather than the full cluster average and may clip negative local spectral weight.",
             UserWarning,
             stacklevel=3,
         )
-    return srcs_compact, srcs_compact
+    return srcs_compact, reported_srcs
 
 
 def _get_cluster_period_vectors(spec: Any, num_sites: int, spatial_dim: int) -> List[np.ndarray]:
@@ -625,15 +696,20 @@ def _resolve_hyperfine_site_clusters(
     hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]],
     period_vecs: Sequence[np.ndarray],
     g_spin_mat: np.ndarray | None = None,
+    *,
+    explicit_source_sites: bool = False,
 ) -> List[List[Tuple[int, np.ndarray]]] | None:
     """
     Resolves real-space hyperfine bond clusters `[(site_j, A_eff), ...]` for each nuclear anchor:
       1. Empty `hyperfine_bonds` -> `[[]]` (explicit zero hyperfine coupling).
       2. Spin-site-anchored (`delta_k = r_{spin, k} - r_{spin, s0}`): all bonds match for every `s0`.
-      3. Ligand/interstitial-anchored (`delta_k = r_{spin, k} - r_{ligand}`): subtracts `delta_0` in
+      3. Explicitly requested on-site nucleus (`explicit_source_sites=True` with an on-site `delta=0`
+         bond) at a boundary or next to a vacancy: keeps all existing coupled neighbors of each `s0`
+         instead of silently averaging other interior sites.
+      4. Ligand/interstitial-anchored (`delta_k = r_{spin, k} - r_{ligand}`): subtracts `delta_0` in
          full coordinates so out-of-plane ligand offsets cancel identically and collects every site
          `j0` where all relative bonds match active spin sites.
-      4. Returns `None` if no real-space cluster matches so callers fall back to `q`-space filtering.
+      5. Returns `None` if no real-space cluster matches so callers fall back to `q`-space filtering.
     """
     bonds_seq = list(hyperfine_bonds)
     if len(bonds_seq) == 0:
@@ -651,6 +727,21 @@ def _resolve_hyperfine_site_clusters(
     if spin_ok:
         return spin_clusters
 
+    has_onsite_bond = any(
+        float(np.linalg.norm(np.asarray(d_k, dtype=np.float64).reshape(-1))) <= 1.0e-8
+        for d_k, _ in bonds_seq
+    )
+    if explicit_source_sites and has_onsite_bond and len(source_sites) > 0:
+        partial_clusters: List[List[Tuple[int, np.ndarray]]] = []
+        for s0 in source_sites:
+            m_part = _match_hyperfine_bonds_to_sites(
+                pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, require_all_bonds=False
+            )
+            if m_part:
+                partial_clusters.append(m_part)
+        if partial_clusters:
+            return partial_clusters
+
     d0_full = np.asarray(bonds_seq[0][0], dtype=np.float64).reshape(-1)
     rel_bonds = [
         (np.asarray(d_k, dtype=np.float64).reshape(-1) - d0_full, a_k)
@@ -666,16 +757,83 @@ def _resolve_hyperfine_site_clusters(
     return lig_clusters if lig_clusters else None
 
 
+def _lookup_ti_spacetime_corr(
+    st_ten: np.ndarray,
+    pos: np.ndarray,
+    period_vecs: Sequence[np.ndarray],
+    src_to_idx: Mapping[int, int],
+    j_a: int,
+    j_b: int,
+    *,
+    is_ti: bool,
+) -> np.ndarray | None:
+    """
+    Looks up `C(r_{j_a}, t; r_{j_b}, 0)` from `st_ten` `(n_T, 3, 3, n_src, n_steps, n_sites)`.
+    For translation-invariant clusters (1D, 2D, 3D, including multi-sublattice lattices such as
+    honeycomb or kagome), maps `(j_a, j_b)` by a valid Bravais lattice translation `T` so that
+    `j_b + T = s_ref` for some stored source `s_ref in src_to_idx`.
+    """
+    if j_b in src_to_idx:
+        return st_ten[:, :, :, src_to_idx[j_b], :, j_a]
+    if not is_ti or not src_to_idx:
+        return None
+    n_sites, s_dim = pos.shape
+    if s_dim == 1 and 0 in src_to_idx:
+        return st_ten[:, :, :, src_to_idx[0], :, (j_a - j_b) % n_sites]
+
+    shifts = [np.zeros(s_dim, dtype=np.float64)]
+    for pv in period_vecs:
+        pv_u = np.asarray(pv, dtype=np.float64).reshape(-1)[:s_dim]
+        if pv_u.size < s_dim:
+            pv_u = np.pad(pv_u, (0, s_dim - pv_u.size))
+        new_sh: List[np.ndarray] = []
+        for sh in shifts:
+            for m in (-1, 0, 1):
+                new_sh.append(sh + float(m) * pv_u)
+        shifts = new_sh
+
+    def _find_site(pt: np.ndarray) -> int:
+        best_idx = -1
+        best_d = 1.0e-4
+        for idx_k in range(n_sites):
+            diff_k = pos[idx_k] - pt
+            for sh in shifts:
+                d_k = float(np.linalg.norm(diff_k - sh))
+                if d_k < best_d:
+                    best_d = d_k
+                    best_idx = idx_k
+        return best_idx
+
+    for s_ref, s_idx in src_to_idx.items():
+        delta = pos[int(s_ref)] - pos[int(j_b)]
+        j_a_new = _find_site(pos[int(j_a)] + delta)
+        if j_a_new < 0:
+            continue
+        # Verify delta is a true Bravais lattice translation preserving the entire cluster
+        valid_bravais = True
+        for k_chk in range(n_sites):
+            if _find_site(pos[k_chk] + delta) < 0:
+                valid_bravais = False
+                break
+        if valid_bravais:
+            return st_ten[:, :, :, s_idx, :, j_a_new]
+    return None
+
+
 def _is_complete_reciprocal_mesh(
     q_vectors: np.ndarray,
     pos: np.ndarray | None,
     num_sites: int,
+    *,
+    period_vecs: Sequence[np.ndarray] | None = None,
 ) -> bool:
     """Checks whether `q_vectors` forms a complete uniform reciprocal mesh so `(1/N_q) sum_q exp(i q . (r_j - r_0)) == 0`."""
     qs = np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
         qs = qs[:, None]
     if qs.shape[0] < num_sites:
+        return False
+    if period_vecs and not _all_q_commensurate_with_periods(qs, period_vecs):
         return False
     if pos is not None and pos.shape[0] == num_sites:
         d_use = min(qs.shape[1], pos.shape[1])
@@ -703,10 +861,16 @@ def _scale_q_vectors_to_inv_angstrom(spec: Any, qs: np.ndarray) -> np.ndarray:
     Raises `ValueError` if the model lacks physical Angstrom geometry or has ambiguous non-orthogonal scaling.
     """
     sp_meta = getattr(spec, "metadata", None)
+    fam = str(getattr(spec, "family", "") or "")
+    has_user_pos = bool(getattr(spec, "site_positions", None)) and fam in ("custom_spin_lattice", "custom_fermion_lattice")
     has_pos_angstrom = (
         hasattr(spec, "structure")
         or (isinstance(sp_meta, Mapping) and sp_meta.get("positions_angstrom") is not None)
-        or (str(getattr(spec, "family", "")) == "ab_initio_material")
+        or (fam == "ab_initio_material")
+        or (has_user_pos and isinstance(sp_meta, Mapping) and (
+            sp_meta.get("material_name") is not None
+            or sp_meta.get("lattice_vectors_angstrom") is not None
+        ))
     )
     lat_raw = sp_meta.get("lattice_vectors_angstrom", None) if isinstance(sp_meta, Mapping) else None
     if not has_pos_angstrom and lat_raw is None:
@@ -729,14 +893,26 @@ def _scale_q_vectors_to_inv_angstrom(spec: Any, qs: np.ndarray) -> np.ndarray:
     norms = np.linalg.norm(lat[:d], axis=1)
     if np.any(norms <= 0.0) or not np.all(np.isfinite(norms)):
         raise ValueError("metadata['lattice_vectors_angstrom'] must have strictly positive finite vector lengths.")
+    # Package primitive lattice vector lengths (dimensionless coordinates used by _extract_lattice_geometry):
+    #   honeycomb: |a1| = |a2| = sqrt(3); shastry_sutherland_2d: |a1| = |a2| = 2.0; others: 1.0
+    if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
+        pkg_norms = np.full(d, math.sqrt(3.0), dtype=np.float64)
+    elif fam == "shastry_sutherland_2d":
+        pkg_norms = np.full(d, 2.0, dtype=np.float64)
+    elif fam == "hyperhoneycomb_3d":
+        pkg_3 = np.array([math.sqrt(3.0), math.sqrt(3.0), math.sqrt(10.5)], dtype=np.float64)
+        pkg_norms = pkg_3[:d]
+    else:
+        pkg_norms = np.ones(d, dtype=np.float64)
+    scale_ratios = pkg_norms / norms
     if d == 1:
-        return qs_arr / float(norms[0])
-    if float(np.max(norms) - np.min(norms)) <= 2.0e-3 * float(np.max(norms)):
-        return qs_arr / float(np.mean(norms))
+        return qs_arr * float(scale_ratios[0])
+    if float(np.max(norms) - np.min(norms)) <= 2.0e-3 * float(np.max(norms)) and float(np.max(pkg_norms) - np.min(pkg_norms)) <= 1.0e-9:
+        return qs_arr * float(pkg_norms[0] / float(np.mean(norms)))
     gram = lat[:d] @ lat[:d].T
     off_diag = gram - np.diag(np.diag(gram))
     if float(np.max(np.abs(off_diag))) <= 1.0e-6 * float(np.max(norms) ** 2):
-        return qs_arr / norms[None, :]
+        return qs_arr * scale_ratios[None, :]
     raise ValueError(
         "Ambiguous non-orthogonal unequal lattice_vectors_angstrom for dimensionless lattice NV q-scaling; "
         "provide metadata['positions_angstrom'] in Angstroms."
@@ -1516,6 +1692,7 @@ class FiniteTDynamicsResult:
     _site_positions: np.ndarray | None = None
     _period_vecs: Tuple[np.ndarray, ...] | None = None
     _is_ti_cluster: bool = False
+    _compact_source_sites: Tuple[int, ...] | None = None
 
     def compute_nmr_t1(
         self,
@@ -1584,19 +1761,25 @@ class FiniteTDynamicsResult:
 
         hf_field_33: np.ndarray | None = None
         if hyperfine_bonds is not None:
+            p_vecs = list(self._period_vecs) if self._period_vecs is not None else []
             if self._site_positions is not None and self.wightman_tensor_spacetime is not None:
                 st_ten = self.wightman_tensor_spacetime  # (n_T, 3, 3, n_src, n_st, n_sites)
-                src_to_idx = {int(s): i for i, s in enumerate(self.source_sites)}
-                p_vecs = list(self._period_vecs) if self._period_vecs is not None else []
+                compact_srcs = (
+                    self._compact_source_sites
+                    if self._compact_source_sites is not None
+                    else self.source_sites
+                )
+                src_to_idx = {int(s): i for i, s in enumerate(compact_srcs)}
                 n_t_hf = int(self.temperatures_K.size)
                 n_st_hf = int(self.times_meV_inv.size)
                 clusters_hf = _resolve_hyperfine_site_clusters(
                     self._site_positions,
-                    self.source_sites,
+                    compact_srcs,
                     int(self.num_sites),
                     hyperfine_bonds,
                     p_vecs,
                     g_spin_mat=g_spin,
+                    explicit_source_sites=(len(compact_srcs) == 1 and not self._is_ti_cluster),
                 )
                 if clusters_hf is not None:
                     hf_acc = np.zeros((n_t_hf, 3, 3, n_st_hf), dtype=np.complex128)
@@ -1606,12 +1789,16 @@ class FiniteTDynamicsResult:
                         cl_acc = np.zeros((n_t_hf, 3, 3, n_st_hf), dtype=np.complex128)
                         for j_a, a_mat in matched_c:
                             for j_b, b_mat in matched_c:
-                                if j_b in src_to_idx:
-                                    c_jb_ja = st_ten[:, :, :, src_to_idx[j_b], :, j_a]
-                                elif self._is_ti_cluster and 0 in src_to_idx and self._site_positions.shape[1] == 1:
-                                    shift_j = (j_a - j_b) % int(self.num_sites)
-                                    c_jb_ja = st_ten[:, :, :, src_to_idx[0], :, shift_j]
-                                else:
+                                c_jb_ja = _lookup_ti_spacetime_corr(
+                                    st_ten,
+                                    self._site_positions,
+                                    p_vecs,
+                                    src_to_idx,
+                                    j_a,
+                                    j_b,
+                                    is_ti=bool(self._is_ti_cluster),
+                                )
+                                if c_jb_ja is None:
                                     cl_ok = False
                                     break
                                 cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
@@ -1622,12 +1809,16 @@ class FiniteTDynamicsResult:
                             n_valid_cl += 1
                     if n_valid_cl > 0:
                         hf_field_33 = hf_acc / float(n_valid_cl)
-            if hf_field_33 is None and not _is_complete_reciprocal_mesh(
-                self.q_vectors, self._site_positions, int(self.num_sites)
+            if hf_field_33 is None and (
+                not _is_complete_reciprocal_mesh(
+                    self.q_vectors, self._site_positions, int(self.num_sites), period_vecs=p_vecs
+                )
+                or not self._is_ti_cluster
             ):
                 raise ValueError(
                     "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
-                    "incomplete q-vector list without real-space spacetime correlators covering all coupled sites."
+                    "incomplete or non-commensurate q-vector list without real-space spacetime correlators "
+                    "covering all coupled sites."
                 )
         return _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
@@ -2101,16 +2292,27 @@ def exact_lehmann_dynamical_spin_correlations(
     bandwidth = max(1.0, spectral_span)
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    d_pos_ex = int(pos.shape[1])
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
-        qs = qs[:, None]
+        if d_pos_ex == 1:
+            qs = qs[:, None]
+        else:
+            raise ValueError(
+                f"1D q_vectors of shape {qs.shape} is ambiguous for a {d_pos_ex}D lattice; "
+                f"pass a 2D array of shape (N_q, {d_pos_ex})."
+            )
+    if not np.all(np.isfinite(qs)):
+        raise ValueError("q_vectors must contain only finite values.")
     has_nmr_req_pre = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
-    srcs, _ = _resolve_source_sites(
+    explicit_src_ex = not isinstance(source_sites, str)
+    srcs, reported_srcs_ex = _resolve_source_sites(
         sp,
         n_sites,
         source_sites,
         auto_srcs,
         warn_non_ti_subset=(not has_nmr_req_pre),
+        q_vectors=qs,
     )
     nmr_srcs_ex = srcs
     src_idx_map_ex = {int(s): i for i, s in enumerate(srcs)}
@@ -2131,12 +2333,20 @@ def exact_lehmann_dynamical_spin_correlations(
     n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
     times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
     t_tot = float(times[-1])
-    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
+    if eta_broadening_meV is not None:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
+        eta_val = eta_chk
+    else:
+        eta_val = 2.6 / max(t_tot, 0.5)
     if omegas_meV is None:
         w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / max(float(dt_meV_inv), 1.0e-3))
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(omegas)):
+            raise ValueError("omegas_meV must contain only finite values.")
 
     # Precompute site operators in eigenbasis: O_{j, alpha}^{(eig)} = V^dag (I_{d^j} x O_{j,a} x I_{d^{N-1-j}}) V
     site_ops_eig: Dict[Tuple[int, int], np.ndarray] = {}
@@ -2335,7 +2545,13 @@ def exact_lehmann_dynamical_spin_correlations(
     if has_nmr_req and hyperfine_bonds is not None and need_all3:
         g_spin_ex = None if is_mag_obs else g_resolved
         clusters_ex = _resolve_hyperfine_site_clusters(
-            pos, nmr_srcs_ex, n_sites, hyperfine_bonds, period_vecs_ex, g_spin_mat=g_spin_ex
+            pos,
+            nmr_srcs_ex,
+            n_sites,
+            hyperfine_bonds,
+            period_vecs_ex,
+            g_spin_mat=g_spin_ex,
+            explicit_source_sites=explicit_src_ex,
         )
         if clusters_ex is not None:
             hf_acc = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
@@ -2359,10 +2575,10 @@ def exact_lehmann_dynamical_spin_correlations(
                                 np.einsum("nm,tnm->t", ab_prod, exp_it_de) - b_means[a_ax] * b_means[b_ax]
                             )
             gw_hf_field_ex = hf_acc / float(len(clusters_ex))
-        elif not _is_complete_reciprocal_mesh(qs, pos, n_sites):
+        elif not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_ex):
             raise ValueError(
                 "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
-                "incomplete q-vector list without real-space correlators covering all coupled sites."
+                "incomplete or non-commensurate q-vector list without real-space correlators covering all coupled sites."
             )
     if has_nmr_req and w3_full is not None:
         t1_d = _compute_si_moriya_nmr_t1(
@@ -2420,7 +2636,7 @@ def exact_lehmann_dynamical_spin_correlations(
         times_meV_inv=times,
         omegas_meV=omegas,
         q_vectors=qs,
-        source_sites=srcs,
+        source_sites=reported_srcs_ex,
         components=comp_names,
         eta_broadening_meV=eta_val,
         wightman_qt=gw_qt_sel,
@@ -2456,6 +2672,7 @@ def exact_lehmann_dynamical_spin_correlations(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_ex,
         _is_ti_cluster=is_ti_ex,
+        _compact_source_sites=srcs,
     )
 
 
@@ -2584,16 +2801,27 @@ def run_finite_t_spin_dynamics(
         raise ValueError(f"Unsupported real-time evolver {evolver!r}; expected 'auto', 'tebd', or 'tdvp2'.")
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
+    d_pos_tfd = int(pos.shape[1])
     qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
-        qs = qs[:, None]
+        if d_pos_tfd == 1:
+            qs = qs[:, None]
+        else:
+            raise ValueError(
+                f"1D q_vectors of shape {qs.shape} is ambiguous for a {d_pos_tfd}D lattice; "
+                f"pass a 2D array of shape (N_q, {d_pos_tfd})."
+            )
+    if not np.all(np.isfinite(qs)):
+        raise ValueError("q_vectors must contain only finite values.")
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
-    srcs, _ = _resolve_source_sites(
+    explicit_src_tfd = not isinstance(source_sites, str)
+    srcs, reported_srcs_tfd = _resolve_source_sites(
         sp,
         n_sites,
         source_sites,
         auto_srcs,
         warn_non_ti_subset=(not has_nmr_req),
+        q_vectors=qs,
     )
     nmr_srcs_tfd = (
         auto_srcs
@@ -2613,7 +2841,13 @@ def run_finite_t_spin_dynamics(
     n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
     times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
     t_tot = float(times[-1])
-    eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
+    if eta_broadening_meV is not None:
+        eta_chk = float(eta_broadening_meV)
+        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
+        eta_val = eta_chk
+    else:
+        eta_val = 2.6 / max(t_tot, 0.5)
 
     # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
     spectral_span_est = float(min(n_sites, 8)) * 2.5 * float(ext.energy_scale_typical_meV)
@@ -2623,6 +2857,8 @@ def run_finite_t_spin_dynamics(
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+        if not np.all(np.isfinite(omegas)):
+            raise ValueError("omegas_meV must contain only finite values.")
 
     can_use_cpp = bool(
         use_cpp
@@ -2930,6 +3166,7 @@ def run_finite_t_spin_dynamics(
                 else 2.0 * np.eye(3, dtype=np.float64)
             )
         )
+        _check_eta_vs_kt_warning(eta_val, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
         gw_loc_ten_tfd = (
             np.mean(
                 np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_tfd], axis=0),
@@ -2938,6 +3175,55 @@ def run_finite_t_spin_dynamics(
             if gw_ten_st is not None
             else None
         )
+        gw_hf_field_tfd: np.ndarray | None = None
+        if has_nmr_req and hyperfine_bonds is not None:
+            g_spin_tfd = None if is_mag_obs else g_resolved_tfd
+            if gw_ten_st is not None:
+                clusters_tfd = _resolve_hyperfine_site_clusters(
+                    pos,
+                    nmr_srcs_tfd,
+                    n_sites,
+                    hyperfine_bonds,
+                    period_vecs_tfd,
+                    g_spin_mat=g_spin_tfd,
+                    explicit_source_sites=explicit_src_tfd,
+                )
+                if clusters_tfd is not None:
+                    hf_acc_tfd = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
+                    n_valid_tfd = 0
+                    for matched_tfd in clusters_tfd:
+                        cl_ok = True
+                        cl_acc = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
+                        for j_a, a_mat in matched_tfd:
+                            for j_b, b_mat in matched_tfd:
+                                c_jb_ja = _lookup_ti_spacetime_corr(
+                                    gw_ten_st,
+                                    pos,
+                                    period_vecs_tfd,
+                                    src_idx_map_tfd,
+                                    j_a,
+                                    j_b,
+                                    is_ti=is_ti_tfd,
+                                )
+                                if c_jb_ja is None:
+                                    cl_ok = False
+                                    break
+                                cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
+                            if not cl_ok:
+                                break
+                        if cl_ok:
+                            hf_acc_tfd += cl_acc
+                            n_valid_tfd += 1
+                    if n_valid_tfd > 0:
+                        gw_hf_field_tfd = hf_acc_tfd / float(n_valid_tfd)
+            if gw_hf_field_tfd is None and (
+                not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_tfd) or not is_ti_tfd
+            ):
+                raise ValueError(
+                    "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated in barthel_tfd "
+                    "from an incomplete or non-commensurate q-vector list without real-space spacetime "
+                    "correlators covering all coupled sites."
+                )
         if has_nmr_req and w3_full is not None:
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps_in,
@@ -2947,6 +3233,7 @@ def run_finite_t_spin_dynamics(
                 wightman_qt_3=w3_full,
                 wightman_tensor_qt_33=gw_ten_qt,
                 wightman_loc_tensor_33=gw_loc_ten_tfd,
+                wightman_hyperfine_field_33=gw_hf_field_tfd,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
                 eta_meV=eta_val,
@@ -3026,7 +3313,7 @@ def run_finite_t_spin_dynamics(
         times_meV_inv=times,
         omegas_meV=omegas,
         q_vectors=qs,
-        source_sites=srcs,
+        source_sites=reported_srcs_tfd,
         components=comp_names,
         eta_broadening_meV=eta_val,
         wightman_qt=gw_qt_sel,
@@ -3062,6 +3349,7 @@ def run_finite_t_spin_dynamics(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tfd,
         _is_ti_cluster=is_ti_tfd,
+        _compact_source_sites=srcs,
     )
 
 

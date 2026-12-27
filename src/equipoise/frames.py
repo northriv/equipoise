@@ -1899,6 +1899,8 @@ def run_framed_experiment(
                 + abs(fm.U)
                 + abs(fm.V)
                 + abs(fm.V_prime)
+                + abs(fm.hz)
+                + abs(fm.V_imp)
                 + 1.0
             ),
         )
@@ -1919,8 +1921,22 @@ def run_framed_experiment(
     elif fam == "multilayer_hubbard_2d":
         mm = sp.to_multilayer_hubbard_model()
         model_obj = mm
-        scale = max(1.0, abs(mm.t), abs(mm.t_perp), abs(mm.U), abs(mm.J_perp))
-        sector_penalty_lam = 6.0 * scale
+        max_abs_lp = max((abs(float(v)) for v in mm.layer_potentials), default=0.0)
+        max_abs_lf = max((abs(float(v)) for v in mm.layer_fields), default=0.0)
+        scale = max(
+            1.0,
+            abs(mm.t)
+            + abs(mm.t_prime)
+            + abs(mm.t_perp)
+            + abs(mm.U)
+            + abs(mm.J_perp)
+            + abs(mm.V_perp)
+            + abs(mm.V_intra)
+            + abs(mm.hz)
+            + max_abs_lp
+            + max_abs_lf,
+        )
+        sector_penalty_lam = max(10.0, 6.0 * scale)
         c_phys0, h_phys0 = mm.physical_hamiltonian_pauli_table()
         is_fermion_sector = True
         n_up, n_down, n_elec = mm.n_up, mm.n_down, mm.n_elec
@@ -1945,8 +1961,11 @@ def run_framed_experiment(
     elif fam == "periodic_anderson_1d":
         pm = sp.to_periodic_anderson_model()
         model_obj = pm
-        scale = max(1.0, abs(pm.t), abs(pm.V_hyb), abs(pm.U))
-        sector_penalty_lam = 6.0 * scale
+        scale = max(
+            1.0,
+            abs(pm.t) + abs(pm.t_f) + abs(pm.V_hyb) + abs(pm.U) + abs(pm.eps_f) + abs(pm.hz),
+        )
+        sector_penalty_lam = max(10.0, 6.0 * scale)
         h_phys0, c_phys0 = pm.build_pauli_hamiltonian(penalty_weight=0.0)
         is_fermion_sector = True
         n_up, n_down, n_elec = pm.n_up, pm.n_down, pm.n_elec
@@ -1963,8 +1982,18 @@ def run_framed_experiment(
     elif fam == "anderson_impurity_1d":
         im = sp.to_impurity_model()
         model_obj = im
-        scale = max(1.0, abs(im.t), abs(im.V_hyb), abs(im.U))
-        sector_penalty_lam = 6.0 * scale
+        scale = max(
+            1.0,
+            abs(im.t)
+            + abs(im.V_hyb)
+            + abs(im.U)
+            + abs(im.eps_f)
+            + abs(im.mu_bath)
+            + abs(im.U_bath)
+            + abs(im.hz_imp)
+            + abs(im.hz),
+        )
+        sector_penalty_lam = max(10.0, 6.0 * scale)
         c_phys0, h_phys0 = im.build_pauli_hamiltonian(penalty_weight=0.0)
         is_fermion_sector = True
         n_up, n_down, n_elec = im.n_up, im.n_down, im.n_up + im.n_down
@@ -1981,9 +2010,12 @@ def run_framed_experiment(
     elif fam == "kondo_lattice_1d":
         km = sp.to_kondo_lattice_model()
         model_obj = km
-        scale = max(1.0, abs(km.t), abs(km.J_K), abs(km.J_H))
+        scale = max(
+            1.0,
+            abs(km.t) + abs(km.J_K) + abs(km.J_H) + abs(km.U_c) + abs(km.hz),
+        )
         h_phys0, c_phys0 = km.build_pauli_hamiltonian(penalty_weight=0.0)
-        h_pen0, c_pen0 = km.build_pauli_hamiltonian(penalty_weight=6.0 * scale)
+        h_pen0, c_pen0 = km.build_pauli_hamiltonian(penalty_weight=max(10.0, 6.0 * scale))
         bond_cosets = build_kondo_hybrid_bond_cosets(km.n_sites)
         cosets = CL2_PARITY_EVEN_FERMION_COSETS
         n_elec = km.n_elec
@@ -2190,6 +2222,63 @@ def run_framed_experiment(
         ]
         obs["mag_111"] = float(sum(mag_xyz)) / math.sqrt(3.0)
 
+    sector_preserved: bool | None = None
+    if is_fermion_sector or fam == "kondo_lattice_1d":
+        if fam == "kondo_lattice_1d":
+            c_qs = [q for i in range(model_obj.n_sites) for q in (3 * i, 3 * i + 1)]
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
+            n_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in c_qs))
+            two_sz_meas = float(
+                sum(
+                    0.5 * (float(z_vals[3 * i + 1]) - float(z_vals[3 * i])) + float(z_vals[3 * i + 2])
+                    for i in range(model_obj.n_sites)
+                )
+            )
+            obs["n_elec_expectation"] = n_meas
+            obs["two_sz_expectation"] = two_sz_meas
+            sector_preserved = (
+                abs(n_meas - float(model_obj.n_elec)) < 1e-2
+                and abs(two_sz_meas - float(model_obj.two_sz)) < 1e-2
+            )
+            if not sector_preserved:
+                import warnings
+                warnings.warn(
+                    f"run_framed_experiment(kondo_lattice_1d): measured (N_elec={n_meas:.3f}, 2*Sz={two_sz_meas:.3f}) "
+                    f"deviates from requested ({model_obj.n_elec}, {model_obj.two_sz}).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        elif orig_up_qubits is not None and orig_dn_qubits is not None:
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
+            nu_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in orig_up_qubits))
+            nd_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in orig_dn_qubits))
+            obs.setdefault("n_up_expectation", nu_meas)
+            obs.setdefault("n_down_expectation", nd_meas)
+            obs.setdefault("n_elec_expectation", nu_meas + nd_meas)
+            sector_preserved = (
+                abs(nu_meas - float(n_up)) < 1e-2 and abs(nd_meas - float(n_down)) < 1e-2
+            )
+            if not sector_preserved:
+                import warnings
+                warnings.warn(
+                    f"run_framed_experiment({fam}): measured (N_up={nu_meas:.3f}, N_down={nd_meas:.3f}) "
+                    f"deviates from requested ({n_up}, {n_down}).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+        else:
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
+            n_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in range(sp.P)))
+            obs.setdefault("n_elec_expectation", n_meas)
+            sector_preserved = abs(n_meas - float(n_elec)) < 1e-2
+            if not sector_preserved:
+                import warnings
+                warnings.warn(
+                    f"run_framed_experiment({fam}): measured N_elec={n_meas:.3f} deviates from requested {n_elec}.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+
     elapsed = time.perf_counter() - t0
     obs["elapsed_s"] = elapsed
     return {
@@ -2205,6 +2294,7 @@ def run_framed_experiment(
                 if isinstance(var_phys, (int, float))
                 else None
             ),
+            "sector_preserved": sector_preserved,
             "stage_kind": StageKind.EXACT_UNITARY.value,
         },
     }

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import pathlib
 import re
 import sys
@@ -76,7 +77,20 @@ def main() -> int:
         prov = software_provenance()
         prov["backend"] = _backend()
         report["provenance"] = prov
-        json_path.write_text(json.dumps(report, indent=1, ensure_ascii=False, default=float) + "\n", encoding="utf-8")
+
+        def _sanitize_json(obj):
+            if isinstance(obj, float):
+                return obj if math.isfinite(obj) else None
+            if isinstance(obj, dict):
+                return {k: _sanitize_json(v) for k, v in obj.items()}
+            if isinstance(obj, (list, tuple)):
+                return [_sanitize_json(v) for v in obj]
+            return obj
+
+        json_path.write_text(
+            json.dumps(_sanitize_json(report), indent=1, ensure_ascii=False, default=float, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
         print(f"wrote {json_path.relative_to(ROOT)}")
     report = json.loads(json_path.read_text(encoding="utf-8"))
 

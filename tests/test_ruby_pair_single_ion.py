@@ -371,6 +371,30 @@ class TestDefaultsAndValidation(unittest.TestCase):
         self.assertEqual((sp_2nn.dipole_weight_sym, sp_2nn.dipole_weight_antisym), (0.0, 2.0))
         self.assertEqual((sp_4nn.dipole_weight_sym, sp_4nn.dipole_weight_antisym), (1.0, 1.0))
 
+    def test_low_t_radiative_rate_scale_matches_A_rad_and_3nn_preset_accuracy(self) -> None:
+        # analytic (X7M-3 / V18-68): low-T thermal average of per-level radiative rates must equal A_rad_per_s
+        a_rad = 1000.0
+        m = rpair.RubyPairRegistry.get_model("4nn")
+        man = m.to_rate_engine_excited_manifold(
+            base_energy_expr="0", A_rad_per_s=a_rad, zpl_channel="N2", hot_channel="N2_hot"
+        )
+        e_k = np.array([float(str(v["E"]).split("+")[-1]) for v in man.values()], dtype=np.float64)
+        g_lvl = np.array([float(v.get("g", 1.0)) for v in man.values()], dtype=np.float64)
+        a_lvl = np.array([float(v["A_rad"]) for v in man.values()], dtype=np.float64)
+        w_boltz = g_lvl * np.exp(-(e_k - e_k.min()) / 4.2)
+        a_avg = float(np.sum(w_boltz * a_lvl) / np.sum(w_boltz))
+        assert_falsifiable(
+            lambda rate: within(abs(rate - a_rad) / a_rad, 0.05),
+            a_avg,
+            0.3 * a_rad,
+            what="4nn low-T thermal radiative rate scale vs A_rad_per_s",
+        )
+        # ref: Kisliuk et al. (1969) / v0.18.0 3nn preset E0=14256.22, J_a=-56.23, V_res=-7.01 cm^-1 (V18-71)
+        sp_3nn = rpair.RubyPairRegistry.get_spec("3nn")
+        self.assertAlmostEqual(float(sp_3nn.E0_cm_inv), 14256.22, places=2)  # ref: v0.18.0 3nn preset
+        self.assertAlmostEqual(float(sp_3nn.J_a_cm_inv), -56.23, places=2)  # ref: v0.18.0 3nn preset
+        self.assertAlmostEqual(float(sp_3nn.V_res_cm_inv), -7.01, places=2)  # ref: v0.18.0 3nn preset
+
 
 if __name__ == "__main__":
     unittest.main()

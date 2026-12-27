@@ -59,6 +59,7 @@ from .downfolding import (
     _build_two_site_sparse_coo,
     _solve_closed_or_open_tm_sector,
     _build_spin_orbital_hopping_matrix,
+    _spin_rotation_from_so3,
     build_octahedral_hopping_matrix,
 )
 from .frames import IdentityFrame
@@ -1263,11 +1264,31 @@ class LocalMultipletExpansion:
 
         bond_ops: Dict[str, np.ndarray] = {}
         max_leak_scale = 0.0
+        s_keep_ops = (
+            vk.conj().T @ mod.Sx @ vk,
+            vk.conj().T @ mod.Sy @ vk,
+            vk.conj().T @ mod.Sz @ vk,
+        )
+        comm_err = float(
+            np.linalg.norm(
+                (s_keep_ops[0] @ s_keep_ops[1] - s_keep_ops[1] @ s_keep_ops[0])
+                - 1j * s_keep_ops[2]
+            )
+        )
+        if comm_err <= 1.0e-6 * max(1.0, float(np.linalg.norm(s_keep_ops[2]))):
+            rot_gen_ops = s_keep_ops
+        else:
+            rot_gen_ops = (
+                vk.conj().T @ (mod.Lx + mod.Sx) @ vk,
+                vk.conj().T @ (mod.Ly + mod.Sy) @ vk,
+                vk.conj().T @ (mod.Lz + mod.Sz) @ vk,
+            )
+
         for lbl, b_spec in bond_hopping_specs.items():
             b_dict = {"matrix": b_spec, "axis": lbl} if isinstance(b_spec, np.ndarray) else dict(b_spec)
             def_ax = lbl.strip().lower() if lbl.strip().lower() in ("x", "y", "z") else "z"
-            t_mat_mev, t_so_mev, _ = _build_spin_orbital_hopping_matrix(
-                b_dict, n_orb=mod.n_orb, default_axis=def_ax, energy_unit=energy_unit
+            t_mat_mev, t_so_mev, _, r_rel = _build_spin_orbital_hopping_matrix(
+                b_dict, n_orb=mod.n_orb, default_axis=def_ax, energy_unit=energy_unit, return_r_rel=True
             )
             if use_lowdin:
                 _, idx_lut, rows, cols, vals = _build_two_site_sparse_coo(mod, mod, t_so_mev)
@@ -1306,6 +1327,12 @@ class LocalMultipletExpansion:
                 delta_h_12 = 0.5 * ((h_eff_rel - bare_rel_12_mev) + (h_eff_rel - bare_rel_12_mev).conj().T)
             else:
                 delta_h_12, leak_w = _sw2_multilevel(t_so_mev)
+
+            if float(np.linalg.norm(r_rel - np.eye(3))) > 1.0e-10:
+                w2_rot = _spin_rotation_from_so3(r_rel, rot_gen_ops)
+                u_site2 = np.kron(i_dk, w2_rot)
+                delta_h_12 = u_site2 @ delta_h_12 @ u_site2.conj().T
+                delta_h_12 = 0.5 * (delta_h_12 + delta_h_12.conj().T)
 
             bond_ops[str(lbl)] = delta_h_12
             max_leak_scale = max(max_leak_scale, float(np.sqrt(max(0.0, leak_w))) * float(np.max(np.abs(t_mat_mev))))
@@ -1995,14 +2022,54 @@ class LocalMultipletExpansion:
 
                 if need_t1 and sqw_w0_3 is not None and sqw_w0_33 is not None:
                     nmr_iso_out = str(nmr_isotope or "63Cu")
+                    if hyperfine_bonds is None:
+                        # Compute exact on-site dynamical moment correlator directly in real space
+                        # (site-averaged across all sites) so 1/T1 is exact for arbitrary 1D/2D/3D positions
+                        # regardless of whether q_vectors covers the full Brillouin zone.
+                        sqw_loc_w0_3 = np.zeros((n_t, 3, 1), dtype=np.float64)
+                        sqw_loc_w0_33 = np.zeros((n_t, 3, 3, 1), dtype=np.complex128)
+                        inv_n = 1.0 / float(n_sites)
+                        for ti, beta in enumerate(betas):
+                            bol = np.exp(-beta * e_rel)
+                            p_n = bol / float(np.sum(bol))
+                            for j in range(n_sites):
+                                mj_tr_3: List[np.ndarray] = []
+                                for a in range(3):
+                                    m_mat = site_m_eig[(a, j)]
+                                    m_mean = np.sum(p_n * np.diag(m_mat))
+                                    m_conn = m_mat - np.diag(np.full(dim, m_mean, dtype=np.complex128))
+                                    mj_tr_3.append(m_conn.T)
+                                for a in range(3):
+                                    mod_sq_j = (mj_tr_3[a].real ** 2) + (mj_tr_3[a].imag ** 2)
+                                    v_aa_j = float(np.sum((mod_sq_j * p_n[None, :]) * g_w0_mat)) * inv_n
+                                    sqw_loc_w0_3[ti, a, 0] += v_aa_j
+                                    sqw_loc_w0_33[ti, a, a, 0] += v_aa_j
+                                for a in range(3):
+                                    for b in range(a + 1, 3):
+                                        w_ab_j = (mj_tr_3[a] * np.conj(mj_tr_3[b])) * p_n[None, :]
+                                        v_ab_j = complex(np.sum(w_ab_j * g_w0_mat)) * inv_n
+                                        sqw_loc_w0_33[ti, a, b, 0] += v_ab_j
+                                        sqw_loc_w0_33[ti, b, a, 0] += np.conj(v_ab_j)
+                        t1_q = np.zeros((1, self.site_positions.shape[1]), dtype=np.float64)
+                        t1_sqw_3 = sqw_loc_w0_3
+                        t1_sqw_33 = sqw_loc_w0_33
+                    else:
+                        if q_vectors is None and self.site_positions.shape[1] > 1:
+                            raise ValueError(
+                                "Non-local hyperfine_bonds with 2D/3D site_positions requires an explicit "
+                                "complete q_vectors mesh to compute 1/T1."
+                            )
+                        t1_q = qs_out
+                        t1_sqw_3 = sqw_w0_3
+                        t1_sqw_33 = sqw_w0_33
                     t1_d = _compute_si_moriya_nmr_t1(
                         temperatures_K=temps,
                         omegas_meV=omegas_out,
-                        q_vectors=qs_out,
+                        q_vectors=t1_q,
                         components=("x", "y", "z"),
                         wightman_qt_3=None,
-                        sqw_3_at_w0=sqw_w0_3,
-                        sqw_tensor_33_at_w0=sqw_w0_33,
+                        sqw_3_at_w0=t1_sqw_3,
+                        sqw_tensor_33_at_w0=t1_sqw_33,
                         use_off_diagonal_correlations=use_off_diagonal_correlations,
                         times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
                         eta_meV=eta,

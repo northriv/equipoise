@@ -5935,6 +5935,14 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             const int n1 = static_cast<int>(x0_arr.shape(1));
             const int n2 = static_cast<int>(x0_arr.shape(2));
             const int np = static_cast<int>(x0_arr.shape(3));
+            if (nm <= 0 || n1 <= 0 || n2 <= 0 || np <= 0 ||
+                x0_arr.shape(4) != np ||
+                us_arr.shape(0) != n1 || us_arr.shape(1) != n2 || us_arr.shape(2) != np || us_arr.shape(3) != np ||
+                uc_arr.shape(0) != n1 || uc_arr.shape(1) != n2 || uc_arr.shape(2) != np || uc_arr.shape(3) != np) {
+                throw std::invalid_argument(
+                    "matsubara_rpa_cpp shape mismatch: x0 must be (nm,n1,n2,P,P) and u_spin/u_charge must be (n1,n2,P,P) with positive dimensions"
+                );
+            }
             const std::complex<double>* x0_p = x0_arr.data();
             const std::complex<double>* us_p = us_arr.data();
             const std::complex<double>* uc_p = uc_arr.data();

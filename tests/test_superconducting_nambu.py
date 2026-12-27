@@ -335,6 +335,25 @@ class TestSuperconductingNambu(unittest.TestCase):
         st2_raw = st2.phase_stiffness_tensor_raw_mesh if st2.phase_stiffness_tensor_raw_mesh is not None else st2.phase_stiffness_tensor
         self.assertLess(abs(st2_raw[0, 0] - d2_xx), 1.0e-9)
         self.assertLess(abs(st2_raw[1, 1] - d2_yy), 1.0e-9)
+        # Also verify the public refined `phase_stiffness_tensor` against an independent fine-mesh twisted FD (X4-7/X8-15).
+        kf_fine = fp._mesh_k(60, 60)
+        dk_fine = sn._resize_delta_fourier(bdg2.delta_k, (60, 60)).reshape(-1, m, m)
+
+        def _omega_q_fine(qx: float) -> float:
+            dq_frac = np.array([qx / (2.0 * math.pi), 0.0], dtype=np.float64)
+            hp = tb2.bloch(kf_fine + 0.5 * dq_frac) - bdg2.mu * eye_m
+            hm = tb2.bloch(-kf_fine + 0.5 * dq_frac) - bdg2.mu * eye_m
+            hb = np.empty((kf_fine.shape[0], 2 * m, 2 * m), dtype=np.complex128)
+            hb[:, :m, :m] = hp
+            hb[:, m:, m:] = -np.swapaxes(hm, -1, -2)
+            hb[:, :m, m:] = dk_fine
+            hb[:, m:, :m] = np.conj(np.swapaxes(dk_fine, -1, -2))
+            hb = 0.5 * (hb + np.conj(np.swapaxes(hb, -1, -2)))
+            ev = np.linalg.eigvalsh(hb)
+            return float(-bdg2.kT * np.sum(np.logaddexp(0.0, -ev / bdg2.kT)) / kf_fine.shape[0])
+
+        d2_xx_fine = (-_omega_q_fine(2.0 * dq) + 16.0 * _omega_q_fine(dq) - 30.0 * _omega_q_fine(0.0) + 16.0 * _omega_q_fine(-dq) - _omega_q_fine(-2.0 * dq)) / (12.0 * dq * dq)
+        self.assertLess(abs(st2.phase_stiffness_tensor[0, 0] - d2_xx_fine) / max(1.0e-12, abs(d2_xx_fine)), 2.0e-2)
 
         # 2. Exact vanishing in the normal state (Delta = 0) on a thermally resolved mesh (L * kT >> v_F)
         wtb1 = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2)

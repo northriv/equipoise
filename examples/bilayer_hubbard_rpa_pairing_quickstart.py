@@ -69,7 +69,7 @@ def main() -> int:
     print(f"total {time.perf_counter() - t_all:.2f} s, peak traced memory {peak / 2**20:.1f} MiB")
     if args.json:
         with open(args.json, "w", encoding="utf-8") as fh:
-            json.dump(summaries, fh, indent=1)
+            json.dump(summaries, fh, indent=1, allow_nan=False)
         print(f"wrote {args.json}")
     return 0
 

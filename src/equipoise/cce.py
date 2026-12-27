@@ -224,12 +224,14 @@ def _estimate_bath_physics(
     dom_gamma = 0.0
     single_dom = False
     max_spin = 0.0
+    eff_spin = 0.0
     quad_isos: List[str] = []
     if total_eff > 1.0e-15:
         dom_sym, dom_vals = max(eff_map.items(), key=lambda kv: kv[1][0])
         single_dom = (dom_vals[0] / total_eff) >= 0.85
         dom_gamma = dom_vals[1] if single_dom else sum(v[0] * v[1] for v in eff_map.values()) / total_eff
         max_spin = max(v[2] for v in eff_map.values())
+        eff_spin = sum(v[0] * v[2] for v in eff_map.values()) / total_eff
         quad_isos = sorted(sym for sym, v in eff_map.items() if v[2] >= 1.0 - 1.0e-9)
 
     return {
@@ -240,6 +242,7 @@ def _estimate_bath_physics(
         "dominant_gamma_MHz_per_T": float(dom_gamma),
         "single_dominant_isotope": bool(single_dom),
         "max_spin": float(max_spin),
+        "effective_spin": float(eff_spin),
         "quadrupolar_isotopes": quad_isos,
     }
 
@@ -257,7 +260,7 @@ def compute_recommended_cce_bath_params(
     phys = _estimate_bath_physics(structure_or_cif, abundance_overrides)
     rho = float(phys["rho_spin_A3"])
     rate = float(phys["dipolar_rate_sum"])
-    max_spin = float(phys["max_spin"])
+    eff_spin = float(phys["effective_spin"])
     dom_gamma = float(phys["dominant_gamma_MHz_per_T"])
 
     if rho <= 1.0e-12:
@@ -270,14 +273,15 @@ def compute_recommended_cce_bath_params(
         }
 
     d_mean_A = rho ** (-1.0 / 3.0)
-    if max_spin <= 0.5 + 1.0e-6:
-        n_target = 900.0
-        r_pair = 2.0 * d_mean_A
-    elif max_spin <= 1.5 + 1.0e-6:
+    if eff_spin <= 0.55:
+        # Spin-1/2 dominated bath (pair dim = 4, e.g. 13C, 29Si, 89Y): use converged bath & pair shell
+        n_target = 1200.0
+        r_pair = 2.25 * d_mean_A
+    elif eff_spin <= 1.55:
         n_target = 600.0
         r_pair = 1.8 * d_mean_A
     else:
-        # High nuclear spin (I >= 2, e.g. 27Al I=5/2): pair Hilbert dim (2I+1)^2 >= 25
+        # High nuclear spin dominated bath (I >= 2, e.g. 27Al I=5/2): pair Hilbert dim (2I+1)^2 >= 25
         n_target = 320.0
         r_pair = 1.65 * d_mean_A
 
@@ -1316,7 +1320,33 @@ def compute_cce_hahn_echo_t2(
     if isinstance(spec_or_preset, str):
         sp = get_cce_host_preset(spec_or_preset, **preset_overrides)
     elif isinstance(spec_or_preset, CCESpec):
-        sp = replace(spec_or_preset, **preset_overrides) if preset_overrides else spec_or_preset
+        ov_sp = dict(preset_overrides)
+        if "abundance_overrides" in ov_sp and ov_sp["abundance_overrides"] is not None:
+            phys_old = _estimate_bath_physics(spec_or_preset.structure_or_cif, spec_or_preset.abundance_overrides)
+            phys_new = _estimate_bath_physics(
+                ov_sp.get("structure_or_cif", spec_or_preset.structure_or_cif),
+                ov_sp["abundance_overrides"],
+            )
+            rho_old = float(phys_old["rho_spin_A3"])
+            rho_new = float(phys_new["rho_spin_A3"])
+            if rho_old > 1.0e-12 and rho_new > 1.0e-12:
+                dens_ratio = rho_old / rho_new
+                if abs(dens_ratio - 1.0) > 0.05:
+                    len_scale = dens_ratio ** (1.0 / 3.0)
+                    if "bath_radius_A" not in ov_sp:
+                        ov_sp["bath_radius_A"] = max(8.0, min(250.0, float(spec_or_preset.bath_radius_A) * len_scale))
+                    if "pair_cutoff_A" not in ov_sp:
+                        ov_sp["pair_cutoff_A"] = max(3.5, min(120.0, float(spec_or_preset.pair_cutoff_A) * len_scale))
+                    if "triple_cutoff_A" not in ov_sp:
+                        ov_sp["triple_cutoff_A"] = max(2.0, min(60.0, float(spec_or_preset.triple_cutoff_A) * len_scale))
+                    if "default_max_time_ms" not in ov_sp:
+                        rate_old = float(phys_old["dipolar_rate_sum"])
+                        rate_new = float(phys_new["dipolar_rate_sum"])
+                        time_scale = (rate_old / rate_new) if (rate_old > 1.0e-12 and rate_new > 1.0e-12) else dens_ratio
+                        ov_sp["default_max_time_ms"] = max(
+                            1.0e-3, min(5.0e3, float(spec_or_preset.default_max_time_ms) * time_scale)
+                        )
+        sp = replace(spec_or_preset, **ov_sp) if ov_sp else spec_or_preset
     elif isinstance(spec_or_preset, Mapping):
         merged = dict(spec_or_preset)
         merged.update(preset_overrides)
@@ -1325,6 +1355,11 @@ def compute_cce_hahn_echo_t2(
         if p_nm_raw is not None and p_nm_key in _KNOWN_PRESET_KEYS:
             p_nm = str(merged.pop("preset_name"))
             sp = get_cce_host_preset(p_nm, **merged)
+        elif p_nm_raw is not None and merged.get("structure_or_cif", None) is None:
+            raise KeyError(
+                f"Unknown CCE host preset {p_nm_raw!r} (no 'structure_or_cif' provided); "
+                "available presets: 'diamond_nv_minus', '4h_sic_divacancy', 'silicon_donor', 'hbn_vb_minus'."
+            )
         else:
             if "b_field_T" in merged and "b_ext_T" not in merged:
                 import numbers as _numbers

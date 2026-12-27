@@ -357,6 +357,7 @@ class RateEquationEngine:
             "label",
             "notes",
         }
+        _KNOWN_SUBLEVEL_KEYS = {"E", "degeneracy", "A_rad", "emits", "label", "notes"}
         for lv_nm, lv_cfg in self.levels_cfg.items():
             unk_lv = sorted(set(lv_cfg.keys()) - _KNOWN_LEVEL_KEYS)
             if unk_lv:
@@ -364,6 +365,15 @@ class RateEquationEngine:
                     f"Unknown key(s) in RateEquationEngine level {lv_nm!r}: {unk_lv}. "
                     f"Allowed keys: {sorted(_KNOWN_LEVEL_KEYS)}."
                 )
+            if "manifold" in lv_cfg and isinstance(lv_cfg["manifold"], Mapping):
+                for s_nm, s_spec in lv_cfg["manifold"].items():
+                    if isinstance(s_spec, Mapping):
+                        unk_sub = sorted(set(s_spec.keys()) - _KNOWN_SUBLEVEL_KEYS)
+                        if unk_sub:
+                            raise ValueError(
+                                f"Unknown key(s) in RateEquationEngine sublevel {lv_nm!r}.{s_nm!r}: {unk_sub}. "
+                                f"Allowed keys: {sorted(_KNOWN_SUBLEVEL_KEYS)}."
+                            )
         self.pump_cfg: Dict[str, Any] = dict(self.spec.get("pump", {}) or {})
         self.transfers_cfg: List[Dict[str, Any]] = [
             dict(t) for t in (self.spec.get("transfers", []) or [])
@@ -414,7 +424,27 @@ class RateEquationEngine:
             dict(nt) for nt in (spec.get("nonlinear_terms", []) or [])
         ]
         self.saturable_ground_capacity: Any = spec.get("ground_capacity", None)
+        _KNOWN_NONLINEAR_KEYS = {
+            "species_a",
+            "from_a",
+            "species_b",
+            "from_b",
+            "rate",
+            "k_auger",
+            "loss_a",
+            "loss_b",
+            "survivor",
+            "product",
+            "label",
+            "notes",
+        }
         for nt in self.nonlinear_terms_cfg:
+            unk_nt = sorted(set(nt.keys()) - _KNOWN_NONLINEAR_KEYS)
+            if unk_nt:
+                raise ValueError(
+                    f"Unknown key(s) in RateEquationEngine nonlinear_terms entry: {unk_nt}. "
+                    f"Allowed keys: {sorted(_KNOWN_NONLINEAR_KEYS)}."
+                )
             sa = str(nt.get("species_a", nt.get("from_a", "")))
             sb = str(nt.get("species_b", nt.get("from_b", sa)))
             if sa not in self.node_to_idx or sb not in self.node_to_idx:
@@ -473,6 +503,49 @@ class RateEquationEngine:
         e_scale_to_k = convert_energy(1.0, self.energy_unit, "K")
         out: Dict[str, Dict[str, Any]] = {}
 
+        def _eval_gnd_z(gnd_z_spec: Any, lvl_nm: str) -> float:
+            if gnd_z_spec is None:
+                return 1.0
+            if callable(gnd_z_spec):
+                z_val = float(gnd_z_spec(float(t_k), prm))
+            elif isinstance(gnd_z_spec, Mapping):
+                _known_gz = {"energies_K", "levels_K", "degeneracies", "g0", "normalize_at_zero_T"}
+                unk_gz = sorted(set(gnd_z_spec.keys()) - _known_gz)
+                if unk_gz:
+                    raise ValueError(
+                        f"Unknown key(s) in ground_partition_function for level {lvl_nm!r}: {unk_gz}."
+                    )
+                raw_e = gnd_z_spec.get("energies_K", gnd_z_spec.get("levels_K"))
+                if raw_e is None:
+                    raise ValueError(
+                        f"Mapping ground_partition_function for level {lvl_nm!r} requires 'energies_K' or 'levels_K'."
+                    )
+                e_g = np.asarray(raw_e, dtype=np.float64).reshape(-1)
+                if e_g.size == 0:
+                    raise ValueError(f"Empty energies_K in ground_partition_function for level {lvl_nm!r}.")
+                raw_d = gnd_z_spec.get("degeneracies")
+                d_g = np.ones(e_g.size, dtype=np.float64) if raw_d is None else np.asarray(raw_d, dtype=np.float64).reshape(-1)
+                if d_g.size != e_g.size:
+                    raise ValueError(
+                        f"Mismatched degeneracies length in ground_partition_function for level {lvl_nm!r}."
+                    )
+                e_g0 = float(np.min(e_g))
+                z_raw = float(np.sum(d_g * np.exp(-np.minimum(700.0, (e_g - e_g0) / float(t_k)))))
+                if gnd_z_spec.get("g0") is not None:
+                    g0_v = max(1.0e-30, float(gnd_z_spec["g0"]))
+                elif bool(gnd_z_spec.get("normalize_at_zero_T", True)):
+                    g0_v = max(1.0e-30, float(np.sum(d_g[(e_g - e_g0) <= 1.0e-9])))
+                else:
+                    g0_v = 1.0
+                z_val = z_raw / g0_v
+            else:
+                z_val = float(_eval_expr(gnd_z_spec, prm))
+            if not math.isfinite(z_val) or z_val <= 0.0:
+                raise ValueError(
+                    f"ground_partition_function on level {lvl_nm!r} must be finite and > 0, got {z_val!r}."
+                )
+            return max(1.0e-30, z_val)
+
         for nm in self.node_names:
             cfg = self.levels_cfg[nm]
             a_nonrad = float(_eval_expr(cfg.get("A_nonrad", 0.0), prm))
@@ -523,10 +596,9 @@ class RateEquationEngine:
                 boltz = d_arr * np.exp(-np.minimum(700.0, (e_arr - e_base_k) / float(t_k)))
                 z_int = float(np.sum(boltz))
                 p_sub = boltz / z_int
-                gnd_z_fn = cfg.get("ground_partition_function")
-                if callable(gnd_z_fn):
-                    z_gnd = max(1.0e-30, float(gnd_z_fn(float(t_k), prm)))
-                    z_int = z_int / z_gnd
+                gnd_z_spec = cfg.get("ground_partition_function")
+                if gnd_z_spec is not None:
+                    z_int = z_int / _eval_gnd_z(gnd_z_spec, nm)
                 sub_prob_map = {sn: float(pv) for sn, pv in zip(sub_names, p_sub)}
                 sub_e_map = {sn: float(ev) for sn, ev in zip(sub_names, e_arr)}
 
@@ -575,6 +647,10 @@ class RateEquationEngine:
                 deg_val = float(_eval_expr(cfg.get("degeneracy", 1.0), prm))
                 if deg_val <= 0.0:
                     raise ValueError(f"Level {nm!r} must have positive degeneracy, got {deg_val}.")
+                z_int_single = deg_val
+                gnd_z_spec = cfg.get("ground_partition_function")
+                if gnd_z_spec is not None:
+                    z_int_single = z_int_single / _eval_gnd_z(gnd_z_spec, nm)
                 a_rad = float(_eval_expr(cfg.get("A_rad", 0.0), prm))
                 if a_rad < -1.0e-15:
                     raise ValueError(f"Negative radiative rate A_rad={a_rad} on level {nm!r}.")
@@ -585,7 +661,7 @@ class RateEquationEngine:
                 out[nm] = {
                     "is_manifold": False,
                     "E_base_K": e_base_k,
-                    "Z_int": deg_val,
+                    "Z_int": z_int_single,
                     "degeneracy_ground": deg_val,
                     "sublevel_probs": {nm: 1.0},
                     "sublevel_energies_K": {nm: e_base_k},
@@ -720,6 +796,12 @@ class RateEquationEngine:
                 if not isinstance(ch_w_cfg, Mapping):
                     raise ValueError(f"'channel_weight' on ({u_nm} -> {v_nm}) must be a mapping.")
                 sub_p = pu["sublevel_probs"]
+                unk_cw = sorted(set(str(k) for k in ch_w_cfg.keys()) - set(sub_p.keys()))
+                if unk_cw:
+                    raise ValueError(
+                        f"Unknown sublevel key(s) in channel_weight on ({u_nm} -> {v_nm}): {unk_cw}; "
+                        f"valid sublevels: {sorted(sub_p.keys())}."
+                    )
                 w_eff = 0.0
                 for s_nm, p_s in sub_p.items():
                     c_s = float(_eval_expr(ch_w_cfg.get(s_nm, 1.0), prm))
@@ -1646,6 +1728,12 @@ class RateEquationEngine:
             p_sum = float(np.sum(p_vec))
             n_cur = (p_vec / p_sum) if p_sum > 0.0 else np.eye(1, self.n_nodes, 0, dtype=np.float64).reshape(-1)
         elif isinstance(initial_populations, Mapping):
+            unk_init = sorted(set(str(k) for k in initial_populations.keys()) - set(self.node_names))
+            if unk_init:
+                raise ValueError(
+                    f"Unknown level name(s) in initial_populations: {unk_init}; "
+                    f"valid levels: {list(self.node_names)}."
+                )
             n_cur = np.array([float(initial_populations.get(nm, 0.0)) for nm in self.node_names], dtype=np.float64)
         else:
             n_cur = np.asarray(initial_populations, dtype=np.float64).reshape(self.n_nodes).copy()
@@ -2255,18 +2343,17 @@ def build_jamison_imbusch_ruby_spec(
                 for sub_d in man_raw.values():
                     sub_d["degeneracy"] = float(sub_d["degeneracy"]) / g0_exc
 
-                def _make_gnd_z_norm(mod_ref: Any) -> Callable[[float, Mapping[str, float]], float]:
-                    gnd_ev = mod_ref.solve()["ground_evals_cm_inv"]
-                    g0_gnd = max(1.0, float(np.sum((gnd_ev - float(gnd_ev[0])) <= 1.0e-3)))
-
-                    def _zg(t_k: float, _prm: Mapping[str, float]) -> float:
-                        return float(mod_ref.thermal_populations(float(t_k), side="ground")["partition_function"]) / g0_gnd
-
-                    return _zg
-
+                gnd_ev = p_mod.solve()["ground_evals_cm_inv"]
+                rel_gnd_cm = gnd_ev - float(gnd_ev[0])
+                g0_gnd = float(max(1, int(np.sum(rel_gnd_cm <= 1.0e-3))))
+                cm_to_k = float(convert_energy(1.0, "cm-1", "K"))
                 levels[node_nm] = {
                     "manifold": man_raw,
-                    "ground_partition_function": _make_gnd_z_norm(p_mod),
+                    "ground_partition_function": {
+                        "energies_K": [float(x * cm_to_k) for x in rel_gnd_cm],
+                        "degeneracies": [1.0] * int(rel_gnd_cm.size),
+                        "g0": g0_gnd,
+                    },
                 }
     return {
         "unit": "K",
@@ -3060,11 +3147,10 @@ class OpticalCycleModel:
         d_ten = g_man.zfs.D_tensor_MHz
         r_pas = g_man.zfs.R_pas_so3
         bn = float(np.linalg.norm(b_ext_T))
-        zeeman_mhz = MUB_MHZ_PER_T * float(np.linalg.norm(b_ext_T @ g_man.g_matrix))
         zfs_scale_mhz = max(abs(g_man.zfs.D_MHz), abs(g_man.zfs.E_MHz))
-        if bn <= 1.0e-9 or (zfs_scale_mhz > 1.0e-6 and zeeman_mhz < 0.05 * zfs_scale_mhz):
-            if zfs_scale_mhz > 1.0e-6:
-                return [r_pas[:, 0].copy(), r_pas[:, 1].copy()]
+        if zfs_scale_mhz > 1.0e-6:
+            return [r_pas[:, 0].copy(), r_pas[:, 1].copy()]
+        if bn <= 1.0e-9:
             return [r_pas[:, 0].copy(), r_pas[:, 1].copy(), r_pas[:, 2].copy()]
 
         b_hat = b_ext_T / bn
@@ -3133,12 +3219,16 @@ class OpticalCycleModel:
         else:
             raise ValueError(f"Unsupported transition rate law {law!r} in OpticalCycleModel.")
 
+        mult = float(tr.get("rate_multiplier", 1.0))
+        if mult < -1.0e-15:
+            raise ValueError(f"Negative rate_multiplier {mult} in OpticalCycleModel transition {tr!r}.")
         if kind in ("optical_pump", "pump", "laser"):
-            mult = float(tr.get("rate_multiplier", 1.0))
             if "rate_per_us" not in tr and "rate" not in tr and "f0" not in tr:
                 val = max(0.0, float(laser_rate_per_us)) * mult
             else:
                 val = max(0.0, float(laser_rate_per_us)) * val * mult
+        else:
+            val = val * mult
         return max(0.0, val)
 
     def _build_electronic_intermanifold_jumps(

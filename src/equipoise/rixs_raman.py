@@ -1454,7 +1454,7 @@ def compute_magnetic_raman(
     t0 = time.perf_counter()
     if polarization is not None:
         channel = polarization
-    sp, p, e_scale, _, _ = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)
+    sp, p, e_scale, _, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)
     r_tab_meV, r_im_tab_meV, lbl, ei_v, eo_v = _build_loudon_fleury_raman_re_im(
         sp, channel=channel, e_in=e_in, e_out=e_out, energy_unit=energy_unit
     )
@@ -1480,8 +1480,19 @@ def compute_magnetic_raman(
         (e_scale * h_tab_raw.weights).astype(np.float64),
     )
 
-    temp_K = max(0.0, float(temperature_K))
+    temp_raw = float(temperature_K)
+    if not math.isfinite(temp_raw) or temp_raw < 0.0:
+        raise ValueError(f"temperature_K must be finite and non-negative, got {temperature_K!r}.")
+    temp_K = temp_raw
     typ_e = max(1.0e-9, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+    site_bond_w_r = [0.0] * p
+    for bt_r in bonds:
+        bw_r = sum(abs(w_p) for w_p, _ in bt_r.pauli_terms_meV)
+        if 0 <= bt_r.u < p:
+            site_bond_w_r[bt_r.u] += bw_r
+        if 0 <= bt_r.v < p:
+            site_bond_w_r[bt_r.v] += bw_r
+    max_site_e_r = max(site_bond_w_r) if site_bond_w_r else 0.0
     if eta_broadening_meV is None:
         eta = max(1.0e-9, 0.08 * typ_e)
     else:
@@ -1491,13 +1502,15 @@ def compute_magnetic_raman(
         eta = eta_chk
     if omegas_meV is None:
         w_min = -3.0 * typ_e if temp_K > 1.0e-9 else -0.4 * typ_e
-        w_max = 6.0 * typ_e
+        w_max = max(10.0 * typ_e, 3.0 * max_site_e_r)
         n_pts = max(241, min(20001, int(math.ceil((w_max - w_min) / (0.4 * eta))) + 1))
         w_grid = np.linspace(w_min, w_max, n_pts, dtype=np.float64)
     else:
         w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
         if w_grid.size < 2:
             raise ValueError(f"omegas_meV must contain at least 2 frequency points, got {w_grid.size}.")
+        if not np.all(np.isfinite(w_grid)):
+            raise ValueError("omegas_meV must contain only finite values.")
     dw = np.gradient(w_grid)
 
     meth = str(method).strip().lower()
@@ -1867,9 +1880,31 @@ def compute_magnetic_raman(
                 gs_evar = rp_c.get("gs_energy_variance")
                 moms = np.asarray(rp_c["moments"], dtype=np.float64)
 
-            i_spec, raw_min = _reconstruct_scalar_chebyshev(moms, w_grid, a_sc, b_sh)
-            i_spec_neg, _ = _reconstruct_scalar_chebyshev(moms, -w_grid, a_sc, b_sh)
+            eta_cheb_res = math.pi * a_sc / float(max(4, int(n_cheb)))
+            if eta_broadening_meV is not None and eta < 0.5 * eta_cheb_res:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"camps_chebyshev Raman requested eta_broadening_meV={eta:.4g} meV below the "
+                    f"Jackson-Chebyshev resolution limit ({eta_cheb_res:.4g} meV for n_cheb={n_cheb}); "
+                    "peak widths are resolution-limited.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            i_spec, raw_min = _reconstruct_scalar_chebyshev(moms, w_grid, a_sc, b_sh, eta_broadening_meV=eta)
+            i_spec_neg, _ = _reconstruct_scalar_chebyshev(moms, -w_grid, a_sc, b_sh, eta_broadening_meV=eta)
             chi_im = i_spec - i_spec_neg
+            int_w_cheb = float(np.sum(dw * i_spec))
+            if sr_inel > 1.0e-12 and int_w_cheb < 0.94 * sr_inel:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"Raman frequency grid [{w_grid[0]:.4g}, {w_grid[-1]:.4g}] meV captures only "
+                    f"{100.0 * int_w_cheb / sr_inel:.1f}% of the inelastic static weight ({sr_inel:.4g}); "
+                    "spectral weight may be truncated outside the grid window.",
+                    UserWarning,
+                    stacklevel=2,
+                )
             return MagneticRamanResult(
                 method_used="camps_chebyshev",
                 backend_used=backend_str,
@@ -1883,9 +1918,9 @@ def compute_magnetic_raman(
                 raman_intensity_per_meV=i_spec,
                 raman_susceptibility_imag_per_meV=chi_im,
                 elastic_weight=el_w,
-                inelastic_integrated_weight=float(np.sum(dw * i_spec)),
+                inelastic_integrated_weight=int_w_cheb,
                 inelastic_static_sum_rule=sr_inel,
-                eta_broadening_meV=math.pi * a_sc / float(max(4, int(n_cheb))),
+                eta_broadening_meV=eta,
                 audit={
                     "chebyshev_a_scale_meV": a_sc,
                     "chebyshev_b_shift_meV": b_sh,
@@ -2029,7 +2064,9 @@ def compare_raman_solvers(
                 n_m = int(np.asarray(r_k.chebyshev_moments).size)
                 x_p = np.clip((pm_ref - b_k) / a_k, -1.0, 1.0)
                 mu_ref = np.array([np.sum(wm_ref * np.cos(n * np.arccos(x_p))) for n in range(n_m)])
-                i_ref, _ = _reconstruct_scalar_chebyshev(mu_ref, w_grid_c, a_k, b_k)
+                i_ref, _ = _reconstruct_scalar_chebyshev(
+                    mu_ref, w_grid_c, a_k, b_k, eta_broadening_meV=r_k.eta_broadening_meV
+                )
             else:
                 eta_k = float(r_k.eta_broadening_meV)
                 i_ref = np.sum(
@@ -2279,6 +2316,14 @@ def compute_rixs_spectrum(
     gam = gam_chk
 
     typ_e = max(1.0e-9, float(np.sum(h_tab_meV.weights)) / float(max(1, p)))
+    site_bond_w_rx = [0.0] * p
+    for bt_rx in bonds:
+        bw_rx = sum(abs(w_p) for w_p, _ in bt_rx.pauli_terms_meV)
+        if 0 <= bt_rx.u < p:
+            site_bond_w_rx[bt_rx.u] += bw_rx
+        if 0 <= bt_rx.v < p:
+            site_bond_w_rx[bt_rx.v] += bw_rx
+    max_site_e_rx = max(site_bond_w_rx) if site_bond_w_rx else 0.0
     if eta_broadening_meV is None:
         eta = max(1.0e-9, 0.08 * typ_e)
     else:
@@ -2289,13 +2334,15 @@ def compute_rixs_spectrum(
 
     if omega_loss_meV is None:
         wl_min = -0.4 * typ_e
-        wl_max = 6.0 * typ_e
+        wl_max = max(10.0 * typ_e, 3.0 * max_site_e_rx)
         n_wl_pts = max(181, min(20001, int(math.ceil((wl_max - wl_min) / (0.4 * eta))) + 1))
         wl_grid = np.linspace(wl_min, wl_max, n_wl_pts, dtype=np.float64)
     else:
         wl_grid = np.asarray(omega_loss_meV, dtype=np.float64).reshape(-1)
         if wl_grid.size < 2:
             raise ValueError(f"omega_loss_meV must contain at least 2 frequency points, got {wl_grid.size}.")
+        if not np.all(np.isfinite(wl_grid)):
+            raise ValueError("omega_loss_meV must contain only finite values.")
     n_wl = int(wl_grid.size)
 
     ei = _pad_vec3_complex(eps_in)
@@ -2523,8 +2570,18 @@ def compute_rixs_spectrum(
         #    `<0 | V_c(q)^dag delta(w - (H - E_0)) V_c(q) | 0> = I[V_c^{(cos)}] + I[V_c^{(sin)}]` (up to chiral cross-term,
         #    computed via `(V^{(cos)} +- V^{(sin)})` polarization if needed; on inversion-symmetric lattices cross-term == 0!).
         r_sc = np.zeros((n_q, n_win, n_wl), dtype=np.float64)
+        gs_spin_mat = sqw_res.audit.get("gs_spin_matrix", None) if isinstance(sqw_res.audit, Mapping) else None
         site_s_exp = sqw_res.audit.get("site_spin_expectation", None) if isinstance(sqw_res.audit, Mapping) else None
-        if site_s_exp is not None:
+        if gs_spin_mat is not None:
+            # Exact ground-state manifold trace: (1/deg) * sum_{a,b} |<a| O_q |b>|^2
+            gsm_arr = np.asarray(gs_spin_mat, dtype=np.complex128)  # (deg, deg, P, 3)
+            deg_gs = max(1, int(gsm_arr.shape[0]))
+            mag_ab_q = np.einsum("qj,abjc,c->qab", q_exp_m, gsm_arr, w_nsc_vec)
+            sc_q = complex(w_sc_pol) * np.sum(q_exp_m, axis=1)  # (N_q,)
+            o_ab_q = mag_ab_q + sc_q[:, None, None] * np.eye(deg_gs, dtype=np.complex128)[None, :, :]
+            el_w_q = np.sum(np.abs(o_ab_q) ** 2, axis=(1, 2)) / float(deg_gs)
+            el_qw = el_w_q[:, None] * inv_z2[None, :]
+        elif site_s_exp is not None:
             s_arr = np.asarray(site_s_exp, dtype=np.float64).reshape(p, 3)
             site_amp = complex(w_sc_pol) + (s_arr @ w_nsc_vec)  # (P,)
             el_amp_q = q_exp_m @ site_amp  # (N_q,)

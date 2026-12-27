@@ -51,6 +51,7 @@ Implements the phenomenological ground- and excited-state pair Hamiltonians, `N`
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+import difflib
 import math
 import re
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
@@ -196,82 +197,38 @@ with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
         _EXC16_SPIN_PROJECTORS[_s_int] = _vs @ _vs.conj().T
 
 
-def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int, int], np.ndarray]:
+def _build_delta_s_zero_transition_operators() -> Dict[Tuple[str, int], np.ndarray]:
     r"""
     Constructs the exact `16_{gnd} x 16_{exc_sector}` `\Delta S = 0, \Delta M_S = 0`
-    Tanabe-Moriya-Sugano spin-conserving transition operators `T_{sector, tau, S}` for
-    `sector in ('A', 'B')`, `tau_idx in (0 [+1/2], 1 [-1/2])`, and `S in (1, 2)`.
-
-    To guarantee canonical phase alignment between Sector A (`1* 2`, spin `1/2 x 3/2`) and
-    Sector B (`1 2*`, where swapping site 1 and site 2 reverses coupling order `3/2 x 1/2`),
-    we construct `|S, M_S>` by lowering `(S_-)^{S - M_S}` from the highest-weight state `|S, +S>`
-    defined directly through the physical single-ion spin operators:
-      - Ground `|gnd; S=2, M=+2>`: antisymmetric `(|+3/2, +1/2> - |+1/2, +3/2>) / sqrt(2)`,
-        Ground `|gnd; S=1, M=+1>`: symmetric `sqrt(3/10)|+3/2, -1/2> - sqrt(2/5)|+1/2, +1/2> + sqrt(3/10)|-1/2, +3/2>`.
-      - Excited Sector A (`s_1=1/2, s_2=3/2`):
-          `|A, tau; S=2, M=+2> = |tau, m_1=+1/2, m_2=+3/2>`,
-          `|A, tau; S=1, M=+1> = sqrt(3/4)|tau, -1/2, +3/2> - sqrt(1/4)|tau, +1/2, +1/2>`.
-      - Excited Sector B (`s_1=3/2, s_2=1/2` mapped into `|B; tau, m_e=m_2, m_g=m_1>`):
-        Under site permutation `1 <-> 2`, `1/2 x 3/2 -> 3/2 x 1/2` picks up the exact Clebsch-Gordan
-        exchange phase `(-1)^{1/2 + 3/2 - S} = (-1)^{2 - S}` (`+1` for `S = 2`, `-1` for `S = 1`)!
+    Tanabe-Moriya-Sugano exchange-dipole transition operator
+    `T_{A, tau} = <tau| \otimes (V \cdot S) = <tau| \otimes \sum_{q=-1}^{1} (-1)^q V_q \otimes S_{-q}`
+    (combining the `S = 1` and `S = 2` sectors coherently into a single operator) and
+    `T_{B, tau} = P_{12,\mathrm{gnd}} T_{A, tau}` for `tau_idx in (0, 1)`.
     """
-    gnd_sm = _GND_STOT[0] - 1.0j * _GND_STOT[1]
-    exc_sm = _EXC16_STOT[0] - 1.0j * _EXC16_STOT[1]
-
-    # Highest-weight ground states |gnd; S, +S>
-    ket_gnd_s2_top = np.zeros(16, dtype=np.complex128)
-    # m1=+3/2 (idx 0), m2=+1/2 (idx 1) -> 0*4 + 1 = 1; m1=+1/2 (idx 1), m2=+3/2 (idx 0) -> 1*4 + 0 = 4
-    ket_gnd_s2_top[1] = 1.0 / math.sqrt(2.0)
-    ket_gnd_s2_top[4] = -1.0 / math.sqrt(2.0)
-
-    # Obtain |gnd; S=1, M=+1> cleanly as the unique normalized vector in Pi_{S=1} & (M_S == +1)
-    # with positive overlap on |+3/2, -1/2> + |-1/2, +3/2> (idx 2 and idx 8)
-    pi1 = _GND_SPIN_PROJECTORS[1]
-    seed_s1 = np.zeros(16, dtype=np.complex128)
-    seed_s1[2] = 1.0
-    seed_s1[8] = 1.0
-    ket_gnd_s1_top = pi1 @ seed_s1
-    ket_gnd_s1_top /= float(np.linalg.norm(ket_gnd_s1_top))
-
-    gnd_ladders: Dict[int, List[np.ndarray]] = {}
-    for s_val, top_ket in ((1, ket_gnd_s1_top), (2, ket_gnd_s2_top)):
-        ladder: List[np.ndarray] = [top_ket]
-        cur = top_ket
-        for _ in range(2 * s_val):
-            nxt = gnd_sm @ cur
-            nxt /= float(np.linalg.norm(nxt))
-            ladder.append(nxt)
-            cur = nxt
-        gnd_ladders[s_val] = ladder
+    s_plus = _S32_X + 1.0j * _S32_Y
+    s_minus = _S32_X - 1.0j * _S32_Y
+    s_q = {
+        1: -s_plus / math.sqrt(2.0),
+        0: _S32_Z,
+        -1: s_minus / math.sqrt(2.0),
+    }
+    v_dot_s = np.zeros((16, 8), dtype=np.complex128)
+    for q in (-1, 0, 1):
+        v_q = np.zeros((4, 2), dtype=np.complex128)
+        for me_idx, m_e in enumerate((0.5, -0.5)):
+            # Clebsch-Gordan <1/2 m; 1 q|3/2 m+q>: 1 for M = +-3/2, sqrt(2/3) for q = 0, sqrt(1/3) otherwise
+            cg2 = 2.0 / 3.0 if q == 0 else (1.0 if q * m_e > 0.0 else 1.0 / 3.0)
+            v_q[int(1.5 - (m_e + q)), me_idx] = math.sqrt(cg2)
+        v_dot_s += ((-1.0) ** q) * np.kron(v_q, s_q[-q])
 
     ops_out: Dict[Tuple[str, int, int], np.ndarray] = {}
     for tau_idx in (0, 1):
-        # In _EXC16 basis |tau (0..1), m_e (0..1: +1/2,-1/2), m_g (0..3: +3/2,+1/2,-1/2,-3/2)>:
-        # index = 8 * tau_idx + 4 * me_idx + mg_idx
-        base = 8 * tau_idx
-        ket_exc_s2_top = np.zeros(16, dtype=np.complex128)
-        ket_exc_s2_top[base + 4 * 0 + 0] = 1.0  # |tau, +1/2, +3/2>
-
-        ket_exc_s1_top = np.zeros(16, dtype=np.complex128)
-        ket_exc_s1_top[base + 4 * 1 + 0] = math.sqrt(0.75)   # |tau, -1/2, +3/2>
-        ket_exc_s1_top[base + 4 * 0 + 1] = -math.sqrt(0.25)  # -|tau, +1/2, +1/2>
-
-        for s_val, top_e in ((1, ket_exc_s1_top), (2, ket_exc_s2_top)):
-            # Exact Tanabe-Moriya-Sugano reduced matrix element for V(1/2 -> 3/2) . S(3/2):
-            # per-state strength |<gnd; S, M| V.S |exc; S, M>|^2 is 5/3 for S=1 and 3 for S=2,
-            # giving the exact Clebsch-Gordan ratio (S*=2)/(S*=1) = 9/5 = 1.8.
-            tms_amp = math.sqrt(5.0 / 3.0) if s_val == 1 else math.sqrt(3.0)
-            t_mat_a = np.zeros((16, 16), dtype=np.complex128)
-            cur_e = top_e
-            for step_m, ket_g in enumerate(gnd_ladders[s_val]):
-                if step_m > 0:
-                    cur_e = exc_sm @ cur_e
-                    cur_e /= float(np.linalg.norm(cur_e))
-                t_mat_a += tms_amp * np.outer(ket_g, cur_e.conj())
-            ops_out[("A", tau_idx, s_val)] = t_mat_a
+        t_full_a = np.kron(_I2[tau_idx : tau_idx + 1], v_dot_s)
+        for s_tot in (1, 2):
+            t_mat_a = t_full_a @ _EXC16_SPIN_PROJECTORS[s_tot]
+            ops_out[("A", tau_idx, s_tot)] = t_mat_a
             # Sector B swaps ion 1 <-> ion 2: P12_gnd @ T_A carries exact CG swap sign
-            ops_out[("B", tau_idx, s_val)] = _GND_P12 @ t_mat_a
-
+            ops_out[("B", tau_idx, s_tot)] = _GND_P12 @ t_mat_a
     return ops_out
 
 
@@ -298,6 +255,11 @@ def _build_single_ion_transition_operators() -> Dict[Tuple[str, int, int], np.nd
 
 with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
     _TMS_OPS_16 = _build_delta_s_zero_transition_operators()
+    _TMS_COHERENT_OPS_16 = {
+        (sec, tau_idx): _TMS_OPS_16[(sec, tau_idx, 1)] + _TMS_OPS_16[(sec, tau_idx, 2)]
+        for sec in ("A", "B")
+        for tau_idx in (0, 1)
+    }
     _SINGLE_ION_OPS_16 = _build_single_ion_transition_operators()
 
 # Total TMS strength over total single-ion strength (80 / 64), so that `single_ion_strength` is their ratio
@@ -442,6 +404,77 @@ class RubyPairSpec:
                 f"Unknown RubyPairSpec parameter key(s) for pair_type={self.pair_type!r}: {unknown_keys}."
             )
         return replace(self, **upd)
+
+    def with_dynamic_engine_updates(
+        self,
+        params: Mapping[str, Any] | None = None,
+        *,
+        ignore_keys: Sequence[str] = (),
+    ) -> "RubyPairSpec":
+        """
+        Applies updates from a rate-engine parameter dictionary that may contain both
+        unrelated engine parameters (e.g. `D3`, `f13`, `a2`, `g2`) and pair-scoped or
+        pair-field parameters. Ignores unrelated engine parameters and parameters scoped
+        to other pair types, while raising `ValueError` for keys that look like misspelt
+        parameters of this pair model (e.g. `J_4n` for `pair_type='4nn'`).
+        """
+        if not params:
+            return self
+        ignore_set = set(str(x) for x in ignore_keys)
+        alias_names = {
+            "J", "j", "j_biquadratic", "j_biquadratic_cm_inv", "Jz", "D", "D_cm_inv",
+            "D1", "D2", "E0", "E_excited_0", "E_excited_0_cm_inv", "Delta_2E",
+            "J_a", "J_b", "J_c", "Jz_exc", "j_exc", "Dg_exc",
+            "V_res", "V_res_z", "V_res_x",
+        }
+        valid_fields = set(self.__dataclass_fields__.keys())
+        base_names = valid_fields | alias_names
+        pt_low = str(self.pair_type).strip().lower()
+        own_suffixes: List[str] = [f"_{self.pair_type}"]
+        if pt_low != self.pair_type:
+            own_suffixes.append(f"_{pt_low}")
+        if pt_low in ("3nn", "n1", "pair_n1"):
+            own_suffixes.extend(["_3nn", "_N1", "_n1", "_pair_N1", "_pair_n1"])
+        elif pt_low in ("4nn", "n2", "pair_n2"):
+            own_suffixes.extend(["_4nn", "_N2", "_n2", "_pair_N2", "_pair_n2"])
+        own_suffixes = sorted(set(own_suffixes), key=len, reverse=True)
+        other_pair_suffixes = (
+            "_1nn", "_2nn", "_3nn", "_4nn", "_N1", "_n1", "_N2", "_n2",
+            "_pair_N1", "_pair_n1", "_pair_N2", "_pair_n2",
+        )
+        all_own_valid = set(base_names)
+        for bn in base_names:
+            for sfx in own_suffixes:
+                all_own_valid.add(f"{bn}{sfx}")
+
+        accepted: Dict[str, Any] = {}
+        suspicious: List[str] = []
+        for raw_k, v in params.items():
+            k = str(raw_k)
+            if k in ignore_set:
+                continue
+            if k in all_own_valid:
+                accepted[k] = v
+                continue
+            # Ignore parameters cleanly scoped to another known pair type
+            if any(
+                k.endswith(osfx) and k[: -len(osfx)] in base_names
+                for osfx in other_pair_suffixes
+            ):
+                continue
+            # Flag keys that look like misspelt pair parameters:
+            # 1) starts with a known pair base name + '_' (e.g. 'J_4n', 'E0_3n', 'V_res_4n')
+            # 2) close fuzzy match (len >= 4) to any valid key for this pair
+            looks_prefixed = any(k.startswith(f"{bn}_") for bn in base_names)
+            looks_close = len(k) >= 4 and bool(difflib.get_close_matches(k, all_own_valid, n=1, cutoff=0.75))
+            if looks_prefixed or looks_close:
+                suspicious.append(k)
+        if suspicious:
+            raise ValueError(
+                f"Unknown or possibly misspelt RubyPairSpec parameter key(s) for pair_type={self.pair_type!r}: "
+                f"{sorted(suspicious)}."
+            )
+        return self.with_updates(accepted, strict=True) if accepted else self
 
 
 class RubyPairModel:
@@ -690,9 +723,8 @@ class RubyPairModel:
 
         # Exact Delta S = 0, Delta M_S = 0 (exchange-induced) transition weight matrix W_dS0[i_gnd, f_exc]
         w_ds0 = np.zeros((16, n_exc), dtype=np.float64)
-        for s_val in (1, 2):
-            for tau_idx in (0, 1):
-                w_ds0 += _dipole_weights(_TMS_OPS_16[("A", tau_idx, s_val)], _TMS_OPS_16[("B", tau_idx, s_val)])
+        for tau_idx in (0, 1):
+            w_ds0 += _dipole_weights(_TMS_COHERENT_OPS_16[("A", tau_idx)], _TMS_COHERENT_OPS_16[("B", tau_idx)])
 
         # Single-ion (Delta S = 0, +-1) weight matrix, added without interference with the exchange-induced part
         w_si = np.zeros((16, n_exc), dtype=np.float64)
@@ -910,8 +942,8 @@ class RubyPairModel:
             else:
                 fl_val = float(floor)
             if dynamic_params:
-                pair_prm = {k: v for k, v in prm.items() if not (isinstance(floor, str) and k == floor)}
-                mod = RubyPairModel(self.spec.with_updates(pair_prm, strict=True))
+                ignore = (floor,) if isinstance(floor, str) else ()
+                mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore))
             else:
                 mod = self
             sp_pops = mod.thermal_populations(float(t_k), side="ground")["spin_sector_populations"]
@@ -948,7 +980,7 @@ class RubyPairModel:
             return z_raw / max(1.0, g0)
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm, strict=True)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -987,7 +1019,7 @@ class RubyPairModel:
             return max(0.0, min(1.0, zpl_w / tot_w))
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_updates(prm, strict=True)) if dynamic_params else self
+            mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm)) if dynamic_params else self
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -1010,11 +1042,11 @@ class RubyPairModel:
 
         When `hot_channel` is provided, per-level radiative rates are scaled proportionally to
         the total transition weights (`w_f = sum_g W_{g,f}`, exchange-induced plus single-ion part),
-        normalized to `max(w_f)` so the brightest level has rate `A_rad_per_s` and dark lowest levels
-        (e.g., `2nn` at `single_ion_strength=0`) never divide by zero. Note that weighting by `w_f`
-        makes the thermally averaged total radiative rate mildly temperature-dependent (unlike the
-        constant-`A_rad` KMC approximation). When `hot_channel is None`, all sublevels retain the
-        uniform rate `A_rad_per_s` so the total manifold radiative rate remains identically `A_rad_per_s`.
+        normalized to the mean transition weight of the lowest thermally occupied cluster so that
+        the low-temperature radiative rate equals `A_rad_per_s` (warning and falling back to the
+        lowest bright cluster when the lowest cluster is optically dark, e.g. `2nn` at
+        `single_ion_strength=0`). When `hot_channel is None`, all sublevels retain the uniform
+        rate `A_rad_per_s` so the total manifold radiative rate remains identically `A_rad_per_s`.
         """
         sol = self.solve()
         ee = sol["excited_evals_cm_inv"]
@@ -1034,6 +1066,27 @@ class RubyPairModel:
             else:
                 clusters[-1].append(idx)
 
+        w_ref = 0.0
+        if clusters:
+            w_low = float(np.mean(w_f[clusters[0]]))
+            if w_low > 1.0e-8:
+                w_ref = w_low
+            else:
+                if hot_channel is not None and w_max > 1.0e-12:
+                    warnings.warn(
+                        "Lowest excited pair cluster is optically dark (w_f <= 1e-8); "
+                        "normalizing hot-channel radiative rates to the lowest bright cluster.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                for idxs_b in clusters:
+                    wb = float(np.mean(w_f[idxs_b]))
+                    if wb > 1.0e-8:
+                        w_ref = wb
+                        break
+                if w_ref <= 1.0e-12:
+                    w_ref = w_max
+
         cm_to_unit = float(convert_energy(1.0, "cm-1", energy_unit))
         manifold: Dict[str, Dict[str, Any]] = {}
         base_s = str(base_energy_expr).strip()
@@ -1048,7 +1101,7 @@ class RubyPairModel:
                 else str(hot_channel)
             )
             if hot_channel is not None:
-                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_max) if w_max > 1.0e-12 else 0.0
+                a_lvl = float(A_rad_per_s) * (float(np.mean(w_f[idxs])) / w_ref) if w_ref > 1.0e-12 else 0.0
             else:
                 a_lvl = float(A_rad_per_s)
             manifold[f"exc_{c_idx}"] = {
@@ -1393,21 +1446,22 @@ class RubyPairRegistry:
             J_cm_inv=11.60,
             j_cm_inv=0.12,
             D1_cm_inv=-0.19,
-            E0_cm_inv=14257.90,
+            E0_cm_inv=14256.22,
             Delta_2E_cm_inv=29.0,
-            J_a_cm_inv=-54.13,
+            J_a_cm_inv=-56.23,
             J_b_cm_inv=0.0,
-            J_c_cm_inv=-3.79,
-            Dg_exc_cm_inv=2.88,
-            V_res_cm_inv=8.49,
-            V_res_x_cm_inv=-28.33,
+            J_c_cm_inv=6.39,
+            Jz_exc_cm_inv=3.96,
+            Dg_exc_cm_inv=0.97,
+            V_res_cm_inv=-7.01,
+            V_res_x_cm_inv=-28.69,
             source="empirical_fit_kisliuk_1969",
             reference="Powell et al., J. Appl. Phys. 37, 4973 (1966); Imbusch, Phys. Rev. 153, 326 (1967); Mollenauer & Schawlow, Phys. Rev. 168, 309 (1968); Kisliuk et al., Phys. Rev. 184, 367 (1969) Table I",
             notes=(
                 "3rd-nn corner-sharing pair (r ~ 3.18 A, z_3 = 3), N1 (~704.06 nm air, 14199.4 cm^-1 vac) "
                 "antiferromagnetic pair: ground S=0,1,2,3 at 0, 10.8, 33.2, 68.5 cm^-1; time-reversal-invariant "
-                "excited manifold fitted to Kisliuk et al. (1969) Table I (lowest 5 states at 14233.16-14234.21 cm^-1, "
-                "S*=1 triplet manifold within 1.2 cm^-1 of Table I)."
+                "excited manifold fitted to Kisliuk et al. (1969) Table I (lowest 5 states at 14233.39-14234.01 cm^-1, "
+                "all S*=1 triplet levels within 0.70 cm^-1 of Table I; Dg_exc_cm_inv=0.97 is an effective fit value)."
             ),
         ),
         "4nn": RubyPairSpec(

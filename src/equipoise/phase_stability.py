@@ -2208,10 +2208,25 @@ def fit_landau_soft_mode_pressure(
             dh_min = float("nan")
             is_hs = not (a_val < 0.0 or any(v < 0.0 for v in qmap.values()))
         elif a_val < 0.0:
-            b_eff = max(b_val, float(min_quartic_B_meV_per_atom))
-            q_eq = math.sqrt(-a_val / b_eff)
-            dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_eff * (q_eq ** 4)
-            is_hs = False
+            q_max_p = max(q for q, _ in nonzero_probes) if nonzero_probes else 0.0
+            if b_val <= 0.0:
+                warnings_list.append(
+                    f"Fitted quartic coefficient B = {b_val:.3f} <= 0 meV/atom at P={p} GPa is not resolved "
+                    "as positive; equilibrium amplitude Q_eq is undetermined (probe larger displacement amplitudes)."
+                )
+                q_eq = float("nan")
+                dh_min = float("nan")
+                is_hs = False
+            else:
+                q_eq = math.sqrt(-a_val / b_val)
+                dh_min = 0.5 * a_val * (q_eq * q_eq) + 0.25 * b_val * (q_eq ** 4)
+                is_hs = False
+                if q_max_p > 0.0 and q_eq > 3.0 * q_max_p:
+                    warnings_list.append(
+                        f"Extrapolated equilibrium amplitude Q_eq = {q_eq:.3g} at P={p} GPa exceeds 3x the "
+                        f"largest sampled amplitude Q_max = {q_max_p:.3g} (quartic coefficient B = {b_val:.3f} "
+                        "meV/atom is poorly resolved; probe larger displacement amplitudes)."
+                    )
         else:
             if b_sig_neg:
                 q_max_p = max(q for q, _ in nonzero_probes) if nonzero_probes else 0.0

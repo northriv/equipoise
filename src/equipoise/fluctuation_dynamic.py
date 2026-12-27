@@ -415,8 +415,24 @@ def matsubara_rpa(
             f"(got omegas[0] = {float(dyn.omegas[0]) if dyn.omegas.size else 'empty'}); "
             "call matsubara_bare_susceptibility with m_start=0."
         )
+    if dyn.x0.ndim != 5 or dyn.x0.shape[3] != dyn.pairs.size or dyn.x0.shape[4] != dyn.pairs.size:
+        raise ValueError(
+            f"matsubara_rpa expects dyn.x0 shape (nm, n1, n2, {dyn.pairs.size}, {dyn.pairs.size}), "
+            f"got {tuple(dyn.x0.shape)}."
+        )
+    if kernel.pairs.num_orb != dyn.pairs.num_orb or kernel.pairs.size != dyn.pairs.size:
+        raise ValueError(
+            f"matsubara_rpa orbital/pair mismatch: dyn has num_orb={dyn.pairs.num_orb} "
+            f"(P={dyn.pairs.size}), kernel has num_orb={kernel.pairs.num_orb} (P={kernel.pairs.size})."
+        )
     n1, n2 = dyn.x0.shape[1:3]
     u_s, u_c = kernel.matrices_at(_q_grid(n1, n2))
+    expected_u_shape = (n1, n2, dyn.pairs.size, dyn.pairs.size)
+    if u_s.shape != expected_u_shape or u_c.shape != expected_u_shape:
+        raise ValueError(
+            f"matsubara_rpa expects interaction matrices of shape {expected_u_shape}, "
+            f"got u_spin={tuple(u_s.shape)}, u_charge={tuple(u_c.shape)}."
+        )
     cpp_mod = _try_load_rpa_cpp() if bool(use_cpp) else None
     if cpp_mod is not None:
         rc = cpp_mod.matsubara_rpa_cpp(

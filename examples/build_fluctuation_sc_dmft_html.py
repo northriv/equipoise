@@ -681,7 +681,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const allS = DATA.tab4_nambu_sc.states;
       const S = allS[sKey];
 
-      const hsTag = S.has_hebel_slichter_peak ? "Coherence Peak" : "Suppressed (Sign-Changing)";
+      const hsTag = S.has_hebel_slichter_peak ? "Coherence Peak (Type-II +)" : "Coherence Suppressed (Sign-Changing)";
       const bcsRef = (sKey === "single_dwave") ? "d-wave BCS: 4.28" : "s-wave BCS: 3.528";
       document.getElementById("kpi-tab3").innerHTML = `
         <div class="kpi"><div class="k">Coupling Ratio 2Δ₀ / k_B T_inst</div><div class="v">${S.two_delta0_over_kBTinst.toFixed(3)} (${bcsRef})</div></div>
@@ -737,7 +737,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (rMode === "t1") {
         document.getElementById("title-nb-right").textContent = "Normalized NMR 1/T₁(T) / (1/T₁(T_inst)): Hebel–Slichter Coherence Test";
         document.getElementById("desc-nb-right").innerHTML =
-          `The BCS Type-II coherence factor produces a strong Hebel–Slichter peak (<code>${allS.single_spp.hebel_slichter_peak_ratio.toFixed(2)}×</code>) in sign-preserving <code>s_++</code>, while sign-changing <code>s_±</code> (<code>${allS.bilayer_spm.hebel_slichter_peak_ratio.toFixed(2)}×</code>) and <code>d_{x²−y²}</code> (<code>${allS.single_dwave.hebel_slichter_peak_ratio.toFixed(2)}×</code>) suppress it.`;
+          `The BCS Type-II coherence factor produces a strong Hebel–Slichter peak (<code>${allS.single_spp.hebel_slichter_peak_ratio.toFixed(2)}×</code>) in sign-preserving <code>s_++</code>, while sign-changing <code>s_±</code> (<code>${allS.bilayer_spm.hebel_slichter_peak_ratio.toFixed(2)}×</code>) and <code>d_{x²−y²}</code> (<code>${allS.single_dwave.hebel_slichter_peak_ratio.toFixed(2)}×</code>) suppress the coherence term (any slight &gt;1× ratio at finite broadening η is residual DOS pile-up).`;
         document.getElementById("leg-nb-right").innerHTML = `
           <span><i class="sw" style="background:#2dd4bf"></i>Conventional s_++ (${allS.single_spp.hebel_slichter_peak_ratio.toFixed(2)}×)</span>
           <span><i class="sw" style="background:#38bdf8"></i>Bilayer s_± (${allS.bilayer_spm.hebel_slichter_peak_ratio.toFixed(2)}×)</span>

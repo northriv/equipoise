@@ -1966,17 +1966,35 @@ def _infer_2d_lattice_basis(qs_2d: np.ndarray) -> Tuple[np.ndarray, np.ndarray, 
             break
     if v2 is None or area <= 1.0e-22:
         return None
-    # Verify all points lie on the uniform integer lattice q_0 + n1*v1 + n2*v2 (accepts disk-cropped uniform meshes,
-    # refuses non-uniform logarithmic or polar meshes without explicit dq_area_inv_angstrom2).
+    # Refine (v1, v2, q0_off) by linear least squares over all points so rounding of 3-5 decimals in
+    # text/table q-meshes does not accumulate linearly with distance from the centroid (X7-7),
+    # while still refusing truly non-uniform logarithmic or polar meshes (V16-248).
     v_mat = np.vstack([v1, v2])
-    coords = diffs @ np.linalg.inv(v_mat)
-    max_frac_err = float(np.max(np.abs(coords - np.round(coords))))
-    if max_frac_err > 1.0e-2:
+    q0_off = np.zeros(2, dtype=np.float64)
+    for _ in range(2):
+        coords = (diffs - q0_off[None, :]) @ np.linalg.inv(v_mat)
+        n_int = np.round(coords)
+        design = np.column_stack([n_int, np.ones(n_q, dtype=np.float64)])
+        sol_ls, _, rank_ls, _ = np.linalg.lstsq(design, diffs, rcond=None)
+        if rank_ls < 3:
+            break
+        v_cand = sol_ls[:2, :]
+        area_cand = abs(float(v_cand[0, 0] * v_cand[1, 1] - v_cand[0, 1] * v_cand[1, 0]))
+        if area_cand <= 1.0e-22:
+            break
+        v_mat = v_cand
+        q0_off = sol_ls[2, :]
+    v1_fit = v_mat[0].copy()
+    v2_fit = v_mat[1].copy()
+    area_fit = abs(float(v1_fit[0] * v2_fit[1] - v1_fit[1] * v2_fit[0]))
+    coords_fit = (diffs - q0_off[None, :]) @ np.linalg.inv(v_mat)
+    max_frac_err = float(np.max(np.abs(coords_fit - np.round(coords_fit))))
+    if max_frac_err > 2.5e-2:
         raise ValueError(
             f"Non-uniform 2D wavevector mesh detected (max integer-lattice residual = {max_frac_err:.3f}); "
             "pass explicit dq_area_inv_angstrom2 or use a uniform 2D Bravais q-mesh."
         )
-    return v1, v2, area
+    return v1_fit, v2_fit, area_fit
 
 
 def _infer_2d_q_cell_area(qs_2d: np.ndarray, site_area_angstrom2: float) -> float:
@@ -2911,28 +2929,64 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 a_site = float(site_area_angstrom2)
             else:
                 bz_area_dimless = bz_area * (a_lat * a_lat)
-                if bz_area_dimless < 15.0:
+                if bz_area_dimless < 10.0:
                     raise ValueError(
                         f"Supplied q_vectors cover only a partial reciprocal-space window (area = {bz_area_dimless:.2f} / a^2); "
                         "pass explicit site_area_angstrom2."
                     )
                 # Detect multi-sublattice 2D models (kagome, honeycomb) from _site_positions
                 inferred_area_dimless: float | None = None
+                bravais_vecs: List[np.ndarray] = []
                 if site_pos is not None:
                     sp2 = np.asarray(site_pos, dtype=np.float64)[:, :2]
-                    if sp2.shape[0] >= 3:
+                    if sp2.shape[0] >= 2:
                         dmat = np.linalg.norm(sp2[:, None, :] - sp2[None, :, :], axis=-1)
                         np.fill_diagonal(dmat, np.inf)
                         d_nn = float(np.min(dmat))
-                        if abs(d_nn - 0.5) < 0.05 and bz_area_dimless > 120.0:
+                        is_kagome = sp2.shape[0] >= 3 and abs(d_nn - 0.5) < 0.05
+                        is_honeycomb = False
+                        if is_kagome:
                             # Kagome lattice: 3 sites per triangular unit cell of area sqrt(3)/2
                             inferred_area_dimless = math.sqrt(3.0) / 6.0
+                            nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
+                            for i_p, j_p in nn_pairs:
+                                if i_p < j_p:
+                                    bravais_vecs.append(2.0 * (sp2[j_p] - sp2[i_p]))
                         elif abs(d_nn - 1.0) < 0.05 and sp2.shape[0] >= 4:
-                            # Distinguish honeycomb (2 sites/cell, area/site = 3*sqrt(3)/4) from square/triangular
-                            nn_counts = np.sum(np.abs(dmat - d_nn) < 0.05, axis=1)
+                            # Distinguish bipartite honeycomb (zero NN triangles, 2 sites/cell, area/site = 3*sqrt(3)/4)
+                            # from triangular (has 60-deg NN triangles) and square lattices (X7M-1).
+                            nn_adj = np.abs(dmat - d_nn) < 0.05
+                            nn_counts = np.sum(nn_adj, axis=1)
+                            has_nn_triangle = bool(np.any((nn_adj.astype(np.int64) @ nn_adj.astype(np.int64)) & nn_adj))
                             d_2nn = float(np.min(np.where(dmat > d_nn + 0.05, dmat, np.inf)))
-                            if abs(d_2nn - math.sqrt(3.0)) < 0.08 and int(np.max(nn_counts)) <= 3:
+                            if (not has_nn_triangle) and abs(d_2nn - math.sqrt(3.0)) < 0.08 and int(np.max(nn_counts)) <= 3:
+                                is_honeycomb = True
                                 inferred_area_dimless = 0.75 * math.sqrt(3.0)
+                                n2_pairs = np.argwhere(np.abs(dmat - d_2nn) < 0.08)
+                                for i_p, j_p in n2_pairs:
+                                    if i_p < j_p:
+                                        bravais_vecs.append(sp2[j_p] - sp2[i_p])
+                        if (not is_kagome) and (not is_honeycomb):
+                            nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
+                            for i_p, j_p in nn_pairs:
+                                if i_p < j_p:
+                                    bravais_vecs.append(sp2[j_p] - sp2[i_p])
+
+                # Verify that the inferred reciprocal span (g1_vec, g2_vec) is commensurate with the
+                # real-space Bravais lattice translations (G . R / (2 pi) in Z), rejecting partial windows
+                # (e.g. 0.4, 0.7, 0.8, 0.95 zone widths) when site_area_angstrom2 is omitted (V18-74).
+                if bravais_vecs:
+                    r_arr = np.asarray(bravais_vecs, dtype=np.float64)
+                    g_dim = np.vstack([g1_vec * a_lat, g2_vec * a_lat]) / (2.0 * math.pi)
+                    gr_vals = g_dim @ r_arr.T
+                    max_gr_err = float(np.max(np.abs(gr_vals - np.round(gr_vals))))
+                    if max_gr_err > 0.05:
+                        raise ValueError(
+                            f"Supplied q_vectors do not span a complete Brillouin zone of the lattice "
+                            f"(max non-integer G.R/(2*pi) residual = {max_gr_err:.3f}); "
+                            "pass explicit site_area_angstrom2."
+                        )
+
                 if inferred_area_dimless is not None:
                     a_site = inferred_area_dimless * (a_lat * a_lat)
                 else:
@@ -4921,12 +4975,20 @@ def fit_nmr_t1_recovery(
                     f"NQR resonance_type={resonance_type!r} requires nuclear spin I >= 1 (got I={s_val})."
                 )
             sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", nu_Q_MHz=6.0, eta=float(eta))
-            zf_trs = sorted(sys_m.transitions(min_freq_MHz=1.0e-3), key=lambda d: d["freq_MHz"])
-            uniq_f: List[float] = []
-            for tr in zf_trs:
-                if not uniq_f or abs(tr["freq_MHz"] - uniq_f[-1]) > 1.0e-4:
-                    uniq_f.append(tr["freq_MHz"])
-            n_avail = len(uniq_f)
+            w_zf = np.linalg.eigvalsh(sys_m.hamiltonian_MHz(b_ext_T=(0.0, 0.0, 0.0)))
+            # Group zero-field eigenstates into energy-ordered Kramers doublets (or distinct levels for integer I)
+            # so NQR line n joins adjacent doublets n and n + 1 without counting forbidden sum lines (X7-3).
+            e_clusters: List[List[int]] = []
+            for idx_e in range(w_zf.size):
+                if not e_clusters or abs(float(w_zf[idx_e] - w_zf[e_clusters[-1][0]])) > 1.0e-3:
+                    e_clusters.append([idx_e])
+                else:
+                    e_clusters[-1].append(idx_e)
+            n_avail = max(0, len(e_clusters) - 1)
+            if n_avail < 1:
+                raise ValueError(
+                    f"No distinct zero-field NQR transitions available for nuclear spin I={s_val}, eta={eta}."
+                )
             if m_nqr_line is not None:
                 n_req = int(m_nqr_line.group(1))
                 if n_req < 1 or n_req > n_avail:
@@ -4936,8 +4998,11 @@ def fit_nmr_t1_recovery(
                     )
                 harm_idx = n_req - 1
             else:
-                harm_idx = -1
-            resolved_modes = sys_m.spin_lattice_relaxation_modes(target_freq_MHz=uniq_f[harm_idx])["modes"]
+                harm_idx = n_avail - 1
+            resolved_modes = sys_m.spin_lattice_relaxation_modes(
+                level_low=e_clusters[harm_idx][0],
+                level_high=e_clusters[harm_idx + 1][0],
+            )["modes"]
         else:
             sys_m = LocalSpinResonanceSystem(s_val, mode="nmr", gamma_MHz_per_T=10.0)
             resolved_modes = sys_m.spin_lattice_relaxation_modes(b_ext_T=(0.0, 0.0, 10.0))["modes"]

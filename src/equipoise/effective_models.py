@@ -447,9 +447,10 @@ class EffectiveModel:
             monotone_ok = bool(e_monotone and o_monotone)
 
             # Richardson extrapolation of signed energy residual as eps -> 0 to detect O(1) coupling bias.
-            # When the residual is genuinely super-convergent (same sign across the last 3 points and
-            # consistent power-law exponent p > p_th + 0.25 across the last two intervals), use p_emp_e
-            # in the Richardson denominator so faster convergence is not misflagged as O(1) bias.
+            # When the residual is consistently super-convergent across the last two intervals
+            # (p_1 >= p_th, p_2 >= p_th, and p_2 <= p_1 + 0.45 so an O(1)-biased zero-crossing is not
+            # misclassified as super-convergence), use min(p_emp_e, p_1, p_2) in the Richardson
+            # denominator and still enforce |de_extrap| <= 0.30 |de_last|.
             de_signed = np.array(
                 [p.parent_energy_shifted - p.effective_energy for p in pts_sorted], dtype=np.float64
             )
@@ -460,7 +461,7 @@ class EffectiveModel:
             if (
                 len(pts_sorted) >= 3
                 and math.isfinite(p_emp_e)
-                and p_emp_e >= p_th + 0.25
+                and p_emp_e >= p_th
                 and abs(de_signed[-3]) > e_floor
                 and abs(de_prev) > e_floor
                 and abs(de_last) > e_floor
@@ -470,8 +471,8 @@ class EffectiveModel:
             ):
                 p_1 = math.log(abs(de_signed[-3] / de_prev)) / math.log(float(eps_arr[-3]) / eps_prev)
                 p_2 = math.log(abs(de_prev / de_last)) / math.log(eps_prev / eps_last)
-                if p_1 >= p_th + 0.25 and p_2 >= p_th + 0.25 and abs(p_2 - p_1) <= 0.35:
-                    p_rich = p_emp_e
+                if p_1 >= p_th and p_2 >= p_th and p_2 <= p_1 + 0.45:
+                    p_rich = float(np.minimum(p_emp_e, np.minimum(p_1, p_2)))
             denom_r = (eps_prev ** p_rich) - (eps_last ** p_rich)
             if abs(denom_r) > 1.0e-30 and abs(de_last) > max(1.0e-11 * e_roundoff_scale, e_floor):
                 de_extrap = ((eps_prev ** p_rich) * de_last - (eps_last ** p_rich) * de_prev) / denom_r
@@ -1360,16 +1361,23 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
     Hilbert / Kramers-Kronig principal-value transform on a uniform or general `omegas` grid:
         `chi'(w_i) = (1 / pi) P int dw' chi''(w') / (w' - w_i)`
     evaluated via singularity-subtracted trapezoidal quadrature (`[chi''(w') - chi''(w_i)] / (w' - w_i)`).
-    When `omegas` only covers `w >= 0`, automatically mirrors `chi''(-w) = -chi''(w)` before transforming.
+    When `omegas` covers `w >= 0` or has a shorter negative tail than positive tail (`w_min > -w_max`),
+    automatically mirrors the positive side `chi''(-w) = -chi''(w)` onto a symmetric `[-w_max, +w_max]`
+    grid before transforming.
     """
     orig_shape = chi_imag_w.shape
     n_w_orig = int(omegas.size)
     mirrored = False
-    if n_w_orig >= 2 and float(omegas[0]) >= -1.0e-12 and float(omegas[-1]) > 1.0e-12:
+    w_min_orig = float(omegas[0]) if n_w_orig > 0 else 0.0
+    w_max_orig = float(omegas[-1]) if n_w_orig > 0 else 0.0
+    if n_w_orig >= 2 and w_max_orig > 1.0e-12 and w_min_orig > -w_max_orig + 1.0e-6 * w_max_orig:
+        nonneg_mask = omegas >= -1.0e-12
         pos_mask = omegas > 1.0e-12
-        if np.any(pos_mask):
-            omegas_use = np.concatenate([-omegas[pos_mask][::-1], omegas])
-            chi_use = np.concatenate([-chi_imag_w[..., pos_mask][..., ::-1], chi_imag_w], axis=-1)
+        if np.any(pos_mask) and np.any(nonneg_mask):
+            omegas_use = np.concatenate([-omegas[pos_mask][::-1], omegas[nonneg_mask]])
+            chi_use = np.concatenate(
+                [-chi_imag_w[..., pos_mask][..., ::-1], chi_imag_w[..., nonneg_mask]], axis=-1
+            )
             mirrored = True
         else:
             omegas_use = omegas
@@ -1398,13 +1406,24 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
             integral = integral + flat[:, i] * math.log(d_hi / d_lo)
         out[:, i] = integral / math.pi
     if mirrored:
-        out = out[:, -n_w_orig:]
+        if w_min_orig >= -1.0e-12:
+            out = out[:, -n_w_orig:]
+        else:
+            out_orig = np.empty((flat.shape[0], n_w_orig), dtype=out.dtype)
+            for row_i in range(flat.shape[0]):
+                if np.iscomplexobj(out):
+                    out_orig[row_i] = np.interp(omegas, omegas_use, out[row_i].real) + 1j * np.interp(
+                        omegas, omegas_use, out[row_i].imag
+                    )
+                else:
+                    out_orig[row_i] = np.interp(omegas, omegas_use, out[row_i])
+            out = out_orig
     return out.reshape(orig_shape)
 
 
 def cluster_perturbation_susceptibility(
     cluster_chi_or_result: Any,
-    inter_cluster_bonds: Sequence[Tuple[Sequence[float], Any]],
+    inter_cluster_bonds: Sequence[Tuple[Any, ...]],
     *,
     cluster_num_sites: int | None = None,
     bonds_normalization: str = "per_cluster",
@@ -1420,10 +1439,20 @@ def cluster_perturbation_susceptibility(
 
         `chi_CPT^{ion}(q, w; T) = [I_3 + chi_0^{ion}(q, w; T) J_tilde^{ion}(q)]^{-1} chi_0^{ion}(q, w; T)`,
 
-    where `J_cluster(q) = sum_{delta} J_delta exp(-i q . delta)` sums the inter-cluster exchange
-    linking cluster `R` to neighbor cluster `R + delta` (`J_delta > 0` = antiferromagnetic!), and
-    `J^{ion}(q) = J_cluster(q) / N_cluster` normalizes to per-ion coupling (`bonds_normalization="per_cluster"`,
-    default) to match per-ion molar `chi_0^{ion}` (`emu / (mol ion)`):
+    where `J_cluster(q) = sum_{delta} J_delta exp(+i q . delta)` sums the inter-cluster exchange
+    linking cluster `R` to neighbor cluster `R + delta` (`J_delta > 0` = antiferromagnetic!), paired
+    with the sublattice site projection `P_q = [exp(+i q . r_s) I_3]_s / sqrt(N_cluster)` so that
+    `chi(q) = (1 / N_cluster) sum_{a,b} exp(-i q . r_a) chi_{a,b}(q) exp(+i q . r_b)` with
+    `J_{a,b}(q) = sum_{delta} J_{delta,a,b} exp(+i q . delta)`.
+    Each bond entry in `inter_cluster_bonds` may be given either as:
+      - `(delta, J_delta, site_a, site_b)` (recommended for multi-site / 2D / 3D clusters): links
+        site `site_a` in cluster `R` to site `site_b` in cluster `R + delta` with coupling `J_delta`, or
+      - `(delta, J_delta)`: unambiguous for 1-site clusters, purely transverse bonds orthogonal to
+        the cluster plane, or 1D collinear chains coupled end-to-end; refused for in-plane bonds on
+        multi-dimensional clusters where site pairing is ambiguous.
+    For scalar (single-site or uniform) RPA, `J^{ion}(q) = J_cluster(q) / N_cluster` normalizes to
+    per-ion coupling (`bonds_normalization="per_cluster"`, default) to match per-ion molar `chi_0^{ion}`
+    (`emu / (mol ion)`):
       - `cluster_num_sites`: number of magnetic ions `N_cluster` inside the reference cluster.
         Automatically inferred from `cluster_chi_or_result.num_sites` when a solver result object
         (`SingleIon` `1`, dimer `2`, etc.) is supplied; defaults to `1` for raw `ndarray` inputs
@@ -1605,8 +1634,31 @@ def cluster_perturbation_susceptibility(
     use_sublattice_rpa = (site_chi_arr is not None) or (dimer_staggered_delta_meV is not None)
     sub_dim = 3 * n_cluster
     j_tilde_sub_q = np.zeros((n_q, sub_dim, sub_dim), dtype=np.complex128) if use_sublattice_rpa else None
-    a_dimer = np.zeros(sp_dim, dtype=np.float64)
-    a_dimer[0] = 1.0  # intra-cluster chain/dimer axis along axis 0
+
+    # Resolve intra-cluster site positions (N_cluster, sp_dim) before processing inter-cluster bonds
+    raw_pos = getattr(cluster_chi_or_result, "site_positions", None)
+    if (
+        site_chi_arr is not None
+        and n_cluster >= 2
+        and raw_pos is None
+        and bool(np.any(np.linalg.norm(qs, axis=1) > 1.0e-12))
+    ):
+        raise ValueError(
+            "Cannot evaluate cluster_perturbation_susceptibility at q != 0 without explicit site_positions "
+            "on the cluster result."
+        )
+    pos_mat = np.zeros((n_cluster, sp_dim), dtype=np.float64)
+    if raw_pos is not None:
+        rp = np.asarray(raw_pos, dtype=np.float64)
+        if rp.ndim == 2 and rp.shape[0] == n_cluster:
+            nc_copy = min(sp_dim, rp.shape[1])
+            pos_mat[:, :nc_copy] = rp[:, :nc_copy] - rp[0:1, :nc_copy]
+        else:
+            pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
+    else:
+        pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
+
+    pos_scale = max(float(np.max(np.linalg.norm(pos_mat, axis=1))), 1.0)
     for bond_item in inter_cluster_bonds:
         delta_raw, j_raw = bond_item[0], bond_item[1]
         dv = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
@@ -1631,23 +1683,30 @@ def cluster_perturbation_susceptibility(
                 j_tilde_sub_q[:, 3 * sa : 3 * sa + 3, 3 * sb : 3 * sb + 3] += (
                     ph[:, None, None] * jm_site_tilde[None, :, :]
                 )
+            elif n_cluster == 1:
+                j_tilde_sub_q[:, 0:3, 0:3] += ph[:, None, None] * jm_tilde[None, :, :]
             else:
-                # Detect end-to-end chain/dimer bonds (e.g. delta = +-N_cluster along cluster axis):
-                # delta = +N connects last site (N-1) -> site 0; delta = -N connects site 0 -> last site (N-1).
                 dv_norm = float(np.linalg.norm(dv))
-                proj_a = float(np.dot(dv, a_dimer))
-                is_end_to_end = (dv_norm >= float(n_cluster) - 0.01) and (abs(abs(proj_a) - dv_norm) < 1.0e-6)
-                if is_end_to_end:
+                dv_hat = dv / max(dv_norm, 1.0e-30)
+                proj_s = pos_mat @ dv_hat
+                perp_s = pos_mat - np.outer(proj_s, dv_hat)
+                max_proj = float(np.max(np.abs(proj_s)))
+                max_perp = float(np.max(np.linalg.norm(perp_s, axis=1)))
+                span_proj = float(np.max(proj_s) - np.min(proj_s))
+                if max_perp > 1.0e-6 * pos_scale and max_proj > 1.0e-6 * pos_scale:
+                    raise ValueError(
+                        "Ambiguous inter-cluster bond (delta, J) without explicit site indices on a "
+                        "multi-dimensional cluster: provide 4-element bond tuples (delta, J, site_a, site_b) "
+                        "specifying which cluster sites are coupled."
+                    )
+                elif max_perp <= 1.0e-6 * pos_scale and max_proj > 1.0e-6 * pos_scale and dv_norm >= float(n_cluster) - 0.01:
+                    # 1D collinear chain/dimer coupled end-to-end along dv
                     jm_site_tilde = g_inv.T @ jm_site @ g_inv
-                    last_off = 3 * (n_cluster - 1)
-                    if proj_a > 0.0:
-                        j_tilde_sub_q[:, last_off : last_off + 3, 0:3] += (
-                            ph[:, None, None] * jm_site_tilde[None, :, :]
-                        )
-                    else:
-                        j_tilde_sub_q[:, 0:3, last_off : last_off + 3] += (
-                            ph[:, None, None] * jm_site_tilde[None, :, :]
-                        )
+                    s_hi = int(np.argmax(proj_s))
+                    s_lo = int(np.argmin(proj_s))
+                    j_tilde_sub_q[:, 3 * s_hi : 3 * s_hi + 3, 3 * s_lo : 3 * s_lo + 3] += (
+                        ph[:, None, None] * jm_site_tilde[None, :, :]
+                    )
                 else:
                     # Transverse / cubic inter-cluster bond: couples every sublattice identically with J / N_cluster
                     for s_i in range(n_cluster):
@@ -1663,6 +1722,13 @@ def cluster_perturbation_susceptibility(
     chi_dyn_0_tqw: np.ndarray | None = None
     sqw_elastic_tqw: np.ndarray | None = None
     if chi_im_33_tqw is not None and dyn_omegas is not None and chi_im_33_tqw.shape[3] == n_q:
+        if dyn_omegas.size >= 2:
+            dw_med = float(np.median(np.abs(np.diff(dyn_omegas))))
+            if dw_med > 1.0 * dyn_eta:
+                warnings.append(
+                    f"Coarse frequency grid (median step dw={dw_med:.4g} meV > eta={dyn_eta:.4g} meV): "
+                    "reconstructed static chi_0(q) may have quadrature error."
+                )
         chi_re_tqw = _kramers_kronig_real_from_imag_grid(dyn_omegas, chi_im_33_tqw)
         chi_dyn_0_tqw = chi_re_tqw + 1.0j * chi_im_33_tqw
         w0_idx = int(np.argmin(np.abs(dyn_omegas)))
@@ -1700,10 +1766,17 @@ def cluster_perturbation_susceptibility(
                         s_in[:, :, :, 0] = s_in[:, :, :, 1]
                 s_el_ti = sqw_33_tqw[ti] - s_in
                 sqw_elastic_tqw[ti] = s_el_ti
-                # Integrate elastic peak over |w| <= w_el_cut: chi_Curie = beta * int S_el(q, w) dw / (2 pi)
-                # Double half-integral when frequency grid covers only w >= 0
-                half_grid_factor = 2.0 if (dyn_omegas.size >= 2 and float(dyn_omegas[0]) >= -1.0e-12) else 1.0
-                s_el_int = half_grid_factor * np.einsum("abqw,w->abq", s_el_ti[:, :, :, el_mask], dw[el_mask])
+                # Integrate elastic peak over |w| <= w_el_cut: chi_Curie = beta * int S_el(q, w) dw / (2 pi).
+                # When the negative grid does not reach -w_el_cut, mirror the symmetric w >= 0 half.
+                if (
+                    dyn_omegas.size >= 2
+                    and float(dyn_omegas[0]) > -w_el_cut + 1.0e-9
+                    and float(dyn_omegas[-1]) >= w_el_cut - 1.0e-9
+                ):
+                    pos_el = (dyn_omegas >= -1.0e-12) & (dyn_omegas <= w_el_cut)
+                    s_el_int = 2.0 * np.trapezoid(s_el_ti[:, :, :, pos_el], dyn_omegas[pos_el], axis=-1)
+                else:
+                    s_el_int = np.trapezoid(s_el_ti[:, :, :, el_mask], dyn_omegas[el_mask], axis=-1)
                 chi_el_ti = (beta / (2.0 * math.pi)) * np.real(0.5 * (s_el_int + np.swapaxes(s_el_int.conj(), 0, 1)))
                 # Clip tiny numerical negatives from inelastic tail subtraction
                 for iq in range(n_q):
@@ -1722,19 +1795,6 @@ def cluster_perturbation_susceptibility(
     ord_q_idx = np.zeros(n_t, dtype=np.int64)
 
     if use_sublattice_rpa and j_tilde_sub_q is not None:
-        # Resolve intra-cluster site positions (N_cluster, sp_dim)
-        raw_pos = getattr(cluster_chi_or_result, "site_positions", None)
-        pos_mat = np.zeros((n_cluster, sp_dim), dtype=np.float64)
-        if raw_pos is not None:
-            rp = np.asarray(raw_pos, dtype=np.float64)
-            if rp.ndim == 2 and rp.shape[0] == n_cluster:
-                nc_copy = min(sp_dim, rp.shape[1])
-                pos_mat[:, :nc_copy] = rp[:, :nc_copy] - rp[0:1, :nc_copy]
-            else:
-                pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
-        else:
-            pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
-
         g2_mat = g_mat @ g_mat.T
         for ti in range(n_t):
             if site_chi_arr is not None:

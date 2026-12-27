@@ -89,7 +89,8 @@ class TestAgainstMoriyaFormFactorRate(unittest.TestCase):
         ns = _single_band(nk=32, kT=0.08, density=0.8)
         kernel = hubbard_kernel(ns.orbital_site_indices, 1.2)
         unit_meV = UNIT_EV * 1.0e3
-        y = rpa_spin_spectral_slope(ns, kernel)["y_spin"][:, :, 0, 0].real.reshape(-1) / unit_meV**2
+        eta_match = 1.0e-3
+        y = rpa_spin_spectral_slope(ns, kernel, eta=eta_match)["y_spin"][:, :, 0, 0].real.reshape(-1) / unit_meV**2
         n = ns.nk[0]
         i, j = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
         q_cart = 2.0 * math.pi * np.stack([i.reshape(-1), j.reshape(-1)], axis=1) / float(n)
@@ -97,7 +98,7 @@ class TestAgainstMoriyaFormFactorRate(unittest.TestCase):
         for bonds in ([((0.0, 0.0), 5.0)], [((0.0, 0.0), 2.0), ((1.0, 0.0), 2.0)], [((0.0, 1.0), 1.0), ((2.0, 0.0), -0.7)]):
             ref = moriya_t1_form_factor_rate(q_cart, s_total, bonds, gamma_MHz_per_T=10.0)["nmr_inv_t1_s_inv"]
             site = NuclearSite("X", 10.0, [(0, (int(r[0]), int(r[1])), a) for r, a in bonds])
-            out = nmr_observables(ns, kernel, [site], energy_unit_eV=UNIT_EV, check_broadening=False)
+            out = nmr_observables(ns, kernel, [site], energy_unit_eV=UNIT_EV, eta=eta_match, check_broadening=False)
             self.assertAlmostEqual(out["nuclei"][0]["inv_T1_s_inv"] / ref, 1.0, places=6)
 
 
