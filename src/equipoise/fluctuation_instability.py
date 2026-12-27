@@ -37,7 +37,13 @@ import numpy as np
 
 from .abinitio import WannierTightBinding
 from .fluctuation_eliashberg import EliashbergSolution, run_linearized_eliashberg
-from .fluctuation_flex import FlexResult, _normalize_nk, run_flex
+from .fluctuation_flex import (
+    FlexResult,
+    _bloch_on_mesh,
+    _normalize_nk,
+    _validate_flex_state_inputs,
+    run_flex,
+)
 from .fluctuation_flex_gap import FlexGapSolution, run_flex_gap
 from .fluctuation_flex_hf import FlexHartreeFockResult, run_flex_hartree_fock
 from .fluctuation_pairing import (
@@ -183,6 +189,7 @@ class PairingInstabilityPoint:
     n_stream_chunks: int
     elapsed_s: float
     converged: bool = True
+    gap_residual: float | None = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -201,6 +208,7 @@ class PairingInstabilityPoint:
             "is_s_plus_minus": self.is_s_plus_minus,
             "flex_iterations": int(self.flex_iterations),
             "gap_iterations": int(self.gap_iterations),
+            "gap_residual": None if self.gap_residual is None else float(self.gap_residual),
             "warm_started_sigma": bool(self.warm_started_sigma),
             "warm_started_gap": bool(self.warm_started_gap),
             "n_stream_chunks": int(self.n_stream_chunks),
@@ -371,16 +379,22 @@ def find_pairing_instability_temperature(
         raise ValueError("solver='eliashberg' requires a 2D momentum mesh.")
     nk_2d: Tuple[int, int] = (nk_tup[0], nk_tup[1])
 
-    # Measure non-interacting bandwidth on the 2D slice to set a consistent physical Matsubara cutoff
-    ns_ref = normal_state(
-        wtb,
-        nk=nk_2d,
-        kT=kt_hi_bound,
-        density=density,
-        mu=mu if density is None else None,
-        shift_fermi=shift_fermi,
-    )
-    bandwidth = float(np.max(ns_ref.xi) - np.min(ns_ref.xi))
+    # Measure non-interacting bandwidth on the target mesh to set a consistent physical Matsubara cutoff
+    if slv == "flex":
+        _validate_flex_state_inputs(wtb, kT=kt_hi_bound, density=float(density), n_freq=max(1, int(n_freq_ref)))  # type: ignore[arg-type]
+        hk_ref = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+        eigs_ref = np.linalg.eigvalsh(hk_ref)
+        bandwidth = float(np.max(eigs_ref) - np.min(eigs_ref))
+    else:
+        ns_ref = normal_state(
+            wtb,
+            nk=nk_2d,
+            kT=kt_hi_bound,
+            density=density,
+            mu=mu if density is None else None,
+            shift_fermi=shift_fermi,
+        )
+        bandwidth = float(np.max(ns_ref.xi) - np.min(ns_ref.xi))
     omega_cut_target = (
         float(omega_cutoff)
         if omega_cutoff is not None
@@ -584,6 +598,9 @@ def find_pairing_instability_temperature(
                 warnings_list.append(
                     f"Target irrep {target_irrep!r} was not found among computed even-frequency gap modes at kT={kt_val:.4g}."
                 )
+            elif not gap_conv:
+                refusal_irrep = "gap_not_converged"
+            gap_res_e = float(res_e[0]) if res_e.size > 0 else 0.0
             pt_ok = PairingInstabilityPoint(
                 kT=kt_val,
                 temperature_K=_kt_to_kelvin(kt_val, energy_unit),
@@ -604,6 +621,7 @@ def find_pairing_instability_temperature(
                 n_stream_chunks=int(el_out["dynamic_audit"].get("n_chunks", 1)),
                 elapsed_s=time.perf_counter() - t_pt,
                 converged=gap_conv,
+                gap_residual=gap_res_e,
             )
             eval_cache[kt_val] = pt_ok
             return pt_ok
@@ -828,6 +846,9 @@ def find_pairing_instability_temperature(
             warnings_list.append(
                 f"Target irrep {target_irrep!r} was not found among computed even-frequency gap modes at kT={kt_val:.4g}."
             )
+        elif not gsol.converged:
+            refusal_irrep = "gap_not_converged"
+        gap_res_f = float(gsol.residuals[0]) if gsol.residuals.size > 0 else 0.0
 
         pt_ok = PairingInstabilityPoint(
             kT=kt_val,
@@ -849,9 +870,13 @@ def find_pairing_instability_temperature(
             n_stream_chunks=1,
             elapsed_s=time.perf_counter() - t_pt,
             converged=bool(state_conv and gsol.converged),
+            gap_residual=gap_res_f,
         )
         eval_cache[kt_val] = pt_ok
         return pt_ok
+
+    def _is_valid_gap_point(p: PairingInstabilityPoint) -> bool:
+        return bool(p.stable and p.converged and p.leading_eigenvalue is not None)
 
     def _finalize(
         status: str,
@@ -864,7 +889,7 @@ def find_pairing_instability_temperature(
         spm_sol: bool | None = None,
     ) -> PairingInstabilitySearchResult:
         pts_sorted = tuple(sorted(eval_cache.values(), key=lambda p: p.kT, reverse=True))
-        stable_pts = [p for p in pts_sorted if p.stable and p.leading_eigenvalue is not None]
+        stable_pts = [p for p in pts_sorted if _is_valid_gap_point(p)]
         if stable_pts:
             best_p = max(stable_pts, key=lambda p: float(p.leading_eigenvalue or -1.0e300))
             max_lam = float(best_p.leading_eigenvalue or 0.0)
@@ -907,17 +932,20 @@ def find_pairing_instability_temperature(
             return "target_irrep_not_found"
         if reason == "normal_state_not_converged":
             return "normal_state_not_converged"
+        if reason == "gap_not_converged":
+            return "gap_not_converged"
         return "stoner_instability_first"
 
     # Stage 1: Geometric downward coarse scan from kT_max -> kT_min (stops immediately upon bracketing!)
     coarse_kts = np.geomspace(kt_hi_bound, kt_lo_bound, max(2, int(n_coarse_steps)))
     pt_hi = _eval_point(float(coarse_kts[0]))
-    if not pt_hi.stable or pt_hi.leading_eigenvalue is None:
-        fail_status = _failure_status(pt_hi.refusal_reason)
+    if not _is_valid_gap_point(pt_hi):
+        fail_status = _failure_status(pt_hi.refusal_reason or ("gap_not_converged" if not pt_hi.converged else ""))
         return _finalize(
             fail_status,
             stoner_bracket=(pt_hi.kT, pt_hi.kT) if fail_status == "stoner_instability_first" else None,
         )
+    assert pt_hi.leading_eigenvalue is not None
     if pt_hi.leading_eigenvalue >= targ - float(lambda_abs_tol):
         if abs(pt_hi.leading_eigenvalue - targ) <= float(lambda_abs_tol):
             return _finalize(
@@ -939,24 +967,25 @@ def find_pairing_instability_temperature(
 
     for kt_c in coarse_kts[1:]:
         pt_c = _eval_point(float(kt_c))
-        if not pt_c.stable or pt_c.leading_eigenvalue is None:
+        if not _is_valid_gap_point(pt_c):
             # Probe between `(pt_c.kT, bracket_hi_pt.kT [stable, lam < targ])` in ln(kT)
             # so a valid `lambda >= targ` crossing just above the boundary is not missed,
             # while tracking genuine Stoner points separately from unconverged/missing-irrep points.
             u_un = math.log(pt_c.kT)
             u_st = math.log(bracket_hi_pt.kT)
             last_stoner_u: float | None = u_un if pt_c.refusal_reason in _STONER_REASONS else None
-            last_fail_reason = pt_c.refusal_reason
+            last_fail_reason = pt_c.refusal_reason or ("gap_not_converged" if not pt_c.converged else "")
             found_paramag_crossing = False
             for _ in range(max(0, int(stoner_probe_steps))):
                 u_mid = 0.5 * (u_un + u_st)
                 pt_m = _eval_point(math.exp(u_mid))
-                if not pt_m.stable or pt_m.leading_eigenvalue is None:
+                if not _is_valid_gap_point(pt_m):
                     u_un = u_mid
                     if pt_m.refusal_reason in _STONER_REASONS:
                         last_stoner_u = u_mid
-                    last_fail_reason = pt_m.refusal_reason
+                    last_fail_reason = pt_m.refusal_reason or ("gap_not_converged" if not pt_m.converged else "")
                 else:
+                    assert pt_m.leading_eigenvalue is not None
                     if pt_m.leading_eigenvalue >= targ:
                         bracket_lo_pt = pt_m
                         found_paramag_crossing = True
@@ -972,6 +1001,7 @@ def find_pairing_instability_temperature(
                 )
             return _finalize(_failure_status(last_fail_reason), stoner_bracket=None)
 
+        assert pt_c.leading_eigenvalue is not None
         if pt_c.leading_eigenvalue >= targ:
             bracket_lo_pt = pt_c
             break
@@ -1027,7 +1057,7 @@ def find_pairing_instability_temperature(
         u_try = min(u_up - pad, max(u_lo + pad, u_sec))
         pt_try = _eval_point(math.exp(u_try))
 
-        if not pt_try.stable or pt_try.leading_eigenvalue is None:
+        if not _is_valid_gap_point(pt_try):
             # Never overwrite a verified converged bracket endpoint with an unconverged/unstable
             # trial or a fabricated eigenvalue; probe interior points toward u_up instead.
             recovered = False
@@ -1035,7 +1065,7 @@ def find_pairing_instability_temperature(
             for _ in range(3):
                 u_alt = 0.5 * (u_alt + u_up)
                 pt_alt = _eval_point(math.exp(u_alt))
-                if pt_alt.stable and pt_alt.leading_eigenvalue is not None:
+                if _is_valid_gap_point(pt_alt):
                     u_try = u_alt
                     pt_try = pt_alt
                     recovered = True
@@ -1045,6 +1075,17 @@ def find_pairing_instability_temperature(
                     f"Stage 2 refinement at kT={math.exp(u_try):.4g} failed ({pt_try.refusal_reason or 'unstable'}); "
                     f"returning verified converged bracket [{pt_lo.kT:.4g}, {pt_up.kT:.4g}]."
                 )
+                rel_span_fail = (pt_up.kT - pt_lo.kT) / max(0.5 * (pt_up.kT + pt_lo.kT), 1.0e-300)
+                if rel_span_fail > float(kt_rel_tol):
+                    closer_fail = pt_lo if abs(f_lo) <= abs(f_up) else pt_up
+                    return _finalize(
+                        "refinement_not_converged",
+                        kt_sol=None,
+                        eig_sol=None,
+                        bracket=(pt_lo.kT, pt_up.kT),
+                        irrep_sol=closer_fail.leading_irrep,
+                        spm_sol=closer_fail.is_s_plus_minus,
+                    )
                 break
 
         f_try = float(pt_try.leading_eigenvalue) - targ
@@ -1253,6 +1294,7 @@ def run_flex_temperature_sweep(
     nk_2d: Tuple[int, int] = (nk_tup[0], nk_tup[1])
 
     if nf_list is not None:
+        _validate_flex_state_inputs(wtb, kT=max(kts), density=float(density), n_freq=min(nf_list))
         schedule = list(zip(kts, nf_list))
         if sort_descending:
             schedule.sort(key=lambda pair: pair[0], reverse=True)
@@ -1260,8 +1302,10 @@ def run_flex_temperature_sweep(
     else:
         kt_order = sorted(kts, reverse=True) if sort_descending else list(kts)
         kt_hi = max(kt_order)
-        ns_ref = normal_state(wtb, nk=nk_2d, kT=kt_hi, density=float(density), shift_fermi=shift_fermi)
-        bandwidth = float(np.max(ns_ref.xi) - np.min(ns_ref.xi))
+        _validate_flex_state_inputs(wtb, kT=kt_hi, density=float(density), n_freq=max(1, int(n_freq_ref)))
+        hk_ref = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
+        eigs_ref = np.linalg.eigvalsh(hk_ref)
+        bandwidth = float(np.max(eigs_ref) - np.min(eigs_ref))
         omega_cut_target = (
             float(omega_cutoff)
             if omega_cutoff is not None
@@ -1518,7 +1562,7 @@ def run_flex_temperature_sweep(
         if not stable_pt and stop_on_instability:
             break
 
-    valid = [p for p in pts_out if p.stable and p.converged and p.leading_eigenvalue is not None]
+    valid = [p for p in pts_out if p.stable and p.converged and p.gap_converged and p.leading_eigenvalue is not None]
     slope: float | None = None
     if len(valid) >= 2:
         xs = np.array([-math.log(p.kT) for p in valid], dtype=np.float64)

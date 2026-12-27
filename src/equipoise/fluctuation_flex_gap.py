@@ -36,7 +36,7 @@ a material is reported.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -58,7 +58,9 @@ from .fluctuation_flex import (
     _normalize_nk,
     _pack_cpp_model_dict,
     _solve_mu,
+    _stoner_factors_on_mesh,
     _tau_to_fermion,
+    _validate_flex_state_inputs,
 )
 from .stm import JobStoppedError, _is_cpp_stopped_exc
 from .fluctuation_pairing import (
@@ -100,6 +102,7 @@ def noninteracting_reference(
     With it the gap equation of this module is the non-self-consistent (RPA) one, the reference
     against which the effect of the self-energy is measured.
     """
+    _validate_flex_state_inputs(wtb, kT=kT, density=density, n_freq=n_freq)
     nk_tup = _normalize_nk(nk)
     h_k = _bloch_on_mesh(wtb, nk_tup, shift_fermi=shift_fermi)
     m = int(h_k.shape[-1])
@@ -396,6 +399,7 @@ def solve_flex_gap(
     include_odd_frequency_seed: bool = False,
     max_bytes: float = 4.0e9,
     use_cpp: bool = True,
+    allow_unconverged: bool = False,
 ) -> FlexGapSolution:
     """
     Leading eigenvalues of the gap equation for the Green's function and bubble of `res`.
@@ -406,10 +410,29 @@ def solve_flex_gap(
     (two-dimensional representation) is found once. Dispatches to the C++20 `Eigen` + `kamepoolalloc`
     Arnoldi kernel when available and `use_cpp=True`.
     """
-    if res.alpha_spin >= 1.0 or res.alpha_charge >= 1.0:
+    if not res.converged and not allow_unconverged:
         raise FluctuationPairingRefusal(
-            f"Paramagnetic state unstable (alpha_S = {res.alpha_spin:.4f}, alpha_C = {res.alpha_charge:.4f}); no gap equation is solved.",
-            {"reason": "stoner_unstable", "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)},
+            "The FLEX normal state is not converged, so its gap eigenvalues are not meaningful. "
+            "Converge it first, or pass allow_unconverged=True to solve anyway.",
+            {
+                "reason": "normal_state_not_converged",
+                "alpha_spin": float(res.alpha_spin),
+                "alpha_charge": float(res.alpha_charge),
+                "interaction_fraction": float(getattr(res, "interaction_fraction", 1.0)),
+            },
+        )
+    frac_eff = float(getattr(res, "interaction_fraction", 1.0))
+    eff_kernel = res.kernel if frac_eff == 1.0 else res.kernel.scaled(frac_eff)
+    stat_x0 = 0.5 * (res.x0[0] + np.conj(np.swapaxes(res.x0[0], -1, -2)))
+    a_s_eff, a_c_eff = _stoner_factors_on_mesh(stat_x0, eff_kernel, res.state.nk)
+    if (
+        a_s_eff >= 1.0
+        or a_c_eff >= 1.0
+        or (frac_eff == 1.0 and (res.alpha_spin >= 1.0 or res.alpha_charge >= 1.0))
+    ):
+        raise FluctuationPairingRefusal(
+            f"Paramagnetic state unstable (alpha_S = {a_s_eff:.4f}, alpha_C = {a_c_eff:.4f}); no gap equation is solved.",
+            {"reason": "stoner_unstable", "alpha_spin": float(a_s_eff), "alpha_charge": float(a_c_eff)},
         )
     ch = str(channel).strip().lower()
     if ch not in ("singlet", "triplet"):
@@ -483,7 +506,7 @@ def solve_flex_gap(
     if cpp_mod is not None and hasattr(cpp_mod, "solve_flex_gap_cpp"):
         st = res.state
         jump = res.x0_jump if res.x0_jump is not None else _bubble_jump(st, _g_tau(st, res.green, res.mu))
-        md = _pack_cpp_model_dict(st, res.kernel)
+        md = _pack_cpp_model_dict(st, eff_kernel)
         try:
             raw = cpp_mod.solve_flex_gap_cpp(
                 nk=md["nk"],
@@ -536,7 +559,7 @@ def solve_flex_gap(
             warm_started=used_warm,
         )
 
-    op = FlexGapOperator(res, channel=ch, vertex=mode)
+    op = FlexGapOperator(res if eff_kernel is res.kernel else replace(res, kernel=eff_kernel), channel=ch, vertex=mode)
 
     def unpack(x: np.ndarray) -> Tuple[np.ndarray, np.ndarray | None]:
         return x[:n_inf].reshape(op.shape_inf), (x[n_inf:].reshape(op.shape_dyn) if dynamic else None)
@@ -795,6 +818,7 @@ def run_flex_gap(
             initial_gap_kT=initial_gap_kT,
             warm_start_noise=warm_start_noise,
             use_cpp=use_cpp,
+            allow_unconverged=allow_unconverged,
         )
         entry: Dict[str, Any] = {
             "eigenvalues": [float(v) for v in sol.eigenvalues],

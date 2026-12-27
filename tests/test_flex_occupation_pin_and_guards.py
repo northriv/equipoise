@@ -255,6 +255,92 @@ class TestGuards(unittest.TestCase):
         self.assertEqual(res.status, "target_irrep_not_found")
         self.assertIsNone(res.stoner_boundary_bracket_kT)
 
+    def test_audit_regressions_f2_f5_f6_f7_f8(self) -> None:
+        """Regressions for F2 (unconverged gap), F5 (pinning cutoff & density bounds), F6 (audit_flex), F7 (3D bandwidth), F8 (partial ramp)."""
+        # F5: invalid densities rejected; under-resolved Matsubara cutoff for pinning marked unconverged & fails audit
+        one = eq.WannierTightBinding(
+            num_wann=1,
+            r_vectors=np.array([(0, 0, 0)], dtype=np.int64),
+            ndegen=np.ones(1, dtype=np.int64),
+            h_r_meV=np.zeros((1, 1, 1), dtype=np.complex128),
+            orbital_site_indices=[0],
+            orbital_labels=["s"],
+        )
+        for bad_d in (2.4, -0.4, float("nan")):
+            with self.assertRaises(ValueError):
+                fh.run_flex_hartree_fock(one, fp.hubbard_kernel([0], 0.0), nk=2, n_freq=8, kT=0.25, density=bad_d, use_cpp=False)
+
+        atom = eq.WannierTightBinding(
+            num_wann=2,
+            r_vectors=np.array([(0, 0, 0)], dtype=np.int64),
+            ndegen=np.ones(1, dtype=np.int64),
+            h_r_meV=np.diag([-2.0, 2.0]).reshape(1, 2, 2).astype(np.complex128),
+            orbital_site_indices=[0, 1],
+            orbital_labels=["a", "b"],
+        )
+        under = fh.run_flex_hartree_fock(
+            atom, fp.hubbard_kernel([0, 1], 0.0), nk=2, n_freq=32, density=2.0, kT=0.01,
+            pin_orbital_occupations=True, pin_tol=1.0e-4, use_cpp=False,
+        )
+        self.assertFalse(under.converged)
+        self.assertFalse(ff.audit_flex(under.flex)["passed"])
+
+        # F6: audit_flex must fail when dynamical self-energy is zeroed out (falsifiable vs converged state)
+        r_sq = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0)]
+        w_sq = eq.WannierTightBinding(
+            num_wann=1, r_vectors=np.array(r_sq, dtype=np.int64), ndegen=np.ones(4, dtype=np.int64),
+            h_r_meV=-1.0 * np.ones((4, 1, 1), dtype=np.complex128), orbital_site_indices=[0], orbital_labels=["s"],
+        )
+        fr_ok = ff.run_flex(w_sq, fp.hubbard_kernel([0], 2.0), kT=0.25, density=0.8, nk=6, n_freq=16, tol=1.0e-7, use_cpp=False)
+        from dataclasses import replace as _dc_replace
+
+        fr_bad = _dc_replace(fr_ok, sigma=np.zeros_like(fr_ok.sigma))
+        assert_falsifiable(
+            lambda r_obj: ff.audit_flex(r_obj)["passed"],
+            fr_ok,
+            fr_bad,
+            what="audit_flex detects corrupted zeroed dynamical self-energy",
+        )
+
+        # F2: unconverged gap solve must yield status='gap_not_converged' and slope=None
+        sw_nc = eq.run_flex_temperature_sweep(
+            w_sq, fp.hubbard_kernel([0], 2.0), [0.25, 0.20], density=0.8, nk=6, n_freqs=[16, 16],
+            flex_tol=1.0e-5, gap_max_iter=2, gap_tol=1.0e-7, use_cpp=False,
+        )
+        self.assertTrue(all(not p.gap_converged for p in sw_nc.points))
+        self.assertIsNone(sw_nc.neg_dlambda_dln_kT)
+        sr_nc = eq.find_pairing_instability_temperature(
+            w_sq, fp.hubbard_kernel([0], 2.0), kT_min=0.15, kT_max=0.25, density=0.8, solver="flex",
+            nk=6, nk_fs=6, n_freq_min=16, n_freq_max=16, omega_cutoff=10.0, flex_tol=1.0e-5,
+            gap_max_iter=2, gap_tol=1.0e-7, n_coarse_steps=2, use_cpp=False,
+        )
+        self.assertEqual(sr_nc.status, "gap_not_converged")
+        self.assertIsNone(sr_nc.approximation_instability_kT)
+
+        # F7: 3D automatic-grid FLEX sweep succeeds without calling 2D normal_state
+        r_3d = r_sq + [(0, 0, 1), (0, 0, -1)]
+        h_3d = np.array([-1.0, -1.0, -1.0, -1.0, -0.2, -0.2], dtype=np.complex128).reshape(6, 1, 1)
+        w_3d = eq.WannierTightBinding(
+            num_wann=1, r_vectors=np.array(r_3d, dtype=np.int64), ndegen=np.ones(6, dtype=np.int64),
+            h_r_meV=h_3d, orbital_site_indices=[0], orbital_labels=["s"],
+        )
+        sw_3d = eq.run_flex_temperature_sweep(
+            w_3d, fp.hubbard_kernel([0], 0.8), [0.3], density=0.8, nk=(4, 4, 2),
+            n_freq_min=8, n_freq_max=16, solve_gap=False, use_cpp=False,
+        )
+        self.assertTrue(sw_3d.points[0].converged)
+
+        # F8: partial-ramp unconverged FLEX result records interaction_fraction and solve_flex_gap refuses it
+        fr_part = ff.run_flex(
+            w_sq, fp.hubbard_kernel([0], 3.5), kT=0.25, density=0.8, nk=6, n_freq=16,
+            ramp=(0.5, 1.0), max_iter=1, tol=1.0e-12, use_cpp=False,
+        )
+        self.assertFalse(fr_part.converged)
+        self.assertLess(fr_part.interaction_fraction, 1.0)
+        with self.assertRaises(fp.FluctuationPairingRefusal) as ctx_f8:
+            fg.solve_flex_gap(fr_part, use_cpp=False)
+        self.assertEqual(ctx_f8.exception.structured["reason"], "normal_state_not_converged")
+
 
 if __name__ == "__main__":
     unittest.main()

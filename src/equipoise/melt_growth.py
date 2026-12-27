@@ -870,6 +870,7 @@ class LiquidusPointResult:
     secondary_temperature_K: Optional[float]
     primary_window_K: float
     phase_liquidus_temperatures_K: Dict[str, Optional[float]]
+    co_saturated_phases: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1059,7 +1060,7 @@ def compute_liquidus_and_primary_phase(
         if tl is not None:
             valid.append((tl, sol.name))
 
-    valid.sort(key=lambda item: item[0], reverse=True)
+    valid.sort(key=lambda item: (-item[0], item[1]))
     if not valid:
         ov_top = open_potential_fn(float(t_max_K)) if open_potential_fn is not None else None
         worst_dg = -1.0e-6
@@ -1079,6 +1080,7 @@ def compute_liquidus_and_primary_phase(
             secondary_temperature_K=None,
             primary_window_K=0.0,
             phase_liquidus_temperatures_K=t_map,
+            co_saturated_phases=(),
         )
 
     t_prim, nm_prim = valid[0]
@@ -1105,9 +1107,15 @@ def compute_liquidus_and_primary_phase(
             secondary_temperature_K=float(t_prim),
             primary_window_K=0.0,
             phase_liquidus_temperatures_K=t_map,
+            co_saturated_phases=(),
         )
 
-    if len(valid) >= 2:
+    tie_tol_K = 1.0e-5 * max(1.0, abs(float(t_prim)))
+    co_sat = tuple(nm for tl, nm in valid if abs(float(tl) - float(t_prim)) <= tie_tol_K)
+    if len(co_sat) >= 2:
+        t_sec, nm_sec = valid[1]
+        win = 0.0
+    elif len(valid) >= 2:
         t_sec, nm_sec = valid[1]
         win = float(t_prim - t_sec)
     else:
@@ -1122,6 +1130,7 @@ def compute_liquidus_and_primary_phase(
         secondary_temperature_K=(float(t_sec) if t_sec is not None else None),
         primary_window_K=win,
         phase_liquidus_temperatures_K=t_map,
+        co_saturated_phases=co_sat,
     )
 
 
@@ -1620,7 +1629,11 @@ def scan_peritectic_liquidus_by_control(
         t_peri: Optional[float] = None
         target_pts: List[LiquidusPointResult] = []
         for pt in map_res.points:
-            if pt.primary_phase == target_phase and pt.liquidus_temperature_K is not None:
+            if (
+                pt.primary_phase == target_phase
+                and pt.liquidus_temperature_K is not None
+                and pt.primary_window_K > 1.0e-5
+            ):
                 target_pts.append(pt)
                 if t_peri is None or pt.liquidus_temperature_K > t_peri:
                     t_peri = pt.liquidus_temperature_K
@@ -1644,20 +1657,20 @@ def scan_peritectic_liquidus_by_control(
                         best_win = pw.path_primary_window_K
                         best_pt = pt
                         best_comp = pw.coprecipitating_phase
+                has_win = bool(best_win > 1.0e-5)
                 out.append(
                     PeritecticPointResult(
                         control_value=cf,
-                        peritectic_temperature_K=t_peri,
-                        has_primary_liquidus_window=True,
-                        optimal_melt_fractions=dict(best_pt.liquid_mole_fractions),
-                        liquidus_temperature_K=best_pt.liquidus_temperature_K,
-                        max_primary_window_K=float(best_win),
+                        peritectic_temperature_K=(t_peri if has_win else None),
+                        has_primary_liquidus_window=has_win,
+                        optimal_melt_fractions=(dict(best_pt.liquid_mole_fractions) if has_win else None),
+                        liquidus_temperature_K=(best_pt.liquidus_temperature_K if has_win else None),
+                        max_primary_window_K=float(max(0.0, best_win)),
                         limiting_competitor=best_comp,
                     )
                 )
             else:
-                opt = map_res.optimal_target_point
-                assert opt is not None
+                opt = max(target_pts, key=lambda pt: pt.primary_window_K)
                 out.append(
                     PeritecticPointResult(
                         control_value=cf,
@@ -1947,11 +1960,14 @@ def simulate_scheil_gulliver_crystallization(
     if unknown_init:
         raise ValueError(f"Unknown liquid components {unknown_init} in initial_melt_moles; valid: {liquid_model.component_names}.")
     n_liq = {nm: _check_finite(initial_melt_moles.get(nm, 0.0), f"initial_melt_moles[{nm}]") for nm in liquid_model.component_names}
-    if any(v < 0.0 for v in n_liq.values()) or sum(n_liq.values()) <= 0.0:
+    init_tot_moles = float(sum(n_liq.values()))
+    if any(v < 0.0 for v in n_liq.values()) or init_tot_moles <= 0.0:
         raise ValueError("initial_melt_moles must be non-negative with positive total moles.")
+    mole_tol = 1.0e-12 * init_tot_moles
 
     sub_liq_names = [sublattice.liquid_component_map[sp] for sp in sublattice.species]
-    init_sub_moles = sum(n_liq[lc] for lc in sub_liq_names)
+    sub_liq_set = set(sub_liq_names)
+    init_sub_moles = sum(n_liq[lc] for lc in sub_liq_set)
     if init_sub_moles <= 0.0:
         raise ValueError("Initial melt contains zero moles of sublattice solute components.")
 
@@ -1975,22 +1991,30 @@ def simulate_scheil_gulliver_crystallization(
             vals = [_check_finite(v, f"evaporated_solvent_moles_schedule[{k}]") for v in seq]
             if len(vals) != len(temps):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
-            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 for i in range(len(vals) - 1)):
+            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 * max(1.0, abs(vals[i])) for i in range(len(vals) - 1)):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
-            if vals[-1] > n_liq[k] + 1.0e-12:
+            if vals[-1] > n_liq[k] + 1.0e-12 * max(n_liq[k], init_tot_moles * 1.0e-15):
                 raise ValueError(f"Evaporation schedule exhausts solvent component {k!r}.")
             evap_sched[str(k)] = vals
 
     m_mult = float(sublattice.site_multiplicity)
     total_fu_req = n_sched[-1] - n_sched[0]
-    if m_mult * total_fu_req > init_sub_moles + 1.0e-12:
+    evap_tot = {k: vals[-1] - vals[0] for k, vals in evap_sched.items()}
+    for lc in liquid_model.component_names:
+        sink_lc = comp_cons.get(lc, 0.0) * total_fu_req + evap_tot.get(lc, 0.0)
+        if sink_lc > n_liq[lc] + 1.0e-12 * max(n_liq[lc], init_tot_moles * 1.0e-15):
+            raise ValueError(
+                f"Scheil schedule combined companion consumption + evaporation ({sink_lc:.4e} mol) "
+                f"exhausts liquid component {lc!r} ({n_liq[lc]:.4e} mol)."
+            )
+    sub_combined_sink = m_mult * total_fu_req + sum(
+        comp_cons.get(lc, 0.0) * total_fu_req + evap_tot.get(lc, 0.0) for lc in sub_liq_set
+    )
+    if sub_combined_sink > init_sub_moles + 1.0e-12 * init_sub_moles:
         raise ValueError(
-            f"Scheil schedule requests {m_mult * total_fu_req:.4e} sublattice solute moles, "
-            f"exceeding available {init_sub_moles:.4e}."
+            f"Scheil schedule combined solute crystallization + companion + evaporation ({sub_combined_sink:.4e} mol) "
+            f"exceeds available sublattice solute moles ({init_sub_moles:.4e} mol)."
         )
-    for lc_c, nu_c in comp_cons.items():
-        if nu_c * total_fu_req > n_liq[lc_c] + 1.0e-12:
-            raise ValueError(f"Scheil schedule exhausts companion component {lc_c!r}.")
 
     part0 = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, temps[0])
     y0 = dict(part0["site_fractions"])
@@ -2034,13 +2058,25 @@ def simulate_scheil_gulliver_crystallization(
         y1 = _y_vec_for_state(state_moles, t_start)
         # Check whether any active liquid component would drop by > 20% in one step; if so, subdivide!
         max_rel_drop = 0.0
-        for sp in sublattice.species:
-            lc = sublattice.liquid_component_map[sp]
+        for lc in liquid_model.component_names:
             avail = state_moles[lc]
-            if avail > 1.0e-18:
-                drop = (m_mult * y1[sp] * dfu_step) / avail
+            depl_lc = (
+                sum(
+                    m_mult * y1[sp] * dfu_step
+                    for sp in sublattice.species
+                    if sublattice.liquid_component_map[sp] == lc
+                )
+                + comp_cons.get(lc, 0.0) * dfu_step
+                + devap_step.get(lc, 0.0)
+            )
+            if depl_lc <= 0.0:
+                continue
+            if avail > 1.0e-18 * init_tot_moles:
+                drop = depl_lc / avail
                 if drop > max_rel_drop:
                     max_rel_drop = drop
+            elif depl_lc > mole_tol:
+                max_rel_drop = math.inf
         if max_rel_drop > 0.20 and depth < 10:
             t_mid_s = 0.5 * (t_start + t_end)
             half_evap = {k: 0.5 * v for k, v in devap_step.items()}
@@ -2052,13 +2088,14 @@ def simulate_scheil_gulliver_crystallization(
 
         def _shifted(base: Dict[str, float], y_rate: Dict[str, float], frac: float) -> Dict[str, float]:
             st = dict(base)
+            floor_m = 1.0e-30 * min(1.0, init_tot_moles)
             for sp in sublattice.species:
                 lc = sublattice.liquid_component_map[sp]
-                st[lc] = max(1.0e-30, st[lc] - frac * m_mult * y_rate[sp] * dfu_step)
+                st[lc] = max(floor_m, st[lc] - frac * m_mult * y_rate[sp] * dfu_step)
             for lc_c, nu_c in comp_cons.items():
-                st[lc_c] = max(1.0e-30, st[lc_c] - frac * nu_c * dfu_step)
+                st[lc_c] = max(floor_m, st[lc_c] - frac * nu_c * dfu_step)
             for lc_e, de_v in devap_step.items():
-                st[lc_e] = max(1.0e-30, st[lc_e] - frac * de_v)
+                st[lc_e] = max(floor_m, st[lc_e] - frac * de_v)
             return st
 
         y2 = _y_vec_for_state(_shifted(state_moles, y1, 0.5), t_mid)
@@ -2076,6 +2113,20 @@ def simulate_scheil_gulliver_crystallization(
             return st_end, {sp: dm1[sp] + dm2[sp] for sp in sublattice.species}
 
         st_out = dict(state_moles)
+        req_by_lc: Dict[str, float] = {nm: 0.0 for nm in liquid_model.component_names}
+        for sp in sublattice.species:
+            lc = sublattice.liquid_component_map[sp]
+            req_by_lc[lc] += m_mult * y_rk4[sp] * dfu_step
+        for lc_c, nu_c in comp_cons.items():
+            req_by_lc[lc_c] += nu_c * dfu_step
+        for lc_e, de_v in devap_step.items():
+            req_by_lc[lc_e] += de_v
+        for lc, req_v in req_by_lc.items():
+            if req_v > st_out[lc] + mole_tol:
+                raise ValueError(
+                    f"Scheil step exhausted liquid component {lc!r} "
+                    f"(requested {req_v:.4e} mol, available {st_out[lc]:.4e} mol at T={t_end:.2f} K)."
+                )
         dm_sp: Dict[str, float] = {}
         for sp in sublattice.species:
             lc = sublattice.liquid_component_map[sp]
@@ -2122,8 +2173,7 @@ def simulate_scheil_gulliver_crystallization(
             else:
                 decant_t = float(t_a)
 
-        rem_sub = sum(n_liq[lc] for lc in sub_liq_names)
-        f_sol = float(1.0 - rem_sub / init_sub_moles)
+        f_sol = float(min(1.0, sum(cum_sp_moles.values()) / init_sub_moles))
         tot_rem = max(1.0e-300, sum(n_liq.values()))
         steps.append(
             ScheilSolidificationStep(
@@ -2206,7 +2256,8 @@ def simulate_flux_evaporation_and_cooling(
     if unknown_init:
         raise ValueError(f"Unknown liquid components {unknown_init} in initial_melt_moles.")
     n_liq = {nm: _check_finite(initial_melt_moles.get(nm, 0.0), f"initial_melt_moles[{nm}]") for nm in liquid_model.component_names}
-    if any(v < 0.0 for v in n_liq.values()) or sum(n_liq.values()) <= 0.0:
+    init_tot_moles = float(sum(n_liq.values()))
+    if any(v < 0.0 for v in n_liq.values()) or init_tot_moles <= 0.0:
         raise ValueError("initial_melt_moles must be non-negative with positive total moles.")
 
     evap_sched: Dict[str, List[float]] = {}
@@ -2218,9 +2269,9 @@ def simulate_flux_evaporation_and_cooling(
             vals = [_check_finite(v, f"evaporated_solvent_moles_schedule[{k}]") for v in seq]
             if len(vals) != len(temps):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] length must match temperatures_K.")
-            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 for i in range(len(vals) - 1)):
+            if vals[0] < 0.0 or any(vals[i + 1] < vals[i] - 1.0e-15 * max(1.0, abs(vals[i])) for i in range(len(vals) - 1)):
                 raise ValueError(f"evaporated_solvent_moles_schedule[{k!r}] must be non-negative non-decreasing.")
-            if vals[-1] >= n_liq[k] - 1.0e-12:
+            if vals[-1] >= n_liq[k] - 1.0e-12 * max(n_liq[k], init_tot_moles * 1.0e-15):
                 raise ValueError(f"Evaporation schedule would completely exhaust solvent {k!r}.")
             evap_sched[str(k)] = vals
 
@@ -2331,7 +2382,7 @@ def simulate_flux_evaporation_and_cooling(
         return dg, nu_l, None
 
     def _check_competitor(state: Dict[str, float], tk: float) -> Optional[str]:
-        if sum(state.values()) <= 1.0e-12:
+        if sum(state.values()) <= 1.0e-12 * init_tot_moles:
             return None
         ov = open_potential_fn(tk) if open_potential_fn is not None else None
         worst_dg = 0.0
@@ -2354,7 +2405,7 @@ def simulate_flux_evaporation_and_cooling(
         Return `(new_state, dn_fu, dg_end, y_inst, y_booked)` where `y_booked` is the exact
         composition depleted from `state` so component mass is conserved identically.
         """
-        if sum(state.values()) <= 1.0e-14:
+        if sum(state.values()) <= 1.0e-14 * init_tot_moles:
             return dict(state), 0.0, 0.0, None, None
         dg0, nu0, y0_cur = _eval_dg_and_nu(state, tk)
         if not math.isfinite(dg0) or dg0 >= 0.0:
@@ -2399,12 +2450,12 @@ def simulate_flux_evaporation_and_cooling(
             dn_full_vec, _, rank_n, _ = np.linalg.lstsq(sub_n_mat, state_vec, rcond=1.0e-12)
             if (
                 rank_n == n_s_sub
-                and float(np.max(np.abs(sub_n_mat @ dn_full_vec - state_vec))) <= 1.0e-10 * max(1.0, tot_state)
-                and bool(np.all(dn_full_vec >= -1.0e-12 * max(1.0, tot_state)))
+                and float(np.max(np.abs(sub_n_mat @ dn_full_vec - state_vec))) <= 1.0e-10 * tot_state
+                and bool(np.all(dn_full_vec >= -1.0e-12 * tot_state))
             ):
                 dn_full_vec = np.maximum(0.0, dn_full_vec)
                 dn_full_tot = float(np.sum(dn_full_vec))
-                if dn_full_tot > 1.0e-15:
+                if dn_full_tot > 1.0e-15 * tot_state:
                     y_full = dn_full_vec / dn_full_tot
                     g_sol_full, mu_sol_full = _solid_chem_pots(y_full)
                     g_liq_init = tot_state * liquid_model.gibbs_eV_per_mol(state_vec / tot_state, tk) - float(
@@ -2524,7 +2575,7 @@ def simulate_flux_evaporation_and_cooling(
             if not dn_ub_list:
                 return dict(state), 0.0, dg0, y0_cur, None
             dn_max = 0.999999 * min(dn_ub_list)
-            if dn_max <= 1.0e-15:
+            if dn_max <= 1.0e-15 * tot_state:
                 return dict(state), 0.0, dg0, y0_cur, None
 
             def _eval_2ph(n_sol_a: np.ndarray) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray]:
@@ -2573,7 +2624,7 @@ def simulate_flux_evaporation_and_cooling(
                         hi_1 = mid_1
                     else:
                         lo_1 = mid_1
-                    if (hi_1 - lo_1) <= 1.0e-12 * max(1.0, dn_max):
+                    if (hi_1 - lo_1) <= 1.0e-12 * dn_max:
                         break
                 dn_sol = 0.5 * (lo_1 + hi_1)
                 _, g_s, rem_s, y_s = _eval_2ph(np.array([dn_sol]))
@@ -2717,7 +2768,7 @@ def simulate_flux_evaporation_and_cooling(
                 if not hard_caps_b:
                     break
                 max_feasible_cur = min(hard_caps_b)
-                if max_feasible_cur <= 1.0e-15 * max(1.0, tot_state):
+                if max_feasible_cur <= 1.0e-15 * tot_state:
                     break
                 d_dn = min(d_dn, 0.999999 * max_feasible_cur)
                 major_caps_b = [
@@ -2727,7 +2778,7 @@ def simulate_flux_evaporation_and_cooling(
                 ]
                 if major_caps_b:
                     d_dn = min(d_dn, min(major_caps_b))
-                if d_dn <= 1.0e-15:
+                if d_dn <= 1.0e-15 * tot_state:
                     break
 
                 def _st_sub(base_st: Dict[str, float], step_dn: float, nu_v: np.ndarray) -> Dict[str, float]:
@@ -2751,7 +2802,7 @@ def simulate_flux_evaporation_and_cooling(
                 if not hard_caps_mid:
                     break
                 max_feasible_mid = min(hard_caps_mid)
-                if max_feasible_mid <= 1.0e-15 * max(1.0, tot_state):
+                if max_feasible_mid <= 1.0e-15 * tot_state:
                     break
                 d_dn = min(d_dn, 0.999999 * max_feasible_mid)
                 st_next = _st_sub(st_cur, d_dn, nu_mid)
@@ -2792,7 +2843,7 @@ def simulate_flux_evaporation_and_cooling(
         if not max_dn_list:
             return dict(state), 0.0, dg0, y0_cur, None
         dn_hi = 0.999999 * min(max_dn_list)
-        if dn_hi <= 1.0e-15:
+        if dn_hi <= 1.0e-15 * tot_state:
             return dict(state), 0.0, dg0, y0_cur, None
 
         def _state_after(dn: float, nu_use: np.ndarray) -> Dict[str, float]:
@@ -2823,7 +2874,7 @@ def simulate_flux_evaporation_and_cooling(
         for _ in range(48):
             mid = 0.5 * (lo + hi)
             dg_m, _, _ = _eval_dg_and_nu(_state_after(mid, nu0), tk)
-            if abs(dg_m) <= 1.0e-12 or (hi - lo) <= 1.0e-11 * max(1.0, dn_hi):
+            if abs(dg_m) <= 1.0e-12 or (hi - lo) <= 1.0e-11 * dn_hi:
                 lo = hi = mid
                 break
             if dg_m < 0.0:
@@ -2866,7 +2917,7 @@ def simulate_flux_evaporation_and_cooling(
                 nm: float(n_liq[nm] / tot0) if tot0 > 1.0e-300 else 0.0 for nm in liquid_model.component_names
             },
             driving_force_eV_per_fu=float(dg0),
-            is_saturated=bool(cum_fu > 0.0 and math.isfinite(dg0) and abs(dg0) <= 1.0e-4),
+            is_saturated=bool(tot0 > 0.0 and math.isfinite(dg0) and abs(dg0) <= 1.0e-4),
             instantaneous_site_fractions=y_cur,
             cumulative_site_fractions=(dict(y_book0) if (y_book0 is not None and cum_fu > 0.0) else None),
             coprecipitating_competitor=comp0,
@@ -2882,7 +2933,7 @@ def simulate_flux_evaporation_and_cooling(
         for s_idx in range(sub_n):
             tk_s = t_a + (t_b - t_a) * (s_idx + 1) / float(sub_n)
             for nm_e, de_v in devap_sub.items():
-                if de_v > n_liq[nm_e] + 1.0e-12:
+                if de_v > n_liq[nm_e] + 1.0e-12 * max(n_liq[nm_e], init_tot_moles):
                     raise ValueError(
                         f"Evaporation schedule + crystallization exhausted liquid component {nm_e!r} "
                         f"(requested {de_v:.4e} mol, only {n_liq[nm_e]:.4e} mol remaining at T={tk_s:.2f} K)."
@@ -2925,7 +2976,7 @@ def simulate_flux_evaporation_and_cooling(
                     nm: float(n_liq[nm] / tot_rem) if tot_rem > 1.0e-300 else 0.0 for nm in liquid_model.component_names
                 },
                 driving_force_eV_per_fu=float(dg_end),
-                is_saturated=bool(cum_fu > 0.0 and abs(dg_end) <= 1.0e-4),
+                is_saturated=bool(tot_rem > 0.0 and math.isfinite(dg_end) and abs(dg_end) <= 1.0e-4),
                 instantaneous_site_fractions=y_cur,
                 cumulative_site_fractions=y_cum_k,
                 coprecipitating_competitor=comp_k,
@@ -3089,9 +3140,9 @@ def evaluate_stacking_intergrowth_markov(
     db = float(model.block_thickness_angstrom[alt_pair[1]])
     num_len = pi_a * da + pi_b * db
     den_fault = pi_a * (1.0 - p_ab) + pi_b * (1.0 - p_ba)
-    if num_len <= 0.0:
+    if num_len <= 0.0 or (pi_a + pi_b) <= 0.0:
         mean_domain = 0.0
-    elif den_fault <= 1.0e-12 * max(1.0, pi_a + pi_b):
+    elif den_fault <= 1.0e-12 * (pi_a + pi_b):
         mean_domain = 1.0e12
     else:
         mean_domain = num_len / den_fault

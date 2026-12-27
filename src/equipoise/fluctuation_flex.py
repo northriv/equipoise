@@ -89,6 +89,36 @@ def _nk_3d(nk_tup: Tuple[int, ...]) -> Tuple[int, int, int]:
     return (nk_tup[0], nk_tup[1], 1) if len(nk_tup) == 2 else (nk_tup[0], nk_tup[1], nk_tup[2])
 
 
+def _validate_flex_state_inputs(
+    wtb: WannierTightBinding,
+    *,
+    kT: float,
+    density: float,
+    n_freq: int,
+) -> None:
+    kt_f = float(kT)
+    if not (bool(np.isfinite(kt_f)) and kt_f > 0.0):
+        raise ValueError(f"kT must be positive finite, got {kT!r}.")
+    if int(n_freq) < 1:
+        raise ValueError(f"n_freq must be >= 1, got {n_freq!r}.")
+    m = int(wtb.num_wann)
+    d_f = float(density)
+    if not (bool(np.isfinite(d_f)) and 0.0 < d_f < 2.0 * float(m)):
+        raise ValueError(
+            f"density must be finite and strictly inside (0, {2 * m}) for {m} orbital(s), got {density!r}."
+        )
+
+
+def _exact_band_density_matrix(state: FlexState, mu: float) -> np.ndarray:
+    """Exact non-interacting local density matrix per spin from band diagonalization of `state.h_k`."""
+    m = state.num_orb
+    e, v = np.linalg.eigh(state.h_k)
+    arg = np.clip((e - float(mu)) / float(state.grid.kT), -500.0, 500.0)
+    f = 1.0 / (1.0 + np.exp(arg))
+    d_k = (v * f[..., None, :]) @ np.conj(np.swapaxes(v, -1, -2))
+    return np.mean(d_k.reshape(-1, m, m), axis=0)
+
+
 def _bloch_on_mesh(wtb: WannierTightBinding, nk_tup: Tuple[int, ...], *, shift_fermi: bool = True) -> np.ndarray:
     m = int(wtb.num_wann)
     if len(nk_tup) == 2:
@@ -483,6 +513,8 @@ class FlexResult:
     x0_jump: np.ndarray | None = None  # chi0(q, beta^-) - chi0(q, 0^+)
     backend_used: str = "python"
     warm_started: bool = False
+    interaction_fraction: float = 1.0
+    tol: float | None = None
 
     def quasiparticle_weight_inverse(self) -> np.ndarray:
         """`Z_nu(k) = 1 - Im Sigma_nu nu(k, i w_0) / w_0` in the band basis of `H_0`, shape `nk + (M,)`."""
@@ -614,6 +646,7 @@ def run_flex(
         raise ValueError("tol must be positive finite.")
     if int(max_iter) < 1:
         raise ValueError("max_iter must be >= 1.")
+    _validate_flex_state_inputs(wtb, kT=kT, density=density, n_freq=n_freq)
     nk_tup = _normalize_nk(nk)
     nk_tot = int(np.prod(nk_tup))
     m = int(wtb.num_wann)
@@ -722,6 +755,8 @@ def run_flex(
             x0_jump=np.asarray(raw["x0_jump"]).reshape(nk_tup + (pb.size, pb.size)),
             backend_used="cpp20_kamestm",
             warm_started=bool(raw["warm_started"]),
+            interaction_fraction=float(raw.get("interaction_fraction", 1.0)),
+            tol=float(tol),
         )
 
     mu0, _g = _solve_mu(state, None, float(np.mean(np.linalg.eigvalsh(h_k))))
@@ -824,6 +859,7 @@ def run_flex(
         state=state, kernel=kernel, mu=float(mu), mu_noninteracting=float(mu0), sigma=sigma, green=g_w, x0=x0, alpha_spin=a_s, alpha_charge=a_c,
         alpha_spin_bare=a_bare, orbital_occupations_per_spin=occ, converged=bool(converged), iterations=int(total_it), history=history,
         x0_jump=chi_tau[-1] - chi_tau[0], backend_used="python", warm_started=bool(warm_started),
+        interaction_fraction=float(final_frac), tol=float(tol),
     )
 
 
@@ -884,6 +920,7 @@ def scan_flex_parameter_stm(
         raise ValueError("tol must be positive finite.")
     if int(max_iter) < 1:
         raise ValueError("max_iter must be >= 1.")
+    _validate_flex_state_inputs(wtb, kT=kT, density=density, n_freq=n_freq)
     nk_tup = _normalize_nk(nk)
     vals = [float(v) for v in values]
     pname = str(param_name).strip()
@@ -1154,7 +1191,12 @@ def audit_flex(res: FlexResult) -> Dict[str, Any]:
     basis), and the high-frequency decay of `Sigma` (no static part is kept).
     """
     st = res.state
-    n_tot, _occ = _density(st, res.green, res.mu)
+    n_tot, occ = _density(st, res.green, res.mu)
+    occ_bounds_err = float(max(0.0, float(np.max(-occ)), float(np.max(occ - 1.0))))
+    g0_mu = _green(st, res.mu, None)
+    _n0_m, occ0_m = _density(st, g0_mu, res.mu)
+    occ0_exact = np.real(np.diagonal(_exact_band_density_matrix(st, res.mu)))
+    mats_occ_err = float(np.max(np.abs(occ0_m - occ0_exact)))
     g_tau = _g_tau(st, res.green, res.mu)
     new = flex_self_energy(st, g_tau, res.x0, res.kernel, x0_jump=res.x0_jump)
     scale = max(float(np.max(np.abs(new))), 1.0e-300)
@@ -1165,14 +1207,32 @@ def audit_flex(res: FlexResult) -> Dict[str, Any]:
     _e, vec = np.linalg.eigh(st.h_k)
     n = st.grid.n_freq
     band = np.einsum("...an,w...ab,...bn->w...n", np.conj(vec), res.sigma[n:], vec)
+    sc_res = float(np.max(np.abs(new - res.sigma))) / scale
+    if res.tol is not None:
+        eff_res_tol: float | None = 10.0 * float(res.tol)
+    elif res.iterations > 0:
+        eff_res_tol = 1.0e-4
+    else:
+        eff_res_tol = None
+    sc_ok = (sc_res <= eff_res_tol) if eff_res_tol is not None else (float(np.max(np.abs(res.sigma))) == 0.0)
     out = {
         "density_error": abs(n_tot - st.density),
-        "self_consistency_residual": float(np.max(np.abs(new - res.sigma))) / scale,
+        "self_consistency_residual": sc_res,
         "matsubara_symmetry_error": herm,
         "matsubara_symmetry_error_at_cutoff": float(np.max(dev)),
         "max_im_sigma_positive_frequency": float(np.max(np.imag(band))),
         "sigma_tail_ratio": float(np.max(np.abs(res.sigma[-1]))) / max(float(np.max(np.abs(res.sigma[n]))), 1.0e-300),
+        "occupation_bounds_error": occ_bounds_err,
+        "matsubara_occupation_error": mats_occ_err,
         "converged": res.converged,
     }
-    out["passed"] = bool(res.converged and out["density_error"] <= 1.0e-8 and out["matsubara_symmetry_error"] <= 1.0e-4 and out["max_im_sigma_positive_frequency"] <= 1.0e-8 * scale + 1.0e-12)
+    out["passed"] = bool(
+        res.converged
+        and out["density_error"] <= 1.0e-8
+        and out["matsubara_symmetry_error"] <= 1.0e-4
+        and out["max_im_sigma_positive_frequency"] <= 1.0e-8 * scale + 1.0e-12
+        and occ_bounds_err <= 1.0e-6
+        and mats_occ_err <= 1.0e-3
+        and sc_ok
+    )
     return out

@@ -48,13 +48,17 @@ from .fluctuation_flex import (
     FlexResult,
     FlexState,
     _bloch_on_mesh,
+    _density,
+    _exact_band_density_matrix,
     _get_flex_cpp,
+    _green,
     _Grid,
     _kernel_matrices_on_mesh,
     _normalize_nk,
     _pack_cpp_model_dict,
     _PyDiis,
     _solve_mu,
+    _validate_flex_state_inputs,
     run_flex,
 )
 from .fluctuation_pairing import FluctuationPairingRefusal, InteractionKernel
@@ -201,6 +205,7 @@ def run_flex_hartree_fock(
 
     nk: int | Sequence[int] = flex_kwargs.get("nk", 16)
     n_freq = int(flex_kwargs.get("n_freq", 128))
+    _validate_flex_state_inputs(wtb, kT=kT, density=density, n_freq=n_freq)
     shift_fermi = bool(flex_kwargs.get("shift_fermi", True))
     max_bytes = float(flex_kwargs.get("max_bytes", 2.0e9))
     nk_tup = _normalize_nk(nk)
@@ -377,6 +382,8 @@ def run_flex_hartree_fock(
             x0_jump=np.asarray(raw["x0_jump"]).reshape(nk_tup + (pb.size, pb.size)),
             backend_used="cpp20_kamestm",
             warm_started=bool(raw["warm_started"]),
+            interaction_fraction=float(raw.get("interaction_fraction", 1.0)),
+            tol=(float(tol) if bool(dynamic) else None),
         )
         hf_hist = [
             {
@@ -490,11 +497,19 @@ def run_flex_hartree_fock(
     else:
         pin_shift = np.zeros(m, dtype=np.float64)
     pin_newton: np.ndarray | None = None
+    pin_mats_tol = max(20.0 * float(pin_tol), 1.0e-3)
+    pin_cutoff_ok = True
     if pin:
+        n_free_mats = np.real(np.diagonal(d_free))
+        n_free_exact = np.real(np.diagonal(_exact_band_density_matrix(state0, mu_free)))
+        occ_bounds_err0 = float(max(0.0, float(np.max(-n_free_mats)), float(np.max(n_free_mats - 1.0))))
+        mats_occ_err0 = float(np.max(np.abs(n_free_mats - n_free_exact)))
+        if occ_bounds_err0 > 1.0e-6 or mats_occ_err0 > pin_mats_tol:
+            pin_cutoff_ok = False
         # non-interacting response d n_a / d eps_b at fixed total density (singular along a uniform shift)
         step = 0.5 * float(kT)
         jac = np.zeros((m, m), dtype=np.float64)
-        n_free = np.real(np.diagonal(d_free))
+        n_free = n_free_mats
         for b in range(m):
             bump = np.zeros((m, m), dtype=np.complex128)
             bump[b, b] = step
@@ -515,10 +530,20 @@ def run_flex_hartree_fock(
         row = {"iteration": float(it), "change": diff, "alpha_spin": float(res.alpha_spin), "alpha_charge": float(res.alpha_charge)}
         pin_err = 0.0
         if pin:
-            dn = np.real(np.diagonal(dm) - np.diagonal(d_free))
+            dm_diag = np.real(np.diagonal(dm))
+            occ_bounds_err_i = float(max(0.0, float(np.max(-dm_diag)), float(np.max(dm_diag - 1.0))))
+            _n0_i, occ0_i = _density(res.state, _green(res.state, res.mu, None), res.mu)
+            occ0_ex_i = np.real(np.diagonal(_exact_band_density_matrix(res.state, res.mu)))
+            mats_occ_err_i = float(np.max(np.abs(occ0_i - occ0_ex_i)))
+            if occ_bounds_err_i > 1.0e-6 or mats_occ_err_i > pin_mats_tol:
+                pin_cutoff_ok = False
+            dn = dm_diag - np.real(np.diagonal(d_free))
             pin_err = float(np.max(np.abs(dn)))
             row["occupation_error"] = pin_err
         history.append(row)
+        if not pin_cutoff_ok:
+            converged = False
+            break
         if diff <= float(hf_tol) and pin_err <= float(pin_tol):
             converged = True
             break

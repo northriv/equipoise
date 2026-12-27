@@ -589,6 +589,78 @@ class TestMarkovWulffAndValidation(unittest.TestCase):
             what="Asymmetric strong-attraction sublattice partitioning vs exact KKT root",
         )
 
+    def test_audit_regressions_m6_to_m9(self) -> None:
+        """Regressions for M6 (Scheil combined sinks), M7 (liquidus tie), M8 (micro-mol scale & is_saturated), M9 (rare Markov layers)."""
+        # M6: combined companion + evaporation sinks and evaporation-only solid_fraction_of_solute
+        liq_ab = CalphadLiquidModel(
+            [
+                LiquidEndmemberSpec("A", {"A": 1.0}, 1500.0, 0.35, 0.0),
+                LiquidEndmemberSpec("B", {"B": 1.0}, 1500.0, 0.35, 0.0),
+            ]
+        )
+        sub_ab = SublatticePartitionSpec(
+            "AB", 1.0, ("A", "B"), {"A": "A", "B": "B"}, {"A": 0.0, "B": 0.0}
+        )
+        # Combined companion + evaporation exceeding available B must raise ValueError
+        with self.assertRaises(ValueError):
+            simulate_scheil_gulliver_crystallization(
+                liq_ab,
+                sub_ab,
+                {"A": 0.5, "B": 0.5},
+                [1400.0, 1300.0],
+                [0.0, 0.3],
+                companion_liquid_consumption_per_fu={"B": 1.0},
+                evaporated_solvent_moles_schedule={"B": [0.0, 0.25]},
+            )
+        # Pure evaporation with zero crystallization must report solid_fraction_of_solute == 0.0
+        ev_only = simulate_scheil_gulliver_crystallization(
+            liq_ab,
+            sub_ab,
+            {"A": 0.5, "B": 0.5},
+            [1400.0, 1300.0],
+            [0.0, 0.0],
+            evaporated_solvent_moles_schedule={"B": [0.0, 0.2]},
+        )
+        self.assertTrue(within(abs(ev_only.steps[-1].solid_fraction_of_solute), 1.0e-12))
+
+        # M7: exact liquidus tie between two competing phases gives primary_window_K == 0 and no primary window
+        s1 = SolidPhaseSpec("P1", {"A": 1.0}, energy_eV_per_fu=0.0)
+        s2 = SolidPhaseSpec("P2", {"B": 1.0}, energy_eV_per_fu=0.0)
+        pt_tie = compute_liquidus_and_primary_phase(liq_ab, [s1, s2], {"A": 0.5, "B": 0.5}, t_min_K=500.0, t_max_K=2000.0)
+        self.assertEqual(pt_tie.co_saturated_phases, ("P1", "P2"))
+        self.assertTrue(within(abs(pt_tie.primary_window_K), 1.0e-12))
+        scan_tie = scan_peritectic_liquidus_by_control(
+            liq_ab, [s1, s2], "P1", [{"A": 0.5, "B": 0.5}], [0.0], lambda _c, _t: {}, t_min_K=500.0, t_max_K=2000.0
+        )
+        self.assertFalse(scan_tie[0].has_primary_liquidus_window)
+
+        # M8: micro-mole scale invariance in simulate_flux_evaporation_and_cooling + stationary is_saturated
+        t_liq_a = solve_phase_liquidus_temperature(liq_ab, s1, {"A": 0.5, "B": 0.5}, t_min_K=500.0, t_max_K=2000.0)
+        assert t_liq_a is not None
+        tr_stat = simulate_flux_evaporation_and_cooling(liq_ab, s1, {"A": 0.5, "B": 0.5}, [t_liq_a, t_liq_a])
+        self.assertTrue(all(st.is_saturated for st in tr_stat.steps))
+        tr_macro = simulate_flux_evaporation_and_cooling(liq_ab, s1, {"A": 0.5, "B": 0.5}, [t_liq_a, t_liq_a - 150.0])
+        scale = 1.0e-9
+        tr_micro = simulate_flux_evaporation_and_cooling(
+            liq_ab, s1, {"A": 0.5 * scale, "B": 0.5 * scale}, [t_liq_a, t_liq_a - 150.0]
+        )
+        assert_falsifiable(
+            lambda ratio: within(abs(ratio - 1.0), 1.0e-6),
+            (tr_micro.total_crystallized_fu / scale) / tr_macro.total_crystallized_fu,
+            0.0,
+            what="Flux crystallization scale invariance down to nanomole batch",
+        )
+
+        # M9: rare alternating layers in 3-block Markov model must not divide by clamped floor
+        mk = LayerStackingMarkovModel(
+            block_names=("A", "B", "C"),
+            block_thickness_angstrom={"A": 5.0, "B": 5.0, "C": 5.0},
+            block_free_energies_eV={"A": 2.0, "B": 2.0, "C": 0.0},
+            interface_energies_eV={("A", "B"): 0.0, ("B", "A"): 0.0},
+        )
+        rep_mk = evaluate_stacking_intergrowth_markov(mk, temperature_K=300.0, target_alternating_pair=("A", "B"))
+        self.assertTrue(within(abs(rep_mk.mean_coherent_domain_angstrom - 5.0), 1.0e-6))
+
 
 if __name__ == "__main__":
     unittest.main()

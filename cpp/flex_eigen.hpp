@@ -784,6 +784,7 @@ struct FlexRunResultCpp {
     bool converged = false;
     int iterations = 0;
     bool warm_started = false;
+    double interaction_fraction = 1.0;
     std::vector<FlexHistoryEntryCpp> history;
 
     flex_detail::KameComplexBuf sigma;    // [2N * Nk * M * M]
@@ -2351,6 +2352,7 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
         res.mu = mu;
         res.alpha_spin = a_s;
         res.alpha_charge = a_c;
+        res.interaction_fraction = final_frac;
         res.orbital_occupations_per_spin = dm_final.diagonal().real();
         res.converged = converged;
         res.iterations = total_it;
@@ -2534,6 +2536,7 @@ inline FlexRunResultCpp run_flex_cpp(const FlexModelInputCpp& model, const FlexR
     res.mu = mu;
     res.alpha_spin = a_s;
     res.alpha_charge = a_c;
+    res.interaction_fraction = final_frac;
     res.orbital_occupations_per_spin = compute_density_(model, grid, res.green.data(), mu).second;
     res.converged = converged;
     res.iterations = total_it;

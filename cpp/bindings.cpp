@@ -4093,6 +4093,7 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             out["converged"] = res.converged;
             out["iterations"] = res.iterations;
             out["warm_started"] = res.warm_started;
+            out["interaction_fraction"] = res.interaction_fraction;
             out["history"] = std::move(hist_py);
             out["sigma"] = std::move(sig_arr);
             out["green"] = std::move(grn_arr);
