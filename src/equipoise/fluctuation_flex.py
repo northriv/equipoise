@@ -1215,9 +1215,10 @@ def audit_flex(res: FlexResult) -> Dict[str, Any]:
     else:
         eff_res_tol = None
     sc_ok = (sc_res <= eff_res_tol) if eff_res_tol is not None else (float(np.max(np.abs(res.sigma))) == 0.0)
+    sc_res_out: float | None = None if (eff_res_tol is None and float(np.max(np.abs(res.sigma))) == 0.0) else sc_res
     out = {
         "density_error": abs(n_tot - st.density),
-        "self_consistency_residual": sc_res,
+        "self_consistency_residual": sc_res_out,
         "matsubara_symmetry_error": herm,
         "matsubara_symmetry_error_at_cutoff": float(np.max(dev)),
         "max_im_sigma_positive_frequency": float(np.max(np.imag(band))),

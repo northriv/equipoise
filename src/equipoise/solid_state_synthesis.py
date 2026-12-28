@@ -9,6 +9,7 @@ Ginstling-Brounshtein, and Carter models) in pure Python + NumPy.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 import math
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -344,12 +345,24 @@ def rank_precursor_reaction_pathways(
         if not lp_feas.get("feasible", False):
             raise ValueError(f"Precursor set {precs!r} cannot balance target {target_phase!r} non-negatively.")
         vertex_sols: List[np.ndarray] = []
-        for j in range(len(precs)):
-            c_dir = np.zeros(len(precs), dtype=np.float64)
-            c_dir[j] = -1.0
-            lp_j = _solve_nonnegative_lp_simplex(a_mat, b_vec, c_dir)
-            if lp_j.get("feasible", False):
-                vertex_sols.append(np.asarray(lp_j["weights"], dtype=np.float64))
+        rank_a = int(np.linalg.matrix_rank(a_mat))
+        for basis in combinations(range(len(precs)), rank_a):
+            sub_a = a_mat[:, basis]
+            if int(np.linalg.matrix_rank(sub_a)) < rank_a:
+                continue
+            x_b = np.linalg.lstsq(sub_a, b_vec, rcond=None)[0]
+            if np.min(x_b) < -1.0e-9 or np.max(np.abs(sub_a @ x_b - b_vec)) > 1.0e-9 * max(1.0, float(np.max(b_vec))):
+                continue
+            v = np.zeros(len(precs), dtype=np.float64)
+            v[list(basis)] = np.maximum(0.0, x_b)
+            if not any(np.max(np.abs(v - u)) < 1.0e-9 for u in vertex_sols):
+                vertex_sols.append(v)
+        if vertex_sols:
+            vertex_sols.sort(
+                key=lambda v_arr: tuple(
+                    sorted((precs[j], round(float(v_arr[j]), 11)) for j in range(len(precs)))
+                )
+            )
         coeffs = (
             np.mean(vertex_sols, axis=0)
             if vertex_sols
@@ -393,6 +406,21 @@ def rank_precursor_reaction_pathways(
         #   - intermediate interface does not form target and final-step drive is weaker than -trap_threshold
         trap = bool(is_uphill or ((not forms_tgt) and final_dg > -float(trap_threshold_meV_per_atom)))
         pw_warnings: List[str] = []
+        if len(vertex_sols) > 1:
+            dgs = [
+                1000.0
+                * (
+                    g_tgt_at
+                    - sum(float(v[j]) * _grand_energy_eV_per_fu(by_name[precs[j]], open_mu) for j in range(len(precs)))
+                    / n_tgt
+                )
+                for v in vertex_sols
+            ]
+            pw_warnings.append(
+                f"The stoichiometric balance of {precs} is not unique ({len(vertex_sols)} extreme recipes; "
+                f"driving force lies between {min(dgs):.1f} and {max(dgs):.1f} meV/atom); "
+                "reporting the vertex-mean recipe."
+            )
         if dg_total_mev >= -1.0e-6:
             pw_warnings.append(
                 f"Overall synthesis of {target_phase!r} from {precs} is thermodynamically uphill "
