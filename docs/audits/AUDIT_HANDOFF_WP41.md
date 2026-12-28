@@ -8,7 +8,7 @@ WP39（`V18-1`〜`V18-95`）の修正を、合格判定、以前の合格判定�
 - **ただし、この修正で新しい不具合が 7 件入りました**（`V20-1`、`V20-2`、`V20-4`〜`V20-7`、`V20-9`）。下の症状の値は、直す前の `612a1ec` では、同じ条件で正しく出ていました。
 - **直りきっていないもの、または前からの不具合が 2 件あります**（`V20-3`、`V20-8`）。
 - **新しい 7 件のうち 3 件は、WP39 の作業表に監査側が書いた「直し方」が不十分だったためです。** `V18-41`「加速の上限を外す」には、鞍点に収束していないかの確認が要りました（`V20-9`）。`V18-55`「正の側だけを使う」は、磁場の中では成り立ちません（`V20-4`）。`V18-89`「当てはめた値から刻みを決める」は、値が 0 に近いときに使えません（`V20-6`）。下の「直し方」は、試作で確かめてあります。
-- **`V20-1` のため、main の CI（Linux と macOS の C++ 版）が失敗しています。** `cpp/test_cpp.py:717` で、C++ の `haldane_gap` 0.874 に対して Python が 0.087 を返します。正しいのは C++ の値です。ほかにも、既存のテストが 少なくとも 5 つ落ちます（「テスト」の節）。
+- **`V20-1` のため、main の CI（Linux と macOS の C++ 版）が失敗しています。** `cpp/test_cpp.py:717` で、C++ の `haldane_gap` 0.874 に対して Python が 0.087 を返します。正しいのは C++ の値です。ほかにも、既存のテストが 6 つ落ちます（「テスト」の節）。
 - 監査側は計算コードを変えていません。9 件すべてを通す試作を `candidate_fixes_wp41.patch` に置きました。
 
 `V18-21` は、`bd6af13` で 1 件だけ FAIL になりましたが、**合格判定のほうの誤り**でした（34 スピンの開いた鎖のエネルギーに、端の寄与より狭い許容幅を付けていた）。34 スピンと 16 スピンの差（端の寄与が消える）を文献値と 0.3 % で比べる形に直しました。`bd6af13` は PASS、`612a1ec` は FAIL です。
@@ -53,7 +53,7 @@ AUDIT_SEED=1 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp41.py V20-1    
 
 ## テスト
 
-### `bd6af13` で落ちる既存のテスト（少なくとも 6 つ。残りは確認中）
+### `bd6af13` で落ちる既存のテスト（7 つ）
 
 `612a1ec` では、すべて通っていました（CI も成功）。C++ 版の CI は `cpp/test_cpp.py` で止まるので、残りは記録に出ていません。**`V20-1` だけを直すと、次にこれらが現れます。**
 
@@ -61,6 +61,7 @@ AUDIT_SEED=1 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp41.py V20-1    
 |---|---|---|
 | `cpp/test_cpp.py` `test_spin1_haldane_aklt_sector_ed_…` | `V20-1` | コード |
 | `test_random_ed_spin1_boson.py` `test_every_route_matches_exact_diagonalization` | `gap` が、文書のバルクのギャップから、最も低い励起に変わった（`V18-24` のとおり）。テストは古い定義のまま | テスト。`gap` はすべての S^z の最も低い励起と、`haldane_gap` は今の `documented_gap` と比べる。こう直すと、`bd6af13` は 12 か所で落ち、試作は通る（`V20-1` の独立な確認） |
+| `test_random_ed_spin_dynamics.py` `test_every_route_matches_exact_diagonalization` | 空孔のある格子の `source_sites` が、詰めた番号ではなく、模型に書いた番号で返るようになった（`V18-19` のとおり）。テストは、詰めた番号として読んでいる | テスト。`c_mod.active` で番号を戻してから、`correlator` に渡す |
 | `test_ftlm_and_resonance.py` `test_five_stage_downfolding_…` | 帯磁率からナイトシフトを出すときは、内部磁場を足さなくなった（`V18-82` のとおり）。テストは、内部磁場が 0 でないことを求めている | テスト。`b_int_T` が 0 で、ナイトシフトが 0 でないことを確かめる |
 | `test_p2_p3_pair_dft_inverse_…py` `test_f13_nonlinear_auger_…` | `nonlinear_terms` の知らないキーを断るようになり、これまで使えた `"kind": "auger"` まで断る（`open_system.py` :427-447） | コード。`kind` を受け取り、`"auger"` 以外を断る |
 | `test_distribution_average_and_couplings.py` `test_smooth_function_converges_at_once` | 収束したガウス求積の値（誤差 1e-16）を、確認用の粗い格子の値（1e-8〜1e-6）で上書きする（`distribution_average.py` :472-475） | コード。上書きをやめる。`V16-285`、`V16-286`、`V18-84` は、そのまま通る |
