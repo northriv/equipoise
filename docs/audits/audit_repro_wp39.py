@@ -291,15 +291,15 @@ def _():
         x, why, _c, w = _try(f); good = (x is not None and abs(x-ex)*g**2 < 1e-3 + .02*ex*g**2) or ("control" not in nm and ("degener" in w or "elastic" in w)); ok &= good; out.append(f"{nm}: {why if x is None else round(x*g**2, 5)} (exact {ex*g**2:.5f})")
     return ok, "elastic weight times the width squared: " + "; ".join(out)
 
-@check("V18-21", "literature (spin-1 Heisenberg chain, White and Huse 1993, E/L = -1.401484 J for long chains; an open chain of 34 lies within 2.5 % of it): the default MPS run of 34 spins must finish in a process that may use 4 GB of memory and 150 s; control: 16 spins")
+@check("V18-21", "literature (spin-1 Heisenberg chain, White and Huse 1993, E/L = -1.401484 J for long chains): the default MPS run of 34 spins must finish in a process that may use 4 GB of memory and 150 s; the difference of the energies of open chains of 34 and 16 spins, in which the ends cancel, is 18 times the literature value within 0.3 %; control: 16 spins, energy per spin above the literature value")
 def _():
     prog = "import resource, sys; resource.setrlimit(resource.RLIMIT_AS, (4*2**30,)*2)\nimport warnings; warnings.simplefilter('ignore')\nfrom equipoise.lab import SpinModelSpec as S, run_experiment as R\nL = int(sys.argv[1]); print('E', R(S(family='spin1_haldane_chain', num_spins=L, boundary='open', J=1.), solver='mps', compute_gap=False, chi_max=16, n_sweeps=4)['observables']['energy']/L)"
-    ok = True; out = []
+    ok = True; out = []; e0 = None
     for L in (16, 34):
         t = time.time()
         try: r = subprocess.run([sys.executable, "-c", prog, str(L)], capture_output=True, text=True, timeout=150); x = [float(q.split()[1]) for q in r.stdout.splitlines() if q.startswith("E ")]; why = (r.stderr.strip().splitlines() or [f"exit code {r.returncode}"])[-1][:90]
         except subprocess.TimeoutExpired: x, why = [], "not finished after 150 s"
-        good = bool(x) and abs(x[0]/-1.401484-1) < (.045 if L == 16 else .025); ok &= good; out.append(f"L = {L}: {x[0] if x else why}, {time.time()-t:.0f} s")
+        e0 = e0 if L == 34 else (x[0]*16 if x else None); d = (x[0]*34-e0)/18 if L == 34 and x and e0 is not None else None; good = bool(x) and -1.401484 < x[0] < -1.3 and (L == 16 or d is not None and abs(d/-1.401484-1) < 3e-3); ok &= good; out.append(f"L = {L}: {x[0] if x else why}{'' if d is None else f', difference per spin {d:.6f}'}, {time.time()-t:.0f} s")
     return ok, "; ".join(out)
 
 @check("V18-22", "definition: when a purification run in compare_finite_t_solvers warns that it reached its largest bond dimension, the report says so for this run (converged False or a warning in the report); t-J ladder of 2x3 sites with 2 holes; control: the run with the default bond dimension of a 2x2 cluster is reported as converged")
