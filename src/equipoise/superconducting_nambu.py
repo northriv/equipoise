@@ -1389,6 +1389,78 @@ def run_nambu_bdg(
                         "another or mixed-symmetry (e.g. s+id) pairing state lies close and may have lower free energy."
                     )
 
+        # Stability of the solution. Anderson mixing (like Newton's method) converges to saddle points of the grand
+        # potential as well: push the state in directions of all pairing channels, follow the plain iteration, which
+        # leaves a saddle point, and keep the state of lowest free energy.
+        if symmetry_seed is None and not feedback_chi and max_gap > 1.0e-7:
+            rng_s = np.random.default_rng(20)
+            for _round in range(6):
+                noise = rng_s.normal(size=delta_cur.shape) + 1.0j * rng_s.normal(size=delta_cur.shape)
+                push = pauli_project_orbital_gap(
+                    _apply_static_pairing_convolution(noise, inf_r, pair_terms, c_k, c_mk_t), channel=ch
+                )
+                push_max = float(np.max(np.abs(push)))
+                if push_max <= 1.0e-300:
+                    break
+                d_try = delta_cur + (0.3 if _round < 3 else 1.0) * max_gap / push_max * push
+                m_try = mu_cur
+                for _ in range(60):
+                    if density is not None:
+                        m_try, ev_try = _solve_mu_nambu(h_k, d_try, float(density), float(kT), m_try, use_cpp=use_cpp)
+                    else:
+                        ev_try = _evaluate_nambu_bdg_mesh(h_k, d_try, m_try, float(kT), use_cpp=use_cpp)
+                    d_new = pauli_project_orbital_gap(
+                        _apply_static_pairing_convolution(
+                            np.asarray(ev_try["phi_k"], dtype=np.complex128), inf_r, pair_terms, c_k, c_mk_t
+                        ),
+                        channel=ch,
+                    )
+                    d_try = 0.3 * d_try + 0.7 * d_new
+                _m, _ev, _mg, _om, ce_try = _eval_thermodynamics(d_try, m_try)
+                if ce_try >= cond_e - 1.0e-6 * max(abs(cond_e), 1.0e-12):
+                    continue
+                d_alt, m_alt, _ev_alt, conv_alt, res_alt, it_alt = _solve_from_seed(d_try, inf_r, pair_terms, False)
+                if conv_alt:
+                    m_alt, ev_alt, mg_alt, om_alt, ce_alt = _eval_thermodynamics(d_alt, m_alt)
+                if conv_alt and ce_alt < min(cond_e, ce_try + 1.0e-6 * max(abs(ce_try), 1.0e-12)):
+                    delta_cur, mu_cur, ev_sc, max_gap, om_sc, cond_e = d_alt, m_alt, ev_alt, mg_alt, om_alt, ce_alt
+                    residual, it_done = res_alt, it_alt
+                else:
+                    # Plain damped fixed-point polish (cannot converge to an unstable saddle point)
+                    d_p, m_p = d_try.copy(), float(m_try)
+                    conv_p = False
+                    res_p = float("inf")
+                    it_p = 0
+                    for _ip in range(1, 401):
+                        it_p = _ip
+                        if density is not None:
+                            m_p, ev_p = _solve_mu_nambu(h_k, d_p, float(density), float(kT), m_p, use_cpp=use_cpp)
+                        else:
+                            ev_p = _evaluate_nambu_bdg_mesh(h_k, d_p, m_p, float(kT), use_cpp=use_cpp)
+                        d_nxt = pauli_project_orbital_gap(
+                            _apply_static_pairing_convolution(
+                                np.asarray(ev_p["phi_k"], dtype=np.complex128), inf_r, pair_terms, c_k, c_mk_t
+                            ),
+                            channel=ch,
+                        )
+                        sc_p = max(float(np.max(np.abs(d_nxt))), float(np.max(np.abs(d_p))), 1.0e-12)
+                        res_p = float(np.max(np.abs(d_nxt - d_p)))
+                        if res_p <= float(tol) * max(1.0, sc_p):
+                            d_p = d_nxt
+                            conv_p = True
+                            break
+                        d_p = 0.3 * d_p + 0.7 * d_nxt
+                    if conv_p:
+                        m_p, ev_p, mg_p, om_p, ce_p = _eval_thermodynamics(d_p, m_p)
+                        if ce_p < cond_e:
+                            delta_cur, mu_cur, ev_sc, max_gap, om_sc, cond_e = d_p, m_p, ev_p, mg_p, om_p, ce_p
+                            residual, it_done = res_p, it_p
+                            continue
+                    warnings.append(
+                        "The converged state is a saddle point: a state of lower free energy exists, but it did not converge."
+                    )
+                    break
+
         phi_k = np.asarray(ev_sc["phi_k"], dtype=np.complex128)
         is_sc = bool(max_gap > 1.0e-7)
         if is_sc and lam_lin < 1.0 - 1.0e-9 and (cond_e >= -1.0e-9 or max_gap < 1.0e-5):

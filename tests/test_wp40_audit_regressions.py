@@ -363,9 +363,10 @@ class TestWP40AuditRegressions(unittest.TestCase):
 
         # definition (WP40 small item): Kalpha2 window metadata distinguishes ka1+ka2 vs ka2_only
         # Fe BCC (110) at a=2.866 A has Cu Ka1 ~ 44.67 deg, Ka2 ~ 44.79 deg.
+        ka2_cut_deg = 44.73  # analytic: midpoint (44.67 + 44.79)/2 deg between Fe BCC (110) Cu Ka1 and Ka2 Bragg angles
         ka2_pat = pxrd.simulate_powder_xrd(
             cryst,
-            two_theta_min_deg=44.73,
+            two_theta_min_deg=ka2_cut_deg,
             two_theta_max_deg=70.0,
             step_deg=0.05,
             include_ka2_doublet=True,
@@ -373,8 +374,8 @@ class TestWP40AuditRegressions(unittest.TestCase):
         ka2_only_refs = [r for r in ka2_pat.reflections if r.in_window_lines == "ka2_only"]
         self.assertGreaterEqual(len(ka2_only_refs), 1)
         self.assertIsNotNone(ka2_only_refs[0].ka2_two_theta_deg)
-        self.assertGreaterEqual(float(ka2_only_refs[0].ka2_two_theta_deg), 44.73)
-        self.assertLess(float(ka2_only_refs[0].two_theta_deg), 44.73)
+        self.assertGreaterEqual(float(ka2_only_refs[0].ka2_two_theta_deg), ka2_cut_deg)
+        self.assertLess(float(ka2_only_refs[0].two_theta_deg), ka2_cut_deg)
 
         # definition (V19-6): noisy collinear phases (da/a = 1e-5) must report volume_fraction_errors > 0.1
         # and is_identifiable=False; well-separated phases (da/a = 0.06) must be identifiable.

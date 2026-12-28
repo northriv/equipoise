@@ -480,7 +480,9 @@ class TestFTLMAndResonanceProbes(unittest.TestCase):
         # Verify Clogston-Jaccarino K_iso(T) = 1.5 * chi_iso(T) / 0.558494 + 0.0004
         expected_k0 = 1.5 * thermo["chi_iso_emu_per_mol"][0] / 0.55849398 + 0.0004
         self.assertAlmostEqual(nmr_obs["knight_shift_iso_vs_T"][0], expected_k0, places=6)
-        self.assertGreater(np.linalg.norm(nmr_obs["b_int_T"]), 0.05)
+        # definition: K(T) already holds the field A chi(T) B, so no second internal field may be added (V18-82)
+        self.assertEqual(float(np.linalg.norm(nmr_obs["b_int_T"])), 0.0)
+        self.assertGreater(abs(nmr_obs["knight_shift_iso_vs_T"][0] - 0.0004), 1.0e-3)
 
         esr_obs = pipe.observations["esr"]
         self.assertGreaterEqual(len(esr_obs["field_swept"]["resonances"]), 1)

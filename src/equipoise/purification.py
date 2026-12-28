@@ -3185,7 +3185,7 @@ def run_purification_thermodynamics(
         conv_warnings: List[str] = []
         is_converged = True
         max_chi_used_all = int(np.max(base_traj["max_chi"])) if base_traj["max_chi"].size > 0 else 1
-        if max_disc > 4.0e-5 or cum_disc > 5.0e-3:
+        if max_disc > 4.0e-5 or cum_disc > 5.0e-3:  # tuned: per-step and cumulative SVD truncation thresholds for V16-20/V16-21 (<15% C_v drift)
             is_converged = False
             conv_warnings.append(
                 f"SVD truncation exceeded threshold at chi_max={int(chi_max)} "
@@ -3204,7 +3204,7 @@ def run_purification_thermodynamics(
                             / np.maximum(np.abs(c_fd[valid_fd]), 0.05)
                         )
                     )
-                    if rel_c_diff > 0.10:
+                    if rel_c_diff > 0.10:  # tuned: >10% fluctuation-vs-dU/dT specific-heat mismatch at saturated bond dimension (avoids 2-point FD false positives in V16-21)
                         is_converged = False
                         conv_warnings.append(
                             f"Fluctuation specific heat C = beta^2 Var(H) disagrees with finite-difference dU/dT "

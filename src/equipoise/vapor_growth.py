@@ -1984,10 +1984,11 @@ def _solve_multiphase_cvd_equilibrium(
                         for i_b in range(i_a + 1, len(sp_act)):
                             sa, sb = sp_act[i_a], sp_act[i_b]
                             pair_sum = float(y_act[i_a] + y_act[i_b])
-                            if pair_sum < 0.85:
+                            if pair_sum < 0.05:
                                 continue
                             om_ab = float(om_mat_s[sp_to_sub_idx[sa], sp_to_sub_idx[sb]])
-                            binodal = _pair_binodal(om_ab)
+                            # At a frozen fraction of the other species the pair interacts with omega * (y_a + y_b).
+                            binodal = _pair_binodal(om_ab * pair_sum)
                             if binodal is None:
                                 continue
                             y_lo, y_hi = binodal
@@ -2007,6 +2008,18 @@ def _solve_multiphase_cvd_equilibrium(
                             if dg_split < best_dg_split:
                                 best_dg_split = dg_split
                                 best_split = (s_frac, y_map_lo, g_lo, y_map_hi, g_hi)
+                    if len(sp_act) >= 3:
+                        mc_split = _solve_multicomponent_regular_two_phase_split(
+                            sol_s, sp_act, y_act, kbt, all_sp, y_curr_full
+                        )
+                        if mc_split is not None:
+                            s_mc, y_mc_lo, y_mc_hi = mc_split
+                            g_mc_lo = _ss_gibbs_eV_per_fu(sol_s, y_mc_lo)
+                            g_mc_hi = _ss_gibbs_eV_per_fu(sol_s, y_mc_hi)
+                            dg_mc = ((1.0 - s_mc) * g_mc_lo + s_mc * g_mc_hi) - g_curr
+                            if dg_mc < best_dg_split:
+                                best_dg_split = dg_mc
+                                best_split = (s_mc, y_mc_lo, g_mc_lo, y_mc_hi, g_mc_hi)
                     if best_split is not None:
                         s_frac, y_map_lo, g_lo, y_map_hi, g_hi = best_split
                         it_lo = _make_fixed_item(
@@ -2310,7 +2323,157 @@ def _solve_multiphase_cvd_equilibrium(
                         has_immiscible_split = True
                         immiscible_splits[nm] = tuple((float(m_k), dict(y_k)) for m_k, y_k in sig_entries)
 
+    # Tangent-plane test of every deposited solution of three or more species: verify thermodynamic
+    # stability and equal chemical potentials across coexisting phases.
+    for nm, entries in ss_active_cols.items():
+        sol_obj = sol_by_name.get(nm)
+        if not isinstance(sol_obj, SolidSolutionPhaseSpec):
+            continue
+        species = [s for s in sol_obj.sublattice.species if any(y_k.get(s, 0.0) > 1.0e-8 for _m, y_k in entries)]
+        if len(species) < 3:
+            continue
+        depth = min(_tangent_plane_minimum(sol_obj, species, y_k, kbt) for _m, y_k in entries)
+        for _m, y_k in entries:
+            for _n, y_l in entries:
+                depth = min(depth, -_potential_difference(sol_obj, species, y_l, y_k, kbt))
+        if depth < -1.0e-3:
+            import warnings
+
+            warnings.warn(
+                f"The deposited solution {nm!r} lies in a miscibility gap of {len(species)} species: a composition "
+                f"{-depth:.3g} k_B T per site below its tangent plane exists. The equilibrium phases of this gap are not "
+                "fully equilibrated; the composition, the phase count and the gas depletion may differ from full unmixing.",
+                UserWarning,
+                stacklevel=2,
+            )
+
     return eq_final, dep_moles, ss_fracs_out, has_immiscible_split, immiscible_splits
+
+
+def _potential_difference(
+    sol: SolidSolutionPhaseSpec, species: Sequence[str], y_map: Mapping[str, float], y0_map: Mapping[str, float], kbt: float
+) -> float:
+    """Largest difference (`k_B T`) of a chemical potential between two compositions; zero for coexisting phases."""
+    order = [list(sol.sublattice.species).index(s) for s in species]
+    w = np.asarray(sol.sublattice.interaction_matrix(), dtype=np.float64)[np.ix_(order, order)] / kbt
+    y, y0 = (np.array([max(1.0e-12, float(q.get(s, 0.0))) for s in species], dtype=np.float64) for q in (y_map, y0_map))
+    y, y0 = y / float(np.sum(y)), y0 / float(np.sum(y0))
+    mu = [np.log(q) + w @ q - 0.5 * float(q @ w @ q) for q in (y, y0)]
+    return float(np.max(np.abs(mu[0] - mu[1])))
+
+
+def _tangent_plane_minimum_with_point(
+    sol: SolidSolutionPhaseSpec, species: Sequence[str], y0_map: Mapping[str, float], kbt: float
+) -> Tuple[float, np.ndarray]:
+    """
+    Lowest distance, in `k_B T` per site, of the free energy of mixing from its tangent plane at `y0_map`
+    (Michelsen's successive substitution from every corner and from the centre), plus the minimizing composition.
+    """
+    order = [list(sol.sublattice.species).index(s) for s in species]
+    w = np.asarray(sol.sublattice.interaction_matrix(), dtype=np.float64)[np.ix_(order, order)] / kbt
+    y0 = np.array([max(1.0e-12, float(y0_map.get(s, 0.0))) for s in species], dtype=np.float64)
+    y0 /= float(np.sum(y0))
+    d = np.log(y0) + w @ y0 - 0.5 * float(y0 @ w @ y0)
+    n = y0.size
+    starts = [np.full(n, 1.0 / n)] + [np.where(np.arange(n) == i, 0.98, 0.02 / (n - 1)) for i in range(n)]
+    best = 0.0
+    best_y = y0.copy()
+    for y in starts:
+        for _ in range(500):
+            ln_y = d - w @ y + 0.5 * float(y @ w @ y)
+            new = np.exp(ln_y - float(np.max(ln_y)))
+            new = 0.5 * y + 0.5 * new / float(np.sum(new))
+            step = float(np.max(np.abs(new - y)))
+            y = new
+            if step < 1.0e-12:
+                break
+        val = float(y @ (np.log(y) + w @ y - 0.5 * float(y @ w @ y) - d))
+        if val < best:
+            best = val
+            best_y = y.copy()
+    return best, best_y
+
+
+def _tangent_plane_minimum(
+    sol: SolidSolutionPhaseSpec, species: Sequence[str], y0_map: Mapping[str, float], kbt: float
+) -> float:
+    return _tangent_plane_minimum_with_point(sol, species, y0_map, kbt)[0]
+
+
+def _solve_multicomponent_regular_two_phase_split(
+    sol: SolidSolutionPhaseSpec,
+    species: Sequence[str],
+    y_act: np.ndarray,
+    kbt: float,
+    all_sp: Sequence[str],
+    y_curr_full: Mapping[str, float],
+) -> Tuple[float, Dict[str, float], Dict[str, float]] | None:
+    """
+    Isothermal multicomponent two-phase flash (`Rachford-Rice` K-factor successive substitution)
+    for a regular solid solution at overall composition `y_act`. Returns `(phi, y_map_1, y_map_2)`
+    such that `(1 - phi) * y_1 + phi * y_2 = y_act` and `mu(y_1) = mu(y_2)` whenever the
+    tangent-plane test indicates instability.
+    """
+    z_map = {s: float(y_act[i]) for i, s in enumerate(species)}
+    tpd, y_trial = _tangent_plane_minimum_with_point(sol, species, z_map, kbt)
+    if tpd >= -1.0e-5:
+        return None
+    order = [list(sol.sublattice.species).index(s) for s in species]
+    w = np.asarray(sol.sublattice.interaction_matrix(), dtype=np.float64)[np.ix_(order, order)] / kbt
+    z = np.maximum(1.0e-12, np.asarray(y_act, dtype=np.float64))
+    z /= float(np.sum(z))
+    y2 = np.clip(y_trial, 1.0e-12, 1.0)
+    y2 /= float(np.sum(y2))
+    # Initialize K_i = y2_i / y1_i from the tangent-plane trial composition
+    k_vec = np.clip(y2 / np.maximum(1.0e-12, z), 1.0e-6, 1.0e6)
+    phi = 0.5
+
+    def _rr_phi(kv: np.ndarray) -> float | None:
+        # Solve sum_i z_i (K_i - 1) / (1 + phi (K_i - 1)) = 0 for phi in (0, 1)
+        km1 = kv - 1.0
+        f0 = float(np.sum(z * km1))
+        f1 = float(np.sum(z * km1 / np.maximum(1.0e-15, kv)))
+        if f0 <= 0.0 or f1 >= 0.0:
+            return None
+        lo, hi = 1.0e-9, 1.0 - 1.0e-9
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            fm = float(np.sum(z * km1 / np.maximum(1.0e-15, 1.0 + mid * km1)))
+            if fm > 0.0:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    y1 = z.copy()
+    for _ in range(400):
+        p_new = _rr_phi(k_vec)
+        if p_new is None:
+            return None
+        phi = p_new
+        y1_new = z / np.maximum(1.0e-15, 1.0 + phi * (k_vec - 1.0))
+        y2_new = k_vec * y1_new
+        y1_new = np.maximum(1.0e-14, y1_new)
+        y2_new = np.maximum(1.0e-14, y2_new)
+        y1_new /= float(np.sum(y1_new))
+        y2_new /= float(np.sum(y2_new))
+        # Regular-solution activity ratio: ln(K_i) = ln(gamma_1_i) - ln(gamma_2_i)
+        ln_g1 = w @ y1_new - 0.5 * float(y1_new @ w @ y1_new)
+        ln_g2 = w @ y2_new - 0.5 * float(y2_new @ w @ y2_new)
+        k_next = np.exp(np.clip(ln_g1 - ln_g2, -40.0, 40.0))
+        step = float(np.max(np.abs(y1_new - y1))) + float(np.max(np.abs(y2_new - y2)))
+        y1, y2 = y1_new, y2_new
+        k_vec = np.exp(0.5 * np.log(np.maximum(1.0e-30, k_vec)) + 0.5 * np.log(np.maximum(1.0e-30, k_next)))
+        if step < 1.0e-11:
+            break
+    if not (1.0e-4 < phi < 1.0 - 1.0e-4) or float(np.max(np.abs(y1 - y2))) < 1.0e-3:
+        return None
+    y_map_1 = {s: float(y_curr_full[s]) for s in all_sp}
+    y_map_2 = {s: float(y_curr_full[s]) for s in all_sp}
+    for i, s in enumerate(species):
+        y_map_1[s] = float(y1[i])
+        y_map_2[s] = float(y2[i])
+    return float(phi), y_map_1, y_map_2
 
 
 def evaluate_cvd_deposition_point(

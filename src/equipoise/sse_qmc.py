@@ -666,8 +666,7 @@ def _extract_raw_spin_half_bonds_and_geometry(
                 ax0 = p_idx_active[0]
                 area_2d = float(shp[ax0]) * float(np.linalg.norm(a_3[ax0]))
             elif len(p_idx_active) == 3:
-                vol_3d = float(shp[0] * shp[1] * shp[2]) * abs(float(np.linalg.det(a_3)))
-                area_2d = vol_3d ** (2.0 / 3.0) if vol_3d > 1.0e-18 else float(n_sites)
+                area_2d = float("nan")  # a stiffness per layer does not exist for a crystal periodic in three directions
             elif dim_lat == 2:
                 area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
             elif dim_lat == 1:
@@ -684,7 +683,7 @@ def _extract_raw_spin_half_bonds_and_geometry(
                     dr_3 = pos3[s_map[v_orig]] - pos3[s_map[u_orig]]
                     bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, dr_3))
 
-        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d), p_axes, u_str, stiff_basis, k_per, b_hat
+        return n_sites, bonds_out, site_h, pos3, g_phys, (area_2d if math.isnan(area_2d) else max(1.0e-12, area_2d)), p_axes, u_str, stiff_basis, k_per, b_hat
 
     if sp.is_frustrated_2d_spin:
         fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()

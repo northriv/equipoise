@@ -1,0 +1,380 @@
+# Copyright (c) 2026 Kentaro KITAGA
+# SPDX-License-Identifier: MIT
+"""
+WP41 Regression Tests
+=====================
+Covers WP41 remediations (`V20-1`–`V20-9` and unharnessed small items):
+  - `V20-1`: open spin-1 Haldane chain bulk `haldane_gap` vs lowest `gap` (ED & MPS with D < 0)
+  - `V20-2`: `SpinModelSpec.with_param("two_sz", same_value)` preserves spin sector
+  - `V20-3`: conflicting Shastry-Sutherland coupling aliases (`J`/`J_dimer`, `J_prime`/`J_inter`) refused
+  - `V20-4`: Kramers-Kronig preserves negative-frequency data and uses `-conj` + PV derivative in a field
+  - `V20-5`: 3D periodic SSE returns `NaN` for `spin_stiffness_2d_meV`
+  - `V20-6`: near-zero fitted parameter standard errors match exact `(A^T A)^-1` without inflating null directions
+  - `V20-7`: `fit_rotation_pattern_tensors` avoids false unweighted early stop and reports competing `nu_Q` minima
+  - `V20-8`: multicomponent regular solid solution unmixing & Michelsen tangent-plane warning in CVD
+  - `V20-9`: Nambu-BdG escapes Anderson saddle point on triangular lattice to chiral `d+id`
+  - Small items: `exact_lehmann` `eta*t_max < 3` warning, `purification` saturated-chi specific-heat flag,
+    `RubyPairSpec.with_dynamic_engine_updates` non-pair keys, saved `SpinModelSpec` `J=0.0` edit,
+    `camps_chebyshev` Raman degeneracy warning & 1000x scale invariance, and FLEX optical-conductivity coarse-grid warning.
+"""
+
+from __future__ import annotations
+
+import math
+import unittest
+import warnings
+
+import numpy as np
+
+import equipoise as eq
+from equipoise import analytic_continuation as ac
+from equipoise import effective_models as em
+from equipoise import fitting as fit_mod
+from equipoise import fluctuation_flex as flx
+from equipoise import fluctuation_pairing as fp
+from equipoise import melt_growth as mg
+from equipoise import open_system as osys
+from equipoise import purification as pur
+from equipoise import rixs_raman as rr
+from equipoise import ruby_pair as rp
+from equipoise import superconducting_nambu as sn
+from equipoise import vapor_growth as vg
+from equipoise.abinitio import WannierTightBinding
+from equipoise.verification import assert_falsifiable, within, worst
+
+
+class TestWP41AuditRegressions(unittest.TestCase):
+    def test_v20_1_spin1_bulk_haldane_gap_vs_lowest_gap_and_mps_negative_d(self) -> None:
+        # definition (V20-1): open zero-field Haldane chain keeps bulk haldane_gap = E0(Sz=2) - min(E0(0), E0(1))
+        # while gap is the lowest excitation (including intra-sector excitation for D < 0 in MPS).
+        sp_open = eq.SpinModelSpec(family="spin1_haldane_chain", n_sites=6, bc_x="open", J=1.0, D_aniso=0.12, beta_bq=0.1)
+        obs_ed = eq.run_experiment(sp_open, solver="ed", compute_gap=True)["observables"]
+        gap_ed = float(obs_ed["gap"])
+        hgap_ed = float(obs_ed["haldane_gap"])
+        # analytic: on an open L=6 Haldane chain, edge triplet splitting (gap) is well below the bulk Haldane gap
+        assert_falsifiable(
+            lambda diff: diff > 0.3,  # analytic: bulk Haldane gap exceeds edge splitting by > 0.3 J at L=6
+            hgap_ed - gap_ed,
+            0.0,
+            what="V20-1 open spin-1 bulk haldane_gap exceeds edge-state gap",
+        )
+
+        # definition: MPS with D < 0 resolves the intra-sector lowest excitation and matches ED
+        sp_neg_d = eq.SpinModelSpec(family="spin1_haldane_chain", n_sites=6, bc_x="open", J=1.0, D_aniso=-0.07, beta_bq=0.15)
+        obs_ref = eq.run_experiment(sp_neg_d, solver="ed", compute_gap=True)["observables"]
+        obs_mps = eq.run_experiment(sp_neg_d, solver="mps", compute_gap=True, chi_max=32, n_sweeps=8)["observables"]
+        assert_falsifiable(
+            lambda err: within(err, 3.0e-3),  # definition: MPS matches exact ED within 3e-3 J
+            abs(float(obs_mps["gap"]) - float(obs_ref["gap"])),
+            0.05,
+            what="V20-1 MPS D<0 intra-sector gap vs ED",
+        )
+        assert_falsifiable(
+            lambda err: within(err, 3.0e-3),  # definition: MPS haldane_gap matches ED within 3e-3 J
+            abs(float(obs_mps["haldane_gap"]) - float(obs_ref["haldane_gap"])),
+            0.3,
+            what="V20-1 MPS bulk haldane_gap vs ED",
+        )
+
+        # Control: periodic ring has no edge states so gap == haldane_gap
+        sp_ring = eq.SpinModelSpec(family="spin1_haldane_chain", n_sites=6, bc_x="periodic", J=1.0, D_aniso=0.12, beta_bq=0.1)
+        obs_ring = eq.run_experiment(sp_ring, solver="ed", compute_gap=True)["observables"]
+        self.assertTrue(within(abs(float(obs_ring["gap"]) - float(obs_ring["haldane_gap"])), 1.0e-12))  # definition: ring
+
+    def test_v20_2_v20_3_and_saved_zero_j_in_spin_model_spec(self) -> None:
+        # definition (V20-2): with_param("two_sz", current_value) must preserve the spin sector
+        sp_h = eq.SpinModelSpec(family="hubbard_1d", n_sites=4, bc_x="open", U=4.5, n_elec=4, two_sz=2)
+        sp_h0 = eq.SpinModelSpec(family="hubbard_1d", n_sites=4, bc_x="open", U=4.5, n_elec=4, two_sz=0)
+        e_ref = float(eq.run_experiment(sp_h, solver="ed")["observables"]["energy"])
+        e_0 = float(eq.run_experiment(sp_h0, solver="ed")["observables"]["energy"])
+        e_same = float(eq.run_experiment(sp_h.with_param("two_sz", 2), solver="ed")["observables"]["energy"])
+        e_back = float(eq.run_experiment(sp_h.with_param("two_sz", 0).with_param("two_sz", 2), solver="ed")["observables"]["energy"])
+        assert_falsifiable(lambda e: within(abs(e - e_ref), 1.0e-10), e_same, e_0, what="V20-2 with_param same two_sz")
+        assert_falsifiable(lambda e: within(abs(e - e_ref), 1.0e-10), e_back, e_0, what="V20-2 with_param two_sz round-trip")
+
+        # definition (V20-3): conflicting J/J_dimer or J_prime/J_inter must raise ValueError regardless of dict order
+        base = dict(family="shastry_sutherland_2d", l1=1, l2=2, bc_x="open", bc_y="open")
+        with self.assertRaises(ValueError):
+            eq.SpinModelSpec(**base, J=0.5, J_dimer=0.25, J_prime=1.1)
+        with self.assertRaises(ValueError):
+            eq.SpinModelSpec.from_dict({**base, "J_prime": 0.8, "J_inter": 1.2, "J": 0.5})
+        with self.assertRaises(ValueError):
+            eq.SpinModelSpec.from_dict({**base, "J_inter": 1.2, "J_prime": 0.8, "J": 0.5})
+        # Control: equal values succeed
+        sp_eq = eq.SpinModelSpec.from_dict({**base, "J": 0.5, "J_dimer": 0.5, "J_prime": 0.8, "J_inter": 0.8})
+        self.assertTrue(within(abs(sp_eq.J - 0.5), 1.0e-12))  # definition: equal alias accepted
+
+        # definition (WP41 small item): saved default-J models serialize J=1.0 and honor editing J -> 0.0
+        for fam, extra in (
+            ("kagome_2d", dict(l1=1, l2=1, bc_x="open", bc_y="open")),
+            ("triangular_2d", dict(l1=2, l2=2, bc_x="open", bc_y="open")),
+            ("shastry_sutherland_2d", dict(l1=1, l2=1, bc_x="open", bc_y="open", J_prime=0.0)),
+            ("spin1_haldane_chain", dict(n_sites=3, bc_x="open")),
+        ):
+            s_def = eq.SpinModelSpec(family=fam, **extra)
+            d_saved = s_def.to_dict()
+            self.assertTrue(within(abs(float(d_saved["J"]) - 1.0), 1.0e-12))  # definition: default J=1.0 serialized
+            s_zero = eq.SpinModelSpec.from_dict({**d_saved, "J": 0.0})
+            e_def = float(eq.run_experiment(s_def, solver="ed")["observables"]["energy"])
+            e_zero = float(eq.run_experiment(s_zero, solver="ed")["observables"]["energy"])
+            assert_falsifiable(
+                lambda e: within(abs(e), 1.0e-10),  # analytic: J=0.0 spin Hamiltonian has E0 = 0
+                e_zero,
+                e_def,
+                what=f"saved-dict J=0.0 edit on {fam}",
+            )
+
+    def test_v20_4_kramers_kronig_in_field_preserves_negative_window(self) -> None:
+        # definition (V20-4): CPT susceptibility in a magnetic field must agree across [-8, 8] and [-3, 8] windows
+        sp = eq.SpinModelSpec(family="heisenberg_xyz_chain", l1=2, bc_x="open", J=1.5, hz=0.85, metadata={"energy_unit": "meV"})
+        qs = [[0.0], [math.pi / 2.0]]
+        w_full = np.linspace(-8.0, 8.0, 1601)
+        w_asym = np.linspace(-3.0, 8.0, 1101)
+        d_full = eq.exact_lehmann_dynamical_spin_correlations(
+            sp, [6.0], omegas_meV=w_full, q_vectors=qs, eta_broadening_meV=0.1, t_max_meV_inv=60.0, g_tensor=2.0 * np.eye(3)
+        )
+        d_asym = eq.exact_lehmann_dynamical_spin_correlations(
+            sp, [6.0], omegas_meV=w_asym, q_vectors=qs, eta_broadening_meV=0.1, t_max_meV_inv=60.0, g_tensor=2.0 * np.eye(3)
+        )
+        r_full = em.cluster_perturbation_susceptibility(d_full, [([2.0], 0.35), ([-2.0], 0.35)], q_vectors=qs, g_tensor=2.0, strict=False)
+        r_asym = em.cluster_perturbation_susceptibility(d_asym, [([2.0], 0.35), ([-2.0], 0.35)], q_vectors=qs, g_tensor=2.0, strict=False)
+        c_full = np.asarray(r_full.chi_dyn_cpt_ion_muB2_per_meV[0])[..., w_full >= 0.0]
+        c_asym = np.asarray(r_asym.chi_dyn_cpt_ion_muB2_per_meV[0])[..., w_asym >= 0.0]
+        rel_diff = float(worst(np.abs(c_full - c_asym)) / worst(np.abs(c_full)))
+        assert_falsifiable(
+            lambda d: within(d, 0.02),  # analytic: Kramers-Kronig with -conj tail matches full window within 2%
+            rel_diff,
+            0.15,
+            what="V20-4 asymmetric negative-frequency window CPT susceptibility",
+        )
+
+    def test_v20_5_3d_periodic_sse_spin_stiffness_2d_is_nan(self) -> None:
+        # definition (V20-5): 3D periodic cubic lattice has no 2D per-layer stiffness (NaN), whereas 2D square is finite
+        sp_3d = eq.CrystalSpinGraph.from_unit_cell(
+            np.eye(3).tolist(),
+            [[0.0, 0.0, 0.0]],
+            [(0, 0, tuple(int(x) for x in r), {"J_tensor": np.eye(3)}) for r in np.eye(3)],
+            shape=(2, 2, 2),
+            bc=("periodic", "periodic", "periodic"),
+        ).to_spec()
+        r3 = eq.run_sse_thermodynamics(sp_3d, [6.0], n_therm=40, n_sweeps=80, seed=11)
+        self.assertTrue(math.isnan(float(r3.spin_stiffness_2d_meV[0])))
+        self.assertTrue(np.all(np.isfinite(r3.spin_stiffness_axes_per_site_meV)))
+
+        sp_2d = eq.CrystalSpinGraph.from_unit_cell(
+            np.eye(2).tolist(),
+            [[0.0, 0.0]],
+            [(0, 0, tuple(int(x) for x in r), {"J_tensor": np.eye(3)}) for r in np.eye(2)],
+            shape=(2, 2),
+            bc=("periodic", "periodic"),
+        ).to_spec()
+        r2 = eq.run_sse_thermodynamics(sp_2d, [6.0], n_therm=40, n_sweeps=80, seed=11)
+        self.assertTrue(math.isfinite(float(r2.spin_stiffness_2d_meV[0])))
+
+    def test_v20_6_near_zero_fitted_parameter_standard_errors(self) -> None:
+        # analytic (V20-6): linear fit y = a*x + c with c = 0 + 1e-11 noise must match exact sigma * sqrt(diag((A^T A)^-1))
+        rng = np.random.default_rng(123)
+        x = np.linspace(0.0, 10.0, 21)
+        sig = 0.05
+        a_mat = np.column_stack([x, np.ones(21)]) / sig
+        se_exact = np.sqrt(np.diag(np.linalg.inv(a_mat.T @ a_mat)))
+        y = 2.1 * x + 1.0e-11 * rng.normal(size=21)
+        cert = fit_mod.run_declarative_fit(
+            {
+                "parameters": {"a": {"init": 1.0}, "c": {"init": 1.0}},
+                "datasets": [{"name": "line", "x": x, "y": y, "sigma": np.full(21, sig), "model": lambda xx, p: p["a"] * xx + p["c"]}],
+            },
+            refuse_on_rank_deficiency=False,
+        )
+        ratio_c = float(cert.standard_errors["c"]) / float(se_exact[1])
+        assert_falsifiable(
+            lambda err: within(err, 0.02),  # analytic: centered FD SE matches exact covariance within 2%
+            abs(ratio_c - 1.0),
+            0.5,
+            what="V20-6 near-zero intercept standard error ratio",
+        )
+
+    def test_v20_8_ternary_regular_solid_solution_unmixing_and_warning(self) -> None:
+        # analytic (V20-8): ternary regular solution inside miscibility gap splits or warns, while miscible control stays single-phase
+        kb = 8.617333262e-5  # ref: CODATA 2018 k_B in eV/K
+        t_k = 850.0
+        kbt = kb * t_k
+        g_vals = {
+            "Ar": -1.4, "Ga": 1.1, "In": 0.9, "Al": 1.6, "As2": 0.4, "As4": 0.2,
+            "GaAs(s)": -1.1, "InAs(s)": -0.9, "AlAs(s)": -1.6,
+        }
+        stoich = {
+            "Ar": {"Ar": 1.0}, "Ga": {"Ga": 1.0}, "In": {"In": 1.0}, "Al": {"Al": 1.0},
+            "As2": {"As": 2.0}, "As4": {"As": 4.0},
+        }
+        gas = vg.IdealGasMixtureModel([
+            vg.GasSpeciesSpec(nm, stoich[nm], standard_gibbs_fn=lambda T, v=g_vals[nm]: v) for nm in stoich
+        ])
+        # Control: small omega < 2 k_B T -> single phase, no miscibility warning
+        ss_ok = mg.SolidSolutionPhaseSpec(
+            "ss",
+            mg.SublatticePartitionSpec(
+                "s", 1.0, ("Ga", "In", "Al"),
+                {"Ga": "Ga", "In": "In", "Al": "Al"},
+                {"Ga": g_vals["GaAs(s)"], "In": g_vals["InAs(s)"], "Al": g_vals["AlAs(s)"]},
+                {("Ga", "In"): 0.04, ("Ga", "Al"): 0.03, ("In", "Al"): 0.05},
+            ),
+            {"As": 1.0},
+        )
+        feed = {"Ar": 1.0, "Ga": 3.5e-4, "In": 3.5e-4, "Al": 3.0e-4, "As": 2.0e-3}
+        with warnings.catch_warnings(record=True) as w_ok:
+            warnings.simplefilter("always")
+            r_ok = vg.evaluate_cvd_deposition_point(gas, [ss_ok], feed, t_k, 0.2, feed_mode="elements")
+        self.assertTrue(r_ok.is_single_phase_deposition)
+        self.assertFalse(any("miscibility" in str(m.message).lower() for m in w_ok))
+
+        # Unstable ternary regular solution (omega_GaIn = 0.22 eV > 2 k_B T ~ 0.146 eV)
+        ss_gap = mg.SolidSolutionPhaseSpec(
+            "ss",
+            mg.SublatticePartitionSpec(
+                "s", 1.0, ("Ga", "In", "Al"),
+                {"Ga": "Ga", "In": "In", "Al": "Al"},
+                {"Ga": g_vals["GaAs(s)"], "In": g_vals["InAs(s)"], "Al": g_vals["AlAs(s)"]},
+                {("Ga", "In"): 0.22, ("Ga", "Al"): 0.16, ("In", "Al"): 0.18},
+            ),
+            {"As": 1.0},
+        )
+        with warnings.catch_warnings(record=True) as w_gap:
+            warnings.simplefilter("always")
+            r_gap = vg.evaluate_cvd_deposition_point(gas, [ss_gap], feed, t_k, 0.2, feed_mode="elements")
+        warned = any("miscibility" in str(m.message).lower() for m in w_gap)
+        self.assertTrue((not r_gap.is_single_phase_deposition) or warned)
+        self.assertGreater(0.22 / kbt, 2.0)  # analytic: regular-solution spinodal threshold omega > 2 k_B T
+
+    def test_v20_9_nambu_bdg_triangular_escapes_saddle_to_chiral_d_plus_id(self) -> None:
+        # analytic (V20-9): nearest-neighbor singlet pairing on a triangular lattice breaks TRS into chiral d+id
+        bonds = [(1, 0), (0, 1), (-1, 1)]
+        h_map: dict[tuple[int, int], np.ndarray] = {(0, 0): np.zeros((1, 1), dtype=np.complex128)}
+        for rx, ry in bonds:
+            h_map[(rx, ry)] = h_map.get((rx, ry), np.zeros((1, 1), dtype=np.complex128)) + np.array([[-1.0 + 0.0j]])
+            h_map[(-rx, -ry)] = h_map.get((-rx, -ry), np.zeros((1, 1), dtype=np.complex128)) + np.array([[-1.0 + 0.0j]])
+        r_keys = sorted(h_map)
+        wtb = WannierTightBinding(
+            num_wann=1,
+            r_vectors=np.array([(rx, ry, 0) for rx, ry in r_keys], dtype=np.int64),
+            ndegen=np.ones(len(r_keys), dtype=np.int64),
+            h_r_meV=np.array([h_map[k] for k in r_keys], dtype=np.complex128),
+            orbital_site_indices=[0],
+            orbital_labels=["s"],
+        )
+        j_val = 4.0
+        kern = fp.with_intersite_terms(
+            fp.hubbard_kernel([0], U=0.0),
+            exchange_bonds=[(0, 0, q, j_val) for q in bonds],
+            exchange_origin="independent_exchange",
+        )
+        nk = 12
+        res = sn.run_nambu_bdg(wtb, kern, kT=0.05, nk=(nk, nk), mu=0.95, pairing_source="bare", energy_unit="eV")
+        self.assertTrue(res.converged)
+        d_r = np.fft.ifft2(res.delta_k[..., 0, 0])
+        b_amp = np.array([d_r[-a % nk, -c % nk] for a, c in bonds], dtype=np.complex128)
+        # analytic: chiral d+id has |sum_b Delta_b^2| / sum_b |Delta_b|^2 << 1 (exact 0 for 120-deg phases), whereas real d-wave has 1.0
+        realness = float(abs(np.sum(b_amp ** 2)) / max(1.0e-30, float(np.sum(np.abs(b_amp) ** 2))))
+        assert_falsifiable(
+            lambda r: within(r, 0.05),  # analytic: chiral d+id has 0 realness (exact 120-deg phase locking)
+            realness,
+            1.0,
+            what="V20-9 triangular chiral d+id realness",
+        )
+
+    def test_wp41_small_items_warnings_ruby_raman_and_flex_optical(self) -> None:
+        # 1) Small #1: exact_lehmann_dynamical_spin_correlations warns when eta * t_max < 3.0
+        sp_dim = eq.SpinModelSpec(family="heisenberg_xyz_chain", l1=2, bc_x="open", J=1.0)
+        with warnings.catch_warnings(record=True) as w_td:
+            warnings.simplefilter("always")
+            eq.exact_lehmann_dynamical_spin_correlations(sp_dim, [5.0], eta_broadening_meV=0.1, t_max_meV_inv=8.0)
+        self.assertTrue(any("t_max_meV_inv" in str(m.message) for m in w_td))
+
+        # 2) Small #3: RubyPairSpec.with_dynamic_engine_updates ignores unrelated keys (D_phonon, J_transfer, g_exc)
+        # while still refusing misspelt pair keys (J_4n)
+        spec_4nn = rp.RubyPairRegistry.get_spec("4nn")
+        upd = spec_4nn.with_dynamic_engine_updates({"D_phonon": 29.0, "J_transfer": 0.5, "g_exc": 2.0})
+        self.assertEqual(upd, spec_4nn)
+        with self.assertRaises(ValueError):
+            spec_4nn.with_dynamic_engine_updates({"J_4n": -7.0})
+
+        # 3) Open-system RateEquationEngine accepts kind="auger" and refuses unknown kind
+        eng = osys.RateEquationEngine({
+            "levels": {"A": {"E": 0.0, "A_rad": 1.0, "emits": "R"}},
+            "pump": {"A": 1.0},
+            "transfers": [],
+            "nonlinear_terms": [{"kind": "auger", "from_a": "A", "from_b": "A", "rate": 0.1}],
+        })
+        self.assertEqual(len(eng.nonlinear_terms_cfg), 1)
+        with self.assertRaises(ValueError):
+            osys.RateEquationEngine({
+                "levels": {"A": {"E": 0.0, "A_rad": 1.0, "emits": "R"}},
+                "pump": {"A": 1.0},
+                "transfers": [],
+                "nonlinear_terms": [{"kind": "unknown_nl", "from_a": "A", "from_b": "A", "rate": 0.1}],
+            })
+
+        # 4) Small #5: camps_chebyshev warns on degenerate 2x2 triangular torus and is scale-invariant on 2x1 kagome
+        sp_deg = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=1.0)
+        with warnings.catch_warnings(record=True) as w_ram:
+            warnings.simplefilter("always")
+            rr.compute_magnetic_raman(sp_deg, omegas_meV=np.linspace(0.2, 3.0, 15), polarization="xx", method="camps_chebyshev", chi_gs=8, chi_dyn=10, n_cheb=24)
+        self.assertTrue(any("degenerate" in str(m.message).lower() for m in w_ram))
+
+        scale = 1000.0
+        w_kag = np.linspace(0.2, 3.0, 15)
+        sp_k1 = eq.SpinModelSpec(family="kagome_2d", l1=2, l2=1, boundary="open", J=1.0)
+        sp_k2 = eq.SpinModelSpec(family="kagome_2d", l1=2, l2=1, boundary="open", J=scale)
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            rk1 = rr.compute_magnetic_raman(sp_k1, omegas_meV=w_kag, polarization="xx", method="camps_chebyshev", eta_broadening_meV=0.25, chi_gs=10, chi_dyn=12, n_cheb=30)
+            rk2 = rr.compute_magnetic_raman(sp_k2, omegas_meV=scale * w_kag, polarization="xx", method="camps_chebyshev", eta_broadening_meV=scale * 0.25, chi_gs=10, chi_dyn=12, n_cheb=30)
+        i_k1 = np.asarray(rk1.intensity_per_site, dtype=np.float64)
+        i_k2 = np.asarray(rk2.intensity_per_site, dtype=np.float64) / scale
+        rel_k = float(worst(np.abs(i_k1 - i_k2)) / max(1.0e-12, float(worst(np.abs(i_k1)))))
+        assert_falsifiable(
+            lambda r: within(r, 1.0e-6),  # analytic: normalized camps_chebyshev is exactly scale-invariant
+            rel_k,
+            0.5,
+            what="2x1 kagome 1000x camps_chebyshev Raman scale invariance",
+        )
+
+        # 5) Small #6: FLEX optical conductivity warns when dw > eta and matches fine-grid reference
+        wtb = fp.layered_stack_wannier(n_layers=1, t=100.0, t_perp=0.0)
+        kern = fp.hubbard_kernel([0], U=150.0)
+        flex = flx.run_flex(wtb, kern, kT=12.0, density=0.85, nk=6, n_freq=16, tol=1.0e-6, max_iter=80)
+        lat = np.diag([3.85, 3.85, 12.5])
+        with warnings.catch_warnings(record=True) as w_coarse:
+            warnings.simplefilter("always")
+            r_coarse = ac.flex_real_frequency_arpes(
+                flex,
+                omegas_meV=np.arange(-400.0, 401.0, 20.0),
+                eta_broadening_meV=4.0,
+                compute_optical_conductivity=True,
+                optical_omegas_meV=[0.0, 5.0, 15.0],
+                wtb=wtb,
+                lattice_vectors_A=lat,
+            )
+        self.assertTrue(any("grid spacing" in str(m.message).lower() for m in w_coarse))
+        r_fine = ac.flex_real_frequency_arpes(
+            flex,
+            omegas_meV=np.arange(-400.0, 401.0, 1.5),
+            eta_broadening_meV=4.0,
+            compute_optical_conductivity=True,
+            optical_omegas_meV=[0.0, 5.0, 15.0],
+            wtb=wtb,
+            lattice_vectors_A=lat,
+        )
+        sig_c = np.asarray(r_coarse.optical_conductivity, dtype=np.float64)
+        sig_f = np.asarray(r_fine.optical_conductivity, dtype=np.float64)
+        rel_opt = float(worst(np.abs(sig_c - sig_f) / np.maximum(1.0e-12, np.abs(sig_f))))
+        assert_falsifiable(
+            lambda r: within(r, 0.05),  # definition: internal fine-grid optical conductivity agrees within 5%
+            rel_opt,
+            0.5,
+            what="FLEX optical conductivity coarse-grid accuracy",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

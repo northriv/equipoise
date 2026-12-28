@@ -1826,20 +1826,36 @@ def compute_magnetic_raman(
             if gsm not in gs_map:
                 raise ValueError(f"Unsupported gs_mode {gs_mode!r}.")
             can_cpp = bool(use_cpp and _cpp is not None and hasattr(_cpp, "run_camps_pauli_operator_chebyshev_cpp"))
+            h_norm = max(1.0e-30, float(np.sum(np.abs(h_tab_meV.weights))))
+            r_norm = max(1.0e-30, float(np.sum(np.abs(r_tab_meV.weights))))
+            h_tab_unit = PauliSumTable(
+                p,
+                h_tab_meV.x_bits.copy(),
+                h_tab_meV.z_bits.copy(),
+                h_tab_meV.signs.copy(),
+                (h_tab_meV.weights / h_norm).astype(np.float64),
+            )
+            r_tab_unit = PauliSumTable(
+                p,
+                r_tab_meV.x_bits.copy(),
+                r_tab_meV.z_bits.copy(),
+                r_tab_meV.signs.copy(),
+                (r_tab_meV.weights / r_norm).astype(np.float64),
+            )
             if can_cpp:
                 rc_c = _cpp.run_camps_pauli_operator_chebyshev_cpp(
-                    np.ascontiguousarray(h_tab_meV.x_bits, dtype=np.uint8),
-                    np.ascontiguousarray(h_tab_meV.z_bits, dtype=np.uint8),
-                    np.ascontiguousarray(h_tab_meV.signs, dtype=np.uint8),
-                    np.ascontiguousarray(h_tab_meV.weights, dtype=np.float64),
+                    np.ascontiguousarray(h_tab_unit.x_bits, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_unit.z_bits, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_unit.signs, dtype=np.uint8),
+                    np.ascontiguousarray(h_tab_unit.weights, dtype=np.float64),
                     np.ascontiguousarray(plaq_tab_raw.x_bits, dtype=np.uint8),
                     np.ascontiguousarray(plaq_tab_raw.z_bits, dtype=np.uint8),
                     np.ascontiguousarray(plaq_tab_raw.signs, dtype=np.uint8),
                     np.ascontiguousarray(plaq_tab_raw.weights, dtype=np.float64),
-                    np.ascontiguousarray(r_tab_meV.x_bits, dtype=np.uint8),
-                    np.ascontiguousarray(r_tab_meV.z_bits, dtype=np.uint8),
-                    np.ascontiguousarray(r_tab_meV.signs, dtype=np.uint8),
-                    np.ascontiguousarray(r_tab_meV.weights, dtype=np.float64),
+                    np.ascontiguousarray(r_tab_unit.x_bits, dtype=np.uint8),
+                    np.ascontiguousarray(r_tab_unit.z_bits, dtype=np.uint8),
+                    np.ascontiguousarray(r_tab_unit.signs, dtype=np.uint8),
+                    np.ascontiguousarray(r_tab_unit.weights, dtype=np.float64),
                     int(chi_gs),
                     int(chi_dyn),
                     int(n_cheb),
@@ -1851,36 +1867,80 @@ def compute_magnetic_raman(
                     int(seed) & 0xFFFFFFFFFFFFFFFF,
                 )
                 backend_str = "cpp20_kamestm"
-                e0 = float(rc_c["e0"])
-                a_sc = float(rc_c["a_scale"])
-                b_sh = float(rc_c["b_shift"])
-                el_w = float(rc_c["elastic_mean"]) ** 2
-                sr_inel = float(rc_c["inelastic_static_weight"])
+                e0 = float(rc_c["e0"]) * h_norm
+                a_sc = float(rc_c["a_scale"]) * h_norm
+                b_sh = float(rc_c["b_shift"]) * h_norm
+                el_w = (float(rc_c["elastic_mean"]) * r_norm) ** 2
+                sr_inel = float(rc_c["inelastic_static_weight"]) * (r_norm * r_norm)
                 max_dbl = float(rc_c["max_doubling_audit_error"])
                 ng = int(rc_c["gs_num_clifford_gates"])
                 gs_evar = (
-                    float(rc_c["gs_energy_variance"])
+                    float(rc_c["gs_energy_variance"]) * (h_norm * h_norm)
                     if "gs_energy_variance" in rc_c and rc_c["gs_energy_variance"] is not None
                     else None
                 )
-                moms = np.asarray(rc_c["moments"], dtype=np.float64)
+                moms = np.asarray(rc_c["moments"], dtype=np.float64) * (r_norm * r_norm)
             else:
                 backend_str = "python"
                 rp_c = _camps_operator_chebyshev_py(
-                    h_tab_meV, plaq_tab_raw, r_tab_meV, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed,
+                    h_tab_unit, plaq_tab_raw, r_tab_unit, chi_gs, chi_dyn, n_cheb, gs_sweeps, gs_polish_sweeps, gsm, seed,
                     gs_trials=gs_trials,
                 )
-                e0 = float(rp_c["e0"])
-                a_sc = float(rp_c["a_scale"])
-                b_sh = float(rp_c["b_shift"])
-                el_w = float(rp_c["elastic_mean"]) ** 2
-                sr_inel = float(rp_c["inelastic_static_weight"])
+                e0 = float(rp_c["e0"]) * h_norm
+                a_sc = float(rp_c["a_scale"]) * h_norm
+                b_sh = float(rp_c["b_shift"]) * h_norm
+                el_w = (float(rp_c["elastic_mean"]) * r_norm) ** 2
+                sr_inel = float(rp_c["inelastic_static_weight"]) * (r_norm * r_norm)
                 max_dbl = float(rp_c["max_doubling_audit_error"])
                 ng = int(rp_c["gs_num_clifford_gates"])
-                gs_evar = rp_c.get("gs_energy_variance")
-                moms = np.asarray(rp_c["moments"], dtype=np.float64)
+                gs_evar = (
+                    float(rp_c["gs_energy_variance"]) * (h_norm * h_norm)
+                    if rp_c.get("gs_energy_variance") is not None
+                    else None
+                )
+                moms = np.asarray(rp_c["moments"], dtype=np.float64) * (r_norm * r_norm)
 
+            gs_deg_cheb: int | None = None
             eta_cheb_res = math.pi * a_sc / float(max(4, int(n_cheb)))
+            if p <= 14:
+                # Lightweight ground-manifold degeneracy check so single-state CAMPS warns on degenerate ground states
+                zero_op = PauliSumTable.from_terms(p, [])
+                if can_cpp and hasattr(_cpp, "run_pauli_operator_lanczos_spectrum_cpp"):
+                    rc_deg = _cpp.run_pauli_operator_lanczos_spectrum_cpp(
+                        np.ascontiguousarray(h_tab_unit.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_unit.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_unit.signs, dtype=np.uint8),
+                        np.ascontiguousarray(h_tab_unit.weights, dtype=np.float64),
+                        np.ascontiguousarray(zero_op.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.signs, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.weights, dtype=np.float64),
+                        np.ascontiguousarray(zero_op.x_bits, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.z_bits, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.signs, dtype=np.uint8),
+                        np.ascontiguousarray(zero_op.weights, dtype=np.float64),
+                        min(64, 1 << p),
+                        int(seed) & 0xFFFFFFFFFFFFFFFF,
+                    )
+                    gs_deg_cheb = int(rc_deg["gs_degeneracy"])
+                else:
+                    _, gs_deg_cheb, _, _, _, _ = _lanczos_operator_spectrum_py(
+                        h_tab_unit, zero_op, min(64, 1 << p), seed
+                    )
+            else:
+                i0_arr, _ = _reconstruct_scalar_chebyshev(moms, np.array([0.0], dtype=np.float64), a_sc, b_sh, eta_broadening_meV=None)
+                if sr_inel > 1.0e-12 and float(i0_arr[0]) * eta_cheb_res > 0.15 * sr_inel:
+                    gs_deg_cheb = 2
+            if gs_deg_cheb is not None and gs_deg_cheb > 1:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"Ground state is degenerate (degeneracy >= {gs_deg_cheb}); camps_chebyshev evaluates Raman "
+                    "from a single ground-manifold state and may include intra-manifold omega=0 weight "
+                    "(use exact_lanczos_ed or exact_lehmann for manifold-averaged Raman).",
+                    UserWarning,
+                    stacklevel=2,
+                )
             if eta_broadening_meV is not None and eta < 0.5 * eta_cheb_res:
                 import warnings as _warnings
 
@@ -1929,6 +1989,7 @@ def compute_magnetic_raman(
                     "positivity_min_value": float(np.min(i_spec)),
                     "gs_num_clifford_gates": ng,
                     "gs_energy_variance_meV2": gs_evar,
+                    "gs_degeneracy": gs_deg_cheb,
                 },
                 elapsed_s=time.perf_counter() - t0,
                 chebyshev_moments=moms.copy(),

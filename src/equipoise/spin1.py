@@ -2323,6 +2323,12 @@ class Spin1HaldaneChain:
             obs.get("sector_dimension") == 1 and "intra_sector_gap" in obs
         ):
             if not unchecked:
+                if is_mps and obs.get("intra_sector_gap") is None and self.trinomial_sector_dim(n_act, abs(sz0)) <= max_check_dim:
+                    # The MPS run gives one state per sector; the second level of its own sector can be the lowest
+                    # excitation (S^z = 0 member of the edge triplet for D < 0).
+                    sol_in = self._solve_bipartite_sector_lanczos(sz0, compute_intra_gap=True, seed=seed + 311)
+                    if sol_in["first_excited_intra"] is not None:
+                        obs["intra_sector_gap"] = max(0.0, float(sol_in["first_excited_intra"]) - float(sol_in["energy"]))
                 all_ex: List[float] = [
                     float(levels[m] - e_ref_target) for m in levels if m != sz0
                 ]
@@ -2332,9 +2338,17 @@ class Spin1HaldaneChain:
                 pos_ex = [g for g in all_ex if g > deg_tol]
                 if pos_ex:
                     obs["gap"] = float(min(pos_ex))
-                    obs["haldane_gap"] = obs["gap"]
                 elif all_ex:
                     obs["gap"] = float(max(0.0, min(all_ex)))
+                # `haldane_gap` of an open chain without a field stays the bulk gap E0(2) - min(E0(0), E0(1));
+                # only in the large-D phase (no edge spins) is it the lowest excitation itself.
+                phase_now = obs.get("phase_diagnosis") or self._classify_spin1_regime(obs)
+                if all_ex and (
+                    abs(self.hz) > 1e-14
+                    or not self.has_open_ends
+                    or sz0 != 0
+                    or phase_now == "trivial_large_d_or_polarized"
+                ):
                     obs["haldane_gap"] = obs["gap"]
             elif abs(self.hz) > 1e-14:
                 obs["gap"] = None

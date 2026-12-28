@@ -468,7 +468,9 @@ class RateEquationEngine:
             "notes",
         }
         for nt in self.nonlinear_terms_cfg:
-            unk_nt = sorted(set(nt.keys()) - _KNOWN_NONLINEAR_KEYS)
+            if str(nt.get("kind", "auger")).strip().lower() != "auger":
+                raise ValueError(f"RateEquationEngine nonlinear_terms supports kind='auger' only, got {nt['kind']!r}.")
+            unk_nt = sorted(set(nt.keys()) - _KNOWN_NONLINEAR_KEYS - {"kind"})
             if unk_nt:
                 raise ValueError(
                     f"Unknown key(s) in RateEquationEngine nonlinear_terms entry: {unk_nt}. "

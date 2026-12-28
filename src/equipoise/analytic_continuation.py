@@ -1952,6 +1952,14 @@ def flex_real_frequency_arpes(
     n_w = int(w_real.size)
 
     flex_warnings: List[str] = []
+    max_dw = float(np.max(np.abs(np.diff(w_real)))) if n_w >= 2 else 0.0
+    if n_w >= 2 and max_dw > eta:
+        msg_dw = (
+            f"omegas_meV grid spacing (max dw = {max_dw:.3g} meV) exceeds broadening linewidth "
+            f"(eta_broadening_meV = {eta:.3g} meV); spectral peaks are undersampled on omegas_meV."
+        )
+        flex_warnings.append(msg_dw)
+        _warnings.warn(msg_dw, UserWarning, stacklevel=2)
     input_converged = bool(getattr(flex_result, "converged", True))
     if not input_converged:
         msg_conv = (
@@ -2192,13 +2200,74 @@ def flex_real_frequency_arpes(
             u = np.clip(x / kt, -500.0, 500.0)
             return 1.0 / (1.0 + np.exp(u))
 
-        f_nu = _fermi_nu(w_real)
+        # When the caller's omegas_meV grid is coarser than 0.5 * eta, continue onto an internal
+        # resolved frequency grid for the Kubo optical-conductivity bubble so narrow peaks are not
+        # distorted by coarse linear/spline interpolation.
+        w_opt_base = w_real
+        dw_opt_base = dw
+        spec_mats_opt = (-1.0 / (2.0 * math.pi * 1j)) * (g_ret_out - np.conj(np.swapaxes(g_ret_out, -1, -2)))
+        meth_low_opt = str(method).strip().lower()
+        if (
+            n_w >= 2
+            and max_dw > 0.5 * eta
+            and float(w_real[-1]) > float(w_real[0])
+            and (meth_low_opt in ("pade", "thiele", "thiele_pade") or len(orbit_members) <= 32)
+        ):
+            step_target = max(1.0e-3, 0.4 * eta)
+            n_w_fine = min(2001, max(n_w, int(math.ceil((float(w_real[-1]) - float(w_real[0])) / step_target)) + 1))
+            if n_w_fine > n_w:
+                w_fine = np.linspace(float(w_real[0]), float(w_real[-1]), n_w_fine, dtype=np.float64)
+                orbit_ret_fine: List[np.ndarray] = []
+                for members in orbit_members:
+                    s_mean = members[0] if len(members) == 1 else np.mean(np.stack(members, axis=0), axis=0)
+                    if tgt == "self_energy":
+                        orbit_ret_fine.append(
+                            _continue_scalar_self_energy(wn_pos, s_mean, w_fine, method=method, eta_meV=eta)
+                        )
+                    else:
+                        rc_f = continue_matsubara(
+                            wn_pos, s_mean, w_fine, method=method, statistics="fermionic", eta_meV=eta, norm_m0=1.0, project_noisy=False
+                        )
+                        orbit_ret_fine.append(rc_f.retarded_function)
+                z_vec_fine = (w_fine + 1j * eta + float(flex_result.mu))[:, None, None] * eye_m[None, :, :]
+                g_ret_fine = np.zeros((n_k, n_w_fine, m, m), dtype=np.complex128)
+                for ik, rec in enumerate(k_records):
+                    hk_eff = rec["hk_eff"]
+                    u_band = rec["u_band"]
+                    if tgt == "self_energy":
+                        sig_b_f = np.zeros((n_w_fine, m, m), dtype=np.complex128)
+                        for b_i, oid in enumerate(rec["diag_oids"]):
+                            sig_b_f[:, b_i, b_i] = orbit_ret_fine[oid]
+                        for b_i, b_j, o_xp, o_xm, o_yp, o_ym in rec["off_oids"]:
+                            half_sym = 0.5 * (orbit_ret_fine[o_xp] - orbit_ret_fine[o_xm])
+                            half_anti = -0.5j * (orbit_ret_fine[o_ym] - orbit_ret_fine[o_yp])
+                            sig_b_f[:, b_i, b_j] = half_sym + half_anti
+                            sig_b_f[:, b_j, b_i] = half_sym - half_anti
+                        ah_f = (-1.0 / (2.0j)) * (sig_b_f - np.conj(np.swapaxes(sig_b_f, -1, -2)))
+                        ev_ah_f, ec_ah_f = np.linalg.eigh(0.5 * (ah_f + np.conj(np.swapaxes(ah_f, -1, -2))))
+                        if float(np.min(ev_ah_f)) < 0.0:
+                            ah_psd_f = np.einsum("wab,wb,wcb->wac", ec_ah_f, np.maximum(0.0, ev_ah_f), np.conj(ec_ah_f))
+                            hm_f = 0.5 * (sig_b_f + np.conj(np.swapaxes(sig_b_f, -1, -2)))
+                            sig_b_f = hm_f - 1j * ah_psd_f
+                        sig_orb_f = np.einsum("am,wmp,bp->wab", u_band, sig_b_f, np.conj(u_band))
+                        g_ret_fine[ik] = np.linalg.inv(z_vec_fine - hk_eff[None, :, :] - sig_orb_f)
+                    else:
+                        g_b_f = np.zeros((n_w_fine, m, m), dtype=np.complex128)
+                        for b_i, oid in enumerate(rec["diag_oids"]):
+                            g_b_f[:, b_i, b_i] = orbit_ret_fine[oid]
+                        g_ret_fine[ik] = np.einsum("am,wmp,bp->wab", u_band, g_b_f, np.conj(u_band))
+                w_opt_base = w_fine
+                dw_opt_base = _trapezoid_weights(w_fine)
+                spec_mats_opt = (-1.0 / (2.0 * math.pi * 1j)) * (g_ret_fine - np.conj(np.swapaxes(g_ret_fine, -1, -2)))
+
+        n_w_opt = int(w_opt_base.size)
+        f_nu = _fermi_nu(w_opt_base)
         df_dnu = (f_nu * (1.0 - f_nu)) / kt  # `-df / d_nu`
 
         # Internal fine grid for DC `-df/d_nu` quadrature when output step > 0.5 * kT
         # (`-df/d_nu` has FWHM ~ 3.53 kT and decays exponentially beyond +-12 kT).
-        i0_w = int(np.argmin(np.abs(w_real)))
-        dw_local = float(dw[i0_w]) if n_w > 1 else 0.0
+        i0_w = int(np.argmin(np.abs(w_opt_base)))
+        dw_local = float(dw_opt_base[i0_w]) if n_w_opt > 1 else 0.0
         if n_w >= 2 and (float(w_real[0]) > -2.0 * kt or float(w_real[-1]) < 2.0 * kt):
             msg_win_dc = (
                 f"omegas_meV [{float(w_real[0]):.3g}, {float(w_real[-1]):.3g}] meV does not bracket "
@@ -2207,40 +2276,40 @@ def flex_real_frequency_arpes(
             )
             flex_warnings.append(msg_win_dc)
             _warnings.warn(msg_win_dc, UserWarning, stacklevel=2)
-        use_fine_dc = bool(n_w >= 2 and dw_local > 0.5 * kt and w_real[0] < 0.0 < w_real[-1])
+        use_fine_dc = bool(n_w_opt >= 2 and dw_local > 0.5 * kt and w_opt_base[0] < 0.0 < w_opt_base[-1])
         if use_fine_dc:
-            w_dc_lo = max(float(w_real[0]), -12.0 * kt)
-            w_dc_hi = min(float(w_real[-1]), +12.0 * kt)
+            w_dc_lo = max(float(w_opt_base[0]), -12.0 * kt)
+            w_dc_hi = min(float(w_opt_base[-1]), +12.0 * kt)
             n_dc = max(81, int(math.ceil((w_dc_hi - w_dc_lo) / (0.2 * kt))) + 1)
             w_dc = np.linspace(w_dc_lo, w_dc_hi, n_dc, dtype=np.float64)
             dw_dc = _trapezoid_weights(w_dc)
             f_dc = _fermi_nu(w_dc)
             df_dc = (f_dc * (1.0 - f_dc)) / kt
         else:
-            w_dc = w_real
-            dw_dc = dw
+            w_dc = w_opt_base
+            dw_dc = dw_opt_base
             df_dc = df_dnu
 
         def _integrate_dc_trace(tr_arr: np.ndarray) -> float:
             if not use_fine_dc:
-                return prefactor * float(np.sum(dw * df_dnu * tr_arr))
-            if n_w >= 4:
+                return prefactor * float(np.sum(dw_opt_base * df_dnu * tr_arr))
+            if n_w_opt >= 4:
                 try:
                     from scipy.interpolate import CubicSpline
 
-                    tr_fine = np.maximum(0.0, CubicSpline(w_real, tr_arr)(w_dc))
+                    tr_fine = np.maximum(0.0, CubicSpline(w_opt_base, tr_arr)(w_dc))
                 except Exception:
-                    tr_fine = np.maximum(0.0, np.interp(w_dc, w_real, tr_arr))
+                    tr_fine = np.maximum(0.0, np.interp(w_dc, w_opt_base, tr_arr))
             else:
-                tr_fine = np.maximum(0.0, np.interp(w_dc, w_real, tr_arr))
+                tr_fine = np.maximum(0.0, np.interp(w_dc, w_opt_base, tr_arr))
             return prefactor * float(np.sum(dw_dc * df_dc * tr_fine))
 
-        spec_mats = (-1.0 / (2.0 * math.pi * 1j)) * (g_ret_out - np.conj(np.swapaxes(g_ret_out, -1, -2)))  # (N_k, N_w, M, M)
+        spec_mats = spec_mats_opt  # (N_k, N_w_opt, M, M)
         opt_sig = np.zeros((d_opt, opt_w.size), dtype=np.float64)
 
         for ax in range(d_opt):
             va = v_mats[ax]  # (N_k, M, M)
-            # Precompute `B(k, w) = v_a(k) @ A(k, w)` (`(N_k, N_w, M, M)`)!
+            # Precompute `B(k, w) = v_a(k) @ A(k, w)` (`(N_k, N_w_opt, M, M)`)!
             va_spec = np.einsum("kab,kwbc->kwac", va, spec_mats)
             for io, om_v in enumerate(opt_w):
                 om_f = float(om_v)
@@ -2248,20 +2317,20 @@ def flex_real_frequency_arpes(
                     tr_0 = np.real(np.einsum("kwab,kwba->w", va_spec, va_spec)) / float(n_k)
                     opt_sig[ax, io] = _integrate_dc_trace(tr_0)
                 else:
-                    # Linear interpolation of `va_spec(k, w + om_f)` along `w_real`
-                    w_shift = w_real + om_f
-                    in_win = (w_shift >= w_real[0]) & (w_shift <= w_real[-1])
+                    # Linear interpolation of `va_spec(k, w + om_f)` along `w_opt_base`
+                    w_shift = w_opt_base + om_f
+                    in_win = (w_shift >= w_opt_base[0]) & (w_shift <= w_opt_base[-1])
                     if not np.any(in_win):
                         opt_sig[ax, io] = 0.0
                         continue
-                    idx_hi = np.clip(np.searchsorted(w_real, w_shift[in_win], side="right"), 1, n_w - 1)
+                    idx_hi = np.clip(np.searchsorted(w_opt_base, w_shift[in_win], side="right"), 1, n_w_opt - 1)
                     idx_lo = idx_hi - 1
-                    alpha_i = (w_shift[in_win] - w_real[idx_lo]) / np.maximum(1.0e-15, w_real[idx_hi] - w_real[idx_lo])
+                    alpha_i = (w_shift[in_win] - w_opt_base[idx_lo]) / np.maximum(1.0e-15, w_opt_base[idx_hi] - w_opt_base[idx_lo])
                     vs_shift = (1.0 - alpha_i)[None, :, None, None] * va_spec[:, idx_lo] + alpha_i[None, :, None, None] * va_spec[:, idx_hi]
                     vs_base = va_spec[:, in_win]
                     tr_w = np.real(np.einsum("kwab,kwba->w", vs_base, vs_shift)) / float(n_k)
                     if use_fine_dc and int(np.sum(in_win)) >= 2:
-                        w_in = w_real[in_win]
+                        w_in = w_opt_base[in_win]
                         w_opt_lo = max(float(w_in[0]), -om_f - 12.0 * kt)
                         w_opt_hi = min(float(w_in[-1]), +12.0 * kt)
                         if w_opt_hi > w_opt_lo + 1.0e-12:
@@ -2283,7 +2352,7 @@ def flex_real_frequency_arpes(
                             opt_sig[ax, io] = 0.0
                     else:
                         f_diff = (f_nu[in_win] - _fermi_nu(w_shift[in_win])) / om_f
-                        opt_sig[ax, io] = prefactor * float(np.sum(dw[in_win] * f_diff * tr_w))
+                        opt_sig[ax, io] = prefactor * float(np.sum(dw_opt_base[in_win] * f_diff * tr_w))
             raw_opt_min = min(raw_opt_min, float(np.min(opt_sig[ax])) / max(1.0e-300, float(np.max(np.abs(opt_sig[ax])))))
             opt_sig[ax] = np.maximum(0.0, opt_sig[ax])
 

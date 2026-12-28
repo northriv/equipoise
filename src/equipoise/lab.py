@@ -693,6 +693,14 @@ class SpinModelSpec:
         self.delta_eps_inner = float(self.delta_eps_inner)
         if self.layer_potentials is not None:
             self.layer_potentials = tuple(float(x) for x in self.layer_potentials)
+        given = self._effective_explicit_keys()
+        for name, alias in (("J", "J_dimer"), ("Jz", "Jz_dimer"), ("J_prime", "J_inter"), ("Jz_prime", "Jz_inter")):
+            v_name, v_alias = getattr(self, name), getattr(self, alias)
+            if (
+                name in given and v_name is not None and v_alias is not None
+                and abs(float(v_name) - float(v_alias)) > 1.0e-12
+            ):
+                raise ValueError(f"{name}={v_name!r} and {alias}={v_alias!r} are two names of one coupling and differ.")
         if self.J_dimer is not None:
             self.J = float(self.J_dimer)
         if self.Jz_dimer is not None:
@@ -730,6 +738,23 @@ class SpinModelSpec:
                 and not bool((self.metadata or {}).get("allow_zero_J", False))
             ):
                 self.J = 0.4
+        elif (
+            self.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d")
+            and "J" not in given
+            and "J_dimer" not in given
+            and abs(float(self.J)) < 1.0e-15
+            and (self.Jx is None or self.Jy is None)
+        ):
+            self.J = 1.0
+        elif (
+            self.family == "spin1_haldane_chain"
+            and "J" not in given
+            and abs(float(self.J)) < 1.0e-15
+            and self.Jx is None
+            and self.Jy is None
+            and self.Jz is None
+        ):
+            self.J = 1.0
         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
         if self.is_bosonic and (
@@ -2546,6 +2571,8 @@ class SpinModelSpec:
         for k, v in data.items():
             key = alias_key_map.get(k, k)
             if key in allowed and v is not None:
+                if key in ("J", "Jz", "J_prime", "Jz_prime") and key in kw and abs(float(kw[key]) - float(v)) > 1.0e-12:
+                    raise ValueError(f"{key!r} and its second name are given with different values ({kw[key]!r}, {v!r}).")
                 kw[key] = v
             elif key not in allowed and v is not None and k not in ("hx", "hz", "boundary", "P", "local_hilbert_dim", "B_cubic_resolved"):
                 unknown.append(str(k))
@@ -2766,6 +2793,12 @@ class SpinModelSpec:
             if p == "two_sz":
                 d["sz_target"] = 0
                 exp_set.discard("sz_target")
+                saved_v = meta.get("_saved_values")
+                if isinstance(saved_v, Mapping):
+                    # This is not an edit of `sz_target` by the user: `from_dict` must not let it win over `two_sz`.
+                    meta["_saved_values"] = {
+                        k: v for k, v in saved_v.items() if k not in ("sz_target", "two_sz")
+                    }
             exp_set.add(p)
         elif p in ("Bx", "By", "Bz", "hx", "hz"):
             p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
@@ -2860,12 +2893,20 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
+        if "J_dimer" in changed and "J" not in changed:
+            explicit.discard("J")
         if "Jz" in changed and "Jz_dimer" not in changed:
             kwargs["Jz_dimer"] = None
+        if "Jz_dimer" in changed and "Jz" not in changed:
+            explicit.discard("Jz")
         if "J_prime" in changed and "J_inter" not in changed:
             kwargs["J_inter"] = None
+        if "J_inter" in changed and "J_prime" not in changed:
+            explicit.discard("J_prime")
         if "Jz_prime" in changed and "Jz_inter" not in changed:
             kwargs["Jz_inter"] = None
+        if "Jz_inter" in changed and "Jz_prime" not in changed:
+            explicit.discard("Jz_prime")
         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
             kwargs["n_bosons"] = None
     else:
@@ -2884,6 +2925,9 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             exp_updated = set(meta_wrapped["explicit_keys"]) | changed
             if "sz_target" in changed and "two_sz" not in changed:
                 exp_updated.discard("two_sz")
+            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
+                if _al in changed and _nm not in changed:
+                    exp_updated.discard(_nm)
             meta_wrapped["explicit_keys"] = sorted(exp_updated)
         for ck in changed:
             if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):

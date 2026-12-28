@@ -32,15 +32,16 @@ from equipoise.verification import assert_falsifiable, within
 class TestWP39AuditRegressions(unittest.TestCase):
     def test_spin_model_spec_four_way_invariance_across_families(self) -> None:
         # definition (V18-1, V18-3, V18-10): constructor, to_dict/from_dict, with_param, and scan_parameter agree
+        # including omitted-U Bose chain, omitted-l1 t-J/kagome, saved-dict U/J edits, and Shastry-Sutherland J_dimer sizes.
         cases = [
             (
-                eq.SpinModelSpec(family="bose_hubbard_1d", n_sites=4, bc_x="open", t=1.0, mu=0.5, n_max=2),
-                "mu",
-                0.8,
+                eq.SpinModelSpec(family="bose_hubbard_1d", n_sites=4, bc_x="open", t=1.0, n_elec=4),
+                "t",
+                1.0,
                 "ed",
             ),
             (
-                eq.SpinModelSpec(family="tj_lattice", l1=2, l2=2, bc_x="open", bc_y="open", t=1.0, n_elec=2),
+                eq.SpinModelSpec(family="tj_lattice", l2=1, bc_x="open", n_holes=1, J=0.55),
                 "J",
                 0.55,
                 "ed",
@@ -62,16 +63,42 @@ class TestWP39AuditRegressions(unittest.TestCase):
             e_scan = float(
                 eq.scan_parameter(base, key, [val], solvers=(solver,))["points"][0]["runs"][solver]["observables"]["energy"]
             )
-            e_base = float(eq.run_experiment(base, solver=solver)["observables"]["energy"])
-            self.assertTrue(within(abs(e_direct - e_wp), 1.0e-10))
-            self.assertTrue(within(abs(e_rt - e_wp), 1.0e-10))
-            self.assertTrue(within(abs(e_scan - e_wp), 1.0e-10))
-            assert_falsifiable(
-                lambda e: within(abs(e - e_wp), 1.0e-10),
-                e_direct,
-                e_base,
-                what=f"4-way SpinModelSpec invariance ({base.family}, {key}={val})",
-            )
+            self.assertTrue(within(abs(e_direct - e_wp), 1.0e-10))  # definition: identical spec routes
+            self.assertTrue(within(abs(e_rt - e_wp), 1.0e-10))  # definition: round-trip invariance
+            self.assertTrue(within(abs(e_scan - e_wp), 1.0e-10))  # definition: scan_parameter invariance
+            if abs(val - float(getattr(base, key))) > 1.0e-9:
+                e_base = float(eq.run_experiment(base, solver=solver)["observables"]["energy"])
+                assert_falsifiable(
+                    lambda e: within(abs(e - e_wp), 1.0e-10),
+                    e_direct,
+                    e_base,
+                    what=f"4-way SpinModelSpec invariance ({base.family}, {key}={val})",
+                )
+
+        # definition (V18-1): omitted-size defaults stay invariant across to_dict/from_dict and with_param
+        for fam, pname in (("tj_lattice", "J"), ("kagome_2d", "J"), ("shastry_sutherland_2d", "J")):
+            s0 = eq.SpinModelSpec(family=fam)
+            p_vals = (s0.P, eq.SpinModelSpec.from_dict(s0.to_dict()).P, s0.with_param(pname, s0.J).P)
+            self.assertEqual(len(set(p_vals)), 1)
+
+        # definition (V18-3): editing U on saved Bose chain and J=0 on saved t-J chain matches direct constructor
+        sb0 = eq.SpinModelSpec(family="bose_hubbard_1d", n_sites=4, n_elec=4)
+        e_b_dict = float(eq.run_experiment(eq.SpinModelSpec.from_dict({**sb0.to_dict(), "U": 6.5}), solver="ed")["observables"]["energy"])
+        e_b_ctor = float(eq.run_experiment(eq.SpinModelSpec(family="bose_hubbard_1d", n_sites=4, n_elec=4, U=6.5), solver="ed")["observables"]["energy"])
+        e_b_def = float(eq.run_experiment(sb0, solver="ed")["observables"]["energy"])
+        assert_falsifiable(lambda e: within(abs(e - e_b_ctor), 1.0e-10), e_b_dict, e_b_def, what="V18-3 Bose U dict edit")
+
+        stj0 = eq.SpinModelSpec(family="tj_1d", n_sites=4, n_elec=2, bc_x="open")
+        e_tj_dict = float(eq.run_experiment(eq.SpinModelSpec.from_dict({**stj0.to_dict(), "J": 0.0}), solver="ed")["observables"]["energy"])
+        e_tj_ctor = float(eq.run_experiment(eq.SpinModelSpec(family="tj_1d", n_sites=4, n_elec=2, bc_x="open", J=0.0), solver="ed")["observables"]["energy"])
+        e_tj_def = float(eq.run_experiment(stj0, solver="ed")["observables"]["energy"])
+        assert_falsifiable(lambda e: within(abs(e - e_tj_ctor), 1.0e-10), e_tj_dict, e_tj_def, what="V18-3 t-J J=0 dict edit")
+
+        # definition (V18-10): Shastry-Sutherland 1x3 with J_dimer/J_inter keeps P = 4 * l1 * l2 = 12
+        ss_a = eq.SpinModelSpec(family="shastry_sutherland_2d", l1=1, l2=3, J=1.0, J_prime=0.4)
+        ss_b = eq.SpinModelSpec(family="shastry_sutherland_2d", l1=1, l2=3, J_dimer=1.0, J_inter=0.4)
+        self.assertEqual(ss_a.P, 12)  # definition: 4 * 1 * 3 = 12 spins
+        self.assertEqual(ss_b.P, 12)  # definition: alias names must preserve l1, l2
 
     def test_matsubara_rpa_refuses_orbital_mismatch_cpp_and_python(self) -> None:
         # definition (V18-53): matsubara_rpa must refuse mismatched orbital counts in both C++ and Python paths
@@ -134,14 +161,15 @@ class TestWP39AuditRegressions(unittest.TestCase):
             ftlm_krylov_dim=6,
             compute_susceptibility=False,
             energy_tol_meV=0.03,
-            seed=18,
+            seed=1,
         )
         u_ex = np.asarray(rep.runs["exact_full"]["u_meV"], dtype=np.float64)
         u_ft = np.asarray(rep.runs["ftlm"]["u_meV"], dtype=np.float64)
-        rel_err = float(np.max(np.abs(u_ft - u_ex)) / np.max(np.abs(u_ex)))
-        if rel_err >= 0.5:
-            self.assertFalse(rep.all_consistent)
-            self.assertLessEqual(rep.energy_tolerance_meV, float(np.max(np.abs(u_ft - u_ex))))
+        abs_err = float(np.max(np.abs(u_ft - u_ex)))
+        rel_err = float(abs_err / np.max(np.abs(u_ex)))
+        self.assertGreaterEqual(rel_err, 0.5)  # definition: seed=1 1-sample FTLM error exceeds 50%
+        self.assertFalse(rep.all_consistent)
+        self.assertLessEqual(rep.energy_tolerance_meV, abs_err)
 
     def test_fluctuation_nmr_extrapolation_independent_of_check_broadening(self) -> None:
         # definition (V18-52): default eta=None uses Richardson extrapolation regardless of check_broadening
@@ -153,18 +181,53 @@ class TestWP39AuditRegressions(unittest.TestCase):
         self.assertTrue(within(abs(r_true - r_false) / max(1.0e-12, abs(r_true)), 1.0e-12))
 
     def test_nambu_bdg_fixed_gap_stiffness_matches_self_consistent(self) -> None:
-        # definition (V18-49): fixed_gap stiffness includes per-bond phase relaxation just like self-consistent BdG
-        wtb = fp.layered_stack_wannier(n_layers=2, t=1.0, t_perp=0.4)
-        kern = fp.hubbard_kernel([0, 1], U=-2.0)
-        bdg_sc = sn.run_nambu_bdg(wtb, kern, kT=0.08, nk=10, density=1.6, pairing_source="bare", seed=7)
+        # definition (V18-49): fixed_gap stiffness on a multi-orbital inter-site bond-paired kagome lattice
+        # includes per-bond phase relaxation just like self-consistent BdG (gauge invariance).
+        from equipoise.abinitio import WannierTightBinding
+
+        kag_hops = [
+            (0, 1, (0, 0), -1.0), (0, 1, (-1, 0), -1.0),
+            (0, 2, (0, 0), -1.0), (0, 2, (0, -1), -1.0),
+            (1, 2, (0, 0), -1.0), (1, 2, (1, -1), -1.0),
+        ]
+        hop_dict: dict[tuple[int, int], np.ndarray] = {(0, 0): np.zeros((3, 3), dtype=np.complex128)}
+        for a, b, (rx, ry), t_val in kag_hops:
+            for (u, v, rr) in ((a, b, (rx, ry)), (b, a, (-rx, -ry))):
+                mat = hop_dict.setdefault(rr, np.zeros((3, 3), dtype=np.complex128))
+                mat[u, v] += t_val
+        r_keys = sorted(hop_dict)
+        wtb_kag = WannierTightBinding(
+            num_wann=3,
+            r_vectors=np.array([(rx, ry, 0) for rx, ry in r_keys], dtype=np.int64),
+            ndegen=np.ones(len(r_keys), dtype=np.int64),
+            h_r_meV=np.array([hop_dict[k] for k in r_keys], dtype=np.complex128),
+            orbital_site_indices=[0, 1, 2],
+            orbital_labels=["A", "B", "C"],
+        )
+        j_bond = 6.1
+        bonds = [(a, b, rr, j_bond) for a, b, rr, _ in kag_hops]
+        kern_kag = fp.with_intersite_terms(
+            fp.hubbard_kernel([0, 1, 2], U=0.0),
+            exchange_bonds=bonds,
+            exchange_origin="independent_exchange",
+        )
+        bdg_sc = sn.run_nambu_bdg(
+            wtb_kag, kern_kag, kT=0.05, nk=8, mu=-0.6, pairing_source="bare", energy_unit="eV"
+        )
+        self.assertTrue(bdg_sc.converged)
         bdg_fg = sn.run_nambu_bdg(
-            wtb, None, kT=0.08, nk=10, mu=bdg_sc.mu, pairing_source="fixed_gap", fixed_delta_k=bdg_sc.delta_k
+            wtb_kag, None, kT=0.05, nk=8, mu=-0.6, pairing_source="fixed_gap", fixed_delta_k=bdg_sc.delta_k, energy_unit="eV"
         )
         s_sc = sn.compute_superfluid_stiffness(bdg_sc)
         s_fg = sn.compute_superfluid_stiffness(bdg_fg)
-        j_sc = float(s_sc.phase_stiffness_tensor[0, 0])
-        j_fg = float(s_fg.phase_stiffness_tensor[0, 0])
-        self.assertTrue(within(abs(j_sc - j_fg) / max(1.0e-12, abs(j_sc)), 1.0e-10))
+        j_sc = float(np.trace(s_sc.phase_stiffness_tensor_raw_mesh)) / 2.0
+        j_fg = float(np.trace(s_fg.phase_stiffness_tensor_raw_mesh)) / 2.0
+        assert_falsifiable(
+            lambda r: within(r, 0.05),  # definition: gauge-invariant fixed_gap matches self-consistent stiffness within 5%
+            abs(j_fg / j_sc - 1.0),
+            0.35,
+            what="V18-49 kagome inter-site fixed_gap stiffness",
+        )
 
 
 if __name__ == "__main__":

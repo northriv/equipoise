@@ -1374,9 +1374,12 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
         nonneg_mask = omegas >= -1.0e-12
         pos_mask = omegas > 1.0e-12
         if np.any(pos_mask) and np.any(nonneg_mask):
-            omegas_use = np.concatenate([-omegas[pos_mask][::-1], omegas[nonneg_mask]])
+            # Only the part that is missing is mirrored: chi''_ab(-w) = -chi''_ba(w) = -conj(chi''_ab(w)).
+            step_min = float(np.min(np.diff(omegas)))
+            tail = pos_mask & (-omegas < w_min_orig - 0.5 * step_min)
+            omegas_use = np.concatenate([-omegas[tail][::-1], omegas])
             chi_use = np.concatenate(
-                [-chi_imag_w[..., pos_mask][..., ::-1], chi_imag_w[..., nonneg_mask]], axis=-1
+                [-np.conj(chi_imag_w[..., tail])[..., ::-1], chi_imag_w], axis=-1
             )
             mirrored = True
         else:
@@ -1391,6 +1394,7 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
     flat = chi_use.reshape(-1, n_w)
     out = np.zeros_like(flat)
     w_min, w_max = float(omegas_use[0]), float(omegas_use[-1])
+    slope = np.gradient(flat, omegas_use, axis=-1) if n_w >= 2 else np.zeros_like(flat)
     for i in range(n_w):
         wi = float(omegas_use[i])
         diff_w = omegas_use - wi
@@ -1398,6 +1402,7 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
         num = flat - flat[:, i : i + 1]
         quot = np.zeros_like(flat)
         quot[:, safe] = num[:, safe] / diff_w[None, safe]
+        quot[:, i] = slope[:, i]  # limit of the quotient at w' = w_i
         integral = quot @ dw
         # Principal-value boundary log term: chi''(w_i) * ln |(w_max - w_i) / (w_i - w_min)|
         d_hi = abs(w_max - wi)

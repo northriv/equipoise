@@ -463,10 +463,23 @@ class RubyPairSpec:
             ):
                 continue
             # Flag keys that look like misspelt pair parameters:
-            # 1) starts with a known pair base name + '_' (e.g. 'J_4n', 'E0_3n', 'V_res_4n')
-            # 2) close fuzzy match (len >= 4) to any valid key for this pair
-            looks_prefixed = any(k.startswith(f"{bn}_") for bn in base_names)
-            looks_close = len(k) >= 4 and bool(difflib.get_close_matches(k, all_own_valid, n=1, cutoff=0.75))
+            # 1) <known_pair_base>_<suffix> where <suffix> resembles a pair or unit suffix (e.g. 'J_4n', 'E0_3n', 'V_res_4n', 'J_cm')
+            # 2) close fuzzy match (len >= 7) to any valid key for this pair
+            pair_or_unit_suffixes = (
+                "1nn", "2nn", "3nn", "4nn", "n1", "n2", "pair_n1", "pair_n2",
+                "cm_inv", "cm", "mev", "mhz",
+            )
+            looks_prefixed = False
+            for bn in base_names:
+                if k.startswith(f"{bn}_"):
+                    sfx = k[len(bn) + 1 :].strip().lower()
+                    if sfx and (
+                        sfx in pair_or_unit_suffixes
+                        or bool(difflib.get_close_matches(sfx, pair_or_unit_suffixes, n=1, cutoff=0.6))
+                    ):
+                        looks_prefixed = True
+                        break
+            looks_close = len(k) >= 7 and bool(difflib.get_close_matches(k, all_own_valid, n=1, cutoff=0.84))
             if looks_prefixed or looks_close:
                 suspicious.append(k)
         if suspicious:

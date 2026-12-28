@@ -67,11 +67,30 @@ class TestWP38AuditRegressions(unittest.TestCase):
         self.assertTrue(within(abs(float(np.sum(st["ground_eigen_populations"])) - 1.0), 1.0e-12))
 
         # analytic (V18-72): auto pi-pulse length scales inversely with g-factor (g=4 -> half the g=2 duration)
-        cyc_g4, b_g4 = podmr.build_isolated_spin_cycle(spin=0.5, larmor_MHz=200.0, g_factor=4.0)
-        pr_g4 = podmr.build_hahn_echo_protocol([0.05], mw_freq_MHz=200.0, mw_rabi_MHz=5.0, optical_readout=False)
-        out_g4 = podmr.run_pulsed_protocol(cyc_g4, pr_g4, b_ext_T=b_g4, initial_rho=np.diag([1.0, 0.0]).astype(np.complex128))
-        # At tau=0.05 us (no dephasing), a calibrated pi/2 - pi - pi/2 echo returns population to state 0 (or 1) cleanly
-        self.assertTrue(np.all(np.isfinite(out_g4["ground_spin_populations"])))
+        # On resonance with init_duration_us=0, readout_duration_us=0, a calibrated pi-pulse empties the starting state.
+        for g_val in (2.0, 4.0, 1.0):
+            cyc_g, b_g = podmr.build_isolated_spin_cycle(spin=0.5, larmor_MHz=2500.0, g_factor=g_val)
+            pr_g = podmr.build_pulsed_odmr_protocol(
+                [2500.0],
+                mw_rabi_MHz=3.0,
+                init_duration_us=0.0,
+                readout_duration_us=0.0,
+                include_reference_window=False,
+            )
+            out_g = podmr.run_pulsed_protocol(
+                cyc_g,
+                pr_g,
+                b_ext_T=b_g,
+                initial_rho=np.diag([1.0, 0.0]).astype(np.complex128),
+                coil_direction=(1.0, 0.0, 0.0),
+            )
+            p0_after = float(out_g["ground_spin_populations"][0, 0])
+            assert_falsifiable(
+                lambda p: within(p, 2.0e-2),  # analytic: exact resonant pi-pulse empties starting state (RWA residual < 2e-2)
+                p0_after,
+                0.5,
+                what=f"V18-72 auto pi-pulse inversion at g={g_val}",
+            )
 
         # definition (V18-79): rate_multiplier scales plain (non-pump) transition rates
         tr0 = dict(nv.transitions_cfg[0])

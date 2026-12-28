@@ -54,11 +54,12 @@ class TestWP36AuditRegressions(unittest.TestCase):
         self.assertGreater(diff_rl_lr, 1.0e-3)
 
         # analytic: uniform 1000x energy-unit rescaling leaves dimensionless intensity*scale invariant in chebyshev_mps
-        # Use a 2D triangular cluster so the Fleury-Loudon Raman operator does not commute with H (X2-11).
+        # The Fleury-Loudon operator does not commute with H on this cluster (X2-11) and its ground state is unique:
+        # on the 2x2 torus the ground state is a doublet, and the intensity depends on the member that the solver finds.
         scale = 1000.0
         w_ch = np.linspace(0.2, 3.0, 29)
-        sp_c1 = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=1.0)
-        sp_c2 = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, boundary="torus", J=scale)
+        sp_c1 = eq.SpinModelSpec(family="triangular_2d", l1=3, l2=2, boundary="cylinder", J=1.0)
+        sp_c2 = eq.SpinModelSpec(family="triangular_2d", l1=3, l2=2, boundary="cylinder", J=scale)
         rc1 = rr.compute_magnetic_raman(
             sp_c1, omegas_meV=w_ch, polarization="xx", method="camps_chebyshev",
             eta_broadening_meV=0.25, chi_gs=12, chi_dyn=16, n_cheb=40,

@@ -2338,6 +2338,17 @@ def exact_lehmann_dynamical_spin_correlations(
         if not math.isfinite(eta_chk) or eta_chk <= 0.0:
             raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
         eta_val = eta_chk
+        if eta_val * t_tot < 3.0:
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"finite-T spin dynamics: eta_broadening_meV * t_max_meV_inv = "
+                f"{eta_val * t_tot:.3g} < 3.0 (eta={eta_val:.3g} meV, t_max={t_tot:.3g} meV^-1); "
+                f"finite-time truncation broadens peaks and introduces oscillatory/negative tails "
+                f"(recommend t_max_meV_inv >= {3.0 / eta_val:.3g}).",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         eta_val = 2.6 / max(t_tot, 0.5)
     if omegas_meV is None:
@@ -2846,6 +2857,17 @@ def run_finite_t_spin_dynamics(
         if not math.isfinite(eta_chk) or eta_chk <= 0.0:
             raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
         eta_val = eta_chk
+        if eta_val * t_tot < 3.0:
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"finite-T spin dynamics: eta_broadening_meV * t_max_meV_inv = "
+                f"{eta_val * t_tot:.3g} < 3.0 (eta={eta_val:.3g} meV, t_max={t_tot:.3g} meV^-1); "
+                f"finite-time truncation broadens peaks and introduces oscillatory/negative tails "
+                f"(recommend t_max_meV_inv >= {3.0 / eta_val:.3g}).",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         eta_val = 2.6 / max(t_tot, 0.5)
 

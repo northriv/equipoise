@@ -707,6 +707,49 @@ class FitCertificate:
         }
 
 
+def _resolved_step_scale(
+    resid_fn: Callable[[np.ndarray], np.ndarray],
+    x: np.ndarray,
+    scale: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    roundoff_scale: np.ndarray | None,
+    *,
+    step_fac: float = 1.0e-6,
+) -> np.ndarray:
+    """
+    Enlarges the step scale of every parameter until the centered difference moves the residuals by more than
+    1e5 rounding units. A fitted value close to zero (1e-11 instead of 0) says nothing about the scale of the parameter.
+    """
+    out = np.maximum(np.abs(np.asarray(scale, dtype=np.float64)), np.abs(x)).copy()
+    if roundoff_scale is None:
+        return out
+    ref = max(1.0e-300, float(np.linalg.norm(np.asarray(roundoff_scale, dtype=np.float64))))
+    r0 = np.asarray(resid_fn(x.copy()), dtype=np.float64)
+    for k in range(x.size):
+        if float(upper[k]) - float(lower[k]) <= 0.0:
+            continue
+
+        def changes(h: float) -> Tuple[float, float]:
+            xp, xm = x.copy(), x.copy()
+            xp[k], xm[k] = min(float(upper[k]), x[k] + h), max(float(lower[k]), x[k] - h)
+            rp, rm = np.asarray(resid_fn(xp), dtype=np.float64), np.asarray(resid_fn(xm), dtype=np.float64)
+            if not (np.all(np.isfinite(rp)) and np.all(np.isfinite(rm))):
+                return math.inf, math.inf
+            return float(np.linalg.norm(rp - rm)), float(np.linalg.norm(rp - r0) + np.linalg.norm(rm - r0))
+
+        scale_k = float(out[k])
+        for _ in range(60):
+            centered, one_sided = changes(step_fac * scale_k)
+            if one_sided >= 2.0e-11 * ref:
+                # A direction with an even effect only (no slope) stays unidentifiable: its step is not enlarged.
+                if math.isfinite(one_sided) and centered >= 0.1 * one_sided:
+                    out[k] = scale_k
+                break
+            scale_k *= 10.0
+    return out
+
+
 def _finite_difference_jacobian(
     resid_fn: Callable[[np.ndarray], np.ndarray],
     x: np.ndarray,
@@ -1110,6 +1153,16 @@ def levenberg_marquardt_least_squares(
 
     # Final O(h^2) centered Jacobian at optimum using fitted parameter magnitudes (not start-value history)
     x_scale_final = np.where(np.abs(x) > 1.0e-30, np.abs(x), x_scale)
+    x_scale_final = _resolved_step_scale(
+        resid_fn,
+        x,
+        x_scale_final,
+        lo,
+        hi,
+        r_roundoff_scale
+        if r_roundoff_scale is not None
+        else np.full(r.size, max(1.0e-300, float(np.max(np.abs(r))) if r.size else 0.0)),
+    )
     j_final = _finite_difference_jacobian(
         resid_fn, x, r, lo, hi, centered=True, x_scale=x_scale_final, r_roundoff_scale=r_roundoff_scale
     )
@@ -2222,6 +2275,7 @@ def run_declarative_fit(
     # underflow of h = step_fac * |x_opt|, retry that column with the fallback scale.
     x_scale_opt = np.where(np.abs(x_opt_phys) > 1.0e-30, np.abs(x_opt_phys), _fallback_scale)
     r_round_opt = _build_r_roundoff_scale(x_opt_phys)
+    x_scale_opt = _resolved_step_scale(_eval_flat_phys, x_opt_phys, x_scale_opt, lo_phys, hi_phys, r_round_opt)
     j_opt_phys = _finite_difference_jacobian(
         _eval_flat_phys, x_opt_phys, r_opt, lo_phys, hi_phys, centered=True, x_scale=x_scale_opt,
         r_roundoff_scale=r_round_opt,
@@ -2750,7 +2804,8 @@ def fit_rotation_pattern_tensors(
 
     # Fast multi-start screening: score all candidate starts with 1 model eval each,
     # then refine sequentially from best to worst and stop early once a clear global minimum
-    # is reached (or 2 starts agree), cutting CPU time by ~5-8x with zero loss of reliability.
+    # is reached.
+    equivalent_solutions: List[str] = []
     if rot_initial_guesses:
         default_guess: Dict[str, float] = {}
         for pk, pcfg in params_spec.items():
@@ -2772,7 +2827,7 @@ def fit_rotation_pattern_tensors(
         has_any_sig_rot = any(ds.get("sigma") is not None for ds in datasets_spec)
         best_cert: FitCertificate | None = None
         best_rms_mhz = float("inf")
-        n_agree = 0
+        minima: List[Tuple[float, FitCertificate]] = []
         for cand_idx, (_sc0, cand_g) in enumerate(scored_cands):
             sp_try = dict(fit_spec_rot)
             p_try = {k: dict(v) for k, v in params_spec.items()}
@@ -2790,23 +2845,41 @@ def fit_rotation_pattern_tensors(
             except Exception:
                 continue
             rms_try = _eval_unweighted_rms_mhz(c_try.parameters)
+            minima.append((rms_try, c_try))
             if best_cert is None or rms_try < best_rms_mhz - 1.0e-9:
-                if best_cert is not None and abs(rms_try - best_rms_mhz) <= 1.0e-3 * max(1.0e-6, best_rms_mhz):
-                    n_agree += 1
-                else:
-                    n_agree = 1
                 best_cert = c_try
                 best_rms_mhz = rms_try
-            elif abs(rms_try - best_rms_mhz) <= 1.0e-3 * max(1.0e-6, best_rms_mhz):
-                n_agree += 1
-            # Early stop: clear global minimum (rms << 1% of spacing and chi2_red reasonable, or 2 starts agree)
+            # Early stop only when the residual is compatible with the stated error bars. Two starts that agree may
+            # share a wrong minimum, and a small residual in units of the line spacing is not a noise scale.
             good_fit = (typical_spacing > 0.0 and best_rms_mhz <= 0.01 * typical_spacing) and (
-                (not has_any_sig_rot) or (math.isfinite(best_cert.chi2_red) and best_cert.chi2_red <= 2.5)
+                has_any_sig_rot and math.isfinite(best_cert.chi2_red) and best_cert.chi2_red <= 2.5
             )
             if good_fit and (cand_idx >= 1 or (has_any_sig_rot and best_cert.chi2_red <= 2.0)):
                 break
-            if n_agree >= 2 and (typical_spacing <= 0.0 or best_rms_mhz <= 0.03 * typical_spacing):
-                break
+        # Other minima that describe the data equally well: leave out shift tensors more than three
+        # times larger than the smallest one, keep the best of the rest, name the others.
+        if best_cert is not None and fit_quadrupole:
+            names_q = [n for n in ("nu_Q_xx", "nu_Q_yy", "nu_Q_xy", "nu_Q_xz", "nu_Q_yz") if n in best_cert.parameters]
+            vec = lambda c: np.array([c.parameters[n] for n in names_q], dtype=np.float64)
+            k_size = lambda c: max([abs(v) for n, v in c.parameters.items() if n.startswith("K_")] or [0.0])
+            equal = sorted((m for m in minima if m[0] <= 1.25 * best_rms_mhz + 1.0e-9), key=lambda m: m[0])
+            if equal:
+                k_min = min(k_size(m[1]) for m in equal)
+                equal.sort(key=lambda m: k_size(m[1]) > 3.0 * k_min)
+                best_rms_mhz, best_cert = equal[0]
+                v0 = vec(best_cert)
+                scale_q = max(1.0e-12, float(np.max(np.abs(v0))))
+                for rms_o, c_o in equal[1:]:
+                    v_o = vec(c_o)
+                    if min(float(np.max(np.abs(v_o - v0))), float(np.max(np.abs(v_o + v0)))) > 0.05 * scale_q:
+                        note = (
+                            f"another_solution: nu_Q = {dict(zip(names_q, np.round(v_o, 4).tolist()))} MHz with a largest shift "
+                            f"component {k_size(c_o):.3g} fits the data as well (rms {rms_o:.3g} against {best_rms_mhz:.3g} MHz); "
+                            "add a rotation about another axis, or error bars."
+                        )
+                        best_cert.warnings.append(note)
+                        equivalent_solutions.append(note)
+                        break
         if best_cert is None:
             cert = run_declarative_fit(
                 fit_spec_rot,
@@ -2849,7 +2922,7 @@ def fit_rotation_pattern_tensors(
         dtype=np.float64,
     )
     q_traceless = q_raw - (float(np.trace(q_raw)) / 3.0) * np.eye(3, dtype=np.float64)
-    discrete_ambiguities: List[str] = []
+    discrete_ambiguities: List[str] = list(equivalent_solutions)
     if fit_quadrupole:
         discrete_ambiguities.append(
             "overall_nu_Q_sign: +nu_Q and -nu_Q yield identical unpolarized NMR transition frequency spectra "

@@ -471,8 +471,6 @@ def average_over_distributions(
                 )
                 if probe_finite and math.isfinite(probe_change):
                     change = max(change, probe_change)
-                    if len(items) == 1:
-                        mean = probe_mean
                 if not probe_finite or not math.isfinite(probe_change) or (
                     probe_change > probe_tol and not probe_atol_ok
                 ):

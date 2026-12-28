@@ -194,6 +194,14 @@ def documented_gap(c: ref.SpinCluster, p: Mapping[str, Any], levels: np.ndarray)
     return float(first[4][0] - min(first[0][0], first[2][0]))
 
 
+def lowest_gap(c: ref.SpinCluster, p: Mapping[str, Any], levels: np.ndarray) -> float:
+    """Lowest excitation above the ground state of the sector 0 in any `S^z` sector; inside the block otherwise."""
+    if not conserves_sz(p) or p.get("sz_target", 0) != 0:
+        return float(levels[1] - levels[0])
+    everything = sorted(float(x) for v in c.sz_sector_energies().values() for x in v[:2])
+    return everything[1] - everything[0]
+
+
 def check_spin1(led: h.Ledger, case: h.Case) -> None:
     p = case.params
     c = spin1_cluster(p)
@@ -204,7 +212,7 @@ def check_spin1(led: h.Ledger, case: h.Case) -> None:
     if spec is None:
         return
     exact = spin1_correlations(c, psi, p)
-    gap = documented_gap(c, p, e)
+    gap, bulk = lowest_gap(c, p, e), documented_gap(c, p, e)
     if sector == 0 and p["periodic"] and "vacancy_sites" not in p and e[1] < c.sz_sector_energies()[2][0] - 1e-5 * scale:
         case = case.tagged("neutral")  # the lowest excitation of the ring has S^z = 0
     if gap < 0.0:
@@ -212,7 +220,7 @@ def check_spin1(led: h.Ledger, case: h.Case) -> None:
     unique = e[1] - e[0] > 0.02 * scale
     for solver in ("ed", "mps", "auto"):
         for cpp in h.BACKENDS:
-            check_ground_state(led, case, "s1/" + solver, cpp, spec, 3 ** (p["n_sites"] // 2), e, scale, gap, exact, unique)
+            check_ground_state(led, case, "s1/" + solver, cpp, spec, 3 ** (p["n_sites"] // 2), e, scale, gap, exact, unique, bulk)
 
 
 def check_ground_state(
@@ -227,6 +235,7 @@ def check_ground_state(
     gap: float | None,
     exact: Mapping[str, np.ndarray],
     unique: bool,
+    bulk: float | None = None,
 ) -> None:
     route = f"{solver}/{h.backend_name(cpp)}"
     name = solver.split("/")[1]
@@ -249,6 +258,8 @@ def check_ground_state(
         # The sweeps in the other sectors report no variance, so MPS gets a wider fixed tolerance.
         g_tol = (1e-4 if name == "mps" else 1e-5) * scale + 2 * (tol - ENERGY_RTOL * scale)
         led.compare(case, route, "gap", obs["gap"], gap, g_tol)
+        if bulk is not None and obs.get("haldane_gap") is not None:
+            led.compare(case, route, "haldane_gap", obs["haldane_gap"], bulk, g_tol)
     if not unique:
         return  # observables of a (nearly) degenerate ground state are not defined
     for key, want in exact.items():

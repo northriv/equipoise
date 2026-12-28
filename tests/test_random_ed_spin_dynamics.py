@@ -721,7 +721,8 @@ def check_site_sources(led: h.Ledger, case: h.Case) -> None:
     if res is not None:
         betas = 1.0 / (ref.KB_MEV_PER_K * all_temps)
         q_mesh, times = np.asarray(res.q_vectors), res.times_meV_inv
-        want = np.array([x.correlator(q_mesh, res.source_sites, b, times) for b in betas])
+        named = [list(c_mod.active).index(v) for v in res.source_sites]  # reported in the numbering of the specification
+        want = np.array([x.correlator(q_mesh, named, b, times) for b in betas])
         led.compare(case, "lehmann", "C_ab(q,t) of the centre", res.wightman_tensor_qt, want,
                     x.n * SPECTRUM_RTOL * size(want))
 
