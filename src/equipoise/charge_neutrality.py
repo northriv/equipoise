@@ -192,6 +192,12 @@ def solve_charge_neutrality(
     """
     if not defects:
         raise ValueError("At least one defect species is required.")
+    defect_names = [str(d.name) for d in defects]
+    if len(set(defect_names)) != len(defect_names):
+        raise ValueError(
+            f"Duplicate defect name(s) in solve_charge_neutrality: {defect_names!r}; "
+            "each ChargeStateDefect must have a unique name."
+        )
     if float(band_gap_eV) <= 0.0 or float(temperature_K) <= 0.0:
         raise ValueError("band_gap_eV and temperature_K must be > 0.")
     args = (list(defects), float(band_gap_eV), float(temperature_K), effective_dos_cm3, float(fixed_charge_cm3))

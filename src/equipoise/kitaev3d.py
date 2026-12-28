@@ -8,6 +8,7 @@ Kitaev Spin Liquid (1D Majorana Nodal Ring -> 3D Majorana Weyl Nodes & Real-Time
 from __future__ import annotations
 
 import math
+import warnings
 from collections import deque
 from typing import Dict, List, Sequence, Tuple
 
@@ -520,6 +521,8 @@ class KitaevHyperhoneycomb3D:
         if bond_type not in ("x", "y", "z"):
             raise ValueError("bond_type must be 'x', 'y', or 'z'")
         t_arr = np.asarray(times, dtype=np.float64)
+        if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
+            raise ValueError("times must be a non-empty 1D array of finite non-negative times")
         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
         u0 = np.ones(len(self.bonds), dtype=np.float64)
         u1 = u0.copy()
@@ -533,24 +536,81 @@ class KitaevHyperhoneycomb3D:
         s_aa = np.zeros(len(t_arr), dtype=np.complex128)
         s_ab = np.zeros(len(t_arr), dtype=np.complex128)
         losch = np.zeros(len(t_arr), dtype=np.complex128)
-        prev_half = 0.0
         ww_dag = w_pos @ w_pos.conj().T
 
-        for idx_t, t in enumerate(t_arr):
-            r1_neg = np.real((ec1 * np.exp(2j * ev1 * float(t))) @ ec1.conj().T)
-            x_dag = w_pos.conj().T @ r1_neg @ w_pos
-            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
-            ph_half = np.exp(-1j * ev0_pos * float(t))
-            x_tilde = (ph_half[:, None] * x_dag) * ph_half[None, :]
+        spec_scale = max(
+            1.0,
+            float(np.max(np.abs(ev1))) if ev1.size else 0.0,
+            float(np.max(np.abs(ev0_pos))) if ev0_pos.size else 0.0,
+        )
+        dt_phase = min(0.05, 0.25 / (2.0 * spec_scale))
+        nodal_warned = False
+
+        def _eval_x_det(t_val: float) -> Tuple[np.ndarray, np.ndarray, complex, float]:
+            r1_n = np.real((ec1 * np.exp(2j * ev1 * t_val)) @ ec1.conj().T)
+            xd = w_pos.conj().T @ r1_n @ w_pos
+            ph_h = np.exp(-1j * ev0_pos * t_val)
+            xt = (ph_h[:, None] * xd) * ph_h[None, :]
             with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sign_det, logabsdet = np.linalg.slogdet(x_tilde)
-            ang = math.atan2(complex(sign_det).imag, complex(sign_det).real)
-            diff = (ang - 2.0 * prev_half + math.pi) % (2.0 * math.pi) - math.pi
-            half_ang = prev_half + 0.5 * diff
-            prev_half = half_ang
-            c_amp = np.exp(1j * half_ang) * math.exp(0.5 * float(logabsdet))
+                sd, lad = np.linalg.slogdet(xt)
+            return r1_n, xd, complex(sd), float(lad)
+
+        def _advance_phase(t_a: float, t_b: float, half_a: float, depth: int = 0) -> Tuple[float, float, np.ndarray, np.ndarray]:
+            nonlocal nodal_warned
+            if t_b <= t_a + 1.0e-15:
+                r1_n, xd, sd, lad = _eval_x_det(t_b)
+                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
+                    nodal_warned = True
+                    warnings.warn(
+                        "Kitaev3D dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
+                        "square-root phase branch is ill-conditioned.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                ang = math.atan2(sd.imag, sd.real)
+                diff = (ang - 2.0 * half_a + math.pi) % (2.0 * math.pi) - math.pi
+                return half_a + 0.5 * diff, lad, r1_n, xd
+
+            n_sub = max(1, int(math.ceil((t_b - t_a) / dt_phase))) if depth == 0 else 4
+            t_prev = t_a
+            h_cur = half_a
+            r1_last = np.empty((0, 0), dtype=np.float64)
+            xd_last = np.empty((0, 0), dtype=np.complex128)
+            lad_last = 0.0
+            for j_s in range(1, n_sub + 1):
+                t_s = t_a + (t_b - t_a) * (float(j_s) / float(n_sub))
+                r1_n, xd, sd, lad = _eval_x_det(t_s)
+                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
+                    nodal_warned = True
+                    warnings.warn(
+                        "Kitaev3D dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
+                        "square-root phase branch is ill-conditioned.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                ang = math.atan2(sd.imag, sd.real)
+                diff = (ang - 2.0 * h_cur + math.pi) % (2.0 * math.pi) - math.pi
+                if abs(diff) > 0.5 * math.pi and depth < 5 and (t_s - t_prev) > 1.0e-6:
+                    h_cur, lad_last, r1_last, xd_last = _advance_phase(t_prev, t_s, h_cur, depth=depth + 1)
+                else:
+                    h_cur = h_cur + 0.5 * diff
+                    lad_last = lad
+                    r1_last = r1_n
+                    xd_last = xd
+                t_prev = t_s
+            return h_cur, lad_last, r1_last, xd_last
+
+        order = np.argsort(t_arr, kind="stable")
+        t_cur = 0.0
+        prev_half = 0.0
+        for idx_t in order:
+            t = float(t_arr[idx_t])
+            prev_half, logabsdet, r1_neg, x_dag = _advance_phase(t_cur, t, prev_half)
+            t_cur = t
+            c_amp = np.exp(1j * prev_half) * (math.exp(0.5 * logabsdet) if math.isfinite(logabsdet) else 0.0)
             losch[idx_t] = c_amp
 
+            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
             f_mat = np.linalg.solve(x_dag, y_dag)
             g0 = 2.0 * (ww_dag - w_pos @ f_mat.T @ w_pos.T)
             g_t = c_amp * (g0 @ r1_neg.T)

@@ -143,6 +143,23 @@ def property_tensor_projector(
     chars = np.ones(len(ops)) if characters is None else np.asarray(characters, dtype=np.float64).reshape(-1)
     if chars.size != len(ops):
         raise ValueError(f"characters has {chars.size} entries for {len(ops)} operations")
+    if not np.all(np.isfinite(chars)) or not np.allclose(np.abs(chars), 1.0, atol=1.0e-8):
+        raise ValueError("characters of a 1D representation must be finite with unit modulus |chi(g)| == 1")
+    eye3 = np.eye(3, dtype=np.float64)
+    has_ident_plus_one = any(
+        np.allclose(r, eye3, atol=1.0e-7) and abs(float(c) - 1.0) <= 1.0e-7
+        for r, c in zip(ops, chars)
+    )
+    if not has_ident_plus_one:
+        raise ValueError("operations must contain the identity matrix I_3 with character chi(I) == 1")
+    for i, r_i in enumerate(ops):
+        for j, r_j in enumerate(ops):
+            prod = r_i @ r_j
+            matches = [k for k, r_k in enumerate(ops) if np.allclose(prod, r_k, atol=1.0e-6)]
+            if not matches:
+                raise ValueError("operations are not closed under matrix multiplication (not a group)")
+            if not any(abs(float(chars[i]) * float(chars[j]) - float(chars[k])) <= 1.0e-6 for k in matches):
+                raise ValueError("characters do not satisfy chi(g h) == chi(g) chi(h) (not a 1D representation)")
     dim = 3 ** len(kk)
     proj = np.zeros((dim, dim))
     for r, c in zip(ops, chars):

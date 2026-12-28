@@ -706,7 +706,7 @@ def _orbital_unitary_to_majorana_so2p(u_orb: np.ndarray) -> np.ndarray:
     if u.shape != (p, p):
         raise ValueError(f"orbital_unitary must be square (P, P), got {u.shape}")
     err = float(np.linalg.norm(u.conj().T @ u - np.eye(p), ord="fro"))
-    if err > 1.0e-9:
+    if (not np.all(np.isfinite(u))) or (not math.isfinite(err)) or err > 1.0e-9:
         raise ValueError(f"orbital_unitary is not unitary: ||u^dag u - I||_F = {err:.2e}")
 
     re = np.real(u)
@@ -756,6 +756,12 @@ class GaussianOrbitalFrame(UnitaryFrame):
             u_c = np.asarray(orbital_unitary, dtype=np.complex128)
             if u_c.shape != (self._p, self._p):
                 raise ValueError(f"orbital_unitary shape {u_c.shape} != ({self._p}, {self._p})")
+            o_from_u = _orbital_unitary_to_majorana_so2p(u_c)
+            consist_err = float(np.linalg.norm(o_from_u - self.majorana_ortho, ord="fro"))
+            if (not math.isfinite(consist_err)) or consist_err > 1.0e-8:
+                raise ValueError(
+                    f"orbital_unitary is inconsistent with majorana_ortho: ||O(u) - O||_F = {consist_err:.2e}"
+                )
             self.orbital_unitary: np.ndarray | None = u_c.copy()
         else:
             self.orbital_unitary = None

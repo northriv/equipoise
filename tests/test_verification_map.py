@@ -137,13 +137,32 @@ class TestCommittedVerificationMap(unittest.TestCase):
         self.assertIn("provenance", self.report)
 
     def test_every_check_is_declared_with_known_modules(self):
+        import ast
+
         self.assertEqual(build_verification_graph(self.report)["unknown_modules"], [])
+        json_names = set()
         for it in self.report["items"]:
             self.assertTrue(it["checks"], it["suite"])
             for c in it["checks"]:
+                json_names.add(c["name"])
                 self.assertTrue(c["subject"], c["name"])
                 if c["reference_kind"] == "independent_implementation":
                     self.assertTrue(c["against"], c["name"])
+
+        # definition (Q5): every static string-literal CheckRecord("name", ...) in cross_check.py
+        # must appear in docs/verification_map.json (prevents stale published verification data).
+        tree = ast.parse((ROOT / "src" / "equipoise" / "cross_check.py").read_text(encoding="utf-8"))
+        static_names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                is_cr = (isinstance(fn, ast.Name) and fn.id == "CheckRecord") or (
+                    isinstance(fn, ast.Attribute) and fn.attr == "CheckRecord"
+                )
+                if is_cr and node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    static_names.add(node.args[0].value)
+        missing = sorted(static_names - json_names)
+        self.assertEqual(missing, [], f"docs/verification_map.json is missing checks from cross_check.py: {missing}")
 
     def test_committed_drawings_match_the_json(self):
         # Fails if docs/verification_map.json (or docs/references.md, which the page links) changed without

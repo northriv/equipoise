@@ -18,6 +18,7 @@ Provides:
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
@@ -980,8 +981,8 @@ class KitaevHoneycombModel:
         if bond_type not in ("x", "y", "z"):
             raise ValueError("bond_type must be 'x', 'y', or 'z'")
         t_arr = np.asarray(times, dtype=np.float64)
-        if t_arr.ndim != 1 or len(t_arr) < 1:
-            raise ValueError("times must be a non-empty 1D array")
+        if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
+            raise ValueError("times must be a non-empty 1D array of finite non-negative times")
         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
         u0 = self.uniform_flux_bonds(twist=twist)
         u1 = u0.copy()
@@ -997,25 +998,81 @@ class KitaevHoneycombModel:
         s_aa = np.zeros(len(t_arr), dtype=np.complex128)
         s_ab = np.zeros(len(t_arr), dtype=np.complex128)
         losch = np.zeros(len(t_arr), dtype=np.complex128)
-        prev_half = 0.0
         ww_dag = w_pos @ w_pos.conj().T
 
-        for idx_t, t in enumerate(t_arr):
-            r1_neg = np.real((ec1 * np.exp(2j * ev1 * float(t))) @ ec1.conj().T)
-            x_dag = w_pos.conj().T @ r1_neg @ w_pos
-            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
-            # Interaction-picture gauge factor cancels O(P) vacuum phase rotation prior to slogdet
-            ph_half = np.exp(-1j * ev0_pos * float(t))
-            x_tilde = (ph_half[:, None] * x_dag) * ph_half[None, :]
+        spec_scale = max(
+            1.0,
+            float(np.max(np.abs(ev1))) if ev1.size else 0.0,
+            float(np.max(np.abs(ev0_pos))) if ev0_pos.size else 0.0,
+        )
+        dt_phase = min(0.05, 0.25 / (2.0 * spec_scale))
+        nodal_warned = False
+
+        def _eval_x_det(t_val: float) -> Tuple[np.ndarray, np.ndarray, complex, float]:
+            r1_n = np.real((ec1 * np.exp(2j * ev1 * t_val)) @ ec1.conj().T)
+            xd = w_pos.conj().T @ r1_n @ w_pos
+            ph_h = np.exp(-1j * ev0_pos * t_val)
+            xt = (ph_h[:, None] * xd) * ph_h[None, :]
             with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sign_det, logabsdet = np.linalg.slogdet(x_tilde)
-            ang = math.atan2(complex(sign_det).imag, complex(sign_det).real)
-            diff = (ang - 2.0 * prev_half + math.pi) % (2.0 * math.pi) - math.pi
-            half_ang = prev_half + 0.5 * diff
-            prev_half = half_ang
-            c_amp = np.exp(1j * half_ang) * math.exp(0.5 * float(logabsdet))
+                sd, lad = np.linalg.slogdet(xt)
+            return r1_n, xd, complex(sd), float(lad)
+
+        def _advance_phase(t_a: float, t_b: float, half_a: float, depth: int = 0) -> Tuple[float, float, np.ndarray, np.ndarray]:
+            nonlocal nodal_warned
+            if t_b <= t_a + 1.0e-15:
+                r1_n, xd, sd, lad = _eval_x_det(t_b)
+                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
+                    nodal_warned = True
+                    warnings.warn(
+                        "Kitaev dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
+                        "square-root phase branch is ill-conditioned.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                ang = math.atan2(sd.imag, sd.real)
+                diff = (ang - 2.0 * half_a + math.pi) % (2.0 * math.pi) - math.pi
+                return half_a + 0.5 * diff, lad, r1_n, xd
+
+            n_sub = max(1, int(math.ceil((t_b - t_a) / dt_phase))) if depth == 0 else 4
+            t_prev = t_a
+            h_cur = half_a
+            r1_last = np.empty((0, 0), dtype=np.float64)
+            xd_last = np.empty((0, 0), dtype=np.complex128)
+            lad_last = 0.0
+            for j_s in range(1, n_sub + 1):
+                t_s = t_a + (t_b - t_a) * (float(j_s) / float(n_sub))
+                r1_n, xd, sd, lad = _eval_x_det(t_s)
+                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
+                    nodal_warned = True
+                    warnings.warn(
+                        "Kitaev dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
+                        "square-root phase branch is ill-conditioned.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                ang = math.atan2(sd.imag, sd.real)
+                diff = (ang - 2.0 * h_cur + math.pi) % (2.0 * math.pi) - math.pi
+                if abs(diff) > 0.5 * math.pi and depth < 5 and (t_s - t_prev) > 1.0e-6:
+                    h_cur, lad_last, r1_last, xd_last = _advance_phase(t_prev, t_s, h_cur, depth=depth + 1)
+                else:
+                    h_cur = h_cur + 0.5 * diff
+                    lad_last = lad
+                    r1_last = r1_n
+                    xd_last = xd
+                t_prev = t_s
+            return h_cur, lad_last, r1_last, xd_last
+
+        order = np.argsort(t_arr, kind="stable")
+        t_cur = 0.0
+        prev_half = 0.0
+        for idx_t in order:
+            t = float(t_arr[idx_t])
+            prev_half, logabsdet, r1_neg, x_dag = _advance_phase(t_cur, t, prev_half)
+            t_cur = t
+            c_amp = np.exp(1j * prev_half) * (math.exp(0.5 * logabsdet) if math.isfinite(logabsdet) else 0.0)
             losch[idx_t] = c_amp
 
+            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
             f_mat = np.linalg.solve(x_dag, y_dag)
             g0 = 2.0 * (ww_dag - w_pos @ f_mat.T @ w_pos.T)
             g_t = c_amp * (g0 @ r1_neg.T)
@@ -1067,13 +1124,23 @@ class KitaevHoneycombModel:
         e0_spin = float(evals_s[0])
         psi0 = evecs_s[:, 0:1]
 
-        best_tw = (1, 1)
+        best_tw: Tuple[int, int] | None = None
         for wx in (1, -1):
             for wy in (1, -1):
-                ev_m = self.majorana_spectrum(self.uniform_flux_bonds(twist=(wx, wy)))
-                if abs(-float(np.sum(ev_m[self.P // 2 :])) - e0_spin) < 1e-9:
+                u_tw = self.uniform_flux_bonds(twist=(wx, wy))
+                ev_m = self.majorana_spectrum(u_tw)
+                e_bcs = -float(np.sum(ev_m[self.P // 2 :]))
+                e_proj = self.projected_sector_ground_energy(u_tw)
+                if abs(e_bcs - e0_spin) < 1.0e-7 and abs(e_proj - e0_spin) < 1.0e-7:
                     best_tw = (wx, wy)
                     break
+            if best_tw is not None:
+                break
+        if best_tw is None:
+            raise ValueError(
+                f"No uniform-flux BCS vacuum sector matches the exact spin ground-state energy "
+                f"E0={e0_spin:.8f} (ground state lies in a vortexful or odd-parity sector on this small torus)."
+            )
 
         s_aa_m, s_ab_m, _ = self.dynamical_spin_correlations(t_arr, bond_type=bond_type, twist=best_tw)
         a0, b0, _ = self.bonds_by_type[bond_type][0]
@@ -1378,7 +1445,9 @@ class KitaevHoneycombModel:
                 a[k + 2 :, k + 2 :] += np.outer(tau, a[k + 2 :, k + 1]) - np.outer(a[k + 2 :, k + 1], tau)
         return sgn
 
-    def _sector_parity_sign(self, u_vec: np.ndarray, m_blk: np.ndarray | None = None) -> float:
+    def _sector_parity_sign(
+        self, u_vec: np.ndarray, m_blk: np.ndarray | None = None, *, sv: np.ndarray | None = None
+    ) -> float:
         """
         Fermion parity `(-1)^F` that physical states must have in gauge sector `u`:
         `s = s_0 * prod(u) * sgn Pf K(u)` (the projector `D_j = +1`). With the sites interleaved A, B, A, B, ...
@@ -1392,8 +1461,27 @@ class KitaevHoneycombModel:
         else:
             if m_blk is None:
                 m_blk = self.majorana_matrix(u, kappa=0.0)[0::2, 1::2]
-            sign_det, logabs = np.linalg.slogdet(m_blk)
-            sign_pf = 0.0 if (sign_det == 0.0 or not np.isfinite(logabs)) else float(sign_det)
+            sv_arr = np.linalg.svd(m_blk, compute_uv=False) if sv is None else np.asarray(sv, dtype=np.float64)
+            zero_tol = (
+                float(max(1, sv_arr.size))
+                * float(np.finfo(np.float64).eps)
+                * max(1.0, float(np.max(sv_arr)) if sv_arr.size else 1.0)
+            )
+            if sv_arr.size == 0 or float(np.min(sv_arr)) <= zero_tol:
+                return 0.0
+            log_sv_sum = float(np.sum(np.log(sv_arr)))
+            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                sign_det, logabs = np.linalg.slogdet(m_blk)
+            if (
+                sign_det == 0.0
+                or not math.isfinite(float(logabs))
+                or abs(float(logabs) - log_sv_sum) > 1.0e-6 * max(1.0, abs(log_sv_sum))
+            ):
+                q_mat, r_mat = np.linalg.qr(m_blk)
+                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                    s_q, _ = np.linalg.slogdet(q_mat)
+                sign_det = float(np.real(s_q)) * float(np.prod(np.where(np.real(np.diag(r_mat)) >= 0.0, 1.0, -1.0)))
+            sign_pf = 0.0 if sign_det == 0.0 else float(sign_det)
         if sign_pf == 0.0:
             return 0.0
         return self._parity_projection_base_sign() * float(np.prod(u)) * float(sign_pf)
@@ -1407,11 +1495,13 @@ class KitaevHoneycombModel:
         if self.kappa != 0.0:
             eps = np.linalg.eigvalsh(1j * self.majorana_matrix(u))[self.P // 2 :]
             m_blk = None
+            sv_arg = None
         else:
             m_blk = self.majorana_matrix(u, kappa=0.0)[0::2, 1::2]
             eps = np.linalg.svd(m_blk, compute_uv=False)
+            sv_arg = eps
         e_bcs = -float(np.sum(eps))
-        s_par = self._sector_parity_sign(u, m_blk)
+        s_par = self._sector_parity_sign(u, m_blk, sv=sv_arg)
         if s_par >= 0.0:  # BCS vacuum has (-1)^F = +1; s = 0 means a zero mode, both parities degenerate
             return e_bcs
         return e_bcs + 2.0 * float(np.min(eps))

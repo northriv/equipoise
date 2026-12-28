@@ -218,8 +218,9 @@ def kramers_doublet_splittings(levels: np.ndarray, *, periodic_2pi: bool = True)
     vals_b[-1] = vals[0] + 2.0 * math.pi
     split_b = vals_b[1::2] - vals_b[0::2]
     if float(np.max(split_b)) < float(np.max(split_a)):
-        centers = np.sort(np.mod(0.5 * (vals_b[0::2] + vals_b[1::2]) + math.pi, 2.0 * math.pi) - math.pi)
-        return centers, split_b
+        raw_centers = np.mod(0.5 * (vals_b[0::2] + vals_b[1::2]) + math.pi, 2.0 * math.pi) - math.pi
+        order = np.argsort(raw_centers)
+        return raw_centers[order], split_b[order]
     return 0.5 * (vals[0::2] + vals[1::2]), split_a
 
 

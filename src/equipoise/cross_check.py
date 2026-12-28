@@ -1840,14 +1840,26 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
     # 3) Open 1D Classical O(3) Heisenberg Chain: Fisher (1964) analytical exact vs PT Heatbath+Overrelaxation MC
     sp_cl = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=10, boundary="open", J=1.0)
     temps_cl = [4.0, 12.0, 30.0]
-    mc_cl = run_classical_spin_mc(sp_cl, temps_cl, spin_length=0.5, n_therm=400, n_sweeps=1400, seed=seed)
+    mc_cl = run_classical_spin_mc(sp_cl, temps_cl, spin_length=0.5, n_therm=400, n_sweeps=3600, seed=seed)
     ex_cl = exact_fisher_1d_classical_chain(temps_cl, num_sites=10, J_meV=1.0, spin_length=0.5)
-    # |u| = 0.052, 0.018, 0.007 meV at 4, 12, 30 K, so the former absolute 1.5e-2 meV accepted u = 0 at 30 K.
-    # Judge the MC against Fisher's exact result in units of the MC's own error bar instead.
+    # Judge the MC against Fisher's exact result in units of the MC's own error bar, recording per-T
+    # signal scale and error bar so detectable relative error (4 * SE / |u|) is explicitly audited.
     du_cl = np.abs(mc_cl.internal_energy_per_site_meV - ex_cl["internal_energy_per_site_meV"])
+    se_cl = np.maximum(np.asarray(mc_cl.internal_energy_per_site_err_meV, dtype=np.float64), 1.0e-300)
+    sig_cl = np.abs(np.asarray(ex_cl["internal_energy_per_site_meV"], dtype=np.float64))
+    z_cl_vec = du_cl / se_cl
     err_cl = float(np.max(du_cl))
-    z_cl = worst(du_cl / np.maximum(np.asarray(mc_cl.internal_energy_per_site_err_meV, dtype=np.float64), 1.0e-300))
+    z_cl = worst(z_cl_vec)
+    z_cl_4k = float(z_cl_vec[0])
+    z_cl_hi = float(worst(z_cl_vec[1:]))
     z_cl_tol = 4.0
+    cl_details = {
+        "temperatures_K": temps_cl,
+        "signal_scale_meV": [float(v) for v in sig_cl],
+        "error_bar_meV": [float(v) for v in se_cl],
+        "z_scores": [float(v) for v in z_cl_vec],
+        "detectable_rel_error_4sigma": [float(z_cl_tol * e / worst(1.0e-300, s)) for e, s in zip(se_cl, sig_cl)],
+    }
 
     # Literature: 4 x 4 periodic square-lattice Heisenberg ground state (lattice_graph + plateaus U(1) ED) against
     # the exact values Sandvik lists for his SSE benchmark; tolerance = half a unit in the last printed digit.
@@ -1867,8 +1879,14 @@ def _suite_plateaus_lswt_and_classical(seed: int) -> CrossCheckItem:
                     subject=("plateaus", "lab"),
                     reference="Miyahara & Ueda, PRL 82, 3701 (1999), Eq. (4): localized 1-triplon gap 0.9558 J",
                     exact_reference="ED"),
-        CheckRecord("fisher_vs_classical_mc_z", float(z_cl), z_cl_tol, "analytic",
-                    note="z-score in units of the MC error bar", subject=("classical_mc",), reference="Fisher (1964)"),
+        CheckRecord("fisher_vs_classical_mc_z", z_cl_4k, z_cl_tol, "analytic",
+                    signal_scale=float(sig_cl[0]), error_bar=float(se_cl[0]),
+                    note="4 K z-score in units of the MC error bar", details=cl_details,
+                    subject=("classical_mc",), reference="Fisher (1964)"),
+        CheckRecord("fisher_vs_classical_mc_high_t_z", z_cl_hi, z_cl_tol, "analytic",
+                    signal_scale=float(sig_cl[-1]), error_bar=float(se_cl[-1]),
+                    note="12 K and 30 K z-scores in units of the MC error bar", details=cl_details,
+                    subject=("classical_mc",), reference="Fisher (1964)"),
         CheckRecord("square_4x4_e_per_site_vs_sandvik1997", sq_e_err, sq_e_tol, "literature",
                     abs(SANDVIK1997_SQUARE_4X4_E_AND_S_PIPI[0]), subject=("lattice_graph", "plateaus"),
                     reference="Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780",

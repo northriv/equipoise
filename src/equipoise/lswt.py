@@ -1384,18 +1384,25 @@ def build_square_neel_crystal_lswt(
         eff_field_meV=(0.0, 0.0, float(field_z_meV)),
         label="square_2d_afm_crystal",
     )
-    # Exact classical canted / Neel ground-state angle: cos(theta) = h / (4 S (J_xy + J_z))
+    # Exact classical ground-state selection across canted/spin-flop, axial Neel, polarized, and in-plane Neel candidates
     h_sat = 4.0 * float(spin_s) * (j_xy + j_z)
     h_val = float(field_z_meV)
-    if h_sat > 0.0 and abs(h_val) < h_sat and j_z <= j_xy + 1.0e-15:
+    sgn = 1.0 if h_val >= 0.0 else -1.0
+    cands: List[np.ndarray] = []
+    if h_sat > 0.0 and abs(h_val) < h_sat:
         cos_t = h_val / h_sat
         sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
-        n_dirs = np.array([[+sin_t, 0.0, cos_t], [-sin_t, 0.0, cos_t]], dtype=np.float64)
-    elif abs(h_val) >= max(0.0, h_sat):
-        sgn = 1.0 if h_val >= 0.0 else -1.0
-        n_dirs = np.array([[0.0, 0.0, sgn], [0.0, 0.0, sgn]], dtype=np.float64)
-    else:
-        n_dirs = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+        cands.append(np.array([[+sin_t, 0.0, cos_t], [-sin_t, 0.0, cos_t]], dtype=np.float64))
+    cands.append(np.array([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64))
+    cands.append(np.array([[0.0, 0.0, sgn], [0.0, 0.0, sgn]], dtype=np.float64))
+    cands.append(np.array([[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], dtype=np.float64))
+    n_dirs = cands[0]
+    best_e = float(mod.coherent_state_energy_and_molecular_field(n_dirs)[0])
+    for cand in cands[1:]:
+        e_c = float(mod.coherent_state_energy_and_molecular_field(cand)[0])
+        if e_c < best_e - 1.0e-13:
+            best_e = e_c
+            n_dirs = cand
     return mod, n_dirs
 
 

@@ -640,6 +640,8 @@ class METTSResult:
     # Part of `entropy_err_J_per_mol_K` from the beta-quadrature (trapezoid minus Hermite estimate)
     entropy_quadrature_err_J_per_mol_K: np.ndarray | None = None
     entropy_note: str | None = None
+    specific_heat_bias_corrected_J_per_mol_K: np.ndarray | None = None
+    specific_heat_jackknife_bias_J_per_mol_K: np.ndarray | None = None
 
     @property
     def method_used(self) -> str:
@@ -770,6 +772,8 @@ def run_metts_thermodynamics(
     u_err = np.zeros(n_t, dtype=np.float64)
     c_mol = np.zeros(n_t, dtype=np.float64)
     c_err = np.zeros(n_t, dtype=np.float64)
+    c_bc = np.zeros(n_t, dtype=np.float64)
+    c_jk_bias = np.zeros(n_t, dtype=np.float64)
     mag_site = np.zeros((n_t, 3), dtype=np.float64)
     mag_err = np.zeros((n_t, 3), dtype=np.float64)
     chi_ten = np.zeros((n_t, 3, 3), dtype=np.float64) if compute_susceptibility else np.full((n_t, 3, 3), np.nan, dtype=np.float64)
@@ -1044,14 +1048,49 @@ def run_metts_thermodynamics(
                         )
 
             arr_all = np.stack(raw_vecs, axis=0)
-            splits = np.array_split(arr_all, n_blk, axis=0)
-            blk_means = [np.mean(sp_blk, axis=0) for sp_blk in splits if sp_blk.shape[0] > 0]
+            splits = [sp_blk for sp_blk in np.array_split(arr_all, n_blk, axis=0) if sp_blk.shape[0] > 0]
+            n_tot_blk = int(arr_all.shape[0])
+            tot_sum = np.sum(arr_all, axis=0)
+            est_full = _est_fn(tot_sum / float(n_tot_blk))
+            g_cnt = len(splits)
+            if g_cnt < 2:
+                se_full = np.zeros_like(est_full)
+                theta_j = est_full.copy()
+            else:
+                # Busing-Meijer-Leeden (1999) unequal-block delete-m_g jackknife:
+                # point estimate `est_full` uses the unweighted full-sample mean (independent of block count),
+                # while SE and finite-sample bias account for exact block sizes m_g.
+                pseudo_list: List[np.ndarray] = []
+                h_vals: List[float] = []
+                m_vals: List[int] = []
+                for sp_blk in splits:
+                    m_g = int(sp_blk.shape[0])
+                    if m_g >= n_tot_blk:
+                        continue
+                    loo_mean_g = (tot_sum - np.sum(sp_blk, axis=0)) / float(n_tot_blk - m_g)
+                    loo_est_g = _est_fn(loo_mean_g)
+                    h_g = float(n_tot_blk) / float(m_g)
+                    pseudo_list.append(h_g * est_full - (h_g - 1.0) * loo_est_g)
+                    h_vals.append(h_g)
+                    m_vals.append(m_g)
+                g_eff = len(pseudo_list)
+                if g_eff < 2:
+                    se_full = np.zeros_like(est_full)
+                    theta_j = est_full.copy()
+                else:
+                    theta_j = sum((float(m_g) / float(n_tot_blk)) * pv for m_g, pv in zip(m_vals, pseudo_list))
+                    var_jk = sum(
+                        ((pv - theta_j) ** 2) / max(1.0e-12, h_g - 1.0)
+                        for h_g, pv in zip(h_vals, pseudo_list)
+                    ) / float(g_eff)
+                    se_full = np.sqrt(np.maximum(0.0, var_jk))
 
-            est_full, se_full = _jackknife_mean_and_se(blk_means, _est_fn)
             u_site[t_idx] = est_full[0]
             u_err[t_idx] = se_full[0]
             c_mol[t_idx] = est_full[1]
             c_err[t_idx] = se_full[1]
+            c_bc[t_idx] = float(theta_j[1])
+            c_jk_bias[t_idx] = float(est_full[1] - theta_j[1])
             if compute_susceptibility:
                 chi_iso[t_idx] = est_full[2]
                 chi_iso_err[t_idx] = se_full[2]
@@ -1146,6 +1185,8 @@ def run_metts_thermodynamics(
             backend_used=backend_str,
             entropy_quadrature_err_J_per_mol_K=s_quad,
             entropy_note=entropy_note,
+            specific_heat_bias_corrected_J_per_mol_K=c_bc,
+            specific_heat_jackknife_bias_J_per_mol_K=c_jk_bias,
         )
         if is_top:
             run_node.publish_python_finite_temperature(

@@ -428,7 +428,14 @@ def evaluate_odmr_parameter_uncertainty(
     _, s_vals, vt_mat = np.linalg.svd(j_log, full_matrices=False)
 
     c_samples = np.asarray(dist_res["samples"]["peak_contrast"], dtype=np.float64).reshape(-1)
-    prob_viable = float(np.mean(c_samples >= float(min_viable_contrast)))
+    w_raw = dist_res.get("sample_weights")
+    if w_raw is not None:
+        w_samples = np.asarray(w_raw, dtype=np.float64).reshape(-1)
+        w_sum = float(np.sum(w_samples))
+        w_samples = w_samples / w_sum if w_sum > 0.0 else np.full(c_samples.size, 1.0 / max(1, c_samples.size), dtype=np.float64)
+    else:
+        w_samples = np.full(c_samples.size, 1.0 / max(1, c_samples.size), dtype=np.float64)
+    prob_viable = float(np.sum(w_samples * (c_samples >= float(min_viable_contrast))))
     candidate_excluded = bool(float(np.max(c_samples)) < float(min_viable_contrast))
 
     return {

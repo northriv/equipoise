@@ -716,6 +716,16 @@ def generate_substitutional_lattice(
     exact_geom = _compute_exact_isolated_pair_exponents(offsets_by_sub, k_eff)
     z_tot_k = int(exact_geom["z_total_within_cutoff"])
     p_single_exact = (1.0 - x) ** z_tot_k
+    if m_dop <= 0:
+        p_single_fixed = 0.0
+    elif n_total_sites - 1 < z_tot_k:
+        p_single_fixed = 1.0 if m_dop == 1 else 0.0
+    elif n_total_sites - m_dop < z_tot_k:
+        p_single_fixed = 0.0
+    else:
+        p_single_fixed = 1.0
+        for j_hg in range(z_tot_k):
+            p_single_fixed *= float(n_total_sites - m_dop - j_hg) / float(n_total_sites - 1 - j_hg)
 
     shell_audit: Dict[int, Dict[str, float]] = {}
     denom_dop = max(1.0, float(m_dop))
@@ -737,6 +747,11 @@ def generate_substitutional_lattice(
             "distance_A": float(sh.distance_A),
             "measured_partners_per_dopant": meas_bond_per_dop,
             "analytical_zn_x": exact_bond_per_dop,
+            "analytical_zn_fixed_count": (
+                float(z_n) * float(max(0, m_dop - 1)) / float(max(1, n_total_sites - 1))
+                if n_total_sites > 1
+                else 0.0
+            ),
             "partners_1sigma": se_bond,
             "measured_isolated_pair_fraction": meas_iso_pair_frac,
             "analytical_isolated_pair_fraction": p_iso_pair_exact,
@@ -773,6 +788,8 @@ def generate_substitutional_lattice(
         "fractions": {
             "single_measured": float(n_single) / denom_dop,
             "single_analytical": p_single_exact,
+            "single_analytical_fixed_count": float(p_single_fixed),
+            "analytical_ensemble": "iid_bernoulli_grand_canonical",
             "single_1sigma": math.sqrt(max(1.0e-16, p_single_exact * (1.0 - p_single_exact) / denom_dop)),
             "cluster_3plus_measured": float(n_cluster_3plus_sites) / denom_dop,
         },
