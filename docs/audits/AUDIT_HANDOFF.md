@@ -1,6 +1,10 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
-- **追記（2026-12-28、`07c36a1` の確認を終えた時点。次はここから）**
+- **追記（2026-12-28、`b0026e1` の確認を終えた時点。次はここから）**
+  - WP43 と WP44 の修正（`b0026e1`）を、別の条件と独立な計算で確かめました。`V22-1`〜`V22-4` と `V23-1` はすべて直っています。直すべきものが 2 件あります。**WP45** にまとめ、合格判定 `V24-1`、`V24-2` と、2 件とも通す試作を付けました（`AUDIT_HANDOFF_WP45.md`）。
+  - **先に直すのは `V24-1`（既定のスピン揺らぎの超伝導で、正しい状態に必ず「鞍点」の警告が出る）です。** 原因は、監査側が WP41 と WP43 で渡した直し方です。
+  - main の CI は、Linux の C++ つきで 1 件落ちています。丸め誤差で結果が変わるテストで、このコミットの修正のせいではありません（`AUDIT_HANDOFF_WP45.md` の「CI」）。
+- **追記（2026-12-28、`07c36a1` の確認を終えた時点。着手の順番は、もう使いません）**
   - WP42 の修正（`07c36a1`）を、別の条件と独立な計算で確かめました。`V21-1`〜`V21-10` はすべて直っています。直りきっていないものが 1 件あります。**WP44** にまとめ、合格判定 `V23-1` と試作を付けました（`AUDIT_HANDOFF_WP44.md`）。原因は、監査側の WP42 の試作の書き方です。
   - **先に WP43 の 4 件（`V22-1`〜`V22-4`、まだ実装されていません）を、次に WP44 の `V23-1`（計数の雑音で、間違った割合を「決まる」とする）を直してください。**
 - **追記（2026-12-28、`ee89314` の確認を終えた時点。着手の順番は、もう使いません）**
@@ -35,8 +39,8 @@
   - CHANGELOG の「398/398」は、Linux では 396 件です。`CP-2`（CAMPS の gap）は、種 2 で 0.7103 になります。`DW-16` は、`jkgamma.py` :746-747 の条件 `abs(self.J) > 1e-15` が、丸め誤差の J（150 meV と 155 meV で例外）に当たって止まります。このファイルは v0.13.0 から変わっていません。どちらも丸めや乱数で結果が変わるので、別の計算機では通ることがあります。条件を K に対する相対値にしてください。
   - v0.13.0 では、合格判定に書いた数値の条件だけを満たし、少し違う条件では誤ったままの修正が目立ちました。合格判定を通したあとに、別の大きさ、別の値、別の経路でも、厳密解や手計算と比べてください。CHANGELOG の「すべて直した」は、実際と合っていません。
 - **v0.12.0 のときの状態（2026-12-24。着手の順番は、もう使いません）**: WP1〜WP10 は v0.12.0（`4374c79`。監査には、計算コードが同じ次のコミット `e4946f7` を使用）で実装されました。それ以後に main で変わったのは、監査文書と、README と公開ページの注記（とその生成スクリプト）だけで、`src`、`cpp`、`tests` は `e4946f7` と同じです。WP1〜WP10 の合格判定 24 件はすべて PASS です。ただし、直し残しと、修正で新しく入った不具合があります。**次は WP21 から始めてください。** 続いて WP22 と WP16（入力の受け渡し）、公開図に影響する WP27〜WP29、誤った値を「厳密」や「収束」と返す WP30 と WP35、そのあとに WP11〜WP15、WP17〜WP20、WP23〜WP26、WP31〜WP34 です。
-- **基準コミット**: WP44 の行番号は `a7f78dc`（計算コードは `07c36a1` と同じ）、WP43 の行番号は `ee89314`、WP42 の行番号は `9ad2ab5`（`src/` は `dcf0cad` と同じ）、WP41 の行番号は `bd6af13`、WP40 の行番号は `612a1ec`、WP39 と付録 N の行番号は `21e9c95`（v0.18.0 の 2 つあと）、WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(N) v0.18.0 の修正の確認、(O) `11e34b2` と `612a1ec` の修正の確認（WP40）、(P) `d66f06d` と `dcf0cad` の修正の確認（WP41、WP42）、(Q) `ee89314` と `c9dc9e8` の修正の確認（WP43）、(R) `07c36a1` の修正の確認（WP44）、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
+- **基準コミット**: WP45 の行番号は `b0026e1`、WP44 の行番号は `a7f78dc`（計算コードは `07c36a1` と同じ）、WP43 の行番号は `ee89314`、WP42 の行番号は `9ad2ab5`（`src/` は `dcf0cad` と同じ）、WP41 の行番号は `bd6af13`、WP40 の行番号は `612a1ec`、WP39 と付録 N の行番号は `21e9c95`（v0.18.0 の 2 つあと）、WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(N) v0.18.0 の修正の確認、(O) `11e34b2` と `612a1ec` の修正の確認（WP40）、(P) `d66f06d` と `dcf0cad` の修正の確認（WP41、WP42）、(Q) `ee89314` と `c9dc9e8` の修正の確認（WP43）、(R) `07c36a1` の修正の確認（WP44）、(S) `b0026e1` の修正の確認（WP45）、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
 - **範囲外（未監査）**: 次のモジュールは、全体を通した監査をしていません。`kitaev`、`kitaev3d`、`spin1`、`metts`、`cli` は、無作為テスト（付録 L）と v0.14.0 以後の修正の確認（付録 M）で、一部の経路だけを見ました。12/12 ごろに入った欠陥と材料のモジュールも含みます。
   - 模型とソルバ: `kitaev`（`kitaev_eigen.hpp` を含む）、`kitaev3d`、`spin1`（同 `spin1_eigen.hpp`）、`boson`（同 `boson_eigen.hpp`）、`bec_qcp`、`thermal_hall`、`disorder`、`stm`、`metts`、`frames`、`frame_benchmark`、`versor` と `clifford` と `statevector`（それぞれの `*_eigen.hpp` を含む）、`lattice_graph_components`、`symmetry_eigen.hpp`、`plateaus_eigen.hpp`
   - 欠陥、材料、センサー: `p1_bath`、`odmr_uncertainty`、`nv_stress`、`spin_stress`、`dfpt`、`elasticity`、`property_tensors`、`charge_neutrality`、`charge_environment`、`defect_screening`、`cef_superposition`
@@ -51,6 +55,9 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
+| `AUDIT_HANDOFF_WP45.md` | WP45 の作業表。症状、原因、直し方、テストの不足、CI の失敗の原因、直っていると確かめたもの |
+| `audit_repro_wp45.py` | WP45 の合格判定 `V24-1`、`V24-2`。`b0026e1` では 2 件とも FAIL です（種 24、7、2027）。環境変数 `AUDIT_SEED`（既定は 24）で無作為な条件が変わる |
+| `candidate_fixes_wp45.patch` | WP45 の 2 件と、小さいもの 2 つの試作（Python だけ）。`b0026e1` に `git apply docs/audits/candidate_fixes_wp45.patch` で当てられる |
 | `AUDIT_HANDOFF_WP44.md` | WP44 の作業表。症状、原因、直し方、テストの不足、直っていると確かめたもの |
 | `audit_repro_wp44.py` | WP44 の合格判定 `V23-1`。`a7f78dc` では FAIL です（種 23、7、2027）。環境変数 `AUDIT_SEED`（既定は 23）で無作為な条件が変わる |
 | `candidate_fixes_wp44.patch` | `V23-1` の試作（`src/equipoise/powder_xrd.py` だけ）。`a7f78dc` に `git apply docs/audits/candidate_fixes_wp44.patch` で当てられる。`candidate_fixes_wp43.patch` と一緒に当てられる |
@@ -1008,7 +1015,15 @@ EQUIPOISE_RANDOM_ED_SEED=7 PYTHONPATH=src:cpp python -m unittest tests.test_rand
 
 純 Python で確かめるときは、ビルドした `.so` を `cpp/` から外してください。`import equipoise` は、`cpp/` に `.so` があると自分で読み込みます。`RE-5` と `RE-18` の判定には C++ 拡張が必要です。`RE-44` は拡張だけの不具合なので、純 Python では PASS です。
 
-### WP44. WP42 の修正の手直し
+### WP45. WP43 と WP44 の修正の手直し
+
+作業表は [`AUDIT_HANDOFF_WP45.md`](AUDIT_HANDOFF_WP45.md)、合格判定は `audit_repro_wp45.py`、試作は `candidate_fixes_wp45.patch` です。
+
+```bash
+PYTHONPATH=src:cpp python docs/audits/audit_repro_wp45.py                       # 全件。10 秒ほど
+```
+
+### WP44. WP42 の修正の手直し（`b0026e1` で実装、残りは WP45）
 
 作業表は [`AUDIT_HANDOFF_WP44.md`](AUDIT_HANDOFF_WP44.md)、合格判定は `audit_repro_wp44.py`、試作は `candidate_fixes_wp44.patch` です。
 
@@ -1016,7 +1031,7 @@ EQUIPOISE_RANDOM_ED_SEED=7 PYTHONPATH=src:cpp python -m unittest tests.test_rand
 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp44.py                       # 30〜40 秒
 ```
 
-### WP43. WP41 と Round 3 の修正の手直し
+### WP43. WP41 と Round 3 の修正の手直し（`b0026e1` で実装、残りは WP45）
 
 作業表は [`AUDIT_HANDOFF_WP43.md`](AUDIT_HANDOFF_WP43.md)、合格判定は `audit_repro_wp43.py`、試作は `candidate_fixes_wp43.patch` です。
 

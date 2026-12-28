@@ -1,0 +1,187 @@
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -732,7 +732,7 @@
+         if self.is_tj_lattice and self.custom_bonds is None and self.custom_hoppings is None:
+             init_exp_tj = self._effective_explicit_keys()
+             if (
+-                "J" not in init_exp_tj
++                not {"J", "J_dimer"} & init_exp_tj
+                 and "U" not in init_exp_tj
+                 and abs(float(self.J)) < 1.0e-15
+                 and not bool((self.metadata or {}).get("allow_zero_J", False))
+@@ -748,7 +748,7 @@
+             self.J = 1.0
+         elif (
+             self.family == "spin1_haldane_chain"
+-            and "J" not in given
++            and not {"J", "J_dimer"} & given
+             and abs(float(self.J)) < 1.0e-15
+             and self.Jx is None
+             and self.Jy is None
+@@ -757,7 +757,7 @@
+             self.J = 1.0
+         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
+             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
+-        if self.custom_bonds is not None and self.family not in (
++        if self.custom_bonds is not None and len(self.custom_bonds) > 0 and self.family not in (
+             "custom_spin_lattice",
+             "custom_fermion_lattice",
+             "tj_lattice",
+@@ -776,7 +776,7 @@
+             raise ValueError(
+                 f"custom_bonds is not supported on {self.family!r}; use family={suggested!r}."
+             )
+-        if self.custom_hoppings is not None and self.family not in (
++        if self.custom_hoppings is not None and len(self.custom_hoppings) > 0 and self.family not in (
+             "custom_fermion_lattice",
+             "tj_lattice",
+         ):
+@@ -1133,7 +1133,7 @@
+             jp = 0.5 if self.J_prime is None else float(self.J_prime)
+             jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
+             return j_val, jz_val, jp, jzp
+-        j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 1.0
++        j_val = float(self.J) if (({"J", "J_dimer"} & exp) or abs(self.J) > 1.0e-15) else 1.0
+         jz_val = j_val if self.Jz is None else float(self.Jz)
+         jp = 0.0 if self.J_prime is None else float(self.J_prime)
+         jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
+@@ -2691,6 +2691,8 @@
+                 exp_m.add("hz")
+             if "boundary" in data and data["boundary"] is not None:
+                 exp_m.add("boundary")
++            if "J" not in kw:
++                exp_m -= {"J", "J_dimer"}  # entry removed or emptied: no longer given
+             meta["explicit_keys"] = sorted(exp_m)
+         kw["metadata"] = meta
+         return cls(**kw)
+@@ -2926,12 +2928,15 @@
+         if "J" in changed and "J_dimer" not in changed:
+             kwargs["J_dimer"] = None
+         if "J_dimer" in changed and "J" not in changed:
+-            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else 0.0
++            # None means "not given": back to the default of the field (`__post_init__` then sets that of the family).
++            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else type(self).J
+             explicit.discard("J")
++            if kwargs["J_dimer"] is None:
++                explicit.discard("J_dimer")
+         if "Jz" in changed and "Jz_dimer" not in changed:
+             kwargs["Jz_dimer"] = None
+         if "Jz_dimer" in changed and "Jz" not in changed:
+-            kwargs["Jz"] = float(kwargs["Jz_dimer"]) if kwargs["Jz_dimer"] is not None else 0.0
++            kwargs["Jz"] = kwargs["Jz_dimer"]
+             explicit.discard("Jz")
+         if "J_prime" in changed and "J_inter" not in changed:
+             kwargs["J_inter"] = None
+@@ -2945,6 +2950,17 @@
+             explicit.discard("Jz_prime")
+         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
+             kwargs["n_bosons"] = None
++        if changed and "explicit_keys" in raw_meta:
++            # `__post_init__` looks up which couplings were given: it must see the edited ones.
++            exp_updated = set(raw_meta["explicit_keys"]) | changed
++            if "sz_target" in changed and "two_sz" not in changed:
++                exp_updated.discard("two_sz")
++            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
++                if _al in changed and _nm not in changed:
++                    exp_updated.discard(_nm)
++                    if kwargs[_al] is None:
++                        exp_updated.discard(_al)
++            kwargs["metadata"] = {**raw_meta, "explicit_keys": sorted(exp_updated)}
+     else:
+         changed = set()
+         explicit = set(kwargs.keys())
+@@ -2957,14 +2973,6 @@
+ 
+     meta_wrapped = _SpecMetadataDict(self.metadata)
+     if is_dc_replace and changed:
+-        if "explicit_keys" in meta_wrapped:
+-            exp_updated = set(meta_wrapped["explicit_keys"]) | changed
+-            if "sz_target" in changed and "two_sz" not in changed:
+-                exp_updated.discard("two_sz")
+-            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
+-                if _al in changed and _nm not in changed:
+-                    exp_updated.discard(_nm)
+-            meta_wrapped["explicit_keys"] = sorted(exp_updated)
+         for ck in changed:
+             if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
+                 meta_wrapped.pop(ck, None)
+diff --git a/src/equipoise/powder_xrd.py b/src/equipoise/powder_xrd.py
+--- a/src/equipoise/powder_xrd.py
++++ b/src/equipoise/powder_xrd.py
+@@ -1222,6 +1222,15 @@
+         raw_dof = tt.size - jm.shape[1] - (2 if q_bg is not None else 0)
+         n_dof = max(1, raw_dof)
+         sig_n = float(np.linalg.norm(y_obs - y_fit)) / math.sqrt(n_dof)
++        if sig_obs is not None and raw_dof > 0:
++            # Residuals larger than the given sigma: another phase, a wrong profile, or sigma too small. Scale the errors.
++            chi2_red = (sig_n / float(sig_obs[0])) ** 2
++            if chi2_red > 1.0 + 5.0 * math.sqrt(2.0 / raw_dof):
++                sig_obs = sig_obs * math.sqrt(chi2_red)
++                unmix_warnings.append(
++                    f"The residuals exceed intensity_sigma (reduced chi^2 = {chi2_red:.3g}): the listed phases do not describe "
++                    "the data, or intensity_sigma is too small. The fraction errors were scaled by sqrt(chi^2)."
++                )
+         jn = np.maximum(np.linalg.norm(jm, axis=0), 1.0e-300)
+         if raw_dof < 0 or (raw_dof == 0 and sig_obs is None):
+             is_ident = False
+diff --git a/src/equipoise/superconducting_nambu.py b/src/equipoise/superconducting_nambu.py
+--- a/src/equipoise/superconducting_nambu.py
++++ b/src/equipoise/superconducting_nambu.py
+@@ -1396,7 +1396,7 @@
+         if symmetry_seed is None and not feedback_chi and max_gap > 1.0e-7:
+ 
+             def _plain_step(d_in: np.ndarray, m_in: float, eval_energy: bool) -> Tuple[np.ndarray, float, float]:
+-                """One plain iteration `d -> K phi(d)` and its variational grand-potential upper bound."""
++                """One plain iteration `d -> K phi(d)` and the mean-field energy of its result."""
+ 
+                 def _mesh(d: np.ndarray, m: float) -> Tuple[float, Dict[str, Any]]:
+                     if density is not None:
+@@ -1411,9 +1411,14 @@
+                 if not eval_energy:
+                     return d_s, m_s, math.nan
+                 m_s, ev_s = _mesh(d_s, m_s)
+-                # Variational pairing energy for d_s = K phi_s uses <phi_s, d_s> with the phi_s that produced d_s.
+-                om_s = float(ev_s["omega_kin_pair"]) - float(
+-                    np.real(np.mean(np.sum(np.conj(d_s) * phi_s, axis=(-2, -1))))
++                # Mean-field energy of the state with gap d_s: an upper bound of the minimum for any sign of the interaction
++                # (<phi, d_s> of the phi that made d_s would be a bound only for an interaction without repulsive part).
++                phi_s = np.asarray(ev_s["phi_k"], dtype=np.complex128)
++                k_phi = pauli_project_orbital_gap(
++                    _apply_static_pairing_convolution(phi_s, inf_r, pair_terms, c_k, c_mk_t), channel=ch
++                )
++                om_s = float(ev_s["omega_kin_pair"]) + float(
++                    np.real(np.mean(np.sum(np.conj(phi_s) * k_phi - 2.0 * np.conj(d_s) * phi_s, axis=(-2, -1))))
+                 )
+                 ce_s = (om_s + m_s * float(ev_s["density"]) - f_norm) if density is not None else (om_s - om_norm)
+                 return d_s, m_s, ce_s
+@@ -1440,17 +1445,25 @@
+                 returned = False
+                 res_try = math.inf
+                 it_plain = 0
+-                # Up to 60 steps to leave a saddle point; once the variational energy drops below cond_e, up to 600 to settle.
+-                for _ip in range(1, 601):
++                # A repulsive part of the interaction makes the plain iteration oscillate: reduce the step until it does not.
++                # Length 42 (60 full steps) to leave a saddle point; once the energy is below cond_e, up to 420 to settle.
++                step = 0.7
++                length = 0.0
++                d_step = np.zeros_like(d_try)
++                for _ip in range(1, 3001):
+                     it_plain = _ip
+                     want_energy = (_ip % 10 == 0)
+                     d_new, m_try, ce_new = _plain_step(d_try, m_try, want_energy)
+                     res_try = float(np.max(np.abs(d_new - d_try)))
+-                    d_try = 0.3 * d_try + 0.7 * d_new
++                    if float(np.real(np.vdot(d_step, d_new - d_try))) < 0.0:
++                        step = max(0.6 * step, 0.01)
++                    d_step = d_new - d_try
++                    d_try = d_try + step * d_step
++                    length += step
+                     if want_energy:
+                         ce_try = ce_new
+                         returned = _same_state(d_try, 1.0e-3)
+-                        if returned or (_ip >= 60 and ce_try >= cond_e - e_tol):
++                        if returned or (length >= 42.0 and ce_try >= cond_e - e_tol) or length >= 420.0:
+                             break
+                     if res_try <= float(tol) * max(1.0, float(np.max(np.abs(d_new)))):
+                         if not want_energy:
