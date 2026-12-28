@@ -2049,6 +2049,9 @@ def simulate_scheil_gulliver_crystallization(
     def _y_vec_for_state(state_moles: Dict[str, float], tk: float) -> Dict[str, float]:
         return solve_equilibrium_crystal_partitioning(liquid_model, sublattice, state_moles, tk)["site_fractions"]
 
+    # Composition of the crystal layer grown in the last accepted substep (used once the solutes are exhausted).
+    y_last_layer: Dict[str, float] = dict(y0)
+
     def _advance_rk4(
         state_moles: Dict[str, float],
         t_start: float,
@@ -2058,8 +2061,17 @@ def simulate_scheil_gulliver_crystallization(
         depth: int = 0,
     ) -> Tuple[Dict[str, float], Dict[str, float]]:
         """Adaptive 4th-order Runge-Kutta step for Scheil depletion + solvent evaporation."""
-        if dfu_step <= 0.0 and not any(v > 0.0 for v in devap_step.values()):
-            return dict(state_moles), {sp: 0.0 for sp in sublattice.species}
+        if dfu_step <= 0.0:
+            # Nothing crystallizes: only the scheduled evaporation leaves the melt (also when no solute is left).
+            st_ev = dict(state_moles)
+            for lc_e, de_v in devap_step.items():
+                if de_v > st_ev[lc_e] + mole_tol:
+                    raise ValueError(
+                        f"Scheil step exhausted liquid component {lc_e!r} by evaporation "
+                        f"(requested {de_v:.4e} mol, available {st_ev[lc_e]:.4e} mol at T={t_end:.2f} K)."
+                    )
+                st_ev[lc_e] = max(0.0, st_ev[lc_e] - de_v)
+            return st_ev, {sp: 0.0 for sp in sublattice.species}
 
         y1 = _y_vec_for_state(state_moles, t_start)
         # Check whether any active liquid component would drop by > 20% in one step; if so, subdivide!
@@ -2083,7 +2095,10 @@ def simulate_scheil_gulliver_crystallization(
                     max_rel_drop = drop
             elif depl_lc > mole_tol:
                 max_rel_drop = math.inf
-        if max_rel_drop > 0.20 and depth < 10:
+        rem_sub = sum(state_moles[lc] for lc in sub_liq_set)
+        is_terminal_leaf = rem_sub <= m_mult * dfu_step + 10.0 * mole_tol and rem_sub > 1.0e-7 * init_sub_moles
+        max_div_depth = 22 if is_terminal_leaf else 10
+        if max_rel_drop > 0.20 and depth < max_div_depth:
             t_mid_s = 0.5 * (t_start + t_end)
             half_evap = {k: 0.5 * v for k, v in devap_step.items()}
             st_mid, dm1 = _advance_rk4(state_moles, t_start, t_mid_s, 0.5 * dfu_step, half_evap, depth + 1)
@@ -2152,6 +2167,9 @@ def simulate_scheil_gulliver_crystallization(
             }
         if excess > mole_tol:
             raise ValueError(f"Scheil step exhausted the sublattice solutes at T={t_end:.2f} K.")
+        layer = sum(dm_sp.values())
+        if layer > 0.0:
+            y_last_layer.update({sp: dm_sp[sp] / layer for sp in sublattice.species})
         return st_out, dm_sp
 
     for k in range(1, len(temps)):
@@ -2171,7 +2189,7 @@ def simulate_scheil_gulliver_crystallization(
         if sum(n_liq[lc] for lc in sub_liq_set) <= mole_tol:
             for lc in sub_liq_set:
                 n_liq[lc] = 0.0
-            y_inst = dict(steps[-1].instantaneous_site_fractions)
+            y_inst = dict(y_last_layer)
         else:
             part_end = solve_equilibrium_crystal_partitioning(liquid_model, sublattice, n_liq, t_b)
             y_inst = dict(part_end["site_fractions"])

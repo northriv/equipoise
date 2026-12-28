@@ -798,20 +798,29 @@ def find_pairing_instability_temperature(
                 return pt_u
             raise
 
-        if auto_iter and not g_out["solutions"]["dynamic"]["converged"]:
-            g_out = run_flex_gap(
-                fr,
-                ns=ns_2d,
-                channel=ch,
-                vertices=("dynamic",),
-                n_eig=gap_n_eig,
-                max_iter=max(8 * int(gap_max_iter), 300),
-                tol=gap_tol,
-                nk_fs=nk_fs,
-                seed=int(seed) + eval_counter,
-                warm_start_noise=warm_start_noise,
-                use_cpp=use_cpp,
-            )
+        gap_iter_used = int(gap_max_iter)
+        # More iterations only as far as the Arnoldi basis fits the memory limit of the gap solver (4 GB).
+        n_state = int(np.prod(fr.state.h_k.shape)) + int(np.prod(fr.green.shape))
+        gap_iter_fit = int((4.0e9 - 96.0 * float(np.prod(fr.green.shape))) / (16.0 * n_state)) - 5
+        gap_iter_more = min(max(8 * int(gap_max_iter), 300), gap_iter_fit)
+        if auto_iter and gap_iter_more > int(gap_max_iter) and not g_out["solutions"]["dynamic"]["converged"]:
+            try:
+                g_out = run_flex_gap(
+                    fr,
+                    ns=ns_2d,
+                    channel=ch,
+                    vertices=("dynamic",),
+                    n_eig=gap_n_eig,
+                    max_iter=gap_iter_more,
+                    tol=gap_tol,
+                    nk_fs=nk_fs,
+                    seed=int(seed) + eval_counter,
+                    warm_start_noise=warm_start_noise,
+                    use_cpp=use_cpp,
+                )
+                gap_iter_used = gap_iter_more
+            except FluctuationPairingRefusal:
+                pass  # keep the unconverged result of the first solve
 
         dyn_entry = g_out["solutions"]["dynamic"]
         gsol: FlexGapSolution = dyn_entry["solution"]
@@ -822,7 +831,7 @@ def find_pairing_instability_temperature(
         )
         if target_irrep is not None and lam_val is None:
             n_eig_retry = max(int(gap_n_eig) * 3, 12)
-            retry_max_iter = max(int(gap_max_iter) * 8, 300)
+            retry_max_iter = min(max(int(gap_max_iter) * 8, 300), max(int(gap_max_iter), gap_iter_fit))
             if n_eig_retry > int(gap_n_eig):
                 try:
                     g_retry = run_flex_gap(
@@ -842,6 +851,7 @@ def find_pairing_instability_temperature(
                     )
                     dyn_retry = g_retry["solutions"]["dynamic"]
                     gsol = dyn_retry["solution"]
+                    gap_iter_used = retry_max_iter
                     lam_val, irrep_lbl, spm_flag = _pick_eigenvalue_and_label(
                         dyn_retry.get("classification", []),
                         dyn_retry.get("eigenvalues", []),
@@ -851,7 +861,7 @@ def find_pairing_instability_temperature(
                     pass
         if not gsol.converged:
             warnings_list.append(
-                f"FLEX gap eigensolver did not converge within max_iter={gap_max_iter} at kT={kt_val:.4g}."
+                f"FLEX gap eigensolver did not converge within max_iter={gap_iter_used} at kT={kt_val:.4g}."
             )
         if state_conv:
             warm_bank.append((math.log(kt_val), kt_val, hf_res if hf_res is not None else fr, gsol if gsol.converged else prev_gap))

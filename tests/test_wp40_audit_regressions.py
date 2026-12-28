@@ -94,6 +94,33 @@ class TestWP40AuditRegressions(unittest.TestCase):
             what="V19-1 Scheil full crystallization conservation",
         )
 
+        # analytic (V19-1 zero-solute flux branch): in a melt with inert solvent F=1.0, full solute
+        # crystallization exhausts X and Y while liquid F remains (both dE=0 and dE=0.055).
+        liq_flux = _ideal_liquid(["X", "Y", "F"])
+        for de_val in (0.0, 0.055):
+            sol_f = mg.SublatticePartitionSpec(
+                name="M",
+                site_multiplicity=1.0,
+                species=("X", "Y"),
+                liquid_component_map={"X": "X", "Y": "Y"},
+                site_energies_eV={"X": 0.0, "Y": de_val},
+            )
+            res_f = mg.simulate_scheil_gulliver_crystallization(
+                liquid_model=liq_flux,
+                sublattice=sol_f,
+                initial_melt_moles={"X": 0.35, "Y": 0.25, "F": 1.0},
+                temperatures_K=list(np.linspace(1300.0, 1100.0, 11)),
+                crystallized_formula_units_schedule=list(np.linspace(0.0, 0.60, 11)),
+                n_substeps=6,
+            )
+            exp_x = 0.35 / 0.60  # analytic: exact solute conservation when all 0.60 mol crystallizes
+            assert_falsifiable(
+                lambda v: within(abs(v - exp_x), 1.0e-5),
+                float(res_f.steps[-1].cumulative_site_fractions["X"]),
+                0.25 / 0.60,
+                what=f"V19-1 zero-solute flux branch dE={de_val}",
+            )
+
         # analytic (V19-1): strongly preferred trace solute (dE = -1.35 eV at 1200 K -> exp(-dE/kT) > 1e5)
         # is taken up completely without false exhaustion error.
         sol_trace = mg.SublatticePartitionSpec(
@@ -359,6 +386,25 @@ class TestWP40AuditRegressions(unittest.TestCase):
             rel_diff,
             0.2,
             what="V19-5 small-crystallite window independence",
+        )
+
+        # definition (V19-5 >15-deg broad-tail branch): at 2.0 nm, Fe (110) at 44.67 deg has tail >15 deg
+        # into [61.0, 64.0], which must match the wide [20.0, 110.0] simulation.
+        wide_2nm = pxrd.simulate_powder_xrd(
+            cryst, two_theta_min_deg=20.0, two_theta_max_deg=110.0, step_deg=0.1,
+            crystallite_size_nm=2.0, pseudo_voigt_eta=1.0, u_caglioti=0.0, v_caglioti=0.0, w_caglioti=0.01,
+        )
+        far_2nm = pxrd.simulate_powder_xrd(
+            cryst, two_theta_min_deg=61.0, two_theta_max_deg=64.0, step_deg=0.1,
+            crystallite_size_nm=2.0, pseudo_voigt_eta=1.0, u_caglioti=0.0, v_caglioti=0.0, w_caglioti=0.01,
+        )
+        w2_on_f = np.interp(far_2nm.two_theta_grid_deg, wide_2nm.two_theta_grid_deg, wide_2nm.absolute_profile_intensity)
+        rel_2nm = float(np.max(np.abs(w2_on_f - far_2nm.absolute_profile_intensity)) / np.max(wide_2nm.absolute_profile_intensity))
+        assert_falsifiable(
+            lambda d: within(d, 0.01),  # definition: 2 nm broad tails >15 deg outside window agree within 1%
+            rel_2nm,
+            0.2,
+            what="V19-5 2 nm broad-tail >15-deg window independence",
         )
 
         # definition (WP40 small item): Kalpha2 window metadata distinguishes ka1+ka2 vs ka2_only
