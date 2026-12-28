@@ -446,6 +446,7 @@ class RubyPairSpec:
         for bn in base_names:
             for sfx in own_suffixes:
                 all_own_valid.add(f"{bn}{sfx}")
+        all_own_valid_lower = {x.lower() for x in all_own_valid}
 
         accepted: Dict[str, Any] = {}
         suspicious: List[str] = []
@@ -463,24 +464,35 @@ class RubyPairSpec:
             ):
                 continue
             # Flag keys that look like misspelt pair parameters:
-            # 1) <known_pair_base>_<suffix> where <suffix> resembles a pair or unit suffix (e.g. 'J_4n', 'E0_3n', 'V_res_4n', 'J_cm')
-            # 2) close fuzzy match (len >= 7) to any valid key for this pair
+            # 1) case-only mismatch of a valid RubyPairSpec key (e.g. 'J_exc' for 'j_exc', 'J_4NN' for 'J_4nn')
+            # 2) missing underscore before a pair suffix (e.g. 'J4nn', 'E03nn')
+            # 3) RubyPairSpec-specific multi-character stem typo (e.g. 'V_resz', 'Jz_ex', 'Dg_ex')
+            # 4) <known_pair_base>_<suffix> where <suffix> starts with a pair-index digit ('J_4m') or resembles a pair/unit suffix ('J_4n', 'J_cm')
+            # 5) close fuzzy match (len >= 7) to any valid key for this pair
             pair_or_unit_suffixes = (
                 "1nn", "2nn", "3nn", "4nn", "n1", "n2", "pair_n1", "pair_n2",
                 "cm_inv", "cm", "mev", "mhz",
             )
+            k_low = k.lower()
+            looks_case_mismatch = k_low in all_own_valid_lower
+            looks_missing_underscore = any(
+                k_low.endswith(ps) and k[: -len(ps)] in base_names
+                for ps in ("1nn", "2nn", "3nn", "4nn", "pair_n1", "pair_n2")
+            )
+            looks_specific_stem = k.startswith(("V_res", "Jz_ex", "Dg_ex", "j_ex"))
             looks_prefixed = False
             for bn in base_names:
                 if k.startswith(f"{bn}_"):
                     sfx = k[len(bn) + 1 :].strip().lower()
                     if sfx and (
-                        sfx in pair_or_unit_suffixes
+                        (sfx[0].isdigit() and len(sfx) >= 2 and any(ch.isalpha() for ch in sfx))
+                        or sfx in pair_or_unit_suffixes
                         or bool(difflib.get_close_matches(sfx, pair_or_unit_suffixes, n=1, cutoff=0.6))
                     ):
                         looks_prefixed = True
                         break
             looks_close = len(k) >= 7 and bool(difflib.get_close_matches(k, all_own_valid, n=1, cutoff=0.84))
-            if looks_prefixed or looks_close:
+            if looks_case_mismatch or looks_missing_underscore or looks_specific_stem or looks_prefixed or looks_close:
                 suspicious.append(k)
         if suspicious:
             raise ValueError(

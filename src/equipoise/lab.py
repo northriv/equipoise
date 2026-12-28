@@ -757,6 +757,32 @@ class SpinModelSpec:
             self.J = 1.0
         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
+        if self.custom_bonds is not None and self.family not in (
+            "custom_spin_lattice",
+            "custom_fermion_lattice",
+            "tj_lattice",
+        ):
+            suggested = (
+                "custom_fermion_lattice"
+                if (
+                    self.is_fermionic
+                    or self.is_impurity
+                    or self.is_kondo_lattice
+                    or self.is_periodic_anderson
+                    or self.is_multilayer_hubbard
+                )
+                else "custom_spin_lattice"
+            )
+            raise ValueError(
+                f"custom_bonds is not supported on {self.family!r}; use family={suggested!r}."
+            )
+        if self.custom_hoppings is not None and self.family not in (
+            "custom_fermion_lattice",
+            "tj_lattice",
+        ):
+            raise ValueError(
+                f"custom_hoppings is not supported on {self.family!r}; use family='custom_fermion_lattice' or 'tj_lattice'."
+            )
         if self.is_bosonic and (
             bool(self.vacancy_sites)
             or self.impurity_site is not None
@@ -2568,11 +2594,17 @@ class SpinModelSpec:
         }
         kw: Dict[str, Any] = {}
         unknown: List[str] = []
+        saved_before = (data.get("metadata") or {}).get("_saved_values") or {}
         for k, v in data.items():
             key = alias_key_map.get(k, k)
             if key in allowed and v is not None:
                 if key in ("J", "Jz", "J_prime", "Jz_prime") and key in kw and abs(float(kw[key]) - float(v)) > 1.0e-12:
-                    raise ValueError(f"{key!r} and its second name are given with different values ({kw[key]!r}, {v!r}).")
+                    # A saved model dict holds the canonical key: if either entry still matches _saved_values, keep the edited one.
+                    old = saved_before.get(key)
+                    if old is not None and abs(float(v) - float(old)) <= 1.0e-12:
+                        continue
+                    if old is None or abs(float(kw[key]) - float(old)) > 1.0e-12:
+                        raise ValueError(f"{key!r} and its second name are given with different values ({kw[key]!r}, {v!r}).")
                 kw[key] = v
             elif key not in allowed and v is not None and k not in ("hx", "hz", "boundary", "P", "local_hilbert_dim", "B_cubic_resolved"):
                 unknown.append(str(k))
@@ -2894,18 +2926,22 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
         if "J_dimer" in changed and "J" not in changed:
+            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else 0.0
             explicit.discard("J")
         if "Jz" in changed and "Jz_dimer" not in changed:
             kwargs["Jz_dimer"] = None
         if "Jz_dimer" in changed and "Jz" not in changed:
+            kwargs["Jz"] = float(kwargs["Jz_dimer"]) if kwargs["Jz_dimer"] is not None else 0.0
             explicit.discard("Jz")
         if "J_prime" in changed and "J_inter" not in changed:
             kwargs["J_inter"] = None
         if "J_inter" in changed and "J_prime" not in changed:
+            kwargs["J_prime"] = kwargs["J_inter"]
             explicit.discard("J_prime")
         if "Jz_prime" in changed and "Jz_inter" not in changed:
             kwargs["Jz_inter"] = None
         if "Jz_inter" in changed and "Jz_prime" not in changed:
+            kwargs["Jz_prime"] = kwargs["Jz_inter"]
             explicit.discard("Jz_prime")
         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
             kwargs["n_bosons"] = None

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Multi-element aqueous Pourbaix (pH-Eh) stability diagrams and selective flux-leaching / wet-

@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Laboratory & synchrotron Powder X-Ray Diffraction (PXRD) simulator from `CrystalStructure`,
@@ -782,6 +782,10 @@ def unmix_multiphase_xrd_weights(
     - When `refine_lattice_strain=True` (default), optimizes per-phase isotropic unit-cell scale
       factors `eta_p in [1 - max_lattice_strain, 1 + max_lattice_strain]` in a permutation-
       invariant canonical phase order.
+    - `intensity_sigma` specifies the standard deviation of each observed intensity point (e.g.
+      `sqrt(expected_counts)` for counting data). When provided, unmixing performs weighted least
+      squares and `r_wp` is the weighted profile R-factor; otherwise, the fit is unweighted and
+      pointwise noise is estimated from the residuals.
     """
     if not reference_patterns:
         raise ValueError("reference_patterns must be non-empty.")
@@ -794,6 +798,14 @@ def unmix_multiphase_xrd_weights(
         sig_obs = np.asarray(intensity_sigma, dtype=np.float64).reshape(-1)
         if sig_obs.size != tt.size or not np.all(np.isfinite(sig_obs)) or np.any(sig_obs <= 0.0):
             raise ValueError("intensity_sigma must be a finite strictly positive array matching two_theta_deg length.")
+    # Weighted least squares when pointwise sigma is given: scale rows by sig_0 / sig_obs so scaled residuals
+    # have uniform standard deviation sig_0 and squared residual differences equal chi^2 differences.
+    row_w: Optional[np.ndarray] = None
+    if sig_obs is not None:
+        sig_0 = float(np.exp(np.mean(np.log(sig_obs))))
+        row_w = sig_0 / sig_obs
+        y_obs = y_obs * row_w
+        sig_obs = np.full(tt.size, sig_0)
 
     n_ph = len(reference_patterns)
     orig_names = tuple(phase_names) if phase_names is not None else tuple(
@@ -818,6 +830,8 @@ def unmix_multiphase_xrd_weights(
     if fit_linear_background:
         t_norm = (tt - float(np.mean(tt))) / max(1.0, float(np.max(tt) - np.min(tt)))
         bg_mat = np.column_stack([np.ones_like(tt), t_norm])
+        if row_w is not None:
+            bg_mat = bg_mat * row_w[:, None]
         q_bg, _ = np.linalg.qr(bg_mat)
         y_proj = y_obs - q_bg @ (q_bg.T @ y_obs)
     else:
@@ -826,6 +840,10 @@ def unmix_multiphase_xrd_weights(
         y_proj = y_obs
 
     def _col_for(pat: PowderXRDPattern, eta_p: float, w_scale: float = 1.0) -> np.ndarray:
+        col = _profile_for(pat, eta_p, w_scale)
+        return col if row_w is None else col * row_w
+
+    def _profile_for(pat: PowderXRDPattern, eta_p: float, w_scale: float) -> np.ndarray:
         use_refls = pat._profile_reflections if pat._profile_reflections else pat.reflections
         if use_refls:
             return _render_pattern_profile_on_grid(
@@ -1030,7 +1048,7 @@ def unmix_multiphase_xrd_weights(
         """One line that was broadened to cover two leaves a too large width: map the reference width as well."""
         return [width_scale] if not opt_width or abs(width_scale - 1.0) < 0.02 else [width_scale, 1.0]
 
-    other_minima: List[Tuple[np.ndarray, float]] = []  # (scales, residual) of every other refined start
+    other_minima: List[Tuple[np.ndarray, float, np.ndarray]] = []  # (scales, residual, fit) of every other refined start
     if (opt_strain or opt_width) and best_res > 1.0e-10 * y_norm:
         starts: List[Tuple[List[float], float]] = [([1.0 for _ in range(n_ph)], 1.0)]
 
@@ -1076,7 +1094,7 @@ def unmix_multiphase_xrd_weights(
 
         for e_s, w_s in starts:
             e_cand, w_cand, c_cand, sc_cand, yf_cand, r_cand = _joint_refine(e_s, w_s)
-            other_minima.append((np.asarray(sc_cand, dtype=np.float64), r_cand))
+            other_minima.append((np.asarray(sc_cand, dtype=np.float64), r_cand, yf_cand))
             if r_cand < best_res - 1.0e-14 * y_norm:
                 etas, width_scale, cols, scales, y_fit, best_res = (
                     e_cand,
@@ -1122,10 +1140,10 @@ def unmix_multiphase_xrd_weights(
                         e_new[i], e_new[j] = e_i, e_j
                         e_cand, w_cand, c_cand, sc_cand, yf_cand, r_cand = _joint_refine(e_new, w_g)
                         if r_cand < best_res * (1.0 - 1.0e-9):
-                            other_minima.append((np.asarray(scales, dtype=np.float64), best_res))
+                            other_minima.append((np.asarray(scales, dtype=np.float64), best_res, y_fit))
                             etas, width_scale, cols, scales, y_fit, best_res = e_cand, w_cand, c_cand, sc_cand, yf_cand, r_cand
                         else:
-                            other_minima.append((np.asarray(sc_cand, dtype=np.float64), r_cand))
+                            other_minima.append((np.asarray(sc_cand, dtype=np.float64), r_cand, yf_cand))
 
     s_sum_raw = float(np.sum(scales))
     if s_sum_raw <= 1.0e-300:
@@ -1205,12 +1223,12 @@ def unmix_multiphase_xrd_weights(
         n_dof = max(1, raw_dof)
         sig_n = float(np.linalg.norm(y_obs - y_fit)) / math.sqrt(n_dof)
         jn = np.maximum(np.linalg.norm(jm, axis=0), 1.0e-300)
-        if raw_dof <= 0 and sig_obs is None:
+        if raw_dof < 0 or (raw_dof == 0 and sig_obs is None):
             is_ident = False
             vol_err_canon = {nm: math.nan for nm in names}
             wt_err_canon = {nm: math.nan for nm in names}
             unmix_warnings.append(
-                f"Underdetermined PXRD unmixing ({tt.size} data points <= {jm.shape[1] + (2 if q_bg is not None else 0)} "
+                f"Underdetermined PXRD unmixing ({tt.size} data points vs {jm.shape[1] + (2 if q_bg is not None else 0)} "
                 "fitted parameters); phase-fraction uncertainties are undetermined."
             )
         else:
@@ -1257,11 +1275,33 @@ def unmix_multiphase_xrd_weights(
             # The fraction is also undetermined when another refined minimum describes the data equally well
             # (V19-7), or when the refined lattices and width compensate a change of a fraction by 0.1.
             f_best = s_vec / tot_s
-            var_n = max(var_sig_test, (1.0e-7 * y_norm) ** 2 / n_dof)
+            var_n = (1.0e-7 * y_norm) ** 2 / n_dof
+            # Pointwise noise variance: known sigma^2, constant residual variance, or signal-proportional counting-noise
+            # variance c0 + c1 * (y_fit - min(y_fit)) adopted when >3 sigma more likely.
+            if sig_obs is not None:
+                var_pt = sig_obs ** 2
+            else:
+                r2 = (y_obs - y_fit) ** 2 / (1.0 - lever)
+                v_cols = np.column_stack([np.ones_like(y_fit), y_fit - float(np.min(y_fit))])
+                var_pt = np.full(tt.size, max(float(np.mean(r2)), 1.0e-300))
+                v_sig = var_pt
+                for _ in range(5):
+                    v_w = float(np.min(v_sig)) / v_sig
+                    v_sig = v_cols @ _solve_nnls(v_cols * v_w[:, None], v_w * r2)
+                    v_sig = np.maximum(v_sig, 1.0e-6 * float(np.max(v_sig)) + 1.0e-300)
+                if float(np.sum(np.log(v_sig / var_pt) + r2 / v_sig - r2 / var_pt)) < -9.0:
+                    var_pt = v_sig
+
+            def _delta_chi2(r_o: float, y_o: np.ndarray) -> float:
+                """Chi-squared rise weighted by the local noise variance where the two candidate fits differ."""
+                d2 = (y_o - y_fit) ** 2
+                var_d = float(d2 @ var_pt) / max(float(np.sum(d2)), 1.0e-300)
+                return max(0.0, r_o ** 2 - best_res ** 2) / max(var_d, var_n, 1.0e-300)
+
             if is_ident and n_ph > 1:
-                for sc_o, r_o in other_minima:
+                for sc_o, r_o, y_o in other_minima:
                     f_o = sc_o / max(1.0e-300, float(np.sum(sc_o)))
-                    if (r_o ** 2 - best_res ** 2) / var_n <= 16.0 and float(np.max(np.abs(f_o - f_best))) > 0.1:
+                    if _delta_chi2(r_o, y_o) <= 16.0 and float(np.max(np.abs(f_o - f_best))) > 0.1:
                         is_ident = False
                         unmix_warnings.append(
                             f"Another lattice-strain solution (phase swap) with volume fractions "
@@ -1291,11 +1331,15 @@ def unmix_multiphase_xrd_weights(
                             e_t = list(etas)
                             e_t[i], e_t[j] = float(coarse_grid[k_i]), float(coarse_grid[k_j])
                             far.append((float(gain[k_i, k_j]), i, f_t, e_t, w_g))
-                        trials += sorted(far, key=lambda t: -t[0])[: 4 * len(grids)]
+                        # Select the best starts from each quarter of the pair fraction range so distant fractions are probed.
+                        f_ij = max(float(f_best[i] + f_best[j]), 1.0e-300)
+                        for q in range(4):
+                            band = [t for t in far if q <= 4.0 * t[2] / f_ij < q + 1]
+                            trials += sorted(band, key=lambda t: -t[0])[: 2 * len(grids)]
                 grow = 1.0  # error of the nonlinear problem over the linearized one
                 for _gain, i, f_t, e_t, w_g in trials:
-                    r_t = _joint_refine(e_t, w_g, tie=(i, f_t))[5]
-                    chi2_t, d_t = max(0.0, (r_t ** 2 - best_res ** 2) / var_n), abs(f_t - f_best[i])
+                    y_t, r_t = _joint_refine(e_t, w_g, tie=(i, f_t))[4:]
+                    chi2_t, d_t = _delta_chi2(r_t, y_t), abs(f_t - f_best[i])
                     if chi2_t < 16.0 or d_t <= 0.1 + 1.0e-9:
                         grow = max(grow, min(1.0, d_t / math.sqrt(max(chi2_t, d_t ** 2))) / max(sd_f[i], 1.0e-300))
                     if chi2_t < min((d_t / 0.1) ** 2, 16.0) * (1.0 - 1.0e-9):
@@ -1322,7 +1366,7 @@ def unmix_multiphase_xrd_weights(
         weight_fractions={nm: wt_canon[nm] for nm in orig_names},
         scale_factors={nm: sc_canon[nm] for nm in orig_names},
         r_wp=r_wp,
-        fitted_intensity=y_fit,
+        fitted_intensity=y_fit if row_w is None else y_fit / row_w,
         refined_lattice_scales={nm: eta_canon[nm] for nm in orig_names},
         refined_width_scale=float(width_scale),
         is_identifiable=is_ident,

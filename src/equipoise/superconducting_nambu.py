@@ -1055,6 +1055,7 @@ def run_nambu_bdg(
             f"feedback_chi=True is only supported for pairing_source='rpa' and channel='singlet' "
             f"(got pairing_source={src!r}, channel={ch!r}); feedback_chi is ignored."
         )
+        feedback_chi = False
 
     if src == "flex_static" and flex_result is not None:
         if not bool(getattr(flex_result, "converged", True)):
@@ -1393,6 +1394,36 @@ def run_nambu_bdg(
         # potential as well: push the state in directions of all pairing channels, follow the plain iteration, which
         # leaves a saddle point, and keep the state of lowest free energy.
         if symmetry_seed is None and not feedback_chi and max_gap > 1.0e-7:
+
+            def _plain_step(d_in: np.ndarray, m_in: float, eval_energy: bool) -> Tuple[np.ndarray, float, float]:
+                """One plain iteration `d -> K phi(d)` and its variational grand-potential upper bound."""
+
+                def _mesh(d: np.ndarray, m: float) -> Tuple[float, Dict[str, Any]]:
+                    if density is not None:
+                        return _solve_mu_nambu(h_k, d, float(density), float(kT), m, use_cpp=use_cpp)
+                    return m, _evaluate_nambu_bdg_mesh(h_k, d, m, float(kT), use_cpp=use_cpp)
+
+                m_s, ev_s = _mesh(d_in, m_in)
+                phi_s = np.asarray(ev_s["phi_k"], dtype=np.complex128)
+                d_s = pauli_project_orbital_gap(
+                    _apply_static_pairing_convolution(phi_s, inf_r, pair_terms, c_k, c_mk_t), channel=ch
+                )
+                if not eval_energy:
+                    return d_s, m_s, math.nan
+                m_s, ev_s = _mesh(d_s, m_s)
+                # Variational pairing energy for d_s = K phi_s uses <phi_s, d_s> with the phi_s that produced d_s.
+                om_s = float(ev_s["omega_kin_pair"]) - float(
+                    np.real(np.mean(np.sum(np.conj(d_s) * phi_s, axis=(-2, -1))))
+                )
+                ce_s = (om_s + m_s * float(ev_s["density"]) - f_norm) if density is not None else (om_s - om_norm)
+                return d_s, m_s, ce_s
+
+            def _same_state(d_in: np.ndarray, tol_rel: float) -> bool:
+                """Check equivalence to the current solution up to a global U(1) phase."""
+                ov = complex(np.vdot(delta_cur, d_in))
+                ph = ov / abs(ov) if abs(ov) > 0.0 else 1.0
+                return float(np.max(np.abs(d_in - ph * delta_cur))) < tol_rel * max_gap
+
             rng_s = np.random.default_rng(20)
             for _round in range(6):
                 noise = rng_s.normal(size=delta_cur.shape) + 1.0j * rng_s.normal(size=delta_cur.shape)
@@ -1404,58 +1435,41 @@ def run_nambu_bdg(
                     break
                 d_try = delta_cur + (0.3 if _round < 3 else 1.0) * max_gap / push_max * push
                 m_try = mu_cur
-                for _ in range(60):
-                    if density is not None:
-                        m_try, ev_try = _solve_mu_nambu(h_k, d_try, float(density), float(kT), m_try, use_cpp=use_cpp)
-                    else:
-                        ev_try = _evaluate_nambu_bdg_mesh(h_k, d_try, m_try, float(kT), use_cpp=use_cpp)
-                    d_new = pauli_project_orbital_gap(
-                        _apply_static_pairing_convolution(
-                            np.asarray(ev_try["phi_k"], dtype=np.complex128), inf_r, pair_terms, c_k, c_mk_t
-                        ),
-                        channel=ch,
-                    )
+                ce_try = math.inf
+                e_tol = 1.0e-6 * max(abs(cond_e), 1.0e-12)
+                returned = False
+                res_try = math.inf
+                it_plain = 0
+                # Up to 60 steps to leave a saddle point; once the variational energy drops below cond_e, up to 600 to settle.
+                for _ip in range(1, 601):
+                    it_plain = _ip
+                    want_energy = (_ip % 10 == 0)
+                    d_new, m_try, ce_new = _plain_step(d_try, m_try, want_energy)
+                    res_try = float(np.max(np.abs(d_new - d_try)))
                     d_try = 0.3 * d_try + 0.7 * d_new
-                _m, _ev, _mg, _om, ce_try = _eval_thermodynamics(d_try, m_try)
-                if ce_try >= cond_e - 1.0e-6 * max(abs(cond_e), 1.0e-12):
+                    if want_energy:
+                        ce_try = ce_new
+                        returned = _same_state(d_try, 1.0e-3)
+                        if returned or (_ip >= 60 and ce_try >= cond_e - e_tol):
+                            break
+                    if res_try <= float(tol) * max(1.0, float(np.max(np.abs(d_new)))):
+                        if not want_energy:
+                            _, m_try, ce_try = _plain_step(d_try, m_try, True)
+                            returned = _same_state(d_try, 1.0e-3)
+                        break
+                if returned or ce_try >= cond_e - e_tol:
                     continue
                 d_alt, m_alt, _ev_alt, conv_alt, res_alt, it_alt = _solve_from_seed(d_try, inf_r, pair_terms, False)
                 if conv_alt:
                     m_alt, ev_alt, mg_alt, om_alt, ce_alt = _eval_thermodynamics(d_alt, m_alt)
-                if conv_alt and ce_alt < min(cond_e, ce_try + 1.0e-6 * max(abs(ce_try), 1.0e-12)):
+                if not (conv_alt and ce_alt <= ce_try + e_tol) and res_try <= float(tol) * max(1.0, float(np.max(np.abs(d_try)))):
+                    # Anderson mixing returned to the saddle point; keep the converged plain-iteration state.
+                    d_alt, conv_alt, res_alt, it_alt = d_try, True, res_try, it_plain
+                    m_alt, ev_alt, mg_alt, om_alt, ce_alt = _eval_thermodynamics(d_alt, m_try)
+                if conv_alt and ce_alt < cond_e:
                     delta_cur, mu_cur, ev_sc, max_gap, om_sc, cond_e = d_alt, m_alt, ev_alt, mg_alt, om_alt, ce_alt
                     residual, it_done = res_alt, it_alt
                 else:
-                    # Plain damped fixed-point polish (cannot converge to an unstable saddle point)
-                    d_p, m_p = d_try.copy(), float(m_try)
-                    conv_p = False
-                    res_p = float("inf")
-                    it_p = 0
-                    for _ip in range(1, 401):
-                        it_p = _ip
-                        if density is not None:
-                            m_p, ev_p = _solve_mu_nambu(h_k, d_p, float(density), float(kT), m_p, use_cpp=use_cpp)
-                        else:
-                            ev_p = _evaluate_nambu_bdg_mesh(h_k, d_p, m_p, float(kT), use_cpp=use_cpp)
-                        d_nxt = pauli_project_orbital_gap(
-                            _apply_static_pairing_convolution(
-                                np.asarray(ev_p["phi_k"], dtype=np.complex128), inf_r, pair_terms, c_k, c_mk_t
-                            ),
-                            channel=ch,
-                        )
-                        sc_p = max(float(np.max(np.abs(d_nxt))), float(np.max(np.abs(d_p))), 1.0e-12)
-                        res_p = float(np.max(np.abs(d_nxt - d_p)))
-                        if res_p <= float(tol) * max(1.0, sc_p):
-                            d_p = d_nxt
-                            conv_p = True
-                            break
-                        d_p = 0.3 * d_p + 0.7 * d_nxt
-                    if conv_p:
-                        m_p, ev_p, mg_p, om_p, ce_p = _eval_thermodynamics(d_p, m_p)
-                        if ce_p < cond_e:
-                            delta_cur, mu_cur, ev_sc, max_gap, om_sc, cond_e = d_p, m_p, ev_p, mg_p, om_p, ce_p
-                            residual, it_done = res_p, it_p
-                            continue
                     warnings.append(
                         "The converged state is a saddle point: a state of lower free energy exists, but it did not converge."
                     )

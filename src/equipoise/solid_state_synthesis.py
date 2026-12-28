@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Solid-state powder reaction pathway analysis, pairwise interfacial kinetic-trap detection,

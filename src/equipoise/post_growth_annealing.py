@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Post-growth oxygen / halogen annealing, redox gas buffers (O2, H2/H2O, CO/CO2, solid getters),

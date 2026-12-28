@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 WP41 Regression Tests
@@ -100,9 +100,22 @@ class TestWP41AuditRegressions(unittest.TestCase):
             eq.SpinModelSpec.from_dict({**base, "J_prime": 0.8, "J_inter": 1.2, "J": 0.5})
         with self.assertRaises(ValueError):
             eq.SpinModelSpec.from_dict({**base, "J_inter": 1.2, "J_prime": 0.8, "J": 0.5})
-        # Control: equal values succeed
+        # Control: equal values succeed, and with_param / dataclasses.replace with aliases update the coupling
+        from dataclasses import replace as dc_replace
+
         sp_eq = eq.SpinModelSpec.from_dict({**base, "J": 0.5, "J_dimer": 0.5, "J_prime": 0.8, "J_inter": 0.8})
         self.assertTrue(within(abs(sp_eq.J - 0.5), 1.0e-12))  # definition: equal alias accepted
+        e_target = float(
+            eq.run_experiment(eq.SpinModelSpec(**base, J=1.15, J_prime=0.65), solver="ed")["observables"]["energy"]
+        )
+        e_wp = float(
+            eq.run_experiment(sp_eq.with_param("J_dimer", 1.15).with_param("J_inter", 0.65), solver="ed")["observables"]["energy"]
+        )
+        e_rep = float(
+            eq.run_experiment(dc_replace(sp_eq, J_dimer=1.15, J_inter=0.65), solver="ed")["observables"]["energy"]
+        )
+        assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_wp - e_target), 1.0, what="with_param alias J_dimer/J_inter")
+        assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_rep - e_target), 1.0, what="replace alias J_dimer/J_inter")
 
         # definition (WP41 small item): saved default-J models serialize J=1.0 and honor editing J -> 0.0
         for fam, extra in (
@@ -194,6 +207,69 @@ class TestWP41AuditRegressions(unittest.TestCase):
             what="V20-6 near-zero intercept standard error ratio",
         )
 
+    def test_v20_7_rotation_pattern_two_and_three_axis_63cu(self) -> None:
+        # definition (V20-7): 63Cu rotation pattern with 2 kHz noise finds nu_Q within 5% on 3 axes, and on 2 axes
+        # either finds nu_Q within 5% or warns of competing minima while fitting data accurately.
+        from equipoise.resonance import NMRProbe
+
+        rng = np.random.default_rng(207)
+        noise_mhz = 2.0e-3  # definition: 2.0 kHz measurement noise in MHz
+        q_true = np.array([[2.0245, -0.9021, -2.4541], [-0.9021, -2.1986, 0.6075], [-2.4541, 0.6075, 0.1741]])
+        k_true = 1.0e-3 * np.array([[-1.0243, 2.4335, 0.0512], [2.4335, -1.8465, -0.0944], [0.0512, -0.0944, -2.4459]])
+        angles = np.arange(6, dtype=np.float64) * 30.0
+        axes = [((0.0, 0.0, 1.0), (1.0, 0.0, 0.0)), ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), ((0.0, 1.0, 0.0), (0.0, 0.0, 1.0))]
+
+        def _sim_lines(k_mat: np.ndarray, q_mat: np.ndarray, n_ax: int) -> list[np.ndarray]:
+            probe = NMRProbe("63Cu", knight_shift_tensor=k_mat, nu_Q_tensor_MHz=q_mat)
+            out = []
+            for rot_ax, init_dir in axes[:n_ax]:
+                rp_res = probe.rotation_pattern(angles, rotation_axis=rot_ax, initial_direction=init_dir, b_ext_T=9.0)
+                out.append(
+                    np.array(
+                        [
+                            sorted(tr["freq_MHz"] for tr in sorted(t_ang, key=lambda z: -z["intensity"])[:3])
+                            for t_ang in rp_res["transitions_per_angle"]
+                        ],
+                        dtype=np.float64,
+                    )
+                )
+            return out
+
+        q_scale = float(np.max(np.abs(np.linalg.eigvalsh(q_true))))
+        for n_ax in (3, 2):
+            p_clean = _sim_lines(k_true, q_true, n_ax)
+            y_obs = [p + noise_mhz * rng.normal(size=p.shape) for p in p_clean]
+            scans = [
+                {"angles_deg": angles, "rotation_axis": a, "initial_direction": i, "b_ext_T": 9.0, "frequencies_MHz": y}
+                for (a, i), y in zip(axes[:n_ax], y_obs)
+            ]
+            res = fit_mod.fit_rotation_pattern_tensors("63Cu", scans)
+            q_fit = np.asarray(res["nu_Q_tensor_MHz"], dtype=np.float64)
+            k_fit = next(np.asarray(v, dtype=np.float64) for nm, v in res.items() if np.shape(v) == (3, 3) and "nu_Q" not in nm)
+            rel_q = float(min(np.max(np.abs(q_fit - q_true)), np.max(np.abs(q_fit + q_true)))) / q_scale
+            rms_fit = float(math.sqrt(np.mean([(u - y) ** 2 for u, y in zip(_sim_lines(k_fit, q_fit, n_ax), y_obs)])))
+            warn_msgs = list(res["certificate"].warnings) + [
+                a for a in res["discrete_ambiguities"] if not str(a).startswith("overall")
+            ]
+            warned = any(
+                s in str(w).lower() for w in warn_msgs for s in ("residual", "minimum", "minima", "ambig", "solution", "fit")
+            )
+            if n_ax == 3:
+                assert_falsifiable(
+                    lambda d: within(d, 0.05),  # definition: 3-axis control recovers nu_Q within 5%
+                    rel_q,
+                    0.5,
+                    what="V20-7 3-axis 63Cu nu_Q tensor recovery",
+                )
+            else:
+                self.assertTrue(rel_q < 0.05 or warned)
+                assert_falsifiable(
+                    lambda r: within(r, 3.0 * noise_mhz),  # definition: fitted pattern tracks observed frequencies
+                    rms_fit,
+                    0.2,
+                    what="V20-7 2-axis 63Cu data RMS residual",
+                )
+
     def test_v20_8_ternary_regular_solid_solution_unmixing_and_warning(self) -> None:
         # analytic (V20-8): ternary regular solution inside miscibility gap splits or warns, while miscible control stays single-phase
         kb = 8.617333262e-5  # ref: CODATA 2018 k_B in eV/K
@@ -246,6 +322,48 @@ class TestWP41AuditRegressions(unittest.TestCase):
         self.assertTrue((not r_gap.is_single_phase_deposition) or warned)
         self.assertGreater(0.22 / kbt, 2.0)  # analytic: regular-solution spinodal threshold omega > 2 k_B T
 
+        # Also verify explicit two-phase split compositions on a dilute-Al ternary tie line (Ga/In immiscible, Al miscible)
+        omega_bin = 0.21
+        lo_x, hi_x = 1.0e-12, 0.5 - 1.0e-9
+        for _ in range(120):
+            mid_x = 0.5 * (lo_x + hi_x)
+            if math.log(mid_x / (1.0 - mid_x)) + (omega_bin / kbt) * (1.0 - 2.0 * mid_x) < 0.0:
+                lo_x = mid_x
+            else:
+                hi_x = mid_x
+        ss_split = mg.SolidSolutionPhaseSpec(
+            "ss",
+            mg.SublatticePartitionSpec(
+                "s", 1.0, ("Ga", "In", "Al"),
+                {"Ga": "Ga", "In": "In", "Al": "Al"},
+                {"Ga": -1.2, "In": -1.2, "Al": -1.2},
+                {("Ga", "In"): omega_bin, ("Ga", "Al"): 0.0, ("In", "Al"): 0.0},
+            ),
+            {"As": 1.0},
+        )
+        gas_sym = vg.IdealGasMixtureModel([
+            vg.GasSpeciesSpec("Ar", {"Ar": 1.0}, standard_gibbs_fn=lambda T: -1.4),
+            vg.GasSpeciesSpec("Ga", {"Ga": 1.0}, standard_gibbs_fn=lambda T: 1.2),
+            vg.GasSpeciesSpec("In", {"In": 1.0}, standard_gibbs_fn=lambda T: 1.2),
+            vg.GasSpeciesSpec("Al", {"Al": 1.0}, standard_gibbs_fn=lambda T: 1.2),
+            vg.GasSpeciesSpec("As2", {"As": 2.0}, standard_gibbs_fn=lambda T: 0.4),
+        ])
+        r_split = vg.evaluate_cvd_deposition_point(
+            gas_sym, [ss_split],
+            {"Ar": 1.0, "Ga": 5.0e-4, "In": 5.0e-4, "Al": 2.0e-5, "As": 2.5e-3},
+            t_k, 0.2, feed_mode="elements",
+        )
+        self.assertFalse(r_split.is_single_phase_deposition)
+        splits = sorted(r_split.immiscible_phase_splits["ss"], key=lambda item: item[1]["Ga"])
+        self.assertEqual(len(splits), 2)
+        pair_sum = splits[0][1]["Ga"] + splits[0][1]["In"]
+        assert_falsifiable(
+            lambda err: within(err, 0.03),  # analytic: dilute-3rd-component tie line matches binary binodal within 3%
+            max(abs(splits[0][1]["Ga"] / pair_sum - lo_x), abs(splits[1][1]["Ga"] / pair_sum - (1.0 - lo_x))),
+            0.35,
+            what="V20-8 ternary two-phase split tie-line composition",
+        )
+
     def test_v20_9_nambu_bdg_triangular_escapes_saddle_to_chiral_d_plus_id(self) -> None:
         # analytic (V20-9): nearest-neighbor singlet pairing on a triangular lattice breaks TRS into chiral d+id
         bonds = [(1, 0), (0, 1), (-1, 1)]
@@ -269,7 +387,8 @@ class TestWP41AuditRegressions(unittest.TestCase):
             exchange_origin="independent_exchange",
         )
         nk = 12
-        res = sn.run_nambu_bdg(wtb, kern, kT=0.05, nk=(nk, nk), mu=0.95, pairing_source="bare", energy_unit="eV")
+        # mu=1.0 converges to the real d-wave saddle point without the V20-9 escape (lacking ~27% condensation energy)
+        res = sn.run_nambu_bdg(wtb, kern, kT=0.05, nk=(nk, nk), mu=1.0, pairing_source="bare", energy_unit="eV")
         self.assertTrue(res.converged)
         d_r = np.fft.ifft2(res.delta_k[..., 0, 0])
         b_amp = np.array([d_r[-a % nk, -c % nk] for a, c in bonds], dtype=np.complex128)
@@ -373,6 +492,28 @@ class TestWP41AuditRegressions(unittest.TestCase):
             rel_opt,
             0.5,
             what="FLEX optical conductivity coarse-grid accuracy",
+        )
+        # Verify DC optical conductivity stays consistent across 5, 20, and 40 meV output steps straddling omega = 0
+        dc_vals = []
+        for dw in (5.0, 20.0, 40.0):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                r_dw = ac.flex_real_frequency_arpes(
+                    flex,
+                    omegas_meV=np.arange(-400.0, 400.0 + 0.5 * dw, dw),
+                    eta_broadening_meV=4.0,
+                    compute_optical_conductivity=True,
+                    optical_omegas_meV=[0.0],
+                    wtb=wtb,
+                    lattice_vectors_A=lat,
+                )
+            dc_vals.append(float(np.asarray(r_dw.optical_conductivity, dtype=np.float64).reshape(-1)[0]))
+        dc_ref = float(sig_f.reshape(3, -1)[0, 0])
+        assert_falsifiable(
+            lambda r: within(r, 0.03),  # definition: 5/20/40 meV grids match fine-grid DC conductivity within 3%
+            float(worst([abs(v - dc_ref) / max(1.0e-12, abs(dc_ref)) for v in dc_vals])),
+            0.5,
+            what="FLEX DC optical conductivity step-size invariance (5/20/40 meV)",
         )
 
 

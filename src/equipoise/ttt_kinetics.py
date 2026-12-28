@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Classical Nucleation Theory (3D homogeneous & heterogeneous wetting cap), Kolmogorov-Johnson-

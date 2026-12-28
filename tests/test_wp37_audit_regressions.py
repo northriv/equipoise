@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """Regression tests for all 12 WP37 audit findings (RE-8, RE-22, RE-40..RE-49)."""
 

@@ -3643,6 +3643,10 @@ def apply_hydrostatic_pressure_to_structure(
     experimental `alpha-Al2O3` linear compressibilities `beta_a = 1.22e-3 GPa^-1`,
     `beta_c = 1.36e-3 GPa^-1` [Finger & Hazen, J. Appl. Phys. 49, 5823 (1978)] for `2 GPa`
     exchange-trend studies in `F8`).
+
+    In-plane vectors `a` and `b` scale by the `ab` compressibility while the spacing between
+    `ab` planes scales by the `c` compressibility (using the `ab`-plane normal `a x b` so
+    monoclinic and triclinic layers are compressed without in-plane distortion or layer tilt).
     """
     from dataclasses import replace as _dc_replace
     from .substitutional_lattice import resolve_crystal_structure
@@ -3661,10 +3665,15 @@ def apply_hydrostatic_pressure_to_structure(
     s_ab = (1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p) ** (-1.0 / 3.0)
     s_c = (1.0 + 3.0 * float(linear_compressibility_c_per_GPa) * p) ** (-1.0 / 3.0)
 
-    c_vec = np.asarray(struct.lattice_vectors_angstrom[2], dtype=np.float64)
+    # Unique compression axis is the ab-plane normal a x b (parallel to c for orthogonal/hexagonal cells,
+    # and perpendicular to the ab plane for monoclinic/triclinic cells).
+    c_vec = np.cross(
+        np.asarray(struct.lattice_vectors_angstrom[0], dtype=np.float64),
+        np.asarray(struct.lattice_vectors_angstrom[1], dtype=np.float64),
+    ).astype(np.float64)
     c_norm = float(np.linalg.norm(c_vec))
     if c_norm <= 1.0e-15:
-        raise ValueError("Degenerate c lattice vector in apply_hydrostatic_pressure_to_structure.")
+        raise ValueError("Degenerate ab plane in apply_hydrostatic_pressure_to_structure.")
     u_c = c_vec / c_norm
     strain_mat = s_ab * np.eye(3, dtype=np.float64) + (s_c - s_ab) * np.outer(u_c, u_c)
 

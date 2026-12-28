@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Round 3 Cross-Module Audit Regression Tests
@@ -166,6 +166,31 @@ class TestRound3AuditRegressions(unittest.TestCase):
             0.5,
             what="E3 rotation covariance of uniaxial compression",
         )
+        # analytic (V22-1): rotated monoclinic cell (beta = 108.8 deg) shrinks a, b by s_ab and layer spacing by s_c
+        beta_rad = math.radians(108.8)
+        lat_mono = np.array(
+            [[5.96, 0.0, 0.0], [0.0, 10.32, 0.0], [6.01 * math.cos(beta_rad), 0.0, 6.01 * math.sin(beta_rad)]],
+            dtype=np.float64,
+        ) @ rot
+        c_mono = ab.CrystalStructure(lat_mono, [ab.CrystalSite(0, "Ru0", "Ru", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))], "Ru")
+        p_mono = dfold.apply_hydrostatic_pressure_to_structure(
+            c_mono, 5.0, linear_compressibility_ab_per_GPa=0.004, linear_compressibility_c_per_GPa=0.020
+        )
+        s_ab_ref = (1.0 + 3.0 * 0.004 * 5.0) ** (-1.0 / 3.0)
+        s_c_ref = (1.0 + 3.0 * 0.020 * 5.0) ** (-1.0 / 3.0)
+        n0 = np.cross(lat_mono[0], lat_mono[1])
+        n1 = np.cross(p_mono.lattice_vectors_angstrom[0], p_mono.lattice_vectors_angstrom[1])
+        d0 = abs(float(lat_mono[2] @ n0)) / float(np.linalg.norm(n0))
+        d1 = abs(float(p_mono.lattice_vectors_angstrom[2] @ n1)) / float(np.linalg.norm(n1))
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),
+            max(
+                abs(float(np.linalg.norm(p_mono.lattice_vectors_angstrom[0]) / np.linalg.norm(lat_mono[0])) - s_ab_ref),
+                abs(d1 / d0 - s_c_ref),
+            ),
+            5.0e-3,
+            what="E3/V22-1 rotated monoclinic in-plane and layer-spacing compression",
+        )
 
     def test_r2_r4_u1_u3_open_system_ins_odmr_and_disorder(self) -> None:
         # analytic (R2): 2-state Markov generator exp(t M) = Pi + exp(-5t)(I - Pi) stays accurate at t = 1e11
@@ -222,6 +247,29 @@ class TestRound3AuditRegressions(unittest.TestCase):
             prob_obs,
             1.0 / 3.0,
             what="U1 Gauss-Hermite weighted threshold probability",
+        )
+        # Also verify sample_weights in no-distribution and Monte Carlo branches of average_callable_over_distributions
+        av_empty = osys.average_callable_over_distributions(lambda p: {"v": float(p["x"])}, {"x": 1.0}, {})
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-14),
+            abs(float(np.asarray(av_empty["sample_weights"]).reshape(-1)[0]) - 1.0),
+            1.0,
+            what="U1 empty-distribution unit sample_weights",
+        )
+        av_mc = osys.average_callable_over_distributions(
+            lambda p: {"v": float(p["x"]) ** 2},
+            {"x": 0.0},
+            {"x": {"kind": "gaussian", "mean": 0.0, "sigma": 1.0}},
+            method="monte_carlo",
+            n_samples=16,
+            seed=7,
+        )
+        w_mc = np.asarray(av_mc["sample_weights"], dtype=np.float64)
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-14),
+            float(np.max(np.abs(w_mc - (1.0 / 16.0)))),
+            1.0 / 16.0,
+            what="U1 Monte Carlo uniform normalized sample_weights",
         )
 
         # definition (U3): constant recovery curve with nonzero residual must report NaN r_squared
@@ -280,6 +328,15 @@ class TestRound3AuditRegressions(unittest.TestCase):
         )
         self.assertIsNotNone(r_b4.specific_heat_bias_corrected_J_per_mol_K)
         self.assertIsNotNone(r_b4.specific_heat_jackknife_bias_J_per_mol_K)
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: C_bias_corrected == C_raw - C_jackknife_bias
+            abs(
+                float(r_b4.specific_heat_bias_corrected_J_per_mol_K[0])
+                - (float(r_b4.specific_heat_J_per_mol_K[0]) - float(r_b4.specific_heat_jackknife_bias_J_per_mol_K[0]))
+            ),
+            abs(float(r_b4.specific_heat_jackknife_bias_J_per_mol_K[0])) + 1.0e-3,
+            what="L6 METTS jackknife bias-corrected specific heat identity",
+        )
 
         # definition (K3): LASSO alpha='auto' with 2 structures raises ValueError (no ZeroDivisionError)
         cs = ce.build_cluster_space(_simple_cell("O", (3.0, 3.0, 9.0)), {0: ("O", "F")}, pair_cutoff_angstrom=1.0)

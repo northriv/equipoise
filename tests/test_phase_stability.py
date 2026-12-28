@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 """
 Unit tests for `equipoise.phase_stability`: pure-NumPy (zero scipy) N-component convex hull,

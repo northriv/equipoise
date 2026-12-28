@@ -1,4 +1,4 @@
-# Copyright (c) 2026 Kentaro KITAGA
+# Copyright (c) 2026 Kentaro KITAGAWA
 # SPDX-License-Identifier: MIT
 r"""
 WP42 Regression Tests
@@ -86,9 +86,9 @@ class TestWP42AuditRegressions(unittest.TestCase):
                 list(np.linspace(0.0, a_m + b_m, n_pts)),
             )
             assert_falsifiable(
-                lambda rel: within(rel, 0.05),  # analytic: Scheil terminal layer approaches pure B within 5%
+                lambda rel: within(rel, 3.0e-3),  # analytic: terminal-leaf subdivision matches exact y0(A) within 0.3%
                 abs(r_full.max_instantaneous_drift / y0_a - 1.0),
-                0.5,
+                0.015,
                 what=f"V21-2 full crystallization drift ({n_pts} points)",
             )
             self.assertIsNotNone(r_full.decant_temperature_for_drift_limit_K)
@@ -137,6 +137,28 @@ class TestWP42AuditRegressions(unittest.TestCase):
             pl.evaluate_pourbaix_stability_point(
                 pool_pass, "Ag", 0.0, 0.879, available_ligand_elements=(), ligand_activities_M={"Cl": 0.1}
             )
+        # Verify target-phase stability also honors ligand_activities_M inside find_selective_leaching_window:
+        # At Eh = 0.255 V, Ag + Cl- -> AgCl + e- (E0 = 0.2223 V at 1 M Cl-) is above E0 by 32.7 mV (> 10 meV/atom) at 1 M Cl-,
+        # so Ag passivates/corrodes at [Cl-] = 2.0 M (window closed), whereas at [Cl-] = 1e-3 M E shifts up by +0.177 V
+        # keeping target Ag stable while flux Zn dissolves (window open).
+        pool_tgt = pool_pass + [
+            pl.PourbaixSpeciesSpec("Zn", "solid", {"Zn": 1.0}, 0.0),
+            kj("Zn2+", "aqueous", {"Zn": 1.0}, -147.06, 2),  # ref: NBS/Pourbaix Zn2+(aq)
+        ]
+        w_dilute_cl = pl.find_selective_leaching_window(
+            pool_tgt, "Ag", "Zn", [0.0],
+            eh_V_for_pH_fn=lambda _ph: 0.255,
+            available_ligand_elements=("Cl",),
+            ligand_activities_M={"Cl": 1.0e-3},
+        )
+        w_conc_cl = pl.find_selective_leaching_window(
+            pool_tgt, "Ag", "Zn", [0.0],
+            eh_V_for_pH_fn=lambda _ph: 0.255,
+            available_ligand_elements=("Cl",),
+            ligand_activities_M={"Cl": 2.0},
+        )
+        self.assertTrue(w_dilute_cl.has_selective_window)
+        self.assertFalse(w_conc_cl.has_selective_window)
 
         # analytic (V21-4): ligand-bearing flux A3BCl6 (10 non-(O,H) atoms) has identical driving force per non-(O,H) atom
         # whether Cl is declared open or not.
@@ -224,20 +246,65 @@ class TestWP42AuditRegressions(unittest.TestCase):
         self.assertFalse(r_few.is_identifiable)
         self.assertTrue(math.isnan(r_few.volume_fraction_errors["Al"]))
 
-        # definition (V21-6 optional intensity_sigma): explicit pointwise sigma yields finite accurate SE
+        # definition (V21-6 optional intensity_sigma): explicit pointwise sigma yields SE matching empirical scatter
         y_sig = 2500.0 * y0 + 20.0
         sig_pt = np.sqrt(y_sig)
-        r_sig = pxrd.unmix_multiphase_xrd_weights(
-            pat_al.two_theta_grid_deg, y_sig + sig_pt * rng.normal(size=y_sig.size), [pat_al, pat_cu],
-            phase_names=["Al", "Cu"], refine_lattice_strain=False, refine_peak_width=False, intensity_sigma=sig_pt,
+        vals_sig = []
+        for _ in range(30):
+            r_sig = pxrd.unmix_multiphase_xrd_weights(
+                pat_al.two_theta_grid_deg, y_sig + sig_pt * rng.normal(size=y_sig.size), [pat_al, pat_cu],
+                phase_names=["Al", "Cu"], refine_lattice_strain=False, refine_peak_width=False, intensity_sigma=sig_pt,
+            )
+            self.assertTrue(r_sig.is_identifiable)
+            vals_sig.append((r_sig.volume_fractions["Al"], r_sig.volume_fraction_errors["Al"]))
+        f_sig, e_sig = np.array(vals_sig).T
+        assert_falsifiable(
+            lambda q: 0.65 < q < 1.5,  # analytic: WLS standard error matches empirical scatter within [0.65, 1.5]
+            float(f_sig.std(ddof=1) / e_sig.mean()),
+            3.5,
+            what="V21-6 explicit intensity_sigma SE vs empirical scatter",
         )
-        self.assertTrue(r_sig.is_identifiable)
-        self.assertTrue(math.isfinite(r_sig.volume_fraction_errors["Al"]) and r_sig.volume_fraction_errors["Al"] > 0.0)
 
-        # definition (V21-7 & V21-9): identical lattices must never be identifiable, whereas distinct 0.2% Au/Ag
-        # with low noise recovers the true fraction and stays identifiable
+        # definition (V21-7): strained 0.2% Ag/Au pair (strains +-0.32%) finds global minimum with chi^2 close to true pattern
         a0 = 4.08
         p_au = pxrd.simulate_powder_xrd(_cubic_crystal(a0, "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_ag_02 = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.002, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_au_str = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * (1.0 + 0.0032), "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_ag_str = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.002 * (1.0 - 0.0031), "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        y_clean_7 = 0.37 * p_au_str.absolute_profile_intensity + 0.63 * p_ag_str.absolute_profile_intensity
+        y_clean_7 = y_clean_7 / float(np.max(y_clean_7))
+        noise_7 = 0.003 * rng.normal(size=y_clean_7.size)
+        y_obs_7 = y_clean_7 + noise_7
+        r_v7 = pxrd.unmix_multiphase_xrd_weights(
+            p_au.two_theta_grid_deg, y_obs_7, [p_au, p_ag_02], phase_names=["Au", "Ag"], max_lattice_strain=0.005
+        )
+        dchi2_v7 = (float(np.linalg.norm(y_obs_7 - r_v7.fitted_intensity)) ** 2 - float(np.linalg.norm(noise_7)) ** 2) / (0.003 ** 2)
+        assert_falsifiable(
+            lambda c: c < 20.0,  # definition: global lattice-pair minimum fits at least as well as true noiseless profile (+20 chi^2)
+            dchi2_v7,
+            150.0,
+            what="V21-7 2D coarse lattice-pair global minimum search",
+        )
+
+        # definition (V21-8): profile-likelihood nonlinear refit catches strained Al/Pt near-degeneracy
+        rng_v8 = np.random.default_rng(100004)
+        a_v8 = float(rng_v8.uniform(3.6, 4.1))
+        q_v8 = rng_v8.uniform(-0.003, 0.003, 2)
+        p_al_ref = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8, "Al"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_pt_ref = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026, "Pt"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        s_al = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * (1.0 + float(q_v8[0])), "Al"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
+        s_pt = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026 * (1.0 + float(q_v8[1])), "Pt"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
+        y_v8 = 0.39 * s_al + 0.61 * s_pt
+        y_v8 = y_v8 / float(np.max(y_v8)) + 0.004 * rng_v8.normal(size=y_v8.size)
+        r_v8 = pxrd.unmix_multiphase_xrd_weights(p_al_ref.two_theta_grid_deg, y_v8, [p_al_ref, p_pt_ref], phase_names=["Al", "Pt"])
+        self.assertFalse(
+            r_v8.is_identifiable
+            and not r_v8.warnings
+            and abs(r_v8.volume_fractions["Al"] - 0.39) > max(0.15, 4.0 * r_v8.volume_fraction_errors["Al"])
+        )
+
+        # definition (V21-9): identical lattices must never be identifiable, whereas distinct 0.23% Au/Ag
+        # even at 1.0% noise (where 2% of residual norm^2 would be ~64 >> 16) stays identifiable!
         p_ag_same = pxrd.simulate_powder_xrd(_cubic_crystal(a0, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
         y_same = 0.6 * p_au.absolute_profile_intensity + 0.4 * p_ag_same.absolute_profile_intensity
         y_same = y_same / float(np.max(y_same)) + 0.01 * rng.normal(size=y_same.size)
@@ -246,18 +313,18 @@ class TestWP42AuditRegressions(unittest.TestCase):
         )
         self.assertFalse(r_same.is_identifiable)
 
-        p_ag_sep = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.0022, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_ag_sep = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.0023, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
         y_sep = 0.52 * p_au.absolute_profile_intensity + 0.48 * p_ag_sep.absolute_profile_intensity
-        y_sep = y_sep / float(np.max(y_sep)) + 0.004 * rng.normal(size=y_sep.size)
+        y_sep = y_sep / float(np.max(y_sep)) + 0.01 * np.random.default_rng(909).normal(size=y_sep.size)
         r_sep = pxrd.unmix_multiphase_xrd_weights(
             p_au.two_theta_grid_deg, y_sep, [p_au, p_ag_sep], phase_names=["Au", "Ag"], refine_peak_width=False
         )
         self.assertTrue(r_sep.is_identifiable)
         assert_falsifiable(
-            lambda err: within(err, 0.05),  # definition: accurate global minimum within 5%
+            lambda err: within(err, 0.06),  # definition: accurate global minimum within 6% at 1% noise
             abs(r_sep.volume_fractions["Au"] - 0.52),
             0.35,
-            what="V21-7/V21-9 0.22% Au/Ag global unmixing accuracy",
+            what="V21-9 0.23% Au/Ag 1%-noise identifiability",
         )
 
     def test_v21_10_flex_instability_memory_capped_retry_and_ampoule_warning(self) -> None:

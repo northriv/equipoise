@@ -1947,6 +1947,11 @@ def simulate_scheil_gulliver_crystallization(
 
     Optional `evaporated_solvent_moles_schedule` specifies cumulative evaporated moles of volatile
     flux components at each schedule grid point.
+
+    `decant_temperature_for_drift_limit_K` linearly interpolates between consecutive schedule points
+    where the instantaneous site-fraction drift crosses `drift_tolerance_site_frac` (err on the
+    higher-temperature / conservative decanting side on coarse grids; use a finer `temperatures_K`
+    schedule when precise decant temperatures are required).
     """
     temps = [_check_finite(t, "temperatures_K") for t in temperatures_K]
     n_sched = [_check_finite(v, "crystallized_formula_units_schedule") for v in crystallized_formula_units_schedule]

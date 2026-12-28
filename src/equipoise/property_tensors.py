@@ -152,14 +152,14 @@ def property_tensor_projector(
     )
     if not has_ident_plus_one:
         raise ValueError("operations must contain the identity matrix I_3 with character chi(I) == 1")
-    for i, r_i in enumerate(ops):
-        for j, r_j in enumerate(ops):
-            prod = r_i @ r_j
-            matches = [k for k, r_k in enumerate(ops) if np.allclose(prod, r_k, atol=1.0e-6)]
-            if not matches:
-                raise ValueError("operations are not closed under matrix multiplication (not a group)")
-            if not any(abs(float(chars[i]) * float(chars[j]) - float(chars[k])) <= 1.0e-6 for k in matches):
-                raise ValueError("characters do not satisfy chi(g h) == chi(g) chi(h) (not a 1D representation)")
+    stack = np.stack([np.asarray(r, dtype=np.float64) for r in ops])
+    for i in range(len(ops)):
+        # same[j, k] is True wherever g_i @ g_j matches g_k
+        same = np.max(np.abs((stack[i] @ stack)[:, None] - stack[None]), axis=(-2, -1)) <= 1.0e-5
+        if not np.all(np.any(same, axis=1)):
+            raise ValueError("operations are not closed under matrix multiplication (not a group)")
+        if not np.all(np.any(same & (np.abs(chars[i] * chars[:, None] - chars[None, :]) <= 1.0e-6), axis=1)):
+            raise ValueError("characters do not satisfy chi(g h) == chi(g) chi(h) (not a 1D representation)")
     dim = 3 ** len(kk)
     proj = np.zeros((dim, dim))
     for r, c in zip(ops, chars):

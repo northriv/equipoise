@@ -2,11 +2,21 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
-## [Unreleased] (WP42 + WP41 + WP40 + WP39)
+## [Unreleased] (WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
 
-Remediates the WP42 verification findings (`V21-1`–`V21-10` and small items from `AUDIT_HANDOFF_WP42.md`) across Scheil crystallization, Pourbaix leaching with open ligands, powder XRD back-scattering/unmixing SEs/identifiability, FLEX instability memory-capped gap retries, and ampoule external-overpressure warnings; also includes WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
+Remediates the WP44 (`V23-1`) and WP43 (`V22-1`–`V22-4`) verification findings across monoclinic/triclinic hydrostatic compression, Nambu-BdG variational saddle-point checks and ignored `feedback_chi` flags, saved `SpinModelSpec` alias edits, `property_tensor_projector` group-closure speed, and Poisson counting-noise PXRD identifiability / weighted least squares; also includes WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
 ### Fixed
+
+- **WP44 remediation (`equipoise.powder_xrd`, `equipoise.melt_growth`, `tests/test_wp44_audit_regressions.py`, `tests/test_wp42_audit_regressions.py`)**:
+  - Updated `unmix_multiphase_xrd_weights` for Poisson counting noise (`V23-1`): switched `intensity_sigma` fits to weighted least squares (returning unscaled `fitted_intensity` and weighted $R_{wp}$), evaluated $\Delta\chi^2$ using the difference-weighted local noise variance (`c0 + c1 * signal` adopted via $3\sigma$ likelihood ratio when `intensity_sigma` is omitted), stratified profile-likelihood trial fractions across all four quarters of the pair fraction range, documented `intensity_sigma`, and forced `NaN` fraction uncertainties (`is_identifiable=False`) when `raw_dof < 0` even with `intensity_sigma`.
+  - Documented schedule-grid linear interpolation in `simulate_scheil_gulliver_crystallization` (`decant_temperature_for_drift_limit_K`), fixed truncated copyright headers across 14 Python files, strengthened `tests/test_wp42_audit_regressions.py`, and added `tests/test_wp44_audit_regressions.py`.
+
+- **WP43 remediation (`equipoise.downfolding`, `equipoise.superconducting_nambu`, `equipoise.lab`, `equipoise.property_tensors`, `equipoise.ruby_pair`, `tests/test_wp43_audit_regressions.py`, `tests/test_wp41_audit_regressions.py`, `tests/test_round3_audit_regressions.py`)**:
+  - Oriented the unique compression axis in `apply_hydrostatic_pressure_to_structure` along the `ab`-plane normal `a x b` so monoclinic and triclinic cells scale in-plane lengths by `s_ab` and interlayer spacing by `s_c` without tilting layers (`V22-1`).
+  - Evaluated the variational pairing energy functional (`d_s = K phi_s` paired with `phi_s`) with global-phase-invariant return detection in the `run_nambu_bdg` saddle-point escape check (`V22-2`), and cleared `feedback_chi = False` after warning when `feedback_chi` is unsupported (`V22-3`).
+  - Resolved edited Shastry–Sutherland coupling aliases (`J_dimer`, `J_inter`, `Jz_dimer`, `Jz_inter`) against `metadata["_saved_values"]` in `SpinModelSpec.from_dict` (`V22-4`) and refused unsupported `custom_bonds` / `custom_hoppings` on non-custom model families.
+  - Vectorized the group-closure and 1D-character check in `property_tensor_projector` (~100x speedup on 48-element `m-3m`), expanded `RubyPairSpec.with_dynamic_engine_updates` typo detection (`J_4m`, `J4nn`, `V_resz`, `Jz_ex`, `J_exc`, `Dg_ex`, `J_4NN`), strengthened `tests/test_wp41_audit_regressions.py` and `tests/test_round3_audit_regressions.py`, and added `tests/test_wp43_audit_regressions.py`.
 
 - **WP42 remediation (`equipoise.melt_growth`, `equipoise.pourbaix_leaching`, `equipoise.powder_xrd`, `equipoise.fluctuation_instability`, `equipoise.container_compatibility`, `tests/test_wp42_audit_regressions.py`, `tests/test_wp40_audit_regressions.py`)**:
   - Handled post-solute-exhaustion pure solvent evaporation (`V21-1`) and tracked the final crystallized layer composition (`y_last_layer`) for accurate full-crystallization `max_instantaneous_drift` and `decant_temperature_for_drift_limit_K` (`V21-2`) in `simulate_scheil_gulliver_crystallization`.
