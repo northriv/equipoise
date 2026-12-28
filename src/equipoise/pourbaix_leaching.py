@@ -239,6 +239,9 @@ def _missing_aqueous_elements_for(
     Return non-(O, H) elements of `phases` that cannot be dissolved into reachable aqueous species
     from `species_pool` (checking stoichiometric feasibility via non-negative LP so complexed ions
     such as `AX(aq)` with no available source of ligand `X` do not falsely satisfy coverage).
+
+    `available_ligand_elements` lists non-(O, H) ligand elements (e.g. `("Cl",)`) supplied by the
+    wash solution that may enter aqueous complexes or competing ligand-bearing solids.
     """
     lig_set = {str(el) for el in available_ligand_elements if str(el) not in ("O", "H")}
     missing: set[str] = set()
@@ -318,11 +321,17 @@ def evaluate_pourbaix_stability_point(
     aqueous_activity_M: float = 1.0e-6,
     h2o_gibbs_eV: float = H2O_LIQUID_GIBBS_298_EV,
     available_ligand_elements: Sequence[str] = (),
+    ligand_activities_M: Optional[Mapping[str, float]] = None,
 ) -> PourbaixPointReport:
     """
     Evaluate the exact multi-element Pourbaix decomposition driving force `Delta G_pbx(pH, E_h)`
     [meV / non-(O,H) atom] of `query_phase` against all competing solids and aqueous ions in
     `species_pool` via convex-hull minimization over the non-(O, H) element simplex.
+
+    `available_ligand_elements` (e.g. `("Cl",)`) are drawn from the solution at the chemical potential
+    of their most stable dissolved single-element species (e.g. `Cl-`) in `species_pool`, using
+    `ligand_activities_M[el]` when provided or `aqueous_activity_M` otherwise. Energies are always
+    normalized per non-`(O, H)` atom of `query_phase` (including any ligand atoms in `query_phase`).
     """
     if not species_pool:
         raise ValueError("species_pool must be non-empty.")
@@ -330,17 +339,34 @@ def evaluate_pourbaix_stability_point(
     if query_phase not in by_name:
         raise ValueError(f"query_phase {query_phase!r} not found in species_pool.")
 
+    lig_set = {str(el) for el in available_ligand_elements if str(el) not in ("O", "H")}
+    lig_acts: Dict[str, float] = {}
+    if ligand_activities_M is not None:
+        for k_l, v_l in ligand_activities_M.items():
+            el_l = str(k_l)
+            if el_l not in lig_set:
+                raise ValueError(
+                    f"ligand_activities_M key {el_l!r} must be declared in available_ligand_elements "
+                    f"(got {sorted(lig_set)})."
+                )
+            lig_acts[el_l] = _check_positive_finite(v_l, f"ligand_activities_M[{el_l!r}]")
+
     entries: List[PhaseThermodynamicEntry] = []
     for sp in species_pool:
         non_oh = {el: float(cnt) for el, cnt in sp.composition.items() if el not in ("O", "H") and float(cnt) > 0.0}
         if not non_oh:
             continue
+        act_use = aqueous_activity_M
+        if sp.phase_type == "aqueous" and len(non_oh) == 1:
+            sole_el = next(iter(non_oh))
+            if sole_el in lig_acts:
+                act_use = lig_acts[sole_el]
         psi = evaluate_pourbaix_species_potential(
             sp,
             pH,
             eh_V,
             temperature_K=temperature_K,
-            aqueous_activity_M=aqueous_activity_M,
+            aqueous_activity_M=act_use,
             h2o_gibbs_eV=h2o_gibbs_eV,
         )
         entries.append(PhaseThermodynamicEntry(name=sp.name, composition=non_oh, energy_eV_per_fu=psi))
@@ -375,6 +401,9 @@ def evaluate_pourbaix_stability_point(
 
     rep = compute_convex_hull_stability(entries)
     pt = rep.point_by_name(query_phase)
+    # Energies stay per non-(O, H) atom of the query phase, ligand atoms included.
+    q_non_oh = sum(float(v) for el, v in by_name[query_phase].composition.items() if el not in ("O", "H"))
+    per_atom = float(next(e for e in entries if e.name == query_phase).atoms_per_fu) / q_non_oh
     decomp_raw = {str(k): float(v) for k, v in pt.decomposition_formula_coefficients.items() if abs(float(v)) > 1.0e-9}
 
     if pt.is_stable:
@@ -443,7 +472,7 @@ def evaluate_pourbaix_stability_point(
         phase_name=query_phase,
         pH=float(pH),
         eh_V=float(eh_V),
-        energy_above_pourbaix_hull_meV_per_atom=float(pt.energy_above_hull_meV_per_atom),
+        energy_above_pourbaix_hull_meV_per_atom=float(pt.energy_above_hull_meV_per_atom) * per_atom,
         is_thermodynamically_stable=bool(pt.is_stable),
         decomposition_products=decomp,
         dissolved_aqueous_products=aq_prods,
@@ -486,6 +515,7 @@ def find_selective_leaching_window(
     include_builtin_aqueous_ions: bool = False,
     h2o_gibbs_eV: float = H2O_LIQUID_GIBBS_298_EV,
     available_ligand_elements: Sequence[str] = (),
+    ligand_activities_M: Optional[Mapping[str, float]] = None,
 ) -> SelectiveLeachingWindowReport:
     """
     Scan `pH_values` (defaulting to aerated open-circuit water potential `E_OER(pH) - 0.35 V`)
@@ -493,6 +523,10 @@ def find_selective_leaching_window(
     species (without precipitating secondary insoluble solids) while `target_phase` remains
     thermodynamically stable or within passive metastability limits.
 
+    `available_ligand_elements` (e.g. `("Cl",)`) declares open aqueous ligand elements supplied by
+    the wash solution; their chemical potentials are set by their free dissolved species in
+    `species_pool` (at `ligand_activities_M[el]` if provided, else `aqueous_activity_M`), and both
+    dissolved complexes and competing ligand-bearing passivating solids (e.g. `AgCl`) are included.
     If any non-`(O, H)` element of `target_phase` or `flux_phase` has no aqueous species in the
     pool, raises `ValueError` rather than falsely treating the missing element as immune to dissolution.
     """
@@ -521,7 +555,7 @@ def find_selective_leaching_window(
             if nm in by_name:
                 continue
             ion_els = {el for el, cnt in ion.composition.items() if el not in ("O", "H") and float(cnt) > 0.0}
-            if ion_els and ion_els <= req_els:
+            if ion_els and ion_els <= (req_els | {str(el) for el in available_ligand_elements}):
                 pool.append(ion)
                 by_name[nm] = ion
 
@@ -537,7 +571,13 @@ def find_selective_leaching_window(
             "(add aqueous species for those elements or pass include_builtin_aqueous_ions=True)."
         )
 
-    solid_pool = [sp for sp in pool if sp.phase_type == "solid"]
+    # Competing solids may hold ligand taken from the solution (e.g. AgCl on silver): keep the free ligand species.
+    lig_els = {str(el) for el in available_ligand_elements} - {"O", "H"}
+    solid_pool = [
+        sp
+        for sp in pool
+        if sp.phase_type == "solid" or (lig_els and {el for el in sp.composition if el not in ("O", "H")} <= lig_els)
+    ]
     safe_phs: List[float] = []
     incomplete_cov_phs: List[float] = []
     best_score = -math.inf
@@ -565,6 +605,7 @@ def find_selective_leaching_window(
             aqueous_activity_M=aqueous_activity_M,
             h2o_gibbs_eV=h2o_gibbs_eV,
             available_ligand_elements=available_ligand_elements,
+            ligand_activities_M=ligand_activities_M,
         )
         r_flx = evaluate_pourbaix_stability_point(
             pool,
@@ -575,6 +616,7 @@ def find_selective_leaching_window(
             aqueous_activity_M=aqueous_activity_M,
             h2o_gibbs_eV=h2o_gibbs_eV,
             available_ligand_elements=available_ligand_elements,
+            ligand_activities_M=ligand_activities_M,
         )
         # Flux is genuinely dissolved ONLY if its equilibrium hull products are 100% aqueous
         # (no secondary insoluble solid precipitate such as Sn -> SnO2(s))
@@ -591,7 +633,8 @@ def find_selective_leaching_window(
             temperature_K=temperature_K,
             aqueous_activity_M=aqueous_activity_M,
             h2o_gibbs_eV=h2o_gibbs_eV,
-            available_ligand_elements=(),  # solids only: no dissolved species to set aqueous ligand chemical potential
+            available_ligand_elements=available_ligand_elements,
+            ligand_activities_M=ligand_activities_M,
         )
         net_flx_aq_e = (
             r_flx.energy_above_pourbaix_hull_meV_per_atom

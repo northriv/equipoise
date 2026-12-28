@@ -714,10 +714,21 @@ def audit_sealed_ampoule_pressure_safety(
                 f"Temperature ({t_k:.0f} K) meets or exceeds container softening point ({t_soft:.0f} K); "
                 "ampoule is unsafe (is_safe=False)."
             )
-        amp_warnings.append(
-            f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar); "
-            "external-pressure buckling/collapse is not evaluated, so overall safety is not established."
-        )
+            amp_warnings.append(
+                f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar); "
+                "external-pressure buckling/collapse is not evaluated."
+            )
+        else:
+            if t_k > t_soft - 150.0:
+                amp_warnings.append(
+                    f"Temperature ({t_k:.0f} K) approaches container softening point ({t_soft:.0f} K), "
+                    "reducing allowable wall strength."
+                )
+            amp_warnings.append(
+                f"External pressure ({p_ext:.3g} bar) exceeds internal pressure ({p_in:.3g} bar) below softening "
+                f"point ({t_k:.0f} K < {t_soft:.0f} K); external-pressure buckling/collapse is not evaluated, "
+                "so overall safety is not established (is_safe=None)."
+            )
     else:
         is_safe = passes_burst
 
