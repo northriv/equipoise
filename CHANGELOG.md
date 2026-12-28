@@ -2,11 +2,16 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
-## [Unreleased] (WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
+## [Unreleased] (WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
 
-Remediates the WP44 (`V23-1`) and WP43 (`V22-1`–`V22-4`) verification findings across monoclinic/triclinic hydrostatic compression, Nambu-BdG variational saddle-point checks and ignored `feedback_chi` flags, saved `SpinModelSpec` alias edits, `property_tensor_projector` group-closure speed, and Poisson counting-noise PXRD identifiability / weighted least squares; also includes WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
+Remediates the WP45 (`V24-1`, `V24-2`) verification findings across variational HFB saddle-point checks with repulsive pairing interactions, `SpinModelSpec` alias/`0.0`/`None` edits, empty `custom_bonds`/`custom_hoppings` handling, reduced-$\chi^2$ Birge error scaling in `powder_xrd`, `RubyPairModel` `ignore_keys` forwarding, and Linux C++ CI Padé rounding stability; also includes WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
 ### Fixed
+
+- **WP45 remediation (`equipoise.superconducting_nambu`, `equipoise.lab`, `equipoise.powder_xrd`, `equipoise.ruby_pair`, `equipoise.downfolding`, `equipoise.cross_check`, `tests/test_wp45_audit_regressions.py`, `tests/test_analytic_continuation_and_mps_dynamics.py`, `tests/test_wp41_audit_regressions.py`, `tests/test_wp42_audit_regressions.py`, `tests/test_wp43_audit_regressions.py`, `tests/test_wp44_audit_regressions.py`)**:
+  - Switched the `run_nambu_bdg` saddle-point check to the exact HFB variational mean-field grand potential $\Omega(d) - 2\operatorname{Re}\langle d, \phi'\rangle + \langle\phi', K\phi'\rangle$ (valid for any interaction sign) with adaptive step damping for repulsive modes (`V24-1`).
+  - Fixed all four `SpinModelSpec` coupling alias/`0.0`/`None` edit paths (`replace(m, J_dimer=None)` / `Jz_dimer=None`, `J_dimer=0.0` on `triangular_2d`/`kagome_2d`/`spin1_haldane_chain`/`tj_lattice`, loaded default-`J` `replace(m, J=0.0)`, and `from_dict` with `J=None`, `V24-2`), and allowed empty `custom_bonds=[]` / `custom_hoppings=[]` on non-custom families.
+  - Added reduced-$\chi^2$ ($> 1 + 5\sqrt{2/\mathrm{dof}}$) Birge error scaling and warning in `unmix_multiphase_xrd_weights` when residuals exceed `intensity_sigma`; exposed `ignore_keys` across all three `RubyPairModel` dynamic callables with an updated error hint; added conventional-cell docstring note in `apply_hydrostatic_pressure_to_structure`; updated the Padé ratio comment in `cross_check.py`; stabilized `test_anderson_impurity_exact_lehmann_benchmark` via 9-draw median Padé ratio under relative `1e-15` input noise; strengthened WP41–WP44 tests and added `tests/test_wp45_audit_regressions.py`.
 
 - **WP44 remediation (`equipoise.powder_xrd`, `equipoise.melt_growth`, `tests/test_wp44_audit_regressions.py`, `tests/test_wp42_audit_regressions.py`)**:
   - Updated `unmix_multiphase_xrd_weights` for Poisson counting noise (`V23-1`): switched `intensity_sigma` fits to weighted least squares (returning unscaled `fitted_intensity` and weighted $R_{wp}$), evaluated $\Delta\chi^2$ using the difference-weighted local noise variance (`c0 + c1 * signal` adopted via $3\sigma$ likelihood ratio when `intensity_sigma` is omitted), stratified profile-likelihood trial fractions across all four quarters of the pair fraction range, documented `intensity_sigma`, and forced `NaN` fraction uncertainties (`is_identifiable=False`) when `raw_dof < 0` even with `intensity_sigma`.

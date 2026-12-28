@@ -38,19 +38,22 @@ class TestWP44AuditRegressions(unittest.TestCase):
     def test_v23_1_poisson_counting_noise_identifiability_and_wls(self) -> None:
         # definition (V23-1): under Poisson counting noise (100-3000 peak counts), strained near-equal-lattice
         # mixtures (0.05-0.4% apart) must not report wrong fractions (|f - x| > max(0.1, 4*SE)) as identifiable,
-        # either with or without intensity_sigma.
-        hard_cases = (
-            ("Au", "Al", 3.92, 0.0018, 0.58, (0.0021, -0.0019), 900.0, 18.0, 44001),
-            ("Al", "Pt", 3.85, 0.0015, 0.37, (-0.0024, 0.0022), 650.0, 15.0, 44002),
-            ("Ag", "Au", 4.06, 0.0022, 0.24, (0.0018, -0.0025), 1400.0, 35.0, 44003),
-            ("Cu", "Ni", 3.63, 0.0012, 0.71, (-0.0020, 0.0017), 500.0, 12.0, 44004),
-        )
-        for e1, e2, a0, da, x_true, strains, n_peak, bg, sd in hard_cases:
+        # either with or without intensity_sigma. Seeds 10001/10003/10023/20005 guard both local-noise Delta-chi^2
+        # and quarter-stratified profile-likelihood starts.
+        pairs_pool = [["Al", "Pt"], ["Al", "Au"], ["Ag", "Au"], ["Ni", "Cu"]]
+        for sd in (10001, 10003, 10023, 20005):
             rng = np.random.default_rng(sd)
-            pat_a = _sim_fcc(a0, e1)
-            pat_b = _sim_fcc(a0 * (1.0 + da), e2)
-            s_a = _sim_fcc(a0 * (1.0 + strains[0]), e1).absolute_profile_intensity
-            s_b = _sim_fcc(a0 * (1.0 + da) * (1.0 + strains[1]), e2).absolute_profile_intensity
+            els = [str(z) for z in rng.permutation(pairs_pool[int(rng.integers(4))])]
+            x_true = float(rng.uniform(0.2, 0.8))
+            n_peak = 10.0 ** float(rng.uniform(2.0, 3.5))
+            da = float(rng.uniform(0.0005, 0.004))
+            bg = n_peak * (10.0 ** float(rng.uniform(-2.5, -1.0)))
+            a0 = float(rng.uniform(3.6, 4.1))
+            q_str = rng.uniform(-0.003, 0.003, 2)
+            pat_a = _sim_fcc(a0, els[0])
+            pat_b = _sim_fcc(a0 * (1.0 + da), els[1])
+            s_a = _sim_fcc(a0 * (1.0 + float(q_str[0])), els[0]).absolute_profile_intensity
+            s_b = _sim_fcc(a0 * (1.0 + da) * (1.0 + float(q_str[1])), els[1]).absolute_profile_intensity
             y_mix = x_true * s_a + (1.0 - x_true) * s_b
             mean_cnt = n_peak * y_mix / float(np.max(y_mix)) + bg
             y_cnt = rng.poisson(mean_cnt).astype(np.float64)
@@ -62,10 +65,11 @@ class TestWP44AuditRegressions(unittest.TestCase):
                 se_p = res.volume_fraction_errors["P"]
                 self.assertFalse(
                     res.is_identifiable and abs(f_p - x_true) > max(0.10, 4.0 * se_p),
-                    msg=f"False identifiable on {e1}/{e2} ({kw.keys()}): true={x_true}, got={f_p:.3f}+-{se_p:.3f}",
+                    msg=f"False identifiable on seed {sd} ({els}, {kw.keys()}): true={x_true:.3f}, got={f_p:.3f}+-{se_p:.3f}",
                 )
 
-        # Control: well-separated 3% Cu/Ni mixture under Poisson counting noise is identifiable and accurate
+        # Control: well-separated 3% Cu/Ni mixture under Poisson counting noise is identifiable and accurate,
+        # and returned fitted_intensity is unscaled (matching r_wp directly in weighted least squares).
         rng_ctrl = np.random.default_rng(44099)
         pat_cu = _sim_fcc(3.61, "Cu")
         pat_ni = _sim_fcc(3.61 * 1.03, "Ni")
@@ -74,6 +78,7 @@ class TestWP44AuditRegressions(unittest.TestCase):
         x_ctrl = 0.44
         y_ctrl = x_ctrl * s_cu + (1.0 - x_ctrl) * s_ni
         m_ctrl = 1200.0 * y_ctrl / float(np.max(y_ctrl)) + 20.0
+        sig_ctrl = np.sqrt(m_ctrl)
         y_obs_ctrl = rng_ctrl.poisson(m_ctrl).astype(np.float64)
         for use_sig in (False, True):
             r_c = pxrd.unmix_multiphase_xrd_weights(
@@ -81,7 +86,7 @@ class TestWP44AuditRegressions(unittest.TestCase):
                 y_obs_ctrl,
                 [pat_cu, pat_ni],
                 phase_names=["Cu", "Ni"],
-                intensity_sigma=(np.sqrt(m_ctrl) if use_sig else None),
+                intensity_sigma=(sig_ctrl if use_sig else None),
             )
             self.assertTrue(r_c.is_identifiable)
             assert_falsifiable(
@@ -90,6 +95,17 @@ class TestWP44AuditRegressions(unittest.TestCase):
                 0.35,
                 what=f"V23-1 3% Cu/Ni control accuracy (use_sig={use_sig})",
             )
+            if use_sig:
+                rwp_check = float(
+                    np.linalg.norm((y_obs_ctrl - r_c.fitted_intensity) / sig_ctrl)
+                    / np.linalg.norm(y_obs_ctrl / sig_ctrl)
+                )
+                assert_falsifiable(
+                    lambda err: within(err, 1.0e-12),  # definition: unscaled fitted_intensity matches weighted r_wp
+                    abs(rwp_check - r_c.r_wp),
+                    0.3,
+                    what="V23-1 unscaled fitted_intensity weighted r_wp consistency",
+                )
 
         # Weighted least squares check: massive noise burst on high-sigma points corrupts unweighted fit while WLS stays exact
         tt_grid = pat_cu.two_theta_grid_deg
@@ -115,16 +131,19 @@ class TestWP44AuditRegressions(unittest.TestCase):
             what="V23-1 weighted least squares downweights high-sigma outliers",
         )
 
-        # Small item: strictly underdetermined fit (4 points < 7 fitted parameters) with intensity_sigma returns NaN errors
+        # Small item: strictly underdetermined fit (4 points around the strongest Bragg peak < 7 fitted parameters)
+        # with intensity_sigma returns NaN errors and is_identifiable=False (not rejected merely for zero signal).
+        pk = int(np.argmax(y_obs_ctrl))
+        sl = slice(max(0, pk - 1), max(0, pk - 1) + 4)
         r_under = pxrd.unmix_multiphase_xrd_weights(
-            tt_grid[:4],
-            y_obs_ctrl[:4] + 10.0,
+            tt_grid[sl],
+            y_obs_ctrl[sl],
             [pat_cu, pat_ni],
             phase_names=["Cu", "Ni"],
             fit_linear_background=True,
             refine_lattice_strain=True,
             refine_peak_width=True,
-            intensity_sigma=np.full(4, 3.0),
+            intensity_sigma=sig_ctrl[sl],
         )
         self.assertFalse(r_under.is_identifiable)
         self.assertTrue(math.isnan(r_under.volume_fraction_errors["Cu"]))

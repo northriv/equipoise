@@ -2697,7 +2697,7 @@ def _suite_analytic_continuation_spectroscopy(seed: int) -> CrossCheckItem:
     # method resolves such a change, and that is the tolerance for Nevanlinna, Pade, and eta-broadened MaxEnt.
     # The Nevanlinna value is set by the rounding of the float64 Matsubara input: the Pick matrix is
     # numerically singular from 8 nodes on (min/max eigenvalue ~1e-16), and relative input noise of 1e-16
-    # moves the ratio over 0.18-0.78 (40 draws). Pade stays at ~0.84-0.87. The stability of the verdict
+    # moves the ratio over 0.18-0.78 (40 draws). Pade stays at ~0.22-0.25. The stability of the verdict
     # under 1e-16 input noise is tested in tests/test_cross_check_strength.py.
     # Independently verify fixed-alpha MaxEnt KKT stationarity dQ/dA_j = 0 at the returned alpha_used (HD-4).
     exact_window_loss = abs(float(imp_bench["exact_zero_moment"]) - 1.0)

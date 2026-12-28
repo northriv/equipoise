@@ -116,6 +116,20 @@ class TestWP41AuditRegressions(unittest.TestCase):
         )
         assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_wp - e_target), 1.0, what="with_param alias J_dimer/J_inter")
         assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_rep - e_target), 1.0, what="replace alias J_dimer/J_inter")
+        # Also verify Jz_dimer and Jz_inter via with_param and dataclasses.replace
+        e_z_target = float(
+            eq.run_experiment(
+                eq.SpinModelSpec(**base, J=0.5, J_prime=0.8, Jz=1.35, Jz_prime=0.45), solver="ed"
+            )["observables"]["energy"]
+        )
+        e_z_wp = float(
+            eq.run_experiment(sp_eq.with_param("Jz_dimer", 1.35).with_param("Jz_inter", 0.45), solver="ed")["observables"]["energy"]
+        )
+        e_z_rep = float(
+            eq.run_experiment(dc_replace(sp_eq, Jz_dimer=1.35, Jz_inter=0.45), solver="ed")["observables"]["energy"]
+        )
+        assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_z_wp - e_z_target), 1.0, what="with_param alias Jz_dimer/Jz_inter")
+        assert_falsifiable(lambda d: within(d, 1.0e-10), abs(e_z_rep - e_z_target), 1.0, what="replace alias Jz_dimer/Jz_inter")
 
         # definition (WP41 small item): saved default-J models serialize J=1.0 and honor editing J -> 0.0
         for fam, extra in (
@@ -252,7 +266,7 @@ class TestWP41AuditRegressions(unittest.TestCase):
                 a for a in res["discrete_ambiguities"] if not str(a).startswith("overall")
             ]
             warned = any(
-                s in str(w).lower() for w in warn_msgs for s in ("residual", "minimum", "minima", "ambig", "solution", "fit")
+                s in str(w).lower() for w in warn_msgs for s in ("minimum", "minima", "ambig", "competing")
             )
             if n_ax == 3:
                 assert_falsifiable(
@@ -362,6 +376,93 @@ class TestWP41AuditRegressions(unittest.TestCase):
             max(abs(splits[0][1]["Ga"] / pair_sum - lo_x), abs(splits[1][1]["Ga"] / pair_sum - (1.0 - lo_x))),
             0.35,
             what="V20-8 ternary two-phase split tie-line composition",
+        )
+
+        # Genuine 3-component non-degenerate ternary miscibility-gap tie line (omega = 0.201, 0.153, 0.109 eV at 850 K):
+        # solve exact equal-chemical-potential tie line via Newton's method and verify two-phase split matches within 2%.
+        w_tern = np.array([[0.0, 0.201, 0.153], [0.201, 0.0, 0.109], [0.153, 0.109, 0.0]], dtype=np.float64)
+
+        def _mu_reg(y_vec: np.ndarray) -> np.ndarray:
+            return kbt * np.log(y_vec) + w_tern @ y_vec - 0.5 * float(y_vec @ w_tern @ y_vec)
+
+        def _softmax2(u_vec: np.ndarray) -> np.ndarray:
+            ex = np.exp(np.array([u_vec[0], u_vec[1], 0.0], dtype=np.float64))
+            return ex / float(np.sum(ex))
+
+        y1_init = np.array([0.745, 0.136, 0.119], dtype=np.float64)
+        y2_init = np.array([0.187, 0.607, 0.206], dtype=np.float64)
+        z_t = np.array(
+            [math.log(y1_init[0] / y1_init[2]), math.log(y1_init[1] / y1_init[2]),
+             math.log(y2_init[0] / y2_init[2]), math.log(y2_init[1] / y2_init[2])],
+            dtype=np.float64,
+        )
+
+        def _tie_res(zv: np.ndarray) -> np.ndarray:
+            p1, p2 = _softmax2(zv[:2]), _softmax2(zv[2:])
+            return np.concatenate([_mu_reg(p1) - _mu_reg(p2), [p1[2] - y1_init[2]]])
+
+        for _ in range(40):
+            rv = _tie_res(z_t)
+            if float(np.max(np.abs(rv))) < 1.0e-13:
+                break
+            jac = np.column_stack([(_tie_res(z_t + 1.0e-6 * e) - rv) / 1.0e-6 for e in np.eye(4)])
+            dz = np.linalg.solve(jac, -rv)
+            z_t = z_t + dz * min(1.0, 1.0 / max(1.0e-12, float(np.max(np.abs(dz)))))
+        p1_ex, p2_ex = _softmax2(z_t[:2]), _softmax2(z_t[2:])
+        f_ratio = 0.57
+        names_t = ("Ga", "In", "Al")
+        mu_eq = {names_t[i]: g_vals[f"{names_t[i]}As(s)"] + float(_mu_reg(p1_ex)[i]) for i in range(3)}
+        lam_as = (g_vals["As4"] + kbt * math.log(1.0e-4)) / 4.0
+        lam_t = {"As": lam_as, **{e: mu_eq[e] - lam_as for e in names_t}}
+        p_tot = 0.2
+        p_gas = {
+            sp_nm: math.exp((sum(lam_t[e] * x for e, x in stoich[sp_nm].items()) - g_vals[sp_nm]) / kbt)
+            for sp_nm in stoich if sp_nm != "Ar"
+        }
+        p_gas["Ar"] = p_tot - sum(p_gas.values())
+        feed_t: dict[str, float] = {}
+        for sp_nm, p_v in p_gas.items():
+            for e, q in stoich[sp_nm].items():
+                feed_t[e] = feed_t.get(e, 0.0) + (p_v / p_tot) * q
+        for amt, y_p in ((1.0e-3 * f_ratio, p1_ex), (1.0e-3 * (1.0 - f_ratio), p2_ex)):
+            feed_t["As"] += amt
+            for i, e in enumerate(names_t):
+                feed_t[e] += amt * float(y_p[i])
+        ss_tern = mg.SolidSolutionPhaseSpec(
+            "ss",
+            mg.SublatticePartitionSpec(
+                "s", 1.0, names_t, {e: e for e in names_t},
+                {e: g_vals[f"{e}As(s)"] for e in names_t},
+                {("Ga", "In"): 0.201, ("Ga", "Al"): 0.153, ("In", "Al"): 0.109},
+            ),
+            {"As": 1.0},
+        )
+        r_tern = vg.evaluate_cvd_deposition_point(gas, [ss_tern], feed_t, t_k, p_tot, feed_mode="elements")
+        self.assertFalse(r_tern.is_single_phase_deposition)
+        t_splits = sorted(
+            [np.array([y_d[e] for e in names_t], dtype=np.float64) for _, y_d in r_tern.immiscible_phase_splits["ss"]],
+            key=lambda arr: float(arr[0]),
+        )
+        self.assertEqual(len(t_splits), 2)
+        # analytic: multicomponent pair-split at fixed spectator Al fraction solves the scaled-pair binodal
+        # ln(x/(1-x)) + (omega_GaIn * pair_sum / k_B T) * (1 - 2x) = 0 (detects both split removal and missing pair_sum scaling).
+        y_al_mean = float(f_ratio * p1_ex[2] + (1.0 - f_ratio) * p2_ex[2])
+        pair_sum_t = 1.0 - y_al_mean
+        lo_t, hi_t = 1.0e-12, 0.5 - 1.0e-9
+        for _ in range(120):
+            mid_t = 0.5 * (lo_t + hi_t)
+            if math.log(mid_t / (1.0 - mid_t)) + (0.201 * pair_sum_t / kbt) * (1.0 - 2.0 * mid_t) < 0.0:
+                lo_t = mid_t
+            else:
+                hi_t = mid_t
+        q_lo_ref = np.array([pair_sum_t * lo_t, pair_sum_t * (1.0 - lo_t), y_al_mean], dtype=np.float64)
+        q_hi_ref = np.array([pair_sum_t * (1.0 - lo_t), pair_sum_t * lo_t, y_al_mean], dtype=np.float64)
+        tern_err = float(max(np.max(np.abs(t_splits[0] - q_lo_ref)), np.max(np.abs(t_splits[1] - q_hi_ref))))
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-3),  # analytic: scaled-pair regular-solution binodal matches within 0.1%
+            tern_err,
+            0.07,
+            what="V20-8 non-degenerate 3-component ternary pair-split binodal",
         )
 
     def test_v20_9_nambu_bdg_triangular_escapes_saddle_to_chiral_d_plus_id(self) -> None:

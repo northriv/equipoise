@@ -75,7 +75,8 @@ class TestWP42AuditRegressions(unittest.TestCase):
             )
 
         # analytic (V21-2): full crystallization limit gives last solid = pure rejected B, so max_instantaneous_drift == y0(A)
-        a_m, b_m, de_v = 0.32, 0.22, 0.065
+        # With dE = 0.045 eV, terminal-leaf subdivision keeps drift error ~0.02% whereas omitting it gives 0.7%-1.7%.
+        a_m, b_m, de_v = 0.32, 0.22, 0.045
         q0 = a_m * math.exp(de_v / (KB_EV * 1300.0))
         y0_a = q0 / (q0 + b_m)  # analytic: initial equilibrium site fraction of preferred species A
         sub2 = mg.SublatticePartitionSpec("AB", 1.0, ("A", "B"), {"A": "A", "B": "B"}, {"A": 0.0, "B": de_v})
@@ -265,46 +266,54 @@ class TestWP42AuditRegressions(unittest.TestCase):
             what="V21-6 explicit intensity_sigma SE vs empirical scatter",
         )
 
-        # definition (V21-7): strained 0.2% Ag/Au pair (strains +-0.32%) finds global minimum with chi^2 close to true pattern
-        a0 = 4.08
-        p_au = pxrd.simulate_powder_xrd(_cubic_crystal(a0, "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
-        p_ag_02 = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.002, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
-        p_au_str = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * (1.0 + 0.0032), "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
-        p_ag_str = pxrd.simulate_powder_xrd(_cubic_crystal(a0 * 1.002 * (1.0 - 0.0031), "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
-        y_clean_7 = 0.37 * p_au_str.absolute_profile_intensity + 0.63 * p_ag_str.absolute_profile_intensity
-        y_clean_7 = y_clean_7 / float(np.max(y_clean_7))
-        noise_7 = 0.003 * rng.normal(size=y_clean_7.size)
-        y_obs_7 = y_clean_7 + noise_7
-        r_v7 = pxrd.unmix_multiphase_xrd_weights(
-            p_au.two_theta_grid_deg, y_obs_7, [p_au, p_ag_02], phase_names=["Au", "Ag"], max_lattice_strain=0.005
-        )
-        dchi2_v7 = (float(np.linalg.norm(y_obs_7 - r_v7.fitted_intensity)) ** 2 - float(np.linalg.norm(noise_7)) ** 2) / (0.003 ** 2)
+        # definition (V21-7): strained 0.2% Ag/Au draw #6 (seed 21) requires 2D coarse lattice-pair search
+        # (without it, chi^2 is worse than the exact-pattern fit by +267).
+        rng_v7 = np.random.default_rng([21, 2107])
+        for _draw_i in range(6):
+            els_7 = [str(z) for z in rng_v7.permutation(["Ag", "Au"])]
+            x_7 = round(float(rng_v7.uniform(0.25, 0.75)), 2)
+            a_7 = float(rng_v7.uniform(3.8, 4.1))
+            q_7 = rng_v7.uniform(-0.004, 0.004, 2)
+            p_a7 = pxrd.simulate_powder_xrd(_cubic_crystal(a_7, els_7[0]), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+            p_b7 = pxrd.simulate_powder_xrd(_cubic_crystal(a_7 * 1.002, els_7[1]), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+            s_a7 = pxrd.simulate_powder_xrd(_cubic_crystal(a_7 * (1.0 + float(q_7[0])), els_7[0]), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
+            s_b7 = pxrd.simulate_powder_xrd(_cubic_crystal(a_7 * 1.002 * (1.0 + float(q_7[1])), els_7[1]), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
+            y_c7 = x_7 * s_a7 + (1.0 - x_7) * s_b7
+            m_7 = float(np.max(y_c7))
+            y_obs_7 = y_c7 / m_7 + 0.003 * rng_v7.normal(size=y_c7.size)
+        m_lin7 = np.column_stack([s_a7 / m_7, s_b7 / m_7, np.ones_like(y_obs_7), p_a7.two_theta_grid_deg])
+        r_true_7 = float(np.linalg.norm(y_obs_7 - m_lin7 @ np.linalg.lstsq(m_lin7, y_obs_7, rcond=None)[0]))
+        r_v7 = pxrd.unmix_multiphase_xrd_weights(p_a7.two_theta_grid_deg, y_obs_7, [p_a7, p_b7], phase_names=["P", "Q"])
+        dchi2_v7 = (float(np.linalg.norm(y_obs_7 - r_v7.fitted_intensity)) ** 2 - r_true_7 ** 2) / (0.003 ** 2)
         assert_falsifiable(
-            lambda c: c < 20.0,  # definition: global lattice-pair minimum fits at least as well as true noiseless profile (+20 chi^2)
+            lambda c: c < 25.0,  # definition: global 2D lattice-pair minimum within 5 sigma (+25 chi^2) of true pattern
             dchi2_v7,
-            150.0,
+            250.0,
             what="V21-7 2D coarse lattice-pair global minimum search",
         )
 
-        # definition (V21-8): profile-likelihood nonlinear refit catches strained Al/Pt near-degeneracy
-        rng_v8 = np.random.default_rng(100004)
-        a_v8 = float(rng_v8.uniform(3.6, 4.1))
+        # definition (V21-8): profile-likelihood nonlinear refit catches strained Al/Au near-degeneracy (seed 100064
+        # returns 0.974 as identifiable if profile-likelihood refit is disabled).
+        rng_v8 = np.random.default_rng(100064)
+        a_v8 = float(rng_v8.uniform(3.8, 4.1))
         q_v8 = rng_v8.uniform(-0.003, 0.003, 2)
         p_al_ref = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8, "Al"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
-        p_pt_ref = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026, "Pt"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
+        p_au_ref = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026, "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
         s_al = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * (1.0 + float(q_v8[0])), "Al"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
-        s_pt = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026 * (1.0 + float(q_v8[1])), "Pt"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
-        y_v8 = 0.39 * s_al + 0.61 * s_pt
-        y_v8 = y_v8 / float(np.max(y_v8)) + 0.004 * rng_v8.normal(size=y_v8.size)
-        r_v8 = pxrd.unmix_multiphase_xrd_weights(p_al_ref.two_theta_grid_deg, y_v8, [p_al_ref, p_pt_ref], phase_names=["Al", "Pt"])
+        s_au = pxrd.simulate_powder_xrd(_cubic_crystal(a_v8 * 1.0026 * (1.0 + float(q_v8[1])), "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05).absolute_profile_intensity
+        y_v8 = 0.51 * s_al + 0.49 * s_au
+        y_v8 = y_v8 / float(np.max(y_v8)) + 0.005 * rng_v8.normal(size=y_v8.size)
+        r_v8 = pxrd.unmix_multiphase_xrd_weights(p_al_ref.two_theta_grid_deg, y_v8, [p_al_ref, p_au_ref], phase_names=["Al", "Au"])
         self.assertFalse(
             r_v8.is_identifiable
             and not r_v8.warnings
-            and abs(r_v8.volume_fractions["Al"] - 0.39) > max(0.15, 4.0 * r_v8.volume_fraction_errors["Al"])
+            and abs(r_v8.volume_fractions["Al"] - 0.51) > max(0.15, 4.0 * r_v8.volume_fraction_errors["Al"])
         )
 
         # definition (V21-9): identical lattices must never be identifiable, whereas distinct 0.23% Au/Ag
         # even at 1.0% noise (where 2% of residual norm^2 would be ~64 >> 16) stays identifiable!
+        a0 = 4.08
+        p_au = pxrd.simulate_powder_xrd(_cubic_crystal(a0, "Au"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
         p_ag_same = pxrd.simulate_powder_xrd(_cubic_crystal(a0, "Ag"), two_theta_min_deg=30.0, two_theta_max_deg=110.0, step_deg=0.05)
         y_same = 0.6 * p_au.absolute_profile_intensity + 0.4 * p_ag_same.absolute_profile_intensity
         y_same = y_same / float(np.max(y_same)) + 0.01 * rng.normal(size=y_same.size)

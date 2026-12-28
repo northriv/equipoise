@@ -732,7 +732,7 @@ class SpinModelSpec:
         if self.is_tj_lattice and self.custom_bonds is None and self.custom_hoppings is None:
             init_exp_tj = self._effective_explicit_keys()
             if (
-                "J" not in init_exp_tj
+                not ({"J", "J_dimer"} & init_exp_tj)
                 and "U" not in init_exp_tj
                 and abs(float(self.J)) < 1.0e-15
                 and not bool((self.metadata or {}).get("allow_zero_J", False))
@@ -748,7 +748,7 @@ class SpinModelSpec:
             self.J = 1.0
         elif (
             self.family == "spin1_haldane_chain"
-            and "J" not in given
+            and not ({"J", "J_dimer"} & given)
             and abs(float(self.J)) < 1.0e-15
             and self.Jx is None
             and self.Jy is None
@@ -757,7 +757,7 @@ class SpinModelSpec:
             self.J = 1.0
         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
-        if self.custom_bonds is not None and self.family not in (
+        if self.custom_bonds is not None and len(self.custom_bonds) > 0 and self.family not in (
             "custom_spin_lattice",
             "custom_fermion_lattice",
             "tj_lattice",
@@ -776,7 +776,7 @@ class SpinModelSpec:
             raise ValueError(
                 f"custom_bonds is not supported on {self.family!r}; use family={suggested!r}."
             )
-        if self.custom_hoppings is not None and self.family not in (
+        if self.custom_hoppings is not None and len(self.custom_hoppings) > 0 and self.family not in (
             "custom_fermion_lattice",
             "tj_lattice",
         ):
@@ -1133,7 +1133,7 @@ class SpinModelSpec:
             jp = 0.5 if self.J_prime is None else float(self.J_prime)
             jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
             return j_val, jz_val, jp, jzp
-        j_val = float(self.J) if ("J" in exp or abs(self.J) > 1.0e-15) else 1.0
+        j_val = float(self.J) if (({"J", "J_dimer"} & exp) or abs(self.J) > 1.0e-15) else 1.0
         jz_val = j_val if self.Jz is None else float(self.Jz)
         jp = 0.0 if self.J_prime is None else float(self.J_prime)
         jzp = jp if self.Jz_prime is None else float(self.Jz_prime)
@@ -2691,6 +2691,8 @@ class SpinModelSpec:
                 exp_m.add("hz")
             if "boundary" in data and data["boundary"] is not None:
                 exp_m.add("boundary")
+            if "J" not in kw:
+                exp_m -= {"J", "J_dimer"}  # entry removed or emptied: no longer given
             meta["explicit_keys"] = sorted(exp_m)
         kw["metadata"] = meta
         return cls(**kw)
@@ -2926,25 +2928,45 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
         if "J_dimer" in changed and "J" not in changed:
-            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else 0.0
+            # None means "not given": restore the field default so __post_init__ applies the family default.
+            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else type(self).J
             explicit.discard("J")
+            if kwargs["J_dimer"] is None:
+                explicit.discard("J_dimer")
         if "Jz" in changed and "Jz_dimer" not in changed:
             kwargs["Jz_dimer"] = None
         if "Jz_dimer" in changed and "Jz" not in changed:
-            kwargs["Jz"] = float(kwargs["Jz_dimer"]) if kwargs["Jz_dimer"] is not None else 0.0
+            kwargs["Jz"] = kwargs["Jz_dimer"]
             explicit.discard("Jz")
+            if kwargs["Jz_dimer"] is None:
+                explicit.discard("Jz_dimer")
         if "J_prime" in changed and "J_inter" not in changed:
             kwargs["J_inter"] = None
         if "J_inter" in changed and "J_prime" not in changed:
             kwargs["J_prime"] = kwargs["J_inter"]
             explicit.discard("J_prime")
+            if kwargs["J_inter"] is None:
+                explicit.discard("J_inter")
         if "Jz_prime" in changed and "Jz_inter" not in changed:
             kwargs["Jz_inter"] = None
         if "Jz_inter" in changed and "Jz_prime" not in changed:
             kwargs["Jz_prime"] = kwargs["Jz_inter"]
             explicit.discard("Jz_prime")
+            if kwargs["Jz_inter"] is None:
+                explicit.discard("Jz_inter")
         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
             kwargs["n_bosons"] = None
+        if changed and "explicit_keys" in raw_meta:
+            # Update explicit_keys before __post_init__ so family-default checks see the edited couplings.
+            exp_updated = set(raw_meta["explicit_keys"]) | changed
+            if "sz_target" in changed and "two_sz" not in changed:
+                exp_updated.discard("two_sz")
+            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
+                if _al in changed and _nm not in changed:
+                    exp_updated.discard(_nm)
+                    if kwargs[_al] is None:
+                        exp_updated.discard(_al)
+            kwargs["metadata"] = {**raw_meta, "explicit_keys": sorted(exp_updated)}
     else:
         changed = set()
         explicit = set(kwargs.keys())
@@ -2957,14 +2979,6 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
 
     meta_wrapped = _SpecMetadataDict(self.metadata)
     if is_dc_replace and changed:
-        if "explicit_keys" in meta_wrapped:
-            exp_updated = set(meta_wrapped["explicit_keys"]) | changed
-            if "sz_target" in changed and "two_sz" not in changed:
-                exp_updated.discard("two_sz")
-            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
-                if _al in changed and _nm not in changed:
-                    exp_updated.discard(_nm)
-            meta_wrapped["explicit_keys"] = sorted(exp_updated)
         for ck in changed:
             if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
                 meta_wrapped.pop(ck, None)

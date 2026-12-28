@@ -169,6 +169,15 @@ class TestWP43AuditRegressions(unittest.TestCase):
             self.assertNotIn("lower free energy", all_w)
             self.assertNotIn("saddle point", all_w)
 
+        # Also verify repulsive-interaction RPA and bond+U cases (V24-1) emit zero false saddle-point warnings
+        wtb_rpa = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2, t_perp=0.0)
+        r_rpa = sn.run_nambu_bdg(
+            wtb_rpa, fp.hubbard_kernel([0], U=2.0), kT=0.06, nk=(10, 10), mu=-0.35,
+            vertex_scale=12.0, energy_unit="eV",
+        )
+        self.assertTrue(r_rpa.converged and r_rpa.superconducting)
+        self.assertFalse(any("lower free energy" in w.lower() or "saddle" in w.lower() for w in r_rpa.warnings))
+
     def test_v22_3_ignored_feedback_chi_matches_false_in_triplet_rpa(self) -> None:
         # definition (V22-3): triplet RPA pairing ignores feedback_chi=True with a warning and produces the exact same state
         wtb = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.2, t_perp=0.0)

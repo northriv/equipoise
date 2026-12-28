@@ -3646,7 +3646,9 @@ def apply_hydrostatic_pressure_to_structure(
 
     In-plane vectors `a` and `b` scale by the `ab` compressibility while the spacing between
     `ab` planes scales by the `c` compressibility (using the `ab`-plane normal `a x b` so
-    monoclinic and triclinic layers are compressed without in-plane distortion or layer tilt).
+    monoclinic and triclinic layers are compressed without in-plane distortion or layer tilt;
+    supply rhombohedral or body-centered crystals in their conventional cell so `a` and `b`
+    span the basal plane).
     """
     from dataclasses import replace as _dc_replace
     from .substitutional_lattice import resolve_crystal_structure

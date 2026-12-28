@@ -1222,6 +1222,15 @@ def unmix_multiphase_xrd_weights(
         raw_dof = tt.size - jm.shape[1] - (2 if q_bg is not None else 0)
         n_dof = max(1, raw_dof)
         sig_n = float(np.linalg.norm(y_obs - y_fit)) / math.sqrt(n_dof)
+        if sig_obs is not None and raw_dof > 0:
+            # Residuals larger than intensity_sigma indicate an unlisted phase, wrong profile, or underestimated sigma.
+            chi2_red = (sig_n / float(sig_obs[0])) ** 2
+            if chi2_red > 1.0 + 5.0 * math.sqrt(2.0 / raw_dof):
+                sig_obs = sig_obs * math.sqrt(chi2_red)
+                unmix_warnings.append(
+                    f"The residuals exceed intensity_sigma (reduced chi^2 = {chi2_red:.3g}): the listed phases do not describe "
+                    "the data, or intensity_sigma is too small. The fraction errors were scaled by sqrt(chi^2)."
+                )
         jn = np.maximum(np.linalg.norm(jm, axis=0), 1.0e-300)
         if raw_dof < 0 or (raw_dof == 0 and sig_obs is None):
             is_ident = False

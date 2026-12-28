@@ -497,7 +497,7 @@ class RubyPairSpec:
         if suspicious:
             raise ValueError(
                 f"Unknown or possibly misspelt RubyPairSpec parameter key(s) for pair_type={self.pair_type!r}: "
-                f"{sorted(suspicious)}."
+                f"{sorted(suspicious)}; rename the parameter(s) or pass non-pair keys via ignore_keys."
             )
         return self.with_updates(accepted, strict=True) if accepted else self
 
@@ -939,6 +939,7 @@ class RubyPairModel:
         spin_weights: Mapping[int, float] | None = None,
         floor: float | str = 0.0,
         dynamic_params: bool = False,
+        ignore_keys: Sequence[str] = (),
     ) -> Callable[[float, Mapping[str, float]], float]:
         r"""
         Returns a callable `f_acc(T_K, params) -> float` for `RateEquationEngine` (`F9`) and `F10`
@@ -967,7 +968,7 @@ class RubyPairModel:
             else:
                 fl_val = float(floor)
             if dynamic_params:
-                ignore = (floor,) if isinstance(floor, str) else ()
+                ignore = ((floor,) if isinstance(floor, str) else ()) + tuple(ignore_keys)
                 mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore))
             else:
                 mod = self
@@ -983,6 +984,7 @@ class RubyPairModel:
         normalize_at_zero_T: bool = True,
         group_tol_cm_inv: float = 1.0e-3,
         dynamic_params: bool = False,
+        ignore_keys: Sequence[str] = (),
     ) -> Callable[[float, Mapping[str, float]], float]:
         r"""
         Returns a callable `z_exc(T_K, params) -> float` evaluating the excited-pair internal
@@ -1005,7 +1007,11 @@ class RubyPairModel:
             return z_raw / max(1.0, g0)
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm)) if dynamic_params else self
+            mod = (
+                RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore_keys))
+                if dynamic_params
+                else self
+            )
             return _eval_mod(mod, float(t_k))
 
         return _fn
@@ -1016,6 +1022,7 @@ class RubyPairModel:
         window_cm_inv: float = 2.0,
         weight_by_delta_s0: bool = True,
         dynamic_params: bool = False,
+        ignore_keys: Sequence[str] = (),
     ) -> Callable[[float, Mapping[str, float]], float]:
         r"""
         Returns a callable `b_zpl(T_K, params) -> float` in `(0, 1]` giving the thermal fraction
@@ -1044,7 +1051,11 @@ class RubyPairModel:
             return max(0.0, min(1.0, zpl_w / tot_w))
 
         def _fn(t_k: float, prm: Mapping[str, float]) -> float:
-            mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm)) if dynamic_params else self
+            mod = (
+                RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore_keys))
+                if dynamic_params
+                else self
+            )
             return _eval_mod(mod, float(t_k))
 
         return _fn

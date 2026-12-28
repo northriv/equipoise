@@ -1396,7 +1396,7 @@ def run_nambu_bdg(
         if symmetry_seed is None and not feedback_chi and max_gap > 1.0e-7:
 
             def _plain_step(d_in: np.ndarray, m_in: float, eval_energy: bool) -> Tuple[np.ndarray, float, float]:
-                """One plain iteration `d -> K phi(d)` and its variational grand-potential upper bound."""
+                """One plain iteration `d -> K phi(d)` and the mean-field energy of its result."""
 
                 def _mesh(d: np.ndarray, m: float) -> Tuple[float, Dict[str, Any]]:
                     if density is not None:
@@ -1411,9 +1411,13 @@ def run_nambu_bdg(
                 if not eval_energy:
                     return d_s, m_s, math.nan
                 m_s, ev_s = _mesh(d_s, m_s)
-                # Variational pairing energy for d_s = K phi_s uses <phi_s, d_s> with the phi_s that produced d_s.
-                om_s = float(ev_s["omega_kin_pair"]) - float(
-                    np.real(np.mean(np.sum(np.conj(d_s) * phi_s, axis=(-2, -1))))
+                # Full HFB variational mean-field energy of rho(d_s): exact upper bound for any interaction sign.
+                phi_s = np.asarray(ev_s["phi_k"], dtype=np.complex128)
+                k_phi = pauli_project_orbital_gap(
+                    _apply_static_pairing_convolution(phi_s, inf_r, pair_terms, c_k, c_mk_t), channel=ch
+                )
+                om_s = float(ev_s["omega_kin_pair"]) + float(
+                    np.real(np.mean(np.sum(np.conj(phi_s) * k_phi - 2.0 * np.conj(d_s) * phi_s, axis=(-2, -1))))
                 )
                 ce_s = (om_s + m_s * float(ev_s["density"]) - f_norm) if density is not None else (om_s - om_norm)
                 return d_s, m_s, ce_s
@@ -1440,17 +1444,25 @@ def run_nambu_bdg(
                 returned = False
                 res_try = math.inf
                 it_plain = 0
-                # Up to 60 steps to leave a saddle point; once the variational energy drops below cond_e, up to 600 to settle.
-                for _ip in range(1, 601):
+                # A repulsive part of the interaction makes the plain iteration oscillate: damp the step until stable.
+                # Effective length 42 (60 full steps) to leave a saddle point; once below cond_e, up to 420 to settle.
+                step = 0.7
+                length = 0.0
+                d_step = np.zeros_like(d_try)
+                for _ip in range(1, 3001):
                     it_plain = _ip
                     want_energy = (_ip % 10 == 0)
                     d_new, m_try, ce_new = _plain_step(d_try, m_try, want_energy)
                     res_try = float(np.max(np.abs(d_new - d_try)))
-                    d_try = 0.3 * d_try + 0.7 * d_new
+                    if float(np.real(np.vdot(d_step, d_new - d_try))) < 0.0:
+                        step = max(0.6 * step, 0.01)
+                    d_step = d_new - d_try
+                    d_try = d_try + step * d_step
+                    length += step
                     if want_energy:
                         ce_try = ce_new
                         returned = _same_state(d_try, 1.0e-3)
-                        if returned or (_ip >= 60 and ce_try >= cond_e - e_tol):
+                        if returned or (length >= 42.0 and ce_try >= cond_e - e_tol) or length >= 420.0:
                             break
                     if res_try <= float(tol) * max(1.0, float(np.max(np.abs(d_new)))):
                         if not want_energy:
