@@ -555,10 +555,9 @@ def convolve_sweep(
         widths = np.full_like(xa, float(hwhm))
     else:
         raise ValueError(f"unknown kernel kind {kind!r}")
-    out = np.empty_like(ya)
     lost = np.zeros_like(xa)
-    flat = ya.reshape(xa.size, -1)
-    res = out.reshape(xa.size, -1)
+    flat = np.ascontiguousarray(ya, dtype=np.float64).reshape(xa.size, -1)
+    res = np.empty_like(flat)
     for i, (xi, wi) in enumerate(zip(xa, widths)):
         if wi <= 0.0:
             res[i] = flat[i]
@@ -573,6 +572,7 @@ def convolve_sweep(
         wts = ker * trap
         res[i] = (wts @ flat) / float(wts.sum())
         lost[i] = max(0.0, 1.0 - inside)
+    out = res.reshape(ya.shape)
     pos = widths > 0.0
     ppw = float(np.min(widths[pos] / spacing[pos])) if np.any(pos) else float("inf")
     under = ppw < float(min_points_per_width)

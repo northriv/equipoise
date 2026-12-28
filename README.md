@@ -272,7 +272,7 @@ Detailed derivations and validations are provided in [`docs/physics_validation.m
 ## Documentation, Origin & License
 
 - **Detailed Documentation**: [`docs/physics_validation.md`](./docs/physics_validation.md) ([Japanese / 日本語](./docs/physics_validation.ja.md)) · [`docs/benchmarks.md`](./docs/benchmarks.md) · [`docs/references.md`](./docs/references.md) · [`cpp/README.md`](./cpp/README.md) · [`plugins/equipoise-spin-lab/README.md`](./plugins/equipoise-spin-lab/README.md)
-- **Origin & Making-Of**: Built through repeated rounds of adversarial collaboration between **Gemini 4 Carbon** (mathematical design and implementation) and **Opus 5.0/5.5** and **Fable 5.2** (independent critique via executable Python counterexamples, exhaustive enumeration, independent exact-diagonalization cross-checks, and literature verification).
+- **Origin & Making-Of**: Built through repeated rounds of adversarial collaboration between **Gemini 4 Carbon** (mathematical design and implementation) and **Opus 5.0/5.5**, **Opus 5.6**, **Fable 5.2**, and **GPT 6.3 Astra** (independent critique via executable Python counterexamples, exhaustive enumeration, independent exact-diagonalization cross-checks, and literature verification).
 - **License**: Core Python package (`src/equipoise/`, `tests/`, `examples/`) under [MIT License](./LICENSE); optional `cpp/` extension bundling `kamestm` / `kamepoolalloc` under `MIT AND (Apache-2.0 OR GPL-2.0-or-later)` ([`cpp/LICENSE`](./cpp/LICENSE)).
 
 ---

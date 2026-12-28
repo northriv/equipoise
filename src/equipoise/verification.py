@@ -79,7 +79,7 @@ def _as_float(v: Any) -> float:
     except (TypeError, ValueError):
         arr = np.asarray(v, dtype=np.float64)
         if arr.size == 0:
-            return -math.inf
+            return math.nan
         if not np.all(np.isfinite(arr)):
             return math.nan if np.any(np.isnan(arr)) else math.inf
         return float(np.max(arr))
@@ -88,9 +88,9 @@ def _as_float(v: Any) -> float:
 def worst(*values: Any) -> Any:
     """
     Largest of the given discrepancies, propagating non-finite values: returns NaN if any value (or any
-    element of an array argument) is NaN, `inf` if any is infinite, otherwise the largest value itself
-    (type preserved for scalars). Accepts scalars, arrays, or a single iterable, like builtin `max`.
-    Unlike `max`, the result never depends on where a NaN sits in the argument list.
+    element of an array argument) is NaN, `inf` if any is infinite (`+inf` or `-inf`), otherwise the
+    largest value itself (type preserved for scalars). Accepts scalars, arrays, or a single iterable,
+    like builtin `max`. Unlike `max`, the result never depends on where a NaN sits in the argument list.
     """
     items: Iterable[Any]
     if len(values) == 1 and not isinstance(values[0], (int, float, np.floating, np.integer, np.ndarray)):
@@ -101,10 +101,16 @@ def worst(*values: Any) -> Any:
     best_f = -math.inf
     saw_inf = False
     for v in items:
+        if isinstance(v, np.ndarray) and v.size == 0:
+            continue
+        if not isinstance(v, (int, float, np.floating, np.integer, np.ndarray)):
+            arr_chk = np.asarray(v, dtype=np.float64)
+            if arr_chk.size == 0:
+                continue
         f = _as_float(v)
         if math.isnan(f):
             return math.nan
-        if math.isinf(f) and f > 0:
+        if math.isinf(f):
             saw_inf = True
             continue
         if best is None or f > best_f:

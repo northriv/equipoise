@@ -1311,7 +1311,11 @@ def fit_stretched_exponential_recovery(
     rms_res = float(math.sqrt(float(np.mean(diff * diff))))
     max_res = float(np.max(np.abs(diff)))
     ss_tot = float(np.sum((r - float(np.mean(r))) ** 2))
-    r2 = 1.0 - float(np.sum(diff * diff)) / ss_tot if ss_tot > 1.0e-20 else 1.0
+    ss_res = float(np.sum(diff * diff))
+    if ss_tot > 1.0e-20:
+        r2 = 1.0 - ss_res / ss_tot
+    else:
+        r2 = 1.0 if ss_res <= 1.0e-20 else float("nan")
 
     # Weibull diagnostic coordinates (ln t, ln(-ln R)) on informative window R in [1e-3, 0.96]
     wb_mask = (t > 0.0) & (r > 1.0e-3) & (r < 0.96)

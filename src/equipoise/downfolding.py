@@ -3653,13 +3653,22 @@ def apply_hydrostatic_pressure_to_structure(
         return struct
 
     # Murnaghan-like positive scaling (1 + 3 * beta * P)^(-1/3) ~ 1 - beta * P at low pressure
-    if 1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p <= 0.05:
+    if (
+        1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p <= 0.05
+        or 1.0 + 3.0 * float(linear_compressibility_c_per_GPa) * p <= 0.05
+    ):
         raise ValueError(f"Unphysical tensile/negative volume at pressure_GPa={p}.")
     s_ab = (1.0 + 3.0 * float(linear_compressibility_ab_per_GPa) * p) ** (-1.0 / 3.0)
     s_c = (1.0 + 3.0 * float(linear_compressibility_c_per_GPa) * p) ** (-1.0 / 3.0)
-    strain_diag = np.array([s_ab, s_ab, s_c], dtype=np.float64)
 
-    new_lat = struct.lattice_vectors_angstrom * strain_diag[None, :]
+    c_vec = np.asarray(struct.lattice_vectors_angstrom[2], dtype=np.float64)
+    c_norm = float(np.linalg.norm(c_vec))
+    if c_norm <= 1.0e-15:
+        raise ValueError("Degenerate c lattice vector in apply_hydrostatic_pressure_to_structure.")
+    u_c = c_vec / c_norm
+    strain_mat = s_ab * np.eye(3, dtype=np.float64) + (s_c - s_ab) * np.outer(u_c, u_c)
+
+    new_lat = struct.lattice_vectors_angstrom @ strain_mat
     new_sites = tuple(
         _dc_replace(s, cart_coords_angstrom=(s.frac_coords @ new_lat)) for s in struct.sites
     )

@@ -260,7 +260,11 @@ def compute_pick_causality_audit(
         raise ValueError("matsubara_omegas_meV and g_matsubara must be non-empty 1D arrays of equal length.")
     if np.any(wn <= 0.0):
         raise ValueError("Nevanlinna-Pick causality audit requires strictly positive fermionic Matsubara frequencies.")
-    m0 = max(1.0e-15, float(norm_m0))
+    if not math.isfinite(float(norm_m0)) or float(norm_m0) <= 0.0:
+        raise ValueError(f"norm_m0 must be finite and > 0, got {norm_m0!r}.")
+    m0 = float(norm_m0)
+    spectral_mass_lb = float(np.max(-wn * np.imag(gv)))
+    consistent_m0 = bool(math.isfinite(spectral_mass_lb) and spectral_mass_lb <= m0 + abs(tol) * max(1.0, m0))
 
     # Dimensionless Herglotz function `h(z) = -G(z) / |G(i*w_0)|` has `Im h(i*w_n) >= 0`
     # and is strictly invariant under energy-unit rescaling `(wn, gv) -> (u*wn, gv/u)`!
@@ -293,6 +297,8 @@ def compute_pick_causality_audit(
         "max_causal_prefix": int(max_pref),
         "herglotz_sign_violations": im_violations,
         "max_disk_modulus": float(np.max(np.abs(theta))),
+        "spectral_mass_lower_bound": spectral_mass_lb,
+        "consistent_with_norm_m0": consistent_m0,
     }
 
 

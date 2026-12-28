@@ -2224,10 +2224,13 @@ def compute_defect_formation_energies(
 
         chem_term = 0.0
         for el, dn in dict(cfg.get("delta_atoms", {}) or {}).items():
-            if int(dn) != 0:
+            dn_f = float(dn)
+            if not math.isfinite(dn_f):
+                raise ValueError(f"Non-finite delta_atoms[{el!r}]={dn!r} in charge state q={q}.")
+            if abs(dn_f) > 0.0:
                 if str(el) not in mu_map:
                     raise ValueError(f"Missing chemical potential mu[{el!r}] for delta_atoms in charge state q={q}.")
-                chem_term += float(dn) * mu_map[str(el)]
+                chem_term += dn_f * mu_map[str(el)]
 
         # Formation energy at E_F = 0 (at VBM)
         ef0 = (e_def - float(bulk_energy_eV)) - chem_term + float(q) * float(vbm_eV) + e_corr

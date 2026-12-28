@@ -100,6 +100,10 @@ def reconstruct_chebyshev_spectrum(
     with `z = (omega - b_shift + i * eta) / a_scale`.
     When `project_psd=True`, symmetrizes `(S + S^H)/2` and clips any sub-threshold negative `3 x 3`
     eigenvalues induced by finite-`chi_dyn` MPS SVD truncation onto the positive-semidefinite cone.
+    Note that exact zeroth-moment conservation `int d_omega S_{ab}(q, omega) = mu_0^{ab}(q)` holds
+    before PSD clipping (and with `use_jackson_kernel=True` for exact moments); combining
+    `use_jackson_kernel=False` with `project_psd=True` clips negative Dirichlet oscillations and
+    strictly increases the integrated spectral weight.
     """
     mu = np.asarray(moments_q_ab_n, dtype=np.complex128)
     n_q, _, _, n_mom = mu.shape
@@ -1864,9 +1868,21 @@ def run_zero_t_mps_dynamical_structure_factor(
             else:
                 jack_tot = sqw_tot
 
+            sqw_raw_comp = np.stack([np.real(sqw_raw[:, a, a]) for a in range(3)], axis=1)
+            int_w_raw = np.sum(np.sum(sqw_raw_comp, axis=1) * dw[None, :], axis=1)
             nz_st = st_tot > 1.0e-10
             sr_err = (
                 float(np.max(np.abs(int_w[nz_st] - st_tot[nz_st]) / st_tot[nz_st]))
+                if np.any(nz_st)
+                else 0.0
+            )
+            sr_err_raw = (
+                float(np.max(np.abs(int_w_raw[nz_st] - st_tot[nz_st]) / st_tot[nz_st]))
+                if np.any(nz_st)
+                else 0.0
+            )
+            psd_weight_shift = (
+                float(np.max(np.abs(int_w[nz_st] - int_w_raw[nz_st]) / st_tot[nz_st]))
                 if np.any(nz_st)
                 else 0.0
             )
@@ -1877,6 +1893,8 @@ def run_zero_t_mps_dynamical_structure_factor(
                 "n_chebyshev_moments": int(moments.shape[-1]),
                 "chebyshev_doubling_audit_rel_error": max_dbl,
                 "sum_rule_window_max_rel_error": sr_err,
+                "raw_unclipped_sum_rule_window_max_rel_error": sr_err_raw,
+                "psd_projection_weight_shift_max_rel": psd_weight_shift,
                 "raw_unclipped_min_diagonal_value": raw_min_diag,
                 "positivity_min_diagonal_value": float(np.min(sqw_comp)),
                 "init_fit_norm_sq_total": np.sum(init_nsq, axis=1).tolist(),

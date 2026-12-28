@@ -202,6 +202,35 @@ def matrix_expm(mat: np.ndarray) -> np.ndarray:
         return eye
     # Scale by 2^s so ||A / 2^s||_1 <= 0.25 (guarantees [6/6] truncation error < (0.25)^13 / (12! * 13!) << 10^-16)
     s = max(0, int(math.ceil(math.log2(max(1.0, norm1 / 0.25)))))
+    if s > 16 and 0 < n <= 64:
+        try:
+            evals, v_mat = np.linalg.eig(a)
+            cond_v = float(np.linalg.cond(v_mat))
+            if (
+                math.isfinite(cond_v)
+                and cond_v < 1.0e6
+                and np.all(np.isfinite(evals))
+                and float(np.max(np.real(evals))) <= 1.0e-9 * norm1
+            ):
+                v_inv = np.linalg.inv(v_mat)
+                recon_err = float(np.max(np.sum(np.abs((v_mat * evals[None, :]) @ v_inv - a), axis=0)))
+                if recon_err <= 1.0e-11 * norm1:
+                    tol_op = 8.0 * float(n) * float(np.finfo(np.float64).eps)
+                    abs_a = np.abs(a)
+                    ev_adj = evals.copy()
+                    for k_ev in range(n):
+                        vk = v_mat[:, k_ev]
+                        wk = v_inv[k_ev, :]
+                        if (
+                            np.all(np.abs(a @ vk) <= tol_op * (abs_a @ np.abs(vk)))
+                            and np.all(np.abs(wk @ a) <= tol_op * (np.abs(wk) @ abs_a))
+                        ):
+                            ev_adj[k_ev] = 0.0
+                    res_eig = (v_mat * np.exp(ev_adj)[None, :]) @ v_inv
+                    if np.all(np.isfinite(res_eig)):
+                        return np.real(res_eig).astype(a.dtype, copy=False) if not np.iscomplexobj(a) else res_eig
+        except np.linalg.LinAlgError:
+            pass
     a_s = a / float(1 << s)
     # Exact [6/6] Padé coefficients c_k = (12 - k)! 6! / (12! k! (6 - k)!)
     b = (
@@ -2100,6 +2129,7 @@ def average_callable_over_distributions(
                 for k, v in means0.items()
             },
             "samples": {k: v[None, ...] for k, v in means0.items()},
+            "sample_weights": np.array([1.0], dtype=np.float64),
         }
 
     all_gaussian = all(
@@ -2160,6 +2190,7 @@ def average_callable_over_distributions(
             "jackknife_se": {k: np.zeros_like(v) for k, v in means_gh.items()},
             "quantiles": None,
             "samples": {k: np.stack([ev[k] for _, ev in evals_gh], axis=0) for k in keys},
+            "sample_weights": np.array([float(wt) for wt, _ in evals_gh], dtype=np.float64),
         }
 
     rng = np.random.default_rng(int(seed))
@@ -2237,6 +2268,7 @@ def average_callable_over_distributions(
         "jackknife_se": jk_mc,
         "quantiles": quants_mc,
         "samples": stacked_mc,
+        "sample_weights": np.full(ns, 1.0 / float(ns), dtype=np.float64),
     }
 
 

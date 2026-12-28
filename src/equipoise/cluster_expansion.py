@@ -2056,6 +2056,12 @@ def fit_cluster_expansion(
                 sq_e_loo.append(float((y_tr[i_loo] - float(x_tr[i_loo] @ w_i)) ** 2))
             loocv_eV = math.sqrt(float(np.average(sq_e_loo, weights=w_tr)))
     elif m_low == "lasso":
+        if alpha == "auto" and len(train_idx) < 3:
+            raise ValueError(
+                "LASSO cluster expansion with alpha='auto' requires at least 3 training structures "
+                f"(after excluding holdout_indices) so each CV fold has >= 2 training samples; got {len(train_idx)}."
+            )
+
         def _lasso_cv_rmse(cand_a: float) -> float:
             k_folds = min(len(train_idx), 8)
             sq_errs: List[float] = []
@@ -2072,6 +2078,8 @@ def fit_cluster_expansion(
                 for e_v, wt_v in zip(err_f, w_tr[val_mask]):
                     sq_errs.append(float(e_v * e_v))
                     sq_wts.append(float(wt_v))
+            if not sq_wts or float(sum(sq_wts)) <= 0.0:
+                return math.nan
             return math.sqrt(float(np.average(sq_errs, weights=sq_wts)))
 
         if alpha == "auto":

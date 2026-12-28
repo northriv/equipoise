@@ -3196,9 +3196,6 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) -> 
     [`\mu_B^2 / meV`] from a `FiniteTDynamicsResult` carrying `sqw_tensor` (`shape (n_T, 3, 3, n_q, n_w)`).
     At `q = 0`, uses the isotropic directional sphere average `(2/3) Tr S(0, \omega; T)`.
     """
-    if dyn_result.sqw_tensor is None:
-        return dyn_result.sqw_total.copy()
-    sqw = np.real(dyn_result.sqw_tensor)  # (n_T, 3, 3, n_q, n_w)
     qs = np.asarray(dyn_result.q_vectors, dtype=np.float64)
     n_q = qs.shape[0]
     q3 = np.zeros((n_q, 3), dtype=np.float64)
@@ -3212,6 +3209,37 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) -> 
         else:
             qh = q3[iq] / qn
             proj[iq] = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
+
+    if dyn_result.sqw_tensor is None:
+        comp_map = {str(c).strip().lower(): i for i, c in enumerate(dyn_result.components)}
+        axis_idx: List[int] = []
+        for ax_short, ax_long in (("x", "xx"), ("y", "yy"), ("z", "zz")):
+            if ax_short in comp_map:
+                axis_idx.append(comp_map[ax_short])
+            elif ax_long in comp_map:
+                axis_idx.append(comp_map[ax_long])
+            else:
+                raise ValueError(
+                    "compute_ins_unpolarized_cross_section without sqw_tensor requires diagonal "
+                    "components ('x', 'y', 'z') or ('xx', 'yy', 'zz') in dyn_result.components."
+                )
+        off_mask = ~np.eye(3, dtype=bool)
+        if np.any(np.abs(proj[:, off_mask]) > 1.0e-12):
+            import warnings as _warnings
+
+            _warnings.warn(
+                "compute_ins_unpolarized_cross_section: sqw_tensor is None; omitting off-diagonal "
+                "S_{ab}(q, w) terms for off-axis q vectors (diagonal approximation).",
+                UserWarning,
+                stacklevel=2,
+            )
+        s_diag = np.stack(
+            [np.real(dyn_result.sqw_components[:, idx_a, :, :]) for idx_a in axis_idx],
+            axis=1,
+        )
+        return np.maximum(0.0, np.einsum("qa,taqw->tqw", np.diagonal(proj, axis1=1, axis2=2), s_diag))
+
+    sqw = np.real(dyn_result.sqw_tensor)  # (n_T, 3, 3, n_q, n_w)
     return np.maximum(0.0, np.einsum("qab,tabqw->tqw", proj, sqw))
 
 
