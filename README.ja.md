@@ -125,7 +125,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*29 スイート・204 件の検算（合格 29/29 スイート、弱い検算 16 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 139 秒（cpp バックエンド、`v0.11.0-53-g638dd77`、2026-12-27）。*
+*29 スイート・205 件の検算（合格 29/29 スイート、弱い検算 17 件）。85 モジュールのうち強い検算の対象 85、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 142 秒（cpp バックエンド、`v0.11.0-67-g87b225f`、2026-12-28）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -137,7 +137,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics`（ED） | 独立実装 2（厳密 2） | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
 | `cef` | `downfolding`, `single_ion` ↔ 解析解; `purification` ↔ `multiplet_lattice`（ED）; `effective_models`, `downfolding` ↔ 解析解; `downfolding`, `single_ion` ↔ 文献値; `single_ion` ↔ 文献値 | 解析解 2 · 独立実装 1（厳密 1） · 文献値 3 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
 | `impurity` | `dmft` ↔ `impurity`（ED）; `dmft` ↔ 解析解; `dmft` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 1（弱 1） | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
-| `plateaus` | `lswt` ↔ `plateaus`（ED）; `lab`, `camps`, `plateaus` ↔ 解析解; `plateaus`, `lab` ↔ 文献値（ED）; `classical_mc` ↔ 解析解; `lattice_graph`, `plateaus` ↔ 文献値（ED） | 解析解 2 · 独立実装 1（厳密 1） · 文献値 3（厳密 3） | 0.52 (`fisher_vs_classical_mc_z`) | ✅ declared |
+| `plateaus` | `lswt` ↔ `plateaus`（ED）; `lab`, `camps`, `plateaus` ↔ 解析解; `plateaus`, `lab` ↔ 文献値（ED）; `classical_mc` ↔ 解析解; `lattice_graph`, `plateaus` ↔ 文献値（ED） | 解析解 3（弱 1） · 独立実装 1（厳密 1） · 文献値 3（厳密 3） | 0.4 (`square_4x4_e_per_site_vs_sandvik1997`) | ✅ mixed |
 | `spin_ice` | `spin_ice` ↔ `spin_ice`（全状態和）; `spin_ice` ↔ スイート内の和 | 独立実装 2（厳密 1） | 0.66 (`loop_bkl_cmc_u_vs_exact_partition_function`) | ✅ declared |
 | `thermal_hall` | `thermal_hall` ↔ `thermal_hall`（ED）; `thermal_hall` ↔ 自己整合; `thermal_hall` ↔ 解析解; `lswt`, `bec_qcp` ↔ 解析解; `bec_qcp` ↔ `plateaus`（ED）; `bec_qcp` ↔ 解析解 | 解析解 3 · 独立実装 4（厳密 4） · 自己整合 2（弱 2） | 0.59 (`bec_dilute_bose_two_thirds_critical_scaling`) | ✅ mixed |
 | `disorder` | `disorder` ↔ スイート内 ED; `disorder` ↔ 解析解; `disorder` ↔ 自己整合 | 解析解 1 · 独立実装 1（厳密 1） · 自己整合 2（弱 2） | 0.63 (`sdrg_gap_vs_4spin_ed`) | ✅ mixed |
@@ -151,7 +151,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |
 | `tj` | `tj_model` ↔ `tj_model`（ED）; `effective_models`, `tj_model`, `multilayer_hubbard` ↔ 解析解; `multilayer_hubbard` ↔ `lattice_graph`（ED）; `tj_model` ↔ スイート内 ED; `purification` ↔ `tj_model`（ED）; `tj_model`, `effective_models` ↔ `multilayer_hubbard`（ED） | 解析解 2 · 独立実装 6（厳密 6） | 0.17 (`sw_3site_energy_order`) | ✅ declared |
 | `purification_2d` | `purification` ↔ `ftlm`（ED）; `purification` ↔ `tj_model`（ED）; `purification` ↔ 解析解 | 解析解 1 · 独立実装 6（厳密 6） | 0.32 (`canonical_tj_2hole_3x2_purification_perp_pairing_vs_exact_sector`) | ✅ declared |
-| `nambu` | `superconducting_nambu` ↔ `fluctuation_pairing`, `fluctuation_nmr`（自由フェルミオン厳密解）; `superconducting_nambu` ↔ `superconducting_nambu`; `superconducting_nambu` ↔ 解析解; `superconducting_nambu` ↔ スイート内の和（自由フェルミオン厳密解） | 解析解 3 · 独立実装 5（厳密 4） | 0.69 (`raman_b1g_pair_breaking_vs_tsuneto_sum`) | ✅ declared |
+| `nambu` | `superconducting_nambu` ↔ `fluctuation_pairing`, `fluctuation_nmr`（自由フェルミオン厳密解）; `superconducting_nambu` ↔ `superconducting_nambu`; `superconducting_nambu` ↔ 解析解; `superconducting_nambu` ↔ スイート内の和（自由フェルミオン厳密解）; `superconducting_nambu` ↔ 文献値 | 解析解 2 · 独立実装 5（厳密 4） · 文献値 1 | 0.69 (`raman_b1g_pair_breaking_vs_tsuneto_sum`) | ✅ declared |
 | `filon` | `fluctuation_filon`, `fluctuation_dynamic` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_eliashberg` ↔ 解析解; `fluctuation_eliashberg` ↔ 文献値; `fluctuation_instability`, `fluctuation_eliashberg` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex_gap` ↔ 解析解; `fluctuation_flex_hf` ↔ `fluctuation_pairing`; `fluctuation_nmr` ↔ 解析解; `fluctuation_nmr` ↔ `resonance`; `impurity` ↔ 解析解; `impurity` ↔ `lattice_graph`（ED） | 解析解 4 · 独立実装 5（厳密 3） · 文献値 1 | 0.79 (`fluctuation_nmr_u0_korringa_relation`) | ✅ declared |
 | `cce` | `cce` ↔ スイート内 ED; `p1_bath` ↔ 解析解; `open_system` ↔ 解析解; `pulsed_odmr` ↔ 解析解; `odmr_uncertainty` ↔ `resonance`; `nv_stress`, `spin_stress` ↔ スイート内 ED; `ruby_pair` ↔ 解析解; `single_ion` ↔ 文献値 | 解析解 6 · 独立実装 5（厳密 4） · 文献値 1 | 0.062 (`p1_bath_quartile_vs_kittel_abrahams`) | ✅ declared |
 | `fnv` | `defect_candidates` ↔ 文献値; `charge_neutrality` ↔ 解析解; `charge_environment` ↔ 解析解; `defect_screening` ↔ 解析解; `substitutional_lattice` ↔ 解析解; `excitation_kmc` ↔ `inline_exact_enumeration`（全状態和）; `excitation_kmc` ↔ 解析解 | 解析解 5 · 独立実装 1（厳密 1） · 文献値 1 | 0.59 (`substitutional_lattice_binomial_single_fraction`) | ✅ declared |
