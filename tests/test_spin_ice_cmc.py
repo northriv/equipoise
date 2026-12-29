@@ -391,8 +391,8 @@ class TestPyrochloreSpinIceDeterministicCMC(unittest.TestCase):
         # Verify dy2ti2o7_gdsm preset loads all further-neighbor parameters
         mod_gdsm = PyrochloreSpinIceModel(lx=2, material_preset="dy2ti2o7_gdsm")
         self.assertAlmostEqual(mod_gdsm.J2_global_K, 0.14, places=12)  # ref: Yavors'kii PRL 101, 037204 (2008)
-        self.assertAlmostEqual(mod_gdsm.J3a_global_K, -0.030, places=12)  # ref: Yavors'kii PRL 101, 037204 (2008)
-        self.assertAlmostEqual(mod_gdsm.J3b_global_K, -0.031, places=12)  # ref: Yavors'kii PRL 101, 037204 (2008)
+        self.assertAlmostEqual(mod_gdsm.J3a_global_K, -0.025, places=12)  # ref: Yavors'kii PRL 101, 037204 (2008)
+        self.assertAlmostEqual(mod_gdsm.J3b_global_K, -0.025, places=12)  # ref: Yavors'kii PRL 101, 037204 (2008)
 
     def test_kernel_cmc_parity_and_exact_chi_thermodynamics(self) -> None:
         from equipoise.units import CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL

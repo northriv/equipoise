@@ -383,7 +383,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "spin-ice",
         help="Run 3D pyrochlore dipolar spin-ice deterministic CMC (thermodynamics, chi(T), local fields, 17O NMR, pinch points, 3D FFT)",
     )
-    p_si.add_argument("--preset", type=str, default="dy2ti2o7", help="Material preset (dy2ti2o7, dy2ti2o7_gdsm, ho2ti2o7, dy2sn2o7, nn_spin_ice, custom)")
+    p_si.add_argument("--preset", type=str, default="dy2ti2o7", help="Material preset (dy2ti2o7, dy2ti2o7_gdsm, ho2ti2o7, nn_spin_ice, custom)")
     p_si.add_argument("--lx", type=int, default=2, help="Supercell size Lx (N = 16 Lx Ly Lz)")
     p_si.add_argument("--ly", type=int, default=None, help="Supercell size Ly (default Lx)")
     p_si.add_argument("--lz", type=int, default=None, help="Supercell size Lz (default Lx)")
@@ -415,7 +415,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_si.add_argument("--seed", type=int, default=42)
     p_si.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
     p_si.add_argument("--json-out", type=str, default=None)
-    p_si.add_argument("--html-out", type=str, default=None)
+    p_si.add_argument("--html-out", type=str, default=None, help="Write the static interactive spin-ice page (it does not contain the results of this run)")
 
     args = parser.parse_args(argv)
 
@@ -527,6 +527,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.checkpoint_in:
             ckpt = load_spin_ice_checkpoint(args.checkpoint_in)
             init_sig = ckpt["final_sigmas_all_T"]
+            box_ckpt = tuple(int(x) for x in ckpt["metadata"]["supercell"])
+            if box_ckpt != (model.lx, model.ly, model.lz):
+                raise SystemExit(
+                    f"--checkpoint-in holds a {box_ckpt} supercell, this run is {(model.lx, model.ly, model.lz)}."
+                )
 
         snap_stride = 0
         max_snaps = 0
@@ -579,6 +584,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 n_therm=min(200, int(args.n_therm)),
                 n_meas=min(400, int(args.n_meas)),
                 n_snapshots_per_T=12,
+                demag_factor=demag_val,
                 use_cpp=not bool(args.no_cpp),
                 seed=int(args.seed),
             )

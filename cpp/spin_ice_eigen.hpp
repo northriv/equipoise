@@ -287,8 +287,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
                     if (p_acc < 1.0 - 1.0e-15) {
                         const double u_w = rng.next_uniform_open();
                         const double denom = std::log1p(-p_acc);
-                        wait_steps = (denom < 0.0) ? static_cast<int64_t>(std::floor(std::log(u_w) / denom)) : 0;
-                        if (wait_steps < 0) wait_steps = 0;
+                        // Compare as double: for p_acc < ~1e-19 the waiting time does not fit into int64_t.
+                        const double wait_d = (denom < 0.0) ? std::floor(std::log(u_w) / denom) : 0.0;
+                        wait_steps = (wait_d < static_cast<double>(trials_rem)) ? static_cast<int64_t>(std::max(0.0, wait_d)) : trials_rem;
                     }
                     if (wait_steps >= static_cast<int64_t>(trials_rem)) {
                         acc.bkl_jumps += trials_rem;
@@ -851,7 +852,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
     const int eff_chunk = std::max(1, chunk_sweeps);
     const int n_bins = 10;
     const int corr_stride = (record_low_t_corr && !dense_low_t_corr && max_corr_snapshots > 0)
-                                ? std::max(1, n_meas / max_corr_snapshots)
+                                ? std::max(1, (n_meas + max_corr_snapshots - 1) / max_corr_snapshots)
                                 : 0;
 
     Eigen::VectorXd betas(n_t);
@@ -1088,8 +1089,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
                     if (p_acc < 1.0 - 1.0e-15) {
                         const double u_w = rng.next_uniform_open();
                         const double denom = std::log1p(-p_acc);
-                        wait_steps = (denom < 0.0) ? static_cast<int64_t>(std::floor(std::log(u_w) / denom)) : 0;
-                        if (wait_steps < 0) wait_steps = 0;
+                        // Compare as double: for p_acc < ~1e-19 the waiting time does not fit into int64_t.
+                        const double wait_d = (denom < 0.0) ? std::floor(std::log(u_w) / denom) : 0.0;
+                        wait_steps = (wait_d < static_cast<double>(trials_rem)) ? static_cast<int64_t>(std::max(0.0, wait_d)) : trials_rem;
                     }
                     if (wait_steps >= static_cast<int64_t>(trials_rem)) {
                         acc.bkl_jumps += trials_rem;

@@ -755,6 +755,30 @@ class SpinModelSpec:
             and self.Jz is None
         ):
             self.J = 1.0
+        if self.family in (
+            "heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice",
+            "kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d", "toric_code_2d",
+            "tv_chain_1d", "bose_hubbard_1d",
+        ):
+            sz_text = (
+                f"sz_target / two_sz are not supported on {self.family!r}: its solvers return the lowest state of all S^z "
+                "sectors. Remove them, or select the magnetization with a field along z."
+            )
+            if (self.two_sz is not None and int(self.two_sz) != 0) or abs(float(self.sz_target)) > 1.0e-15:
+                raise ValueError(sz_text)
+            if (self.two_sz is not None or "sz_target" in given) and (
+                self.two_sz is not None
+                or abs(float(self.pinning_field)) > 0.0
+                or abs(float(self.hx_toric)) > 0.0
+                or abs(float(self.hz_toric)) > 0.0
+                or any(
+                    b is not None and np.any(np.abs(np.asarray(b, dtype=np.float64)) > 0.0)
+                    for b in (self.B_cubic, self.h111, self.B_cryst, self.B_spherical_cryst)
+                )
+            ):
+                import warnings
+
+                warnings.warn(sz_text, UserWarning, stacklevel=2)  # not refused: legacy saved dicts write sz_target = 0
         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
         if self.custom_bonds is not None and len(self.custom_bonds) > 0 and self.family not in (
@@ -2594,6 +2618,10 @@ class SpinModelSpec:
         }
         kw: Dict[str, Any] = {}
         unknown: List[str] = []
+        if ("family" in data and data["family"] is None) or (
+            "model" in data and data["model"] is None and "family" not in data
+        ):
+            raise ValueError("Unknown model family None: family cannot be None.")
         saved_before = (data.get("metadata") or {}).get("_saved_values") or {}
         for k, v in data.items():
             key = alias_key_map.get(k, k)
@@ -2693,6 +2721,10 @@ class SpinModelSpec:
                 exp_m.add("boundary")
             if "J" not in kw:
                 exp_m -= {"J", "J_dimer"}  # entry removed or emptied: no longer given
+            for k_emp in ("U", "t_perp", "J_perp", "V_perp", "eps_f", "U_parent", "alpha_nn", "three_site_scale", "include_three_site"):
+                if k_emp in data and data[k_emp] is None:
+                    exp_m.discard(k_emp)
+                    meta.pop(f"explicit_{k_emp}", None)
             meta["explicit_keys"] = sorted(exp_m)
         kw["metadata"] = meta
         return cls(**kw)
@@ -2794,6 +2826,16 @@ class SpinModelSpec:
                 if mapped_p in ("sz_target", "two_sz"):
                     drop_sv.update(("sz_target", "two_sz"))
                 meta["_saved_values"] = {k: v for k, v in saved_v.items() if k not in drop_sv}
+            if mapped_p == "two_sz" and "sz_target" not in exp_set:
+                d["sz_target"] = None  # to_dict writes sz_target = two_sz / 2 although only two_sz was given
+            if mapped_p in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
+                meta.pop(mapped_p, None)
+            elif mapped_p == "J":
+                meta.pop("allow_zero_J", None)
+            elif mapped_p in ("t_perp", "J_perp", "V_perp"):
+                meta.pop(f"explicit_{mapped_p}", None)
+            elif mapped_p in ("n_elec", "n_up", "n_down", "n_holes"):
+                meta.pop("n_holes", None)
             meta["explicit_keys"] = sorted(exp_set)
             d["metadata"] = meta
             return SpinModelSpec.from_dict(d)
@@ -2944,7 +2986,7 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     non_none_defaults = {
         f_info.name: f_info.default
         for f_info in _dc_fields(self)
-        if f_info.default is not _MISSING and f_info.default is not None
+        if f_info.default is not _MISSING and f_info.default is not None and f_info.name != "family"
     }
     raw_meta = kwargs.get("metadata")
     is_dc_replace = (
@@ -2972,15 +3014,36 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             kwargs["D"] = None
         if "beta_bq" in changed and "beta" not in changed:
             kwargs["beta"] = None
+        # __post_init__ copies D -> D_aniso, beta -> beta_bq, boundary -> bc_x/bc_y and hx/hz -> B_cubic:
+        # a name emptied by the user must take its copy along.
+        for k_src, k_copies in (("D", ("D_aniso",)), ("beta", ("beta_bq",)), ("boundary", ("bc_x", "bc_y"))):
+            if k_src in changed and kwargs[k_src] is None:
+                for k_copy in k_copies:
+                    if k_copy not in changed and (k_src != "boundary" or k_copy not in prev_exp):
+                        kwargs[k_copy] = non_none_defaults[k_copy]
+                        explicit.discard(k_copy)
+                        cleared_to_default.add(k_copy)
+                explicit.discard(k_src)
+                cleared_to_default.add(k_src)
         if ("bc_x" in changed or "bc_y" in changed) and "boundary" not in changed:
             kwargs["boundary"] = None
         if ("hx" in changed or "hz" in changed) and "B_cubic" not in changed:
             cur_b = list(kwargs["B_cubic"]) if kwargs.get("B_cubic") is not None else [0.0, 0.0, 0.0]
-            if "hx" in changed and kwargs.get("hx") is not None:
-                cur_b[0] = float(kwargs["hx"])
-            if "hz" in changed and kwargs.get("hz") is not None:
-                cur_b[2] = float(kwargs["hz"])
-            kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
+            for k_h, i_h in (("hx", 0), ("hz", 2)):
+                if k_h in changed:
+                    if kwargs.get(k_h) is not None:
+                        cur_b[i_h] = float(kwargs[k_h])
+                    elif "B_cubic" not in prev_exp:
+                        cur_b[i_h] = 0.0
+            if (
+                "B_cubic" not in prev_exp
+                and kwargs.get("hx") is None
+                and kwargs.get("hz") is None
+                and all(abs(c) == 0.0 for c in cur_b)
+            ):
+                kwargs["B_cubic"] = None
+            else:
+                kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
             if kwargs["J"] is None:
@@ -3086,7 +3149,10 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             elif ck == "J":
                 meta_wrapped.pop("allow_zero_J", None)
             elif ck in ("t_perp", "J_perp", "V_perp"):
-                meta_wrapped[f"explicit_{ck}"] = True
+                if ck in cleared_to_default:
+                    meta_wrapped.pop(f"explicit_{ck}", None)
+                else:
+                    meta_wrapped[f"explicit_{ck}"] = True
             elif ck in ("n_elec", "n_up", "n_down", "n_holes"):
                 meta_wrapped.pop("n_holes", None)
     meta_wrapped._owner_explicit_keys = frozenset(explicit)  # type: ignore[attr-defined]

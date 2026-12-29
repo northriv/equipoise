@@ -260,6 +260,21 @@ class TestWP46AuditRegressions(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "vector component"):
             ss_built.with_param("Bx", None)
 
+    def test_one_of_jx_jy_with_explicit_zero_j(self) -> None:
+        # definition (WP47/V24-2): J_dimer=0.0 is an explicit zero also when only one of Jx and Jy is given
+        m = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, J_dimer=0.0, Jx=0.0)
+        self.assertEqual(m.resolved_frustrated_2d_couplings()[0], 0.0)
+
+    def test_model_family_is_not_optional(self) -> None:
+        # definition (WP47/V26-1): family=None is rejected across constructor, replace, and from_dict
+        with self.assertRaisesRegex(ValueError, "family"):
+            eq.SpinModelSpec(family=None, l1=2, l2=2)
+        m = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2)
+        with self.assertRaisesRegex(ValueError, "family"):
+            dataclasses.replace(m, family=None)
+        with self.assertRaisesRegex(ValueError, "family"):
+            eq.SpinModelSpec.from_dict({**json.loads(json.dumps(m.to_dict())), "family": None})
+
 
 if __name__ == "__main__":
     unittest.main()
