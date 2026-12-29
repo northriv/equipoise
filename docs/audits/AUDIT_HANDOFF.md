@@ -1,6 +1,10 @@
 # Equipoise 監査: 実装セッションへの引き継ぎ
 
-- **追記（2026-12-29、`28432f3` の監査と `2fd3b75` の確認を終えた時点。次はここから）**
+- **追記（2026-12-29、`c7eafba` の確認を終えた時点。次はここから）**
+  - WP51 の修正（`c7eafba`）を、別の条件と独立な計算で確かめました。`V29-1`〜`V29-17` は、すべて合格です。直すべきものが 4 件あります。**WP52** にまとめ、合格判定 `V30-1`〜`V30-4` と、すべて通す試作を付けました（`AUDIT_HANDOFF_WP52.md`）。
+  - **先に直すのは、重要度 2 の `V30-1` と `V30-2` です。** `V30-1` は、軌道が 2 つ以上あるときの面内臨界磁場と引力の値です。`V30-2` は、スピンクロスオーバーの格子模型で、磁場と交換相互作用が両方あるときの値です。
+  - `V30-2` の原因は、監査側が WP51（`V29-13`）で渡した直し方です。`tests/test_wp51_audit_regressions.py` の期待値も 1 か所変わります。
+- **追記（2026-12-29、`28432f3` の監査と `2fd3b75` の確認を終えた時点。着手の順番は、もう使いません）**
   - WP49 の修正（`b8c27c7`）を確かめました。`V28-1`〜`V28-3` は、すべて直っています。
   - 新しい 3 つのモジュール（`28432f3` の `spin_crossover`、`vdw_magnetism`、`spin_orbit_pairing`）を、自作の計算、閉じた式、厳密対角化と比べ、17 件を見つけました。監査の途中で WP50 の修正（`eb3b8a2`、`2fd3b75`。別に行われた監査の `P1`〜`S3`）が入り、うち 3 件は直りました。**残りの 14 件を WP51 にまとめ**、合格判定 `V29-1`〜`V29-17` と、すべて通す試作を付けました（`AUDIT_HANDOFF_WP51.md`）。
   - **先に直すのは `V29-2` です。** スピン軌道超伝導の面内臨界磁場は、既定の網が粗く、警告なしに 1〜3 割違います。次は、残りの重要度 2 の 8 件です。どれも、警告なしに誤った値を返します。
@@ -60,8 +64,8 @@
   - CHANGELOG の「398/398」は、Linux では 396 件です。`CP-2`（CAMPS の gap）は、種 2 で 0.7103 になります。`DW-16` は、`jkgamma.py` :746-747 の条件 `abs(self.J) > 1e-15` が、丸め誤差の J（150 meV と 155 meV で例外）に当たって止まります。このファイルは v0.13.0 から変わっていません。どちらも丸めや乱数で結果が変わるので、別の計算機では通ることがあります。条件を K に対する相対値にしてください。
   - v0.13.0 では、合格判定に書いた数値の条件だけを満たし、少し違う条件では誤ったままの修正が目立ちました。合格判定を通したあとに、別の大きさ、別の値、別の経路でも、厳密解や手計算と比べてください。CHANGELOG の「すべて直した」は、実際と合っていません。
 - **v0.12.0 のときの状態（2026-12-24。着手の順番は、もう使いません）**: WP1〜WP10 は v0.12.0（`4374c79`。監査には、計算コードが同じ次のコミット `e4946f7` を使用）で実装されました。それ以後に main で変わったのは、監査文書と、README と公開ページの注記（とその生成スクリプト）だけで、`src`、`cpp`、`tests` は `e4946f7` と同じです。WP1〜WP10 の合格判定 24 件はすべて PASS です。ただし、直し残しと、修正で新しく入った不具合があります。**次は WP21 から始めてください。** 続いて WP22 と WP16（入力の受け渡し）、公開図に影響する WP27〜WP29、誤った値を「厳密」や「収束」と返す WP30 と WP35、そのあとに WP11〜WP15、WP17〜WP20、WP23〜WP26、WP31〜WP34 です。
-- **基準コミット**: WP51 の行番号は `2fd3b75`、WP49 の行番号は `5a63376`、WP48 の行番号は `ff97663`、WP47 の行番号は `305cbf1`、WP46 の行番号は `d888299`、WP45 の行番号は `b0026e1`、WP44 の行番号は `a7f78dc`（計算コードは `07c36a1` と同じ）、WP43 の行番号は `ee89314`、WP42 の行番号は `9ad2ab5`（`src/` は `dcf0cad` と同じ）、WP41 の行番号は `bd6af13`、WP40 の行番号は `612a1ec`、WP39 と付録 N の行番号は `21e9c95`（v0.18.0 の 2 つあと）、WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
-- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(N) v0.18.0 の修正の確認、(O) `11e34b2` と `612a1ec` の修正の確認（WP40）、(P) `d66f06d` と `dcf0cad` の修正の確認（WP41、WP42）、(Q) `ee89314` と `c9dc9e8` の修正の確認（WP43）、(R) `07c36a1` の修正の確認（WP44）、(S) `b0026e1` の修正の確認（WP45）、(T) `d888299` の修正の確認（WP46）、(U) `305cbf1` の修正の確認（WP47）、(V) `ff97663` のスピンアイスの拡張（WP48）、(W) `5a63376` の修正の確認（WP49）、(X) `28432f3` の `spin_crossover`、`vdw_magnetism`、`spin_orbit_pairing` と、`eb3b8a2` の修正の確認（WP51）、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
+- **基準コミット**: WP52 の行番号は `b03539a`、WP51 の行番号は `2fd3b75`、WP49 の行番号は `5a63376`、WP48 の行番号は `ff97663`、WP47 の行番号は `305cbf1`、WP46 の行番号は `d888299`、WP45 の行番号は `b0026e1`、WP44 の行番号は `a7f78dc`（計算コードは `07c36a1` と同じ）、WP43 の行番号は `ee89314`、WP42 の行番号は `9ad2ab5`（`src/` は `dcf0cad` と同じ）、WP41 の行番号は `bd6af13`、WP40 の行番号は `612a1ec`、WP39 と付録 N の行番号は `21e9c95`（v0.18.0 の 2 つあと）、WP38 の行番号は `dc8a5ff`（v0.17.1）、付録 M の行番号は `549aaba`（v0.16.0。番号が W37 のものだけ `2e6c476`、v0.17.0）、WP37 と付録 L の行番号は `549aaba`（v0.16.0）、WP36 と付録 K の行番号は `4fdcdbd`（v0.13.0）、WP21〜WP35 と付録 H、I、J は `e4946f7`、それ以外は `6c83ea9` のものです。WP11〜WP20 のファイルは v0.12.0 で変わっていないので、行番号はそのまま使えます。ずれていたら関数名で探してください。
+- **対象**: (A) `6c83ea9` の新規 7 モジュール、(B) `phase_stability.py`、(C) `5ffb9e7` の FLEX と melt_growth の修正、(D) `cluster_expansion`（Python と C++）、(E) `tpq`（フェルミオン FTLM、ねじれ境界平均）と `abinitio`（Wannier、projwfc、CIF）の新規部分、(F) `sse_qmc`、`analytic_continuation`、ED-DMFT（`dmft.py` と `dmft_eigen.hpp`）の全体と、そのテストの検出力、(G) `rixs_raman`、`mps_dynamics`、`tj_model` の全体と、それらが使う `thermo_dynamics` と `lab` の格子とハミルトニアンの組み立て、(H) v0.12.0 の修正の確認、(K) v0.13.0 の修正の確認、(L) 無作為テストで見つけた不具合と、v0.16.0 でのその修正、(M) v0.14.0 と v0.15.0 の修正の確認（v0.17.0 の修正も一部）、(N) v0.18.0 の修正の確認、(O) `11e34b2` と `612a1ec` の修正の確認（WP40）、(P) `d66f06d` と `dcf0cad` の修正の確認（WP41、WP42）、(Q) `ee89314` と `c9dc9e8` の修正の確認（WP43）、(R) `07c36a1` の修正の確認（WP44）、(S) `b0026e1` の修正の確認（WP45）、(T) `d888299` の修正の確認（WP46）、(U) `305cbf1` の修正の確認（WP47）、(V) `ff97663` のスピンアイスの拡張（WP48）、(W) `5a63376` の修正の確認（WP49）、(X) `28432f3` の `spin_crossover`、`vdw_magnetism`、`spin_orbit_pairing` と、`eb3b8a2` の修正の確認（WP51）、(Y) WP51 の修正（`c7eafba`）の確認（WP52）、(I) スピンの FTLM/TPQ（Python と C++）、`thermo_dynamics` と実時間・フェルミオンの TPQ、`classical_mc` と LSWT への入力、CAMPS（スピン系）、CCE、(J) 超伝導の BdG、ゆらぎによる対形成、purification、フェルミオンの ED と CAMPS、近藤格子と多層 Hubbard、SDW と有効模型、漏れ磁場の緩和と NMR/ODMR のフィット、開放系とルビー対と励起移動、downfolding と宣言的フィット
 - **範囲外（未監査）**: 次のモジュールは、全体を通した監査をしていません。`kitaev`、`kitaev3d`、`spin1`、`metts`、`cli` は、無作為テスト（付録 L）と v0.14.0 以後の修正の確認（付録 M）で、一部の経路だけを見ました。12/12 ごろに入った欠陥と材料のモジュールも含みます。
   - 模型とソルバ: `kitaev`（`kitaev_eigen.hpp` を含む）、`kitaev3d`、`spin1`（同 `spin1_eigen.hpp`）、`boson`（同 `boson_eigen.hpp`）、`bec_qcp`、`thermal_hall`、`disorder`、`stm`、`metts`、`frames`、`frame_benchmark`、`versor` と `clifford` と `statevector`（それぞれの `*_eigen.hpp` を含む）、`lattice_graph_components`、`symmetry_eigen.hpp`、`plateaus_eigen.hpp`
   - 欠陥、材料、センサー: `p1_bath`、`odmr_uncertainty`、`nv_stress`、`spin_stress`、`dfpt`、`elasticity`、`property_tensors`、`charge_neutrality`、`charge_environment`、`defect_screening`、`cef_superposition`
@@ -76,6 +80,9 @@
 | ファイル | 内容 |
 |---|---|
 | `AUDIT_HANDOFF.md` | この文書。作業の順番、原因、直し方、合格条件 |
+| `AUDIT_HANDOFF_WP52.md` | WP52 の作業表。WP51 の修正の確認、症状、原因、直し方、正しいと確かめたもの |
+| `audit_repro_wp52.py` | WP52 の合格判定 `V30-1`〜`V30-4`。`b03539a` では 4 件とも FAIL です（種 30、7、2027）。環境変数 `AUDIT_SEED`（既定は 30）で無作為な条件が変わる |
+| `candidate_fixes_wp52.patch` | WP52 の試作。`b03539a` に当てる |
 | `AUDIT_HANDOFF_WP51.md` | WP51 の作業表。症状、原因、直し方、テストの不足、正しいと確かめたもの |
 | `audit_repro_wp51.py` | WP51 の合格判定 `V29-1`〜`V29-17`。`2fd3b75` では `V29-1`、`V29-3`、`V29-12` が PASS、残りの 14 件が FAIL です（種 29、7、2027）。環境変数 `AUDIT_SEED`（既定は 29）で無作為な条件が変わる |
 | `candidate_fixes_wp51.patch` | `2fd3b75` に当てる試作。`V29-1`〜`V29-17` を通す。計算コード 3 ファイルとテスト 1 ファイル |
@@ -1051,7 +1058,15 @@ EQUIPOISE_RANDOM_ED_SEED=7 PYTHONPATH=src:cpp python -m unittest tests.test_rand
 
 純 Python で確かめるときは、ビルドした `.so` を `cpp/` から外してください。`import equipoise` は、`cpp/` に `.so` があると自分で読み込みます。`RE-5` と `RE-18` の判定には C++ 拡張が必要です。`RE-44` は拡張だけの不具合なので、純 Python では PASS です。
 
-### WP51. スピンクロスオーバー、層状磁性体、スピン軌道超伝導（`28432f3` と `eb3b8a2`）の手直し
+### WP52. WP51 の修正の手直し（`c7eafba`）
+
+作業表は [`AUDIT_HANDOFF_WP52.md`](AUDIT_HANDOFF_WP52.md)、合格判定は `audit_repro_wp52.py`、試作は `candidate_fixes_wp52.patch` です。
+
+```bash
+PYTHONPATH=src:cpp python docs/audits/audit_repro_wp52.py                       # 全件。3 分ほど
+```
+
+### WP51. スピンクロスオーバー、層状磁性体、スピン軌道超伝導（`28432f3` と `eb3b8a2`）の手直し（`c7eafba` で実装、残りは WP52）
 
 作業表は [`AUDIT_HANDOFF_WP51.md`](AUDIT_HANDOFF_WP51.md)、合格判定は `audit_repro_wp51.py`、試作は `candidate_fixes_wp51.patch` です。WP50 は、別に行われた監査の番号です（`CHANGELOG.md`）。
 

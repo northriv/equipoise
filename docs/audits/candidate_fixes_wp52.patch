@@ -1,0 +1,709 @@
+diff --git a/src/equipoise/cross_check.py b/src/equipoise/cross_check.py
+index 629c034..5ecbe15 100644
+--- a/src/equipoise/cross_check.py
++++ b/src/equipoise/cross_check.py
+@@ -6568,7 +6568,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+     dp_hyst_exact = 2.0 * df_sp_an / (m_sd.delta_volume_A3 * sco_mod.GPA_A3_TO_MEV)
+     sco_sd_err = abs(c_sd.hysteresis_width - dp_hyst_exact)
+ 
+-    # 3. 2D 3x3 cooperative SCO + magnetic exchange MC vs exact 3^9 enumeration
++    # 3. 2D 3x3 cooperative SCO + magnetic exchange MC vs the exact enumeration of all configurations
+     lat_spec = sco_mod.LatticeSCOSpec(model=m_sco, lattice="square", l1=3, l2=3, j_elastic_meV=1.8, j_magnetic_meV=-1.4)
+     temps_mc = [180.0, 220.0, 260.0]
+     mc_sco = sco_mod.run_2d_spin_crossover_mc(
+@@ -6582,6 +6582,27 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+     sco_mc_scale = float(np.linalg.norm(ex_gammas))
+     sco_mc_eb = float(zb_sco["rel_l2_sem"]) * sco_mc_scale
+     sco_mc_z = float(zb_sco["z"])
++    # Field, exchange and elastic coupling together on 4 sites (ring): sum over all S = 0 / S = 2 multiplet states written here
++    m_flat = sco_mod.SpinCrossoverModel(
++        low_spin=sco_mod.SpinStateSpec("LS", 0.0, 1, 0.0, 46.0), high_spin=sco_mod.SpinStateSpec("HS", 2.0, 1, 1.0, 46.0)
++    )
++    t_l, b_l, je_l, jm_l = 12.0, 8.0, 0.4, 0.5
++    ex_l = sco_mod.exact_enumerate_2d_sco_cluster(
++        sco_mod.LatticeSCOSpec(model=m_flat, l1=2, l2=2, j_elastic_meV=je_l, j_magnetic_meV=jm_l), t_l, field_T=b_l
++    )
++    lv_l = [(0.0, 0.0)] + [(1.0, ms) for ms in (-2.0, -1.0, 0.0, 1.0, 2.0)]
++    z_l = g_l = a_l = 0.0
++    for i_cfg in range(6**4):
++        cfg = [lv_l[(i_cfg // 6**i_s) % 6] for i_s in range(4)]
++        e_l = sum(hs_l * 1.0 - 2.0 * MUB_MEV_PER_T * b_l * ms for hs_l, ms in cfg)
++        for i_l in range(4):
++            (h1, m1), (h2, m2) = cfg[i_l], cfg[(i_l + 1) % 4]
++            e_l += -je_l * (2.0 * h1 - 1.0) * (2.0 * h2 - 1.0) + jm_l * m1 * m2 / 4.0
++        w_l = math.exp(-e_l / (KB_MEV_PER_K * t_l))
++        z_l += w_l
++        g_l += w_l * sum(h for h, _ in cfg) / 4.0
++        a_l += w_l * abs(sum(ms for _, ms in cfg)) / 8.0
++    sco_lat_err = worst(abs(ex_l["gamma_hs"] - g_l / z_l), abs(ex_l["abs_m_uniform"] - a_l / z_l))
+ 
+     # 4. 2D Mermin-Wagner T_C = 0 for isotropic Heisenberg & exact S=3/2 XXZ Callen-Watson integral
+     iso_hc = vdw_mod.VdWLayerSpec(lattice="honeycomb", spin_s=1.5, j1_iso_meV=-2.0, sia_D_meV=0.0)
+@@ -6611,7 +6632,8 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+     w_vdw = np.asarray(mod_vdw_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64).reshape(-1)
+     w_analytic = 4.0 * s_bi * (2.0 - np.cos(q_chk[:, 0]) - np.cos(q_chk[:, 1])) + 2.0 * 0.6 * (s_bi - 0.5)
+     lswt_disp_rel = float(np.max(np.abs(w_vdw - w_analytic))) / float(np.max(w_analytic))
+-    vdw_bi_err = worst(b_flip_rel, lswt_disp_rel)
++    # The transition is located to 1/64 of a field step
++    b_flip_tol = float(fields_bi[1] - fields_bi[0]) / 64.0 / b_flip_exact
+ 
+     # 6. Four-state full 3x3 anisotropic exchange + SIA recovery
+     rng_4s = np.random.default_rng(int(seed) + 101)
+@@ -6814,11 +6836,22 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+             "independent_implementation",
+             sco_mc_scale,
+             subject=("spin_crossover",),
+-            against=("inline_exact_enumeration",),
+-            reference="exact 3^9 configurational partition sum of 3x3 cooperative SCO + magnetic cluster",
++            against=("spin_crossover",),
++            reference="exact configurational partition sum of 3x3 cooperative SCO + magnetic cluster (same module)",
+             error_bar=sco_mc_eb,
+             exact_reference="exact_enumeration",
+         ),
++        CheckRecord(
++            "sco_lattice_field_and_exchange_vs_inline_multiplet_sum",
++            sco_lat_err,
++            1.0e-12,
++            "independent_implementation",
++            1.0,
++            subject=("spin_crossover",),
++            against=("inline_exact_enumeration",),
++            reference="sum over the 6^4 states of four S = 0 / S = 2 ions with elastic coupling, exchange and field",
++            exact_reference="exact_enumeration",
++        ),
+         CheckRecord(
+             "vdw_tyablikov_mermin_wagner_and_exact_callen_integral",
+             vdw_tc_err,
+@@ -6830,12 +6863,21 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+         ),
+         CheckRecord(
+             "vdw_multilayer_lswt_and_bilayer_spin_flip_field",
+-            vdw_bi_err,
+-            2.5e-2,
++            b_flip_rel,
++            b_flip_tol,
++            "analytic",
++            1.0,
++            subject=("vdw_magnetism",),
++            reference="exact bilayer spin-flip field J_perp S / (g mu_B)",
++        ),
++        CheckRecord(
++            "vdw_square_fm_magnon_dispersion_with_quantum_anisotropy_gap",
++            lswt_disp_rel,
++            1.0e-10,
+             "analytic",
+             1.0,
+             subject=("vdw_magnetism",),
+-            reference="closed-form square-FM magnon dispersion and exact bilayer spin-flip field J_perp S / (g mu_B)",
++            reference="closed-form 2|J|S(2 - cos qx - cos qy) + 2|D|(S - 1/2)",
+         ),
+         CheckRecord(
+             "vdw_four_state_anisotropic_exchange_recovery",
+@@ -6890,7 +6932,9 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
+         sco_sd_err / dp_hyst_exact,
+         float(zb_sco["rel_l2_err"]),
+         vdw_tc_err / tc_sq_ref,
+-        vdw_bi_err,
++        b_flip_rel,
++        lswt_disp_rel,
++        sco_lat_err,
+         vdw_4s_err / j_4s_scale,
+         sop_su2_err / chi_scale,
+         sop_geom_err,
+diff --git a/src/equipoise/spin_crossover.py b/src/equipoise/spin_crossover.py
+index 9f70d08..620702a 100644
+--- a/src/equipoise/spin_crossover.py
++++ b/src/equipoise/spin_crossover.py
+@@ -1167,7 +1167,11 @@ def compute_dft_u_sco_uncertainty(
+ 
+ @dataclass(frozen=True)
+ class LatticeSCOSpec:
+-    """2D periodic Blume–Capel-like cooperative SCO + Ising magnetic exchange specification."""
++    """
++    2D periodic Blume–Capel-like cooperative SCO + Ising magnetic exchange specification:
++    `H = sum_i f_i - j_elastic sum_<ij> sigma_i sigma_j + j_magnetic sum_<ij> tau_i tau_j`, `sigma = +1` (HS) or `-1` (LS),
++    `tau = m / S` with the `2S + 1` states `m = -S..S` of an HS ion (`tau = 0` for LS).
++    """
+ 
+     model: SpinCrossoverModel
+     lattice: Literal["square", "triangular", "honeycomb"] = "square"
+@@ -1240,13 +1244,16 @@ class LatticeSCOSpec:
+         return bonds, signs
+ 
+ 
+-def _lattice_sco_effective_fields(
++def _lattice_sco_site_levels(
+     spec: LatticeSCOSpec,
+     temperature_K: float,
+     pressure_GPa: float,
+     field_T: float,
+-) -> Tuple[float, float]:
+-    """Returns `(delta_eff_meV, h_b_meV)` so non-interacting 3-state partition reproduces single-ion SCO."""
++) -> Tuple[np.ndarray, np.ndarray]:
++    """
++    Returns `(tau, energy_meV)` of the states of one site: the LS state (index 0, `tau = 0`, energy 0) and the states
++    `m = -S..S` of the HS ion with `tau = m / S`. `Z_HS / Z_LS` of a site without neighbors is that of the free ions.
++    """
+     t = _check_finite(temperature_K, "temperature_K")
+     if t <= 0.0:
+         raise ValueError(f"temperature_K must be > 0 for lattice SCO thermodynamics, got {t}.")
+@@ -1258,19 +1265,14 @@ def _lattice_sco_effective_fields(
+     kt = KB_MEV_PER_K * t
+     b = _check_finite(field_T, "field_T")
+     hs = spec.model.high_spin
+-    # tau = +/-1 carries the thermal moment of the free ion: tanh(h_b / kT) = <S_z> / S (Brillouin function)
+-    x = abs(hs.g_factor * MUB_MEV_PER_T * b) / kt
+-    n_up = n_dn = 1.0
+-    if hs.spin_s > 0.0 and x > 0.0:
+-        k = np.arange(0.0, 2.0 * hs.spin_s + 0.5)
+-        w = np.exp(-np.minimum(k * x, 700.0))
+-        n_up = float(np.sum((2.0 * hs.spin_s - k) * w))
+-        n_dn = float(np.sum(k * w))
+-    h_b = math.copysign(0.5 * kt * math.log(n_up / n_dn), hs.g_factor * b) if n_up != n_dn else 0.0
+-    # Delta f_HL(T, P, B) contains the moments of both spin states so Z_HS / Z_LS equals that of the free ion
++    m = np.arange(int(round(2.0 * hs.spin_s)) + 1, dtype=np.float64) - hs.spin_s
++    # The field acts on the full moment g mu_B m, so that it competes correctly with the exchange
++    e_z = -hs.g_factor * MUB_MEV_PER_T * b * m
++    e_z0 = float(np.min(e_z))
+     df_b = spec.model.delta_single_ion_free_energy_meV(t, pressure_GPa=pressure_GPa, field_T=b)
+-    delta_eff = df_b + abs(h_b) + kt * math.log1p(math.exp(-2.0 * abs(h_b) / kt))
+-    return float(delta_eff), float(h_b)
++    e_hs = df_b + (e_z - e_z0) + kt * math.log(float(np.sum(np.exp(-(e_z - e_z0) / kt))))
++    tau = m / hs.spin_s if hs.spin_s > 0.0 else np.zeros(1, dtype=np.float64)
++    return np.concatenate([[0.0], tau]), np.concatenate([[0.0], e_hs])
+ 
+ 
+ def exact_enumerate_2d_sco_cluster(
+@@ -1280,8 +1282,8 @@ def exact_enumerate_2d_sco_cluster(
+     field_T: float = 0.0,
+ ) -> Dict[str, float]:
+     """
+-    Exact `3^N` configurational partition-function enumeration of the 2D cooperative SCO +
+-    magnetic exchange Hamiltonian (`N <= 12`). Note: `energy_per_site_meV` is the thermal average
++    Exact enumeration of the `(2S + 2)^N` configurations of the 2D cooperative SCO + magnetic exchange Hamiltonian
++    (`N <= 12` and at most `3e9` configurations). Note: `energy_per_site_meV` is the thermal average
+     of the temperature-dependent effective Hamiltonian (not raw internal energy `U`; do not
+     differentiate it with respect to `T` for heat capacity).
+     """
+@@ -1292,82 +1294,72 @@ def exact_enumerate_2d_sco_cluster(
+     if kt <= 0.0:
+         raise ValueError("temperature_K must be > 0.")
+     beta = 1.0 / kt
+-    delta_eff, h_b = _lattice_sco_effective_fields(spec, temperature_K, pressure_GPa, field_T)
++    tau_lev, e_lev = _lattice_sco_site_levels(spec, temperature_K, pressure_GPa, field_T)
++    n_lev = int(tau_lev.size)
++    if float(n_lev) ** n > 3.0e9:
++        raise ValueError(f"{n_lev}^{n} configurations are too many for the exact enumeration; use fewer sites.")
+     bonds, signs = spec.build_bonds_and_sublattice_signs()
+-    u_idx = bonds[:, 0]
+-    v_idx = bonds[:, 1]
+     j_el = float(spec.j_elastic_meV)
+     j_mg = float(spec.j_magnetic_meV)
+-
+-    n_states = 3 ** n
+-    powers = (3 ** np.arange(n, dtype=np.int64))[None, :]
+-    chunk = min(n_states, 65536)
+-
+-    # First pass: global minimum energy for overflow-free Boltzmann weights
+-    e_min = float("inf")
+-    for start in range(0, n_states, chunk):
+-        stop = min(n_states, start + chunk)
+-        idx = np.arange(start, stop, dtype=np.int64)[:, None]
+-        digits = (idx // powers) % 3  # 0 -> 0 (LS), 1 -> +1 (HS+), 2 -> -1 (HS-)
+-        tau = np.where(digits == 2, -1, digits).astype(np.float64)
+-        gam = (digits != 0).astype(np.float64)
++    adj = np.zeros((n, n), dtype=np.float64)
++    for u, v in bonds:
++        adj[int(u), int(v)] += 1.0  # u < v
++
++    # Two halves of the sites: E = E_a + E_b + (bonds between the halves), one matrix product per block
++    half = n // 2
++    parts = []
++    for sites in (np.arange(half), np.arange(half, n)):
++        n_s = int(sites.size)
++        lev = (np.arange(n_lev ** n_s, dtype=np.int64)[:, None] // (n_lev ** np.arange(n_s, dtype=np.int64))) % n_lev
++        tau = tau_lev[lev]
++        gam = (lev != 0).astype(np.float64)
+         sig = 2.0 * gam - 1.0
+-        e_chunk = delta_eff * np.sum(gam, axis=1) - h_b * np.sum(tau, axis=1)
+-        if bonds.shape[0] > 0:
+-            if j_el != 0.0:
+-                e_chunk = e_chunk - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
+-            if j_mg != 0.0:
+-                e_chunk = e_chunk + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
+-        cm = float(np.min(e_chunk))
+-        if cm < e_min:
+-            e_min = cm
+-
+-    # Second pass: accumulate exact partition sums
+-    z_sum = 0.0
+-    sum_g = 0.0
+-    sum_g2 = 0.0
+-    sum_m2 = 0.0
+-    sum_ms2 = 0.0
+-    sum_absm = 0.0
+-    sum_e = 0.0
++        a_in = adj[np.ix_(sites, sites)]
++        e_in = np.sum(e_lev[lev], axis=1) - j_el * np.sum((sig @ a_in) * sig, axis=1) + j_mg * np.sum((tau @ a_in) * tau, axis=1)
++        parts.append((tau, sig, e_in, np.sum(gam, axis=1) / n, np.sum(tau, axis=1) / n, (tau @ signs[sites]) / n))
++    (tau_a, sig_a, e_a, g_a, mu_a, ms_a), (tau_b, sig_b, e_b, g_b, mu_b, ms_b) = parts
++    a_x = adj[:half, half:]
++    left_t, left_s = j_mg * (tau_a @ a_x), -j_el * (sig_a @ a_x)
+     inv_n = 1.0 / float(n)
+-    for start in range(0, n_states, chunk):
+-        stop = min(n_states, start + chunk)
+-        idx = np.arange(start, stop, dtype=np.int64)[:, None]
+-        digits = (idx // powers) % 3
+-        tau = np.where(digits == 2, -1, digits).astype(np.float64)
+-        gam = (digits != 0).astype(np.float64)
+-        sig = 2.0 * gam - 1.0
+-        e_chunk = delta_eff * np.sum(gam, axis=1) - h_b * np.sum(tau, axis=1)
+-        if bonds.shape[0] > 0:
+-            if j_el != 0.0:
+-                e_chunk = e_chunk - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
+-            if j_mg != 0.0:
+-                e_chunk = e_chunk + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
+-        w = np.exp(-beta * (e_chunk - e_min))
+-        g_bar = np.sum(gam, axis=1) * inv_n
+-        m_u = np.sum(tau, axis=1) * inv_n
+-        m_s = (tau @ signs) * inv_n
+-        z_sum += float(np.sum(w))
+-        sum_g += float(np.dot(w, g_bar))
+-        sum_g2 += float(np.dot(w, g_bar * g_bar))
+-        sum_m2 += float(np.dot(w, m_u * m_u))
+-        sum_ms2 += float(np.dot(w, m_s * m_s))
+-        sum_absm += float(np.dot(w, np.abs(m_u)))
+-        sum_e += float(np.dot(w, e_chunk * inv_n))
+-
+-    g_mean = sum_g / z_sum
+-    g_var = max(0.0, sum_g2 / z_sum - g_mean * g_mean)
++
++    # acc = sums of w * (1, g, g^2, m^2, m_s^2, |m|, e); rescaled whenever a lower energy is found
++    acc = np.zeros(7, dtype=np.float64)
++    e_min = float("inf")
++    chunk = max(1, 2_000_000 // max(1, e_b.size))
++    for start in range(0, e_a.size, chunk):
++        sl = slice(start, min(e_a.size, start + chunk))
++        e = e_a[sl, None] + e_b[None, :]
++        if j_mg != 0.0:
++            e += left_t[sl] @ tau_b.T
++        if j_el != 0.0:
++            e += left_s[sl] @ sig_b.T
++        low = float(np.min(e))
++        if low < e_min:
++            if math.isfinite(e_min):
++                acc *= math.exp(-min(700.0, beta * (e_min - low)))
++            e_min = low
++        w = np.exp(-beta * (e - e_min))
++        g_ab = g_a[sl, None] + g_b[None, :]
++        m_ab = mu_a[sl, None] + mu_b[None, :]
++        s_ab = ms_a[sl, None] + ms_b[None, :]
++        wg, wm = w * g_ab, w * m_ab
++        acc += [
++            float(np.sum(w)), float(np.sum(wg)), float(np.vdot(wg, g_ab)), float(np.vdot(wm, m_ab)),
++            float(np.vdot(w * s_ab, s_ab)), float(np.sum(np.abs(wm))), float(np.vdot(w, e)) * inv_n,
++        ]
++
++    z_sum = float(acc[0])
++    g_mean = float(acc[1]) / z_sum
+     return {
+         "temperature_K": float(temperature_K),
+         "pressure_GPa": float(pressure_GPa),
+         "field_T": float(field_T),
+-        "gamma_hs": float(g_mean),
+-        "gamma_var": float(g_var),
+-        "m_uniform_sq": float(sum_m2 / z_sum),
+-        "m_staggered_sq": float(sum_ms2 / z_sum),
+-        "abs_m_uniform": float(sum_absm / z_sum),
+-        "energy_per_site_meV": float(sum_e / z_sum),
++        "gamma_hs": g_mean,
++        "gamma_var": max(0.0, float(acc[2]) / z_sum - g_mean * g_mean),
++        "m_uniform_sq": float(acc[3]) / z_sum,
++        "m_staggered_sq": float(acc[4]) / z_sum,
++        "abs_m_uniform": float(acc[5]) / z_sum,
++        "energy_per_site_meV": float(acc[6]) / z_sum,
+     }
+ 
+ 
+@@ -1450,59 +1442,44 @@ def run_2d_spin_crossover_mc(
+     v_idx = bonds[:, 1]
+ 
+     betas = 1.0 / (KB_MEV_PER_K * t_arr)
+-    delta_effs = np.empty(n_t, dtype=np.float64)
+-    h_bs = np.empty(n_t, dtype=np.float64)
+-    for it in range(n_t):
+-        delta_effs[it], h_bs[it] = _lattice_sco_effective_fields(spec, float(t_arr[it]), pressure_GPa, field_T)
++    levels = [_lattice_sco_site_levels(spec, float(tv), pressure_GPa, field_T) for tv in t_arr]
++    tau_lev = levels[0][0]
++    e_lev = np.stack([lv[1] for lv in levels], axis=0)  # (n_T, 2S + 2)
++    n_lev = int(tau_lev.size)
++    sig_lev = np.where(np.arange(n_lev) == 0, -1.0, 1.0)
+ 
+     rng = np.random.default_rng(int(seed))
+-    # Replica states: shape (n_T, N), values in {-1, 0, +1}
+-    states = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(n_t, n))
++    # Replica states: shape (n_T, N), level indices 0 (LS), 1..2S+1 (HS, m = -S..S)
++    states = rng.integers(0, n_lev, size=(n_t, n))
+ 
+-    def _total_energies(st: np.ndarray) -> np.ndarray:
+-        tau = st.astype(np.float64)
+-        gam = (st != 0).astype(np.float64)
+-        sig = 2.0 * gam - 1.0
+-        e = delta_effs * np.sum(gam, axis=1) - h_bs * np.sum(tau, axis=1)
++    def _bond_energies(st: np.ndarray) -> np.ndarray:
++        e = np.zeros(st.shape[0], dtype=np.float64)
+         if bonds.shape[0] > 0:
+             if j_el != 0.0:
+-                e = e - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
++                sig = sig_lev[st]
++                e -= j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
+             if j_mg != 0.0:
+-                e = e + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
++                tau = tau_lev[st]
++                e += j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
+         return e
+ 
++    def _total_energies(st: np.ndarray) -> np.ndarray:
++        return _bond_energies(st) + np.sum(np.take_along_axis(e_lev, st, axis=1), axis=1)
++
+     def _heat_bath_sweep() -> None:
+         for cls in color_classes:
+             # Neighbor sums for all replicas and sites in this independent color class
+             n_c = cls.size
++            e_loc = np.broadcast_to(e_lev[:, None, :], (n_t, n_c, n_lev)).copy()
+             if nbr_idx.shape[1] > 0:
+                 nb_st = states[:, nbr_idx[cls]]  # (n_T, n_c, deg)
+                 mask = nbr_mask[cls][None, :, :]
+-                sum_sig = np.sum(((nb_st != 0).astype(np.float64) * 2.0 - 1.0) * mask, axis=2)
+-                sum_tau = np.sum(nb_st.astype(np.float64) * mask, axis=2)
+-            else:
+-                sum_sig = np.zeros((n_t, n_c), dtype=np.float64)
+-                sum_tau = np.zeros((n_t, n_c), dtype=np.float64)
+-
+-            # Local energies for tau_i in {0 (LS), +1 (HS+), -1 (HS-)}:
+-            #   LS (sig=-1, gam=0, tau=0):  +j_el * sum_sig
+-            #   HS+ (sig=+1, gam=1, tau=+1): delta_eff - h_b - j_el * sum_sig + j_mg * sum_tau
+-            #   HS- (sig=+1, gam=1, tau=-1): delta_eff + h_b - j_el * sum_sig - j_mg * sum_tau
+-            e0 = j_el * sum_sig
+-            ep = delta_effs[:, None] - h_bs[:, None] - j_el * sum_sig + j_mg * sum_tau
+-            em = delta_effs[:, None] + h_bs[:, None] - j_el * sum_sig - j_mg * sum_tau
+-
+-            e_min_loc = np.minimum(e0, np.minimum(ep, em))
+-            b_col = betas[:, None]
+-            w0 = np.exp(-b_col * (e0 - e_min_loc))
+-            wp = np.exp(-b_col * (ep - e_min_loc))
+-            wm = np.exp(-b_col * (em - e_min_loc))
+-            z_loc = w0 + wp + wm
+-            p0 = w0 / z_loc
+-            pp = wp / z_loc
+-            u_rand = rng.random((n_t, n_c))
+-            new_vals = np.where(u_rand < p0, 0, np.where(u_rand < p0 + pp, 1, -1)).astype(np.int8)
+-            states[:, cls] = new_vals
++                e_loc -= j_el * np.sum(sig_lev[nb_st] * mask, axis=2)[:, :, None] * sig_lev
++                e_loc += j_mg * np.sum(tau_lev[nb_st] * mask, axis=2)[:, :, None] * tau_lev
++            w = np.exp(-betas[:, None, None] * (e_loc - np.min(e_loc, axis=2, keepdims=True)))
++            cum = np.cumsum(w, axis=2)
++            u_rand = rng.random((n_t, n_c, 1)) * cum[:, :, -1:]
++            states[:, cls] = np.minimum(np.sum(u_rand >= cum, axis=2), n_lev - 1)
+ 
+     pt_attempts = 0
+     pt_accepts = 0
+@@ -1511,39 +1488,19 @@ def run_2d_spin_crossover_mc(
+         nonlocal pt_attempts, pt_accepts
+         if not use_parallel_tempering or n_t < 2:
+             return
+-        # Note: delta_eff(T) depends on T! Detailed balance for replica swap i <-> j requires:
++        # Note: the site energies depend on T. Detailed balance for replica swap i <-> j requires:
+         #   ln(P_acc) = -[beta_i * E_i(x_j) + beta_j * E_j(x_i) - beta_i * E_i(x_i) - beta_j * E_j(x_j)]
+         for i in range(parity, n_t - 1, 2):
+             j = i + 1
+             pt_attempts += 1
+-            st_i = states[i]
+-            st_j = states[j]
+-            gam_i = float(np.sum(st_i != 0))
+-            gam_j = float(np.sum(st_j != 0))
+-            tau_i = st_i.astype(np.float64)
+-            tau_j = st_j.astype(np.float64)
+-            m_i = float(np.sum(tau_i))
+-            m_j = float(np.sum(tau_j))
+-            sig_i = 2.0 * (st_i != 0).astype(np.float64) - 1.0
+-            sig_j = 2.0 * (st_j != 0).astype(np.float64) - 1.0
+-            bond_i = 0.0
+-            bond_j = 0.0
+-            if bonds.shape[0] > 0:
+-                if j_el != 0.0:
+-                    bond_i -= j_el * float(np.sum(sig_i[u_idx] * sig_i[v_idx]))
+-                    bond_j -= j_el * float(np.sum(sig_j[u_idx] * sig_j[v_idx]))
+-                if j_mg != 0.0:
+-                    bond_i += j_mg * float(np.sum(tau_i[u_idx] * tau_i[v_idx]))
+-                    bond_j += j_mg * float(np.sum(tau_j[u_idx] * tau_j[v_idx]))
+-            e_ii = delta_effs[i] * gam_i - h_bs[i] * m_i + bond_i
+-            e_jj = delta_effs[j] * gam_j - h_bs[j] * m_j + bond_j
+-            e_ij = delta_effs[i] * gam_j - h_bs[i] * m_j + bond_j
+-            e_ji = delta_effs[j] * gam_i - h_bs[j] * m_i + bond_i
++            bond_i, bond_j = _bond_energies(states[i : i + 2])
++            e_ii = float(np.sum(e_lev[i][states[i]])) + bond_i
++            e_jj = float(np.sum(e_lev[j][states[j]])) + bond_j
++            e_ij = float(np.sum(e_lev[i][states[j]])) + bond_j
++            e_ji = float(np.sum(e_lev[j][states[i]])) + bond_i
+             d_act = betas[i] * (e_ij - e_ii) + betas[j] * (e_ji - e_jj)
+             if d_act <= 0.0 or rng.random() < math.exp(-d_act):
+-                tmp = states[i].copy()
+-                states[i] = states[j]
+-                states[j] = tmp
++                states[[i, j]] = states[[j, i]]
+                 pt_accepts += 1
+ 
+     for step in range(max(0, int(n_therm))):
+@@ -1567,7 +1524,7 @@ def run_2d_spin_crossover_mc(
+             if (step & 1) == 0:
+                 _pt_swap((step >> 1) & 1)
+             gam_s = np.sum(states != 0, axis=1) * inv_n
+-            tau_f = states.astype(np.float64)
++            tau_f = tau_lev[states]
+             m_u = np.sum(tau_f, axis=1) * inv_n
+             m_s = (tau_f @ signs) * inv_n
+             acc_g += gam_s
+diff --git a/src/equipoise/spin_orbit_pairing.py b/src/equipoise/spin_orbit_pairing.py
+index b27fc30..ca187bb 100644
+--- a/src/equipoise/spin_orbit_pairing.py
++++ b/src/equipoise/spin_orbit_pairing.py
+@@ -789,20 +789,27 @@ def _local_singlet_cooper_susceptibility(
+     kT: float,
+     mu: float,
+ ) -> float:
+-    """Computes static uniform local s-wave spin-singlet Cooper susceptibility `chi_pair_s(T, B)`."""
++    """
++    Largest eigenvalue of the static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`).
++    With the attraction `U` on every orbital, the gap equation of `run_spinful_nambu_bdg` is
++    `Delta_a = U sum_b chi_ab Delta_b`, so the instability is at `U * lambda_max(chi) = 1`.
++    """
+     n1, n2 = nk
+     m = stb.num_spatial_orbitals
+     h_k, _, _, _, _, _ = stb.hamiltonian_and_derivatives_2d((n1, n2), mu=mu, shift_fermi=True)
+     xi_k, u_k = np.linalg.eigh(h_k)
+     xi_mk = _minus_k_2d(xi_k)
+     u_mk = _minus_k_2d(u_k)
+-    pi_pp = _pp_cooper_kernel(xi_k[:, :, :, None], xi_mk[:, :, None, :], kT)  # (n1, n2, 2M, 2M)
+-
+-    # Normalized local s-wave spin-singlet pair operator: (1 / sqrt(2 M)) sum_a (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up})
+-    p_mat = np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y) / math.sqrt(2.0 * float(m))
+-    # Matrix elements <n(k), m(-k) | P> = (u_k^dag @ P @ u_mk^*)_{n, m}
+-    amp = np.swapaxes(u_k.conj(), -2, -1) @ p_mat @ u_mk.conj()
+-    return float(np.mean(np.sum((np.abs(amp) ** 2) * pi_pp, axis=(-2, -1))))
++    chi = np.zeros((m, m), dtype=np.complex128)
++    for i1 in range(n1):
++        pi_pp = _pp_cooper_kernel(xi_k[i1, :, :, None], xi_mk[i1, :, None, :], kT)  # (n2, 2M, 2M)
++        # <n(k), m(-k) | P_a> with P_a = (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up}) / sqrt(2)
++        uc = np.conj(u_k[i1]).reshape(n2, m, 2, 2 * m)
++        vc = np.conj(u_mk[i1]).reshape(n2, m, 2, 2 * m)
++        amp = np.einsum("kasn,st,katm->kanm", uc, _I_SIGMA_Y, vc) / math.sqrt(2.0)
++        chi += np.einsum("kanm,kbnm,knm->ab", np.conj(amp), amp, pi_pp)
++    chi /= float(n1 * n2)
++    return float(np.linalg.eigvalsh(0.5 * (chi + chi.conj().T))[-1])
+ 
+ 
+ def _spin_susceptibility_q0_dir(
+@@ -871,8 +878,9 @@ def compute_ising_pauli_critical_field(
+     mesh_tol: float = 0.01,
+ ) -> Dict[str, Any]:
+     """
+-    Calibrates attractive local s-wave singlet pairing `U_attr` to `kT_c0` at `B = 0`, then solves
+-    the exact linearized Cooper instability `U_attr * chi_pair_s(kT_eval, B) == 1` for the
++    Calibrates the on-site singlet attraction `U_attr` (the same on every orbital, as in `run_spinful_nambu_bdg`)
++    to `kT_c0` at `B = 0`, then solves the exact linearized Cooper instability
++    `U_attr * lambda_max(chi_ab(kT_eval, B)) == 1` in the space of the orbitals for the
+     paramagnetic critical field `B_c2` along `field_direction` and compares against the
+     spin-degenerate BCS Pauli reference `h_P = 1.25 * kT_c0` (`B_P = 1.25 * kT_c0 / (0.5 * g * mu_B)`).
+ 
+diff --git a/src/equipoise/vdw_magnetism.py b/src/equipoise/vdw_magnetism.py
+index 8e32135..084c357 100644
+--- a/src/equipoise/vdw_magnetism.py
++++ b/src/equipoise/vdw_magnetism.py
+@@ -561,6 +561,14 @@ def scan_vdw_metamagnetic_field(
+         _, gs_m = _solve_at(b_m, [lo[2], hi[2]], 1, int(seed))
+         return b_m, float(layer_spec.g_factor * np.mean(gs_m["spin_vectors"] @ u_axis)), gs_m["spin_dirs"]
+ 
++    # Component of every spin along the field, sorted (domains with exchanged layers are the same state). The mean alone
++    # is not enough: after a spin-flop M(B) lies on the straight line through M(0) = 0. A jump of size d between two
++    # linear pieces moves the midpoint by d / 2.
++    smooth_tol = 0.005
++
++    def _comp(p: Tuple[float, float, np.ndarray]) -> np.ndarray:
++        return np.sort(p[2] @ u_axis)
++
+     def _locate(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray], width_end: float) -> None:
+         if abs(hi[1] - lo[1]) <= jump_min:
+             return
+@@ -568,6 +576,8 @@ def scan_vdw_metamagnetic_field(
+             transitions.append(0.5 * (lo[0] + hi[0]))
+             return
+         mid = _mid(lo, hi)
++        if float(np.max(np.abs(_comp(mid) - 0.5 * (_comp(lo) + _comp(hi))))) <= smooth_tol:
++            return  # linear in the field: continuous canting
+         _locate(lo, mid, width_end)
+         _locate(mid, hi, width_end)
+ 
+@@ -579,9 +589,9 @@ def scan_vdw_metamagnetic_field(
+                 continue
+             m_p = _mid(lo_p, hi_p)
+             q1, q3 = _mid(lo_p, m_p), _mid(m_p, hi_p)
+-            steps = np.diff([lo_p[1], q1[1], m_p[1], q3[1], hi_p[1]])
+-            if float(np.max(np.abs(steps - 0.25 * d_tot))) <= 0.05 * abs(d_tot):
+-                continue  # linear in the field: continuous canting
++            d_comp = np.diff(np.array([_comp(p) for p in (lo_p, q1, m_p, q3, hi_p)]), axis=0)
++            if float(np.max(np.abs(d_comp - np.mean(d_comp, axis=0)))) <= smooth_tol:
++                continue
+             for c_lo, c_hi in ((lo_p, q1), (q1, m_p), (m_p, q3), (q3, hi_p)):
+                 _locate(c_lo, c_hi, abs(hi_p[0] - lo_p[0]) / 64.0)
+ 
+diff --git a/tests/test_wp51_audit_regressions.py b/tests/test_wp51_audit_regressions.py
+index cb47170..69da8a2 100644
+--- a/tests/test_wp51_audit_regressions.py
++++ b/tests/test_wp51_audit_regressions.py
+@@ -412,8 +412,9 @@ class TestWP51SpinCrossover(unittest.TestCase):
+             ms = np.arange(-2.5, 3.0)
+             w = np.exp(2 * MUB_MEV_PER_T * b * ms / KB_MEV_PER_K / 8.0)
+             pol = float(np.sum(ms * w) / np.sum(w)) / 2.5
+-            # analytic: four independent two-valued moments with the mean value gamma <S_z>/S of the free ion
+-            self.assertAlmostEqual(ex["m_uniform_sq"], (g + 3 * (g * pol) ** 2) / 4, places=12)
++            pol2 = float(np.sum(ms**2 * w) / np.sum(w)) / 2.5**2
++            # analytic: four independent ions with the mean values gamma <S_z>/S and gamma <S_z^2>/S^2 of the free ion
++            self.assertAlmostEqual(ex["m_uniform_sq"], (g * pol2 + 3 * (g * pol) ** 2) / 4, places=12)
+         with self.assertRaises(ValueError):
+             sco.exact_enumerate_2d_sco_cluster(sco.LatticeSCOSpec(model=self._model(20.0, 30.0), l1=2, l2=2), 100.0)
+         with self.assertRaises(ValueError):
+diff --git a/tests/test_wp52_audit_regressions.py b/tests/test_wp52_audit_regressions.py
+new file mode 100644
+index 0000000..70223d1
+--- /dev/null
++++ b/tests/test_wp52_audit_regressions.py
+@@ -0,0 +1,128 @@
++# Copyright (c) 2026 Kentaro KITAGAWA
++# SPDX-License-Identifier: MIT
++"""Regression tests for WP52 (V30-1 to V30-4): critical field with several orbitals, spin-crossover lattice in a field, spin-flop.
++
++Every expected value is a closed formula, a definition or an independent calculation written in this file.
++"""
++
++from __future__ import annotations
++
++import itertools
++import math
++import unittest
++
++import numpy as np
++
++from equipoise import spin_crossover as sco
++from equipoise import spin_orbit_pairing as sop
++from equipoise import vdw_magnetism as vdw
++from equipoise.abinitio import WannierTightBinding
++from equipoise.units import KB_MEV_PER_K, MUB_MEV_PER_T
++from equipoise.verification import batch_zscore
++
++SX, SZ = np.array([[0.0, 1.0], [1.0, 0.0]]), np.diag([1.0, -1.0])
++
++
++def _two_orbitals(t: tuple, ising: tuple) -> sop.SpinorTightBinding:
++    """Two uncoupled orbitals on a square lattice with their own hopping and Ising spin-orbit coupling."""
++    hop, soc = np.kron(np.diag([-t[0], -t[1]]), np.eye(2)), 0.5j * np.kron(np.diag(ising), SZ)
++    r_h = {(1, 0, 0): hop - soc, (-1, 0, 0): hop + soc, (0, 1, 0): hop, (0, -1, 0): hop}
++    wtb = WannierTightBinding(
++        num_wann=4,
++        r_vectors=np.array(list(r_h)),
++        ndegen=np.ones(4, dtype=int),
++        h_r_meV=np.array(list(r_h.values()), dtype=complex),
++        orbital_site_indices=[0, 0, 1, 1],
++        orbital_labels=["a+", "a-", "b+", "b-"],
++        spinor=True,
++    )
++    return sop.SpinorTightBinding(wtb=wtb, num_spatial_orbitals=2, spatial_site_indices=(0, 1), spatial_orbital_labels=("a", "b"))
++
++
++class TestWP52CriticalField(unittest.TestCase):
++    def test_orbital_with_the_highest_transition_temperature_decides(self) -> None:
++        kc, ke, mu, n = 20.0, 9.0, -50.0, 16
++        both = _two_orbitals((100.0, 55.0), (0.0, 70.0))
++        r = sop.compute_ising_pauli_critical_field(both, kT_c0=kc, kT_eval=ke, mu=mu, nk=n)
++        k = 2.0 * np.pi * np.arange(n) / n
++        e = -110.0 * (np.cos(k)[:, None] + np.cos(k)[None]) - mu
++
++        def chi(h: float, kt: float) -> float:
++            g = np.broadcast_to(70.0 * np.sin(k)[:, None], (n, n))
++            big = np.sqrt(g * g + h * h)
++            th = lambda x: np.tanh(x / 2 / kt)  # noqa: E731
++            # analytic: pair (k, -k) with spin quantization axes (-h, 0, g) and (-h, 0, -g): singlet weights g^2/E^2 for equal
++            # energies e + s E and h^2/E^2 for e + E with e - E
++            eq = sum(th(e + s * big) / (e + s * big) for s in (1, -1)) / 4
++            op = (th(e + big) + th(e - big)) / (2 * e) / 2
++            return float(np.mean(((g / big) ** 2 * eq + (h / big) ** 2 * op) if h > 0 else sum(th(e + s * g) / (e + s * g) for s in (1, -1)) / 4))
++
++        # analytic: decoupled orbitals have separate gap equations; the narrow band has the larger pair susceptibility
++        self.assertLess(abs(r["u_attr_calibrated_meV"] * chi(0.0, kc) - 1.0), 1.0e-9)
++        self.assertLess(abs(chi(r["zeeman_hc2_meV"], ke) / chi(0.0, kc) - 1.0), 1.0e-6)
++
++    def test_calibrated_attraction_opens_the_gap_at_the_given_temperature(self) -> None:
++        stb = _two_orbitals((100.0, 55.0), (30.0, 0.0))
++        u = sop.compute_ising_pauli_critical_field(stb, kT_c0=20.0, mu=-50.0, nk=12)["u_attr_calibrated_meV"]
++        gap = [sop.run_spinful_nambu_bdg(stb, pairing_u_attr_meV=u, nk=12, kT=x, mu=-50.0, max_iter=1500).max_gap_meV for x in (18.5, 21.5)]
++        # definition: kT_c0 is the transition temperature of the same model
++        self.assertGreater(gap[0], 5.0)
++        self.assertLess(gap[1], 1.0e-3)
++
++
++class TestWP52SpinFlop(unittest.TestCase):
++    def test_spin_flop_early_in_a_wide_field_interval(self) -> None:
++        s, j, k = 1.5, 0.3, 0.01
++        b_flop = s * math.sqrt(k * (j - k)) / MUB_MEV_PER_T  # analytic: spin-flop of a bilayer, g mu_B B = 2 S sqrt(K (J - K))
++        lay = vdw.VdWLayerSpec(lattice="square", spin_s=s, j1_iso_meV=-0.05, sia_D_meV=-k / (1.0 - 0.5 / s))
++        r = vdw.scan_vdw_metamagnetic_field(
++            lay, n_layers=2, interlayer_spec=vdw.VdWInterlayerSpec(j_perp_iso_meV=j), fields_T=[0.0, 6.0, 12.0]
++        )["transition_fields_T"]
++        self.assertEqual(len(r), 1)
++        self.assertLess(abs(r[0] - b_flop), 6.0 / 64.0)
++
++
++class TestWP52SpinCrossoverLattice(unittest.TestCase):
++    def _spec(self, s_ls: float, s_hs: float, e0: float, **kw: float) -> sco.LatticeSCOSpec:
++        m = sco.SpinCrossoverModel(sco.SpinStateSpec("LS", s_ls, 1, 0.0, 46.0), sco.SpinStateSpec("HS", s_hs, 1, e0, 46.0))
++        return sco.LatticeSCOSpec(model=m, l1=2, l2=2, **kw)
++
++    def test_field_with_exchange_against_the_sum_over_the_multiplets(self) -> None:
++        t, kt = 10.0, KB_MEV_PER_K * 10.0
++        for s_ls, s_hs, b, jm in ((0.0, 2.0, 9.0, 0.5), (0.5, 1.5, -7.0, -0.4), (0.0, 1.0, 5.0, 0.6)):
++            ex = sco.exact_enumerate_2d_sco_cluster(self._spec(s_ls, s_hs, 1.0, j_elastic_meV=0.4, j_magnetic_meV=jm), t, field_T=b)
++            st = [(0, m) for m in np.arange(-s_ls, s_ls + 1)] + [(1, m) for m in np.arange(-s_hs, s_hs + 1)]
++            z = g = a = 0.0
++            for cfg in itertools.product(st, repeat=4):
++                e = sum(h - 2.0 * MUB_MEV_PER_T * b * m for h, m in cfg)
++                for (h1, m1), (h2, m2) in zip(cfg, cfg[1:] + cfg[:1]):
++                    e += -0.4 * (2 * h1 - 1) * (2 * h2 - 1) + jm * h1 * h2 * m1 * m2 / s_hs**2
++                w = math.exp(-e / kt)
++                z, g, a = z + w, g + w * sum(h for h, _ in cfg) / 4, a + w * abs(sum(h * m for h, m in cfg)) / 4 / s_hs
++            # analytic: sum over all states of four ions, written here
++            self.assertAlmostEqual(ex["gamma_hs"], g / z, places=12)
++            self.assertAlmostEqual(ex["abs_m_uniform"], a / z, places=12)
++
++    def test_nine_free_ions_in_several_blocks(self) -> None:
++        m = sco.SpinCrossoverModel(sco.SpinStateSpec("LS", 0.0, 1, 0.0, 46.0), sco.SpinStateSpec("HS", 2.0, 1, 1.0, 46.0))
++        t, b = 6.0, 8.0
++        ex = sco.exact_enumerate_2d_sco_cluster(sco.LatticeSCOSpec(model=m, l1=3, l2=3), t, field_T=b)
++        ms = np.arange(-2.0, 3.0)
++        w = np.exp(-(1.0 - 2.0 * MUB_MEV_PER_T * b * ms) / KB_MEV_PER_K / t)
++        g, m1, m2 = (float(np.sum(x * w) / (1.0 + np.sum(w))) for x in (1.0, ms / 2, ms**2 / 4))
++        # definition: independent sites are free ions
++        self.assertAlmostEqual(ex["gamma_hs"], g, places=12)
++        self.assertAlmostEqual(ex["m_uniform_sq"], (m2 + 8 * m1**2) / 9, places=12)
++
++    def test_monte_carlo_with_field_and_exchange(self) -> None:
++        sp, temps = self._spec(0.0, 2.0, 3.0, j_elastic_meV=0.5, j_magnetic_meV=0.8), [15.0, 25.0, 40.0]
++        mc = sco.run_2d_spin_crossover_mc(sp, temps, field_T=10.0, n_therm=500, n_sweeps=4800, n_bins=12, seed=3)
++        ex = [sco.exact_enumerate_2d_sco_cluster(sp, x, field_T=10.0) for x in temps]
++        for i in range(3):
++            self.assertLessEqual(batch_zscore(mc.gamma_hs_bins[:, i], ex[i]["gamma_hs"])["z"], 4.0)
++            self.assertLessEqual(batch_zscore(mc.m_uniform_sq_bins[:, i], ex[i]["m_uniform_sq"])["z"], 4.0)
++            self.assertLessEqual(batch_zscore(mc.m_staggered_sq_bins[:, i], ex[i]["m_staggered_sq"])["z"], 4.0)
++
++
++if __name__ == "__main__":
++    unittest.main()
