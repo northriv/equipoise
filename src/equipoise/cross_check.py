@@ -6568,7 +6568,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     dp_hyst_exact = 2.0 * df_sp_an / (m_sd.delta_volume_A3 * sco_mod.GPA_A3_TO_MEV)
     sco_sd_err = abs(c_sd.hysteresis_width - dp_hyst_exact)
 
-    # 3. 2D 3x3 cooperative SCO + magnetic exchange MC vs exact 3^9 enumeration
+    # 3. 2D 3x3 cooperative SCO + magnetic exchange MC vs exact multiplet enumeration
     lat_spec = sco_mod.LatticeSCOSpec(model=m_sco, lattice="square", l1=3, l2=3, j_elastic_meV=1.8, j_magnetic_meV=-1.4)
     temps_mc = [180.0, 220.0, 260.0]
     mc_sco = sco_mod.run_2d_spin_crossover_mc(
@@ -6582,6 +6582,27 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     sco_mc_scale = float(np.linalg.norm(ex_gammas))
     sco_mc_eb = float(zb_sco["rel_l2_sem"]) * sco_mc_scale
     sco_mc_z = float(zb_sco["z"])
+    # Independent inline 6^4 multiplet sum on 4 sites with simultaneous elastic coupling, exchange, and field
+    m_flat = sco_mod.SpinCrossoverModel(
+        low_spin=sco_mod.SpinStateSpec("LS", 0.0, 1, 0.0, 46.0), high_spin=sco_mod.SpinStateSpec("HS", 2.0, 1, 1.0, 46.0)
+    )
+    t_l, b_l, je_l, jm_l = 12.0, 8.0, 0.4, 0.5
+    ex_l = sco_mod.exact_enumerate_2d_sco_cluster(
+        sco_mod.LatticeSCOSpec(model=m_flat, l1=2, l2=2, j_elastic_meV=je_l, j_magnetic_meV=jm_l), t_l, field_T=b_l
+    )
+    lv_l = [(0.0, 0.0)] + [(1.0, ms) for ms in (-2.0, -1.0, 0.0, 1.0, 2.0)]
+    z_l = g_l = a_l = 0.0
+    for i_cfg in range(6**4):
+        cfg = [lv_l[(i_cfg // 6**i_s) % 6] for i_s in range(4)]
+        e_l = sum(hs_l * 1.0 - 2.0 * MUB_MEV_PER_T * b_l * ms for hs_l, ms in cfg)
+        for i_l in range(4):
+            (h1, m1), (h2, m2) = cfg[i_l], cfg[(i_l + 1) % 4]
+            e_l += -je_l * (2.0 * h1 - 1.0) * (2.0 * h2 - 1.0) + jm_l * m1 * m2 / 4.0
+        w_l = math.exp(-e_l / (KB_MEV_PER_K * t_l))
+        z_l += w_l
+        g_l += w_l * sum(h for h, _ in cfg) / 4.0
+        a_l += w_l * abs(sum(ms for _, ms in cfg)) / 8.0
+    sco_lat_err = worst(abs(ex_l["gamma_hs"] - g_l / z_l), abs(ex_l["abs_m_uniform"] - a_l / z_l))
 
     # 4. 2D Mermin-Wagner T_C = 0 for isotropic Heisenberg & exact S=3/2 XXZ Callen-Watson integral
     iso_hc = vdw_mod.VdWLayerSpec(lattice="honeycomb", spin_s=1.5, j1_iso_meV=-2.0, sia_D_meV=0.0)
@@ -6611,7 +6632,8 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     w_vdw = np.asarray(mod_vdw_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64).reshape(-1)
     w_analytic = 4.0 * s_bi * (2.0 - np.cos(q_chk[:, 0]) - np.cos(q_chk[:, 1])) + 2.0 * 0.6 * (s_bi - 0.5)
     lswt_disp_rel = float(np.max(np.abs(w_vdw - w_analytic))) / float(np.max(w_analytic))
-    vdw_bi_err = worst(b_flip_rel, lswt_disp_rel)
+    # The transition is located to 1/64 of a field step
+    b_flip_tol = float(fields_bi[1] - fields_bi[0]) / 64.0 / b_flip_exact
 
     # 6. Four-state full 3x3 anisotropic exchange + SIA recovery
     rng_4s = np.random.default_rng(int(seed) + 101)
@@ -6814,9 +6836,20 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
             "independent_implementation",
             sco_mc_scale,
             subject=("spin_crossover",),
-            against=("inline_exact_enumeration",),
-            reference="exact 3^9 configurational partition sum of 3x3 cooperative SCO + magnetic cluster",
+            against=("spin_crossover",),
+            reference="exact configurational partition sum of 3x3 cooperative SCO + magnetic cluster (same module)",
             error_bar=sco_mc_eb,
+            exact_reference="exact_enumeration",
+        ),
+        CheckRecord(
+            "sco_lattice_field_and_exchange_vs_inline_multiplet_sum",
+            sco_lat_err,
+            1.0e-12,
+            "independent_implementation",
+            1.0,
+            subject=("spin_crossover",),
+            against=("inline_exact_enumeration",),
+            reference="sum over the 6^4 states of four S = 0 / S = 2 ions with elastic coupling, exchange and field",
             exact_reference="exact_enumeration",
         ),
         CheckRecord(
@@ -6830,12 +6863,21 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
         ),
         CheckRecord(
             "vdw_multilayer_lswt_and_bilayer_spin_flip_field",
-            vdw_bi_err,
-            2.5e-2,
+            b_flip_rel,
+            b_flip_tol,
             "analytic",
             1.0,
             subject=("vdw_magnetism",),
-            reference="closed-form square-FM magnon dispersion and exact bilayer spin-flip field J_perp S / (g mu_B)",
+            reference="exact bilayer spin-flip field J_perp S / (g mu_B)",
+        ),
+        CheckRecord(
+            "vdw_square_fm_magnon_dispersion_with_quantum_anisotropy_gap",
+            lswt_disp_rel,
+            1.0e-10,
+            "analytic",
+            1.0,
+            subject=("vdw_magnetism",),
+            reference="closed-form 2|J|S(2 - cos qx - cos qy) + 2|D|(S - 1/2)",
         ),
         CheckRecord(
             "vdw_four_state_anisotropic_exchange_recovery",
@@ -6889,8 +6931,10 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
         sco_boltz_err,
         sco_sd_err / dp_hyst_exact,
         float(zb_sco["rel_l2_err"]),
+        sco_lat_err,
         vdw_tc_err / tc_sq_ref,
-        vdw_bi_err,
+        b_flip_rel,
+        lswt_disp_rel,
         vdw_4s_err / j_4s_scale,
         sop_su2_err / chi_scale,
         sop_geom_err,

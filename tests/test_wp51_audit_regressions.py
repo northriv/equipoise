@@ -412,8 +412,9 @@ class TestWP51SpinCrossover(unittest.TestCase):
             ms = np.arange(-2.5, 3.0)
             w = np.exp(2 * MUB_MEV_PER_T * b * ms / KB_MEV_PER_K / 8.0)
             pol = float(np.sum(ms * w) / np.sum(w)) / 2.5
-            # analytic: four independent two-valued moments with the mean value gamma <S_z>/S of the free ion
-            self.assertAlmostEqual(ex["m_uniform_sq"], (g + 3 * (g * pol) ** 2) / 4, places=12)
+            pol2 = float(np.sum(ms**2 * w) / np.sum(w)) / 2.5**2
+            # analytic: four independent ions with the mean values gamma <S_z>/S and gamma <S_z^2>/S^2 of the free ion
+            self.assertAlmostEqual(ex["m_uniform_sq"], (g * pol2 + 3 * (g * pol) ** 2) / 4, places=12)
         with self.assertRaises(ValueError):
             sco.exact_enumerate_2d_sco_cluster(sco.LatticeSCOSpec(model=self._model(20.0, 30.0), l1=2, l2=2), 100.0)
         with self.assertRaises(ValueError):

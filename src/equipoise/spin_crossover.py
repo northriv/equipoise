@@ -1167,7 +1167,11 @@ def compute_dft_u_sco_uncertainty(
 
 @dataclass(frozen=True)
 class LatticeSCOSpec:
-    """2D periodic Blume–Capel-like cooperative SCO + Ising magnetic exchange specification."""
+    """
+    2D periodic Blume–Capel-like cooperative SCO + Ising magnetic exchange specification:
+    `H = sum_i f_i - j_elastic sum_<ij> sigma_i sigma_j + j_magnetic sum_<ij> tau_i tau_j`, `sigma = +1` (HS) or `-1` (LS),
+    `tau = m / S` over the `2S + 1` states `m = -S..S` of an HS ion (`tau = 0` for LS).
+    """
 
     model: SpinCrossoverModel
     lattice: Literal["square", "triangular", "honeycomb"] = "square"
@@ -1240,13 +1244,17 @@ class LatticeSCOSpec:
         return bonds, signs
 
 
-def _lattice_sco_effective_fields(
+def _lattice_sco_site_levels(
     spec: LatticeSCOSpec,
     temperature_K: float,
     pressure_GPa: float,
     field_T: float,
-) -> Tuple[float, float]:
-    """Returns `(delta_eff_meV, h_b_meV)` so non-interacting 3-state partition reproduces single-ion SCO."""
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns `(tau, energy_meV)` of the states of one site: the LS state (index 0, `tau = 0`, energy 0) and the
+    `2S + 1` states `m = -S..S` of the HS ion with `tau = m / S`. `Z_HS / Z_LS` of an isolated site equals that
+    of the free ions while full magnetic moments `g mu_B m` compete directly with `j_magnetic_meV`.
+    """
     t = _check_finite(temperature_K, "temperature_K")
     if t <= 0.0:
         raise ValueError(f"temperature_K must be > 0 for lattice SCO thermodynamics, got {t}.")
@@ -1258,19 +1266,13 @@ def _lattice_sco_effective_fields(
     kt = KB_MEV_PER_K * t
     b = _check_finite(field_T, "field_T")
     hs = spec.model.high_spin
-    # tau = +/-1 carries the thermal moment of the free ion: tanh(h_b / kT) = <S_z> / S (Brillouin function)
-    x = abs(hs.g_factor * MUB_MEV_PER_T * b) / kt
-    n_up = n_dn = 1.0
-    if hs.spin_s > 0.0 and x > 0.0:
-        k = np.arange(0.0, 2.0 * hs.spin_s + 0.5)
-        w = np.exp(-np.minimum(k * x, 700.0))
-        n_up = float(np.sum((2.0 * hs.spin_s - k) * w))
-        n_dn = float(np.sum(k * w))
-    h_b = math.copysign(0.5 * kt * math.log(n_up / n_dn), hs.g_factor * b) if n_up != n_dn else 0.0
-    # Delta f_HL(T, P, B) contains the moments of both spin states so Z_HS / Z_LS equals that of the free ion
+    m = np.arange(int(round(2.0 * hs.spin_s)) + 1, dtype=np.float64) - hs.spin_s
+    e_z = -hs.g_factor * MUB_MEV_PER_T * b * m
+    e_z0 = float(np.min(e_z))
     df_b = spec.model.delta_single_ion_free_energy_meV(t, pressure_GPa=pressure_GPa, field_T=b)
-    delta_eff = df_b + abs(h_b) + kt * math.log1p(math.exp(-2.0 * abs(h_b) / kt))
-    return float(delta_eff), float(h_b)
+    e_hs = df_b + (e_z - e_z0) + kt * math.log(float(np.sum(np.exp(-(e_z - e_z0) / kt))))
+    tau = m / hs.spin_s if hs.spin_s > 0.0 else np.zeros(1, dtype=np.float64)
+    return np.concatenate([[0.0], tau]), np.concatenate([[0.0], e_hs])
 
 
 def exact_enumerate_2d_sco_cluster(
@@ -1280,8 +1282,8 @@ def exact_enumerate_2d_sco_cluster(
     field_T: float = 0.0,
 ) -> Dict[str, float]:
     """
-    Exact `3^N` configurational partition-function enumeration of the 2D cooperative SCO +
-    magnetic exchange Hamiltonian (`N <= 12`). Note: `energy_per_site_meV` is the thermal average
+    Exact enumeration of the `(2S + 2)^N` configurations of the 2D cooperative SCO + magnetic exchange Hamiltonian
+    (`N <= 12` and at most `3e9` configurations). Note: `energy_per_site_meV` is the thermal average
     of the temperature-dependent effective Hamiltonian (not raw internal energy `U`; do not
     differentiate it with respect to `T` for heat capacity).
     """
@@ -1292,82 +1294,77 @@ def exact_enumerate_2d_sco_cluster(
     if kt <= 0.0:
         raise ValueError("temperature_K must be > 0.")
     beta = 1.0 / kt
-    delta_eff, h_b = _lattice_sco_effective_fields(spec, temperature_K, pressure_GPa, field_T)
+    tau_lev, e_lev = _lattice_sco_site_levels(spec, temperature_K, pressure_GPa, field_T)
+    n_lev = int(tau_lev.size)
+    if float(n_lev) ** n > 3.0e9:
+        raise ValueError(f"{n_lev}^{n} configurations are too many for the exact enumeration; use fewer sites.")
     bonds, signs = spec.build_bonds_and_sublattice_signs()
-    u_idx = bonds[:, 0]
-    v_idx = bonds[:, 1]
     j_el = float(spec.j_elastic_meV)
     j_mg = float(spec.j_magnetic_meV)
+    adj = np.zeros((n, n), dtype=np.float64)
+    for u, v in bonds:
+        adj[int(u), int(v)] += 1.0  # u < v
 
-    n_states = 3 ** n
-    powers = (3 ** np.arange(n, dtype=np.int64))[None, :]
-    chunk = min(n_states, 65536)
-
-    # First pass: global minimum energy for overflow-free Boltzmann weights
-    e_min = float("inf")
-    for start in range(0, n_states, chunk):
-        stop = min(n_states, start + chunk)
-        idx = np.arange(start, stop, dtype=np.int64)[:, None]
-        digits = (idx // powers) % 3  # 0 -> 0 (LS), 1 -> +1 (HS+), 2 -> -1 (HS-)
-        tau = np.where(digits == 2, -1, digits).astype(np.float64)
-        gam = (digits != 0).astype(np.float64)
+    # Split sites into two halves: E = E_a + E_b + cross-half bonds via one matrix product per block
+    half = n // 2
+    parts = []
+    for sites in (np.arange(half), np.arange(half, n)):
+        n_s = int(sites.size)
+        lev = (np.arange(n_lev ** n_s, dtype=np.int64)[:, None] // (n_lev ** np.arange(n_s, dtype=np.int64))) % n_lev
+        tau = tau_lev[lev]
+        gam = (lev != 0).astype(np.float64)
         sig = 2.0 * gam - 1.0
-        e_chunk = delta_eff * np.sum(gam, axis=1) - h_b * np.sum(tau, axis=1)
-        if bonds.shape[0] > 0:
-            if j_el != 0.0:
-                e_chunk = e_chunk - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
-            if j_mg != 0.0:
-                e_chunk = e_chunk + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
-        cm = float(np.min(e_chunk))
-        if cm < e_min:
-            e_min = cm
-
-    # Second pass: accumulate exact partition sums
-    z_sum = 0.0
-    sum_g = 0.0
-    sum_g2 = 0.0
-    sum_m2 = 0.0
-    sum_ms2 = 0.0
-    sum_absm = 0.0
-    sum_e = 0.0
+        a_in = adj[np.ix_(sites, sites)]
+        e_in = np.sum(e_lev[lev], axis=1) - j_el * np.sum((sig @ a_in) * sig, axis=1) + j_mg * np.sum((tau @ a_in) * tau, axis=1)
+        parts.append((tau, sig, e_in, np.sum(gam, axis=1) / n, np.sum(tau, axis=1) / n, (tau @ signs[sites]) / n))
+    (tau_a, sig_a, e_a, g_a, mu_a, ms_a), (tau_b, sig_b, e_b, g_b, mu_b, ms_b) = parts
+    a_x = adj[:half, half:]
+    left_t, left_s = j_mg * (tau_a @ a_x), -j_el * (sig_a @ a_x)
     inv_n = 1.0 / float(n)
-    for start in range(0, n_states, chunk):
-        stop = min(n_states, start + chunk)
-        idx = np.arange(start, stop, dtype=np.int64)[:, None]
-        digits = (idx // powers) % 3
-        tau = np.where(digits == 2, -1, digits).astype(np.float64)
-        gam = (digits != 0).astype(np.float64)
-        sig = 2.0 * gam - 1.0
-        e_chunk = delta_eff * np.sum(gam, axis=1) - h_b * np.sum(tau, axis=1)
-        if bonds.shape[0] > 0:
-            if j_el != 0.0:
-                e_chunk = e_chunk - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
-            if j_mg != 0.0:
-                e_chunk = e_chunk + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
-        w = np.exp(-beta * (e_chunk - e_min))
-        g_bar = np.sum(gam, axis=1) * inv_n
-        m_u = np.sum(tau, axis=1) * inv_n
-        m_s = (tau @ signs) * inv_n
-        z_sum += float(np.sum(w))
-        sum_g += float(np.dot(w, g_bar))
-        sum_g2 += float(np.dot(w, g_bar * g_bar))
-        sum_m2 += float(np.dot(w, m_u * m_u))
-        sum_ms2 += float(np.dot(w, m_s * m_s))
-        sum_absm += float(np.dot(w, np.abs(m_u)))
-        sum_e += float(np.dot(w, e_chunk * inv_n))
 
-    g_mean = sum_g / z_sum
-    g_var = max(0.0, sum_g2 / z_sum - g_mean * g_mean)
+    # acc = sums of w * (1, g, g^2, m^2, m_s^2, |m|, e), rescaled whenever a lower energy is encountered
+    acc = np.zeros(7, dtype=np.float64)
+    e_min = float("inf")
+    chunk = max(1, 2_000_000 // max(1, e_b.size))
+    for start in range(0, e_a.size, chunk):
+        sl = slice(start, min(e_a.size, start + chunk))
+        e = e_a[sl, None] + e_b[None, :]
+        if j_mg != 0.0:
+            e += left_t[sl] @ tau_b.T
+        if j_el != 0.0:
+            e += left_s[sl] @ sig_b.T
+        low = float(np.min(e))
+        if low < e_min:
+            if math.isfinite(e_min):
+                acc *= math.exp(-min(700.0, beta * (e_min - low)))
+            e_min = low
+        w = np.exp(-beta * (e - e_min))
+        g_ab = g_a[sl, None] + g_b[None, :]
+        m_ab = mu_a[sl, None] + mu_b[None, :]
+        s_ab = ms_a[sl, None] + ms_b[None, :]
+        wg, wm = w * g_ab, w * m_ab
+        acc += [
+            float(np.sum(w)),
+            float(np.sum(wg)),
+            float(np.vdot(wg, g_ab)),
+            float(np.vdot(wm, m_ab)),
+            float(np.vdot(w * s_ab, s_ab)),
+            float(np.sum(np.abs(wm))),
+            float(np.vdot(w, e)) * inv_n,
+        ]
+
+    z_sum = float(acc[0])
+    g_mean = float(acc[1]) / z_sum
     return {
         "temperature_K": float(temperature_K),
         "pressure_GPa": float(pressure_GPa),
         "field_T": float(field_T),
-        "gamma_hs": float(g_mean),
-        "gamma_var": float(g_var),
-        "m_uniform_sq": float(sum_m2 / z_sum),
-        "m_staggered_sq": float(sum_ms2 / z_sum),
-        "abs_m_uniform": float(sum_absm / z_sum),
-        "energy_per_site_meV": float(sum_e / z_sum),
+        "gamma_hs": g_mean,
+        "gamma_var": max(0.0, float(acc[2]) / z_sum - g_mean * g_mean),
+        "m_uniform_sq": float(acc[3]) / z_sum,
+        "m_staggered_sq": float(acc[4]) / z_sum,
+        "abs_m_uniform": float(acc[5]) / z_sum,
+        "energy_per_site_meV": float(acc[6]) / z_sum,
     }
 
 
@@ -1450,59 +1447,44 @@ def run_2d_spin_crossover_mc(
     v_idx = bonds[:, 1]
 
     betas = 1.0 / (KB_MEV_PER_K * t_arr)
-    delta_effs = np.empty(n_t, dtype=np.float64)
-    h_bs = np.empty(n_t, dtype=np.float64)
-    for it in range(n_t):
-        delta_effs[it], h_bs[it] = _lattice_sco_effective_fields(spec, float(t_arr[it]), pressure_GPa, field_T)
+    levels = [_lattice_sco_site_levels(spec, float(tv), pressure_GPa, field_T) for tv in t_arr]
+    tau_lev = levels[0][0]
+    e_lev = np.stack([lv[1] for lv in levels], axis=0)  # (n_T, 2S + 2)
+    n_lev = int(tau_lev.size)
+    sig_lev = np.where(np.arange(n_lev) == 0, -1.0, 1.0)
 
     rng = np.random.default_rng(int(seed))
-    # Replica states: shape (n_T, N), values in {-1, 0, +1}
-    states = rng.choice(np.array([-1, 0, 1], dtype=np.int8), size=(n_t, n))
+    # Replica states: shape (n_T, N), level indices 0 (LS), 1..2S+1 (HS, m = -S..S)
+    states = rng.integers(0, n_lev, size=(n_t, n))
 
-    def _total_energies(st: np.ndarray) -> np.ndarray:
-        tau = st.astype(np.float64)
-        gam = (st != 0).astype(np.float64)
-        sig = 2.0 * gam - 1.0
-        e = delta_effs * np.sum(gam, axis=1) - h_bs * np.sum(tau, axis=1)
+    def _bond_energies(st: np.ndarray) -> np.ndarray:
+        e = np.zeros(st.shape[0], dtype=np.float64)
         if bonds.shape[0] > 0:
             if j_el != 0.0:
-                e = e - j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
+                sig = sig_lev[st]
+                e -= j_el * np.sum(sig[:, u_idx] * sig[:, v_idx], axis=1)
             if j_mg != 0.0:
-                e = e + j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
+                tau = tau_lev[st]
+                e += j_mg * np.sum(tau[:, u_idx] * tau[:, v_idx], axis=1)
         return e
+
+    def _total_energies(st: np.ndarray) -> np.ndarray:
+        return _bond_energies(st) + np.sum(np.take_along_axis(e_lev, st, axis=1), axis=1)
 
     def _heat_bath_sweep() -> None:
         for cls in color_classes:
             # Neighbor sums for all replicas and sites in this independent color class
             n_c = cls.size
+            e_loc = np.broadcast_to(e_lev[:, None, :], (n_t, n_c, n_lev)).copy()
             if nbr_idx.shape[1] > 0:
                 nb_st = states[:, nbr_idx[cls]]  # (n_T, n_c, deg)
                 mask = nbr_mask[cls][None, :, :]
-                sum_sig = np.sum(((nb_st != 0).astype(np.float64) * 2.0 - 1.0) * mask, axis=2)
-                sum_tau = np.sum(nb_st.astype(np.float64) * mask, axis=2)
-            else:
-                sum_sig = np.zeros((n_t, n_c), dtype=np.float64)
-                sum_tau = np.zeros((n_t, n_c), dtype=np.float64)
-
-            # Local energies for tau_i in {0 (LS), +1 (HS+), -1 (HS-)}:
-            #   LS (sig=-1, gam=0, tau=0):  +j_el * sum_sig
-            #   HS+ (sig=+1, gam=1, tau=+1): delta_eff - h_b - j_el * sum_sig + j_mg * sum_tau
-            #   HS- (sig=+1, gam=1, tau=-1): delta_eff + h_b - j_el * sum_sig - j_mg * sum_tau
-            e0 = j_el * sum_sig
-            ep = delta_effs[:, None] - h_bs[:, None] - j_el * sum_sig + j_mg * sum_tau
-            em = delta_effs[:, None] + h_bs[:, None] - j_el * sum_sig - j_mg * sum_tau
-
-            e_min_loc = np.minimum(e0, np.minimum(ep, em))
-            b_col = betas[:, None]
-            w0 = np.exp(-b_col * (e0 - e_min_loc))
-            wp = np.exp(-b_col * (ep - e_min_loc))
-            wm = np.exp(-b_col * (em - e_min_loc))
-            z_loc = w0 + wp + wm
-            p0 = w0 / z_loc
-            pp = wp / z_loc
-            u_rand = rng.random((n_t, n_c))
-            new_vals = np.where(u_rand < p0, 0, np.where(u_rand < p0 + pp, 1, -1)).astype(np.int8)
-            states[:, cls] = new_vals
+                e_loc -= j_el * np.sum(sig_lev[nb_st] * mask, axis=2)[:, :, None] * sig_lev
+                e_loc += j_mg * np.sum(tau_lev[nb_st] * mask, axis=2)[:, :, None] * tau_lev
+            w = np.exp(-betas[:, None, None] * (e_loc - np.min(e_loc, axis=2, keepdims=True)))
+            cum = np.cumsum(w, axis=2)
+            u_rand = rng.random((n_t, n_c, 1)) * cum[:, :, -1:]
+            states[:, cls] = np.minimum(np.sum(u_rand >= cum, axis=2), n_lev - 1)
 
     pt_attempts = 0
     pt_accepts = 0
@@ -1511,39 +1493,19 @@ def run_2d_spin_crossover_mc(
         nonlocal pt_attempts, pt_accepts
         if not use_parallel_tempering or n_t < 2:
             return
-        # Note: delta_eff(T) depends on T! Detailed balance for replica swap i <-> j requires:
+        # Note: the site energies depend on T. Detailed balance for replica swap i <-> j requires:
         #   ln(P_acc) = -[beta_i * E_i(x_j) + beta_j * E_j(x_i) - beta_i * E_i(x_i) - beta_j * E_j(x_j)]
         for i in range(parity, n_t - 1, 2):
             j = i + 1
             pt_attempts += 1
-            st_i = states[i]
-            st_j = states[j]
-            gam_i = float(np.sum(st_i != 0))
-            gam_j = float(np.sum(st_j != 0))
-            tau_i = st_i.astype(np.float64)
-            tau_j = st_j.astype(np.float64)
-            m_i = float(np.sum(tau_i))
-            m_j = float(np.sum(tau_j))
-            sig_i = 2.0 * (st_i != 0).astype(np.float64) - 1.0
-            sig_j = 2.0 * (st_j != 0).astype(np.float64) - 1.0
-            bond_i = 0.0
-            bond_j = 0.0
-            if bonds.shape[0] > 0:
-                if j_el != 0.0:
-                    bond_i -= j_el * float(np.sum(sig_i[u_idx] * sig_i[v_idx]))
-                    bond_j -= j_el * float(np.sum(sig_j[u_idx] * sig_j[v_idx]))
-                if j_mg != 0.0:
-                    bond_i += j_mg * float(np.sum(tau_i[u_idx] * tau_i[v_idx]))
-                    bond_j += j_mg * float(np.sum(tau_j[u_idx] * tau_j[v_idx]))
-            e_ii = delta_effs[i] * gam_i - h_bs[i] * m_i + bond_i
-            e_jj = delta_effs[j] * gam_j - h_bs[j] * m_j + bond_j
-            e_ij = delta_effs[i] * gam_j - h_bs[i] * m_j + bond_j
-            e_ji = delta_effs[j] * gam_i - h_bs[j] * m_i + bond_i
+            bond_i, bond_j = _bond_energies(states[i : i + 2])
+            e_ii = float(np.sum(e_lev[i][states[i]])) + bond_i
+            e_jj = float(np.sum(e_lev[j][states[j]])) + bond_j
+            e_ij = float(np.sum(e_lev[i][states[j]])) + bond_j
+            e_ji = float(np.sum(e_lev[j][states[i]])) + bond_i
             d_act = betas[i] * (e_ij - e_ii) + betas[j] * (e_ji - e_jj)
             if d_act <= 0.0 or rng.random() < math.exp(-d_act):
-                tmp = states[i].copy()
-                states[i] = states[j]
-                states[j] = tmp
+                states[[i, j]] = states[[j, i]]
                 pt_accepts += 1
 
     for step in range(max(0, int(n_therm))):
@@ -1567,7 +1529,7 @@ def run_2d_spin_crossover_mc(
             if (step & 1) == 0:
                 _pt_swap((step >> 1) & 1)
             gam_s = np.sum(states != 0, axis=1) * inv_n
-            tau_f = states.astype(np.float64)
+            tau_f = tau_lev[states]
             m_u = np.sum(tau_f, axis=1) * inv_n
             m_s = (tau_f @ signs) * inv_n
             acc_g += gam_s

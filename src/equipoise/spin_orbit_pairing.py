@@ -789,20 +789,27 @@ def _local_singlet_cooper_susceptibility(
     kT: float,
     mu: float,
 ) -> float:
-    """Computes static uniform local s-wave spin-singlet Cooper susceptibility `chi_pair_s(T, B)`."""
+    """
+    Largest eigenvalue of the static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`).
+    With the same attraction `U` on every orbital (as in `run_spinful_nambu_bdg`), the linearized gap equation is
+    `Delta_a = U sum_b chi_ab Delta_b`, so the instability occurs at `U * lambda_max(chi) = 1`.
+    """
     n1, n2 = nk
     m = stb.num_spatial_orbitals
     h_k, _, _, _, _, _ = stb.hamiltonian_and_derivatives_2d((n1, n2), mu=mu, shift_fermi=True)
     xi_k, u_k = np.linalg.eigh(h_k)
     xi_mk = _minus_k_2d(xi_k)
     u_mk = _minus_k_2d(u_k)
-    pi_pp = _pp_cooper_kernel(xi_k[:, :, :, None], xi_mk[:, :, None, :], kT)  # (n1, n2, 2M, 2M)
-
-    # Normalized local s-wave spin-singlet pair operator: (1 / sqrt(2 M)) sum_a (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up})
-    p_mat = np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y) / math.sqrt(2.0 * float(m))
-    # Matrix elements <n(k), m(-k) | P> = (u_k^dag @ P @ u_mk^*)_{n, m}
-    amp = np.swapaxes(u_k.conj(), -2, -1) @ p_mat @ u_mk.conj()
-    return float(np.mean(np.sum((np.abs(amp) ** 2) * pi_pp, axis=(-2, -1))))
+    chi = np.zeros((m, m), dtype=np.complex128)
+    for i1 in range(n1):
+        pi_pp = _pp_cooper_kernel(xi_k[i1, :, :, None], xi_mk[i1, :, None, :], kT)  # (n2, 2M, 2M)
+        # <n(k), m(-k) | P_a> with P_a = (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up}) / sqrt(2)
+        uc = np.conj(u_k[i1]).reshape(n2, m, 2, 2 * m)
+        vc = np.conj(u_mk[i1]).reshape(n2, m, 2, 2 * m)
+        amp = np.einsum("kasn,st,katm->kanm", uc, _I_SIGMA_Y, vc) / math.sqrt(2.0)
+        chi += np.einsum("kanm,kbnm,knm->ab", np.conj(amp), amp, pi_pp)
+    chi /= float(n1 * n2)
+    return float(np.linalg.eigvalsh(0.5 * (chi + chi.conj().T))[-1])
 
 
 def _spin_susceptibility_q0_dir(
@@ -871,8 +878,9 @@ def compute_ising_pauli_critical_field(
     mesh_tol: float = 0.01,
 ) -> Dict[str, Any]:
     """
-    Calibrates attractive local s-wave singlet pairing `U_attr` to `kT_c0` at `B = 0`, then solves
-    the exact linearized Cooper instability `U_attr * chi_pair_s(kT_eval, B) == 1` for the
+    Calibrates the on-site singlet attraction `U_attr` (the same on every orbital, as in `run_spinful_nambu_bdg`)
+    to `kT_c0` at `B = 0`, then solves the exact linearized Cooper instability
+    `U_attr * lambda_max(chi_ab(kT_eval, B)) == 1` in orbital space for the
     paramagnetic critical field `B_c2` along `field_direction` and compares against the
     spin-degenerate BCS Pauli reference `h_P = 1.25 * kT_c0` (`B_P = 1.25 * kT_c0 / (0.5 * g * mu_B)`).
 

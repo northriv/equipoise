@@ -561,6 +561,13 @@ def scan_vdw_metamagnetic_field(
         _, gs_m = _solve_at(b_m, [lo[2], hi[2]], 1, int(seed))
         return b_m, float(layer_spec.g_factor * np.mean(gs_m["spin_vectors"] @ u_axis)), gs_m["spin_dirs"]
 
+    # Sorted per-spin field-axis components (invariant under layer permutation). Mean magnetization alone can
+    # miss an early spin-flop because post-flop canting lies on a straight line through M(0) = 0.
+    smooth_tol = 0.005
+
+    def _comp(p: Tuple[float, float, np.ndarray]) -> np.ndarray:
+        return np.sort(p[2] @ u_axis)
+
     def _locate(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray], width_end: float) -> None:
         if abs(hi[1] - lo[1]) <= jump_min:
             return
@@ -568,6 +575,8 @@ def scan_vdw_metamagnetic_field(
             transitions.append(0.5 * (lo[0] + hi[0]))
             return
         mid = _mid(lo, hi)
+        if float(np.max(np.abs(_comp(mid) - 0.5 * (_comp(lo) + _comp(hi))))) <= smooth_tol:
+            return  # linear in the field: continuous canting
         _locate(lo, mid, width_end)
         _locate(mid, hi, width_end)
 
@@ -579,9 +588,9 @@ def scan_vdw_metamagnetic_field(
                 continue
             m_p = _mid(lo_p, hi_p)
             q1, q3 = _mid(lo_p, m_p), _mid(m_p, hi_p)
-            steps = np.diff([lo_p[1], q1[1], m_p[1], q3[1], hi_p[1]])
-            if float(np.max(np.abs(steps - 0.25 * d_tot))) <= 0.05 * abs(d_tot):
-                continue  # linear in the field: continuous canting
+            d_comp = np.diff(np.array([_comp(p) for p in (lo_p, q1, m_p, q3, hi_p)]), axis=0)
+            if float(np.max(np.abs(d_comp - np.mean(d_comp, axis=0)))) <= smooth_tol:
+                continue
             for c_lo, c_hi in ((lo_p, q1), (q1, m_p), (m_p, q3), (q3, hi_p)):
                 _locate(c_lo, c_hi, abs(hi_p[0] - lo_p[0]) / 64.0)
 
