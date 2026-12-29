@@ -1,0 +1,172 @@
+diff -ruN a/src/equipoise/ruby_pair.py b/src/equipoise/ruby_pair.py
+--- a/src/equipoise/ruby_pair.py
++++ b/src/equipoise/ruby_pair.py
+@@ -420,7 +420,7 @@
+         """
+         if not params:
+             return self
+-        ignore_set = set(str(x) for x in ignore_keys)
++        ignore_set = {ignore_keys} if isinstance(ignore_keys, str) else set(str(x) for x in ignore_keys)
+         alias_names = {
+             "J", "j", "j_biquadratic", "j_biquadratic_cm_inv", "Jz", "D", "D_cm_inv",
+             "D1", "D2", "E0", "E_excited_0", "E_excited_0_cm_inv", "Delta_2E",
+@@ -968,7 +968,9 @@
+             else:
+                 fl_val = float(floor)
+             if dynamic_params:
+-                ignore = ((floor,) if isinstance(floor, str) else ()) + tuple(ignore_keys)
++                ignore = ((floor,) if isinstance(floor, str) else ()) + (
++                    (ignore_keys,) if isinstance(ignore_keys, str) else tuple(ignore_keys)
++                )
+                 mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore))
+             else:
+                 mod = self
+diff -ruN a/src/equipoise/vapor_growth.py b/src/equipoise/vapor_growth.py
+--- a/src/equipoise/vapor_growth.py
++++ b/src/equipoise/vapor_growth.py
+@@ -2433,8 +2433,14 @@
+         km1 = kv - 1.0
+         f0 = float(np.sum(z * km1))
+         f1 = float(np.sum(z * km1 / np.maximum(1.0e-15, kv)))
+-        if f0 <= 0.0 or f1 >= 0.0:
++        # The first K-vector is y_trial / z, for which f0 = sum(y_trial) - sum(z) is zero up to rounding: the second phase
++        # starts with a vanishing amount. A K-vector outside of (f0 > 0, f1 < 0) means an amount at the end of the range.
++        if f0 <= 0.0 and f1 >= 0.0:
+             return None
++        if f0 <= 0.0:
++            return 1.0e-9
++        if f1 >= 0.0:
++            return 1.0 - 1.0e-9
+         lo, hi = 1.0e-9, 1.0 - 1.0e-9
+         for _ in range(80):
+             mid = 0.5 * (lo + hi)
+diff -ruN a/tests/test_wp41_audit_regressions.py b/tests/test_wp41_audit_regressions.py
+--- a/tests/test_wp41_audit_regressions.py
++++ b/tests/test_wp41_audit_regressions.py
+@@ -379,7 +379,7 @@
+         )
+ 
+         # Genuine 3-component non-degenerate ternary miscibility-gap tie line (omega = 0.201, 0.153, 0.109 eV at 850 K):
+-        # solve exact equal-chemical-potential tie line via Newton's method and verify two-phase split matches within 2%.
++        # solve the exact equal-chemical-potential tie line via Newton's method; the two-phase split must match within 1e-3.
+         w_tern = np.array([[0.0, 0.201, 0.153], [0.201, 0.0, 0.109], [0.153, 0.109, 0.0]], dtype=np.float64)
+ 
+         def _mu_reg(y_vec: np.ndarray) -> np.ndarray:
+@@ -409,7 +409,6 @@
+             dz = np.linalg.solve(jac, -rv)
+             z_t = z_t + dz * min(1.0, 1.0 / max(1.0e-12, float(np.max(np.abs(dz)))))
+         p1_ex, p2_ex = _softmax2(z_t[:2]), _softmax2(z_t[2:])
+-        f_ratio = 0.57
+         names_t = ("Ga", "In", "Al")
+         mu_eq = {names_t[i]: g_vals[f"{names_t[i]}As(s)"] + float(_mu_reg(p1_ex)[i]) for i in range(3)}
+         lam_as = (g_vals["As4"] + kbt * math.log(1.0e-4)) / 4.0
+@@ -420,14 +419,6 @@
+             for sp_nm in stoich if sp_nm != "Ar"
+         }
+         p_gas["Ar"] = p_tot - sum(p_gas.values())
+-        feed_t: dict[str, float] = {}
+-        for sp_nm, p_v in p_gas.items():
+-            for e, q in stoich[sp_nm].items():
+-                feed_t[e] = feed_t.get(e, 0.0) + (p_v / p_tot) * q
+-        for amt, y_p in ((1.0e-3 * f_ratio, p1_ex), (1.0e-3 * (1.0 - f_ratio), p2_ex)):
+-            feed_t["As"] += amt
+-            for i, e in enumerate(names_t):
+-                feed_t[e] += amt * float(y_p[i])
+         ss_tern = mg.SolidSolutionPhaseSpec(
+             "ss",
+             mg.SublatticePartitionSpec(
+@@ -437,33 +428,31 @@
+             ),
+             {"As": 1.0},
+         )
+-        r_tern = vg.evaluate_cvd_deposition_point(gas, [ss_tern], feed_t, t_k, p_tot, feed_mode="elements")
+-        self.assertFalse(r_tern.is_single_phase_deposition)
+-        t_splits = sorted(
+-            [np.array([y_d[e] for e in names_t], dtype=np.float64) for _, y_d in r_tern.immiscible_phase_splits["ss"]],
+-            key=lambda arr: float(arr[0]),
+-        )
+-        self.assertEqual(len(t_splits), 2)
+-        # analytic: multicomponent pair-split at fixed spectator Al fraction solves the scaled-pair binodal
+-        # ln(x/(1-x)) + (omega_GaIn * pair_sum / k_B T) * (1 - 2x) = 0 (detects both split removal and missing pair_sum scaling).
+-        y_al_mean = float(f_ratio * p1_ex[2] + (1.0 - f_ratio) * p2_ex[2])
+-        pair_sum_t = 1.0 - y_al_mean
+-        lo_t, hi_t = 1.0e-12, 0.5 - 1.0e-9
+-        for _ in range(120):
+-            mid_t = 0.5 * (lo_t + hi_t)
+-            if math.log(mid_t / (1.0 - mid_t)) + (0.201 * pair_sum_t / kbt) * (1.0 - 2.0 * mid_t) < 0.0:
+-                lo_t = mid_t
+-            else:
+-                hi_t = mid_t
+-        q_lo_ref = np.array([pair_sum_t * lo_t, pair_sum_t * (1.0 - lo_t), y_al_mean], dtype=np.float64)
+-        q_hi_ref = np.array([pair_sum_t * (1.0 - lo_t), pair_sum_t * lo_t, y_al_mean], dtype=np.float64)
+-        tern_err = float(max(np.max(np.abs(t_splits[0] - q_lo_ref)), np.max(np.abs(t_splits[1] - q_hi_ref))))
+-        assert_falsifiable(
+-            lambda err: within(err, 1.0e-3),  # analytic: scaled-pair regular-solution binodal matches within 0.1%
+-            tern_err,
+-            0.07,
+-            what="V20-8 non-degenerate 3-component ternary pair-split binodal",
+-        )
++        for f_ratio in (0.3, 0.45, 0.57, 0.8):  # the split must not depend on the share of the phases
++            feed_t: dict[str, float] = {}
++            for sp_nm, p_v in p_gas.items():
++                for e, q in stoich[sp_nm].items():
++                    feed_t[e] = feed_t.get(e, 0.0) + (p_v / p_tot) * q
++            for amt, y_p in ((1.0e-3 * f_ratio, p1_ex), (1.0e-3 * (1.0 - f_ratio), p2_ex)):
++                feed_t["As"] += amt
++                for i, e in enumerate(names_t):
++                    feed_t[e] += amt * float(y_p[i])
++            r_tern = vg.evaluate_cvd_deposition_point(gas, [ss_tern], feed_t, t_k, p_tot, feed_mode="elements")
++            self.assertFalse(r_tern.is_single_phase_deposition)
++            t_splits = sorted(
++                [np.array([y_d[e] for e in names_t], dtype=np.float64) for _, y_d in r_tern.immiscible_phase_splits["ss"]],
++                key=lambda arr: float(arr[0]),
++            )
++            self.assertEqual(len(t_splits), 2)
++            # analytic: the two phases of the feed are the exact tie line (equal chemical potentials, Newton iteration above);
++            # negative control: the split of the Ga/In pair at a frozen Al fraction is off by 0.07 in composition.
++            tern_err = float(max(np.max(np.abs(t_splits[0] - p2_ex)), np.max(np.abs(t_splits[1] - p1_ex))))
++            assert_falsifiable(
++                lambda err: within(err, 1.0e-3),
++                tern_err,
++                0.07,
++                what=f"V20-8 ternary tie line, share {f_ratio}",
++            )
+ 
+     def test_v20_9_nambu_bdg_triangular_escapes_saddle_to_chiral_d_plus_id(self) -> None:
+         # analytic (V20-9): nearest-neighbor singlet pairing on a triangular lattice breaks TRS into chiral d+id
+diff -ruN a/tests/test_wp45_audit_regressions.py b/tests/test_wp45_audit_regressions.py
+--- a/tests/test_wp45_audit_regressions.py
++++ b/tests/test_wp45_audit_regressions.py
+@@ -145,6 +145,8 @@
+                 1.0,
+                 what=f"V24-2 {fam} J_dimer=0.0",
+             )
++        ss_zero = eq.SpinModelSpec(family="shastry_sutherland_2d", l1=1, l2=2, J_dimer=0.0, J_prime=0.6)
++        self.assertEqual(ss_zero.resolved_frustrated_2d_couplings()[0], 0.0)  # definition: explicit J_dimer=0.0 gives J = 0
+         self.assertTrue(within(abs(eq.SpinModelSpec(family="spin1_haldane_chain", n_sites=4, J_dimer=0.0).J), 1.0e-12))
+         self.assertTrue(within(abs(eq.SpinModelSpec(family="tj_lattice", l1=2, l2=2, J_dimer=0.0).J), 1.0e-12))
+ 
+@@ -207,6 +209,23 @@
+         self.assertTrue(any("reduced chi^2" in w for w in r_mis.warnings))
+         self.assertGreater(r_mis.volume_fraction_errors["Al"], 0.02)  # definition: Birge-scaled SE reflects model mismatch
+ 
++    def test_v24_2_replace_inter_dimer_alias_on_built_model(self) -> None:
++        # definition (V24-2): an alias passed to dataclasses.replace edits the coupling of a model that was built, not loaded
++        base = dict(family="shastry_sutherland_2d", l1=1, l2=2, bc_x="open", bc_y="open")
++        for name, alias in (("J_prime", "J_inter"), ("Jz_prime", "Jz_inter")):
++            for given in ({name: 0.8}, {name: 0.8, alias: 0.8}):
++                with self.subTest(given=given):
++                    edited = dataclasses.replace(eq.SpinModelSpec(**base, **given), **{alias: 0.65})
++                    self.assertEqual(getattr(edited, name), 0.65)
++
++    def test_ruby_ignore_keys_given_as_one_string(self) -> None:
++        # definition: ignore_keys="D3" ignores the key D3 and nothing else
++        spec = rp.RubyPairSpec(pair_type="4nn")
++        same = spec.with_dynamic_engine_updates({"D": 0.31, "D3": 1.0}, ignore_keys=("D3",))
++        text = spec.with_dynamic_engine_updates({"D": 0.31, "D3": 1.0}, ignore_keys="D3")
++        self.assertEqual(text, same)
++        self.assertNotEqual(text, spec)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
