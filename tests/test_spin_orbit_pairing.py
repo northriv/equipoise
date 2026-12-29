@@ -135,7 +135,12 @@ class TestSpinOrbitPairing(unittest.TestCase):
         # Ising SOC locks spins out-of-plane -> strongly enhances in-plane B_c2 (x) while out-of-plane (z) remains Pauli-limited
         self.assertGreater(res_so_x["b_c2_T"], 2.0 * res_0["b_c2_T"])
         self.assertGreater(res_so_x["b_c2_T"], 2.0 * res_so_z["b_c2_T"])
-        self.assertGreater(res_so_x["pauli_enhancement_ratio"], 2.0)
+        # ref: independent 4-branch spin-projector Cooper susceptibility root on 16x16 mesh (kT_c0=6 meV, kT_eval=1.5 meV)
+        self.assertAlmostEqual(res_so_x["pauli_enhancement_ratio"], 1.683128871356676, places=7)
+        res_0_z = compute_ising_pauli_critical_field(
+            stb_0, kT_c0=6.0, kT_eval=1.5, field_direction=(0.0, 0.0, 1.0), nk=16
+        )
+        self.assertAlmostEqual(res_0_z["b_c2_T"] / res_0["b_c2_T"], 1.0, places=8)
 
     def test_quantum_geometric_stiffness_vs_phase_twist_and_flat_band_metric(self) -> None:
         # 1. Exact agreement of spinful Rashba BdG stiffness J_s vs 4th-order phase-twist d^2 Omega / dQ^2

@@ -6696,7 +6696,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     pt_rel = abs(float(stiff_fb.phase_stiffness_geometric_meV[0, 0]) - js_pt_ref) / abs(js_pt_ref)
     sop_geom_err = worst(twist_rel, pt_rel)
 
-    # 9. 2D-cRPA two-stage identity + Ising-SOC in-plane Pauli critical field enhancement
+    # 9. 2D-cRPA two-stage identity + full-target unscreened limit
     blks_dp = {
         (0, 0, 0): np.array([[0.0, 120.0], [120.0, -450.0]], dtype=np.complex128),
         (1, 0, 0): np.array([[-80.0, 40.0], [40.0, -150.0]], dtype=np.complex128),
@@ -6716,11 +6716,69 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     crpa_res = sop_mod.compute_2d_crpa_screened_interactions(
         wtb_dp, target_orbitals=(0,), u_bare_onsite_meV=(6000.0, 3000.0), v_2d_long_range_meV=500.0, nk=(8, 8), kT=25.0
     )
+    crpa_full = sop_mod.compute_2d_crpa_screened_interactions(
+        wtb_dp, target_orbitals=(0, 1), u_bare_onsite_meV=(6000.0, 3000.0), v_2d_long_range_meV=500.0, nk=(8, 8), kT=25.0
+    )
+    crpa_full_rel = float(np.max(np.abs(crpa_full.w_r_q_meV - crpa_full.v_bare_q_meV))) / float(
+        np.max(np.abs(crpa_full.v_bare_q_meV))
+    )
+    crpa_err = worst(crpa_res.two_stage_identity_residual, crpa_full_rel)
+
+    # 10. Ising-SOC Pauli critical field vs eigenvector-free 4-branch spin projector, SU(2) isotropy & linearized BdG T_c
     wtb_is = fp_mod.layered_stack_wannier(t=100.0, t_prime=0.0, n_layers=1)
     stb_is = sop_mod.SpinorTightBinding.from_spinless_wannier(wtb_is, ising_soc=50.0, ising_bond_axis="x")
     ising_res = sop_mod.compute_ising_pauli_critical_field(stb_is, kT_c0=6.0, kT_eval=1.5, nk=16)
-    ising_pen = 0.0 if ising_res["pauli_enhancement_ratio"] > 2.0 else 1.0
-    crpa_err = crpa_res.two_stage_identity_residual + ising_pen
+
+    def _chi_pair_spin_proj(n_grid: int, kt_val: float, h_val: float, beta_val: float) -> float:
+        kg = 2.0 * math.pi * np.arange(n_grid, dtype=np.float64) / float(n_grid)
+        kx_g, ky_g = np.meshgrid(kg, kg, indexing="ij")
+        eps_g = -200.0 * (np.cos(kx_g) + np.cos(ky_g))
+        da_x = -h_val * np.ones_like(eps_g)
+        db_x = -h_val * np.ones_like(eps_g)
+        da_z = beta_val * np.sin(kx_g)
+        db_z = -beta_val * np.sin(kx_g)
+        na = np.sqrt(da_x * da_x + da_z * da_z)
+        nb = np.sqrt(db_x * db_x + db_z * db_z)
+        denom = na * nb
+        dot_ab = np.divide(da_x * db_x + da_z * db_z, denom, out=np.zeros_like(na), where=denom > 1.0e-24)
+        acc_v = 0.0
+        for s_one in (-1.0, 1.0):
+            for s_two in (-1.0, 1.0):
+                u_e = eps_g + s_one * na
+                w_e = eps_g + s_two * nb
+                lim_v = 0.25 / (kt_val * (np.cosh((u_e - w_e) / (4.0 * kt_val)) ** 2))
+                quot_v = np.divide(
+                    np.tanh(u_e / (2.0 * kt_val)) + np.tanh(w_e / (2.0 * kt_val)),
+                    2.0 * (u_e + w_e),
+                    out=lim_v,
+                    where=np.abs(u_e + w_e) > 1.0e-8 * kt_val,
+                )
+                acc_v += float(np.mean(quot_v * 0.25 * (1.0 - s_one * s_two * dot_ab)))
+        return acc_v
+
+    chi_is_tc0 = _chi_pair_spin_proj(16, 6.0, 0.0, 50.0)
+    h_lo, h_hi = 0.0, 24.0
+    for _ in range(80):
+        h_mid = 0.5 * (h_lo + h_hi)
+        if _chi_pair_spin_proj(16, 1.5, h_mid, 50.0) / chi_is_tc0 >= 1.0:
+            h_lo = h_mid
+        else:
+            h_hi = h_mid
+    hc2_ising_ref = 0.5 * (h_lo + h_hi)
+    ising_hc2_rel = abs(ising_res["zeeman_hc2_meV"] - hc2_ising_ref) / hc2_ising_ref
+
+    su2_hx = sop_mod.compute_ising_pauli_critical_field(
+        stb_su2, kT_c0=10.0, kT_eval=5.0, field_direction=(1.0, 0.0, 0.0), nk=8, mu=-30.0
+    )
+    su2_hz = sop_mod.compute_ising_pauli_critical_field(
+        stb_su2, kT_c0=10.0, kT_eval=5.0, field_direction=(0.0, 0.0, 1.0), nk=8, mu=-30.0
+    )
+    su2_iso_rel = abs(su2_hx["zeeman_hc2_meV"] - su2_hz["zeeman_hc2_meV"]) / su2_hz["zeeman_hc2_meV"]
+    kern_tc = fp_mod.hubbard_kernel(wtb_sq.orbital_site_indices, U=-float(su2_hx["u_attr_calibrated_meV"]))
+    rpa_tc = sop_mod.compute_spinful_pauli_rpa(stb_su2, kern_tc, nk=(8, 8), kT=10.0, mu=-30.0)
+    gap_tc = sop_mod.solve_spin_orbit_pairing_gap(stb_su2, rpa_tc, kern_tc, n_eig=1, include_rpa_fluctuation=False)
+    bdg_tc_eig_err = abs(float(gap_tc.eigenvalues[0]) - 1.0)
+    sop_ising_tc_err = worst(ising_hc2_rel, su2_iso_rel, bdg_tc_eig_err)
 
     checks = (
         CheckRecord(
@@ -6801,13 +6859,22 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
             reference="4th-order phase-twist d^2 Omega/dQ^2 and Peotta-Torma flat-band metric stiffness",
         ),
         CheckRecord(
-            "spin_orbit_crpa_two_stage_identity_and_ising_pauli_enhancement",
+            "spin_orbit_crpa_two_stage_and_full_target_identity",
             crpa_err,
             1.0e-11,
             "analytic",
             1.0,
             subject=("spin_orbit_pairing",),
-            reference="two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and Ising-SOC Pauli enhancement",
+            reference="two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and full-target W_r == V_bare",
+        ),
+        CheckRecord(
+            "spin_orbit_ising_pauli_critical_field_and_bdg_tc",
+            sop_ising_tc_err,
+            1.0e-8,
+            "analytic",
+            1.0,
+            subject=("spin_orbit_pairing",),
+            reference="4-branch spin-projector Ising H_{c2} root, SU(2) field-axis isotropy, and linearized lambda(T_c) == 1",
         ),
     )
 
@@ -6821,6 +6888,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
         sop_su2_err / chi_scale,
         sop_geom_err,
         crpa_err,
+        sop_ising_tc_err,
     )
     tol = 3.0e-2
     return CrossCheckItem(
@@ -6851,7 +6919,9 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
             "sop_twist_rel_err": twist_rel,
             "sop_peotta_torma_rel_err": pt_rel,
             "crpa_two_stage_res": crpa_res.two_stage_identity_residual,
+            "crpa_full_target_rel_err": crpa_full_rel,
             "ising_pauli_enhancement": ising_res["pauli_enhancement_ratio"],
+            "sop_ising_tc_err": sop_ising_tc_err,
         },
     )
 

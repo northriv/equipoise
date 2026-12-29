@@ -603,6 +603,42 @@ class TestVdWSCOMagnetismAndSpinOrbitPairingStrength(unittest.TestCase):
 
         assert_falsifiable(passes, 0.0, 20.0, what="SU(2) zero-SOC spinful Pauli RPA parity")
 
+    def test_spin_orbit_ising_hc2_and_bdg_tc_reject_shifted_soc_and_interaction(self):
+        from equipoise.fluctuation_pairing import hubbard_kernel, layered_stack_wannier
+        from equipoise.spin_orbit_pairing import (
+            SpinorTightBinding,
+            compute_ising_pauli_critical_field,
+            compute_spinful_pauli_rpa,
+            solve_spin_orbit_pairing_gap,
+        )
+
+        wtb_is = layered_stack_wannier(t=100.0, t_prime=0.0, n_layers=1)
+        # ref: exact 16x16 4-branch spin-projector root h_c2 = 12.595688727126355 meV at beta = 50 meV
+        hc2_ref = 12.595688727126355
+
+        def passes_hc2(beta_soc: float) -> bool:
+            stb = SpinorTightBinding.from_spinless_wannier(wtb_is, ising_soc=beta_soc, ising_bond_axis="x")
+            res = compute_ising_pauli_critical_field(stb, kT_c0=6.0, kT_eval=1.5, nk=16)
+            # definition: suite tolerance 1e-8 relative on Ising H_{c2} root.
+            return abs(res["zeeman_hc2_meV"] - hc2_ref) <= 1.0e-8 * hc2_ref
+
+        assert_falsifiable(passes_hc2, 50.0, 48.0, what="Ising-SOC in-plane Pauli critical field root")
+
+        wtb_sq = layered_stack_wannier(t=100.0, t_prime=-25.0, n_layers=1)
+        stb_su2 = SpinorTightBinding.from_spinless_wannier(wtb_sq)
+        u_cal = float(
+            compute_ising_pauli_critical_field(stb_su2, kT_c0=10.0, kT_eval=5.0, nk=8, mu=-30.0)["u_attr_calibrated_meV"]
+        )
+
+        def passes_tc(scale_u: float) -> bool:
+            kern = hubbard_kernel(wtb_sq.orbital_site_indices, U=-scale_u * u_cal)
+            rpa = compute_spinful_pauli_rpa(stb_su2, kern, nk=(8, 8), kT=10.0, mu=-30.0)
+            gap = solve_spin_orbit_pairing_gap(stb_su2, rpa, kern, n_eig=1, include_rpa_fluctuation=False)
+            # definition: suite tolerance 1e-8 on linearized Cooper eigenvalue lambda(T_c) == 1.
+            return abs(float(gap.eigenvalues[0]) - 1.0) <= 1.0e-8
+
+        assert_falsifiable(passes_tc, 1.0, 0.5, what="linearized Cooper gap eigenvalue normalization at T_c")
+
 
 if __name__ == "__main__":
     unittest.main()

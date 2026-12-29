@@ -108,14 +108,14 @@ Equipoise は**厳密保存セクター**（$\lVert [H, P_q] \rVert = 0$、`Sect
 
 ## 相互検算マップとワンコマンド検証
 
-`equipoise verify` は 29 個の組み込みスイートを実行します。各スイートは、同じハミルトニアンを 2 つ以上の手法で解いて比べるか、1 つの手法を解析解や文献値と比べます。比較の 1 つ 1 つを検算として申告し、次の 5 つを記録します：検算対象のモジュール、比較相手、その参照の種類、実測の不一致、許容値。参照の種類は、解析解・独立実装・文献値・自己整合・同一コード回帰のいずれかです。下の図はこの申告から描いたものです。どのモジュールが何と比べて検算されているか、どのスイートにも含まれないモジュールはどれかが一目で分かります。
+`equipoise verify` は 30 個の組み込みスイートを実行します。各スイートは、同じハミルトニアンを 2 つ以上の手法で解いて比べるか、1 つの手法を解析解や文献値と比べます。比較の 1 つ 1 つを検算として申告し、次の 5 つを記録します：検算対象のモジュール、比較相手、その参照の種類、実測の不一致、許容値。参照の種類は、解析解・独立実装・文献値・自己整合・同一コード回帰のいずれかです。下の図はこの申告から描いたものです。どのモジュールが何と比べて検算されているか、どのスイートにも含まれないモジュールはどれかが一目で分かります。
 
 [![検証マップ：系統別に円周上に並べたモジュールと、申告された検算 1 件ごとの線](./docs/verification_map.ja.svg)](https://northriv.github.io/equipoise/verification_map.html)
 
 *円周上の点が 1 つのモジュールで、系統ごとにまとめてあります。線は検算対象のモジュールと、その比較相手を結びます。比較相手は別のモジュールか、中央の 3 つのアンカー（解析解・文献値・スイート内厳密計算）のどれかです。小さなループは、1 つのモジュール内での比較を表します。線の色が参照の種類を表し、破線は弱い検算です。弱い検算とは、自己整合の検算、許容値が信号の 10 % を超える検算、確率的な結果を誤差棒なしで比べる検算のことです。灰色のモジュールには単体テストしかありません。[インタラクティブ版](https://northriv.github.io/equipoise/verification_map.html)では、モジュール・線・中央のアンカーにカーソルを置くと、その検算の中身（何と何を比べたか、数値、参照、出典の文献と DOI・arXiv へのリンク）がカードに表示されます。クリックするとカードが固定され、リンクをたどれます。*
 
 ```bash
-# 1. 全 29 スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,... 等）。--graph でこの実行の検証マップも描画
+# 1. 全 30 スイートを一括実行（部分実行は --suite kitaev,thermo,dynamics,... 等）。--graph でこの実行の検証マップも描画
 PYTHONPATH=src:cpp python3 -m equipoise verify --graph verification_map.html
 
 # 2. 任意の模型定義に対する複数ソルバー横断検算（T = 0 基底状態 / 有限温度熱力学 / 実時間 S(q,w;T) & NMR 1/T1）
@@ -161,7 +161,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `vdw` | `spin_crossover` ↔ 解析解; `spin_crossover` ↔ `inline_exact_enumeration`（全状態和）; `vdw_magnetism` ↔ 解析解; `vdw_magnetism` ↔ `lswt`; `spin_orbit_pairing` ↔ `fluctuation_pairing`; `spin_orbit_pairing` ↔ 解析解 | 解析解 6 · 独立実装 3（厳密 1） | 0.5 (`spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric`) | ✅ declared |
 <!-- verification-matrix:end -->
 
-表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、指定した模型・サイズ・パラメータ・観測量について、参照側の近似誤差を含まずに検証対象の手法の差を評価します（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
+表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、指定した模型・サイズ・パラメータ・観測量について、参照側の近似誤差を含まずに検証対象の手法の差を評価します（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各検算は申告された模型・境界条件・計算メッシュでの比較です（たとえば `vdw` における SOC ゼロでの `fluctuation_pairing` との他実装照合は Pauli 感受率と Stoner 指標を対象としており、特定の物質で臨界磁場や転移温度を定量利用する場合は、磁場方向・相互作用の規格化・温度および運動量メッシュの刻み幅収束を個別に確認してください）。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
 
 ## 代表ベンチマーク
 
