@@ -162,14 +162,17 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
     if (n_t <= 0) {
         throw std::invalid_argument("temperatures_K must be non-empty.");
     }
+    if (n_meas < 1 || n_therm < 0) {
+        throw std::invalid_argument("n_meas must be >= 1 and n_therm >= 0.");
+    }
     const int total_sweeps = std::max(1, n_therm + n_meas);
     const int eff_chunk = std::max(1, chunk_sweeps);
     const int n_bins = 10;
 
     Eigen::VectorXd betas(n_t);
     for (int k = 0; k < n_t; ++k) {
-        if (temperatures_K(k) <= 0.0) {
-            throw std::invalid_argument("All temperatures_K must be > 0.");
+        if (!(temperatures_K(k) > 0.0) || !std::isfinite(temperatures_K(k))) {
+            throw std::invalid_argument("All temperatures_K must be finite and > 0.");
         }
         betas(k) = 1.0 / temperatures_K(k);
     }
@@ -264,7 +267,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
             if (enable_bkl_low_t) {
                 for (int i = 0; i < n_spins; ++i) {
                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(i)]) * st.local_field_K(i);
-                    const double pi = (de <= 0.0) ? 1.0 : std::exp(-std::min(700.0, beta * de));
+                    const double pi = (de <= 1.0e-10) ? 1.0 : std::exp(-std::min(700.0, beta * de));
                     p_buf[static_cast<size_t>(i)] = pi;
                     sum_p += pi;
                 }
@@ -316,7 +319,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
                         sum_p = 0.0;
                         for (int i = 0; i < n_spins; ++i) {
                             const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(i)]) * st.local_field_K(i);
-                            const double pi = (de <= 0.0) ? 1.0 : std::exp(-std::min(700.0, beta * de));
+                            const double pi = (de <= 1.0e-10) ? 1.0 : std::exp(-std::min(700.0, beta * de));
                             p_buf[static_cast<size_t>(i)] = pi;
                             sum_p += pi;
                         }
@@ -326,7 +329,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
                 for (int step = 0; step < n_spins; ++step) {
                     const int idx = rng.next_index(n_spins);
                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(idx)]) * st.local_field_K(idx);
-                    if (de <= 0.0 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
+                    // dE below 1e-10 K counts as zero (_DE_TIE_K in spin_ice.py): the rounding of an exact tie must not
+                    // decide whether a random number is drawn.
+                    if (de <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
                         flip_single_spin(st, idx);
                         acc.single_flips += 1;
                     }
@@ -416,7 +421,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
                         }
                     }
 
-                    if (de_loop <= 1.0e-13 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
+                    if (de_loop <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
                         for (int a = loop_start_pos; a < total_len; ++a) {
                             flip_single_spin(st, path_spins[static_cast<size_t>(a)]);
                         }
@@ -842,6 +847,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
     if (n_t <= 0) {
         throw std::invalid_argument("temperatures_K must be non-empty.");
     }
+    if (n_meas < 1 || n_therm < 0) {
+        throw std::invalid_argument("n_meas must be >= 1 and n_therm >= 0.");
+    }
     if (!initial_sigmas_flat.empty() &&
         initial_sigmas_flat.size() != static_cast<size_t>(n_spins) &&
         initial_sigmas_flat.size() != static_cast<size_t>(n_t) * static_cast<size_t>(n_spins)) {
@@ -857,8 +865,8 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
 
     Eigen::VectorXd betas(n_t);
     for (int k = 0; k < n_t; ++k) {
-        if (temperatures_K(k) <= 0.0) {
-            throw std::invalid_argument("All temperatures_K must be > 0.");
+        if (!(temperatures_K(k) > 0.0) || !std::isfinite(temperatures_K(k))) {
+            throw std::invalid_argument("All temperatures_K must be finite and > 0.");
         }
         betas(k) = 1.0 / temperatures_K(k);
     }
@@ -1068,7 +1076,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
             if (enable_bkl_low_t) {
                 for (int i = 0; i < n_spins; ++i) {
                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(i)]) * st.local_field_K(i);
-                    const double pi = (de <= 0.0) ? 1.0 : std::exp(-std::min(700.0, beta * de));
+                    const double pi = (de <= 1.0e-10) ? 1.0 : std::exp(-std::min(700.0, beta * de));
                     p_buf[static_cast<size_t>(i)] = pi;
                     sum_p += pi;
                 }
@@ -1117,7 +1125,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
                         sum_p = 0.0;
                         for (int i = 0; i < n_spins; ++i) {
                             const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(i)]) * st.local_field_K(i);
-                            const double pi = (de <= 0.0) ? 1.0 : std::exp(-std::min(700.0, beta * de));
+                            const double pi = (de <= 1.0e-10) ? 1.0 : std::exp(-std::min(700.0, beta * de));
                             p_buf[static_cast<size_t>(i)] = pi;
                             sum_p += pi;
                         }
@@ -1127,7 +1135,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
                 for (int step = 0; step < n_spins; ++step) {
                     const int idx = rng.next_index(n_spins);
                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(idx)]) * st.local_field_K(idx);
-                    if (de <= 0.0 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
+                    // dE below 1e-10 K counts as zero (_DE_TIE_K in spin_ice.py): the rounding of an exact tie must not
+                    // decide whether a random number is drawn.
+                    if (de <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
                         flip_single_spin(st, idx);
                         acc.single_flips += 1;
                     }
@@ -1213,7 +1223,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
                         }
                     }
 
-                    if (de_loop <= 1.0e-13 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
+                    if (de_loop <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
                         for (int a = loop_start_pos; a < total_len; ++a) {
                             flip_single_spin(st, path_spins[static_cast<size_t>(a)]);
                         }

@@ -2,15 +2,20 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
-## [Unreleased] (WP48 + WP47 + WP46 + WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
+## [Unreleased] (WP49 + WP48 + WP47 + WP46 + WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
 
-Remediates the WP48 (`V27-1`–`V27-9`) spin-ice verification findings (C++ low-$T$ BKL `int64_t` overflow, 3D-FFT scattering/local-field ensemble averaging, `^{17}\mathrm{O}` NMR sample-shape consistency, `a_site` transverse dipolar fields, `dy2ti2o7_gdsm` $J_{3a}/J_{3b}$ couplings, continuation RNG independence, periodic dipolar self-image energy, C++/Python parity, and CLI/checkpoint/memory fixes) and WP47 (`V26-1`, `V26-2`) `SpinModelSpec` `None`-reset and non-sector `sz_target`/`two_sz` handling; also includes WP46 (`V25-1`), WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
+Remediates the WP49 (`V28-1`–`V28-3`) spin-ice robustness findings (BLAS/Ewald rounding-invariant $\Delta E \le 10^{-10}\text{ K}$ tie handling, strict finite/positive input validation, and removal of the unused `exclude_self` parameter on `build_ewald_dipolar_matrix_K`); also includes WP48 (`V27-1`–`V27-9`), WP47 (`V26-1`, `V26-2`), WP46 (`V25-1`), WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
 ### Added
 
 - **Translation-invariant $O(N)$ Pyrochlore Spin Ice kernel, further-neighbor ($J_2, J_{3a}, J_{3b}$) & demagnetizing-tensor CMC, 3D-FFT local fields / diffuse scattering, and `equipoise spin-ice` CLI** (`equipoise.spin_ice`, `cpp/spin_ice_eigen.hpp`, `equipoise.cli`): $O(N)$-memory translation-invariant Ewald dipolar and $(J_1, J_2, J_{3a}, J_{3b})$ exchange kernels (`build_ewald_dipolar_kernel_K`, `dy2ti2o7_gdsm` preset) with macroscopic demagnetizing factor/tensor `demag_factor` scaling to $L = 8$ ($N = 8,192$ spins), multi-core C++20 `kamestm` causal-wavefront kernel `run_spin_ice_cmc_kernel` with `0-ULP` wavefront/sync/Python parity, fluctuation susceptibility tensor (`chi_iso_per_K`, `chi_parallel_per_K`, `chi_tensor_emu_per_mol_spin`), $O(N \log N)$ 3D-FFT internal fields (`compute_local_fields` at `a_site`, `b_site`, `tet_center`, `bridging_48f`) and 3D diffuse neutron structure factors (`compute_3d_fft_structure_factor`), checkpoint warm-starting (`save_spin_ice_checkpoint`, `load_spin_ice_checkpoint`), and the `equipoise spin-ice` CLI subcommand.
 
 ### Fixed
+
+- **WP49 remediation (`cpp/spin_ice_eigen.hpp`, `equipoise.spin_ice`, `tests/test_wp49_audit_regressions.py`)**:
+  - Treated energy changes $\Delta E \le 10^{-10}\text{ K}$ (`_DE_TIE_K`) as exact zero ties across single-spin Metropolis, BKL weights, and short-loop worm updates in both C++ and Python so small-cell trajectories are invariant to BLAS thread count and Ewald $\alpha$ rounding (`V28-1`).
+  - Rejected non-finite couplings, fields, magnetic moments, lattice constants, and Ewald $\alpha$, non-finite or non-positive temperatures (in `run_cmc`, `exact_partition_function_thermodynamics`, and `simulate_spin_ice_17o_nmr`), and `n_meas < 1` / `n_therm < 0` with `ValueError` (`V28-2`).
+  - Removed the unused `exclude_self` argument from `build_ewald_dipolar_matrix_K` (`V28-3`) and added `tests/test_wp49_audit_regressions.py` covering `V28-1`–`V28-3` plus previously unguarded WP47/WP48 branches.
 
 - **WP48 remediation (`cpp/spin_ice_eigen.hpp`, `equipoise.spin_ice`, `equipoise.cli`, `tests/test_spin_ice_cmc.py`, `tests/test_wp48_audit_regressions.py`)**:
   - Compared low-temperature BKL geometric waiting times in `double` before casting to `int64_t` in both `run_spin_ice_cmc_cpp` and `run_spin_ice_cmc_kernel_cpp` so $p_{\mathrm{acc}} < 10^{-19}$ no longer overflows `int64_t` into spurious flips (`V27-1`).

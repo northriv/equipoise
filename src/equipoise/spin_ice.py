@@ -147,6 +147,20 @@ _PYRO_BASIS: np.ndarray = np.array(
 )
 
 
+# Energy changes [K] up to this value count as zero (accepted without a random number) in the single-spin, BKL, and
+# loop updates. Exact ties (dE = 0) are common in small cells; the couplings carry rounding of 1e-16 that depends on
+# the number of BLAS threads, and the sign of such a dE must not decide whether a random number is drawn. Same value
+# in `cpp/spin_ice_eigen.hpp`.
+_DE_TIE_K = 1.0e-10
+
+
+def _positive_temperatures(temperatures_K: Any, name: str = "temperatures_K") -> np.ndarray:
+    t = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+    if t.size == 0 or not np.all(np.isfinite(t) & (t > 0.0)):
+        raise ValueError(f"All {name} must be finite and strictly positive.")
+    return t
+
+
 def _deterministic_swap_uniform_py(master_seed: int, epoch: int, bond: int) -> float:
     """Bit-for-bit match to `equipoise::deterministic_swap_uniform` in `cpp/kame_concurrency.hpp`."""
     z = (
@@ -272,6 +286,10 @@ def build_ewald_dipolar_kernel_K(
     nd_3 = _parse_demag_factor(demag_factor)
 
     d_val = float(D_dipolar_K)
+    if not math.isfinite(d_val):
+        raise ValueError(f"D_dipolar_K must be finite, got {D_dipolar_K!r}.")
+    if alpha is not None and (not math.isfinite(float(alpha)) or float(alpha) <= 0.0):
+        raise ValueError(f"alpha must be finite and positive, got {alpha!r}.")
     if abs(d_val) <= 1.0e-15:
         return np.zeros((lx_i, ly_i, lz_i, 16, 16), dtype=np.float64), 0.0
 
@@ -479,7 +497,6 @@ def build_ewald_dipolar_matrix_K(
     alpha: float | None = None,
     n_real_cut: int | None = None,
     n_recip_cut: int | None = None,
-    exclude_self: bool = False,
 ) -> np.ndarray:
     r"""
     Computes the exact 3D periodic Ewald-summed dipolar Ising interaction matrix `M_{ij}^{\mathrm{dip}}` [`K`]
@@ -497,11 +514,17 @@ def build_ewald_dipolar_matrix_K(
     """
     nd_3 = _parse_demag_factor(demag_factor)
     d_val = float(D_dipolar_K)
+    if not math.isfinite(d_val):
+        raise ValueError(f"D_dipolar_K must be finite, got {D_dipolar_K!r}.")
+    if alpha is not None and (not math.isfinite(float(alpha)) or float(alpha) <= 0.0):
+        raise ValueError(f"alpha must be finite and positive, got {alpha!r}.")
     n_s = positions.shape[0]
     if abs(d_val) <= 1.0e-15:
         return np.zeros((n_s, n_s), dtype=np.float64)
 
     lx, ly, lz = float(box_lengths[0]), float(box_lengths[1]), float(box_lengths[2])
+    if not (math.isfinite(lx) and math.isfinite(ly) and math.isfinite(lz) and lx > 0.0 and ly > 0.0 and lz > 0.0):
+        raise ValueError(f"box_lengths must be finite and positive, got {box_lengths!r}.")
     vol = lx * ly * lz
     l_min = min(lx, ly, lz)
     al = float(2.8 / l_min) if alpha is None else float(alpha)
@@ -658,6 +681,18 @@ class PyrochloreSpinIceModel:
         self.mu_eff_muB = float(mu_eff_muB)
         self.lattice_a_angstrom = float(lattice_a_angstrom)
         self.field_tesla = np.asarray(field_tesla, dtype=np.float64).reshape(3).copy()
+        for name in (
+            "J_global_K", "J2_global_K", "J3a_global_K", "J3b_global_K", "D_dipolar_K", "J_nn_K", "mu_eff_muB",
+            "lattice_a_angstrom", "field_tesla",
+        ):
+            if not np.all(np.isfinite(getattr(self, name))):
+                raise ValueError(f"{name} must be finite, got {getattr(self, name)!r}.")
+        if self.mu_eff_muB <= 0.0:
+            raise ValueError(f"mu_eff_muB must be strictly positive, got {self.mu_eff_muB!r}.")
+        if self.lattice_a_angstrom <= 0.0:
+            raise ValueError(f"lattice_a_angstrom must be strictly positive, got {self.lattice_a_angstrom!r}.")
+        if ewald_alpha is not None and (not math.isfinite(float(ewald_alpha)) or float(ewald_alpha) <= 0.0):
+            raise ValueError(f"ewald_alpha must be finite and positive, got {ewald_alpha!r}.")
 
         # Build 16 * Lx * Ly * Lz sites, 4 * Lx * Ly * Lz up-tetrahedra, 4 * Lx * Ly * Lz down-tetrahedra
         n_cells = self.lx * self.ly * self.lz
@@ -876,7 +911,7 @@ class PyrochloreSpinIceModel:
         b_hat = (self.field_tesla / b_norm) if has_b else np.array([0.0, 0.0, 1.0], dtype=np.float64)
         chi_molar_scale = 3.0 * (self.mu_eff_muB ** 2) * CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL
 
-        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+        t_arr = _positive_temperatures(temperatures_K)
         e_per_spin = np.zeros_like(t_arr)
         cv_per_spin = np.zeros_like(t_arr)
         s_per_spin = np.zeros_like(t_arr)
@@ -1105,7 +1140,11 @@ class PyrochloreSpinIceModel:
                     sum_p = 0.0
                     if enable_bkl_low_t:
                         de_all = -2.0 * sig_k.astype(np.float64) * fld_k
-                        p_buf = np.where(de_all <= 0.0, 1.0, np.exp(-np.minimum(700.0, beta * np.maximum(0.0, de_all))))
+                        p_buf = np.where(
+                            de_all <= _DE_TIE_K,
+                            1.0,
+                            np.exp(-np.minimum(700.0, beta * np.maximum(0.0, de_all))),
+                        )
                         sum_p = float(np.sum(p_buf))
                         if sum_p < 0.25:
                             use_bkl_now = True
@@ -1142,7 +1181,7 @@ class PyrochloreSpinIceModel:
                             if trials_rem > 0:
                                 de_all = -2.0 * sig_k.astype(np.float64) * fld_k
                                 p_buf = np.where(
-                                    de_all <= 0.0,
+                                    de_all <= _DE_TIE_K,
                                     1.0,
                                     np.exp(-np.minimum(700.0, beta * np.maximum(0.0, de_all))),
                                 )
@@ -1151,7 +1190,7 @@ class PyrochloreSpinIceModel:
                         for _ in range(n_s):
                             idx = rng.next_index(n_s)
                             de = -2.0 * float(sig_k[idx]) * float(fld_k[idx])
-                            if de <= 0.0 or rng.next_uniform_open() < math.exp(-min(700.0, beta * de)):
+                            if de <= _DE_TIE_K or rng.next_uniform_open() < math.exp(-min(700.0, beta * de)):
                                 flip_spin(k_idx, idx)
                                 total_single_flips += 1
 
@@ -1209,7 +1248,7 @@ class PyrochloreSpinIceModel:
                                 for ib in range(ia + 1, len(cyc)):
                                     sb = cyc[ib]
                                     de_loop += 4.0 * kernel_entry(sa, sb) * s_a_v * float(sig_k[sb])
-                            if de_loop <= 1.0e-13 or rng.next_uniform_open() < math.exp(-min(700.0, beta * de_loop)):
+                            if de_loop <= _DE_TIE_K or rng.next_uniform_open() < math.exp(-min(700.0, beta * de_loop)):
                                 for sa in cyc:
                                     flip_spin(k_idx, sa)
                                 total_loop_accepts += 1
@@ -1413,14 +1452,14 @@ class PyrochloreSpinIceModel:
         if int(max_snapshots_per_T) < 0:
             raise ValueError(f"max_snapshots_per_T must be non-negative, got {max_snapshots_per_T}.")
 
+        if int(n_meas) < 1 or int(n_therm) < 0:
+            raise ValueError(f"n_meas must be at least 1 and n_therm at least 0, got {n_meas} and {n_therm}.")
+
         if temperatures_K is None:
             # 28-replica grid spanning 60 K down to 0.15 K for accurate Ramirez entropy integration
             t_grid = np.geomspace(60.0, 0.15, 28, dtype=np.float64)
         else:
-            t_raw = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-            if np.any(t_raw <= 0.0):
-                raise ValueError("All temperatures_K must be strictly positive.")
-            t_grid = np.sort(t_raw)[::-1].copy()
+            t_grid = np.sort(_positive_temperatures(temperatures_K))[::-1].copy()
 
         want_snaps = (int(snapshot_stride) > 0) and (int(max_snapshots_per_T) > 0)
         eff_dense_corr = (self.n_spins <= 512) if dense_low_t_corr is None else bool(dense_low_t_corr)
@@ -2678,9 +2717,7 @@ def simulate_spin_ice_17o_nmr(
     gamma_17o = float(iso.gamma_MHz_per_T)  # -5.7718497 MHz / T
     abs_gamma = abs(gamma_17o)
 
-    t_req = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
-    if np.any(t_req <= 0.0):
-        raise ValueError("temperatures_K must be strictly positive.")
+    t_req = _positive_temperatures(temperatures_K)
     # Augment with high-T Parallel-Tempering anchor replicas if max(T) < 12 K so low-T ice states thermalize thoroughly!
     t_anchors = [24.0, 12.0, 6.0, 3.0] if float(np.max(t_req)) < 10.0 else []
     t_union = np.unique(np.round(np.concatenate([t_req, np.asarray(t_anchors, dtype=np.float64)]), 8))
