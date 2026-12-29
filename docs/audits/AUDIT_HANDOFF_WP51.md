@@ -220,18 +220,30 @@ Ising 結合による増強は、2.8 倍ではなく 4.4 倍です。1 % の精�
 
 計算コードを 23 か所、1 つずつ壊して、テストと検算 `vdw_sco_magnetism_and_spin_orbit_pairing` が落ちるかを調べました。
 
-（確認中 @MUT@）
+| 版 | 見つけた数 |
+|---|---|
+| `28432f3` のテスト 3 ファイルと検算 | 23 か所のうち **1** か所 |
+| `2fd3b75` のテスト（`test_wp50_audit_regressions.py`、`test_cross_check_strength.py` を含む）と検算 | 23 か所のうち **7** か所 |
+| 試作のテスト `test_wp51_audit_regressions.py` | 23 か所のうち **22** か所 |
+
+`2fd3b75` で、壊しても合格のままの 16 か所は次のとおりです。
+
+| モジュール | 壊しても合格のまま |
+|---|---|
+| `spin_crossover` | Van Vleck 項の符号、ひずみの係数、準位と磁場を合わせた自由エネルギーの定数、希釈の指数、三角格子の隣の数 |
+| `vdw_magnetism` | 蜂の巣格子の J2 が 2 倍、Kitaev の結合の向き、D の符号、反強磁性体のゼロ点振動、ジャックナイフの誤差棒 |
+| `spin_orbit_pairing` | **BdG のギャップ方程式の引力が 2 倍**、RPA の対相互作用の符号、d ベクトルの y 成分が 0、J_xy の項が 0、T_BKT が 2 倍、cRPA のスピンの重み |
 
 直すときは、次の検算も見直してください（`cross_check.py` の :6499 から）。
 
 - **`vdw_multilayer_lswt_and_bilayer_spin_flip_field`**: `independent_implementation` とありますが、比べる相手は同じ `LinearSpinWaveModel` です。単位の違う 2 つの誤差（meV と T）を、1 つの許容幅で判定しています。
 - **`spin_orbit_quantum_geometric_stiffness_…`**: 平らなバンドの参照値に、同じ関数が返した計量を使っています。
 
-試作の `tests/test_wp51_audit_regressions.py`（25 件、1 分ほど）は、23 か所のうち 22 か所を見つけます。残りの 1 か所（モンテカルロの交換をいつも受け入れる）は、今のテストが見つけます。試作で加えた計算も 8 か所壊しましたが、すべて見つけました。
+試作の `tests/test_wp51_audit_regressions.py` は 25 件、1 分ほどです。見逃す 1 か所（モンテカルロの交換をいつも受け入れる）は、今のテストが見つけます。試作で加えた計算も 8 か所壊しましたが、すべて見つけました。`2fd3b75` では 25 件のうち 15 件が落ちます。残りの 10 件は、今は正しい計算を守るテストです。
 
 ## CI
 
-（確認中 @CI@）
+2026-12-29 13 時（UTC）の時点で、失敗はありません。`28432f3` と `b8c27c7` は Linux と macOS の C++ つき、`2fd3b75` は macOS の C++ つきが成功しています。`2fd3b75` の Linux の C++ つきと、純 Python の大部分は実行中です。
 
 ## 正しいと確かめたもの
 
@@ -256,5 +268,5 @@ git apply docs/audits/candidate_fixes_wp51.patch
 監査用の試作なので、そのまま使わず、上の「原因」と「直し方」と合わせて見直してください。試作の上で、次を確かめました。
 
 - **合格判定**: `V29-1`〜`V29-17` は、種 29、7、2027 ですべて PASS。
-- **今のテスト**: （確認中 @OLD@）
+- **今のテスト**: 3 つのモジュールのテスト 14 件、`test_wp50_audit_regressions.py` の 7 件、`test_cross_check_strength.py` の関係する 6 件、検算 `vdw_sco_magnetism_and_spin_orbit_pairing` が合格。検証規則の検査も違反 0 件。テスト全体は走らせていません。
 - 磁場中の相転移を探す計算は、区間を分ける分だけ遅くなります。`nk` を渡さない臨界磁場の計算は、網を細かくするので数秒かかります。
