@@ -47,8 +47,10 @@
 [sse_qmc] maxent_static_sum_rule: 0 / 0.025 — WEAK: reference is self consistency; the static sum rule is imposed on the continuation as a constraint</title></circle>
 <path d="M 720.0 478.1 Q 553.4 467.6 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>classical_mc → analytic
 [plateaus_lswt_classical] fisher_vs_classical_mc_high_t_z vs Fisher (1964): 1 / 4 — WEAK: z tolerance x error bar is 0.34 x the signal</title></path>
+<circle cx="708.9" cy="488.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>spin_ice → spin_ice
+[spin_ice_cmc_and_ewald] cmc_chi_iso_vs_exact_partition_function vs exact 2^16-state partition function susceptibility: 1.8 / 5 — WEAK: z tolerance x error bar is 0.1 x the signal</title></circle>
 <path d="M 681.2 612.2 Q 521.9 524.0 602.1 687.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.33 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.5 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 521.2 247.2 Q 487.9 422.9 489.9 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
@@ -156,9 +158,8 @@
 <path d="M 667.4 332.7 Q 524.4 446.8 438.0 514.0" class="vm-edge" stroke="#9333ea" stroke-width="2.2" opacity="0.75"><title>lattice_graph → literature
 [plateaus_lswt_classical] square_4x4_e_per_site_vs_sandvik1997 vs Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 E/N = -0.701780: 2.0e-07 / 5.0e-07
 [plateaus_lswt_classical] square_4x4_s_pipi_vs_sandvik1997 vs Sandvik, PRB 56, 11678 (1997), Table I: exact 4x4 S(pi, pi) = 1.47481: 1.4e-06 / 5.0e-06</title></path>
-<circle cx="708.9" cy="488.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>spin_ice → spin_ice
-[spin_ice_cmc_and_ewald] loop_bkl_cmc_u_vs_exact_partition_function vs exact 2^16-state partition function: 3.6 / 5
-[spin_ice_cmc_and_ewald] cmc_chi_iso_vs_exact_partition_function vs exact 2^16-state partition function susceptibility: 2.3 / 5</title></circle>
+<circle cx="708.9" cy="488.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>spin_ice → spin_ice
+[spin_ice_cmc_and_ewald] loop_bkl_cmc_u_vs_exact_partition_function vs exact 2^16-state partition function: 1.8 / 5</title></circle>
 <path d="M 719.7 493.8 Q 566.5 495.1 526.0 514.0" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_ice → inline
 [spin_ice_cmc_and_ewald] ewald_q0_field_vs_open_sphere_sum vs direct dipole sum over a sphere of radius 12 a (written in the suite): 3.9e-04 / 3.0e-03</title></path>
 <circle cx="657.2" cy="626.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>thermal_hall → thermal_hall
@@ -184,11 +185,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 705.8 401.0 Q 536.4 458.2 693.2 372.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.1e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 705.8 401.0 Q 536.8 484.7 696.7 584.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.8e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.1e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="587.8" cy="682.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -438,12 +439,13 @@
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_tyablikov_mermin_wagner_and_exact_callen_integral vs 2D Mermin-Wagner T_C = 0 and exact Callen-Watson lattice integral for S=3/2 XXZ FM: 3.1e-13 / 1.1e-04
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_four_state_anisotropic_exchange_recovery vs exact recovery of synthetic 3x3 J_{ab} + D_SIA from non-collinear supercell energies: 1.3e-13 / 2.1e-10</title></path>
 <path d="M 708.4 555.5 Q 531.5 512.1 651.7 648.9" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>vdw_magnetism → lswt
-[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs LinearSpinWaveModel dispersion parity and exact bilayer spin-flip field J_perp S / (g mu_B): 0.02 / 0.081</title></path>
+[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs LinearSpinWaveModel dispersion parity and exact bilayer spin-flip field J_perp S / (g mu_B): 2.5e-03 / 0.081</title></path>
 <path d="M 419.8 711.7 Q 487.5 537.3 588.3 694.9" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_orbit_pairing → fluctuation_pairing
 [vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_pairing_su2_parity_vs_fluctuation_pairing vs zero-SOC SU(2) 4Px4P Pauli RPA parity with fluctuation_pairing.rpa_susceptibility: 8.9e-16 / 4.5e-12</title></path>
-<path d="M 419.8 711.7 Q 463.3 537.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>spin_orbit_pairing → analytic
+<path d="M 419.8 711.7 Q 463.3 537.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" opacity="0.75"><title>spin_orbit_pairing → analytic
 [vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric vs 4th-order phase-twist d^2 Omega/dQ^2 and Peotta-Torma flat-band metric stiffness: 2.5e-03 / 5.0e-03
-[vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_crpa_two_stage_identity_and_ising_pauli_enhancement vs two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and Ising-SOC Pauli enhancement: 3.9e-16 / 1.0e-11</title></path>
+[vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_crpa_two_stage_and_full_target_identity vs two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and full-target W_r == V_bare: 3.9e-16 / 1.0e-11
+[vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_ising_pauli_critical_field_and_bdg_tc vs 4-branch spin-projector Ising H_{c2} root, SU(2) field-axis isotropy, and linearized lambda(T_c) == 1: 4.1e-10 / 1.0e-08</title></path>
 </g>
 <circle cx="482.0" cy="438.0" r="30" fill="#ffffff" stroke="#059669" stroke-width="2.5"/>
 <text x="482.0" y="441.5" font-size="10.0" font-weight="700" text-anchor="middle" fill="#059669">解析解</text>
@@ -475,7 +477,7 @@
 <g class="vm-node"><title>metts: 2 strong, 0 weak checks; reference for 0</title><circle cx="717.4" cy="446.7" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="737.1" y="443.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-8.5 737.1 443.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">metts</text></g>
 <g class="vm-node"><title>sse_qmc: 8 strong, 1 weak checks; reference for 0</title><circle cx="719.2" cy="462.3" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="739.1" y="460.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-4.7 739.1 460.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">sse_qmc</text></g>
 <g class="vm-node"><title>classical_mc: 1 strong, 1 weak checks; reference for 0</title><circle cx="720.0" cy="478.1" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="740.0" y="477.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(-0.9 740.0 477.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">classical_mc</text></g>
-<g class="vm-node"><title>spin_ice: 3 strong, 0 weak checks; reference for 0; exact reference: exact enumeration</title><circle cx="719.7" cy="493.8" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="739.7" y="494.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(2.8 739.7 494.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_ice<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">Z</tspan></text></g>
+<g class="vm-node"><title>spin_ice: 2 strong, 1 weak checks; reference for 0; exact reference: exact enumeration</title><circle cx="719.7" cy="493.8" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="739.7" y="494.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(2.8 739.7 494.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_ice<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">Z</tspan></text></g>
 <g class="vm-node"><title>plateaus: 4 strong, 0 weak checks; reference for 2; exact reference: ED</title><circle cx="718.4" cy="509.5" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="738.3" y="511.8" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(6.6 738.3 511.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">plateaus<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
 <g class="vm-node"><title>disorder: 2 strong, 2 weak checks; reference for 0</title><circle cx="716.1" cy="525.0" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="735.7" y="528.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(10.4 735.7 528.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">disorder</text></g>
 <g class="vm-node"><title>bec_qcp: 3 strong, 0 weak checks; reference for 0</title><circle cx="712.7" cy="540.4" r="5.5" fill="#0d9488" stroke="#0d9488" stroke-width="2"/><text x="732.1" y="545.3" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(14.2 732.1 545.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">bec_qcp</text></g>
@@ -500,7 +502,7 @@
 <g class="vm-node"><title>fluctuation_nmr: 2 strong, 0 weak checks; reference for 1; exact reference: free-fermion exact</title><circle cx="466.3" cy="719.5" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="464.9" y="739.4" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(273.8 464.9 739.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">fluctuation_nmr<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">FF</tspan></text></g>
 <g class="vm-node"><title>broken_symmetry_rpa: 2 strong, 2 weak checks; reference for 0</title><circle cx="450.6" cy="717.9" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="448.0" y="737.7" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(277.6 448.0 737.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">broken_symmetry_rpa</text></g>
 <g class="vm-node"><title>superconducting_nambu: 8 strong, 0 weak checks; reference for 0</title><circle cx="435.1" cy="715.3" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="431.1" y="734.9" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(281.4 431.1 734.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">superconducting_nambu</text></g>
-<g class="vm-node"><title>spin_orbit_pairing: 3 strong, 0 weak checks; reference for 0</title><circle cx="419.8" cy="711.7" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="414.5" y="731.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(285.2 414.5 731.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_orbit_pairing</text></g>
+<g class="vm-node"><title>spin_orbit_pairing: 4 strong, 0 weak checks; reference for 0</title><circle cx="419.8" cy="711.7" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="414.5" y="731.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(285.2 414.5 731.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">spin_orbit_pairing</text></g>
 <g class="vm-node"><title>single_ion: 5 strong, 0 weak checks; reference for 0</title><circle cx="390.0" cy="701.5" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="382.3" y="720.0" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(292.7 382.3 720.0)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">single_ion</text></g>
 <g class="vm-node"><title>downfolding: 4 strong, 0 weak checks; reference for 0</title><circle cx="375.7" cy="694.9" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="366.8" y="712.8" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(296.5 366.8 712.8)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">downfolding</text></g>
 <g class="vm-node"><title>multiplet_lattice: 1 strong, 0 weak checks; reference for 1; exact reference: ED</title><circle cx="361.9" cy="687.5" r="5.5" fill="#d97706" stroke="#d97706" stroke-width="2"/><text x="351.8" y="704.7" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(300.3 351.8 704.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">multiplet_lattice<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
@@ -541,11 +543,11 @@
 <g class="vm-node"><title>versor: 1 strong, 0 weak checks; reference for 0</title><circle cx="442.8" cy="247.2" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="439.5" y="227.5" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(440.5 439.5 227.5)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">versor</text></g>
 <g class="vm-node"><title>frame_benchmark: 1 strong, 0 weak checks; reference for 0</title><circle cx="458.4" cy="245.2" r="5.5" fill="#475569" stroke="#475569" stroke-width="2"/><text x="456.4" y="225.3" font-size="11.5" fill="#0f172a" text-anchor="end" dominant-baseline="middle" transform="rotate(444.3 456.4 225.3)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">frame_benchmark</text></g>
 <text x="975" y="52" font-size="20" font-weight="700" fill="#0f172a">Equipoise の検証マップ</text>
-<text x="975" y="76" font-size="12.5" fill="#475569">30 スイート・215 チェック · 88</text>
+<text x="975" y="76" font-size="12.5" fill="#475569">30 スイート・216 チェック · 88</text>
 <text x="975" y="93" font-size="12.5" fill="#475569">モジュール中 88 が強いチェックで検証</text>
 <text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">参照の種類</text>
 <line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
-<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (80)</text>
+<text x="1017" y="152" font-size="12.5" fill="#1e293b">解析解 (81)</text>
 <line x1="975" y1="168" x2="1009" y2="168" stroke="#ea580c" stroke-width="3"/>
 <text x="1017" y="172" font-size="12.5" fill="#1e293b">独立実装：厳密計算 (85)</text>
 <line x1="975" y1="188" x2="1009" y2="188" stroke="#2563eb" stroke-width="3"/>
@@ -577,5 +579,5 @@
 <text x="1017" y="516" font-size="12.5" fill="#1e293b">参照としてのみ使用 (0)</text>
 <circle cx="992" cy="533" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="538" font-size="12.5" fill="#1e293b">相互検証スイートなし（単体テストのみ） (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-87-gff97663-dirty · 2026-12-29T10:13:45Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-94-geb3b8a2 · 2026-12-29T12:03:41Z</text>
 </svg>
