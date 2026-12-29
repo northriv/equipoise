@@ -1,0 +1,200 @@
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -755,6 +755,24 @@
+             and self.Jz is None
+         ):
+             self.J = 1.0
++        if self.family in (
++            "heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice",
++            "kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d", "toric_code_2d",
++            "tv_chain_1d", "bose_hubbard_1d",
++        ):
++            sz_text = (
++                f"sz_target / two_sz are not supported on {self.family!r}: its solvers return the lowest state of all S^z "
++                "sectors. Remove them, or select the magnetization with a field along z."
++            )
++            if (self.two_sz is not None and int(self.two_sz) != 0) or abs(float(self.sz_target)) > 1.0e-15:
++                raise ValueError(sz_text)
++            if (self.two_sz is not None or "sz_target" in given) and any(
++                b is not None and np.any(np.abs(np.asarray(b, dtype=np.float64)) > 0.0)
++                for b in (self.B_cubic, self.h111, self.B_cryst, self.B_spherical_cryst)
++            ):
++                import warnings
++
++                warnings.warn(sz_text, UserWarning, stacklevel=2)  # not refused: dictionaries of old versions write sz_target = 0
+         if self.is_spin1 and any(abs(float(d)) > 1.0e-15 for d in self.Dm):
+             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
+         if self.custom_bonds is not None and len(self.custom_bonds) > 0 and self.family not in (
+@@ -2693,6 +2711,10 @@
+                 exp_m.add("boundary")
+             if "J" not in kw:
+                 exp_m -= {"J", "J_dimer"}  # entry removed or emptied: no longer given
++            for k_emp in ("U", "t_perp", "J_perp", "V_perp", "eps_f", "U_parent", "alpha_nn", "three_site_scale", "include_three_site"):
++                if k_emp in data and data[k_emp] is None:
++                    exp_m.discard(k_emp)
++                    meta.pop(f"explicit_{k_emp}", None)
+             meta["explicit_keys"] = sorted(exp_m)
+         kw["metadata"] = meta
+         return cls(**kw)
+@@ -2794,6 +2816,8 @@
+                 if mapped_p in ("sz_target", "two_sz"):
+                     drop_sv.update(("sz_target", "two_sz"))
+                 meta["_saved_values"] = {k: v for k, v in saved_v.items() if k not in drop_sv}
++            if mapped_p == "two_sz" and "sz_target" not in exp_set:
++                d["sz_target"] = None  # to_dict writes sz_target = two_sz / 2 although only two_sz was given
+             meta["explicit_keys"] = sorted(exp_set)
+             d["metadata"] = meta
+             return SpinModelSpec.from_dict(d)
+@@ -2944,7 +2968,7 @@
+     non_none_defaults = {
+         f_info.name: f_info.default
+         for f_info in _dc_fields(self)
+-        if f_info.default is not _MISSING and f_info.default is not None
++        if f_info.default is not _MISSING and f_info.default is not None and f_info.name != "family"
+     }
+     raw_meta = kwargs.get("metadata")
+     is_dc_replace = (
+@@ -2972,14 +2996,27 @@
+             kwargs["D"] = None
+         if "beta_bq" in changed and "beta" not in changed:
+             kwargs["beta"] = None
++        # __post_init__ copies D -> D_aniso, beta -> beta_bq, boundary -> bc_x/bc_y and hx/hz -> B_cubic:
++        # a name emptied by the user must take its copy along.
++        for k_src, k_copies in (("D", ("D_aniso",)), ("beta", ("beta_bq",)), ("boundary", ("bc_x", "bc_y"))):
++            if k_src in changed and kwargs[k_src] is None:
++                for k_copy in k_copies:
++                    if k_copy not in changed and (k_src != "boundary" or k_copy not in prev_exp):
++                        kwargs[k_copy] = non_none_defaults[k_copy]
++                        explicit.discard(k_copy)
++                        cleared_to_default.add(k_copy)
++                explicit.discard(k_src)
++                cleared_to_default.add(k_src)
+         if ("bc_x" in changed or "bc_y" in changed) and "boundary" not in changed:
+             kwargs["boundary"] = None
+         if ("hx" in changed or "hz" in changed) and "B_cubic" not in changed:
+             cur_b = list(kwargs["B_cubic"]) if kwargs.get("B_cubic") is not None else [0.0, 0.0, 0.0]
+-            if "hx" in changed and kwargs.get("hx") is not None:
+-                cur_b[0] = float(kwargs["hx"])
+-            if "hz" in changed and kwargs.get("hz") is not None:
+-                cur_b[2] = float(kwargs["hz"])
++            for k_h, i_h in (("hx", 0), ("hz", 2)):
++                if k_h in changed:
++                    if kwargs.get(k_h) is not None:
++                        cur_b[i_h] = float(kwargs[k_h])
++                    elif "B_cubic" not in prev_exp:
++                        cur_b[i_h] = 0.0
+             kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
+         if "J" in changed and "J_dimer" not in changed:
+             kwargs["J_dimer"] = None
+@@ -3086,7 +3123,10 @@
+             elif ck == "J":
+                 meta_wrapped.pop("allow_zero_J", None)
+             elif ck in ("t_perp", "J_perp", "V_perp"):
+-                meta_wrapped[f"explicit_{ck}"] = True
++                if ck in cleared_to_default:
++                    meta_wrapped.pop(f"explicit_{ck}", None)
++                else:
++                    meta_wrapped[f"explicit_{ck}"] = True
+             elif ck in ("n_elec", "n_up", "n_down", "n_holes"):
+                 meta_wrapped.pop("n_holes", None)
+     meta_wrapped._owner_explicit_keys = frozenset(explicit)  # type: ignore[attr-defined]
+diff --git a/tests/test_wp46_audit_regressions.py b/tests/test_wp46_audit_regressions.py
+--- a/tests/test_wp46_audit_regressions.py
++++ b/tests/test_wp46_audit_regressions.py
+@@ -18,6 +18,7 @@
+ import json
+ import math
+ import unittest
++import warnings
+ 
+ import numpy as np
+ 
+@@ -260,6 +261,87 @@
+         with self.assertRaisesRegex(ValueError, "vector component"):
+             ss_built.with_param("Bx", None)
+ 
++    def test_none_equals_never_given(self) -> None:
++        # definition (V26-1): a parameter emptied by replace(m, name=None) or m.with_param(name, None) gives the model that was never
++        # given it, on a built, a loaded and an edited model (compared by the exact ground-state energy)
++        op = dict(bc_x="open", bc_y="open")
++        ladder = dict(family="tj_lattice", l1=2, l2=2, bc_y="open", n_holes=1)
++        cases = (
++            (dict(family="spin1_haldane_chain", n_sites=4), "two_sz", 2),
++            (dict(family="hubbard_1d", n_sites=4), "two_sz", 2),
++            (dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), "hz", 2.4),
++            (dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), "Jz", 1.4),
++            (dict(family="spin1_haldane_chain", n_sites=4), "D", 0.4),
++            (dict(family="spin1_haldane_chain", n_sites=4), "beta", 0.3),
++            (dict(family="spin1_haldane_chain", n_sites=4), "D_aniso", 0.4),
++            (dict(family="kitaev_heisenberg", l1=2, l2=2, J=0.4), "boundary", "torus"),
++            (dict(family="kitaev_heisenberg", l1=2, l2=2, J=0.4), "K", 0.6),
++            (dict(family="kitaev_heisenberg", l1=2, l2=2, J=0.4), "Kx", 0.3),
++            (dict(family="shastry_sutherland_2d", l1=1, l2=2, **op), "J_prime", 1.3),
++            (dict(family="shastry_sutherland_2d", l1=1, l2=2, **op), "Jz_inter", 1.3),
++            (dict(family="hubbard_1d", n_sites=4), "U", 2.0),
++            (dict(family="hubbard_1d", n_sites=4), "n_elec", 2),
++            (ladder, "J", 0.9),
++            (ladder, "U", 6.0),
++            (ladder, "t_perp", 0.3),
++            (dict(ladder, t_perp=0.6), "J_perp", 0.9),
++            (dict(ladder, t_perp=0.6), "V_perp", 0.9),
++        )
++
++        def _energy(m: eq.SpinModelSpec) -> float:
++            return float(eq.run_experiment(m, solver="ed", compute_gap=False)["observables"]["energy"])
++
++        for given, name, value in cases:
++            never, with_value = eq.SpinModelSpec(**given), eq.SpinModelSpec(**given, **{name: value})
++            e_never, e_value = _energy(never), _energy(with_value)
++            self.assertGreater(abs(e_never - e_value), 1.0e-3, msg=name)  # the parameter matters in this case
++            starts = {"built": with_value, "loaded": eq.SpinModelSpec.from_dict(json.loads(json.dumps(with_value.to_dict())))}
++            starts["replace"] = dataclasses.replace(never, **{name: value})
++            if not isinstance(value, str):
++                starts["with_param"] = never.with_param(name, value)
++            self.assertLess(abs(_energy(eq.SpinModelSpec(**given, **{name: None})) - e_never), 1.0e-9, msg=name)
++            for how, m in starts.items():
++                with self.subTest(name=name, start=how):
++                    if getattr(m, name) is not None:  # otherwise the value is stored under its other name
++                        self.assertLess(abs(_energy(dataclasses.replace(m, **{name: None})) - e_never), 1.0e-9)
++                    if name not in ("hz", "boundary"):  # refused by with_param
++                        self.assertLess(abs(_energy(m.with_param(name, None)) - e_never), 1.0e-9)
++
++    def test_emptied_entry_of_a_saved_ladder(self) -> None:
++        # definition (V26-1): a None entry in the dictionary of a t-J ladder means "not given" (V_perp and J_perp follow the default)
++        base = dict(family="tj_lattice", l1=2, l2=2, bc_y="open", n_holes=1)
++        for name, given, value in (("U", {}, 6.0), ("t_perp", {}, 0.3), ("J_perp", {"t_perp": 0.6}, 0.9), ("V_perp", {"t_perp": 0.6}, 0.9)):
++            with self.subTest(name=name):
++                saved = json.loads(json.dumps(eq.SpinModelSpec(**base, **given, **{name: value}).to_dict()))
++                e_none, e_never, e_value = (
++                    float(eq.run_experiment(m, solver="ed", compute_gap=False)["observables"]["energy"])
++                    for m in (eq.SpinModelSpec.from_dict({**saved, name: None}), eq.SpinModelSpec(**base, **given), eq.SpinModelSpec.from_dict(saved))
++                )
++                self.assertLess(abs(e_none - e_never), 1.0e-9)
++                self.assertGreater(abs(e_value - e_never), 1.0e-3)  # control: the entry matters
++
++    def test_one_of_jx_jy_with_explicit_zero_j(self) -> None:
++        # definition (V24-2): J_dimer=0.0 is an explicit zero also when only one of Jx and Jy is given
++        m = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, J_dimer=0.0, Jx=0.0)
++        self.assertEqual(m.resolved_frustrated_2d_couplings()[0], 0.0)
++
++    def test_sector_request_on_spin_half_models(self) -> None:
++        # definition (V26-2): solvers of the spin-1/2 lattices return the lowest state of all S^z sectors; a request for one sector
++        # must not be dropped without a message
++        base = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0)
++        for extra in ({"sz_target": 1}, {"two_sz": 2}):
++            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "sz_target"):
++                eq.SpinModelSpec(**base, **extra)
++        with self.assertWarnsRegex(UserWarning, "sz_target"):
++            eq.SpinModelSpec(**base, sz_target=0, hz=3.0)
++        with warnings.catch_warnings():
++            warnings.simplefilter("error")  # control: the saved default is not a request
++            eq.SpinModelSpec.from_dict(json.loads(json.dumps(eq.SpinModelSpec(**base, hz=3.0).to_dict())))
++
++    def test_model_family_is_not_optional(self) -> None:
++        with self.assertRaisesRegex(ValueError, "family"):
++            eq.SpinModelSpec(family=None, l1=2, l2=2)
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
