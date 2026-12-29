@@ -125,7 +125,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*30 スイート・216 件の検算（合格 30/30 スイート、弱い検算 18 件）。88 モジュールのうち強い検算の対象 88、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 160 秒（cpp バックエンド、`v0.11.0-100-gc7eafba`、2026-12-29）。*
+*30 スイート・218 件の検算（合格 30/30 スイート、弱い検算 18 件）。88 モジュールのうち強い検算の対象 88、弱い検算のみ 0、参照としてのみ使用 0、どのスイートにも含まれないもの 0。実行時間の合計 164 秒（cpp バックエンド、`v0.11.0-103-gb826550`、2026-12-29）。*
 
 | スイート（`--suite`） | 比較するモジュール | 参照の種類（件数） | 最悪の 実測／許容 | 判定 |
 | :--- | :--- | :--- | :---: | :---: |
@@ -145,7 +145,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `symmetry` | `symmetry` ↔ `ftlm`, `thermo_dynamics`（ED） | 独立実装 3（厳密 3） | 0.024 (`coupled_c3v_spin_space_irreps_vs_unreduced`) | ✅ declared |
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ 解析解; `fluctuation_pairing` ↔ 自己整合; `fluctuation_pairing` ↔ 文献値; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model`（ED） | 解析解 1 · 独立実装 2（厳密 1） · 文献値 1 · 自己整合 2（弱 2） | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm`（ED）; `tpq` ↔ `thermo_dynamics`（ED）; `mps_dynamics`, `camps` ↔ `mps_dynamics`（ED）; `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 4） | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
-| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 3 · 独立実装 4（厳密 4、弱 3） | 0.65 (`nevanlinna_l1_over_wrong_model_l1`) | ✅ mixed |
+| `continuation` | `analytic_continuation` ↔ `dmft`（ED）; `analytic_continuation` ↔ 解析解; `fluctuation_flex` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `fluctuation_flex`, `analytic_continuation` ↔ 解析解 | 解析解 3 · 独立実装 4（厳密 4、弱 3） | 0.78 (`nevanlinna_l1_over_wrong_model_l1`) | ✅ mixed |
 | `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman`（ED）; `rixs_raman` ↔ 解析解; `rixs_raman` ↔ `rixs_raman` | 解析解 2 · 独立実装 2（厳密 1） | 0.31 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
 | `sdw` | `broken_symmetry_rpa` ↔ 解析解; `broken_symmetry_rpa` ↔ 自己整合; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | 解析解 1 · 独立実装 1 · 自己整合 2（弱 2） | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm`（ED）; `sse_qmc` ↔ スイート内 ED; `sse_qmc` ↔ 文献値; `sse_qmc`, `analytic_continuation` ↔ 自己整合; `sse_qmc` ↔ 解析解 | 解析解 1 · 独立実装 5（厳密 5） · 文献値 1 · 自己整合 1（弱 1） | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |
@@ -158,7 +158,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `dfpt` | `dfpt` ↔ 解析解; `property_tensors` ↔ 解析解; `elasticity` ↔ 解析解; `phase_stability` ↔ 解析解; `cluster_expansion` ↔ 解析解; `cluster_expansion` ↔ `inline_exact_enumeration`（全状態和）; `melt_growth` ↔ 解析解; `vapor_growth` ↔ 解析解; `vapor_growth` ↔ 文献値; `solid_state_synthesis` ↔ 解析解; `post_growth_annealing` ↔ 文献値; `post_growth_annealing` ↔ 解析解; `container_compatibility` ↔ 解析解; `powder_xrd` ↔ 解析解; `pourbaix_leaching` ↔ 解析解; `ttt_kinetics` ↔ 解析解; `distribution_average` ↔ 解析解; `cef_superposition` ↔ 解析解; `fitting` ↔ `resonance`; `fitting` ↔ 文献値; `multiplet_lattice` ↔ スイート内 ED | 解析解 21 · 独立実装 3（厳密 2） · 文献値 3 | 0.29 (`pourbaix_leaching_nernst_pka_and_selective_wash`) | ✅ declared |
 | `boson` | `boson` ↔ 解析解; `boson` ↔ `impurity`（ED）; `jkgamma` ↔ 解析解; `jkgamma` ↔ `ftlm`（ED）; `statevector` ↔ スイート内 ED; `statevector` ↔ 解析解; `lattice_graph_components` ↔ `lattice_graph`（ED）; `resonance` ↔ 解析解; `frames` ↔ 解析解; `frame_benchmark` ↔ `lab`（ED）; `versor` ↔ 解析解 | 解析解 6 · 独立実装 5（厳密 5） | 0.37 (`resonance_la139_pure_nqr_and_al27_abragam`) | ✅ declared |
 | `cpp` | `fluctuation_dynamic`, `fluctuation_filon` ↔ `fluctuation_dynamic`（自由フェルミオン厳密解）; `tj_model` ↔ `tj_model`（ED）; `sse_qmc` ↔ `ftlm`（ED）; `mps_dynamics`, `cce` ↔ `mps_dynamics` | 独立実装 4（厳密 3） | 0.13 (`sse_qmc_thread_0ulp_and_python_vs_ed`) | ✅ declared |
-| `vdw` | `spin_crossover` ↔ 解析解; `spin_crossover` ↔ `inline_exact_enumeration`（全状態和）; `vdw_magnetism` ↔ 解析解; `spin_orbit_pairing` ↔ `fluctuation_pairing`; `spin_orbit_pairing` ↔ 解析解 | 解析解 8 · 独立実装 2（厳密 1） | 0.5 (`spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric`) | ✅ declared |
+| `vdw` | `spin_crossover` ↔ 解析解; `spin_crossover` ↔ `spin_crossover`（全状態和）; `spin_crossover` ↔ `inline_exact_enumeration`（全状態和）; `vdw_magnetism` ↔ 解析解; `spin_orbit_pairing` ↔ `fluctuation_pairing`; `spin_orbit_pairing` ↔ 解析解 | 解析解 9 · 独立実装 3（厳密 2） | 0.5 (`vdw_multilayer_lswt_and_bilayer_spin_flip_field`) | ✅ declared |
 <!-- verification-matrix:end -->
 
 表と図は `python tools/update_verification_map.py` が [`docs/verification_map.json`](./docs/verification_map.json) から生成します。「最悪の 実測／許容」は、スイート内の検算のうち比が最大のものです。比が 1 未満なら合格です。モジュール名の後の（ED）などは、参照が厳密計算であることを表します。厳密計算とは、厳密対角化（ED）、全状態和、自由フェルミオン厳密解のいずれかです。このような検算は、指定した模型・サイズ・パラメータ・観測量について、参照側の近似誤差を含まずに検証対象の手法の差を評価します（マップではオレンジの線）。判定欄の `declared` はすべての検算の参照が強いこと、`mixed` は一部の検算が弱いこと、`WEAK` はすべてが弱いことを表します。各検算は申告された模型・境界条件・計算メッシュでの比較です（たとえば `vdw` における SOC ゼロでの `fluctuation_pairing` との他実装照合は Pauli 感受率と Stoner 指標を対象としており、特定の物質で臨界磁場や転移温度を定量利用する場合は、磁場方向・相互作用の規格化・温度および運動量メッシュの刻み幅収束を個別に確認してください）。各スイートが扱う物理課題と手法は [`docs/cross_verification_matrix.ja.md`](./docs/cross_verification_matrix.ja.md) にまとめています。
