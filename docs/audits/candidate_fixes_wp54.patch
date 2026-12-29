@@ -538,11 +538,596 @@ index 13237e3..bddb72d 100644
      else:
          m1_vs_bulk_res = float(np.max(np.abs(grid_m1_k - exact_m1_k)))
  
+diff --git a/src/equipoise/fermion.py b/src/equipoise/fermion.py
+index a2839f9..85bb3e6 100644
+--- a/src/equipoise/fermion.py
++++ b/src/equipoise/fermion.py
+@@ -2351,7 +2351,35 @@ class FermionicLatticeModel:
+             ),
+         }
+ 
+-    def _build_sector_seed_mps_tensors(self, chi_max: int, rng: np.random.Generator) -> List[np.ndarray]:
++    def _hopping_components(self) -> List[List[int]]:
++        """Sites connected by hopping (more than one piece when a vacancy cuts a chain)."""
++        vac = set(self.vacancy_sites)
++        bonds = list(self.nn_bonds()) + (list(self.nnn_bonds()) if abs(self.t_prime) > 1e-15 else [])
++        left = [x for x in range(self.n_sites) if x not in vac]
++        comps: List[List[int]] = []
++        while left:
++            comp = {left[0]}
++            while True:
++                more = {b for a, b in [*bonds, *[(j, i) for i, j in bonds]] if a in comp and b not in vac} - comp
++                if not more:
++                    break
++                comp |= more
++            comps.append(sorted(comp))
++            left = [x for x in left if x not in comp]
++        return comps
++
++    def _particle_partitions(self, comps: List[List[int]]) -> List[Tuple[Tuple[int, ...], ...]]:
++        """All ways to share the particles (per spin species) among the pieces. Hopping cannot change them."""
++        import itertools
++
++        def split(total: int) -> List[Tuple[int, ...]]:
++            return [p for p in itertools.product(*[range(min(len(c), total) + 1) for c in comps]) if sum(p) == total]
++
++        return list(itertools.product(*[split(n) for n in ((self.n_up, self.n_down) if self.spinful else (self.n_elec,))]))
++
++    def _build_sector_seed_mps_tensors(
++        self, chi_max: int, rng: np.random.Generator, partition: Tuple[Tuple[int, ...], ...] | None = None
++    ) -> List[np.ndarray]:
+         """
+         Builds a diversified initial MPS directly inside the target canonical `(N_up, N_down)` or `N_elec`
+         Fock sector by summing `K = min(max(3, chi_max), 8)` distinct physical Slater configurations
+@@ -2564,6 +2592,17 @@ class FermionicLatticeModel:
+                     bk[int(x)] = 1
+                 bitstrings.append(bk)
+ 
++        if partition is not None:  # seeds with a fixed number of particles on every disconnected piece
++            comps = self._hopping_components()
++            bitstrings = []
++            for _ in range(k_states):
++                bk = np.zeros(P, dtype=np.uint8)
++                for sp_i, counts in enumerate(partition):
++                    for comp, cnt in zip(comps, counts):
++                        for x in rng.choice(comp, size=cnt, replace=False):
++                            bk[2 * int(x) + sp_i if self.spinful else int(x)] = 1
++                bitstrings.append(bk)
++
+         # Build direct-sum rank-K MPS with random complex amplitudes
+         n_states = len(bitstrings)
+         amps = rng.normal(size=n_states) + 0.3j * rng.normal(size=n_states)
+@@ -2691,12 +2730,28 @@ def run_fermionic_camps(
+     tot_trials = max(1, int(n_trials))
+     adapter.n_trials = tot_trials
+ 
+-    for tr in range(tot_trials):
+-        adapter.trial_idx = tr
++    # Pieces without hopping between them (a chain cut by a vacancy): the sweeps cannot move particles from one piece to
++    # another, so every way to share the particles is tried in a short run and the best ones are solved in full.
++    partitions: List[Any] = [None]
++    comps = model._hopping_components()
++    if len(comps) >= 2:
++        scan: List[Tuple[float, Any]] = []
++        for p_i, part in enumerate(model._particle_partitions(comps)):
++            rng = np.random.default_rng(int(seed) + 7919 * (p_i + 1))
++            chi_s = min(int(chi_max), 16)
++            slv = CliffordAugmentedMPS(
++                adapter, chi_max=chi_s, mode="mps", use_flux_init=False, seed=int(seed) + p_i,
++                init_tensors=model._build_sector_seed_mps_tensors(chi_s, rng, part), cosets=CL2_PARITY_EVEN_FERMION_COSETS,
++            )
++            scan.append((float(slv.run(n_sweeps=min(int(n_sweeps), 4), polish_sweeps=0)["energy"]), part))
++        partitions = [p for _, p in sorted(scan, key=lambda x: x[0])[:3]]
++
++    for tr in range(tot_trials * len(partitions)):
++        adapter.trial_idx = tr // len(partitions)
+         tr_seed = int(seed) + 1009 * tr
+         rng = np.random.default_rng(tr_seed)
+         # Every trial starts in a freshly diversified Z_2^F parity-graded canonical multi-Slater seed MPS
+-        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng)
++        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng, partitions[tr % len(partitions)])
+         slv = CliffordAugmentedMPS(
+             adapter,
+             chi_max=chi_max,
+diff --git a/src/equipoise/frame_benchmark.py b/src/equipoise/frame_benchmark.py
+index 99f526b..a83293a 100644
+--- a/src/equipoise/frame_benchmark.py
++++ b/src/equipoise/frame_benchmark.py
+@@ -286,12 +286,16 @@ def _classify_candidate_verdict(
+     both_near_exact = has_ed and (err_cand <= 2e-5) and (err_base <= 2e-5)
+     beats_equal_chi = (err_cand < err_base - 1e-6) or (de_vs_base < -1e-6) or (both_near_exact and ent_reduced)
+     if beats_equal_chi:
++        same_time = eq_time_mps is not None and float(eq_time_mps["wall_time_s"]) >= 0.9 * float(rec["wall_time_s"])
++        if err_eq is None or (not same_time and err_eq >= err_cand):
++            return (
++                "equal_chi_win",
++                f"Beats equal-chi MPS ({err_base:.2e} -> {err_cand:.2e}, S_EE^max {s_base:.4f} -> {s_cand:.4f}); an MPS "
++                "run of the same wall time was not made, so nothing is said about equal wall time.",
++            )
+         if err_eq is not None and eq_time_mps is not None:
+             # Did equal-wall-time MPS at larger chi meaningfully outperform this frame?
+-            # Check both absolute (> 1e-5) and relative (< 0.35 * err_cand above noise floor 1e-7) superiority.
+-            eq_much_better = (err_cand > 1e-7) and (
+-                (err_eq < err_cand - 1e-5) or (err_eq < 0.35 * err_cand and (err_cand - err_eq) > 2e-7)
+-            )
++            eq_much_better = err_eq < err_cand - 1e-9
+             if eq_much_better:
+                 return (
+                     "equal_chi_win_time_tradeoff",
+@@ -644,7 +648,7 @@ def benchmark_frames(
+         rec["verdict"] = v_code
+         rec["verdict_reason"] = v_reason
+ 
+-        if v_code in ("strict_win", "equal_chi_win_time_tradeoff"):
++        if v_code in ("strict_win", "equal_chi_win", "equal_chi_win_time_tradeoff"):
+             cand_metric = (
+                 float(rec["ed_abs_energy_error_per_unit"])
+                 if (has_ed and rec.get("ed_abs_energy_error_per_unit") is not None)
+diff --git a/src/equipoise/frames.py b/src/equipoise/frames.py
+index 7dc323e..823917d 100644
+--- a/src/equipoise/frames.py
++++ b/src/equipoise/frames.py
+@@ -1137,11 +1137,19 @@ class GaussianOrbitalFrame(UnitaryFrame):
+             return u_many
+ 
+         # General SO(2P) via real skew-symmetric generator log(O) using eigendecomposition of O
++        # Eigenvalue -1 (even-dimensional eigenspace since det O = 1): rotate its real basis pairwise by pi. `np.angle` gives +pi for
++        # both partners there, and the real part of the logarithm would drop them.
++        _, sv_m, vh_m = np.linalg.svd(self.majorana_ortho + np.eye(2 * p))
++        q_neg = vh_m[sv_m < 1.0e-9].T
++        o_reg = self.majorana_ortho @ (np.eye(2 * p) - 2.0 * q_neg @ q_neg.T)
++        k_pi = np.zeros((2 * p, 2 * p), dtype=np.float64)
++        for c in range(0, q_neg.shape[1] - 1, 2):
++            k_pi += math.pi * (np.outer(q_neg[:, c + 1], q_neg[:, c]) - np.outer(q_neg[:, c], q_neg[:, c + 1]))
+         with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+-            ew, vecs = np.linalg.eig(self.majorana_ortho.astype(np.complex128))
++            ew, vecs = np.linalg.eig(o_reg.astype(np.complex128))
+             angles = np.angle(ew)
+             k_gen = np.real(vecs @ np.diag(1j * angles) @ np.linalg.inv(vecs))
+-        k_gen = 0.5 * (k_gen - k_gen.T)
++        k_gen = 0.5 * (k_gen - k_gen.T) + k_pi
+         # U_G^dag gamma_a U_G = (e^K gamma)_a with U_G = exp(+(1/4) sum_{a,b} K_{ab} gamma_a gamma_b)
+         # Check: [(1/4) sum K_{cd} gamma_c gamma_d, gamma_a] = -sum_c K_{ac} gamma_c => e^{-ad} gamma_a = (e^K gamma)_a!
+         gen_mat = np.zeros((dim, dim), dtype=np.complex128)
+@@ -1420,8 +1428,9 @@ def _solve_fermionic_rhf(
+         for sa, sb, _, _, _ in mm.interlayer_vertical_rungs():
+             h_kin[sa, sb] -= mm.t_perp
+             h_kin[sb, sa] -= mm.t_perp
+-        h1_u = h_kin - 0.5 * mm.hz * np.eye(L)
+-        h1_d = h_kin + 0.5 * mm.hz * np.eye(L)
++        hz_layer = np.array([mm.hz + mm.layer_fields[mm.site_coords(s)[2]] for s in range(L)], dtype=np.float64)
++        h1_u = h_kin - 0.5 * np.diag(hz_layer)
++        h1_d = h_kin + 0.5 * np.diag(hz_layer)
+         u_vec = np.full(L, mm.U if use_interactions else 0.0, dtype=np.float64)
+         v_mat = np.zeros((L, L), dtype=np.float64)
+         j_mat = np.zeros((L, L), dtype=np.float64)
+@@ -1863,6 +1872,10 @@ def run_framed_experiment(
+     """
+     t0 = time.perf_counter()
+     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
++    if sp.family == "custom_fermion_lattice":
++        raise ValueError("run_framed_experiment does not fix the particle numbers of custom_fermion_lattice; use run_experiment.")
++    if sp.vacancy_sites and (isinstance(frame, GaussianOrbitalFrame) or (isinstance(frame, str) and "gaussian" in frame.lower())):
++        raise ValueError("Gaussian orbital frames do not support vacancy_sites: the orbitals would mix in the empty sites.")
+     if sp.is_spin1 or sp.is_bosonic:
+         raise ValueError(
+             f"Qubit/fermion UnitaryFrame solver targets d = 2 models (got {sp.family!r} with d = {sp.local_hilbert_dim})."
+@@ -2226,7 +2239,7 @@ def run_framed_experiment(
+             )
+             for ax in ("x", "y", "z")
+         ]
+-        obs["mag_111"] = float(sum(mag_xyz)) / math.sqrt(3.0)
++        obs["mag_111"] = 0.5 * float(sum(mag_xyz)) / math.sqrt(3.0)  # <S> = <sigma> / 2, as in run_experiment
+ 
+     sector_preserved: bool | None = None
+     if is_fermion_sector or fam == "kondo_lattice_1d":
+diff --git a/src/equipoise/kitaev.py b/src/equipoise/kitaev.py
+index e8a76c3..69559d5 100644
+--- a/src/equipoise/kitaev.py
++++ b/src/equipoise/kitaev.py
+@@ -77,7 +77,9 @@ def spinor_fock_lift_so4(o_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.
+     for idx in range(4):
+         if used[idx]:
+             continue
+-        grp = np.flatnonzero((~used) & (np.abs(c_vals - c_vals[idx]) < 1e-6))
++        # Compare angles, not cosines: near pi the cosines of clearly different angles agree to 1e-6
++        ang = np.arccos(np.clip(c_vals, -1.0, 1.0))
++        grp = np.flatnonzero((~used) & (np.abs(ang - ang[idx]) < 1e-6))
+         used[grp] = True
+         q_g = q_vecs[:, grp]
+         c_mean = float(np.clip(np.mean(c_vals[grp]), -1.0, 1.0))
+@@ -652,40 +654,59 @@ class KitaevHoneycombModel:
+         """
+         if nk < 7:
+             raise ValueError("nk must be >= 7")
+-        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+-        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
+-        j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
+-
+-        for i, k1 in enumerate(ks):
+-            e1 = np.exp(1j * k1)
+-            for j, k2 in enumerate(ks):
+-                e2 = np.exp(1j * k2)
+-                if floquet_tau is None:
+-                    f = self.jz + self.jx * e1 + self.jy * e2
+-                    d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
+-                    h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
+-                else:
+-                    u_k = np.eye(2, dtype=np.complex128)
+-                    for ch in floquet_order:
+-                        ph = 1.0 if ch == "z" else (e1 if ch == "x" else e2)
+-                        c, s = math.cos(2.0 * floquet_tau * j_lookup[ch]), math.sin(2.0 * floquet_tau * j_lookup[ch])
+-                        step = np.array([[c, -s * ph], [s * np.conj(ph), c]], dtype=np.complex128)
+-                        u_k = step @ u_k
+-                    h = 0.5j * (u_k.conj().T - u_k)
+-                _, vs = np.linalg.eigh(h)
+-                vecs[i, j] = vs[:, 0]
+-
+-        flux = 0.0
+-        for i in range(nk):
+-            ip = (i + 1) % nk
+-            for j in range(nk):
+-                jp = (j + 1) % nk
+-                u1 = np.vdot(vecs[i, j], vecs[ip, j])
+-                u2 = np.vdot(vecs[ip, j], vecs[ip, jp])
+-                u3 = np.vdot(vecs[ip, jp], vecs[i, jp])
+-                u4 = np.vdot(vecs[i, jp], vecs[i, j])
+-                flux += float(np.angle(u1 * u2 * u3 * u4))
+-        return int(np.rint(flux / (2.0 * math.pi)))
++        if floquet_tau is None and self.kappa == 0.0:
++            return 0  # time-reversal symmetric (gapless or toric-code phase); the flux of a Dirac point is rounding noise
++        n_k = int(nk)
++        nu_prev: int | None = None
++        while True:
++            flux, _ = self._bloch_berry_flux(n_k, floquet_tau=floquet_tau, floquet_order=floquet_order)
++            nu = int(np.rint(float(np.sum(flux))))
++            if nu_prev == nu and float(np.max(np.abs(flux))) < 0.25:
++                return nu
++            if n_k > 1000:
++                warnings.warn("Chern number not converged on the finest mesh: the Majorana gap is too small.", stacklevel=2)
++                return nu
++            nu_prev, n_k = nu, 2 * n_k
++
++    def _bloch_berry_flux(
++        self, nk: int, *, floquet_tau: float | None = None, floquet_order: str = "xyz"
++    ) -> Tuple[np.ndarray, np.ndarray]:
++        """
++        Berry flux / 2 pi of the lower band through every plaquette of an `nk x nk` mesh and its mean band energy. The Bloch
++        matrix is the lattice transform of `i K(u)` (`majorana_matrix`), so `nu` has the sign of `kappa` (Kitaev 2006), and
++        for a drive the one of the effective Hamiltonian `i log(U) / (2 tau)`.
++        """
++        k = 2.0 * math.pi * np.arange(nk) / nk
++        k1, k2 = np.meshgrid(k, k, indexing="ij")
++        e1, e2 = np.exp(1j * k1), np.exp(1j * k2)
++        h = np.zeros((nk, nk, 2, 2), dtype=np.complex128)
++        if floquet_tau is None:
++            f = self.jz + self.jx * e1 + self.jy * e2
++            d = -2.0 * self.kappa * (np.sin(k1 - k2) + np.sin(k2) - np.sin(k1))
++            h[..., 0, 0], h[..., 0, 1], h[..., 1, 0], h[..., 1, 1] = d, 1j * f, -1j * np.conj(f), -d
++        else:
++            j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
++            u_k = np.broadcast_to(np.eye(2, dtype=np.complex128), h.shape)
++            for ch in floquet_order:
++                ph = {"z": np.ones_like(e1), "x": e1, "y": e2}[ch]
++                c, s = math.cos(2.0 * floquet_tau * j_lookup[ch]), math.sin(2.0 * floquet_tau * j_lookup[ch])
++                step = np.zeros_like(h)
++                step[..., 0, 0], step[..., 0, 1], step[..., 1, 0], step[..., 1, 1] = c, -s * ph, s * np.conj(ph), c
++                u_k = step @ u_k
++            h = 0.5j * (u_k - np.conj(np.swapaxes(u_k, -1, -2)))
++        ev, vs = np.linalg.eigh(h)
++        v = vs[..., 0]
++        v_i, v_j = np.roll(v, -1, axis=0), np.roll(v, -1, axis=1)
++        v_ij = np.roll(v_i, -1, axis=1)
++        # Curvature for the true atom positions: B sits at -(a1 + a2) / 3 from the A site of its cell. Without this phase the
++        # thermal average depends on the choice of the cell (kappa_xy would change when the crystal is rotated by 120 degrees).
++        step = np.array([1.0, np.exp(2j * math.pi / (3.0 * nk))])
++        v_i, v_j, v_ij = v_i * step, v_j * step, v_ij * step * step
++        dot = lambda a, b: np.sum(np.conj(a) * b, axis=-1)
++        flux = np.angle(dot(v, v_i) * dot(v_i, v_ij) * dot(v_ij, v_j) * dot(v_j, v)) / (2.0 * math.pi)
++        e = ev[..., 1]
++        e_i = np.roll(e, -1, axis=0)
++        return flux, 0.25 * (e + e_i + np.roll(e, -1, axis=1) + np.roll(e_i, -1, axis=1))
+ 
+     def floquet_majorana_propagator(
+         self,
+@@ -961,12 +982,28 @@ class KitaevHoneycombModel:
+                 e_maj = min(e_maj, -float(np.sum(eps[self.P // 2 :])))
+         return e_spin, e_maj, max_comm
+ 
++    def lowest_physical_twist(self) -> Tuple[int, int]:
++        """
++        Boundary twist of the vortex-free state that `|Psi_0>` stands for: the lowest Majorana vacuum whose fermion parity
++        the gauge projection allows. A vacuum of the wrong parity, or with zero modes, is not a state of the spins.
++        """
++        best: Tuple[float, Tuple[int, int]] | None = None
++        for tw in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
++            u = self.uniform_flux_bonds(twist=tw)
++            eps = self.majorana_spectrum(u)[self.P // 2 :]
++            if float(np.min(eps)) > 1.0e-9 * float(np.max(eps)) and self._sector_parity_sign(u) > 0.0:
++                if best is None or -float(np.sum(eps)) < best[0] - 1.0e-12:
++                    best = (-float(np.sum(eps)), tw)
++        if best is None:
++            raise ValueError("No vortex-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
++        return best[1]
++
+     def dynamical_spin_correlations(
+         self,
+         times: Sequence[float] | np.ndarray,
+         *,
+         bond_type: str = "z",
+-        twist: Tuple[int, int] = (1, 1),
++        twist: Tuple[int, int] | None = None,
+     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+         """
+         Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) exact
+@@ -984,6 +1021,8 @@ class KitaevHoneycombModel:
+         if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
+             raise ValueError("times must be a non-empty 1D array of finite non-negative times")
+         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
++        if twist is None:
++            twist = self.lowest_physical_twist()
+         u0 = self.uniform_flux_bonds(twist=twist)
+         u1 = u0.copy()
+         u1[b_idx0] *= -1.0
+@@ -1314,34 +1353,25 @@ class KitaevHoneycombModel:
+         if t_arr.ndim != 1 or np.any(t_arr <= 0.0):
+             raise ValueError("temperatures must be a 1D array of strictly positive values")
+ 
+-        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+-        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
+-        eps_grid = np.zeros((nk, nk), dtype=np.float64)
+-        for i, k1 in enumerate(ks):
+-            e1 = np.exp(1j * k1)
+-            for j, k2 in enumerate(ks):
+-                e2 = np.exp(1j * k2)
+-                f = self.jz + self.jx * e1 + self.jy * e2
+-                d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
+-                h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
+-                ev, vs = np.linalg.eigh(h)
+-                vecs[i, j] = vs[:, 0]
+-                eps_grid[i, j] = float(ev[1])
+-
+-        vecs_ip = np.roll(vecs, -1, axis=0)
+-        vecs_jp = np.roll(vecs, -1, axis=1)
+-        vecs_ipjp = np.roll(vecs_ip, -1, axis=1)
+-        u1 = np.sum(np.conj(vecs) * vecs_ip, axis=-1)
+-        u2 = np.sum(np.conj(vecs_ip) * vecs_ipjp, axis=-1)
+-        u3 = np.sum(np.conj(vecs_ipjp) * vecs_jp, axis=-1)
+-        u4 = np.sum(np.conj(vecs_jp) * vecs, axis=-1)
+-        berry_plaq = np.angle(u1 * u2 * u3 * u4) / (2.0 * math.pi)
+-        eps_plaq = 0.25 * (
+-            eps_grid
+-            + np.roll(eps_grid, -1, axis=0)
+-            + np.roll(eps_grid, -1, axis=1)
+-            + np.roll(np.roll(eps_grid, -1, axis=0), -1, axis=1)
+-        )
++        if self.kappa == 0.0:
++            return np.zeros(t_arr.size, dtype=np.float64)  # time reversal
++        n_k = int(nk)
++        out = self._thermal_hall_on_mesh(t_arr, n_k)
++        while True:
++            n_k *= 2
++            finer = self._thermal_hall_on_mesh(t_arr, n_k)
++            change = float(np.max(np.abs(finer - out)))
++            out = finer
++            if change < 1.0e-3:
++                return out
++            if n_k > 1000:
++                warnings.warn(
++                    f"kappa_xy / T still changes by {change:.1e} on the finest mesh: the Majorana gap is too small.", stacklevel=2
++                )
++                return out
++
++    def _thermal_hall_on_mesh(self, t_arr: np.ndarray, nk: int) -> np.ndarray:
++        berry_plaq, eps_plaq = self._bloch_berry_flux(nk)
+ 
+         gl_nodes, gl_weights = np.polynomial.legendre.leggauss(40)
+         u_q = 0.5 * (gl_nodes + 1.0)
+@@ -1371,7 +1401,7 @@ class KitaevHoneycombModel:
+         n_times: int = 400,
+         eta: float = 0.08,
+         bond_type: str = "z",
+-        twist: Tuple[int, int] = (1, 1),
++        twist: Tuple[int, int] | None = None,
+     ) -> Dict[str, np.ndarray | float]:
+         """
+         Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) frequency-domain
+@@ -1387,6 +1417,8 @@ class KitaevHoneycombModel:
+         if t_max <= 0.0 or n_times < 8 or eta <= 0.0:
+             raise ValueError("Require t_max > 0, n_times >= 8, and eta > 0")
+ 
++        if twist is None:
++            twist = self.lowest_physical_twist()
+         times = np.linspace(0.0, float(t_max), int(n_times))
+         s_aa, s_ab, losch = self.dynamical_spin_correlations(times, bond_type=bond_type, twist=twist)
+ 
+@@ -1733,6 +1765,42 @@ class KitaevHoneycombModel:
+         n_sweeps: int = 200,
+         swap_interval: int = 2,
+         rng: np.random.Generator | None = None,
++    ) -> Dict[str, np.ndarray]:
++        """
++        Majorana quantum Monte Carlo at the requested temperatures (see `_majorana_qmc_on_grid`). The entropy is the integral
++        of `C / T` from high temperature, so the replicas run on a denser ladder that reaches `10 J`; `swap_acceptance_rate`
++        and `min_swap_rate` refer to that ladder, whose temperatures are returned as `replica_temperatures`.
++        """
++        t_req = np.asarray(temperatures, dtype=np.float64)
++        if t_req.ndim != 1 or len(t_req) < 2 or np.any(t_req <= 0.0):
++            raise ValueError("temperatures must be a 1D array of >= 2 strictly positive values")
++        knots = np.unique(np.append(t_req, max(float(np.max(t_req)), 10.0 * max(abs(self.jx), abs(self.jy), abs(self.jz)))))
++        ladder = [knots[:1]]
++        for lo, hi in zip(knots[:-1], knots[1:]):
++            n_seg = max(1, int(math.ceil(math.log(hi / lo) / math.log(1.25))))
++            ladder.append(lo * (hi / lo) ** (np.arange(1, n_seg + 1) / n_seg))
++        t_all = np.concatenate(ladder)
++        full = self._majorana_qmc_on_grid(t_all, n_therm=n_therm, n_sweeps=n_sweeps, swap_interval=swap_interval, rng=rng)
++        # ln Z(beta) = P ln 2 - int_0^beta E d beta with cubic Hermite steps (dE/d beta = -C / beta^2): the energies carry far
++        # less noise than C, and the narrow flux peak of C at low temperature is not missed.
++        beta = 1.0 / t_all[::-1]
++        e_b, de_b = full["energy_per_spin"][::-1], -full["specific_heat_per_spin"][::-1] / beta**2
++        h = np.diff(beta)
++        steps = 0.5 * h * (e_b[:-1] + e_b[1:]) + h**2 * (de_b[:-1] - de_b[1:]) / 12.0
++        log_z = math.log(2.0) - np.cumsum(np.concatenate(([0.5 * beta[0] * e_b[0]], steps)))
++        full["entropy_per_spin"] = (log_z + beta * e_b)[::-1]
++        pick = np.array([int(np.argmin(np.abs(t_all - t))) for t in t_req], dtype=np.int64)
++        per_t = {k: v for k, v in full.items() if isinstance(v, np.ndarray) and len(v) == len(t_all)}
++        return {**full, **{k: v[pick] for k, v in per_t.items()}, "temperatures": t_req.copy(), "replica_temperatures": t_all}
++
++    def _majorana_qmc_on_grid(
++        self,
++        temperatures: Sequence[float] | np.ndarray,
++        *,
++        n_therm: int = 80,
++        n_sweeps: int = 200,
++        swap_interval: int = 2,
++        rng: np.random.Generator | None = None,
+     ) -> Dict[str, np.ndarray]:
+         """
+         Sign-problem-free Nasu-Udagawa-Motome (`Phys. Rev. Lett. 113, 197205 (2014)`) Finite-Temperature
+diff --git a/src/equipoise/kitaev3d.py b/src/equipoise/kitaev3d.py
+index 5f3ed77..d505a5b 100644
+--- a/src/equipoise/kitaev3d.py
++++ b/src/equipoise/kitaev3d.py
+@@ -14,6 +14,8 @@ from typing import Dict, List, Sequence, Tuple
+ 
+ import numpy as np
+ 
++from .kitaev import KitaevHoneycombModel
++
+ from .clifford import (
+     SymplecticCliffordSimulator,
+     _pauli_g_phase_rows,
+@@ -242,11 +244,11 @@ class KitaevHyperhoneycomb3D:
+     (`4` sites per unit cell, `P = 4 * L1 * L2 * L3` spins):
+       - Elementary conserved `Z_2` flux loops of length `10` (`shortest_loop_girth() == 10`)
+       - Time-reversal symmetric `kappa = 0`: gapless **1D Majorana nodal ring** in 3D k-space
+-        (for `|J_z| < J_x + J_y`) vs gapped 3D `Z_2` loop-gas phase (`|J_z| > J_x + J_y`)
++        (when each of `|J_x|, |J_y|, |J_z|` is below the sum of the other two) vs gapped 3D `Z_2` loop-gas phase
+       - Time-reversal broken (`kappa != 0` or zero-field chiral 3-step 2-spin Floquet `U_z U_y U_x`):
+         **3D Majorana Weyl spin liquid** with quantized 2D slice Chern jumps `C(k_1) : 0 <-> +-1`
+       - Exact real-time dynamical spin correlations `<sigma_a^alpha(t) sigma_b^alpha(0)>` via
+-        3D 4-plaquette vison-loop quench Bogoliubov determinants
++        3D vison-loop quench (a flipped `x` or `y` bond changes 6 decagons, a `z` bond 8) Bogoliubov determinants
+     """
+ 
+     # Canonical unit-cell displacements (sub_a in {0, 2} -> sub_b in {1, 3}, (dn1, dn2, dn3), bond_type)
+@@ -423,7 +425,7 @@ class KitaevHyperhoneycomb3D:
+                     step[sa, sb_sub] = -s * ph
+                     step[sb_sub, sa] = s * np.conj(ph)
+                 u_tot = step @ u_tot
+-            return 0.5j * (u_tot.conj().T - u_tot)
++            return 0.5j * (u_tot - u_tot.conj().T)  # i log(U): the sign for which kappa_eff > 0 acts as kappa > 0
+ 
+         h = np.zeros((4, 4), dtype=np.complex128)
+         for sa, sb_sub, (d1, d2, d3), ch in self._UNIT_BONDS:
+@@ -456,6 +458,8 @@ class KitaevHyperhoneycomb3D:
+             raise ValueError("axis must be 0, 1, or 2")
+         if k_slices is None:
+             k_slices = np.linspace(0.15, 2.0 * math.pi - 0.15, 12)
++        if floquet_tau is None and self.kappa == 0.0:
++            return [0] * len(k_slices)  # time-reversal symmetric; the flux of a nodal ring is rounding noise
+         ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
+         out: List[int] = []
+         for kv in k_slices:
+@@ -511,8 +515,61 @@ class KitaevHyperhoneycomb3D:
+                         out[n1, n2, n3, t_idx] = prod_val
+         return out
+ 
++    def uniform_flux_bonds(self, twist: Tuple[int, int, int] = (1, 1, 1)) -> np.ndarray:
++        """Flux-free gauge with boundary signs `twist` on the bonds that wrap around the three torus directions."""
++        u = np.ones(len(self.bonds), dtype=np.float64)
++        dims = (self.l1, self.l2, self.l3)
++        b_idx = 0
++        for n in np.ndindex(*dims):
++            for _, _, d, _ in self._UNIT_BONDS:
++                for ax in range(3):
++                    if n[ax] + d[ax] >= dims[ax]:
++                        u[b_idx] *= float(twist[ax])
++                b_idx += 1
++        return u
++
++    def _parity_base_sign(self) -> float:
++        """Sign `s_0` of the projector `prod_j b^x_j b^y_j b^z_j c_j = +1` in `(-1)^F = s_0 prod(u) sgn det M(u)`."""
++        order: List[int] = []
++        slot = {"x": 0, "y": 1, "z": 2}
++        for a, b, ch, _ in self.bonds:
++            order += [4 * a + slot[ch], 4 * b + slot[ch]]
++        order += [4 * j + 3 for j in range(0, self.P, 2)] + [4 * j + 3 for j in range(1, self.P, 2)]
++        sign, seen = 1, [False] * len(order)
++        for i in range(len(order)):
++            length, q = 0, i
++            while not seen[q]:
++                seen[q], q, length = True, order[q], length + 1
++            if length and length % 2 == 0:
++                sign = -sign
++        n = self.P // 2
++        phase = (-1j) ** ((4 * n) % 4) * (-1) ** ((n * (n - 1) // 2 + n) % 2)
++        return float(sign) * float(np.real(phase))
++
++    def lowest_physical_twist(self) -> Tuple[int, int, int]:
++        """Twist of the lowest flux-free Majorana vacuum without zero modes whose fermion parity the projector allows."""
++        best: Tuple[float, Tuple[int, int, int]] | None = None
++        base = self._parity_base_sign()
++        for tw in [(a, b, c) for a in (1, -1) for b in (1, -1) for c in (1, -1)]:
++            u = self.uniform_flux_bonds(tw)
++            k_mat = self.majorana_matrix(u)
++            eps = np.linalg.eigvalsh(1j * k_mat)[self.P // 2 :]
++            if float(np.min(eps)) <= 1.0e-9 * float(np.max(eps)):
++                continue
++            # With the sites interleaved A, B, A, B, ... Pf K = det M at kappa = 0
++            pf = KitaevHoneycombModel._pfaffian_sign(k_mat) if self.kappa != 0.0 else float(np.linalg.slogdet(k_mat[0::2, 1::2])[0])
++            if base * float(np.prod(u)) * pf > 0.0 and (best is None or -float(np.sum(eps)) < best[0] - 1.0e-12):
++                best = (-float(np.sum(eps)), tw)
++        if best is None:
++            raise ValueError("No flux-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
++        return best[1]
++
+     def dynamical_spin_correlations(
+-        self, times: Sequence[float] | np.ndarray, *, bond_type: str = "z"
++        self,
++        times: Sequence[float] | np.ndarray,
++        *,
++        bond_type: str = "z",
++        twist: Tuple[int, int, int] | None = None,
+     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+         """
+         Computes exact real-time 3D dynamical spin correlations `<sigma_a^alpha(t) sigma_b^alpha(0)>`
+@@ -524,7 +581,7 @@ class KitaevHyperhoneycomb3D:
+         if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
+             raise ValueError("times must be a non-empty 1D array of finite non-negative times")
+         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
+-        u0 = np.ones(len(self.bonds), dtype=np.float64)
++        u0 = self.uniform_flux_bonds(self.lowest_physical_twist() if twist is None else twist)
+         u1 = u0.copy()
+         u1[b_idx0] *= -1.0
+ 
 diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
-index 9107f5c..dc76ef8 100644
+index 9107f5c..58c647a 100644
 --- a/src/equipoise/lab.py
 +++ b/src/equipoise/lab.py
-@@ -5886,7 +5886,10 @@ def _run_experiment_impl(
+@@ -842,7 +842,12 @@ class SpinModelSpec:
+                     "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_honeycomb'; "
+                     "use family='custom_spin_lattice'."
+                 )
+-        elif self.family == "kitaev_heisenberg":
++        if abs(float(self.kappa)) > 1.0e-15 and self.family not in ("kitaev_honeycomb", "hyperhoneycomb_3d"):
++            raise ValueError(
++                f"The three-spin term kappa is implemented for 'kitaev_honeycomb' (and the free-Majorana 'hyperhoneycomb_3d'); "
++                f"{self.family!r} would ignore it."
++            )
++        if self.family == "kitaev_heisenberg":
+             if has_gamma:
+                 raise ValueError(
+                     "Off-diagonal coupling Gamma is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
+@@ -1736,6 +1741,7 @@ class SpinModelSpec:
+             hy=float(eff_b[1]),
+             sz_target=sz_t,
+             vacancy_sites=self.vacancy_sites,
++            g=float(self.resolved_g_tensor()[2, 2]),
+         )
+ 
+     def resolved_n_sites(self) -> int:
+@@ -5886,7 +5892,10 @@ def _run_experiment_impl(
                  cross_checks["luttinger_K_analytic"] = obs["luttinger_K_analytic"]
                  cross_checks["luttinger_K_abs_error"] = obs["luttinger_K_abs_error"]
              if abs(native.U) < 1e-12 and abs(native.V) < 1e-12 and native.n_max >= max(1, native.n_bosons):
@@ -881,6 +1466,27 @@ index b6de4b4..54fb0d8 100644
                  site_b = [bases[b_i] for b_i in next_b_idx]
                  prev_b_idx = next_b_idx
                  do_meas = step >= n_warm
+diff --git a/src/equipoise/notebook_kernel.py b/src/equipoise/notebook_kernel.py
+index 22b1e21..7899509 100644
+--- a/src/equipoise/notebook_kernel.py
++++ b/src/equipoise/notebook_kernel.py
+@@ -507,6 +507,7 @@ class EmbeddedLabKernel:
+             active_run = job.active_run
+             res_repr = job.result_repr
+             out_s = job.stdout
++            err_s = job.stderr
+ 
+         elapsed = (finished if finished is not None else time.time()) - started
+         payload: Dict[str, Any] = {
+@@ -518,6 +519,8 @@ class EmbeddedLabKernel:
+         if active_run is not None:
+             payload["run_path"] = f"runs/{active_run.run_id}"
+             payload["snapshot"] = active_run.take_snapshot().summary()
++        if err_s:
++            payload["stderr"] = err_s[-4000:]  # Python warnings end up here
+         if status == "done":
+             if res_repr is not None:
+                 payload["result_preview"] = res_repr
 diff --git a/src/equipoise/odmr_uncertainty.py b/src/equipoise/odmr_uncertainty.py
 index 1a1f02c..1058b2c 100644
 --- a/src/equipoise/odmr_uncertainty.py
@@ -965,6 +1571,200 @@ index e7d2ef1..531c9bf 100644
      else:
          freqs = np.asarray(freqs_MHz, dtype=np.float64)
      spectrum = np.zeros_like(freqs)
+diff --git a/src/equipoise/plateaus.py b/src/equipoise/plateaus.py
+index 8b8d6f0..f1709c6 100644
+--- a/src/equipoise/plateaus.py
++++ b/src/equipoise/plateaus.py
+@@ -1852,17 +1852,26 @@ def _lanczos_lowest_eigenpairs(
+     max_iter: int = 180,
+     tol: float = 1.0e-12,
+     seed: int = 42,
++    orthogonal_to: np.ndarray | None = None,
+ ) -> Tuple[np.ndarray, np.ndarray]:
+-    """Full-reorthogonalized Lanczos solver returning `(lowest_evals, ground_eigenvector)`."""
++    """
++    Full-reorthogonalized Lanczos solver returning `(lowest_evals, ground_eigenvector)`.
++
++    One start vector finds one state of a degenerate level, so for `k_eigs >= 2` a second run in the space orthogonal to the
++    ground state supplies the second level (the same energy when the ground state is degenerate).
++    """
+     rng = np.random.default_rng(seed)
+     if dtype == np.complex128:
+         v0 = rng.normal(size=dim) + 1j * rng.normal(size=dim)
+     else:
+         v0 = rng.normal(size=dim)
+     v0 = np.asarray(v0, dtype=dtype)
++    fixed: List[np.ndarray] = [] if orthogonal_to is None else [np.asarray(orthogonal_to, dtype=dtype)]
++    for fv in fixed + fixed:
++        v0 = v0 - np.vdot(fv, v0) * fv
+     v0 /= float(np.linalg.norm(v0))
+ 
+-    n_steps = min(int(max_iter), dim)
++    n_steps = min(int(max_iter), dim - len(fixed))
+     basis: List[np.ndarray] = [v0]
+     alphas: List[float] = []
+     betas: List[float] = []
+@@ -1880,7 +1889,7 @@ def _lanczos_lowest_eigenpairs(
+         v_nxt = w / b_val
+         # Two-pass classical Gram-Schmidt against Krylov basis
+         for _ in range(2):
+-            for bv in basis:
++            for bv in fixed + basis:
+                 v_nxt = v_nxt - np.vdot(bv, v_nxt) * bv
+         nrm = float(np.linalg.norm(v_nxt))
+         if nrm < 1.0e-13:
+@@ -1905,6 +1914,8 @@ def _lanczos_lowest_eigenpairs(
+             prev_e0 = float(ev_chk[0])
+ 
+     m_k = len(alphas)
++    if m_k == 0:
++        return np.zeros(0, dtype=np.float64), np.zeros(dim, dtype=dtype)
+     t_tri = np.diag(np.asarray(alphas, dtype=np.float64))
+     if betas:
+         b_arr = np.asarray(betas, dtype=np.float64)
+@@ -1916,7 +1927,14 @@ def _lanczos_lowest_eigenpairs(
+         if abs(float(coeff)) > 1.0e-16:
+             gs += coeff * basis[idx_b]
+     gs /= max(1.0e-15, float(np.linalg.norm(gs)))
+-    return np.asarray(ev[: min(m_k, max(k_eigs, 4))], dtype=np.float64), gs
++    lowest = np.asarray(ev[: min(m_k, max(k_eigs, 4))], dtype=np.float64)
++    if k_eigs >= 2 and orthogonal_to is None and dim >= 2:
++        second, _ = _lanczos_lowest_eigenpairs(
++            apply_h, dim, dtype=dtype, k_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 1009, orthogonal_to=gs
++        )
++        lowest = np.concatenate((lowest[:1], second[: max(k_eigs, 4) - 1]))
++        lowest[1:] = np.maximum(lowest[1:], lowest[0])
++    return lowest, gs
+ 
+ 
+ # ============================================================================
+@@ -2670,8 +2688,11 @@ def solve_magnetization_plateaus(
+             if ju_norm in ("j", "exchange", "dimensionless"):
+                 raise ValueError("j_coupling_unit must be a physical energy/temperature unit such as 'meV' or 'K'.")
+             # 1 model unit of J corresponds to `j_coupling_value` in `j_coupling_unit` (`meV` or `K`)
++            # An energy scale is positive: `J = -1` with `j_coupling_value = -1 K` and with `+1 K` name the same ferromagnet
+             j_ref_model = abs(float(base_mod.J)) if abs(float(base_mod.J)) > 1.0e-12 else 1.0
+-            j_phys_mev = float(energy_to_mev(float(j_coupling_value), j_coupling_unit))
++            j_phys_mev = abs(float(energy_to_mev(float(j_coupling_value), j_coupling_unit)))
++            if float(j_coupling_value) < 0.0 and float(base_mod.J) > 1.0e-12:
++                raise ValueError("j_coupling_value is negative but the model has J > 0; give the sign of the exchange in the model.")
+             e_scale_mev = j_phys_mev / j_ref_model
+         elif eu_norm not in ("j", "exchange", "dimensionless", "model"):
+             eu_lookup = "j" if eu_norm in ("joule", "joules") else energy_unit
+@@ -2901,6 +2922,7 @@ def scan_field_magnetization(
+     m_over_msat: List[float] = []
+     variances: List[float] = []
+     chosen_solver = ""
++    s_z_to_m = 1.0 if base_sp.is_spin1 else 2.0  # <S^z> per site over the spin length
+ 
+     for idx_f, h_val in enumerate(f_arr):
+         d_sp = base_sp.to_dict()
+@@ -2911,16 +2933,29 @@ def scan_field_magnetization(
+         d_sp["B_cryst"] = None
+         d_sp["B_spherical_cryst"] = None
+         d_sp["B_cubic"] = (float(h_val * u_ax[0]), float(h_val * u_ax[1]), float(h_val * u_ax[2]))
+-        sp_h = SpinModelSpec.from_dict(d_sp)
+-
+-        res = run_experiment(
+-            sp_h,
+-            solver=solver,
+-            chi_max=chi_max,
+-            n_sweeps=n_sweeps,
+-            compute_gap=False,
+-            seed=seed + 13 * idx_f,
+-        )
++        # Spin-1 chains solve one S^z sector at a time: compare all of them for a field along z, none otherwise
++        if base_sp.is_spin1:
++            n_s1 = int(base_sp.resolved_n_sites()) - len(base_sp.vacancy_sites or ())
++            d_sp["two_sz"] = None
++            along_z = float(np.hypot(u_ax[0], u_ax[1])) < 1.0e-12 or h_val == 0.0
++            sector_list: List[Any] = list(range(-n_s1, n_s1 + 1)) if along_z else [None]
++        else:
++            sector_list = ["as given"]
++        res = None
++        for sec in sector_list:
++            if sec != "as given":
++                d_sp["sz_target"] = sec
++            cand = run_experiment(
++                SpinModelSpec.from_dict(d_sp),
++                solver=solver,
++                chi_max=chi_max,
++                n_sweeps=n_sweeps,
++                compute_gap=False,
++                seed=seed + 13 * idx_f,
++            )
++            if res is None or float(cand["observables"]["energy"]) < float(res["observables"]["energy"]) - 1.0e-10:
++                res = cand
++        assert res is not None
+         chosen_solver = str(res["solver"])
+         obs = res["observables"]
+         energies.append(float(obs["energy"]))
+@@ -2931,12 +2966,12 @@ def scan_field_magnetization(
+             m_over_msat.append(float(obs["magnetization_m_over_msat"]))
+         elif all(k in obs for k in ("mx", "my", "mz")):
+             m_vec = np.array([float(obs["mx"]), float(obs["my"]), float(obs["mz"])], dtype=np.float64)
+-            m_over_msat.append(2.0 * float(np.dot(u_ax, m_vec)))
++            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
+         elif "mag_xyz" in obs and obs["mag_xyz"] is not None and len(obs["mag_xyz"]) == 3:
+             m_vec = np.asarray(obs["mag_xyz"], dtype=np.float64).reshape(3)
+-            m_over_msat.append(2.0 * float(np.dot(u_ax, m_vec)))
++            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
+         elif "local_sz" in obs and abs(u_ax[2]) > 0.999999:
+-            m_over_msat.append(2.0 * float(np.mean(obs["local_sz"])))
++            m_over_msat.append(s_z_to_m * float(np.mean(obs["local_sz"])))
+         else:
+             # Finite-difference fallback if solver didn't return vector magnetization
+             m_over_msat.append(float("nan"))
+@@ -2967,9 +3002,9 @@ def simulate_plateau_nmr_spectrum(
+     hyperfine_T_per_muB: float | Sequence[float] | np.ndarray = -10.0,
+     probe_geometry: str = "onsite",  # "onsite", "dimer_bridging", "bond_midpoint", or custom `ligand_couplings`
+     ligand_couplings: Sequence[Sequence[Tuple[int, float | np.ndarray]]] | None = None,
+-    g_tensor: float | Sequence[float] | np.ndarray = 2.0,
++    g_tensor: float | Sequence[float] | np.ndarray | None = None,
+     pinning_field: float | None = None,
+-    pinning_sublattice: int = 0,
++    pinning_sublattice: int | None = None,
+     interior_margin: float = 0.0,
+     nu_Q_MHz: float = 0.0,
+     eta: float = 0.0,
+@@ -3021,10 +3056,29 @@ def simulate_plateau_nmr_spectrum(
+     is_full_torus = (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic") or (
+         base_mod.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS
+     )
++    if g_tensor is None:
++        if not isinstance(spec_or_model, FrustratedSpin2DModel):  # the rule of solve_magnetization_plateaus
++            from .thermo_dynamics import _resolve_spin_g_tensor
++
++            g_tensor = _resolve_spin_g_tensor(sp, None, is_spin1=False)
++        elif np.allclose(base_mod.g_tensor, np.eye(3, dtype=np.float64), atol=1.0e-15):
++            g_tensor = 2.0
++        else:
++            g_tensor = np.asarray(base_mod.g_tensor, dtype=np.float64)
++    if pinning_sublattice is None:
++        pinning_sublattice = int(base_mod.pinning_sublattice)
++    if pinning_field is None and abs(float(base_mod.pinning_field)) > 1.0e-15:
++        pinning_field = float(base_mod.pinning_field)
++    if float(np.hypot(base_mod.eff_field[0], base_mod.eff_field[1])) > 1.0e-12:
++        raise ValueError("simulate_plateau_nmr_spectrum needs a field along z: a transverse field breaks the S^z sector of the plateau.")
+     if pinning_field is None:
+         j_scale = max(abs(base_mod.J), abs(base_mod.J_prime), 1.0e-3)
+         pin_used = (0.01 * j_scale) if (is_full_torus and oya["oya_min_supercell_factor_k_ssb"] > 1 or (is_full_torus and base_mod.family == "shastry_sutherland_2d" and float(oya["target_m_over_msat_float"]) > 0.0)) else 0.0
+         auto_pinned = abs(pin_used) > 0.0
++        if auto_pinned and base_mod.family != "shastry_sutherland_2d":
++            # The minority sublattice of the up-up-down plateau points down. The pin has to beat the splitting of the finite
++            # torus (0.08 J on 12 sites), or the ground state stays a mixture of the three patterns.
++            pin_used = -0.3 * j_scale
+     else:
+         pin_used = float(pinning_field)
+         auto_pinned = False
+@@ -3064,6 +3118,7 @@ def simulate_plateau_nmr_spectrum(
+             pinning_field=pin_used,
+             pinning_sublattice=pinning_sublattice,
+         )
++        mod_calc.local_hz = np.asarray(base_mod.local_hz, dtype=np.float64).copy()
+     sec_res = mod_calc.exact_u1_sector_ed(
+         n_down=nd_target,
+         include_zeeman=True,
 diff --git a/src/equipoise/pulsed_odmr.py b/src/equipoise/pulsed_odmr.py
 index 2250c58..faa6ea6 100644
 --- a/src/equipoise/pulsed_odmr.py
@@ -1027,6 +1827,369 @@ index 2250c58..faa6ea6 100644
              r_cur = abs(float(ctx.get("mw_rabi_MHz", 0.0)))
              auto_tf = _transition_rabi_factor_for_freq(f_cur, r_cur)
              om_eff = r_cur * auto_tf
+diff --git a/src/equipoise/sectors.py b/src/equipoise/sectors.py
+index 552d3eb..d6552e1 100644
+--- a/src/equipoise/sectors.py
++++ b/src/equipoise/sectors.py
+@@ -268,6 +268,12 @@ class SectorDecomposition:
+             raise ValueError(
+                 f"Full U(1)_Sz enumeration across all magnetization sectors requires P <= 20 (got P = {n_sites})."
+             )
++        n_vac = len(set(sp.vacancy_sites or ()))
++        if n_vac and n_sites > int(sp.resolved_n_sites()) - n_vac and not sp.is_custom_spin_lattice:
++            raise ValueError(
++                f"The sector decomposition of {sp.family!r} keeps a removed site as a free spin (R ln 2 of entropy per vacancy); "
++                "use run_ftlm_thermodynamics, or a custom_spin_lattice without the site."
++            )
+ 
+         # Condition A: Exact polynomial-time algebraic verification of ||[H, S_tot^z]||_HS == 0!
+         # In the Pauli representation, [P_m, sum_j Z_j] == 0 for every independent Pauli string iff wait:
+@@ -452,7 +458,7 @@ class SectorDecomposition:
+             hc = KitaevHoneycombModel(sp.l1, sp.l2)
+             a1 = np.array([1.0, 0.0], dtype=np.float64)
+             a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+-            tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
++            tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
+             pos = np.zeros((n_sites, 2), dtype=np.float64)
+             for r1 in range(sp.l1):
+                 for r2 in range(sp.l2):
+@@ -493,11 +499,11 @@ class SectorDecomposition:
+     ) -> "SectorDecomposition":
+         s1_mod = sp.to_spin1_model()
+         # Condition A: Verify exact U(1)_Sz conservation on Spin-1 chain
+-        hx_mev = e_scale * float(s1_mod.hx)
++        hx_mev = e_scale * math.hypot(float(s1_mod.hx), float(s1_mod.hy))
+         if abs(hx_mev) > float(tol):
+             raise SectorConservationError(
+                 f"Refusing U(1)_Sz sector decomposition for spin1_haldane_chain: transverse field "
+-                f"hx = {hx_mev:.4e} meV breaks [H, S_tot^z] = 0."
++                f"|(hx, hy)| = {hx_mev:.4e} meV breaks [H, S_tot^z] = 0."
+             )
+ 
+         n_full = int(s1_mod.n_sites)
+@@ -873,7 +879,7 @@ class SectorDecomposition:
+         hc = KitaevHoneycombModel(sp.l1, sp.l2)
+         a1 = np.array([1.0, 0.0], dtype=np.float64)
+         a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+-        tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
++        tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
+         pos = np.zeros((p_qubits, 2), dtype=np.float64)
+         for r1 in range(sp.l1):
+             for r2 in range(sp.l2):
+@@ -1279,6 +1285,8 @@ class SectorDecomposition:
+         )
+ 
+         fam = sp.family
++        if sp.vacancy_sites:
++            raise ValueError(f"The fermion sector decomposition of {fam!r} keeps a removed site as a free atom; vacancy_sites is not supported.")
+         up_q: List[int] = []
+         dn_q: List[int] = []
+         sp_q: List[int] = []
+@@ -4140,7 +4148,7 @@ class SectorResolvedThermalSolver:
+                             poles_s = ew2_s - e_init
+                             for ti in range(n_t):
+                                 giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
+-                                    bw_factors[ti] * mel_s / float(len(rep_indices))
++                                    bw_factors[ti] * mel_s * float(len(rep_indices)) / float(r_samp)
+                                 )
+ 
+             # 2) Hole removal from sector q_idx (here q_idx plays the role of q', and c_a maps q_idx -> q_minus!)
+@@ -4185,7 +4193,7 @@ class SectorResolvedThermalSolver:
+                             poles_s = e_init - ew2_s
+                             for ti in range(n_t):
+                                 giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
+-                                    bw_factors[ti] * mel_s / float(len(rep_indices))
++                                    bw_factors[ti] * mel_s * float(len(rep_indices)) / float(r_samp)
+                                 )
+ 
+         all_reps = tuple(range(r_samp))
+diff --git a/src/equipoise/single_ion.py b/src/equipoise/single_ion.py
+index 51a16c5..648c227 100644
+--- a/src/equipoise/single_ion.py
++++ b/src/equipoise/single_ion.py
+@@ -90,7 +90,7 @@ from .units import (
+ TRIGONAL_C3_TO_CUBIC_MATRIX: np.ndarray = CRYST_TO_CUBIC_MATRIX.copy()
+ 
+ 
+-def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0) -> np.ndarray:
++def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0, frame: np.ndarray | None = None) -> np.ndarray:
+     """
+     Converts spherical angles `(theta_deg, phi_deg)` measured from the trigonal `C_3` (`c || [111]`)
+     axis (`theta = 0` along `Z_c3 = [1, 1, 1]/sqrt(3)`; `theta = 90, phi = 0` along
+@@ -101,19 +101,25 @@ def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0) -> np.nd
+     ph = math.radians(float(phi_deg))
+     st = math.sin(th)
+     v_c3 = np.array([st * math.cos(ph), st * math.sin(ph), math.cos(th)], dtype=np.float64)
+-    return TRIGONAL_C3_TO_CUBIC_MATRIX @ v_c3
++    return (TRIGONAL_C3_TO_CUBIC_MATRIX if frame is None else frame) @ v_c3
++
++
++def _c3_frame(shell: str) -> np.ndarray:
++    """Axes (columns) of the C3 frame: the Stevens parameters B43, B63 of a rare-earth ion describe a C3 axis along z; for d ions it is [111]."""
++    return np.eye(3) if str(shell).strip().lower() in _RARE_EARTH_ALIASES else TRIGONAL_C3_TO_CUBIC_MATRIX
+ 
+ 
+ def field_c3_to_cubic(
+     b_mag_T: float,
+     theta_deg: float = 0.0,
+     phi_deg: float = 0.0,
++    frame: np.ndarray | None = None,
+ ) -> Tuple[float, float, float]:
+     """
+     Converts magnetic field magnitude `b_mag_T` [in `Tesla`] and polar/azimuthal angles
+     `(theta_deg, phi_deg)` relative to the trigonal `C_3` (`c || [111]`) axis into cubic `(Bx, By, Bz)`.
+     """
+-    vec = float(b_mag_T) * direction_c3_to_cubic(theta_deg=theta_deg, phi_deg=phi_deg)
++    vec = float(b_mag_T) * direction_c3_to_cubic(theta_deg=theta_deg, phi_deg=phi_deg, frame=frame)
+     return (float(vec[0]), float(vec[1]), float(vec[2]))
+ 
+ 
+@@ -420,6 +426,7 @@ class OperatorDictionary:
+     zfs_E_meV: float
+     van_vleck_chi_ion_muB2_per_meV: np.ndarray  # 3x3 tensor in [mu_B^2 / meV]
+     van_vleck_chi_emu_per_mol: np.ndarray  # 3x3 tensor in [emu / mol]
++    van_vleck_ion_by_state: np.ndarray | None = None
+ 
+     def project_operator(self, op_micro: np.ndarray) -> np.ndarray:
+         """Maps any microscopic operator `O_micro` (`D x D`) into the gauge-fixed effective space."""
+@@ -2334,6 +2341,13 @@ class SingleIonResult:
+                 float(np.real(np.trace(m_ops_eig[a] @ m_ops_eig[a]))) / float(self.dim)
+                 for a in range(3)
+             ]
++            if not isinstance(self.model, RareEarthJMultipletCEF):
++                # The full d^n space reaches several eV: its trace is not the Curie constant of the ion below ~1000 K.
++                # Take C = T chi_0(T) at room temperature.
++                beta_ref = 1.0 / (KB_MEV_PER_K * 300.0)
++                b_ref = np.exp(-beta_ref * e_vals)
++                k_ref = np.exp(-beta_ref * e_min_mat) / float(np.sum(b_ref)) * _expm1c(-beta_ref * abs_de_mat)
++                m2_trace = [float(np.sum(k_ref * s_ab[a, a])) for a in range(3)]
+             lam_diag = np.array(
+                 [
+                     (mf_arr[a] / (CHI_ION_MEV_TO_EMU_PER_MOL * m2_trace[a] / KB_MEV_PER_K))
+@@ -2377,7 +2391,7 @@ class SingleIonResult:
+         if t_k <= 0.0:
+             raise ValueError(f"temperature_K must be positive, got {t_k}")
+         if direction_c3_deg is not None:
+-            d_vec = direction_c3_to_cubic(float(direction_c3_deg[0]), float(direction_c3_deg[1]))
++            d_vec = direction_c3_to_cubic(float(direction_c3_deg[0]), float(direction_c3_deg[1]), _c3_frame(self.spec.shell))
+         else:
+             d_vec = np.asarray(direction, dtype=np.float64)
+         d_norm = float(np.linalg.norm(d_vec))
+@@ -2403,6 +2417,7 @@ class SingleIonResult:
+                     float(self.spec.b_field_c3_spherical[0]),
+                     float(self.spec.b_field_c3_spherical[1]),
+                     float(self.spec.b_field_c3_spherical[2]),
++                    _c3_frame(self.spec.shell),
+                 ),
+                 dtype=np.float64,
+             )
+@@ -2461,6 +2476,7 @@ class SingleIonResult:
+                 float(b_field_c3_spherical[0]),
+                 float(b_field_c3_spherical[1]),
+                 float(b_field_c3_spherical[2]),
++                _c3_frame(self.spec.shell),
+             )
+         else:
+             bx, by, bz = float(b_field_T[0]), float(b_field_T[1]), float(b_field_T[2])
+@@ -2471,6 +2487,7 @@ class SingleIonResult:
+                     float(self.spec.b_field_c3_spherical[0]),
+                     float(self.spec.b_field_c3_spherical[1]),
+                     float(self.spec.b_field_c3_spherical[2]),
++                    _c3_frame(self.spec.shell),
+                 ),
+                 dtype=np.float64,
+             )
+@@ -2531,10 +2548,18 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
+             ks = str(k).strip()
+             if ks.startswith(("B2", "B4", "B6", "O2", "O4", "O6")) and ks not in ("B4", "B6"):
+                 stevens_mev[ks] = energy_to_mev(float(v), unit)
++        unknown_4f = sorted(
++            str(k)
++            for k in cf
++            if str(k) not in ("stevens", "B4", "B6", "cubic_B4", "cubic_B6", "W", "llw_W", "x", "llw_x")
++            and not (str(k).startswith(("B2", "B4", "B6", "O2", "O4", "O6")))
++        )
++        if unknown_4f:
++            raise ValueError(f"Unknown 4f crystal_field key(s): {unknown_4f}. Use 'stevens' {{'B20': ...}}, 'B4', 'B6', or 'W' and 'x'.")
+         b4 = energy_to_mev(float(cf.get("B4", cf.get("cubic_B4", 0.0))), unit)
+         b6 = energy_to_mev(float(cf.get("B6", cf.get("cubic_B6", 0.0))), unit)
+         llw_w = (
+-            energy_to_mev(float(cf["W"]), unit)
++            energy_to_mev(float(cf.get("W", cf.get("llw_W"))), unit)
+             if ("W" in cf or "llw_W" in cf) and cf.get("W", cf.get("llw_W")) is not None
+             else None
+         )
+@@ -2672,7 +2697,7 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
+             float(sp.b_field_c3_spherical[1]),
+             float(sp.b_field_c3_spherical[2]),
+         )
+-        b_c3_vec = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
++        b_c3_vec = b_mag * direction_c3_to_cubic(th_deg, ph_deg, _c3_frame(sp.shell))
+         b_cart_vec = np.asarray(sp.b_field_T, dtype=np.float64)
+         if float(np.linalg.norm(b_c3_vec - b_cart_vec)) > 1.0e-12:
+             raise ValueError(
+@@ -2687,7 +2712,7 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
+             float(sp.b_field_c3_spherical[1]),
+             float(sp.b_field_c3_spherical[2]),
+         )
+-        b_vec_eff = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
++        b_vec_eff = b_mag * direction_c3_to_cubic(th_deg, ph_deg, _c3_frame(sp.shell))
+     elif sp.b_field_T is not None:
+         b_vec_eff = np.asarray(sp.b_field_T, dtype=np.float64)
+     if b_vec_eff is not None and float(np.linalg.norm(b_vec_eff)) > 0.0:
+@@ -2736,7 +2761,9 @@ def _gauge_fix_kramers_doublet(
+     # Verify Kramers orthogonality (<psi0 | Theta psi0> == 0 for Kramers ions); fallback to QR if non-Kramers doublet
+     ov = complex(np.vdot(psi0, psi1))
+     if abs(ov) < 1.0e-7:
+-        psi1 = psi1 - ov * psi0
++        # A field splits the doublet, and Theta |0> then leaves the span of the two states: keep only its part inside
++        psi1 = v_raw @ (v_raw.conj().T @ psi1)
++        psi1 = psi1 - complex(np.vdot(psi0, psi1)) * psi0
+         psi1 /= max(float(np.linalg.norm(psi1)), 1e-15)
+         v_pair = np.column_stack([psi0, psi1])
+     else:
+@@ -2954,6 +2981,8 @@ class ProjectedMultipletResult:
+             kern = p_min * beta * _expm1c(-beta * abs_de_mat)
+             m0 = [float(np.sum(p * np.real(np.diag(m_ops_eig[a])))) for a in range(3)]
+             chi_ion = np.einsum("nm,abnm->ab", kern, s_ab) - beta * np.outer(m0, m0)
++            if include_van_vleck and od.van_vleck_ion_by_state is not None:
++                vv_add = CHI_ION_MEV_TO_EMU_PER_MOL * np.einsum("n,nab->ab", p, od.van_vleck_ion_by_state)
+             chi_tensors[idx] = (
+                 CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (chi_ion + chi_ion.T) + vv_add
+             )
+@@ -3153,7 +3182,7 @@ def _extract_kramers_subdoublets(
+     j_ops = (mod.Lx + mod.Sx, mod.Ly + mod.Sy, mod.Lz + mod.Sz)
+     sm_half = spin_matrices(0.5)
+     s_half_list = (sm_half["Sx"], sm_half["Sy"], sm_half["Sz"])
+-    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX  # columns: X_C3, Y_C3, Z_C3 || [111]
++    r_c3 = _c3_frame(ion_result.spec.shell)  # columns: X_C3, Y_C3, Z_C3 || [111]
+     z_c3 = r_c3[:, 2]
+ 
+     out_kds: List[Dict[str, Any]] = []
+@@ -3374,6 +3403,14 @@ def project_low_energy_multiplet(
+                 vv_ion[a, b] = val
+                 vv_ion[b, a] = val
+     vv_molar = CHI_ION_MEV_TO_EMU_PER_MOL * vv_ion
++    # The same term for every kept state: the thermal average needs them all once excited kept levels are populated
++    vv_states = np.zeros((d_eff, 3, 3), dtype=np.float64)
++    if unkept_idx:
++        m_all = [v_raw.conj().T @ m_ops[a] @ v_high for a in range(3)]
++        inv_de = 1.0 / (e_high[None, :] - e_sel[:, None])
++        for a in range(3):
++            for b in range(3):
++                vv_states[:, a, b] = 2.0 * np.sum(np.real(m_all[a] * np.conj(m_all[b])) * inv_de, axis=1)
+ 
+     eff_ops: Dict[str, np.ndarray] = {
+         "H_eff_meV": h_eff,
+@@ -3409,6 +3446,7 @@ def project_low_energy_multiplet(
+         zfs_E_meV=zfs_e,
+         van_vleck_chi_ion_muB2_per_meV=vv_ion,
+         van_vleck_chi_emu_per_mol=vv_molar,
++        van_vleck_ion_by_state=vv_states[np.argsort(e_sel, kind="stable")],
+     )
+ 
+     is_exact_full = d_eff == ion_result.dim
+@@ -3423,7 +3461,7 @@ def project_low_energy_multiplet(
+         excitation_gap_meV=gap,
+         excitation_gap_K=gap_k,
+         spread_to_gap_ratio=ratio,
+-        min_singular_value=1.0,
++        min_singular_value=float(np.min(np.linalg.svd(v_raw.conj().T @ v_fixed, compute_uv=False))),
+         leakage_weight=0.0,
+         valid_below_temperature_K=valid_t_k,
+         passed_guardrail=passed,
+@@ -3505,7 +3543,7 @@ def transition_table(
+     my_eig = v.conj().T @ mod.My @ v
+     mz_eig = v.conj().T @ mod.Mz @ v
+ 
+-    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX
++    r_c3 = _c3_frame(ion_result.spec.shell)
+     mx_c3 = r_c3[0, 0] * mx_eig + r_c3[1, 0] * my_eig + r_c3[2, 0] * mz_eig
+     my_c3 = r_c3[0, 1] * mx_eig + r_c3[1, 1] * my_eig + r_c3[2, 1] * mz_eig
+     mz_c3 = r_c3[0, 2] * mx_eig + r_c3[1, 2] * my_eig + r_c3[2, 2] * mz_eig
+diff --git a/src/equipoise/spin1.py b/src/equipoise/spin1.py
+index 22ebe95..3890556 100644
+--- a/src/equipoise/spin1.py
++++ b/src/equipoise/spin1.py
+@@ -60,6 +60,7 @@ References:
+ 
+ from __future__ import annotations
+ 
++import copy
+ from dataclasses import dataclass
+ import math
+ import time
+@@ -1144,7 +1145,9 @@ class Spin1HaldaneChain:
+         hy: float = 0.0,
+         sz_target: int | None = 0,
+         vacancy_sites: Sequence[int] = (),
++        g: float = 2.0,
+     ) -> None:
++        self.g = float(g)
+         if n_sites < 2:
+             raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
+         self.n_sites = int(n_sites)
+@@ -1261,7 +1264,7 @@ class Spin1HaldaneChain:
+         if abs(sz_val) > n_sites:
+             return 0
+         # Dynamic programming over L sites
+-        dp = np.zeros(2 * n_sites + 1, dtype=np.int64)
++        dp = np.zeros(2 * n_sites + 1, dtype=object)  # exact integers: 3^40 is beyond int64
+         dp[n_sites] = 1
+         for _ in range(n_sites):
+             nxt = np.zeros_like(dp)
+@@ -2175,7 +2178,7 @@ class Spin1HaldaneChain:
+             "spt_entanglement_spectrum_sz1": spt_spec_sz1,
+             "spt_entanglement_doublet_splitting": spt_doublet_split,
+             "aklt_exact_energy_abs_error": aklt_e_diff,
+-            "magnetic_moment_total_muB": float(sum(float(x) for x in obs.get("local_sz", ()))),
++            "magnetic_moment_total_muB": float(self.g * sum(float(x) for x in obs.get("local_sz", ()))),
+             **obs,
+         }
+         if edge_sz_profile is not None:
+@@ -2255,9 +2258,8 @@ class Spin1HaldaneChain:
+                 if m > 0:
+                     levels[-m] = e_m + 2.0 * self.hz * m
+             elif m in mps_probe_sectors:
+-                from dataclasses import replace as _dc_replace
+-
+-                probe_m = _dc_replace(self, sz_target=m)
++                probe_m = copy.copy(self)
++                probe_m.sz_target = m
+                 probe_res = run_spin1_mps(
+                     probe_m,
+                     chi_max=12,
+@@ -2360,6 +2362,8 @@ class Spin1HaldaneChain:
+             raise ValueError(
+                 "Analytical AKLT MPS applies only at beta_bq = 1/3, D = 0, hz = 0, hx = 0, J > 0."
+             )
++        if abs(int(self.sz_target or 0)) > (0 if self.periodic else 1):
++            raise ValueError("The AKLT ground states have |S^z| <= 1 (open chain) or S^z = 0 (ring); use the ED or MPS solver.")
+         t0 = time.perf_counter()
+         mpo_phys = self.build_mpo()
+         edge_sec = 0 if (self.periodic or self.sz_target == 0) else (1 if self.sz_target > 0 else -1)
+@@ -2460,8 +2464,10 @@ class Spin1HaldaneChain:
+             seeds.append(t_list)
+         return seeds
+ 
+-    @staticmethod
+-    def _classify_spin1_regime(obs: Mapping[str, Any]) -> str:
++    def _classify_spin1_regime(self, obs: Mapping[str, Any]) -> str:
++        if self.beta_bq == 0.0 and self.J > 0.0 and self.D > 0.97 * self.J:
++            # Large-D side of the transition of the uniform chain: the string order of a short chain is still sizable there
++            return "trivial_large_d_or_polarized"
+         o_str = float(obs.get("string_order_bulk", 0.0))
+         stag_zz = float(obs.get("staggered_zz_bulk", 0.0))
+         aklt_err = obs.get("aklt_exact_energy_abs_error")
+@@ -2663,7 +2669,7 @@ def run_spin1_mps(
+         "bond_entropies": dmrg0["bond_entropies"],
+         "max_bond_dim_used": int(dmrg0["max_bond_dim_used"]),
+         "chi_max": int(dmrg0["chi_max"]),
+-        "magnetic_moment_total_muB": float(sum(float(x) for x in obs0.get("local_sz", ()))),
++        "magnetic_moment_total_muB": float(model.g * sum(float(x) for x in obs0.get("local_sz", ()))),
+         **obs0,
+     }
+     if edge_sz_profile is not None:
 diff --git a/src/equipoise/spin_orbit_pairing.py b/src/equipoise/spin_orbit_pairing.py
 index d7d1460..497e3a5 100644
 --- a/src/equipoise/spin_orbit_pairing.py
@@ -1103,6 +2266,36 @@ index d7d1460..497e3a5 100644
          if e_cond > e_tol:
              lam_max = (
                  float(np.linalg.eigvalsh(chi_mat)[-1])
+diff --git a/src/equipoise/statevector.py b/src/equipoise/statevector.py
+index 1a7e845..b457386 100644
+--- a/src/equipoise/statevector.py
++++ b/src/equipoise/statevector.py
+@@ -227,11 +227,14 @@ def kramers_doublet_splittings(levels: np.ndarray, *, periodic_2pi: bool = True)
+ def adjacent_gap_ratio(
+     levels: np.ndarray,
+     *,
+-    periodic_2pi: bool = True,
++    periodic_2pi: bool | None = None,
+     kramers_doublets: bool = False,
+     kramers_tol: float = 1e-8,
+ ) -> float:
+     """
++    `levels` are eigenphases on the circle (`periodic_2pi=True`) or energies on the line (`False`); by default, complex
++    eigenvalues and real levels that fit in one turn are taken as phases, and a wider real spectrum as energies.
++
+     Computes the Oganesyan-Huse / Atas et al. mean adjacent level-spacing ratio `<r>`:
+       - Integrable (Poisson)                  : <r> ~= 0.3863
+       - Chaotic circular orthogonal (COE)     : <r> ~= 0.5295
+@@ -243,6 +246,9 @@ def adjacent_gap_ratio(
+     are verified to form Kramers pairs within `kramers_tol` (branch-cut-safe on `S^1`) and collapsed
+     to doublet centers before computing consecutive gap ratios.
+     """
++    if periodic_2pi is None:
++        lv = np.asarray(levels)
++        periodic_2pi = bool(np.iscomplexobj(lv) or lv.size == 0 or float(np.ptp(lv)) <= 2.0 * math.pi)
+     if kramers_doublets:
+         vals, splits = kramers_doublet_splittings(levels, periodic_2pi=periodic_2pi)
+         max_split = float(np.max(splits))
 diff --git a/src/equipoise/stm.py b/src/equipoise/stm.py
 index c6f5491..e72039d 100644
 --- a/src/equipoise/stm.py
@@ -1118,8 +2311,105 @@ index c6f5491..e72039d 100644
              if isinstance(result.get("points"), list) and result["points"]:
                  pts = result["points"]
                  pscal: List[Mapping[str, Any]] = []
+diff --git a/src/equipoise/symmetry.py b/src/equipoise/symmetry.py
+index 78e08cd..5eb5b56 100644
+--- a/src/equipoise/symmetry.py
++++ b/src/equipoise/symmetry.py
+@@ -1437,12 +1437,13 @@ def _discover_symmetries_impl(
+     if sp.is_spin1:
+         s1 = sp.to_spin1_model()
+         n_s = int(s1.n_sites)
++        h_perp = math.hypot(float(s1.hx), float(s1.hy))
+         d_loc = 3
+         d_tot = 3 ** n_s
+-        cont = "SU(2)" if (abs(s1.hx) <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if abs(s1.hx) <= tol else "none")
++        cont = "SU(2)" if (h_perp <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if h_perp <= tol else "none")
+         ax_u1 = (0.0, 0.0, 1.0) if cont in ("SU(2)", "U(1)") else None
+-        tr_ok = abs(s1.hx) <= tol and abs(s1.hz) <= tol
+-        tr_norm = float(e_scale * math.hypot(s1.hx, s1.hz) * math.sqrt(float(n_s)))
++        tr_ok = h_perp <= tol and abs(s1.hz) <= tol
++        tr_norm = float(e_scale * math.hypot(h_perp, s1.hz) * math.sqrt(float(n_s)))
+         gens: List[SymmetryGenerator] = []
+         t_periods: Tuple[int, ...] = ()
+         pt_ord = 1
+@@ -1485,7 +1486,7 @@ def _discover_symmetries_impl(
+                     )
+                 )
+                 pt_ord *= 2
+-        spin_flip_ok = abs(s1.hx) <= tol and abs(s1.hz) <= tol
++        spin_flip_ok = h_perp <= tol and abs(s1.hz) <= tol
+         if spin_flip_ok:
+             gens.append(
+                 SymmetryGenerator(
+@@ -1593,6 +1594,22 @@ def _discover_symmetries_impl(
+             notes=notes,
+         )
+ 
++    def _sx_total_commutator_norm(tab: Any) -> float:
++        """|| [H, S^x_total] || / sqrt(dim) for spin-orbitals (up, down) on the qubits (2 i, 2 i + 1): S^x = sum_i (XX + YY) / 4 * 2."""
++        xb, zb, wt = np.asarray(tab.x_bits, dtype=np.int64), np.asarray(tab.z_bits, dtype=np.int64), tab.signed_weights()
++        acc: Dict[Tuple[bytes, bytes], complex] = {}
++        for i in range(int(tab.num_qubits) // 2):
++            for with_z in (0, 1):  # XX, YY on the pair
++                x2 = np.zeros(int(tab.num_qubits), dtype=np.int64)
++                x2[2 * i : 2 * i + 2] = 1
++                z2 = with_z * x2
++                anti = ((xb @ z2 + zb @ x2) & 1) == 1
++                for k in np.flatnonzero(anti):
++                    c = wt[k] * (1j) ** int(xb[k] @ zb[k]) * (-1.0) ** with_z * (-1.0) ** int(zb[k] @ x2)
++                    key = ((xb[k] ^ x2).tobytes(), (zb[k] ^ z2).tobytes())
++                    acc[key] = acc.get(key, 0.0) + c
++        return float(np.sqrt(sum(abs(v) ** 2 for v in acc.values())))
++
+     # Branch 3: Fermionic & Kondo / Impurity models
+     if (
+         sp.is_fermionic
+@@ -1614,10 +1631,16 @@ def _discover_symmetries_impl(
+             c_spin = "SU(2)" if abs(kl.hz) <= tol else "U(1)"
+         else:
+             p_sym = "U(1)_up_x_U(1)_dn"
+-            hz_val = float(getattr(sp, "hz", 0.0) or 0.0)
+-            c_spin = "SU(2)" if abs(hz_val) <= tol else "U(1)"
+-        tr_ok_f = c_spin == "SU(2)" or sp.family == "tv_chain_1d"
+-        t_per_f = (int(sp.resolved_n_sites()),) if (str(sp.bc_x) == "periodic" and sp.family in ("hubbard_1d", "tv_chain_1d", "kondo_lattice_1d", "periodic_anderson_1d") and int(sp.resolved_n_sites()) > 1) else ()
++            if sp.is_multilayer_hubbard:  # other qubit order; SU(2) is broken only by a field
++                c_spin = "SU(2)" if abs(float(getattr(sp, "hz", 0.0) or 0.0)) <= tol else "U(1)"
++            else:
++                c_spin = "SU(2)" if _sx_total_commutator_norm(h_tab_f) <= max(tol, 1.0e-12) else "U(1)"
++        # Real Hamiltonian in the occupation basis: no Pauli string with an odd number of Y
++        n_y = np.sum(np.asarray(h_tab_f.x_bits, dtype=np.int64) & np.asarray(h_tab_f.z_bits, dtype=np.int64), axis=1)
++        real_h = not np.any(np.abs(h_tab_f.signed_weights()[(n_y & 1) == 1]) > max(tol, 1.0e-12))
++        tr_ok_f = real_h and (c_spin == "SU(2)" or sp.family == "tv_chain_1d")
++        t_per_f = (int(sp.resolved_n_sites()),) if (str(sp.bc_x) == "periodic" and sp.family in ("hubbard_1d", "tv_chain_1d", "kondo_lattice_1d", "periodic_anderson_1d") and int(sp.resolved_n_sites()) > 1
++                   and not sp.vacancy_sites and not (sp.impurity_site is not None and abs(float(sp.V_imp)) > tol)) else ()
+         return SymmetryDiscoveryReport(
+             model_family=sp.family,
+             hilbert_kind="fermion",
+@@ -3208,6 +3231,8 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) ->
+             proj[iq] = (2.0 / 3.0) * np.eye(3, dtype=np.float64)
+         else:
+             qh = q3[iq] / qn
++            if dyn_result._lattice_to_spin_rotation is not None:
++                qh = dyn_result._lattice_to_spin_rotation @ qh
+             proj[iq] = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
+ 
+     if dyn_result.sqw_tensor is None:
+@@ -4814,7 +4839,13 @@ class SymmetryReducedSolver:
+                 dtype=np.float64,
+             )
+ 
++        rot_ls = None
++        if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
++            from .jkgamma import CRYST_TO_CUBIC_MATRIX
++
++            rot_ls = CRYST_TO_CUBIC_MATRIX.copy()  # q in the (a, b, c*) axes of the layer, spins in the cubic axes
+         res = FiniteTDynamicsResult(
++            _lattice_to_spin_rotation=rot_ls,
+             method_used="symmetry_irrep_lehmann",
+             backend_used="cpp20_irrep_selection_rules" if used_cpp_dyn else "python_irrep_selection_rules",
+             observable=observable,
 diff --git a/src/equipoise/thermal_hall.py b/src/equipoise/thermal_hall.py
-index aacfb7c..1ccd2c1 100644
+index aacfb7c..73f0b8a 100644
 --- a/src/equipoise/thermal_hall.py
 +++ b/src/equipoise/thermal_hall.py
 @@ -58,7 +58,7 @@ interacting and bosonic thermal Hall regimes in pure Python + NumPy (zero `scipy
@@ -1131,7 +2421,32 @@ index aacfb7c..1ccd2c1 100644
  import math
  from typing import Any, Dict, List, Mapping, Sequence, Tuple
  
-@@ -438,6 +438,64 @@ def compute_magnon_thermal_hall(
+@@ -183,8 +183,13 @@ def _symplectic_berry_curvature_and_c2_hall(
+     forced_multiplet_groups: Sequence[Tuple[int, ...]] | None = None,
+     sticking_gap_tol_meV: float = 1.0e-3,
+     interlayer_spacing_angstrom: float | None = None,
++    site_phases: Tuple[np.ndarray, np.ndarray] | None = None,
+ ) -> Dict[str, Any]:
+     """
++    `site_phases = (tau . b1, tau . b2)` (one entry per site of the cell) names the atom positions behind the periodic vectors
++    `psi(q) = exp(i tau . q) u(q)`. The Berry curvature is the one of `u(q)`: at finite temperature it is weighted with the band
++    energy, and the curvature of `psi` would depend on which equivalent atom is listed in the unit cell.
++
+     Shared 4-corner-symmetrized symplectic FHS / Cayley non-Abelian Wilson-loop engine for any
+     `2M x M` Bloch-periodic Colpa particle bundle `psi_grid` of shape `(nk, nk, 2M, M)` satisfying
+     `psi_grid^dag @ Sigma_z @ psi_grid = I_M` and strictly positive band energies `omega_grid_meV`
+@@ -201,6 +206,10 @@ def _symplectic_berry_curvature_and_c2_hall(
+         np.roll(np.roll(psi_grid, -1, axis=0), -1, axis=1),
+         np.roll(psi_grid, -1, axis=1),
+     ]
++    if site_phases is not None:
++        s1 = np.exp(-1.0j * np.tile(np.asarray(site_phases[0], dtype=np.float64), 2) / nk1)[None, None, :, None]
++        s2 = np.exp(-1.0j * np.tile(np.asarray(site_phases[1], dtype=np.float64), 2) / nk2)[None, None, :, None]
++        p_corners = [p_corners[0], p_corners[1] * s1, p_corners[2] * s1 * s2, p_corners[3] * s2]
+     w_corners = np.stack(
+         [
+             omega_grid_meV,
+@@ -438,6 +447,64 @@ def compute_magnon_thermal_hall(
      min_gap_tol_meV: float = 1.0e-4,
      sticking_gap_tol_meV: float = 1.0e-3,
      torque_tol_meV: float = 1.0e-7,
@@ -1196,7 +2511,15 @@ index aacfb7c..1ccd2c1 100644
  ) -> MagnonThermalHallResult:
      """
      Computes the 2D Matsumoto-Murakami-Shindou topological magnon thermal Hall conductance
-@@ -638,7 +696,7 @@ class ShastrySutherlandTriplonThermalHall:
+@@ -530,6 +597,7 @@ def compute_magnon_thermal_hall(
+         w_grid,
+         t_arr,
+         sticking_gap_tol_meV=sticking_gap_tol_meV,
++        site_phases=(taus @ b1, taus @ b2),
+         interlayer_spacing_angstrom=interlayer_spacing_angstrom,
+     )
+     return MagnonThermalHallResult(
+@@ -638,7 +706,7 @@ class ShastrySutherlandTriplonThermalHall:
        - Interdimer exchange `J' \approx 3.74–3.90 meV` (`J' / J \approx 0.60–0.63 < 0.675`),
        - Intradimer DM `D_{\mathrm{intra}} \approx 0.18–0.30 meV` (in-plane perpendicular to dimer bond),
        - Interdimer out-of-plane DM `D_\perp' \approx 0.10–0.21 meV` and buckled in-plane `D_\parallel'`,
@@ -1205,7 +2528,7 @@ index aacfb7c..1ccd2c1 100644
      """
  
      CRITICAL_DIMER_RATIO_J_PRIME_OVER_J: float = 0.675
-@@ -652,7 +710,7 @@ class ShastrySutherlandTriplonThermalHall:
+@@ -652,7 +720,7 @@ class ShastrySutherlandTriplonThermalHall:
          D_inter_perp_meV: float = 0.18,
          D_inter_par_meV: float = 0.12,
          g_z: float = 2.28,
@@ -1214,7 +2537,7 @@ index aacfb7c..1ccd2c1 100644
      ) -> None:
          j_d = float(J_dimer_meV)
          j_p = float(J_prime_meV)
-@@ -1021,7 +1079,7 @@ def compute_triplon_thermal_hall(
+@@ -1021,7 +1089,7 @@ def compute_triplon_thermal_hall(
      zeeman_z_meV: float | None = None,
      g_z: float = 2.28,
      nk: int = 28,
@@ -1223,7 +2546,7 @@ index aacfb7c..1ccd2c1 100644
  ) -> TriplonThermalHallResult:
      """Convenience entry point for `ShastrySutherlandTriplonThermalHall.solve_thermal_hall(...)`."""
      solver = ShastrySutherlandTriplonThermalHall(
-@@ -1170,9 +1228,19 @@ def compute_open_cluster_kubo_thermal_hall(
+@@ -1170,9 +1238,19 @@ def compute_open_cluster_kubo_thermal_hall(
          cov_det = float(np.linalg.det(centered.T @ centered))
          if cov_det <= 1.0e-16:
              raise ValueError("2D site_positions are collinear; transverse xy Hall area vanishes.")
@@ -1246,3 +2569,24 @@ index aacfb7c..1ccd2c1 100644
      else:
          area_2d = float(cluster_area)
          if area_2d <= 0.0:
+@@ -1492,7 +1570,7 @@ def verify_thermal_hall_solvable_limits(
+             ph = np.exp(1.0j * (taus @ qv))
+             psi_1mag[i, j, :3, :] = ph[:, None] * vs
+ 
+-    core_1mag = _symplectic_berry_curvature_and_c2_hall(psi_1mag, w_1mag, temps)
++    core_1mag = _symplectic_berry_curvature_and_c2_hall(psi_1mag, w_1mag, temps, site_phases=(taus @ b1, taus @ b2))
+     band_err_1mag = float(np.max(np.abs(w_1mag - res_colpa.omega_grid_meV)))
+     kxy_err_1mag = float(np.max(np.abs(core_1mag["kappa_xy_over_T_over_kappa0"] - res_colpa.kappa_xy_over_T_over_kappa0)))
+ 
+diff --git a/src/equipoise/thermo_dynamics.py b/src/equipoise/thermo_dynamics.py
+index 4181ffa..d0105e1 100644
+--- a/src/equipoise/thermo_dynamics.py
++++ b/src/equipoise/thermo_dynamics.py
+@@ -1692,6 +1692,7 @@ class FiniteTDynamicsResult:
+     _site_positions: np.ndarray | None = None
+     _period_vecs: Tuple[np.ndarray, ...] | None = None
+     _is_ti_cluster: bool = False
++    _lattice_to_spin_rotation: np.ndarray | None = None  # from the axes of q to the spin axes (None: the same axes)
+     _compact_source_sites: Tuple[int, ...] | None = None
+ 
+     def compute_nmr_t1(
