@@ -44,6 +44,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import warnings as _warnings
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -81,6 +82,13 @@ _SIGMA_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
 _SIGMA_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
 _PAULI_TAU = np.stack([_SIGMA_0, _SIGMA_X, _SIGMA_Y, _SIGMA_Z], axis=0) / math.sqrt(2.0)  # (4, 2, 2)
 _I_SIGMA_Y = 1.0j * _SIGMA_Y  # [[0, 1], [-1, 0]]
+
+
+def _finite(val: Any, name: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{name} must be finite, got {val!r}.")
+    return f
 
 
 def _normalize_nk2(nk: int | Sequence[int]) -> Tuple[int, int]:
@@ -147,6 +155,16 @@ class SpinorTightBinding:
         if wtb.spinor:
             raise ValueError("Input WannierTightBinding is already spinor=True.")
         m = int(wtb.num_wann)
+        _finite(ising_soc, "ising_soc")
+        _finite(rashba_soc, "rashba_soc")
+        hz_seq = tuple(zeeman_field_meV)
+        if len(hz_seq) != 3:
+            raise ValueError(f"zeeman_field_meV must have length 3, got {len(hz_seq)}.")
+        for h_i in hz_seq:
+            _finite(h_i, "zeeman_field_meV")
+        ax = str(ising_bond_axis).strip().lower()
+        if ax not in ("x", "y"):
+            raise ValueError(f"ising_bond_axis must be 'x' or 'y', got {ising_bond_axis!r}.")
         blocks: Dict[Tuple[int, int, int], np.ndarray] = {}
 
         def _blk(r: Tuple[int, int, int]) -> np.ndarray:
@@ -161,8 +179,7 @@ class SpinorTightBinding:
 
         eye_m = np.eye(m, dtype=np.complex128)
         if abs(float(ising_soc)) > 0.0:
-            ax = str(ising_bond_axis).strip().lower()
-            r_p = (1, 0, 0) if ax == "x" else ((0, 1, 0) if ax == "y" else (1, 0, 0))
+            r_p = (1, 0, 0) if ax == "x" else (0, 1, 0)
             r_m = (-r_p[0], -r_p[1], -r_p[2])
             # H_ising(k) = +ising_soc * sin(2 pi k_axis) * sigma_z
             _blk(r_p)[...] += (-0.5j * float(ising_soc)) * np.kron(eye_m, _SIGMA_Z)
@@ -231,7 +248,16 @@ class SpinorTightBinding:
         flat-band model (`C_up = +1, C_dn = -1`) whose lower band sits at `-mu_offset_from_lower_meV`
         with exact flat dispersion when `flatness_ratio == 0.0` and non-zero Fubini–Study quantum metric.
         """
+        for nm, val in (
+            ("gap_meV", gap_meV),
+            ("flatness_ratio", flatness_ratio),
+            ("m_mass", m_mass),
+            ("mu_offset_from_lower_meV", mu_offset_from_lower_meV),
+        ):
+            _finite(val, nm)
         n = int(nk_flatten)
+        if n < 3:
+            raise ValueError(f"nk_flatten must be >= 3, got {n}.")
         if n % 2 == 0:
             n += 1
         k1 = np.arange(n, dtype=np.float64) / float(n)
@@ -306,6 +332,7 @@ class SpinorTightBinding:
         radian momenta `k_a in [0, 2*pi)`, matching `superconducting_nambu`).
         """
         n1, n2 = _normalize_nk2(nk)
+        _finite(mu, "mu")
         k_frac = _mesh_k(n1, n2).reshape(n1, n2, 2)  # (n1, n2, 2)
         r_xy = self.wtb.r_vectors[:, :2].astype(np.float64)  # (n_R, 2)
         inv_nd = 1.0 / self.wtb.ndegen.astype(np.float64)
@@ -399,14 +426,14 @@ def compute_spinful_pauli_rpa(
     """
     n1, n2 = _normalize_nk2(nk)
     kt = float(kT)
-    if kt <= 0.0:
-        raise ValueError(f"kT must be > 0, got {kt}.")
+    if not (0.0 < kt < math.inf):
+        raise ValueError(f"kT must be positive and finite, got {kt}.")
     h_k_raw, _, _, _, _, _ = stb.hamiltonian_and_derivatives_2d((n1, n2), mu=0.0, shift_fermi=True)
     evals_raw, evecs = np.linalg.eigh(h_k_raw)
     if target_filling is not None:
-        mu_use = _solve_spinful_mu(evals_raw, float(target_filling), kt)
+        mu_use = _solve_spinful_mu(evals_raw, _finite(target_filling, "target_filling"), kt)
     else:
-        mu_use = 0.0 if mu is None else float(mu)
+        mu_use = 0.0 if mu is None else _finite(mu, "mu")
     xi = evals_raw - mu_use
     filling = float(np.mean(np.sum(_fermi(xi / kt), axis=-1)))
 
@@ -533,47 +560,49 @@ def _hermitian_lanczos_top_k(
     *,
     max_steps: int = 80,
     seed: int = 42,
+    tol: float = 1.0e-9,
+    zero_tol: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Full-reorthogonalization Hermitian Lanczos returning top `n_eig` algebraic eigenvalues & vectors."""
+    """
+    Block Lanczos with full reorthogonalization returning top `n_eig` algebraic eigenvalues
+    with `|vals| > zero_tol` and their eigenvectors.
+
+    Starting from a block of `n_eig + 2` orthonormal vectors recovers degenerate eigenspaces
+    with their full multiplicity.
+    """
     k_want = min(int(n_eig), int(dim))
-    steps = min(int(dim), max(int(max_steps), 4 * k_want + 16))
+    n_blk = min(int(dim), k_want + 2)
     rng = np.random.default_rng(int(seed))
-    q0 = rng.normal(size=dim) + 1.0j * rng.normal(size=dim)
-    # Project onto active subspace via one matvec or direct normalize
-    q0 /= max(float(np.linalg.norm(q0)), 1.0e-300)
-
-    q_basis = np.zeros((steps, dim), dtype=np.complex128)
-    alpha = np.zeros(steps, dtype=np.float64)
-    beta = np.zeros(steps, dtype=np.float64)
-    q_basis[0] = q0
-    m_used = 0
-    for j in range(steps):
-        w = matvec(q_basis[j])
-        if j > 0:
-            w = w - beta[j - 1] * q_basis[j - 1]
-        a_j = float(np.real(np.vdot(q_basis[j], w)))
-        alpha[j] = a_j
-        w = w - a_j * q_basis[j]
-        # Full two-pass Gram-Schmidt reorthogonalization
-        for _ in range(2):
-            proj = q_basis[: j + 1].conj() @ w
-            w = w - proj @ q_basis[: j + 1]
-        b_j = float(np.linalg.norm(w))
-        m_used = j + 1
-        if b_j <= 1.0e-13 or j == steps - 1:
+    blk = np.linalg.qr(rng.normal(size=(dim, n_blk)) + 1.0j * rng.normal(size=(dim, n_blk)))[0]
+    basis = np.zeros((dim, 0), dtype=np.complex128)
+    image = np.zeros((dim, 0), dtype=np.complex128)
+    top_vals, top_vecs = np.zeros(0, dtype=np.float64), np.zeros((dim, 0), dtype=np.complex128)
+    for _ in range(int(max_steps)):
+        w = np.stack([matvec(blk[:, j]) for j in range(blk.shape[1])], axis=1)
+        basis = np.concatenate([basis, blk], axis=1)
+        image = np.concatenate([image, w], axis=1)
+        h = basis.conj().T @ image
+        vals, ritz = np.linalg.eigh(0.5 * (h + h.conj().T))
+        order = np.argsort(vals)[::-1]
+        order = order[np.abs(vals[order]) > float(zero_tol)][:k_want]
+        top_vals, top_vecs = np.asarray(vals[order], dtype=np.float64), basis @ ritz[:, order]
+        if order.size > 0:
+            resid = np.linalg.norm(image @ ritz[:, order] - top_vecs * top_vals[None, :], axis=0)
+            max_res = float(np.max(resid))
+        else:
+            max_res = 0.0
+        converged = order.size == k_want and max_res <= float(tol) * float(np.max(np.abs(vals)))
+        if converged or basis.shape[1] >= dim:
             break
-        beta[j] = b_j
-        q_basis[j + 1] = w / b_j
-
-    tri = np.diag(alpha[:m_used])
-    if m_used > 1:
-        off = beta[: m_used - 1]
-        tri += np.diag(off, 1) + np.diag(off, -1)
-    vals, ritz = np.linalg.eigh(tri)
-    order = np.argsort(vals)[::-1]
-    top_vals = vals[order]
-    top_vecs = (ritz[:, order].T @ q_basis[:m_used]).T  # (dim, m_used)
-    return np.asarray(top_vals, dtype=np.float64), top_vecs
+        for _ in range(2):
+            w = w - basis @ (basis.conj().T @ w)
+        u_w, s_w, _ = np.linalg.svd(w, full_matrices=False)
+        keep = s_w > 1.0e-12 * max(float(np.max(np.abs(vals))), 1.0e-300)
+        if not np.any(keep):
+            break
+        blk = u_w[:, keep][:, : dim - basis.shape[1]]
+        blk = np.linalg.qr(blk - basis @ (basis.conj().T @ blk))[0]
+    return top_vals, top_vecs
 
 
 def solve_spin_orbit_pairing_gap(
@@ -708,10 +737,7 @@ def solve_spin_orbit_pairing_gap(
         vals = np.asarray(all_vals[order], dtype=np.float64)
         vecs = all_vecs[:, order]
     else:
-        all_vals, all_vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
-        keep = np.flatnonzero(np.abs(all_vals) > eig_tol)[:k_want]
-        vals = np.asarray(all_vals[keep], dtype=np.float64)
-        vecs = all_vecs[:, keep]
+        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, zero_tol=eig_tol)
     k_want = int(vals.size)
 
     gaps_out = np.zeros((k_want, n1, n2, ns, ns), dtype=np.complex128)
@@ -840,59 +866,95 @@ def compute_ising_pauli_critical_field(
     kT_eval: float | None = None,
     g_factor: float = 2.0,
     mu: float = 0.0,
-    nk: int | Sequence[int] = 24,
+    nk: int | Sequence[int] | None = None,
+    nk_max: int = 384,
+    mesh_tol: float = 0.01,
 ) -> Dict[str, Any]:
     """
     Calibrates attractive local s-wave singlet pairing `U_attr` to `kT_c0` at `B = 0`, then solves
     the exact linearized Cooper instability `U_attr * chi_pair_s(kT_eval, B) == 1` for the
     paramagnetic critical field `B_c2` along `field_direction` and compares against the
     spin-degenerate BCS Pauli reference `h_P = 1.25 * kT_c0` (`B_P = 1.25 * kT_c0 / (0.5 * g * mu_B)`).
+
+    When `nk is None`, the mesh starts at 24 x 24 and doubles until `B_c2` changes by less than
+    `mesh_tol` (relative, after at least two doublings), up to `nk_max`; `nk_used` and
+    `mesh_converged` report the outcome. When `nk` is explicitly provided, that fixed mesh is used
+    and `mesh_converged` is `None`. `B_c2 = inf` indicates no field up to `1e5 * kT_c0` destroys pairing.
     """
-    nk_t = _normalize_nk2(nk)
-    kt_c0 = float(kT_c0)
+    nk_t = _normalize_nk2(24 if nk is None else nk)
+    x_tol = 1.0e-7 if nk is None else 1.0e-12
+    _finite(mu, "mu")
+    if _finite(g_factor, "g_factor") == 0.0:
+        raise ValueError("g_factor must be non-zero.")
+    if _finite(mesh_tol, "mesh_tol") <= 0.0:
+        raise ValueError(f"mesh_tol must be > 0, got {mesh_tol}.")
+    if int(nk_max) < 2:
+        raise ValueError(f"nk_max must be >= 2, got {nk_max}.")
+    kt_c0 = _finite(kT_c0, "kT_c0")
     if kt_c0 <= 0.0:
         raise ValueError(f"kT_c0 must be > 0, got {kt_c0}.")
-    kt_ev = 0.25 * kt_c0 if kT_eval is None else float(kT_eval)
+    kt_ev = 0.25 * kt_c0 if kT_eval is None else _finite(kT_eval, "kT_eval")
     if not (0.0 < kt_ev < kt_c0):
         raise ValueError(f"kT_eval must satisfy 0 < kT_eval < kT_c0, got {kt_ev} vs {kt_c0}.")
     u_dir = np.asarray(field_direction, dtype=np.float64).reshape(3)
+    if not np.all(np.isfinite(u_dir)):
+        raise ValueError("field_direction must be finite.")
     unorm = float(np.linalg.norm(u_dir))
     if unorm <= 1.0e-12:
         raise ValueError("field_direction must be non-zero.")
     u_dir = u_dir / unorm
 
-    chi_c0 = _local_singlet_cooper_susceptibility(stb_zero_field, nk_t, kt_c0, mu)
-    if chi_c0 <= 0.0:
-        raise ValueError("Zero-field Cooper susceptibility is non-positive; check filling/mu.")
-    u_attr = 1.0 / chi_c0
+    def _h_c2(mesh: Tuple[int, int], guess: float | None = None) -> Tuple[float, float]:
+        chi_c0 = _local_singlet_cooper_susceptibility(stb_zero_field, mesh, kt_c0, mu)
+        if chi_c0 <= 0.0:
+            raise ValueError("Zero-field Cooper susceptibility is non-positive; check filling/mu.")
 
-    def _lam(h_zeeman_mev: float) -> float:
-        stb_b = _add_zeeman_to_stb(stb_zero_field, h_zeeman_mev * u_dir)
-        return u_attr * _local_singlet_cooper_susceptibility(stb_b, nk_t, kt_ev, mu)
+        def _lam(h_zeeman_mev: float) -> float:
+            stb_b = _add_zeeman_to_stb(stb_zero_field, h_zeeman_mev * u_dir)
+            return _local_singlet_cooper_susceptibility(stb_b, mesh, kt_ev, mu) / chi_c0
 
-    lam0 = _lam(0.0)
-    if lam0 <= 1.0:
-        h_c2 = 0.0
-    else:
-        lo = 0.0
-        hi = max(2.0 * kt_c0, 1.0)
-        while _lam(hi) > 1.0 and hi < 1.0e5 * kt_c0:
-            hi *= 2.0
-        if _lam(hi) > 1.0:
-            h_c2 = hi
-        else:
-            for _ in range(55):
-                mid = 0.5 * (lo + hi)
-                if _lam(mid) > 1.0:
-                    lo = mid
-                else:
-                    hi = mid
-                if hi - lo <= 1.0e-9 * max(1.0, mid):
-                    break
-            h_c2 = 0.5 * (lo + hi)
+        lo, f_lo = 0.0, _lam(0.0) - 1.0
+        if f_lo <= 0.0:
+            return 0.0, 1.0 / chi_c0
+        hi = 1.1 * guess if guess is not None and 0.0 < guess < math.inf else max(2.0 * kt_c0, 1.0)
+        f_hi = _lam(hi) - 1.0
+        while f_hi > 0.0:
+            lo, f_lo, hi = hi, f_hi, 2.0 * hi
+            if hi > 1.0e5 * kt_c0:
+                return math.inf, 1.0 / chi_c0
+            f_hi = _lam(hi) - 1.0
+        # Bracketed secant steps (Illinois variant)
+        x = 0.5 * (lo + hi)
+        for _ in range(100):
+            x_old, x = x, (lo * f_hi - hi * f_lo) / (f_hi - f_lo)
+            f_x = _lam(x) - 1.0
+            if f_x > 0.0:
+                lo, f_lo, f_hi = x, f_x, 0.5 * f_hi if x > x_old else f_hi
+            else:
+                hi, f_hi, f_lo = x, f_x, 0.5 * f_lo if x < x_old else f_lo
+            if f_x == 0.0 or min(abs(x - x_old), hi - lo) <= x_tol * x:
+                break
+        return x, 1.0 / chi_c0
 
-    # Zeeman energy is h = (1/2) * g * mu_B * B
-    zeeman_per_T = 0.5 * float(g_factor) * MUB_MEV_PER_T
+    h_c2, u_attr = _h_c2(nk_t)
+    mesh_converged: bool | None = None if nk is not None else False
+    n_double = 0
+    while mesh_converged is False and 2 * max(nk_t) <= int(nk_max):
+        nk_t, n_double = (2 * nk_t[0], 2 * nk_t[1]), n_double + 1
+        h_new, u_attr = _h_c2(nk_t, h_c2)
+        same = h_new == h_c2 or abs(h_new - h_c2) <= float(mesh_tol) * abs(h_new)
+        mesh_converged = bool(same and n_double >= 2)
+        h_c2 = h_new
+    if mesh_converged is False:
+        _warnings.warn(
+            f"compute_ising_pauli_critical_field: B_c2 still changes by more than {mesh_tol:g} at nk = {nk_t}; "
+            "increase nk_max.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
+    # Zeeman energy is h = (1/2) * |g| * mu_B * B
+    zeeman_per_T = 0.5 * abs(float(g_factor)) * MUB_MEV_PER_T
     b_c2_T = h_c2 / zeeman_per_T
     # Clogston-Chandrasekhar BCS Pauli limit: Delta_0 = 1.764 kT_c0, h_P = Delta_0 / sqrt(2) = 1.247 kT_c0
     h_pauli_bcs = (1.763877 / math.sqrt(2.0)) * kt_c0
@@ -912,6 +974,8 @@ def compute_ising_pauli_critical_field(
         "pauli_enhancement_ratio": float(b_c2_T / b_pauli_bcs_T) if b_pauli_bcs_T > 0.0 else float("nan"),
         "chi_spin_dir_at_Tc0": float(chi_s_dir),
         "chi_spin_dir_over_z": chi_ratio,
+        "nk_used": nk_t,
+        "mesh_converged": mesh_converged,
     }
 
 
@@ -954,8 +1018,13 @@ def run_spinful_nambu_bdg(
     """
     n1, n2 = _normalize_nk2(nk)
     kt = float(kT)
-    if kt <= 0.0:
-        raise ValueError(f"kT must be > 0, got {kt}.")
+    if not (0.0 < kt < math.inf):
+        raise ValueError(f"kT must be positive and finite, got {kt}.")
+    _finite(mu, "mu")
+    if _finite(tol, "tol") <= 0.0:
+        raise ValueError(f"tol must be > 0, got {tol}.")
+    if sum(x is not None for x in (delta_k_meV, uniform_singlet_gap_meV, pairing_u_attr_meV)) > 1:
+        raise ValueError("Give only one of delta_k_meV, uniform_singlet_gap_meV and pairing_u_attr_meV.")
     m = stb.num_spatial_orbitals
     ns = 2 * m
     h_k, _, _, _, _, _ = stb.hamiltonian_and_derivatives_2d((n1, n2), mu=mu, shift_fermi=True)
@@ -963,15 +1032,17 @@ def run_spinful_nambu_bdg(
 
     if delta_k_meV is not None:
         del_k = np.asarray(delta_k_meV, dtype=np.complex128).reshape(n1, n2, ns, ns).copy()
-        # Enforce fermionic antisymmetry Delta(-k)^T = -Delta(k)
-        del_k = 0.5 * (del_k - np.swapaxes(_minus_k_2d(del_k), -2, -1))
+        del_anti = 0.5 * (del_k - np.swapaxes(_minus_k_2d(del_k), -2, -1))
+        if not np.all(np.isfinite(del_k)) or float(np.max(np.abs(del_k - del_anti))) > 1.0e-8 * float(np.max(np.abs(del_k))):
+            raise ValueError("delta_k_meV must be finite and obey Delta(-k)^T = -Delta(k).")
+        del_k = del_anti
         self_consistent = False
     elif uniform_singlet_gap_meV is not None:
-        d0 = float(uniform_singlet_gap_meV) * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
+        d0 = _finite(uniform_singlet_gap_meV, "uniform_singlet_gap_meV") * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
         del_k = np.broadcast_to(d0[None, None, :, :], (n1, n2, ns, ns)).copy()
         self_consistent = False
     elif pairing_u_attr_meV is not None:
-        u_a = float(pairing_u_attr_meV)
+        u_a = _finite(pairing_u_attr_meV, "pairing_u_attr_meV")
         if u_a <= 0.0:
             raise ValueError("pairing_u_attr_meV must be > 0.")
         d0 = 0.1 * u_a * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
@@ -1115,6 +1186,45 @@ def _spinful_stiffness_from_derivatives(
     return js
 
 
+def _orbital_phase_relaxation(bdg: SpinfulBdGResult, h_k: np.ndarray, vx: np.ndarray, vy: np.ndarray) -> np.ndarray:
+    """
+    Schur complement `C K^+ C^T` of the pairing phases of the `M` orbitals in `d^2 Omega / dQ_a dQ_b`.
+
+    The gauge transformation `c_p -> exp(i theta_p / 2) c_p` moves the phase of orbital `p` into
+    `H_ab -> exp[-i (theta_a - theta_b) / 2] H_ab` at a fixed gap; only relative phases contribute.
+    """
+    m = bdg.stb.num_spatial_orbitals
+    if m < 2:
+        return np.zeros((2, 2), dtype=np.float64)
+    n1, n2 = bdg.nk
+    ns = 2 * m
+    f_occ = _fermi(bdg.evals / bdg.kT)
+    lind = _lindhard(bdg.evals[:, :, :, None], bdg.evals[:, :, None, :], bdg.kT)
+    w_dag = np.conj(np.swapaxes(bdg.evecs, -2, -1))
+
+    def _in_eigenbasis(op: np.ndarray) -> np.ndarray:
+        full = np.zeros((n1, n2, 2 * ns, 2 * ns), dtype=np.complex128)
+        full[:, :, :ns, :ns] = op
+        full[:, :, ns:, ns:] = -np.swapaxes(_minus_k_2d(op), -2, -1)
+        return w_dag @ full @ bdg.evecs
+
+    def _second(a_op: np.ndarray, b_op: np.ndarray, ab_op: np.ndarray) -> float:
+        dia = np.sum(f_occ * np.real(np.einsum("ijaa->ija", _in_eigenbasis(ab_op))), axis=-1)
+        para = np.sum(lind * np.real(a_op * np.swapaxes(b_op, -2, -1)), axis=(-2, -1))
+        return float(0.5 * np.mean(dia - para))
+
+    orb = np.arange(ns) // 2
+    diffs = [((orb == p)[:, None] * 1.0 - (orb == p)[None, :] * 1.0) for p in range(m)]
+    g_op = [_in_eigenbasis(-0.5j * d * h_k) for d in diffs]
+    v_op = [_in_eigenbasis(0.5 * v) for v in (vx, vy)]
+    c_mat = np.array([[_second(v_op[a], g_op[p], -0.25j * diffs[p] * (vx, vy)[a]) for p in range(m)] for a in (0, 1)])
+    k_mat = np.array([[_second(g_op[p], g_op[q], -0.25 * diffs[p] * diffs[q] * h_k) for q in range(m)] for p in range(m)])
+    ev, u = np.linalg.eigh(0.5 * (k_mat + k_mat.T))
+    keep = ev > 1.0e-9 * max(float(np.max(np.abs(ev))), 1.0e-300)
+    c_u = (c_mat @ u)[:, keep]
+    return (c_u / ev[keep][None, :]) @ c_u.T
+
+
 def compute_quantum_geometric_superfluid_weight(
     bdg: SpinfulBdGResult,
 ) -> QuantumGeometricStiffnessResult:
@@ -1129,6 +1239,8 @@ def compute_quantum_geometric_superfluid_weight(
     h_k, vx, vy, txx, tyy, txy = bdg.stb.hamiltonian_and_derivatives_2d((n1, n2), mu=bdg.mu, shift_fermi=True)
 
     js_tot = _spinful_stiffness_from_derivatives(bdg.evals, bdg.evecs, vx, vy, txx, tyy, txy, bdg.kT)
+    # In a phase twist the relative pairing phases of the orbitals relax (minimal quantum metric)
+    js_tot = js_tot - _orbital_phase_relaxation(bdg, h_k, vx, vy)
 
     # Gauge-invariant intraband vs interband derivative split via normal-state band-cluster projectors
     ev0, u0 = np.linalg.eigh(h_k)
@@ -1191,8 +1303,8 @@ def compute_quantum_geometric_superfluid_weight(
     tr_geom = float(np.trace(js_geom))
     geom_frac = float(tr_geom / tr_tot) if abs(tr_tot) > 1.0e-15 else 0.0
     # Keep finite-mesh grand-potential curvature available in phase_stiffness_*,
-    # while reporting zero BKT scale in the normal state (gap == 0) or unconverged BdG state.
-    bkt_kt = 0.0 if (bdg.max_gap_meV == 0.0 or not bdg.converged) else 0.5 * math.pi * js_iso
+    # report 0 in the converged normal state (gap == 0), and NaN if BdG did not converge.
+    bkt_kt = math.nan if not bdg.converged else (0.0 if bdg.max_gap_meV == 0.0 else 0.5 * math.pi * js_iso)
     return QuantumGeometricStiffnessResult(
         phase_stiffness_total_meV=js_tot,
         phase_stiffness_conventional_meV=js_conv,
@@ -1242,17 +1354,24 @@ def compute_2d_crpa_screened_interactions(
     """
     n1, n2 = _normalize_nk2(nk)
     kt = float(kT)
-    if kt <= 0.0:
-        raise ValueError(f"kT must be > 0, got {kt}.")
+    if not (0.0 < kt < math.inf):
+        raise ValueError(f"kT must be positive and finite, got {kt}.")
+    _finite(mu, "mu")
+    if _finite(v_2d_long_range_meV, "v_2d_long_range_meV") < 0.0:
+        raise ValueError(f"v_2d_long_range_meV must be >= 0, got {v_2d_long_range_meV}.")
+    if _finite(screening_length_r_star_cell, "screening_length_r_star_cell") < 0.0:
+        raise ValueError(f"screening_length_r_star_cell must be >= 0, got {screening_length_r_star_cell}.")
     m_tot = int(wtb.num_wann)
     tgt = tuple(int(x) for x in target_orbitals)
     if not tgt or len(set(tgt)) != len(tgt) or any(not (0 <= x < m_tot) for x in tgt):
         raise ValueError(f"target_orbitals must be distinct indices in 0..{m_tot - 1}, got {tgt}.")
 
     if isinstance(u_bare_onsite_meV, (int, float, np.integer, np.floating)):
-        u_bare_vec = np.full(m_tot, float(u_bare_onsite_meV), dtype=np.float64)
+        u_bare_vec = np.full(m_tot, _finite(u_bare_onsite_meV, "u_bare_onsite_meV"), dtype=np.float64)
     else:
         u_bare_vec = np.asarray(u_bare_onsite_meV, dtype=np.float64).reshape(m_tot)
+        if not np.all(np.isfinite(u_bare_vec)):
+            raise ValueError("u_bare_onsite_meV must be finite.")
 
     # Diagonalize H_0(k) on (n1, n2)
     k_frac = _mesh_k(n1, n2).reshape(n1, n2, 2)
@@ -1303,15 +1422,20 @@ def compute_2d_crpa_screened_interactions(
     ones_m = np.ones((m_tot, m_tot), dtype=np.complex128)
     diag_u = np.diag(u_bare_vec.astype(np.complex128))
     q_grid = _q_grid(n1, n2)
-    r_star = max(0.0, float(screening_length_r_star_cell))
+    r_star = float(screening_length_r_star_cell)
     v_lr = float(v_2d_long_range_meV)
+    # Average v(q) over the Gamma mesh cell [-pi/n1, pi/n1] x [-pi/n2, pi/n2] in polar coordinates
+    ph = 2.0 * math.pi * (np.arange(4096, dtype=np.float64) + 0.5) / 4096.0
+    q_edge = math.pi * np.minimum(1.0 / (n1 * np.abs(np.cos(ph))), 1.0 / (n2 * np.abs(np.sin(ph))))
+    radial = np.log1p(r_star * q_edge) / r_star if r_star > 0.0 else q_edge
+    v_head = v_lr * 2.0 * math.pi * float(np.mean(radial)) * float(n1 * n2) / ((2.0 * math.pi) ** 2)
     for iq1 in range(n1):
         for iq2 in range(n2):
             qf = q_grid[iq1, iq2]
             # Minimum-image periodic |q| in [-0.5, 0.5)
             qw = np.where(qf >= 0.5, qf - 1.0, qf)
             q_mag = 2.0 * math.pi * float(np.linalg.norm(qw))
-            v_q_lr = (v_lr / (q_mag * (1.0 + r_star * q_mag))) if (q_mag > 1.0e-12 and v_lr > 0.0) else 0.0
+            v_q_lr = (v_lr / (q_mag * (1.0 + r_star * q_mag))) if q_mag > 1.0e-12 else v_head
             v_bare[iq1, iq2] = diag_u + v_q_lr * ones_m
 
     eye = np.eye(m_tot, dtype=np.complex128)
@@ -1335,7 +1459,8 @@ def compute_2d_crpa_screened_interactions(
     t_idx = list(tgt)
     w_tgt_avg = w_r_avg[np.ix_(t_idx, t_idx)]
     u_eff = np.diag(w_tgt_avg).copy()
-    u_bare_t = u_bare_vec[t_idx]
+    # Bare local interaction including the same long-range term (ratio == 1 without screening)
+    u_bare_t = np.real(np.mean(v_bare, axis=(0, 1))).diagonal()[t_idx]
     ratio = np.where(np.abs(u_bare_t) > 1.0e-15, u_eff / u_bare_t, np.nan)
 
     return TwoDimCRPAResult(

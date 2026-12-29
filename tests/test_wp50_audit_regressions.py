@@ -241,7 +241,7 @@ class TestWP50SpinOrbitPairingRegressions(unittest.TestCase):
             converged=False,
         )
         self.assertGreater(compute_quantum_geometric_superfluid_weight(bdg_finite).bkt_temperature_K, 0.0)
-        self.assertEqual(compute_quantum_geometric_superfluid_weight(bdg_unconv).bkt_temperature_K, 0.0)
+        self.assertTrue(math.isnan(compute_quantum_geometric_superfluid_weight(bdg_unconv).bkt_temperature_K))
 
 
 class TestWP50VdWMagnetismRegressions(unittest.TestCase):

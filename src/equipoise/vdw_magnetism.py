@@ -120,6 +120,10 @@ class VdWLayerSpec:
             "g_factor",
         ):
             object.__setattr__(self, fname, _check_finite(getattr(self, fname), fname))
+        if self.lattice != "honeycomb":
+            unused = [f for f in ("kitaev_K_meV", "gamma_offdiag_meV", "dm_z_meV") if getattr(self, f) != 0.0]
+            if unused:
+                raise ValueError(f"{', '.join(unused)}: only defined for lattice='honeycomb', got {self.lattice!r}.")
 
 
 @dataclass(frozen=True)
@@ -495,8 +499,7 @@ def scan_vdw_metamagnetic_field(
     gap_gamma = np.zeros(n_b, dtype=np.float64)
     layer_spins = np.zeros((n_b, int(n_layers), 3), dtype=np.float64)
 
-    prev_dirs: np.ndarray | None = None
-    for ib, b_val in enumerate(b_arr):
+    def _solve_at(b_val: float, extra: Sequence[np.ndarray], n_restarts: int, seed_i: int) -> Tuple[Any, Dict[str, Any]]:
         b_vec = float(b_val) * u_axis
         mod = build_vdw_multilayer_lswt(
             layer_spec,
@@ -509,7 +512,7 @@ def scan_vdw_metamagnetic_field(
         m_tot = mod.num_sublattices
         m_cell = m_tot // int(n_layers)
 
-        # Structured initial guesses: FM, A-type AFM, canted spin-flop (30, 60, 80 deg), and continuation
+        # Structured initial guesses: FM, A-type AFM, canted spin-flop (20, 50, 80 deg), and continuation
         guesses: List[np.ndarray] = []
         fm_g = np.broadcast_to(u_axis[None, :], (m_tot, 3)).copy()
         guesses.append(fm_g)
@@ -525,12 +528,18 @@ def scan_vdw_metamagnetic_field(
                 sgn = 1.0 if (ell % 2 == 0) else -1.0
                 sf_g[ell * m_cell : (ell + 1) * m_cell] = math.cos(th) * u_axis + sgn * math.sin(th) * u_perp
             guesses.append(sf_g)
-        if prev_dirs is not None:
-            guesses.append(prev_dirs)
+        guesses = list(extra) if len(extra) == 2 else guesses + list(extra)
+        return mod, mod.find_classical_ground_state(n_restarts=n_restarts, seed=seed_i, initial_guesses=guesses)
 
-        gs = mod.find_classical_ground_state(n_restarts=8, seed=int(seed) + ib, initial_guesses=guesses)
+    prev_dirs: np.ndarray | None = None
+    all_dirs: List[np.ndarray] = []
+    for ib, b_val in enumerate(b_arr):
+        mod, gs = _solve_at(float(b_val), [] if prev_dirs is None else [prev_dirs], 8, int(seed) + ib)
+        m_tot = mod.num_sublattices
+        m_cell = m_tot // int(n_layers)
         dirs = gs["spin_dirs"]
         prev_dirs = dirs
+        all_dirs.append(dirs)
         s_vecs = gs["spin_vectors"]
         e_per_spin[ib] = float(gs["energy_per_spin_meV"])
         m_along[ib] = float(layer_spec.g_factor * np.mean(s_vecs @ u_axis))
@@ -541,36 +550,40 @@ def scan_vdw_metamagnetic_field(
         col0 = mod.colpa_diagonalize(d0)
         gap_gamma[ib] = float(np.min(col0["omega_plus_meV"])) if col0["dynamically_stable"] else float("nan")
 
-    # Detect metamagnetic transitions where |Delta M| exceeds 15% of saturation moment
-    # and the jump persists under local bisection subdivision (filtering smooth canting ramps).
-    m_sat = layer_spec.g_factor * layer_spec.spin_s
+    # First-order transitions: a jump of M(B) that stays when the field interval is halved repeatedly.
+    # Continuous canting and the kink at saturation shrink with the interval and are excluded.
+    m_sat = abs(layer_spec.g_factor) * layer_spec.spin_s
+    jump_min = 0.02 * m_sat
     transitions: List[float] = []
-    if n_b >= 2 and m_sat > 0.0:
-        dm = np.abs(np.diff(m_along))
-        for i in range(n_b - 1):
-            if dm[i] > 0.15 * m_sat:
-                left, right = float(b_arr[i]), float(b_arr[i + 1])
-                ml, mr = float(m_along[i]), float(m_along[i + 1])
-                for _ in range(3):
-                    mid = 0.5 * (left + right)
-                    one = scan_vdw_metamagnetic_field(
-                        layer_spec,
-                        n_layers=n_layers,
-                        interlayer_spec=interlayer_spec,
-                        fields_T=[mid],
-                        field_axis=u_axis,
-                        single_ion_renormalization=single_ion_renormalization,
-                        seed=seed,
-                    )
-                    mm = float(one["magnetization_muB_per_ion"][0])
-                    if abs(mm - ml) > abs(mr - mm):
-                        right, mr = mid, mm
-                    else:
-                        left, ml = mid, mm
-                    if abs(mr - ml) <= 0.15 * m_sat:
-                        break
-                else:
-                    transitions.append(0.5 * (left + right))
+
+    def _mid(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> Tuple[float, float, np.ndarray]:
+        b_m = 0.5 * (lo[0] + hi[0])
+        _, gs_m = _solve_at(b_m, [lo[2], hi[2]], 1, int(seed))
+        return b_m, float(layer_spec.g_factor * np.mean(gs_m["spin_vectors"] @ u_axis)), gs_m["spin_dirs"]
+
+    def _locate(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray], width_end: float) -> None:
+        if abs(hi[1] - lo[1]) <= jump_min:
+            return
+        if abs(hi[0] - lo[0]) <= width_end:
+            transitions.append(0.5 * (lo[0] + hi[0]))
+            return
+        mid = _mid(lo, hi)
+        _locate(lo, mid, width_end)
+        _locate(mid, hi, width_end)
+
+    if m_sat > 0.0:
+        pts = [(float(b_arr[i]), float(m_along[i]), all_dirs[i]) for i in range(n_b)]
+        for lo_p, hi_p in zip(pts[:-1], pts[1:]):
+            d_tot = hi_p[1] - lo_p[1]
+            if abs(d_tot) <= jump_min:
+                continue
+            m_p = _mid(lo_p, hi_p)
+            q1, q3 = _mid(lo_p, m_p), _mid(m_p, hi_p)
+            steps = np.diff([lo_p[1], q1[1], m_p[1], q3[1], hi_p[1]])
+            if float(np.max(np.abs(steps - 0.25 * d_tot))) <= 0.05 * abs(d_tot):
+                continue  # linear in the field: continuous canting
+            for c_lo, c_hi in ((lo_p, q1), (q1, m_p), (m_p, q3), (q3, hi_p)):
+                _locate(c_lo, c_hi, abs(hi_p[0] - lo_p[0]) / 64.0)
 
     return {
         "fields_T": b_arr,
@@ -691,49 +704,36 @@ def _build_q_grid_and_weights(
     return q_cart, weights
 
 
-def _refine_2d_soft_cell(
-    q_pts: np.ndarray,
-    weights: np.ndarray,
-    b_rec: np.ndarray,
-    nk_tup: Tuple[int, int],
-    soft_idx: int,
-    *,
-    levels: int = 2,
-    sub_n: int = 7,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Replaces a single coarse 2D cell around `q_pts[soft_idx]` with nested sub-cells preserving total weight 1."""
-    if b_rec.shape[0] != 2 or levels < 1:
-        return q_pts, weights
-    q0 = q_pts[soft_idx].copy()
-    w0 = float(weights[soft_idx])
-    keep = np.ones(q_pts.shape[0], dtype=bool)
-    keep[soft_idx] = False
-    q_list = [q_pts[keep]]
-    w_list = [weights[keep]]
+def _build_soft_mesh(b_rec: np.ndarray, nk_tup: Tuple[int, ...], q_soft: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Periodic mesh that is dense around the soft point `q_soft`: `f = t - sin(2 pi t) / (2 pi)` along each axis,
+    with weight `df/dt = 1 - cos(2 pi t)`. The trapezoidal sum in `t` resolves `1 / (gap + D q^2)` down to
+    `|f| ~ 7 / nk^3`; the soft point itself has zero weight and is omitted.
+    """
+    d = len(nk_tup)
+    f0 = (np.asarray(q_soft, dtype=np.float64) @ np.linalg.pinv(b_rec)).reshape(d)
+    axes, wts = [], []
+    for i, n in enumerate(nk_tup):
+        tt = np.arange(1, n, dtype=np.float64) / float(n)
+        f = tt - np.sin(2.0 * math.pi * tt) / (2.0 * math.pi)
+        axes.append(f0[i] + np.where(f >= 0.5, f - 1.0, f))
+        wts.append((1.0 - np.cos(2.0 * math.pi * tt)) / float(n))
+    f_pts = np.stack([m.reshape(-1) for m in np.meshgrid(*axes, indexing="ij")], axis=1)
+    w = np.ones(1, dtype=np.float64)
+    for wi in wts:
+        w = np.outer(w, wi).reshape(-1)
+    return f_pts @ b_rec, w
 
-    df1 = 1.0 / float(nk_tup[0])
-    df2 = 1.0 / float(nk_tup[1])
-    w_cell = w0
-    offs = (np.arange(sub_n, dtype=np.float64) + 0.5) / float(sub_n) - 0.5
-    c_mid = sub_n // 2
-    for lv in range(levels):
-        g1, g2 = np.meshgrid(offs * df1, offs * df2, indexing="ij")
-        dq = g1.reshape(-1, 1) * b_rec[0:1, :] + g2.reshape(-1, 1) * b_rec[1:2, :]
-        sub_q = q0[None, :] + dq
-        sub_w = np.full(sub_q.shape[0], w_cell / float(sub_n * sub_n), dtype=np.float64)
-        if lv < levels - 1:
-            mid_flat = c_mid * sub_n + c_mid
-            sub_keep = np.ones(sub_q.shape[0], dtype=bool)
-            sub_keep[mid_flat] = False
-            q_list.append(sub_q[sub_keep])
-            w_list.append(sub_w[sub_keep])
-            w_cell = float(sub_w[mid_flat])
-            df1 /= float(sub_n)
-            df2 /= float(sub_n)
-        else:
-            q_list.append(sub_q)
-            w_list.append(sub_w)
-    return np.concatenate(q_list, axis=0), np.concatenate(w_list, axis=0)
+
+def _select_mesh(
+    model: LinearSpinWaveModel, n_dirs: np.ndarray, b_rec: np.ndarray, nk_tup: Tuple[int, ...]
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]:
+    """Returns `(q, weights, psi0, gap, highest magnon energy)`; dense around the soft point if the gap is small."""
+    q_g, w_g = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=False)
+    psi0, min_w, max_w, arg = _eval_rpa_psi_and_phi(model, n_dirs, q_g, w_g, temperature_K=None)
+    if len(nk_tup) in (2, 3) and min_w < 0.05 * max(0.0, max_w - min_w):
+        q_g, w_g = _build_soft_mesh(b_rec, nk_tup, q_g[arg])
+    return q_g, w_g, psi0, min_w, max_w
 
 
 def _auxiliary_rpa_model(base: LinearSpinWaveModel, spin_lengths: np.ndarray) -> LinearSpinWaveModel:
@@ -776,7 +776,12 @@ def _eval_rpa_psi_and_phi(
     min_w = float("inf")
     max_w = 0.0
     argmin_q = 0
-    beta = None if temperature_K is None else (1.0 / (KB_MEV_PER_K * float(temperature_K)))
+    if temperature_K is None:
+        beta: float | None = None
+    elif float(temperature_K) == 0.0:
+        beta = math.inf
+    else:
+        beta = 1.0 / (KB_MEV_PER_K * float(temperature_K))
 
     for iq in range(q_pts.shape[0]):
         d_mat, _, _ = mod.build_dynamical_matrix(q_pts[iq], spin_dirs, compiled=comp)
@@ -800,6 +805,8 @@ def _eval_rpa_psi_and_phi(
             inv_wp = 1.0 / np.maximum(wp, omega_floor_meV)
             inv_wm = 1.0 / np.maximum(wm, omega_floor_meV)
             acc += wq * (u_abs2 @ inv_wp + v_abs2 @ inv_wm)
+        elif math.isinf(beta):
+            acc += wq * np.sum(v_abs2, axis=1)
         else:
             nb_p = 1.0 / np.expm1(np.minimum(700.0, beta * np.maximum(wp, omega_floor_meV)))
             nb_m = 1.0 / np.expm1(np.minimum(700.0, beta * np.maximum(wm, omega_floor_meV)))
@@ -892,18 +899,19 @@ def solve_tyablikov_callen_tc(
     else:
         n_dirs = np.asarray(spin_dirs, dtype=np.float64).reshape(lswt_model.num_sublattices, 3)
     lswt_model.audit_stationarity(n_dirs, strict=True)
+    _check_finite(mermin_wagner_gap_tol_meV, "mermin_wagner_gap_tol_meV")
+    _check_finite(tol, "tol")
 
     b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
 
-    # First check unshifted Gamma-inclusive mesh for exact gap & Mermin-Wagner compliance
-    q_gamma, w_gamma = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=False)
     # Use mean-field reference from T=0 local molecular field: k_B T_MF = (S+1)/3 * mean(h_mol . n)
     _, h_mol, _ = lswt_model.coherent_state_energy_and_molecular_field(n_dirs)
     h_long = np.sum(h_mol * n_dirs, axis=1)
     s_arr = lswt_model.spin_lengths.copy()
     tc_mf_K = float(np.mean(((s_arr + 1.0) / 3.0) * np.maximum(0.0, h_long)) / KB_MEV_PER_K)
 
-    psi0, min_w, max_w, argmin_q = _eval_rpa_psi_and_phi(lswt_model, n_dirs, q_gamma, w_gamma, temperature_K=None)
+    # The Gamma-inclusive mesh gives the gap (Mermin-Wagner); the integrals use a mesh fitted to the gap
+    q_use, w_use, psi0, min_w, max_w = _select_mesh(lswt_model, n_dirs, b_rec, nk_tup)
     bw = max(0.0, max_w - min_w)
     has_field = float(np.max(np.abs(lswt_model.eff_field_meV))) > 1.0e-9
 
@@ -921,14 +929,20 @@ def solve_tyablikov_callen_tc(
             psi_integral_per_meV=np.full(lswt_model.num_sublattices, float("inf"), dtype=np.float64),
         )
 
-    # For 3D gapless magnets, use a half-shifted Monkhorst-Pack mesh to integrate integrable 1/q^2 cleanly.
-    # For 2D small-gap magnets, adaptively refine the cell around the soft minimum q_min.
-    if d_per == 3 and min_w <= float(mermin_wagner_gap_tol_meV):
-        q_use, w_use = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=True)
-    elif d_per == 2 and bw > 0.0 and min_w < 0.05 * bw:
-        q_use, w_use = _refine_2d_soft_cell(q_gamma, w_gamma, b_rec, (nk_tup[0], nk_tup[1]), argmin_q, levels=2, sub_n=7)
-    else:
-        q_use, w_use = q_gamma, w_gamma
+    if has_field:
+        # An external field induces <S^z> > 0 at every temperature; no zero-moment transition exists.
+        return TyablikovResult(
+            tc_K=math.nan,
+            tc_mean_field_K=tc_mf_K,
+            fluctuation_suppression_ratio=math.nan,
+            mermin_wagner_disordered=False,
+            magnon_gap_meV=float(min_w),
+            magnon_bandwidth_meV=float(bw),
+            periodic_dim=d_per,
+            critical_mode_profile=np.full(lswt_model.num_sublattices, math.nan, dtype=np.float64),
+            spin_dirs=n_dirs,
+            psi_integral_per_meV=psi0,
+        )
 
     # Homogeneous degree-1 Callen-Krein-Rutman fixed point: F_u(m_bar) = S_u(S_u + 1) / (3 Psi_u(m_bar)) = (k_B T_c) m_bar_u
     m_bar = s_arr.copy()
@@ -988,60 +1002,61 @@ def scan_tyablikov_magnetization(
     tc_res = solve_tyablikov_callen_tc(lswt_model, spin_dirs=spin_dirs, nk=nk, periodic_dim=periodic_dim)
     n_dirs = tc_res.spin_dirs
     b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
-    q_pts, weights = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=(d_per == 3))
-    if d_per == 2 and 0.0 < tc_res.magnon_gap_meV < 0.05 * tc_res.magnon_bandwidth_meV:
-        _, _, _, iq = _eval_rpa_psi_and_phi(lswt_model, n_dirs, q_pts, weights)
-        q_pts, weights = _refine_2d_soft_cell(q_pts, weights, b_rec, (nk_tup[0], nk_tup[1]), iq, levels=2, sub_n=7)
+    q_pts, weights, _, _, _ = _select_mesh(lswt_model, n_dirs, b_rec, nk_tup)
+    _check_finite(tol, "tol")
     s_arr = lswt_model.spin_lengths.copy()
     m_sub = lswt_model.num_sublattices
     has_field = float(np.max(np.abs(lswt_model.eff_field_meV))) > 1.0e-9
 
     m_out = np.zeros((t_arr.size, m_sub), dtype=np.float64)
+    converged = np.ones(t_arr.size, dtype=bool)
     m_cur = s_arr.copy()
     order = np.argsort(t_arr)
     for idx in order:
         tv = float(t_arr[idx])
-        if tv > 0.0 and (not has_field) and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K > 0.0):
+        if (not has_field) and tv > 0.0 and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K):
             m_out[idx] = 0.0
             continue
-        if tv == 0.0:
-            # T = 0 quantum zero-point contraction
-            aux = _auxiliary_rpa_model(lswt_model, s_arr)
-            comp = aux._compile_local_bond_coefficients(n_dirs)
-            phi0 = np.zeros(m_sub, dtype=np.float64)
-            for iq in range(q_pts.shape[0]):
-                d_mat, _, _ = aux.build_dynamical_matrix(q_pts[iq], n_dirs, compiled=comp)
-                col = aux.colpa_diagonalize(d_mat)
-                if col["dynamically_stable"]:
-                    v_abs2 = np.abs(col["T_paraunitary"][:m_sub, m_sub:]) ** 2
-                    phi0 += float(weights[iq]) * np.sum(v_abs2, axis=1)
-            m_t0 = np.array([callen_brillouin_spin_expectation(float(s_arr[u]), float(phi0[u])) for u in range(m_sub)])
-            m_out[idx] = m_t0
-            m_cur = m_t0.copy()
-            continue
-
+        # Fixed point m = G(m) with Anderson mixing (plain iteration converges slowly near T_c).
         m_est = np.maximum(m_cur, 0.1 * s_arr)
+        hist_m: List[np.ndarray] = []
+        hist_r: List[np.ndarray] = []
+        done = False
         for _ in range(int(max_iter)):
             aux = _auxiliary_rpa_model(lswt_model, m_est)
             phi_u, _, _, _ = _eval_rpa_psi_and_phi(aux, n_dirs, q_pts, weights, temperature_K=tv)
             if not np.all(np.isfinite(phi_u)):
-                m_est = np.zeros(m_sub, dtype=np.float64)
+                m_est = np.full(m_sub, math.nan, dtype=np.float64)
                 break
-            m_new = np.array(
+            res = np.array(
                 [callen_brillouin_spin_expectation(float(s_arr[u]), float(phi_u[u])) for u in range(m_sub)],
                 dtype=np.float64,
-            )
-            diff = float(np.max(np.abs(m_new - m_est)))
-            m_est = 0.5 * m_est + 0.5 * m_new
-            if diff <= float(tol) * float(np.max(s_arr)):
+            ) - m_est
+            hist_m.append(m_est)
+            hist_r.append(res)
+            m_next = m_est + res
+            if len(hist_r) >= 2:
+                n_h = min(4, len(hist_r))
+                dr = np.array([hist_r[-i] - hist_r[-i - 1] for i in range(1, n_h)]).T
+                dm = np.array([hist_m[-i] - hist_m[-i - 1] for i in range(1, n_h)]).T
+                gam = np.linalg.lstsq(dr, res, rcond=1.0e-10)[0]
+                m_next = m_next - (dm + dr) @ gam
+            m_next = np.clip(m_next, 0.2 * m_est, s_arr)
+            step = float(np.max(np.abs(m_next - m_est)))
+            m_est = m_next
+            if step <= float(tol) * float(np.max(s_arr)):
+                done = True
                 break
+        converged[idx] = done
         m_out[idx] = m_est
-        m_cur = m_est.copy()
+        if np.all(np.isfinite(m_est)):
+            m_cur = m_est.copy()
 
     return {
         "temperatures_K": t_arr,
         "sublattice_magnetization": m_out,
         "order_parameter_ratio": np.mean(m_out / s_arr[None, :], axis=1),
+        "converged": converged,
         "tc_K": tc_res.tc_K,
         "mermin_wagner_disordered": tc_res.mermin_wagner_disordered,
     }
@@ -1097,8 +1112,12 @@ def fit_four_state_anisotropic_exchange(
     if mode == "full_3x3_target_bond":
         u, v = int(target_bond[0]), int(target_bond[1])
         # Fit E = E0 + sum_{a,b} J_{ab} S_u^a S_v^b + D_SIA * sum_i (S_i^z)^2
-        # (Background bonds assumed constant across the 4-state set, or supply bond_shells=None)
+        #     + sum_k J_k sum_{(i, j) in shell k} S_i . S_j for background shells given via bond_shells
+        shells = [[(int(i), int(j)) for i, j in sh] for sh in (bond_shells or ())]
+        if any({i, j} == {u, v} for sh in shells for i, j in sh):
+            raise ValueError("bond_shells must not contain target_bond in mode='full_3x3_target_bond'.")
         param_names = ["E0_meV"] + [f"J_{a}{b}_meV" for a in "xyz" for b in "xyz"] + ["D_SIA_meV"]
+        param_names += [f"J_iso_shell{k}_meV" for k in range(len(shells))]
         design = np.zeros((n_cfg, len(param_names)), dtype=np.float64)
         for ic, samp in enumerate(samples):
             sv = samp.spin_vectors
@@ -1107,6 +1126,8 @@ def fit_four_state_anisotropic_exchange(
             sv_v = sv[v]
             design[ic, 1:10] = np.outer(su, sv_v).reshape(9)
             design[ic, 10] = float(np.sum(sv[:, 2] ** 2))
+            for k, sh in enumerate(shells):
+                design[ic, 11 + k] = sum(float(np.dot(sv[i], sv[j])) for i, j in sh)
     else:
         if bond_shells is None:
             shells = [[(int(target_bond[0]), int(target_bond[1]))]]

@@ -101,6 +101,9 @@ class SpinStateSpec:
     strain_slope_meV: float = 0.0
     strain_stiffness_meV: float = 0.0
     energy_levels_meV: Tuple[float, ...] | None = None
+    # L_z + 2 S_z (in mu_B, along the field) in the basis of `energy_levels_meV`; `g_factor` is then not used.
+    # When given, the field dependence is `Tr exp[-beta (E - mu_B B M_z)]` instead of a separate spin-S factor.
+    moment_matrix_muB: Tuple[Tuple[complex, ...], ...] | None = None
 
     def __post_init__(self) -> None:
         s_clean = _validate_half_integer_spin(self.spin_s)
@@ -137,6 +140,16 @@ class SpinStateSpec:
                 raise ValueError(f"energy_levels_meV must be >= 0 relative to ground state, min={e_min}.")
             lv = tuple(max(0.0, e - e_min) for e in lv)
             object.__setattr__(self, "energy_levels_meV", lv)
+        if self.moment_matrix_muB is not None:
+            mz = np.asarray(self.moment_matrix_muB, dtype=np.complex128)
+            n_lv = 0 if self.energy_levels_meV is None else len(self.energy_levels_meV)
+            if mz.shape != (n_lv, n_lv) or not np.all(np.isfinite(mz)):
+                raise ValueError(
+                    f"moment_matrix_muB must be a finite ({n_lv}, {n_lv}) matrix in the basis of energy_levels_meV."
+                )
+            if float(np.max(np.abs(mz - mz.conj().T))) > 1.0e-9 * max(1.0, float(np.max(np.abs(mz)))):
+                raise ValueError("moment_matrix_muB must be Hermitian.")
+            object.__setattr__(self, "moment_matrix_muB", tuple(tuple(complex(x) for x in row) for row in mz))
 
     @property
     def zero_field_electronic_degeneracy(self) -> int:
@@ -175,6 +188,19 @@ class SpinStateSpec:
         b = _check_finite(field_T, "field_T")
         vv_shift = -0.5 * self.van_vleck_chi_muB2_per_meV * (MUB_MEV_PER_T * b) ** 2
         zeeman_scale = abs(self.g_factor * MUB_MEV_PER_T * b)
+
+        if self.moment_matrix_muB is not None and b != 0.0:
+            h_b = np.diag(np.asarray(self.energy_levels_meV, dtype=np.float64)).astype(np.complex128)
+            h_b = h_b - MUB_MEV_PER_T * b * np.asarray(self.moment_matrix_muB, dtype=np.complex128)
+            ev = np.linalg.eigvalsh(h_b)
+            if t == 0.0:
+                return float(ev[0]) + vv_shift, 0.0, float(ev[0]) + vv_shift
+            kt = KB_MEV_PER_K * t
+            w = np.exp(-(ev - ev[0]) / kt)
+            z = float(np.sum(w))
+            f_el = float(ev[0]) - kt * math.log(z) + vv_shift
+            u_el = float(np.sum(w * ev) / z) + vv_shift
+            return float(f_el), float((u_el - f_el) / t), float(u_el)
 
         if self.energy_levels_meV is not None:
             lv = np.asarray(self.energy_levels_meV, dtype=np.float64)
@@ -824,7 +850,8 @@ def compute_sco_coexistence_and_hysteresis(
 
         t_up = _find_bracketed_root(_edge, t_half, t_bounds_K[1])
         t_down = _find_bracketed_root(_edge, t_half, t_bounds_K[0])
-        hyst = float((t_up - t_down) if (t_up is not None and t_down is not None) else 0.0)
+        # NaN when one spinodal does not exist inside t_bounds_K (e.g. HS stays metastable down to T = 0)
+        hyst = float((t_up - t_down) if (t_up is not None and t_down is not None) else math.nan)
     else:
         dgamma = 0.0
         t_down = t_half
@@ -1028,6 +1055,9 @@ def build_3d_cef_spin_crossover_model(
         s2_val = float(np.real(np.vdot(v0, s2_op @ v0)))
         s_est = max(0.0, 0.5 * (-1.0 + math.sqrt(max(0.0, 1.0 + 4.0 * s2_val))))
         s_quant = 0.5 * float(round(2.0 * s_est))
+        vk = np.asarray(res.eigenvectors)[:, keep]
+        mz = vk.conj().T @ np.asarray(mod.Mz) @ vk
+        mz = 0.5 * (mz + mz.conj().T)
         return SpinStateSpec(
             label=label,
             spin_s=s_quant,
@@ -1036,10 +1066,16 @@ def build_3d_cef_spin_crossover_model(
             volume_A3=vol,
             phonon_energies_meV=tuple(float(w) for w in ph),
             energy_levels_meV=levels,
+            moment_matrix_muB=tuple(tuple(complex(x) for x in row) for row in mz),
         )
 
     ls_spec = _extract_state(ten_Dq_ls_meV, f"{sh}_LS", 0.0, volume_ls_A3, phonon_energies_ls_meV)
     hs_spec = _extract_state(ten_Dq_hs_meV, f"{sh}_HS", float(delta_e0_hl_meV), volume_hs_A3, phonon_energies_hs_meV)
+    if not (ls_spec.spin_s < hs_spec.spin_s):
+        raise ValueError(
+            f"ten_Dq_ls_meV={ten_Dq_ls_meV} gives ground state S={ls_spec.spin_s} and "
+            f"ten_Dq_hs_meV={ten_Dq_hs_meV} gives S={hs_spec.spin_s}; low-spin state must have smaller spin."
+        )
     return SpinCrossoverModel(
         low_spin=ls_spec,
         high_spin=hs_spec,
@@ -1214,10 +1250,26 @@ def _lattice_sco_effective_fields(
     t = _check_finite(temperature_K, "temperature_K")
     if t <= 0.0:
         raise ValueError(f"temperature_K must be > 0 for lattice SCO thermodynamics, got {t}.")
+    if spec.model.cooperativity_gamma_meV != 0.0:
+        raise ValueError(
+            "The lattice model has its own cooperativity (j_elastic_meV); set cooperativity_gamma_meV = 0 in "
+            "SpinCrossoverModel (mean-field equivalent: Gamma = 2 * z * j_elastic_meV)."
+        )
     kt = KB_MEV_PER_K * t
-    df0 = spec.model.delta_single_ion_free_energy_meV(t, pressure_GPa=pressure_GPa, field_T=0.0)
-    delta_eff = df0 + kt * math.log(2.0)
-    h_b = spec.model.high_spin.g_factor * MUB_MEV_PER_T * spec.model.high_spin.spin_s * _check_finite(field_T, "field_T")
+    b = _check_finite(field_T, "field_T")
+    hs = spec.model.high_spin
+    # tau = +/-1 carries the thermal moment of the free ion: tanh(h_b / kT) = <S_z> / S (Brillouin function)
+    x = abs(hs.g_factor * MUB_MEV_PER_T * b) / kt
+    n_up = n_dn = 1.0
+    if hs.spin_s > 0.0 and x > 0.0:
+        k = np.arange(0.0, 2.0 * hs.spin_s + 0.5)
+        w = np.exp(-np.minimum(k * x, 700.0))
+        n_up = float(np.sum((2.0 * hs.spin_s - k) * w))
+        n_dn = float(np.sum(k * w))
+    h_b = math.copysign(0.5 * kt * math.log(n_up / n_dn), hs.g_factor * b) if n_up != n_dn else 0.0
+    # Delta f_HL(T, P, B) contains the moments of both spin states so Z_HS / Z_LS equals that of the free ion
+    df_b = spec.model.delta_single_ion_free_energy_meV(t, pressure_GPa=pressure_GPa, field_T=b)
+    delta_eff = df_b + abs(h_b) + kt * math.log1p(math.exp(-2.0 * abs(h_b) / kt))
     return float(delta_eff), float(h_b)
 
 
@@ -1229,7 +1281,9 @@ def exact_enumerate_2d_sco_cluster(
 ) -> Dict[str, float]:
     """
     Exact `3^N` configurational partition-function enumeration of the 2D cooperative SCO +
-    magnetic exchange Hamiltonian (`N <= 12`).
+    magnetic exchange Hamiltonian (`N <= 12`). Note: `energy_per_site_meV` is the thermal average
+    of the temperature-dependent effective Hamiltonian (not raw internal energy `U`; do not
+    differentiate it with respect to `T` for heat capacity).
     """
     n = spec.num_sites
     if n > 12:
@@ -1383,7 +1437,9 @@ def run_2d_spin_crossover_mc(
     n_b = int(n_bins)
     if n_b < 2:
         raise ValueError(f"n_bins must be >= 2 for batch standard errors, got {n_b}.")
-    sweeps_per_bin = max(1, int(n_sweeps) // n_b)
+    if int(n_sweeps) < n_b or int(n_therm) < 0:
+        raise ValueError(f"n_sweeps must be >= n_bins ({n_b}) and n_therm >= 0, got {n_sweeps} and {n_therm}.")
+    sweeps_per_bin = int(n_sweeps) // n_b
 
     n = spec.num_sites
     bonds, signs = spec.build_bonds_and_sublattice_signs()

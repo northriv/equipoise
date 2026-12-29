@@ -6596,7 +6596,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     tc_sq_ref = ((1.5 + 1.0) / (3.0 * float(np.mean(1.0 / w_sq_an)))) / KB_MEV_PER_K
     vdw_tc_err = abs(r_sq.tc_K - tc_sq_ref) + mw_pen
 
-    # 5. Multilayer LSWT parity + A-type AFM bilayer spin-flip critical field vs J_perp * S / (g mu_B)
+    # 5. Analytic square-FM Bloch dispersion + A-type AFM bilayer spin-flip critical field vs J_perp * S / (g mu_B)
     s_bi, j_perp_bi = 1.5, 0.25
     lay_bi = vdw_mod.VdWLayerSpec(lattice="square", spin_s=s_bi, j1_iso_meV=-2.0, sia_D_meV=-0.6, g_factor=2.0)
     int_bi = vdw_mod.VdWInterlayerSpec(j_perp_iso_meV=j_perp_bi)
@@ -6604,23 +6604,14 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     fields_bi = np.linspace(0.5 * b_flip_exact, 1.5 * b_flip_exact, 81)
     scan_bi = vdw_mod.scan_vdw_metamagnetic_field(lay_bi, n_layers=2, interlayer_spec=int_bi, fields_T=fields_bi, seed=int(seed))
     b_flip_err = abs(scan_bi["transition_fields_T"][0] - b_flip_exact) if len(scan_bi["transition_fields_T"]) == 1 else 1.0e9
-    # Cross-check monolayer dispersion directly against LinearSpinWaveModel
+    b_flip_rel = b_flip_err / b_flip_exact
+    # Closed-form analytic dispersion: omega(q) = 2 |J| S (2 - cos qx - cos qy) + 2 |D_SIA| (S - 1/2)
     mod_vdw_1 = vdw_mod.build_vdw_multilayer_lswt(lay_bi, n_layers=1)
-    j_sq_mat = np.diag([-2.0, -2.0, -2.0])
-    mod_lswt_1 = lswt_mod.LinearSpinWaveModel(
-        num_sublattices=1,
-        bonds=[
-            lswt_mod.CrystalBond(0, 0, np.array([1.0, 0.0, 0.0]), j_sq_mat),
-            lswt_mod.CrystalBond(0, 0, np.array([0.0, 1.0, 0.0]), j_sq_mat),
-        ],
-        spin_lengths=s_bi,
-        onsite_anisotropy_meV=np.diag([0.0, 0.0, -0.6]),
-    )
     q_chk = np.array([[0.0, 0.0, 0.0], [0.5, 0.7, 0.0], [math.pi, math.pi, 0.0]])
-    w_vdw = np.asarray(mod_vdw_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64)
-    w_ref = np.asarray(mod_lswt_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64)
-    lswt_disp_err = float(np.max(np.abs(w_vdw - w_ref)))
-    vdw_bi_err = worst(b_flip_err, lswt_disp_err)
+    w_vdw = np.asarray(mod_vdw_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64).reshape(-1)
+    w_analytic = 4.0 * s_bi * (2.0 - np.cos(q_chk[:, 0]) - np.cos(q_chk[:, 1])) + 2.0 * 0.6 * (s_bi - 0.5)
+    lswt_disp_rel = float(np.max(np.abs(w_vdw - w_analytic))) / float(np.max(w_analytic))
+    vdw_bi_err = worst(b_flip_rel, lswt_disp_rel)
 
     # 6. Four-state full 3x3 anisotropic exchange + SIA recovery
     rng_4s = np.random.default_rng(int(seed) + 101)
@@ -6692,7 +6683,24 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
     )
     bdg_fb = sop_mod.run_spinful_nambu_bdg(stb_fb, uniform_singlet_gap_meV=1.0, nk=(21, 21), kT=0.05, mu=0.0)
     stiff_fb = sop_mod.compute_quantum_geometric_superfluid_weight(bdg_fb)
-    js_pt_ref = 1.0 * float(stiff_fb.fubini_study_metric_avg[0, 0])
+
+    # Independent Fubini-Study quantum metric g_xx = (1 / 4) <Tr[(dP_low / dk_x)^2]> directly from H_0(k)
+    def _proj_low_fb(dkx: float) -> np.ndarray:
+        n_fb = 21
+        kf_fb = np.stack(np.meshgrid(np.arange(n_fb) / float(n_fb), np.arange(n_fb) / float(n_fb), indexing="ij"), axis=-1)
+        rxy_fb = stb_fb.wtb.r_vectors[:, :2].astype(np.float64)
+        hr_fb = stb_fb.wtb.h_r_meV / stb_fb.wtb.ndegen.astype(np.float64)[:, None, None]
+        ang_fb = 2.0 * math.pi * np.einsum("ijc,rc->ijr", kf_fb, rxy_fb) + (dkx * rxy_fb[:, 0])[None, None, :]
+        hk_fb = np.einsum("ijr,rab->ijab", np.exp(1.0j * ang_fb), hr_fb)
+        hk_fb = 0.5 * (hk_fb + np.conj(np.swapaxes(hk_fb, -2, -1)))
+        _, u_fb = np.linalg.eigh(hk_fb)
+        u_low = u_fb[:, :, :, :2]
+        return u_low @ np.conj(np.swapaxes(u_low, -2, -1))
+
+    h_kfd = 1.0e-4
+    dp_dkx = (_proj_low_fb(h_kfd) - _proj_low_fb(-h_kfd)) / (2.0 * h_kfd)
+    gxx_own = 0.25 * float(np.mean(np.real(np.trace(dp_dkx @ dp_dkx, axis1=-2, axis2=-1))))
+    js_pt_ref = 1.0 * gxx_own
     pt_rel = abs(float(stiff_fb.phase_stiffness_geometric_meV[0, 0]) - js_pt_ref) / abs(js_pt_ref)
     sop_geom_err = worst(twist_rel, pt_rel)
 
@@ -6823,12 +6831,11 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
         CheckRecord(
             "vdw_multilayer_lswt_and_bilayer_spin_flip_field",
             vdw_bi_err,
-            2.5e-2 * b_flip_exact,
-            "independent_implementation",
-            b_flip_exact,
+            2.5e-2,
+            "analytic",
+            1.0,
             subject=("vdw_magnetism",),
-            against=("lswt",),
-            reference="LinearSpinWaveModel dispersion parity and exact bilayer spin-flip field J_perp S / (g mu_B)",
+            reference="closed-form square-FM magnon dispersion and exact bilayer spin-flip field J_perp S / (g mu_B)",
         ),
         CheckRecord(
             "vdw_four_state_anisotropic_exchange_recovery",
@@ -6883,7 +6890,7 @@ def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem
         sco_sd_err / dp_hyst_exact,
         float(zb_sco["rel_l2_err"]),
         vdw_tc_err / tc_sq_ref,
-        vdw_bi_err / b_flip_exact,
+        vdw_bi_err,
         vdw_4s_err / j_4s_scale,
         sop_su2_err / chi_scale,
         sop_geom_err,
