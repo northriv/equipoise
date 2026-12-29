@@ -709,7 +709,7 @@ def _():
 @check("V32-56", "needs the C++ extension. Own eigenvalues of the hopping matrix iK (uniform flux); norm of a vector under a unitary time evolution; own exact diagonalisation of the open spin-1 chain of four sites")
 def _():
     try: import equipoise_cpp as c
-    except ImportError: return True, "not run: the C++ extension is not built"
+    except ImportError: return None, "not run: the C++ extension is not built"
     rng = _rng(56); L, k = int(rng.integers(10, 14)), rng.uniform(.15, .3); m = c.KitaevHoneycombCpp(L, L, 1., 1., 1., k); u = np.asarray(m.uniform_flux_bonds()); a = 2*np.pi*np.arange(L)/L; A, B = np.meshgrid(a, a); e = np.sort(np.sqrt(abs(1+np.exp(1j*A)+np.exp(1j*B))**2+(2*k*(np.sin(A)-np.sin(B)+np.sin(B-A)))**2).ravel()); n = np.sort(np.asarray(m.low_energy_majorana_modes(u, 2)[0]))
     m = c.KitaevHoneycombCpp(3, 3, 1., 1., 1., -.4); v = rng.normal(size=18); v /= np.linalg.norm(v); w = np.linalg.norm(np.asarray(m.propagate_majorana_chebyshev(v, 1000., True)))
     S = _S1(4); lev = np.linalg.eigvalsh(sum(S[i][a]@S[i+1][a] for i in range(3) for a in range(3))); r = c.Spin1HaldaneCpp(4, False, 1., 0., 0., 0., 0., 0).exact_sector_ed(); g = r.get("gap", r.get("lowest_gap")) if isinstance(r, dict) else r["gap"]
@@ -725,12 +725,12 @@ def _():
     return not any(bad), "two electrons; "+"; ".join(out)
 
 if __name__ == "__main__":
-    want = set(sys.argv[1:]); nf = 0
+    want = set(sys.argv[1:]); nf = ns = 0
     for ident, ref, fn in CHECKS:
         if want and ident not in want: continue
         t0 = time.time()
         try: ok, msg = fn()
         except Exception as e: ok, msg = False, f"unexpected {type(e).__name__}: {str(e)[:140]}"
-        nf += not ok
-        print(f"{'PASS' if ok else 'FAIL'} {ident:6s} {msg}   [{time.time()-t0:.1f} s]\n            ref: {ref}", flush=True)
-    print(f"{nf} failed"); sys.exit(bool(nf))
+        ns += ok is None; nf += ok is not None and not ok
+        print(f"{'SKIP' if ok is None else 'PASS' if ok else 'FAIL'} {ident:6s} {msg}   [{time.time()-t0:.1f} s]\n            ref: {ref}", flush=True)
+    print(f"{nf} failed, {ns} not run"); sys.exit(bool(nf))
