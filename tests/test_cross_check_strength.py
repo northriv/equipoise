@@ -530,5 +530,79 @@ class TestExactReferenceField(unittest.TestCase):
             CheckRecord("c", 0.0, 1.0, "self_consistency", 1.0, exact_reference="ED")
 
 
+class TestVdWSCOMagnetismAndSpinOrbitPairingStrength(unittest.TestCase):
+    """Negative controls ensuring the 30th suite's checks reject wrong physical inputs."""
+
+    def test_sco_spinodal_width_rejects_shifted_cooperativity(self):
+        from equipoise.spin_crossover import (
+            GPA_A3_TO_MEV,
+            SpinCrossoverModel,
+            SpinStateSpec,
+            compute_sco_coexistence_and_hysteresis,
+        )
+        from equipoise.units import KB_MEV_PER_K
+
+        ls = SpinStateSpec(label="LS", spin_s=0.0, e0_meV=0.0, volume_A3=46.0)
+        hs = SpinStateSpec(label="HS", spin_s=2.0, orbital_degeneracy=3, e0_meV=110.0, volume_A3=52.0)
+        kt = KB_MEV_PER_K * 200.0
+        gam_ref = 3.0 * kt
+        s_sp = math.sqrt(1.0 - 2.0 * kt / gam_ref)
+        dp_exact = 2.0 * (gam_ref * s_sp - kt * math.log((1.0 + s_sp) / (1.0 - s_sp))) / (6.0 * GPA_A3_TO_MEV)
+
+        def passes(gam_val: float) -> bool:
+            c = compute_sco_coexistence_and_hysteresis(
+                SpinCrossoverModel(low_spin=ls, high_spin=hs, cooperativity_gamma_meV=gam_val),
+                temperature_K=200.0,
+            )
+            # definition: suite tolerance 1e-8 relative on exact Slichter-Drickamer spinodal width.
+            return abs(c.hysteresis_width - dp_exact) <= 1.0e-8 * dp_exact
+
+        assert_falsifiable(passes, gam_ref, gam_ref * 1.05, what="Slichter-Drickamer spinodal hysteresis width")
+
+    def test_vdw_tyablikov_tc_rejects_shifted_xxz_anisotropy(self):
+        from equipoise.units import KB_MEV_PER_K
+        from equipoise.vdw_magnetism import VdWLayerSpec, build_vdw_multilayer_lswt, solve_tyablikov_callen_tc
+
+        nk = 24
+        qx = 2.0 * math.pi * np.arange(nk) / float(nk)
+        g1, g2 = np.meshgrid(qx, qx, indexing="ij")
+        w_ref = 1.5 * (4.0 * 0.4 + 4.0 * (2.0 - np.cos(g1) - np.cos(g2)))
+        tc_ref = ((1.5 + 1.0) / (3.0 * float(np.mean(1.0 / w_ref)))) / KB_MEV_PER_K
+
+        def passes(dj_val: float) -> bool:
+            sp = VdWLayerSpec(lattice="square", spin_s=1.5, j1_iso_meV=-2.0, j1_xxz_delta_meV=-dj_val)
+            r = solve_tyablikov_callen_tc(build_vdw_multilayer_lswt(sp, n_layers=1), nk=nk)
+            # definition: suite tolerance 1e-6 relative on Callen-Watson lattice sum.
+            return abs(r.tc_K - tc_ref) <= 1.0e-6 * tc_ref
+
+        assert_falsifiable(passes, 0.4, 0.45, what="2D anisotropic Tyablikov Callen-Watson T_C")
+
+    def test_spin_orbit_su2_parity_rejects_finite_rashba_soc(self):
+        from equipoise.fluctuation_pairing import (
+            bare_susceptibility,
+            hubbard_kernel,
+            layered_stack_wannier,
+            normal_state,
+            rpa_susceptibility,
+        )
+        from equipoise.spin_orbit_pairing import SpinorTightBinding, compute_spinful_pauli_rpa
+
+        wtb = layered_stack_wannier(t=100.0, t_prime=-25.0, n_layers=1)
+        kern = hubbard_kernel(wtb.orbital_site_indices, U=220.0)
+        ns = normal_state(wtb, nk=(8, 8), kT=20.0, mu=-30.0)
+        rpa_ref = rpa_susceptibility(bare_susceptibility(ns, kern.pairs, use_cpp=False), kern)
+        assert rpa_ref.chi_spin is not None
+        scale = float(np.max(np.abs(rpa_ref.chi_spin)))
+
+        def passes(rashba_val: float) -> bool:
+            stb = SpinorTightBinding.from_spinless_wannier(wtb, rashba_soc=rashba_val)
+            rpa_sp = compute_spinful_pauli_rpa(stb, kern, nk=(8, 8), kT=20.0, mu=-30.0)
+            assert rpa_sp.chi_pauli is not None
+            # definition: suite tolerance 1e-10 relative on SU(2) spin-RPA parity.
+            return float(np.max(np.abs(rpa_sp.chi_pauli[:, :, 1::4, 1::4] - rpa_ref.chi_spin))) <= 1.0e-10 * scale
+
+        assert_falsifiable(passes, 0.0, 20.0, what="SU(2) zero-SOC spinful Pauli RPA parity")
+
+
 if __name__ == "__main__":
     unittest.main()

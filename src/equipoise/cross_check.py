@@ -6496,6 +6496,366 @@ def _suite_cpp_python_parity_and_thread_invariance(seed: int) -> CrossCheckItem:
     )
 
 
+def _suite_vdw_sco_magnetism_and_spin_orbit_pairing(seed: int) -> CrossCheckItem:
+    """
+    30th canonical cross-verification suite covering 2D van der Waals spin-crossover thermodynamics & MC,
+    Mermin–Wagner-compliant Tyablikov/Callen–RPA magnetism & 4-state exchange mapping, and
+    spin-orbit-coupled / quantum-geometric superconductivity + 2D-cRPA downfolding:
+      `spin_crossover`, `vdw_magnetism`, `spin_orbit_pairing`.
+    """
+    from . import abinitio as ab_mod
+    from . import fluctuation_pairing as fp_mod
+    from . import lswt as lswt_mod
+    from . import spin_crossover as sco_mod
+    from . import spin_orbit_pairing as sop_mod
+    from . import vdw_magnetism as vdw_mod
+    from .units import KB_MEV_PER_K, MUB_MEV_PER_T
+
+    t0 = time.perf_counter()
+
+    # 1. Non-interacting SCO Boltzmann + Clausius-Clapeyron slope vs exact closed form & FD
+    ls_spec = sco_mod.SpinStateSpec(
+        label="d6_LS",
+        spin_s=0.0,
+        orbital_degeneracy=1,
+        e0_meV=0.0,
+        volume_A3=46.0,
+        phonon_energies_meV=(35.0, 35.0, 35.0, 28.0, 28.0, 28.0),
+    )
+    hs_spec = sco_mod.SpinStateSpec(
+        label="d6_HS",
+        spin_s=2.0,
+        orbital_degeneracy=3,
+        e0_meV=110.0,
+        volume_A3=52.0,
+        phonon_energies_meV=(22.0, 22.0, 22.0, 17.0, 17.0, 17.0),
+        g_factor=2.0,
+    )
+    m_sco = sco_mod.SpinCrossoverModel(low_spin=ls_spec, high_spin=hs_spec, cooperativity_gamma_meV=0.0)
+    t_b, p_b, b_b = 260.0, 1.5, 12.0
+    kt_b = KB_MEV_PER_K * t_b
+    f_ls_an = p_b * 46.0 * sco_mod.GPA_A3_TO_MEV + kt_b * sum(
+        math.log1p(-math.exp(-w / kt_b)) for w in ls_spec.phonon_energies_meV
+    )
+    z_sp = sum(math.exp(2.0 * MUB_MEV_PER_T * b_b * ms / kt_b) for ms in (-2.0, -1.0, 0.0, 1.0, 2.0))
+    f_hs_an = (
+        110.0
+        + p_b * 52.0 * sco_mod.GPA_A3_TO_MEV
+        - kt_b * math.log(3.0 * z_sp)
+        + kt_b * sum(math.log1p(-math.exp(-w / kt_b)) for w in hs_spec.phonon_energies_meV)
+    )
+    gam_an = 1.0 / (1.0 + math.exp((f_hs_an - f_ls_an) / kt_b))
+    mf_b = sco_mod.solve_sco_mean_field(m_sco, t_b, p_b, b_b)
+    c0_sco = sco_mod.compute_sco_coexistence_and_hysteresis(m_sco, pressure_GPa=0.5)
+    dp_fd = 1.0e-4
+    cp_sco = sco_mod.compute_sco_coexistence_and_hysteresis(m_sco, pressure_GPa=0.5 + dp_fd)
+    cm_sco = sco_mod.compute_sco_coexistence_and_hysteresis(m_sco, pressure_GPa=0.5 - dp_fd)
+    assert c0_sco.clapeyron_dT_dP_K_per_GPa is not None and cp_sco.t_half_K is not None and cm_sco.t_half_K is not None
+    fd_clap = (cp_sco.t_half_K - cm_sco.t_half_K) / (2.0 * dp_fd)
+    sco_boltz_err = worst(
+        abs(mf_b.gamma_equilibrium - gam_an),
+        abs(c0_sco.clapeyron_dT_dP_K_per_GPa - fd_clap) / abs(fd_clap),
+    )
+
+    # 2. Cooperative Slichter-Drickamer spinodal hysteresis width vs exact analytical formula
+    t_sd = 200.0
+    kt_sd = KB_MEV_PER_K * t_sd
+    gam_sd = 3.0 * kt_sd
+    m_sd = sco_mod.SpinCrossoverModel(low_spin=ls_spec, high_spin=hs_spec, cooperativity_gamma_meV=gam_sd)
+    c_sd = sco_mod.compute_sco_coexistence_and_hysteresis(m_sd, temperature_K=t_sd)
+    s_sp = math.sqrt(1.0 - 2.0 * kt_sd / gam_sd)
+    df_sp_an = gam_sd * s_sp - kt_sd * math.log((1.0 + s_sp) / (1.0 - s_sp))
+    dp_hyst_exact = 2.0 * df_sp_an / (m_sd.delta_volume_A3 * sco_mod.GPA_A3_TO_MEV)
+    sco_sd_err = abs(c_sd.hysteresis_width - dp_hyst_exact)
+
+    # 3. 2D 3x3 cooperative SCO + magnetic exchange MC vs exact 3^9 enumeration
+    lat_spec = sco_mod.LatticeSCOSpec(model=m_sco, lattice="square", l1=3, l2=3, j_elastic_meV=1.8, j_magnetic_meV=-1.4)
+    temps_mc = [180.0, 220.0, 260.0]
+    mc_sco = sco_mod.run_2d_spin_crossover_mc(
+        lat_spec, temps_mc, pressure_GPa=0.5, field_T=0.0, n_therm=1200, n_sweeps=6000, n_bins=12, seed=int(seed)
+    )
+    ex_gammas = np.array(
+        [sco_mod.exact_enumerate_2d_sco_cluster(lat_spec, tv, pressure_GPa=0.5, field_T=0.0)["gamma_hs"] for tv in temps_mc],
+        dtype=np.float64,
+    )
+    zb_sco = batch_zscore(mc_sco.gamma_hs_bins, ex_gammas)
+    sco_mc_scale = float(np.linalg.norm(ex_gammas))
+    sco_mc_eb = float(zb_sco["rel_l2_sem"]) * sco_mc_scale
+    sco_mc_z = float(zb_sco["z"])
+
+    # 4. 2D Mermin-Wagner T_C = 0 for isotropic Heisenberg & exact S=3/2 XXZ Callen-Watson integral
+    iso_hc = vdw_mod.VdWLayerSpec(lattice="honeycomb", spin_s=1.5, j1_iso_meV=-2.0, sia_D_meV=0.0)
+    r_mw = vdw_mod.solve_tyablikov_callen_tc(vdw_mod.build_vdw_multilayer_lswt(iso_hc, n_layers=1), nk=20)
+    mw_pen = 0.0 if (r_mw.mermin_wagner_disordered and r_mw.tc_K == 0.0) else 1.0e9
+    j_fm, dj_sq, nk_sq = 2.0, 0.4, 32
+    sq_aniso = vdw_mod.VdWLayerSpec(lattice="square", spin_s=1.5, j1_iso_meV=-j_fm, j1_xxz_delta_meV=-dj_sq)
+    r_sq = vdw_mod.solve_tyablikov_callen_tc(vdw_mod.build_vdw_multilayer_lswt(sq_aniso, n_layers=1), nk=nk_sq)
+    qx_s = 2.0 * math.pi * np.arange(nk_sq) / float(nk_sq)
+    g1_s, g2_s = np.meshgrid(qx_s, qx_s, indexing="ij")
+    w_sq_an = 1.5 * (4.0 * dj_sq + 2.0 * j_fm * (2.0 - np.cos(g1_s) - np.cos(g2_s)))
+    tc_sq_ref = ((1.5 + 1.0) / (3.0 * float(np.mean(1.0 / w_sq_an)))) / KB_MEV_PER_K
+    vdw_tc_err = abs(r_sq.tc_K - tc_sq_ref) + mw_pen
+
+    # 5. Multilayer LSWT parity + A-type AFM bilayer spin-flip critical field vs J_perp * S / (g mu_B)
+    s_bi, j_perp_bi = 1.5, 0.25
+    lay_bi = vdw_mod.VdWLayerSpec(lattice="square", spin_s=s_bi, j1_iso_meV=-2.0, sia_D_meV=-0.6, g_factor=2.0)
+    int_bi = vdw_mod.VdWInterlayerSpec(j_perp_iso_meV=j_perp_bi)
+    b_flip_exact = (j_perp_bi * s_bi) / (lay_bi.g_factor * MUB_MEV_PER_T)
+    fields_bi = np.linspace(0.5 * b_flip_exact, 1.5 * b_flip_exact, 81)
+    scan_bi = vdw_mod.scan_vdw_metamagnetic_field(lay_bi, n_layers=2, interlayer_spec=int_bi, fields_T=fields_bi, seed=int(seed))
+    b_flip_err = abs(scan_bi["transition_fields_T"][0] - b_flip_exact) if len(scan_bi["transition_fields_T"]) == 1 else 1.0e9
+    # Cross-check monolayer dispersion directly against LinearSpinWaveModel
+    mod_vdw_1 = vdw_mod.build_vdw_multilayer_lswt(lay_bi, n_layers=1)
+    j_sq_mat = np.diag([-2.0, -2.0, -2.0])
+    mod_lswt_1 = lswt_mod.LinearSpinWaveModel(
+        num_sublattices=1,
+        bonds=[
+            lswt_mod.CrystalBond(0, 0, np.array([1.0, 0.0, 0.0]), j_sq_mat),
+            lswt_mod.CrystalBond(0, 0, np.array([0.0, 1.0, 0.0]), j_sq_mat),
+        ],
+        spin_lengths=s_bi,
+        onsite_anisotropy_meV=np.diag([0.0, 0.0, -0.6]),
+    )
+    q_chk = np.array([[0.0, 0.0, 0.0], [0.5, 0.7, 0.0], [math.pi, math.pi, 0.0]])
+    w_vdw = np.asarray(mod_vdw_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64)
+    w_ref = np.asarray(mod_lswt_1.solve_spectrum(q_chk)["omegas_meV"], dtype=np.float64)
+    lswt_disp_err = float(np.max(np.abs(w_vdw - w_ref)))
+    vdw_bi_err = worst(b_flip_err, lswt_disp_err)
+
+    # 6. Four-state full 3x3 anisotropic exchange + SIA recovery
+    rng_4s = np.random.default_rng(int(seed) + 101)
+    j_true_4s = np.array([[-1.8, 0.25, -0.15], [-0.25, -1.6, 0.30], [0.15, 0.30, -2.1]], dtype=np.float64)
+    d_sia_4s = -0.35
+    samps_4s = []
+    for ic in range(20):
+        vv = rng_4s.normal(size=(2, 3))
+        vv = 1.5 * vv / np.linalg.norm(vv, axis=1, keepdims=True)
+        ev = -125.0 + float(vv[0] @ j_true_4s @ vv[1]) + d_sia_4s * float(np.sum(vv[:, 2] ** 2))
+        samps_4s.append(vdw_mod.SpinConfigEnergySample(spin_vectors=vv, energy=ev))
+    fit_4s = vdw_mod.fit_four_state_anisotropic_exchange(samps_4s, mode="full_3x3_target_bond", target_bond=(0, 1))
+    j_4s_scale = float(np.max(np.abs(j_true_4s)))
+    vdw_4s_err = worst(float(np.max(np.abs(fit_4s["j_tensor_3x3_meV"] - j_true_4s))), abs(fit_4s["d_sia_meV"] - d_sia_4s))
+
+    # 7. Spin-orbit pairing SU(2) zero-SOC parity vs fluctuation_pairing
+    wtb_sq = fp_mod.layered_stack_wannier(t=100.0, t_prime=-25.0, n_layers=1)
+    stb_su2 = sop_mod.SpinorTightBinding.from_spinless_wannier(wtb_sq)
+    kern_sq = fp_mod.hubbard_kernel(wtb_sq.orbital_site_indices, U=220.0)
+    ns_fp = fp_mod.normal_state(wtb_sq, nk=(8, 8), kT=20.0, mu=-30.0)
+    x0_fp = fp_mod.bare_susceptibility(ns_fp, kern_sq.pairs, use_cpp=False)
+    rpa_fp = fp_mod.rpa_susceptibility(x0_fp, kern_sq)
+    rpa_sp = sop_mod.compute_spinful_pauli_rpa(stb_su2, kern_sq, nk=(8, 8), kT=20.0, mu=-30.0)
+    assert rpa_sp.chi_pauli is not None and rpa_fp.chi_spin is not None and rpa_fp.chi_charge is not None
+    chi_scale = float(np.max(np.abs(rpa_fp.chi_spin)))
+    sop_su2_err = worst(
+        float(np.max(np.abs(rpa_sp.chi_pauli[:, :, 0::4, 0::4] - rpa_fp.chi_charge))),
+        float(np.max(np.abs(rpa_sp.chi_pauli[:, :, 1::4, 1::4] - rpa_fp.chi_spin))),
+        abs(rpa_sp.alpha_spin - rpa_fp.alpha_spin),
+        abs(rpa_sp.alpha_charge - rpa_fp.alpha_charge),
+    )
+
+    # 8. Spinful quantum-geometric superfluid stiffness vs phase-twist FD & Peotta-Torma flat-band metric
+    stb_rash = sop_mod.SpinorTightBinding.from_spinless_wannier(wtb_sq, rashba_soc=30.0)
+    bdg_rash = sop_mod.run_spinful_nambu_bdg(stb_rash, uniform_singlet_gap_meV=20.0, nk=(10, 10), kT=5.0, mu=-25.0)
+    stiff_rash = sop_mod.compute_quantum_geometric_superfluid_weight(bdg_rash)
+
+    def _omega_twist(qx_p: float) -> float:
+        n1_t, n2_t = 10, 10
+        ns_t = 2
+        kf = np.stack(np.meshgrid(np.arange(n1_t) / float(n1_t), np.arange(n2_t) / float(n2_t), indexing="ij"), axis=-1)
+        rxy = stb_rash.wtb.r_vectors[:, :2].astype(np.float64)
+        hr_e = stb_rash.wtb.h_r_meV / stb_rash.wtb.ndegen.astype(np.float64)[:, None, None]
+        eye2 = np.eye(ns_t, dtype=np.complex128)
+        ap = 2.0 * math.pi * np.einsum("ijc,rc->ijr", kf, rxy) + (0.5 * qx_p * rxy[:, 0])[None, None, :]
+        ah = -2.0 * math.pi * np.einsum("ijc,rc->ijr", kf, rxy) + (0.5 * qx_p * rxy[:, 0])[None, None, :]
+        hp = np.einsum("ijr,rab->ijab", np.exp(1.0j * ap), hr_e) - (-25.0) * eye2[None, None, :, :]
+        hh = np.einsum("ijr,rab->ijab", np.exp(1.0j * ah), hr_e) - (-25.0) * eye2[None, None, :, :]
+        hp = 0.5 * (hp + np.conj(np.swapaxes(hp, -2, -1)))
+        hh = 0.5 * (hh + np.conj(np.swapaxes(hh, -2, -1)))
+        hb = np.zeros((n1_t, n2_t, 4, 4), dtype=np.complex128)
+        hb[:, :, :2, :2] = hp
+        hb[:, :, :2, 2:] = bdg_rash.delta_k
+        hb[:, :, 2:, :2] = np.conj(np.swapaxes(bdg_rash.delta_k, -2, -1))
+        hb[:, :, 2:, 2:] = -np.swapaxes(hh, -2, -1)
+        hb = 0.5 * (hb + np.conj(np.swapaxes(hb, -2, -1)))
+        ev_t = np.linalg.eigvalsh(hb)
+        tr_p = np.real(np.trace(hp, axis1=-2, axis2=-1))
+        xt = np.abs(ev_t) / 10.0
+        l2c = xt + np.log1p(np.exp(-2.0 * np.minimum(xt, 350.0)))
+        return float(0.5 * np.mean(tr_p - 5.0 * np.sum(l2c, axis=-1)))
+
+    hq = 1.0e-3
+    js_fd = (-_omega_twist(2.0 * hq) + 16.0 * _omega_twist(hq) - 30.0 * _omega_twist(0.0) + 16.0 * _omega_twist(-hq) - _omega_twist(-2.0 * hq)) / (12.0 * hq * hq)
+    twist_rel = abs(float(stiff_rash.phase_stiffness_total_meV[0, 0]) - js_fd) / abs(js_fd)
+
+    stb_fb = sop_mod.SpinorTightBinding.two_band_topological_flat_band(
+        gap_meV=400.0, flatness_ratio=0.0, m_mass=1.0, mu_offset_from_lower_meV=0.0, nk_flatten=21
+    )
+    bdg_fb = sop_mod.run_spinful_nambu_bdg(stb_fb, uniform_singlet_gap_meV=1.0, nk=(21, 21), kT=0.05, mu=0.0)
+    stiff_fb = sop_mod.compute_quantum_geometric_superfluid_weight(bdg_fb)
+    js_pt_ref = 1.0 * float(stiff_fb.fubini_study_metric_avg[0, 0])
+    pt_rel = abs(float(stiff_fb.phase_stiffness_geometric_meV[0, 0]) - js_pt_ref) / abs(js_pt_ref)
+    sop_geom_err = worst(twist_rel, pt_rel)
+
+    # 9. 2D-cRPA two-stage identity + Ising-SOC in-plane Pauli critical field enhancement
+    blks_dp = {
+        (0, 0, 0): np.array([[0.0, 120.0], [120.0, -450.0]], dtype=np.complex128),
+        (1, 0, 0): np.array([[-80.0, 40.0], [40.0, -150.0]], dtype=np.complex128),
+        (-1, 0, 0): np.array([[-80.0, 40.0], [40.0, -150.0]], dtype=np.complex128),
+        (0, 1, 0): np.array([[-80.0, -40.0], [-40.0, -150.0]], dtype=np.complex128),
+        (0, -1, 0): np.array([[-80.0, -40.0], [-40.0, -150.0]], dtype=np.complex128),
+    }
+    rl_dp = sorted(blks_dp.keys())
+    wtb_dp = ab_mod.WannierTightBinding(
+        num_wann=2,
+        r_vectors=np.array(rl_dp, dtype=np.int64),
+        ndegen=np.ones(len(rl_dp), dtype=np.int64),
+        h_r_meV=np.array([blks_dp[r] for r in rl_dp], dtype=np.complex128),
+        orbital_site_indices=[0, 1],
+        orbital_labels=["d", "p"],
+    )
+    crpa_res = sop_mod.compute_2d_crpa_screened_interactions(
+        wtb_dp, target_orbitals=(0,), u_bare_onsite_meV=(6000.0, 3000.0), v_2d_long_range_meV=500.0, nk=(8, 8), kT=25.0
+    )
+    wtb_is = fp_mod.layered_stack_wannier(t=100.0, t_prime=0.0, n_layers=1)
+    stb_is = sop_mod.SpinorTightBinding.from_spinless_wannier(wtb_is, ising_soc=50.0, ising_bond_axis="x")
+    ising_res = sop_mod.compute_ising_pauli_critical_field(stb_is, kT_c0=6.0, kT_eval=1.5, nk=16)
+    ising_pen = 0.0 if ising_res["pauli_enhancement_ratio"] > 2.0 else 1.0
+    crpa_err = crpa_res.two_stage_identity_residual + ising_pen
+
+    checks = (
+        CheckRecord(
+            "sco_noninteracting_boltzmann_and_clapeyron",
+            sco_boltz_err,
+            1.0e-6,
+            "analytic",
+            1.0,
+            subject=("spin_crossover",),
+            reference="closed-form multi-phonon + Zeeman Boltzmann fraction and Clapeyron dT_{1/2}/dP = dV/dS",
+        ),
+        CheckRecord(
+            "sco_slichter_drickamer_spinodal_and_maxwell_jump",
+            sco_sd_err,
+            1.0e-8 * dp_hyst_exact,
+            "analytic",
+            dp_hyst_exact,
+            subject=("spin_crossover",),
+            reference="Slichter-Drickamer exact spinodal width 2*(Gamma*s - kT*ln((1+s)/(1-s))) / dV",
+        ),
+        CheckRecord(
+            "sco_2d_cooperative_mc_vs_exact_3x3_enumeration",
+            sco_mc_z,
+            4.0,
+            "independent_implementation",
+            sco_mc_scale,
+            subject=("spin_crossover",),
+            against=("inline_exact_enumeration",),
+            reference="exact 3^9 configurational partition sum of 3x3 cooperative SCO + magnetic cluster",
+            error_bar=sco_mc_eb,
+            exact_reference="exact_enumeration",
+        ),
+        CheckRecord(
+            "vdw_tyablikov_mermin_wagner_and_exact_callen_integral",
+            vdw_tc_err,
+            1.0e-6 * tc_sq_ref,
+            "analytic",
+            tc_sq_ref,
+            subject=("vdw_magnetism",),
+            reference="2D Mermin-Wagner T_C = 0 and exact Callen-Watson lattice integral for S=3/2 XXZ FM",
+        ),
+        CheckRecord(
+            "vdw_multilayer_lswt_and_bilayer_spin_flip_field",
+            vdw_bi_err,
+            2.5e-2 * b_flip_exact,
+            "independent_implementation",
+            b_flip_exact,
+            subject=("vdw_magnetism",),
+            against=("lswt",),
+            reference="LinearSpinWaveModel dispersion parity and exact bilayer spin-flip field J_perp S / (g mu_B)",
+        ),
+        CheckRecord(
+            "vdw_four_state_anisotropic_exchange_recovery",
+            vdw_4s_err,
+            1.0e-10 * j_4s_scale,
+            "analytic",
+            j_4s_scale,
+            subject=("vdw_magnetism",),
+            reference="exact recovery of synthetic 3x3 J_{ab} + D_SIA from non-collinear supercell energies",
+        ),
+        CheckRecord(
+            "spin_orbit_pairing_su2_parity_vs_fluctuation_pairing",
+            sop_su2_err,
+            1.0e-10 * chi_scale,
+            "independent_implementation",
+            chi_scale,
+            subject=("spin_orbit_pairing",),
+            against=("fluctuation_pairing",),
+            reference="zero-SOC SU(2) 4Px4P Pauli RPA parity with fluctuation_pairing.rpa_susceptibility",
+        ),
+        CheckRecord(
+            "spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric",
+            sop_geom_err,
+            5.0e-3,
+            "analytic",
+            1.0,
+            subject=("spin_orbit_pairing",),
+            reference="4th-order phase-twist d^2 Omega/dQ^2 and Peotta-Torma flat-band metric stiffness",
+        ),
+        CheckRecord(
+            "spin_orbit_crpa_two_stage_identity_and_ising_pauli_enhancement",
+            crpa_err,
+            1.0e-11,
+            "analytic",
+            1.0,
+            subject=("spin_orbit_pairing",),
+            reference="two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and Ising-SOC Pauli enhancement",
+        ),
+    )
+
+    disc = worst(
+        sco_boltz_err,
+        sco_sd_err / dp_hyst_exact,
+        float(zb_sco["rel_l2_err"]),
+        vdw_tc_err / tc_sq_ref,
+        vdw_bi_err / b_flip_exact,
+        vdw_4s_err / j_4s_scale,
+        sop_su2_err / chi_scale,
+        sop_geom_err,
+        crpa_err,
+    )
+    tol = 3.0e-2
+    return CrossCheckItem(
+        suite="vdw_sco_magnetism_and_spin_orbit_pairing",
+        title="2D vdW Spin Crossover, Mermin-Wagner Tyablikov Magnetism & Spin-Orbit Quantum-Geometric Pairing + cRPA",
+        methods_compared=(
+            "SCO_MeanField_vs_3x3_Exact",
+            "Tyablikov_Callen_MerminWagner",
+            "Multilayer_LSWT_4State",
+            "Spinful_Pauli_RPA_SU2_Parity",
+            "QuantumGeometric_Stiffness_cRPA",
+        ),
+        metric_name="max relative discrepancy across SCO, vdW magnetism, and spin-orbit pairing checks",
+        measured_discrepancy=disc,
+        tolerance=tol,
+        passed=bool(all(c.passed for c in checks) and within(disc, tol)),
+        elapsed_s=time.perf_counter() - t0,
+        checks=checks,
+        details={
+            "sco_boltz_clapeyron_err": sco_boltz_err,
+            "sco_sd_hyst_err_GPa": sco_sd_err,
+            "sco_mc_z": sco_mc_z,
+            "sco_mc_rel_sem": float(zb_sco["rel_l2_sem"]),
+            "vdw_tc_err_K": vdw_tc_err,
+            "vdw_bilayer_flip_err_T": b_flip_err,
+            "vdw_4state_err_meV": vdw_4s_err,
+            "sop_su2_parity_err": sop_su2_err,
+            "sop_twist_rel_err": twist_rel,
+            "sop_peotta_torma_rel_err": pt_rel,
+            "crpa_two_stage_res": crpa_res.two_stage_identity_residual,
+            "ising_pauli_enhancement": ising_res["pauli_enhancement_ratio"],
+        },
+    )
+
+
 _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "kitaev_representations": ("2D Kitaev 4-way representation parity (ED / Majorana / Z2 flux / CAMPS)", _suite_kitaev_representations),
     "stabilizer_toric_code": ("2D Toric Code Pauli stabilizer vs statevector ED vs chi=1 CAMPS", _suite_stabilizer_vs_statevector),
@@ -6526,6 +6886,7 @@ _SUITE_REGISTRY: Dict[str, Tuple[str, Callable[[int], CrossCheckItem]]] = {
     "dfpt_tensors_elasticity_and_distributions": ("DFPT Dielectric LST, Nye Property Tensors, Elasticity, Distribution Quadrature, Superposition CEF, Fitting & Multiplet ED", _suite_dfpt_tensors_elasticity_and_distributions),
     "boson_jkgamma_resonance_and_frames": ("1D Bose-Hubbard JW/XXZ, J-K-Gamma Klein Duality, Statevector Floquet, Charge Components, NQR/Abragam, Frames & Versor M13", _suite_boson_jkgamma_resonance_and_frames),
     "cpp_python_parity_and_thread_invariance": ("C++20 vs Pure-Python Kernel Parity & 1-vs-4 Thread 0-ULP Determinism (Filon, t-J, SSE QMC, MPS Dynamics, CCE)", _suite_cpp_python_parity_and_thread_invariance),
+    "vdw_sco_magnetism_and_spin_orbit_pairing": ("2D vdW Spin Crossover, Mermin-Wagner Tyablikov Magnetism & Spin-Orbit Quantum-Geometric Pairing + cRPA", _suite_vdw_sco_magnetism_and_spin_orbit_pairing),
 }
 
 _SUITE_ALIASES: Dict[str, str] = {
@@ -6621,11 +6982,16 @@ _SUITE_ALIASES: Dict[str, str] = {
     "cpp": "cpp_python_parity_and_thread_invariance",
     "cpp_parity": "cpp_python_parity_and_thread_invariance",
     "thread_invariance": "cpp_python_parity_and_thread_invariance",
+    "vdw": "vdw_sco_magnetism_and_spin_orbit_pairing",
+    "sco": "vdw_sco_magnetism_and_spin_orbit_pairing",
+    "spin_crossover": "vdw_sco_magnetism_and_spin_orbit_pairing",
+    "vdw_magnetism": "vdw_sco_magnetism_and_spin_orbit_pairing",
+    "spin_orbit_pairing": "vdw_sco_magnetism_and_spin_orbit_pairing",
 }
 
 
 def list_cross_check_suites() -> List[Dict[str, str]]:
-    """Lists all 29 built-in multi-method verification suites and their descriptions."""
+    """Lists all 30 built-in multi-method verification suites and their descriptions."""
     return [
         {"suite": k, "description": desc}
         for k, (desc, _) in _SUITE_REGISTRY.items()
@@ -6665,8 +7031,8 @@ def verify_cross_methods(
     raise_on_failure: bool = False,
 ) -> CrossCheckSuiteReport:
     """
-    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 29
-    suites; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson"` for a subset).
+    Executes Equipoise's canonical multi-method cross-verification suites (`suites="all"` runs all 30
+    suites; pass a comma-separated string or list such as `suites="kitaev,thermo,filon,cce,fnv,dfpt,boson,vdw"` for a subset).
     """
     t0 = time.perf_counter()
     selected_keys = resolve_cross_check_suites(suites)

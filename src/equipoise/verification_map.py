@@ -67,7 +67,7 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
     ModuleFamily(
         "finite_t", "Finite temperature & Monte Carlo", "有限温度・モンテカルロ", "#0d9488",
         ("ftlm", "sectors", "symmetry", "tpq", "purification", "metts", "sse_qmc", "classical_mc", "spin_ice",
-         "plateaus", "disorder", "bec_qcp"),
+         "plateaus", "disorder", "bec_qcp", "vdw_magnetism"),
     ),
     ModuleFamily(
         "dynamics", "Dynamics & spectroscopy", "動的応答・分光", "#7c3aed",
@@ -78,14 +78,16 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
         "electrons", "Correlated electrons & impurities", "相関電子・不純物", "#db2777",
         ("impurity", "dmft", "fluctuation_pairing", "fluctuation_dynamic", "fluctuation_filon",
          "fluctuation_eliashberg", "fluctuation_instability", "fluctuation_flex", "fluctuation_flex_gap",
-         "fluctuation_flex_hf", "fluctuation_nmr", "broken_symmetry_rpa", "superconducting_nambu"),
+         "fluctuation_flex_hf", "fluctuation_nmr", "broken_symmetry_rpa", "superconducting_nambu",
+         "spin_orbit_pairing"),
     ),
     ModuleFamily(
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",
         ("single_ion", "downfolding", "multiplet_lattice", "cef_superposition", "abinitio", "dfpt",
          "property_tensors", "distribution_average", "elasticity", "phase_stability", "cluster_expansion",
          "melt_growth", "vapor_growth", "solid_state_synthesis", "post_growth_annealing",
-         "container_compatibility", "powder_xrd", "pourbaix_leaching", "ttt_kinetics", "fitting"),
+         "container_compatibility", "powder_xrd", "pourbaix_leaching", "ttt_kinetics", "fitting",
+         "spin_crossover"),
     ),
     ModuleFamily(
         "defects", "Defects & quantum sensing", "欠陥・量子センシング", "#65a30d",

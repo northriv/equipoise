@@ -26,14 +26,14 @@ from equipoise.cli import main as cli_main
 class TestMultiMethodCrossCheck(unittest.TestCase):
     def test_all_twelve_builtin_cross_verification_suites(self) -> None:
         suites = eq.list_cross_check_suites()
-        self.assertEqual(len(suites), 29)
+        self.assertEqual(len(suites), 30)
 
         rep = eq.verify_cross_methods("all", seed=42, raise_on_failure=True)
         self.assertTrue(rep.all_passed)
-        self.assertEqual(rep.num_passed, 29)
-        self.assertEqual(len(rep.items), 29)
+        self.assertEqual(rep.num_passed, 30)
+        self.assertEqual(len(rep.items), 30)
         tbl = rep.format_table()
-        self.assertIn("29/29 PASSED", tbl)
+        self.assertIn("30/30 PASSED", tbl)
 
         # Subset & alias resolution, checked without running the suites again: the "all" run above
         # already ran every one of them, and running 19 of them a second time took ~45 % of this test.
@@ -127,7 +127,7 @@ class TestMultiMethodCrossCheck(unittest.TestCase):
         with redirect_stdout(buf_list):
             rc_list = cli_main(["verify", "--list", "--json"])
         self.assertEqual(rc_list, 0)
-        self.assertEqual(len(json.loads(buf_list.getvalue())), 29)
+        self.assertEqual(len(json.loads(buf_list.getvalue())), 30)
 
         buf_ver = io.StringIO()
         with redirect_stdout(buf_ver):
