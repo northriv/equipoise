@@ -50,7 +50,7 @@
 <circle cx="708.9" cy="488.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>spin_ice → spin_ice
 [spin_ice_cmc_and_ewald] cmc_chi_iso_vs_exact_partition_function vs exact 2^16-state partition function susceptibility: 1.8 / 5 — WEAK: z tolerance x error bar is 0.1 x the signal</title></circle>
 <path d="M 681.2 612.2 Q 521.9 524.0 602.1 687.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.65 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.5 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 521.2 247.2 Q 487.9 422.9 489.9 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
@@ -185,11 +185,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 705.8 401.0 Q 536.4 458.2 693.2 372.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.1e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 705.8 401.0 Q 536.8 484.7 696.7 584.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.1e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="587.8" cy="682.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -435,17 +435,16 @@
 [vdw_sco_magnetism_and_spin_orbit_pairing] sco_slichter_drickamer_spinodal_and_maxwell_jump vs Slichter-Drickamer exact spinodal width 2*(Gamma*s - kT*ln((1+s)/(1-s))) / dV: 5.6e-17 / 3.8e-09</title></path>
 <path d="M 246.6 446.7 Q 424.6 481.0 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="1.4" opacity="0.75"><title>spin_crossover → inline
 [vdw_sco_magnetism_and_spin_orbit_pairing] sco_2d_cooperative_mc_vs_exact_3x3_enumeration vs exact 3^9 configurational partition sum of 3x3 cooperative SCO + magnetic cluster: 0.68 / 4</title></path>
-<path d="M 708.4 555.5 Q 549.9 490.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="2.2" opacity="0.75"><title>vdw_magnetism → analytic
+<path d="M 708.4 555.5 Q 549.9 490.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" opacity="0.75"><title>vdw_magnetism → analytic
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_tyablikov_mermin_wagner_and_exact_callen_integral vs 2D Mermin-Wagner T_C = 0 and exact Callen-Watson lattice integral for S=3/2 XXZ FM: 3.1e-13 / 1.1e-04
+[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs closed-form square-FM magnon dispersion and exact bilayer spin-flip field J_perp S / (g mu_B): 9.8e-05 / 0.025
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_four_state_anisotropic_exchange_recovery vs exact recovery of synthetic 3x3 J_{ab} + D_SIA from non-collinear supercell energies: 1.3e-13 / 2.1e-10</title></path>
-<path d="M 708.4 555.5 Q 531.5 512.1 651.7 648.9" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>vdw_magnetism → lswt
-[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs LinearSpinWaveModel dispersion parity and exact bilayer spin-flip field J_perp S / (g mu_B): 2.5e-03 / 0.081</title></path>
 <path d="M 419.8 711.7 Q 487.5 537.3 588.3 694.9" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_orbit_pairing → fluctuation_pairing
 [vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_pairing_su2_parity_vs_fluctuation_pairing vs zero-SOC SU(2) 4Px4P Pauli RPA parity with fluctuation_pairing.rpa_susceptibility: 8.9e-16 / 4.5e-12</title></path>
 <path d="M 419.8 711.7 Q 463.3 537.7 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" opacity="0.75"><title>spin_orbit_pairing → analytic
 [vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric vs 4th-order phase-twist d^2 Omega/dQ^2 and Peotta-Torma flat-band metric stiffness: 2.5e-03 / 5.0e-03
 [vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_crpa_two_stage_and_full_target_identity vs two-stage cRPA identity (I + W_r X0_t)^{-1} W_r == W_full and full-target W_r == V_bare: 3.9e-16 / 1.0e-11
-[vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_ising_pauli_critical_field_and_bdg_tc vs 4-branch spin-projector Ising H_{c2} root, SU(2) field-axis isotropy, and linearized lambda(T_c) == 1: 4.1e-10 / 1.0e-08</title></path>
+[vdw_sco_magnetism_and_spin_orbit_pairing] spin_orbit_ising_pauli_critical_field_and_bdg_tc vs 4-branch spin-projector Ising H_{c2} root, SU(2) field-axis isotropy, and linearized lambda(T_c) == 1: 2.0e-15 / 1.0e-08</title></path>
 </g>
 <circle cx="482.0" cy="438.0" r="30" fill="#ffffff" stroke="#059669" stroke-width="2.5"/>
 <text x="482.0" y="441.5" font-size="10.5" font-weight="700" text-anchor="middle" fill="#059669">Analytic</text>
@@ -487,7 +486,7 @@
 <g class="vm-node"><title>analytic_continuation: 3 strong, 4 weak checks; reference for 0</title><circle cx="681.2" cy="612.2" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="698.0" y="623.1" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(33.2 698.0 623.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">analytic_continuation</text></g>
 <g class="vm-node"><title>rixs_raman: 4 strong, 0 weak checks; reference for 0; exact reference: ED</title><circle cx="672.2" cy="625.1" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="688.2" y="637.1" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(36.9 688.2 637.1)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">rixs_raman<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
 <g class="vm-node"><title>thermal_hall: 4 strong, 2 weak checks; reference for 0; exact reference: ED</title><circle cx="662.3" cy="637.3" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="677.5" y="650.4" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(40.7 677.5 650.4)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">thermal_hall<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
-<g class="vm-node"><title>lswt: 2 strong, 0 weak checks; reference for 1</title><circle cx="651.7" cy="648.9" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="665.9" y="662.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(44.5 665.9 662.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lswt</text></g>
+<g class="vm-node"><title>lswt: 2 strong, 0 weak checks; reference for 0</title><circle cx="651.7" cy="648.9" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="665.9" y="662.9" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(44.5 665.9 662.9)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">lswt</text></g>
 <g class="vm-node"><title>resonance: 1 strong, 0 weak checks; reference for 3</title><circle cx="640.3" cy="659.7" r="5.5" fill="#7c3aed" stroke="#7c3aed" stroke-width="2"/><text x="653.6" y="674.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(48.3 653.6 674.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">resonance</text></g>
 <g class="vm-node"><title>impurity: 2 strong, 0 weak checks; reference for 2; exact reference: ED</title><circle cx="615.5" cy="679.1" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="626.7" y="695.6" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(55.9 626.7 695.6)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">impurity<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
 <g class="vm-node"><title>dmft: 2 strong, 1 weak checks; reference for 3; exact reference: ED</title><circle cx="602.1" cy="687.5" r="5.5" fill="#db2777" stroke="#db2777" stroke-width="2"/><text x="612.2" y="704.7" font-size="11.5" fill="#0f172a" text-anchor="start" dominant-baseline="middle" transform="rotate(59.7 612.2 704.7)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">dmft<tspan font-size="9.5" font-weight="700" fill="#ea580c" dx="4">ED</tspan></text></g>
@@ -547,11 +546,11 @@
 <text x="975" y="93" font-size="12.5" fill="#475569">modules checked by a strong check</text>
 <text x="975" y="124" font-size="13" font-weight="700" fill="#0f172a">Reference</text>
 <line x1="975" y1="148" x2="1009" y2="148" stroke="#059669" stroke-width="3"/>
-<text x="1017" y="152" font-size="12.5" fill="#1e293b">analytic result (81)</text>
+<text x="1017" y="152" font-size="12.5" fill="#1e293b">analytic result (82)</text>
 <line x1="975" y1="168" x2="1009" y2="168" stroke="#ea580c" stroke-width="3"/>
 <text x="1017" y="172" font-size="12.5" fill="#1e293b">independent, exact reference (85)</text>
 <line x1="975" y1="188" x2="1009" y2="188" stroke="#2563eb" stroke-width="3"/>
-<text x="1017" y="192" font-size="12.5" fill="#1e293b">independent, other method (16)</text>
+<text x="1017" y="192" font-size="12.5" fill="#1e293b">independent, other method (15)</text>
 <line x1="975" y1="208" x2="1009" y2="208" stroke="#9333ea" stroke-width="3"/>
 <text x="1017" y="212" font-size="12.5" fill="#1e293b">literature value (21)</text>
 <line x1="975" y1="228" x2="1009" y2="228" stroke="#94a3b8" stroke-width="3" stroke-dasharray="5 4"/>
@@ -582,5 +581,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-94-geb3b8a2 · 2026-12-29T12:03:41Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-100-gc7eafba · 2026-12-29T13:28:15Z</text>
 </svg>
