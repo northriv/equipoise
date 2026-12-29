@@ -38,7 +38,7 @@
 合格判定は `audit_repro_wp54.py` の `V32-1`〜`V32-57` です。環境変数 `AUDIT_SEED`（既定は 32）で無作為な条件が変わります。
 
 ```bash
-PYTHONPATH=src:cpp python docs/audits/audit_repro_wp54.py              # 全件。C++ 拡張ありで 1〜2 分、なしで 3 分ほど
+PYTHONPATH=src:cpp python docs/audits/audit_repro_wp54.py              # 全件。C++ 拡張ありで 1〜2 分、なしで 4 分ほど
 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp54.py V32-36       # 一部だけ
 ```
 
@@ -226,6 +226,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp54.py V32-36       # 一部�
 | `test_thermal_hall_and_bec_qcp.py` の `test_high_field_jkgamma_topological_magnons_and_planar_c2b_dirac_rule` | マヨラナのチャーン数の符号が逆（`V32-31`） |
 | `test_magnetization_plateaus_and_nmr.py` の `test_triangular_bernu12_one_third_uud_plateau_oya_and_2to1_nmr` | 線の順番 `[4, 8]` が誤り（`V32-41`） |
 | `test_response_tensors_and_superposition_cef.py` の `test_ligand_shell_and_stark_operators` | 差分の幅の既定値 1.0 を正解にしている（`V32-22`） |
+| `test_cross_check.py` の `test_all_twelve_builtin_cross_verification_suites` | 30 の検算のうち `kitaev_representations` だけが落ちる。Bott 指数の符号が逆（`V32-31`）。ほかの誤差は 10⁻¹⁰ 以下 |
 
 ## 正しいと確かめたもの
 
@@ -257,5 +258,6 @@ git apply docs/audits/candidate_fixes_wp54.patch
 監査用の試作なので、そのまま使わず、上の「原因」と「直し方」と合わせて見直してください。
 
 - **合格判定**: 試作の上では、試作のない `V32-8`、`V32-52`、`V32-57` が FAIL、`V32-56` が SKIP で、残りの 53 件が種 32、5、77 で PASS です（C++ 拡張なし）。
-- **C++ 側は直していません。** 拡張があると、`V32-12`、`V32-16`、`V32-44` は、C++ 側も直すまで落ちます。
-- **テスト**: （確認中）試作の上で、テスト全件を回しています。
+- **C++ 側は直していません。** 拡張があると、上の `SKIP` の `V32-56` も FAIL になり、`V32-12`、`V32-16`、`V32-44` も、C++ 側を直すまで落ちます。
+- **テスト**: C++ 拡張ありで 114 ファイルを全部回し、930 件が PASS、10 件が FAIL、8 件が SKIP でした。FAIL の 10 件は、どれも「テストの不足」の表にある、誤った値を正解にしているテストです。`cross_check` の検算は、30 のうち 29 が通ります（残る 1 つも同じ表にあります）。
+- **途中で直した試作の誤り**: 最初の版は、METTS の測定軸を毎回そろえたために反強磁性体のばらつきが増え、バンドが接する条件の熱ホール伝導度で止まりました。どちらも既存のテストが見つけたので、直すときも全部のテストを回してください。
