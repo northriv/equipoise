@@ -409,7 +409,7 @@ class TestWP41AuditRegressions(unittest.TestCase):
             dz = np.linalg.solve(jac, -rv)
             z_t = z_t + dz * min(1.0, 1.0 / max(1.0e-12, float(np.max(np.abs(dz)))))
         p1_ex, p2_ex = _softmax2(z_t[:2]), _softmax2(z_t[2:])
-        f_ratio = 0.57
+        ref_splits = sorted([p1_ex, p2_ex], key=lambda arr: float(arr[0]))
         names_t = ("Ga", "In", "Al")
         mu_eq = {names_t[i]: g_vals[f"{names_t[i]}As(s)"] + float(_mu_reg(p1_ex)[i]) for i in range(3)}
         lam_as = (g_vals["As4"] + kbt * math.log(1.0e-4)) / 4.0
@@ -420,14 +420,6 @@ class TestWP41AuditRegressions(unittest.TestCase):
             for sp_nm in stoich if sp_nm != "Ar"
         }
         p_gas["Ar"] = p_tot - sum(p_gas.values())
-        feed_t: dict[str, float] = {}
-        for sp_nm, p_v in p_gas.items():
-            for e, q in stoich[sp_nm].items():
-                feed_t[e] = feed_t.get(e, 0.0) + (p_v / p_tot) * q
-        for amt, y_p in ((1.0e-3 * f_ratio, p1_ex), (1.0e-3 * (1.0 - f_ratio), p2_ex)):
-            feed_t["As"] += amt
-            for i, e in enumerate(names_t):
-                feed_t[e] += amt * float(y_p[i])
         ss_tern = mg.SolidSolutionPhaseSpec(
             "ss",
             mg.SublatticePartitionSpec(
@@ -437,33 +429,31 @@ class TestWP41AuditRegressions(unittest.TestCase):
             ),
             {"As": 1.0},
         )
-        r_tern = vg.evaluate_cvd_deposition_point(gas, [ss_tern], feed_t, t_k, p_tot, feed_mode="elements")
-        self.assertFalse(r_tern.is_single_phase_deposition)
-        t_splits = sorted(
-            [np.array([y_d[e] for e in names_t], dtype=np.float64) for _, y_d in r_tern.immiscible_phase_splits["ss"]],
-            key=lambda arr: float(arr[0]),
-        )
-        self.assertEqual(len(t_splits), 2)
-        # analytic: multicomponent pair-split at fixed spectator Al fraction solves the scaled-pair binodal
-        # ln(x/(1-x)) + (omega_GaIn * pair_sum / k_B T) * (1 - 2x) = 0 (detects both split removal and missing pair_sum scaling).
-        y_al_mean = float(f_ratio * p1_ex[2] + (1.0 - f_ratio) * p2_ex[2])
-        pair_sum_t = 1.0 - y_al_mean
-        lo_t, hi_t = 1.0e-12, 0.5 - 1.0e-9
-        for _ in range(120):
-            mid_t = 0.5 * (lo_t + hi_t)
-            if math.log(mid_t / (1.0 - mid_t)) + (0.201 * pair_sum_t / kbt) * (1.0 - 2.0 * mid_t) < 0.0:
-                lo_t = mid_t
-            else:
-                hi_t = mid_t
-        q_lo_ref = np.array([pair_sum_t * lo_t, pair_sum_t * (1.0 - lo_t), y_al_mean], dtype=np.float64)
-        q_hi_ref = np.array([pair_sum_t * (1.0 - lo_t), pair_sum_t * lo_t, y_al_mean], dtype=np.float64)
-        tern_err = float(max(np.max(np.abs(t_splits[0] - q_lo_ref)), np.max(np.abs(t_splits[1] - q_hi_ref))))
-        assert_falsifiable(
-            lambda err: within(err, 1.0e-3),  # analytic: scaled-pair regular-solution binodal matches within 0.1%
-            tern_err,
-            0.07,
-            what="V20-8 non-degenerate 3-component ternary pair-split binodal",
-        )
+        # analytic (V20-8 / V25-1): multicomponent regular-solution flash recovers exact Newton tie-line
+        # compositions across phase shares (0.3, 0.45, 0.57, 0.8), including Al partitioning between phases.
+        for f_ratio in (0.3, 0.45, 0.57, 0.8):
+            feed_t: dict[str, float] = {}
+            for sp_nm, p_v in p_gas.items():
+                for e, q in stoich[sp_nm].items():
+                    feed_t[e] = feed_t.get(e, 0.0) + (p_v / p_tot) * q
+            for amt, y_p in ((1.0e-3 * f_ratio, p1_ex), (1.0e-3 * (1.0 - f_ratio), p2_ex)):
+                feed_t["As"] += amt
+                for i, e in enumerate(names_t):
+                    feed_t[e] += amt * float(y_p[i])
+            r_tern = vg.evaluate_cvd_deposition_point(gas, [ss_tern], feed_t, t_k, p_tot, feed_mode="elements")
+            self.assertFalse(r_tern.is_single_phase_deposition)
+            t_splits = sorted(
+                [np.array([y_d[e] for e in names_t], dtype=np.float64) for _, y_d in r_tern.immiscible_phase_splits["ss"]],
+                key=lambda arr: float(arr[0]),
+            )
+            self.assertEqual(len(t_splits), 2)
+            tern_err = float(max(np.max(np.abs(t_splits[0] - ref_splits[0])), np.max(np.abs(t_splits[1] - ref_splits[1]))))
+            assert_falsifiable(
+                lambda err: within(err, 1.0e-3),  # analytic: exact Newton 3-component tie-line phases match within 0.1%
+                tern_err,
+                0.07,
+                what=f"V20-8 non-degenerate 3-component ternary tie line (f_ratio={f_ratio})",
+            )
 
     def test_v20_9_nambu_bdg_triangular_escapes_saddle_to_chiral_d_plus_id(self) -> None:
         # analytic (V20-9): nearest-neighbor singlet pairing on a triangular lattice breaks TRS into chiral d+id

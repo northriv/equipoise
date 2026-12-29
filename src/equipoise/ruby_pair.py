@@ -420,7 +420,7 @@ class RubyPairSpec:
         """
         if not params:
             return self
-        ignore_set = set(str(x) for x in ignore_keys)
+        ignore_set = {ignore_keys} if isinstance(ignore_keys, str) else set(str(x) for x in ignore_keys)
         alias_names = {
             "J", "j", "j_biquadratic", "j_biquadratic_cm_inv", "Jz", "D", "D_cm_inv",
             "D1", "D2", "E0", "E_excited_0", "E_excited_0_cm_inv", "Delta_2E",
@@ -968,7 +968,9 @@ class RubyPairModel:
             else:
                 fl_val = float(floor)
             if dynamic_params:
-                ignore = ((floor,) if isinstance(floor, str) else ()) + tuple(ignore_keys)
+                ignore = ((floor,) if isinstance(floor, str) else ()) + (
+                    (ignore_keys,) if isinstance(ignore_keys, str) else tuple(ignore_keys)
+                )
                 mod = RubyPairModel(self.spec.with_dynamic_engine_updates(prm, ignore_keys=ignore))
             else:
                 mod = self

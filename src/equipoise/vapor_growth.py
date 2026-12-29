@@ -2433,8 +2433,14 @@ def _solve_multicomponent_regular_two_phase_split(
         km1 = kv - 1.0
         f0 = float(np.sum(z * km1))
         f1 = float(np.sum(z * km1 / np.maximum(1.0e-15, kv)))
-        if f0 <= 0.0 or f1 >= 0.0:
+        # The first K-vector is y_trial / z, for which f0 = sum(y_trial) - sum(z) is zero up to rounding: the second phase
+        # starts with a vanishing amount. A K-vector outside (f0 > 0, f1 < 0) means an amount at the end of the range.
+        if f0 <= 0.0 and f1 >= 0.0:
             return None
+        if f0 <= 0.0:
+            return 1.0e-9
+        if f1 >= 0.0:
+            return 1.0 - 1.0e-9
         lo, hi = 1.0e-9, 1.0 - 1.0e-9
         for _ in range(80):
             mid = 0.5 * (lo + hi)

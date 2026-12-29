@@ -2,11 +2,16 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
-## [Unreleased] (WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
+## [Unreleased] (WP46 + WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
 
-Remediates the WP45 (`V24-1`, `V24-2`) verification findings across variational HFB saddle-point checks with repulsive pairing interactions, `SpinModelSpec` alias/`0.0`/`None` edits, empty `custom_bonds`/`custom_hoppings` handling, reduced-$\chi^2$ Birge error scaling in `powder_xrd`, `RubyPairModel` `ignore_keys` forwarding, and Linux C++ CI Padé rounding stability; also includes WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
+Remediates the WP46 (`V25-1`) verification finding in multicomponent regular-solution tie-line flashing along with `RubyPairSpec` single-string `ignore_keys` handling and `SpinModelSpec` `replace(..., J=None)` / `with_param(..., None)` default-restoration symmetry; also includes WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
 ### Fixed
+
+- **WP46 remediation (`equipoise.vapor_growth`, `equipoise.ruby_pair`, `equipoise.lab`, `tests/test_wp46_audit_regressions.py`, `tests/test_wp45_audit_regressions.py`, `tests/test_wp41_audit_regressions.py`)**:
+  - Fixed `_rr_phi` inside `_solve_multicomponent_regular_two_phase_split` to clamp instead of aborting when `f(0) <= 0` with `f(1) < 0` (float64 rounding at iteration 0), so 3-component regular-solution tie lines and lever-rule phase shares converge accurately across phase shares (`V25-1`).
+  - Treated a single-string `ignore_keys` (e.g. `ignore_keys="D3"`) as a single key rather than iterating characters in `RubyPairSpec.with_dynamic_engine_updates` and `RubyPairModel.acceptor_thermal_factor_callable`.
+  - Restored defaults symmetrically for `dataclasses.replace(m, J=None)` and `m.with_param(..., None)` on built and loaded `SpinModelSpec` instances while raising `ValueError` for vector components in `with_param`; updated `test_v20_8_ternary_regular_solid_solution_unmixing_and_warning` to verify exact Newton tie-line compositions across four phase shares, strengthened `tests/test_wp45_audit_regressions.py`, and added `tests/test_wp46_audit_regressions.py`.
 
 - **WP45 remediation (`equipoise.superconducting_nambu`, `equipoise.lab`, `equipoise.powder_xrd`, `equipoise.ruby_pair`, `equipoise.downfolding`, `equipoise.cross_check`, `tests/test_wp45_audit_regressions.py`, `tests/test_analytic_continuation_and_mps_dynamics.py`, `tests/test_wp41_audit_regressions.py`, `tests/test_wp42_audit_regressions.py`, `tests/test_wp43_audit_regressions.py`, `tests/test_wp44_audit_regressions.py`)**:
   - Switched the `run_nambu_bdg` saddle-point check to the exact HFB variational mean-field grand potential $\Omega(d) - 2\operatorname{Re}\langle d, \phi'\rangle + \langle\phi', K\phi'\rangle$ (valid for any interaction sign) with adaptive step damping for repulsive modes (`V24-1`).

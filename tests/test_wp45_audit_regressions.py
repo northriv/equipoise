@@ -133,7 +133,14 @@ class TestWP45AuditRegressions(unittest.TestCase):
             what="V24-2 replace Jz_dimer=None restores isotropic Jz=J",
         )
 
-        # 2) J_dimer=0.0 yields zero J on triangular_2d, kagome_2d, spin1_haldane_chain, and tj_lattice
+        # 2) J_dimer=0.0 yields zero J on shastry_sutherland_2d, triangular_2d, kagome_2d, spin1_haldane_chain, and tj_lattice
+        ss_zero = eq.SpinModelSpec(family="shastry_sutherland_2d", l1=1, l2=2, J_dimer=0.0, J_prime=0.6)
+        assert_falsifiable(
+            lambda v: within(abs(v), 1.0e-12),  # definition: explicit J_dimer=0.0 on shastry_sutherland_2d gives zero dimer exchange
+            float(ss_zero.resolved_frustrated_2d_couplings()[0]),
+            1.0,
+            what="V24-2 shastry_sutherland_2d J_dimer=0.0",
+        )
         for fam, extra in (
             ("triangular_2d", dict(l1=2, l2=2, bc_x="open", bc_y="open")),
             ("kagome_2d", dict(l1=1, l2=1, bc_x="open", bc_y="open")),
@@ -147,6 +154,16 @@ class TestWP45AuditRegressions(unittest.TestCase):
             )
         self.assertTrue(within(abs(eq.SpinModelSpec(family="spin1_haldane_chain", n_sites=4, J_dimer=0.0).J), 1.0e-12))
         self.assertTrue(within(abs(eq.SpinModelSpec(family="tj_lattice", l1=2, l2=2, J_dimer=0.0).J), 1.0e-12))
+        # definition: triangular_2d requires Jx == Jy; setting only Jx != default J raises ValueError, while Jx == J succeeds
+        with self.assertRaises(ValueError):
+            eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, Jx=1.4).resolved_frustrated_2d_couplings()
+        tri_eq = eq.SpinModelSpec(family="triangular_2d", l1=2, l2=2, Jx=1.4, J=1.4).resolved_frustrated_2d_couplings()
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: matching Jx=J=1.4 resolves isotropic exchange 1.4
+            abs(float(tri_eq[0]) - 1.4),
+            1.4,
+            what="V24-2 triangular_2d Jx=J=1.4",
+        )
 
         # 3) Loaded default-J model edited via replace(m, J=0.0) gives J=0.0
         m_loaded = eq.SpinModelSpec.from_dict(json.loads(json.dumps(eq.SpinModelSpec(**ss_base, Jz_prime=0.3).to_dict())))
@@ -206,6 +223,53 @@ class TestWP45AuditRegressions(unittest.TestCase):
         )
         self.assertTrue(any("reduced chi^2" in w for w in r_mis.warnings))
         self.assertGreater(r_mis.volume_fraction_errors["Al"], 0.02)  # definition: Birge-scaled SE reflects model mismatch
+
+    def test_v24_2_replace_inter_dimer_alias_on_built_model(self) -> None:
+        # definition (WP46/V24-2): dataclasses.replace with J_inter/Jz_inter on directly built shastry_sutherland_2d specs
+        m = eq.SpinModelSpec(
+            family="shastry_sutherland_2d", l1=1, l2=2, bc_x="open", bc_y="open",
+            J_dimer=1.1, J_inter=0.6, Jz_inter=0.8,
+        )
+        m_jp = dataclasses.replace(m, J_inter=0.35)
+        m_jzp = dataclasses.replace(m, Jz_inter=0.45)
+        m_jp_none = dataclasses.replace(m, J_inter=None)
+        m_jzp_none = dataclasses.replace(m, Jz_inter=None)
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: replace(m, J_inter=0.35) updates J_prime to 0.35
+            abs(float(m_jp.resolved_frustrated_2d_couplings()[2]) - 0.35),
+            0.25,
+            what="replace J_inter=0.35 on built shastry_sutherland_2d",
+        )
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: replace(m, Jz_inter=0.45) updates Jz_prime to 0.45
+            abs(float(m_jzp.resolved_frustrated_2d_couplings()[3]) - 0.45),
+            0.35,
+            what="replace Jz_inter=0.45 on built shastry_sutherland_2d",
+        )
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: replace(m, J_inter=None) restores default J_prime=0.5
+            abs(float(m_jp_none.resolved_frustrated_2d_couplings()[2]) - 0.5),
+            0.1,
+            what="replace J_inter=None restores default J_prime=0.5",
+        )
+        assert_falsifiable(
+            lambda err: within(err, 1.0e-12),  # definition: replace(m, Jz_inter=None) restores isotropic Jz_prime == J_prime
+            abs(float(m_jzp_none.resolved_frustrated_2d_couplings()[3]) - 0.6),
+            0.2,
+            what="replace Jz_inter=None restores isotropic Jz_prime=J_prime",
+        )
+
+    def test_ruby_ignore_keys_given_as_one_string(self) -> None:
+        # definition (WP46): passing ignore_keys as a single str ("D_4A2") ignores that exact key without splitting into characters
+        rm = rp.RubyPairModel("4nn")
+        with self.assertRaisesRegex(ValueError, "ignore_keys"):
+            rm.spec.with_dynamic_engine_updates({"D_4A2": 1.25})
+        updated = rm.spec.with_dynamic_engine_updates({"D_4A2": 1.25}, ignore_keys="D_4A2")
+        self.assertEqual(updated.pair_type, rm.spec.pair_type)
+        with self.assertRaisesRegex(ValueError, "ignore_keys"):
+            rm.spec.with_dynamic_engine_updates({"J_4m": 1.25}, ignore_keys="D_4A2")
+        fn = rm.acceptor_thermal_factor_callable(dynamic_params=True, ignore_keys="D_4A2")
+        self.assertGreater(float(fn(50.0, {"D_4A2": 1.25})), 0.0)
 
 
 if __name__ == "__main__":

@@ -2697,8 +2697,8 @@ class SpinModelSpec:
         kw["metadata"] = meta
         return cls(**kw)
 
-    def with_param(self, param_name: str, value: float) -> "SpinModelSpec":
-        """Returns a copy with `param_name` updated (for 1D parameter scans)."""
+    def with_param(self, param_name: str, value: float | None) -> "SpinModelSpec":
+        """Returns a copy with `param_name` updated (for 1D parameter scans); `None` restores the parameter default."""
         d = self.to_dict()
         d.pop("P", None)
         d.pop("local_hilbert_dim", None)
@@ -2747,6 +2747,56 @@ class SpinModelSpec:
                 f"Cannot scan or override scalar 'J' on {self.family!r} when explicit Jx/Jy are set; "
                 "scan Jx/Jy or construct the spec with J and Jz."
             )
+        if value is None:
+            if p in ("Bx", "By", "Bz", "hx", "hz", "Ba", "Bb", "Bc", "Bc_star", "Dx", "Dy", "Dz"):
+                raise ValueError(
+                    f"Cannot set vector component {p!r} to None in with_param; pass 0.0 instead."
+                )
+            scalar_and_int_keys = {
+                "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
+                "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c", "mu_b",
+                "t", "t_perp", "t_prime", "U", "V", "V_prime",
+                "beta_bq", "D_aniso", "mu", "beta", "D",
+                "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
+                "J_K", "J_H", "U_c", "t_f",
+                "J_perp", "V_perp", "V_intra", "delta_eps_inner",
+                "J_prime", "Jz_prime", "J_dimer", "Jz_dimer", "J_inter", "Jz_inter",
+                "pinning_field", "alpha_nn", "three_site_scale", "U_parent",
+                "include_three_site", "n_elec", "n_up", "n_down", "n_holes",
+                "sz_target", "two_sz", "n_bosons", "n_max",
+            }
+            if p not in scalar_and_int_keys:
+                raise ValueError(f"Unsupported scan parameter {param_name!r}")
+            alias_to_canon = {
+                "beta": "beta_bq",
+                "D": "D_aniso",
+                "J_dimer": "J",
+                "Jz_dimer": "Jz",
+                "J_inter": "J_prime",
+                "Jz_inter": "Jz_prime",
+            }
+            canon_to_alias = {v: k for k, v in alias_to_canon.items()}
+            mapped_p = alias_to_canon.get(p, p)
+            d[mapped_p] = None
+            if p != mapped_p:
+                d.pop(p, None)
+            paired = canon_to_alias.get(mapped_p)
+            exp_set.discard(p)
+            exp_set.discard(mapped_p)
+            if paired is not None:
+                d.pop(paired, None)
+                exp_set.discard(paired)
+            saved_v = meta.get("_saved_values")
+            if isinstance(saved_v, Mapping):
+                drop_sv = {p, mapped_p}
+                if paired is not None:
+                    drop_sv.add(paired)
+                if mapped_p in ("sz_target", "two_sz"):
+                    drop_sv.update(("sz_target", "two_sz"))
+                meta["_saved_values"] = {k: v for k, v in saved_v.items() if k not in drop_sv}
+            meta["explicit_keys"] = sorted(exp_set)
+            d["metadata"] = meta
+            return SpinModelSpec.from_dict(d)
         if p in (
             "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
             "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c", "mu_b",
@@ -2859,7 +2909,7 @@ class SpinModelSpec:
             exp_set.add("Dm")
         else:
             raise ValueError(f"Unsupported scan parameter {param_name!r}")
-        if exp_set:
+        if "explicit_keys" in meta or exp_set:
             meta["explicit_keys"] = sorted(exp_set)
         d["metadata"] = meta
         return SpinModelSpec.from_dict(d)
@@ -2889,8 +2939,13 @@ _orig_spin_model_spec_init = SpinModelSpec.__init__
 
 
 def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any) -> None:
-    from dataclasses import fields as _dc_fields
+    from dataclasses import MISSING as _MISSING, fields as _dc_fields
 
+    non_none_defaults = {
+        f_info.name: f_info.default
+        for f_info in _dc_fields(self)
+        if f_info.default is not _MISSING and f_info.default is not None
+    }
     raw_meta = kwargs.get("metadata")
     is_dc_replace = (
         not args
@@ -2906,6 +2961,7 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             if k != "metadata" and k in prev_vals and not _same_spec_field_value(v, prev_vals[k])
         }
         explicit = prev_exp | changed
+        cleared_to_default: set[str] = set()
         if "sz_target" in changed and "two_sz" not in changed:
             kwargs["two_sz"] = None
             explicit.discard("two_sz")
@@ -2927,38 +2983,78 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
+            if kwargs["J"] is None:
+                kwargs["J"] = type(self).J
+                explicit.discard("J")
+                explicit.discard("J_dimer")
+                cleared_to_default.update(("J", "J_dimer"))
         if "J_dimer" in changed and "J" not in changed:
             # None means "not given": restore the field default so __post_init__ applies the family default.
             kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else type(self).J
             explicit.discard("J")
             if kwargs["J_dimer"] is None:
                 explicit.discard("J_dimer")
+                cleared_to_default.update(("J", "J_dimer"))
         if "Jz" in changed and "Jz_dimer" not in changed:
             kwargs["Jz_dimer"] = None
+            if kwargs["Jz"] is None:
+                explicit.discard("Jz")
+                explicit.discard("Jz_dimer")
+                cleared_to_default.update(("Jz", "Jz_dimer"))
         if "Jz_dimer" in changed and "Jz" not in changed:
             kwargs["Jz"] = kwargs["Jz_dimer"]
             explicit.discard("Jz")
             if kwargs["Jz_dimer"] is None:
                 explicit.discard("Jz_dimer")
+                cleared_to_default.update(("Jz", "Jz_dimer"))
         if "J_prime" in changed and "J_inter" not in changed:
             kwargs["J_inter"] = None
+            if kwargs["J_prime"] is None:
+                explicit.discard("J_prime")
+                explicit.discard("J_inter")
+                cleared_to_default.update(("J_prime", "J_inter"))
         if "J_inter" in changed and "J_prime" not in changed:
             kwargs["J_prime"] = kwargs["J_inter"]
             explicit.discard("J_prime")
             if kwargs["J_inter"] is None:
                 explicit.discard("J_inter")
+                cleared_to_default.update(("J_prime", "J_inter"))
         if "Jz_prime" in changed and "Jz_inter" not in changed:
             kwargs["Jz_inter"] = None
+            if kwargs["Jz_prime"] is None:
+                explicit.discard("Jz_prime")
+                explicit.discard("Jz_inter")
+                cleared_to_default.update(("Jz_prime", "Jz_inter"))
         if "Jz_inter" in changed and "Jz_prime" not in changed:
             kwargs["Jz_prime"] = kwargs["Jz_inter"]
             explicit.discard("Jz_prime")
             if kwargs["Jz_inter"] is None:
                 explicit.discard("Jz_inter")
+                cleared_to_default.update(("Jz_prime", "Jz_inter"))
+        for k_clr in list(changed):
+            if k_clr in non_none_defaults and kwargs.get(k_clr) is None:
+                kwargs[k_clr] = non_none_defaults[k_clr]
+                explicit.discard(k_clr)
+                cleared_to_default.add(k_clr)
+                if k_clr == "D_aniso":
+                    kwargs["D"] = None
+                    explicit.discard("D")
+                    cleared_to_default.add("D")
+                elif k_clr == "beta_bq":
+                    kwargs["beta"] = None
+                    explicit.discard("beta")
+                    cleared_to_default.add("beta")
+            elif k_clr in (
+                "D", "beta", "two_sz", "n_elec", "n_up", "n_down", "n_holes", "n_bosons",
+                "eps_f", "U_parent", "t_perp", "Jx", "Jy", "Kx", "Ky", "Kz", "h111", "spectral_eta", "eta",
+            ) and kwargs.get(k_clr) is None:
+                explicit.discard(k_clr)
+                cleared_to_default.add(k_clr)
         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
             kwargs["n_bosons"] = None
         if changed and "explicit_keys" in raw_meta:
             # Update explicit_keys before __post_init__ so family-default checks see the edited couplings.
-            exp_updated = set(raw_meta["explicit_keys"]) | changed
+            exp_updated = (set(raw_meta["explicit_keys"]) | changed) - cleared_to_default
             if "sz_target" in changed and "two_sz" not in changed:
                 exp_updated.discard("two_sz")
             for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
@@ -2970,6 +3066,11 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     else:
         changed = set()
         explicit = set(kwargs.keys())
+        for k_dir in list(kwargs.keys()):
+            if kwargs[k_dir] is None:
+                explicit.discard(k_dir)
+                if k_dir in non_none_defaults:
+                    kwargs[k_dir] = non_none_defaults[k_dir]
         if args:
             for f_info, _ in zip(_dc_fields(self), args):
                 explicit.add(f_info.name)
