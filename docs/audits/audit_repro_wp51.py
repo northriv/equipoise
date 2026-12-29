@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Acceptance checks V29-1 to V29-17 (work package WP50, see AUDIT_HANDOFF_WP50.md), written against main b8c27c7
+"""Acceptance checks V29-1 to V29-17 (work package WP51, see AUDIT_HANDOFF_WP51.md), written against main b8c27c7 and 2fd3b75
 (spin_crossover, vdw_magnetism and spin_orbit_pairing as added in 28432f3).
 
-Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro_wp50.py [ID ...]
+Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro_wp51.py [ID ...]
 References: own calculations written for this file (grand potential of a BdG matrix, magnon sums on graded meshes, the full 3d^n matrix in a field), closed formulas, definitions.
 AUDIT_SEED=<integer> (default 29) changes the inputs that are drawn at random; right code passes for every seed.
 After a repair run the check with at least three seeds. Do not tune the code or this file to make a check pass.
@@ -205,7 +205,7 @@ def _():
 def _():
     from equipoise.vdw_magnetism import VdWLayerSpec as L, VdWInterlayerSpec as I, scan_vdw_metamagnetic_field as scan
     rng = _rng(10); bad = []; out = []
-    for ratio, steps in ((rng.uniform(.03, .12), (4, 7)), (rng.uniform(1.5, 3), (5,))):
+    for ratio, steps in ((rng.uniform(.008, .014), (5,)), (rng.uniform(.03, .12), (4,)), (rng.uniform(1.5, 3), (5,))):
         S, Jp = 1.5, rng.uniform(.25, .35); K = ratio*Jp; b = Jp*S*S if ratio > .5 else 2*math.sqrt(K*(Jp-K))*S*S; B = b/(2*MUB*S); Bs = 2*(Jp-K)*S/(2*MUB); top = rng.uniform(1.15, 1.35)*max(B, Bs)
         for n in steps:
             f = np.linspace(0, top, n); st = f[1]; r = scan(L(lattice="square", spin_s=S, j1_iso_meV=-.05, sia_D_meV=-K/(1-1/(2*S))), n_layers=2, interlayer_spec=I(j_perp_iso_meV=Jp), fields_T=f)["transition_fields_T"]; ok = len(r) == 1 and abs(r[0]-B) <= st/2+1e-9; bad += [] if ok else [n]; out.append(f"{np.round(r, 2).tolist()} (step {st:.1f} T, right {B:.2f})")

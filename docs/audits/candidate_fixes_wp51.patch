@@ -1,5 +1,5 @@
 diff --git a/src/equipoise/spin_crossover.py b/src/equipoise/spin_crossover.py
-index 3e8be87..81385b1 100644
+index 2426786..4493b85 100644
 --- a/src/equipoise/spin_crossover.py
 +++ b/src/equipoise/spin_crossover.py
 @@ -101,6 +101,9 @@ class SpinStateSpec:
@@ -47,54 +47,27 @@ index 3e8be87..81385b1 100644
          if self.energy_levels_meV is not None:
              lv = np.asarray(self.energy_levels_meV, dtype=np.float64)
              # When fine-structure levels are given and B != 0, apply spin-S Zeeman splitting
-@@ -540,6 +564,10 @@ def solve_sco_mean_field(
-         if low_stable and high_stable and gam_c > 0.0:
-             g_low, g_high = 0.0, 1.0
-             bistable = True
-+        elif gam_c < 0.0:
-+            # Convex g(gamma): the minimum is the interior stationary point, clipped to [0, 1]
-+            g_low = g_high = float(min(1.0, max(0.0, 0.5 * (1.0 + df_hl / gam_c))))
-+            bistable = False
-         elif df_hl <= 0.0:
-             g_low = g_high = 1.0
-             bistable = False
-@@ -819,13 +847,16 @@ def compute_sco_coexistence_and_hysteresis(
-             t_half,
-             t_bounds_K[1],
-         )
-+        # Cooling branch: the first loss of HS stability below T_1/2. Scan downwards: near T = 0 the HS state can
-+        # be metastable again, so that the lowest root is not the one that is met on cooling.
-         t_down = _find_bracketed_root(
-             lambda tt: model.delta_single_ion_free_energy_meV(tt, p, b, eps)
-             - _spinodal_df_halfwidth_meV(gam_c, KB_MEV_PER_K * tt),
--            t_bounds_K[0],
-             t_half,
-+            t_bounds_K[0],
-         )
+@@ -816,7 +840,8 @@ def compute_sco_coexistence_and_hysteresis(
+     if is_first:
+         mf_coex = solve_sco_mean_field(model, t_half, p, b, eps)
+         dgamma = float(mf_coex.gamma_high_branch - mf_coex.gamma_low_branch)
+-        # Search outward from coexistence along both directions regardless of sign(Delta_S).
++        # Search outward from coexistence along both directions regardless of sign(Delta_S): the first loss of
++        # metastability on cooling and on heating (near T = 0 the high-spin state can be metastable again).
+         def _edge(tt: float) -> float:
+             return abs(model.delta_single_ion_free_energy_meV(tt, p, b, eps)) - _spinodal_df_halfwidth_meV(
+                 gam_c, KB_MEV_PER_K * tt
+@@ -824,7 +849,8 @@ def compute_sco_coexistence_and_hysteresis(
+ 
+         t_up = _find_bracketed_root(_edge, t_half, t_bounds_K[1])
+         t_down = _find_bracketed_root(_edge, t_half, t_bounds_K[0])
 -        hyst = float((t_up - t_down) if (t_up is not None and t_down is not None) else 0.0)
 +        # NaN: one of the two phases stays metastable down to (or up to) the end of t_bounds_K, so no width exists
 +        hyst = float((t_up - t_down) if (t_up is not None and t_down is not None) else math.nan)
      else:
          dgamma = 0.0
          t_down = t_half
-@@ -910,6 +941,16 @@ def scan_sco_magnetic_phase_diagram(
-                 gt = solve_sco_mean_field(model, float(tt), float(p_val), field_T, strain_ab).gamma_equilibrium
-                 if _t_mag_from_gamma(gt) >= float(tt):
-                     t_sol = float(tt)
-+            if 0.0 < t_sol < tc0:
-+                lo, hi = t_sol, min(tc0, t_sol + tc0 / 128.0)
-+                for _ in range(50):
-+                    mid = 0.5 * (lo + hi)
-+                    gm = solve_sco_mean_field(model, mid, float(p_val), field_T, strain_ab).gamma_equilibrium
-+                    if _t_mag_from_gamma(gm) >= mid:
-+                        lo = mid
-+                    else:
-+                        hi = mid
-+                t_sol = lo
-             t_mag_arr[i] = t_sol
-             gamma_at_tmag[i] = solve_sco_mean_field(model, t_sol, float(p_val), field_T, strain_ab).gamma_equilibrium
-         else:
-@@ -1002,6 +1043,9 @@ def build_3d_cef_spin_crossover_model(
+@@ -1028,6 +1054,9 @@ def build_3d_cef_spin_crossover_model(
          s2_val = float(np.real(np.vdot(v0, s2_op @ v0)))
          s_est = max(0.0, 0.5 * (-1.0 + math.sqrt(max(0.0, 1.0 + 4.0 * s2_val))))
          s_quant = 0.5 * float(round(2.0 * s_est))
@@ -104,7 +77,7 @@ index 3e8be87..81385b1 100644
          return SpinStateSpec(
              label=label,
              spin_s=s_quant,
-@@ -1010,10 +1054,16 @@ def build_3d_cef_spin_crossover_model(
+@@ -1036,10 +1065,16 @@ def build_3d_cef_spin_crossover_model(
              volume_A3=vol,
              phonon_energies_meV=tuple(float(w) for w in ph),
              energy_levels_meV=levels,
@@ -121,7 +94,7 @@ index 3e8be87..81385b1 100644
      return SpinCrossoverModel(
          low_spin=ls_spec,
          high_spin=hs_spec,
-@@ -1188,10 +1238,25 @@ def _lattice_sco_effective_fields(
+@@ -1214,10 +1249,25 @@ def _lattice_sco_effective_fields(
      t = _check_finite(temperature_K, "temperature_K")
      if t <= 0.0:
          raise ValueError(f"temperature_K must be > 0 for lattice SCO thermodynamics, got {t}.")
@@ -150,7 +123,7 @@ index 3e8be87..81385b1 100644
      return float(delta_eff), float(h_b)
  
  
-@@ -1357,7 +1422,9 @@ def run_2d_spin_crossover_mc(
+@@ -1383,7 +1433,9 @@ def run_2d_spin_crossover_mc(
      n_b = int(n_bins)
      if n_b < 2:
          raise ValueError(f"n_bins must be >= 2 for batch standard errors, got {n_b}.")
@@ -162,7 +135,7 @@ index 3e8be87..81385b1 100644
      n = spec.num_sites
      bonds, signs = spec.build_bonds_and_sublattice_signs()
 diff --git a/src/equipoise/spin_orbit_pairing.py b/src/equipoise/spin_orbit_pairing.py
-index 00cfef2..e6fa6ca 100644
+index 193b12a..fe538ba 100644
 --- a/src/equipoise/spin_orbit_pairing.py
 +++ b/src/equipoise/spin_orbit_pairing.py
 @@ -44,6 +44,7 @@ from __future__ import annotations
@@ -187,7 +160,7 @@ index 00cfef2..e6fa6ca 100644
  def _normalize_nk2(nk: int | Sequence[int]) -> Tuple[int, int]:
      if isinstance(nk, (int, np.integer)):
          n = int(nk)
-@@ -150,6 +158,13 @@ class SpinorTightBinding:
+@@ -147,6 +155,13 @@ class SpinorTightBinding:
          if wtb.spinor:
              raise ValueError("Input WannierTightBinding is already spinor=True.")
          m = int(wtb.num_wann)
@@ -201,7 +174,7 @@ index 00cfef2..e6fa6ca 100644
          blocks: Dict[Tuple[int, int, int], np.ndarray] = {}
  
          def _blk(r: Tuple[int, int, int]) -> np.ndarray:
-@@ -164,8 +179,7 @@ class SpinorTightBinding:
+@@ -161,8 +176,7 @@ class SpinorTightBinding:
  
          eye_m = np.eye(m, dtype=np.complex128)
          if abs(float(ising_soc)) > 0.0:
@@ -211,7 +184,7 @@ index 00cfef2..e6fa6ca 100644
              r_m = (-r_p[0], -r_p[1], -r_p[2])
              # H_ising(k) = +ising_soc * sin(2 pi k_axis) * sigma_z
              _blk(r_p)[...] += (-0.5j * float(ising_soc)) * np.kron(eye_m, _SIGMA_Z)
-@@ -234,6 +248,8 @@ class SpinorTightBinding:
+@@ -231,6 +245,8 @@ class SpinorTightBinding:
          flat-band model (`C_up = +1, C_dn = -1`) whose lower band sits at `-mu_offset_from_lower_meV`
          with exact flat dispersion when `flatness_ratio == 0.0` and non-zero Fubini–Study quantum metric.
          """
@@ -220,7 +193,7 @@ index 00cfef2..e6fa6ca 100644
          n = int(nk_flatten)
          if n % 2 == 0:
              n += 1
-@@ -309,6 +325,7 @@ class SpinorTightBinding:
+@@ -306,6 +322,7 @@ class SpinorTightBinding:
          radian momenta `k_a in [0, 2*pi)`, matching `superconducting_nambu`).
          """
          n1, n2 = _normalize_nk2(nk)
@@ -228,15 +201,16 @@ index 00cfef2..e6fa6ca 100644
          k_frac = _mesh_k(n1, n2).reshape(n1, n2, 2)  # (n1, n2, 2)
          r_xy = self.wtb.r_vectors[:, :2].astype(np.float64)  # (n_R, 2)
          inv_nd = 1.0 / self.wtb.ndegen.astype(np.float64)
-@@ -536,47 +553,41 @@ def _hermitian_lanczos_top_k(
+@@ -533,47 +550,44 @@ def _hermitian_lanczos_top_k(
      *,
      max_steps: int = 80,
      seed: int = 42,
 +    tol: float = 1.0e-9,
++    zero_tol: float = 0.0,
  ) -> Tuple[np.ndarray, np.ndarray]:
 -    """Full-reorthogonalization Hermitian Lanczos returning top `n_eig` algebraic eigenvalues & vectors."""
 +    """
-+    Block Lanczos with full reorthogonalization: top `n_eig` algebraic eigenvalues & vectors.
++    Block Lanczos with full reorthogonalization: top `n_eig` algebraic eigenvalues with `|vals| > zero_tol` & vectors.
 +
 +    A single start vector finds only one vector of each degenerate eigenspace. The block has `n_eig + 2`
 +    vectors, so that every eigenvalue is found with its multiplicity.
@@ -272,10 +246,12 @@ index 00cfef2..e6fa6ca 100644
 +        image = np.concatenate([image, w], axis=1)
 +        h = basis.conj().T @ image
 +        vals, ritz = np.linalg.eigh(0.5 * (h + h.conj().T))
-+        order = np.argsort(vals)[::-1][:k_want]
++        order = np.argsort(vals)[::-1]
++        order = order[np.abs(vals[order]) > float(zero_tol)][:k_want]
 +        top_vals, top_vecs = np.asarray(vals[order], dtype=np.float64), basis @ ritz[:, order]
 +        resid = np.linalg.norm(image @ ritz[:, order] - top_vecs * top_vals[None, :], axis=0)
-+        if float(np.max(resid)) <= float(tol) * max(float(np.max(np.abs(vals))), 1.0e-300) or basis.shape[1] >= dim:
++        converged = order.size == k_want and float(np.max(resid)) <= float(tol) * float(np.max(np.abs(vals)))
++        if converged or basis.shape[1] >= dim:
 +            break
          for _ in range(2):
 -            proj = q_basis[: j + 1].conj() @ w
@@ -296,9 +272,9 @@ index 00cfef2..e6fa6ca 100644
 -        off = beta[: m_used - 1]
 -        tri += np.diag(off, 1) + np.diag(off, -1)
 -    vals, ritz = np.linalg.eigh(tri)
--    order = np.argsort(vals)[::-1][:k_want]
+-    order = np.argsort(vals)[::-1]
 -    top_vals = vals[order]
--    top_vecs = (ritz[:, order].T @ q_basis[:m_used]).T  # (dim, k_want)
+-    top_vecs = (ritz[:, order].T @ q_basis[:m_used]).T  # (dim, m_used)
 -    return np.asarray(top_vals, dtype=np.float64), top_vecs
 +        blk = u_w[:, keep][:, : dim - basis.shape[1]]
 +        blk = np.linalg.qr(blk - basis @ (basis.conj().T @ blk))[0]
@@ -306,7 +282,7 @@ index 00cfef2..e6fa6ca 100644
  
  
  def solve_spin_orbit_pairing_gap(
-@@ -590,7 +601,9 @@ def solve_spin_orbit_pairing_gap(
+@@ -587,7 +601,9 @@ def solve_spin_orbit_pairing_gap(
  ) -> SpinOrbitGapResult:
      """
      Solves the gauge-invariant, antisymmetrized spin-orbital linearized Cooper pairing equation
@@ -314,41 +290,35 @@ index 00cfef2..e6fa6ca 100644
 +    `-P_asym K_pp^{1/2} (V_dir * (K_pp^{1/2} P_asym v)) = lambda v` on the 2D BZ mesh, with
 +    `K_pp = (1 - f(xi) - f(xi')) / (xi + xi')`: the normal state is unstable for `lambda >= 1`, and `lambda = 1`
 +    is the transition temperature of `run_spinful_nambu_bdg` for the same on-site attraction.
+     Returns at most `n_eig` numerically nonzero modes sorted by decreasing eigenvalue.
      """
      if not rpa.stable or rpa.chi_pauli is None:
-         raise FluctuationPairingRefusal(
-@@ -608,7 +621,8 @@ def solve_spin_orbit_pairing_gap(
+@@ -606,6 +622,7 @@ def solve_spin_orbit_pairing_gap(
      u_k = rpa.evecs  # (n1, n2, 2M, 2M)
      xi_mk = _minus_k_2d(xi_k)
      u_mk = _minus_k_2d(u_k)
--    pi_pp = _pp_cooper_kernel(xi_k[:, :, :, None], xi_mk[:, :, None, :], kt)  # (n1, n2, 2M, 2M)
 +    # Both orders of the pair (k, a; -k, b) are summed below, hence twice the kernel (1 - f - f') / (2 (xi + xi'))
-+    pi_pp = 2.0 * _pp_cooper_kernel(xi_k[:, :, :, None], xi_mk[:, :, None, :], kt)  # (n1, n2, 2M, 2M)
+     pi_pp = _pp_cooper_kernel(xi_k[:, :, :, None], xi_mk[:, :, None, :], kt)  # (n1, n2, 2M, 2M)
      # Build K_pp^{1/2}(k) directly from spectral decomposition:
      #   K_pp = U_pp diag(pi_pp) U_pp^dag => K_pp^{1/2} = U_pp diag(sqrt(pi_pp)) U_pp^dag
-     # where U_pp[(alpha, beta), (n, m)] = u_k[alpha, n] * u_mk[beta, m] is unitary!
-@@ -705,7 +719,7 @@ def solve_spin_orbit_pairing_gap(
+@@ -708,10 +725,7 @@ def solve_spin_orbit_pairing_gap(
          vals = np.asarray(all_vals[order], dtype=np.float64)
          vecs = all_vecs[:, order]
      else:
--        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
-+        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want)
+-        all_vals, all_vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
+-        keep = np.flatnonzero(np.abs(all_vals) > eig_tol)[:k_want]
+-        vals = np.asarray(all_vals[keep], dtype=np.float64)
+-        vecs = all_vecs[:, keep]
++        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, zero_tol=eig_tol)
+     k_want = int(vals.size)
  
      gaps_out = np.zeros((k_want, n1, n2, ns, ns), dtype=np.complex128)
-     s_weights = np.zeros(k_want, dtype=np.float64)
-@@ -768,7 +782,7 @@ def _local_singlet_cooper_susceptibility(
-     # Normalized local s-wave spin-singlet pair operator: (1 / sqrt(2 M)) sum_a (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up})
-     p_mat = np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y) / math.sqrt(2.0 * float(m))
-     # Matrix elements <n(k), m(-k) | P> = (u_k^dag @ P @ u_mk^*)_{n, m}
--    amp = np.einsum("ijna,ab,ijmb->ijnm", np.conj(np.swapaxes(u_k, -2, -1)), p_mat, np.conj(u_mk))
-+    amp = np.einsum("ijna,ab,ijbm->ijnm", np.conj(np.swapaxes(u_k, -2, -1)), p_mat, np.conj(u_mk))
-     # Factor 2 converts singlet trace norm to standard BCS N(0) ln(1.13 W / kT) susceptibility
-     return float(2.0 * np.mean(np.sum((np.abs(amp) ** 2) * pi_pp, axis=(-2, -1))))
- 
-@@ -835,14 +849,22 @@ def compute_ising_pauli_critical_field(
+@@ -840,15 +854,25 @@ def compute_ising_pauli_critical_field(
+     kT_eval: float | None = None,
      g_factor: float = 2.0,
      mu: float = 0.0,
-     nk: int | Sequence[int] = 24,
+-    nk: int | Sequence[int] = 24,
++    nk: int | Sequence[int] | None = None,
 +    nk_max: int = 384,
 +    mesh_tol: float = 0.01,
  ) -> Dict[str, Any]:
@@ -358,17 +328,20 @@ index 00cfef2..e6fa6ca 100644
      paramagnetic critical field `B_c2` along `field_direction` and compares against the
      spin-degenerate BCS Pauli reference `h_P = 1.25 * kT_c0` (`B_P = 1.25 * kT_c0 / (0.5 * g * mu_B)`).
 +
-+    `nk` is the first mesh. It is doubled until `B_c2` changes by less than `mesh_tol` (relative), up to `nk_max`;
-+    `mesh_converged` and `nk_used` tell the result. `B_c2 = inf` means that no field up to `1e5 kT_c0` destroys the pairing.
++    Without `nk`, the mesh starts at 24 x 24 and is doubled until `B_c2` changes by less than `mesh_tol` (relative), up to
++    `nk_max`; `mesh_converged` and `nk_used` tell the result. A given `nk` is used as it is, and `mesh_converged` is None
++    (not tested): at low temperature, 96 to 192 points per direction are needed for 1 %. `B_c2 = inf` means that no field up to `1e5 kT_c0` destroys the pairing.
      """
-     nk_t = _normalize_nk2(nk)
+-    nk_t = _normalize_nk2(nk)
++    nk_t = _normalize_nk2(24 if nk is None else nk)
++    x_tol = 1.0e-7 if nk is None else 1.0e-12
 +    _finite(mu, "mu")
 +    if _finite(g_factor, "g_factor") == 0.0:
 +        raise ValueError("g_factor must be non-zero.")
      kt_c0 = float(kT_c0)
      if kt_c0 <= 0.0:
          raise ValueError(f"kT_c0 must be > 0, got {kt_c0}.")
-@@ -855,38 +877,57 @@ def compute_ising_pauli_critical_field(
+@@ -861,38 +885,58 @@ def compute_ising_pauli_critical_field(
          raise ValueError("field_direction must be non-zero.")
      u_dir = u_dir / unorm
  
@@ -429,23 +402,24 @@ index 00cfef2..e6fa6ca 100644
 +                lo, f_lo, f_hi = x, f_x, 0.5 * f_hi if x > x_old else f_hi
 +            else:
 +                hi, f_hi, f_lo = x, f_x, 0.5 * f_lo if x < x_old else f_lo
-+            if f_x == 0.0 or min(abs(x - x_old), hi - lo) <= 1.0e-7 * x:
++            if f_x == 0.0 or min(abs(x - x_old), hi - lo) <= x_tol * x:
 +                break
 +        return x, 1.0 / chi_c0
 +
 +    # At least two doublings: on a coarse mesh two values can agree by chance
 +    h_c2, u_attr = _h_c2(nk_t)
-+    mesh_converged, n_double = False, 0
-+    while not mesh_converged and 2 * max(nk_t) <= int(nk_max):
++    mesh_converged: bool | None = None if nk is not None else False
++    n_double = 0
++    while mesh_converged is False and 2 * max(nk_t) <= int(nk_max):
 +        nk_t, n_double = (2 * nk_t[0], 2 * nk_t[1]), n_double + 1
 +        h_new, u_attr = _h_c2(nk_t, h_c2)
 +        same = h_new == h_c2 or abs(h_new - h_c2) <= float(mesh_tol) * abs(h_new)
 +        mesh_converged = bool(same and n_double >= 2)
 +        h_c2 = h_new
-+    if not mesh_converged:
++    if mesh_converged is False:
 +        _warnings.warn(
 +            f"compute_ising_pauli_critical_field: B_c2 still changes by more than {mesh_tol:g} at nk = {nk_t}; "
-+            "increase nk or nk_max.",
++            "increase nk_max.",
 +            RuntimeWarning,
 +            stacklevel=2,
 +        )
@@ -456,16 +430,16 @@ index 00cfef2..e6fa6ca 100644
      b_c2_T = h_c2 / zeeman_per_T
      # Clogston-Chandrasekhar BCS Pauli limit: Delta_0 = 1.764 kT_c0, h_P = Delta_0 / sqrt(2) = 1.247 kT_c0
      h_pauli_bcs = (1.763877 / math.sqrt(2.0)) * kt_c0
-@@ -906,6 +947,8 @@ def compute_ising_pauli_critical_field(
+@@ -912,6 +956,8 @@ def compute_ising_pauli_critical_field(
          "pauli_enhancement_ratio": float(b_c2_T / b_pauli_bcs_T) if b_pauli_bcs_T > 0.0 else float("nan"),
          "chi_spin_dir_at_Tc0": float(chi_s_dir),
          "chi_spin_dir_over_z": chi_ratio,
 +        "nk_used": nk_t,
-+        "mesh_converged": bool(mesh_converged),
++        "mesh_converged": mesh_converged,
      }
  
  
-@@ -948,8 +991,10 @@ def run_spinful_nambu_bdg(
+@@ -954,8 +1000,10 @@ def run_spinful_nambu_bdg(
      """
      n1, n2 = _normalize_nk2(nk)
      kt = float(kT)
@@ -478,7 +452,7 @@ index 00cfef2..e6fa6ca 100644
      m = stb.num_spatial_orbitals
      ns = 2 * m
      h_k, _, _, _, _, _ = stb.hamiltonian_and_derivatives_2d((n1, n2), mu=mu, shift_fermi=True)
-@@ -957,8 +1002,11 @@ def run_spinful_nambu_bdg(
+@@ -963,8 +1011,11 @@ def run_spinful_nambu_bdg(
  
      if delta_k_meV is not None:
          del_k = np.asarray(delta_k_meV, dtype=np.complex128).reshape(n1, n2, ns, ns).copy()
@@ -492,7 +466,7 @@ index 00cfef2..e6fa6ca 100644
          self_consistent = False
      elif uniform_singlet_gap_meV is not None:
          d0 = float(uniform_singlet_gap_meV) * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
-@@ -1109,6 +1157,45 @@ def _spinful_stiffness_from_derivatives(
+@@ -1115,6 +1166,45 @@ def _spinful_stiffness_from_derivatives(
      return js
  
  
@@ -538,7 +512,7 @@ index 00cfef2..e6fa6ca 100644
  def compute_quantum_geometric_superfluid_weight(
      bdg: SpinfulBdGResult,
  ) -> QuantumGeometricStiffnessResult:
-@@ -1123,6 +1210,8 @@ def compute_quantum_geometric_superfluid_weight(
+@@ -1129,6 +1219,8 @@ def compute_quantum_geometric_superfluid_weight(
      h_k, vx, vy, txx, tyy, txy = bdg.stb.hamiltonian_and_derivatives_2d((n1, n2), mu=bdg.mu, shift_fermi=True)
  
      js_tot = _spinful_stiffness_from_derivatives(bdg.evals, bdg.evecs, vx, vy, txx, tyy, txy, bdg.kT)
@@ -547,7 +521,7 @@ index 00cfef2..e6fa6ca 100644
  
      # Gauge-invariant intraband vs interband derivative split via normal-state band-cluster projectors
      ev0, u0 = np.linalg.eigh(h_k)
-@@ -1234,8 +1323,13 @@ def compute_2d_crpa_screened_interactions(
+@@ -1242,8 +1334,13 @@ def compute_2d_crpa_screened_interactions(
      """
      n1, n2 = _normalize_nk2(nk)
      kt = float(kT)
@@ -562,8 +536,8 @@ index 00cfef2..e6fa6ca 100644
 +        raise ValueError(f"screening_length_r_star_cell must be >= 0, got {screening_length_r_star_cell}.")
      m_tot = int(wtb.num_wann)
      tgt = tuple(int(x) for x in target_orbitals)
-     if not tgt or any(not (0 <= x < m_tot) for x in tgt):
-@@ -1292,15 +1386,21 @@ def compute_2d_crpa_screened_interactions(
+     if not tgt or len(set(tgt)) != len(tgt) or any(not (0 <= x < m_tot) for x in tgt):
+@@ -1303,15 +1400,21 @@ def compute_2d_crpa_screened_interactions(
      ones_m = np.ones((m_tot, m_tot), dtype=np.complex128)
      diag_u = np.diag(u_bare_vec.astype(np.complex128))
      q_grid = _q_grid(n1, n2)
@@ -587,7 +561,7 @@ index 00cfef2..e6fa6ca 100644
              v_bare[iq1, iq2] = diag_u + v_q_lr * ones_m
  
      eye = np.eye(m_tot, dtype=np.complex128)
-@@ -1324,7 +1424,8 @@ def compute_2d_crpa_screened_interactions(
+@@ -1335,7 +1438,8 @@ def compute_2d_crpa_screened_interactions(
      t_idx = list(tgt)
      w_tgt_avg = w_r_avg[np.ix_(t_idx, t_idx)]
      u_eff = np.diag(w_tgt_avg).copy()
@@ -598,7 +572,7 @@ index 00cfef2..e6fa6ca 100644
  
      return TwoDimCRPAResult(
 diff --git a/src/equipoise/vdw_magnetism.py b/src/equipoise/vdw_magnetism.py
-index 60c7b73..9932329 100644
+index f96e250..49a86ee 100644
 --- a/src/equipoise/vdw_magnetism.py
 +++ b/src/equipoise/vdw_magnetism.py
 @@ -120,6 +120,10 @@ class VdWLayerSpec:
@@ -612,29 +586,7 @@ index 60c7b73..9932329 100644
  
  
  @dataclass(frozen=True)
-@@ -223,6 +227,9 @@ def _monolayer_geometry_and_bonds(
-             if abs(spec.j2_iso_meV) > 0.0:
-                 for dv in (a1_p + a2_p, 2.0 * a2_p - a1_p, 2.0 * a1_p - a2_p):
-                     bonds.append(CrystalBond(0, 0, dv, j2_mat))
-+            if abs(spec.j3_iso_meV) > 0.0:
-+                for dv in (a1_p, a2_p, a2_p - a1_p):
-+                    bonds.append(CrystalBond(0, 0, 2.0 * dv, j3_mat))
-             return np.stack([a1_p, a2_p], axis=0), pos, bonds
- 
-         # 3-sublattice sqrt(3) x sqrt(3) cell supporting 120-deg and FM orders
-@@ -241,6 +248,11 @@ def _monolayer_geometry_and_bonds(
-                 else:
-                     v = (u + 1) % 3
-                 bonds.append(CrystalBond(u, v, dv, j1_base))
-+                if abs(spec.j3_iso_meV) > 0.0:
-+                    bonds.append(CrystalBond(u, (2 * v - u) % 3, 2.0 * dv, j3_mat))
-+            if abs(spec.j2_iso_meV) > 0.0:
-+                for dv in (a1, a2, a1 - a2):  # second neighbours stay on the same sublattice
-+                    bonds.append(CrystalBond(u, u, dv, j2_mat))
-         return np.stack([a1, a2], axis=0), pos, bonds
- 
-     # Honeycomb lattice: primitive (M=2) or rectangular 4-sublattice cell (M=4, zig-zag / stripy)
-@@ -487,8 +499,7 @@ def scan_vdw_metamagnetic_field(
+@@ -495,8 +499,7 @@ def scan_vdw_metamagnetic_field(
      gap_gamma = np.zeros(n_b, dtype=np.float64)
      layer_spins = np.zeros((n_b, int(n_layers), 3), dtype=np.float64)
  
@@ -644,7 +596,7 @@ index 60c7b73..9932329 100644
          b_vec = float(b_val) * u_axis
          mod = build_vdw_multilayer_lswt(
              layer_spec,
-@@ -517,12 +528,18 @@ def scan_vdw_metamagnetic_field(
+@@ -525,12 +528,18 @@ def scan_vdw_metamagnetic_field(
                  sgn = 1.0 if (ell % 2 == 0) else -1.0
                  sf_g[ell * m_cell : (ell + 1) * m_cell] = math.cos(th) * u_axis + sgn * math.sin(th) * u_perp
              guesses.append(sf_g)
@@ -666,11 +618,12 @@ index 60c7b73..9932329 100644
          s_vecs = gs["spin_vectors"]
          e_per_spin[ib] = float(gs["energy_per_spin_meV"])
          m_along[ib] = float(layer_spec.g_factor * np.mean(s_vecs @ u_axis))
-@@ -533,14 +550,40 @@ def scan_vdw_metamagnetic_field(
+@@ -541,36 +550,40 @@ def scan_vdw_metamagnetic_field(
          col0 = mod.colpa_diagonalize(d0)
          gap_gamma[ib] = float(np.min(col0["omega_plus_meV"])) if col0["dynamically_stable"] else float("nan")
  
 -    # Detect metamagnetic transitions where |Delta M| exceeds 15% of saturation moment
+-    # and the jump persists under local bisection subdivision (filtering smooth canting ramps).
 -    m_sat = layer_spec.g_factor * layer_spec.spin_s
 +    # First-order transitions: a jump of M(B) that stays when the field interval is halved again and again.
 +    # Continuous canting and the kink at saturation shrink with the interval and are not transitions of this list.
@@ -681,7 +634,28 @@ index 60c7b73..9932329 100644
 -        dm = np.abs(np.diff(m_along))
 -        for i in range(n_b - 1):
 -            if dm[i] > 0.15 * m_sat:
--                transitions.append(0.5 * float(b_arr[i] + b_arr[i + 1]))
+-                left, right = float(b_arr[i]), float(b_arr[i + 1])
+-                ml, mr = float(m_along[i]), float(m_along[i + 1])
+-                for _ in range(3):
+-                    mid = 0.5 * (left + right)
+-                    one = scan_vdw_metamagnetic_field(
+-                        layer_spec,
+-                        n_layers=n_layers,
+-                        interlayer_spec=interlayer_spec,
+-                        fields_T=[mid],
+-                        field_axis=u_axis,
+-                        single_ion_renormalization=single_ion_renormalization,
+-                        seed=seed,
+-                    )
+-                    mm = float(one["magnetization_muB_per_ion"][0])
+-                    if abs(mm - ml) > abs(mr - mm):
+-                        right, mr = mid, mm
+-                    else:
+-                        left, ml = mid, mm
+-                    if abs(mr - ml) <= 0.15 * m_sat:
+-                        break
+-                else:
+-                    transitions.append(0.5 * (left + right))
 +
 +    def _mid(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> Tuple[float, float, np.ndarray]:
 +        b_m = 0.5 * (lo[0] + hi[0])
@@ -714,7 +688,7 @@ index 60c7b73..9932329 100644
  
      return {
          "fields_T": b_arr,
-@@ -661,49 +704,36 @@ def _build_q_grid_and_weights(
+@@ -691,49 +704,36 @@ def _build_q_grid_and_weights(
      return q_cart, weights
  
  
@@ -794,15 +768,14 @@ index 60c7b73..9932329 100644
  
  
  def _auxiliary_rpa_model(base: LinearSpinWaveModel, spin_lengths: np.ndarray) -> LinearSpinWaveModel:
-@@ -812,19 +842,20 @@ def solve_tyablikov_callen_tc(
+@@ -892,18 +892,19 @@ def solve_tyablikov_callen_tc(
      else:
          n_dirs = np.asarray(spin_dirs, dtype=np.float64).reshape(lswt_model.num_sublattices, 3)
      lswt_model.audit_stationarity(n_dirs, strict=True)
 +    _check_finite(mermin_wagner_gap_tol_meV, "mermin_wagner_gap_tol_meV")
 +    _check_finite(tol, "tol")
  
-     b_rec, d_per = _reciprocal_vectors(lswt_model.lattice_vectors, periodic_dim)
-     nk_tup = _normalize_nk_tuple(nk, d_per)
+     b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
  
 -    # First check unshifted Gamma-inclusive mesh for exact gap & Mermin-Wagner compliance
 -    q_gamma, w_gamma = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=False)
@@ -818,7 +791,7 @@ index 60c7b73..9932329 100644
      bw = max(0.0, max_w - min_w)
      has_field = float(np.max(np.abs(lswt_model.eff_field_meV))) > 1.0e-9
  
-@@ -842,14 +873,21 @@ def solve_tyablikov_callen_tc(
+@@ -921,14 +922,21 @@ def solve_tyablikov_callen_tc(
              psi_integral_per_meV=np.full(lswt_model.num_sublattices, float("inf"), dtype=np.float64),
          )
  
@@ -848,11 +821,14 @@ index 60c7b73..9932329 100644
  
      # Homogeneous degree-1 Callen-Krein-Rutman fixed point: F_u(m_bar) = S_u(S_u + 1) / (3 Psi_u(m_bar)) = (k_B T_c) m_bar_u
      m_bar = s_arr.copy()
-@@ -910,57 +948,62 @@ def scan_tyablikov_magnetization(
+@@ -988,60 +996,62 @@ def scan_tyablikov_magnetization(
+     tc_res = solve_tyablikov_callen_tc(lswt_model, spin_dirs=spin_dirs, nk=nk, periodic_dim=periodic_dim)
      n_dirs = tc_res.spin_dirs
-     b_rec, d_per = _reciprocal_vectors(lswt_model.lattice_vectors, periodic_dim)
-     nk_tup = _normalize_nk_tuple(nk, d_per)
+     b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
 -    q_pts, weights = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=(d_per == 3))
+-    if d_per == 2 and 0.0 < tc_res.magnon_gap_meV < 0.05 * tc_res.magnon_bandwidth_meV:
+-        _, _, _, iq = _eval_rpa_psi_and_phi(lswt_model, n_dirs, q_pts, weights)
+-        q_pts, weights = _refine_2d_soft_cell(q_pts, weights, b_rec, (nk_tup[0], nk_tup[1]), iq, levels=2, sub_n=7)
 +    q_pts, weights, _, _, _ = _select_mesh(lswt_model, n_dirs, b_rec, nk_tup)  # same mesh as for T_c
 +    _check_finite(tol, "tol")
      s_arr = lswt_model.spin_lengths.copy()
@@ -865,7 +841,7 @@ index 60c7b73..9932329 100644
      order = np.argsort(t_arr)
      for idx in order:
          tv = float(t_arr[idx])
--        if (not has_field) and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K > 0.0):
+-        if tv > 0.0 and (not has_field) and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K > 0.0):
 +        if (not has_field) and tv > 0.0 and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K):
              m_out[idx] = 0.0
              continue
@@ -937,7 +913,7 @@ index 60c7b73..9932329 100644
          "tc_K": tc_res.tc_K,
          "mermin_wagner_disordered": tc_res.mermin_wagner_disordered,
      }
-@@ -1016,8 +1059,12 @@ def fit_four_state_anisotropic_exchange(
+@@ -1097,8 +1107,12 @@ def fit_four_state_anisotropic_exchange(
      if mode == "full_3x3_target_bond":
          u, v = int(target_bond[0]), int(target_bond[1])
          # Fit E = E0 + sum_{a,b} J_{ab} S_u^a S_v^b + D_SIA * sum_i (S_i^z)^2
@@ -951,7 +927,7 @@ index 60c7b73..9932329 100644
          design = np.zeros((n_cfg, len(param_names)), dtype=np.float64)
          for ic, samp in enumerate(samples):
              sv = samp.spin_vectors
-@@ -1026,6 +1073,8 @@ def fit_four_state_anisotropic_exchange(
+@@ -1107,6 +1121,8 @@ def fit_four_state_anisotropic_exchange(
              sv_v = sv[v]
              design[ic, 1:10] = np.outer(su, sv_v).reshape(9)
              design[ic, 10] = float(np.sum(sv[:, 2] ** 2))
@@ -960,18 +936,18 @@ index 60c7b73..9932329 100644
      else:
          if bond_shells is None:
              shells = [[(int(target_bond[0]), int(target_bond[1]))]]
-diff --git a/tests/test_wp50_audit_regressions.py b/tests/test_wp50_audit_regressions.py
+diff --git a/tests/test_wp51_audit_regressions.py b/tests/test_wp51_audit_regressions.py
 new file mode 100644
-index 0000000..37063b8
+index 0000000..7a98501
 --- /dev/null
-+++ b/tests/test_wp50_audit_regressions.py
++++ b/tests/test_wp51_audit_regressions.py
 @@ -0,0 +1,448 @@
 +# Copyright (c) 2026 Kentaro KITAGAWA
 +# SPDX-License-Identifier: MIT
-+"""Regression tests for WP50 (V29-1 to V29-17): spin crossover, van der Waals magnets and spin-orbit pairing.
++"""Regression tests for WP51 (V29-1 to V29-17): spin crossover, van der Waals magnets and spin-orbit pairing.
 +
 +Every expected value is a closed formula, a definition or a calculation written in this file. Each test names the
-+error that it catches (see docs/audits/AUDIT_HANDOFF_WP50.md).
++error that it catches (see docs/audits/AUDIT_HANDOFF_WP51.md).
 +"""
 +
 +from __future__ import annotations
@@ -1035,8 +1011,8 @@ index 0000000..37063b8
 +    def test_critical_field_reports_an_unconverged_mesh(self) -> None:
 +        stb = sop.SpinorTightBinding.from_spinless_wannier(_square(100.0, 100.0))
 +        with self.assertWarns(RuntimeWarning):
-+            r = sop.compute_ising_pauli_critical_field(stb, kT_c0=6.0, kT_eval=1.5, mu=-60.0, nk=12, nk_max=24)
-+        self.assertFalse(r["mesh_converged"])
++            r = sop.compute_ising_pauli_critical_field(stb, kT_c0=6.0, kT_eval=1.5, mu=-60.0, nk_max=24)
++        self.assertIs(r["mesh_converged"], False)
 +
 +    def test_gap_equation_and_unit_eigenvalue_at_the_transition(self) -> None:
 +        n, kt, mu, u = 8, 12.0, -30.0, 170.0
