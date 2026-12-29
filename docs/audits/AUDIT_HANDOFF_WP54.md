@@ -31,7 +31,7 @@
 | `docs/thermal_hall_explorer.html`（α-RuCl₃ の曲線） | 3.5、5.5、8.5、13、20 K で −0.0033、−0.0115、0.0055、0.0601、0.0995。正しくは −0.0007、−0.0004、0.0212、0.0663、0.0930（`V32-36` と `V32-10`） |
 | `docs/ybcl3_saturation_qcp_results.json` と、それを使うページ | ³⁵Cl の 1/T₁ が 4 倍小さい。飽和磁場の下の値（908、186、13261 s⁻¹ など）は、近似が使えない領域の発散（`V32-7`） |
 | `docs/frustrated_plateaus_nmr_explorer.html` と README の例 4 | uud の線の位置（`V32-41`） |
-| `docs/random_singlet_nmr_explorer.html` | 「exact」と書かれた 1/T₁ が、書かれていない広がり（0.15 meV など）の選び方で数倍変わる |
+| `docs/random_singlet_nmr_explorer.html` | 「exact」と書かれたカゴメ格子の 1/T₁ が、書かれていないスペクトルの広がり（既定 0.15 meV）で決まる。広がりを半分にすると最低温の値が 1/4 に、1/10 にすると 1/20 になる（高温では 1 割ほど） |
 
 ## 合格判定の使い方
 
