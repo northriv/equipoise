@@ -223,6 +223,9 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp54.py V32-36       # 一部�
 | `test_equipoise.py` の `test_kitaev_toric_code_and_honeycomb_nonabelian_phases`、`test_kitaev_thermodynamics_thermal_hall_and_sqw`、`test_kitaev_3d_models_and_realtime_dynamics` | チャーン数と κ_xy の符号が逆（`V32-31`） |
 | `test_cross_check_strength.py` の `test_bott_index_rejects_the_opposite_chirality` | 同じ。`cross_check` の Bott 指数の符号も逆 |
 | `test_frame_benchmark.py` の `test_kitaev_field_and_kondo_hybrid_frame_wins`、`test_multilayer_2x1x2_dimer_win_vs_2x2x2_entanglement_only_trap_guardrail` | 同じ時間の比較をせずに `strict_win` を期待（`V32-40`） |
+| `test_thermal_hall_and_bec_qcp.py` の `test_high_field_jkgamma_topological_magnons_and_planar_c2b_dirac_rule` | マヨラナのチャーン数の符号が逆（`V32-31`） |
+| `test_magnetization_plateaus_and_nmr.py` の `test_triangular_bernu12_one_third_uud_plateau_oya_and_2to1_nmr` | 線の順番 `[4, 8]` が誤り（`V32-41`） |
+| `test_response_tensors_and_superposition_cef.py` の `test_ligand_shell_and_stark_operators` | 差分の幅の既定値 1.0 を正解にしている（`V32-22`） |
 
 ## 正しいと確かめたもの
 
