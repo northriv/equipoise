@@ -40,33 +40,64 @@ Key capabilities & guardrails:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 import os
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Literal, Mapping, Sequence, Tuple
 
 import numpy as np
 
 from .stm import _cpp, scoped_solver_run
-from .units import KB_MEV_PER_K, MUB_MEV_PER_T, R_GAS_J_PER_MOL_K
+from .units import (
+    CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL,
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    R_GAS_J_PER_MOL_K,
+)
 
 
 _U64_MASK = 0xFFFFFFFFFFFFFFFF
 _ERFC_VEC = np.vectorize(math.erfc, otypes=[np.float64])
 
+# Experimental isotropic transferred hyperfine coupling at the tetrahedral-center 17O(1) (8a) site
+# of Dy2Ti2O7 determined from zero-field spin-ice NMR (19.64 MHz observed vs ~25.06 MHz pure dipolar;
+# G. Sala, ..., K. Kitagawa, M. Takigawa et al., Phys. Rev. Lett. 108, 217203 [2012]; legacy KAME montecarlo.h).
+DY2TI2O7_O1_TRANSFERRED_HYPERFINE_T_PER_MUB: float = (
+    (-25.06 + 19.64) / (5.7718497 * 10.0 * (4.0 / math.sqrt(3.0)))
+)
+
 # Canonical rare-earth pyrochlore spin-ice presets (den Hertog & Gingras, PRL 84, 3430 [2000];
-# Bramwell & Gingras, Science 294, 1495 [2001]; Melko & Gingras, JPCM 16, R1277 [2004])
+# Bramwell & Gingras, Science 294, 1495 [2001]; Melko & Gingras, JPCM 16, R1277 [2004];
+# Yavors'kii, Fennell, Gingras & Bramwell, PRL 101, 037204 [2008])
 SPIN_ICE_MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "dy2ti2o7": {
         "name": "Dy2Ti2O7 (Dipolar Spin Ice, J = -3.72 K, D = 1.41 K, J_eff = 1.11 K)",
         "J_global_K": -3.72,
+        "J2_global_K": 0.0,
+        "J3a_global_K": 0.0,
+        "J3b_global_K": 0.0,
         "D_dipolar_K": 1.41,
         "mu_eff_muB": 10.0,
         "lattice_a_angstrom": 10.124,
     },
+    "dy2ti2o7_gdsm": {
+        "name": "Dy2Ti2O7 (Generalized Dipolar Spin Ice g-DSM, Yavors'kii et al. PRL 101, 037204 [2008])",
+        "J_global_K": -3.41,
+        "J2_global_K": 0.14,
+        "J3a_global_K": -0.030,
+        "J3b_global_K": -0.031,
+        "D_dipolar_K": 1.3224,
+        "mu_eff_muB": 9.87,
+        "lattice_a_angstrom": 10.12,
+    },
     "ho2ti2o7": {
         "name": "Ho2Ti2O7 (Dipolar Spin Ice, J = -1.56 K, D = 1.41 K, J_eff = 1.83 K)",
         "J_global_K": -1.56,
+        "J2_global_K": 0.0,
+        "J3a_global_K": 0.0,
+        "J3b_global_K": 0.0,
         "D_dipolar_K": 1.41,
         "mu_eff_muB": 10.0,
         "lattice_a_angstrom": 10.100,
@@ -74,6 +105,9 @@ SPIN_ICE_MATERIAL_PRESETS: Dict[str, Dict[str, Any]] = {
     "nn_spin_ice": {
         "name": "Nearest-Neighbor Pyrochlore Spin Ice (J_nn = 1.00 K, D = 0)",
         "J_global_K": 3.00,
+        "J2_global_K": 0.0,
+        "J3a_global_K": 0.0,
+        "J3b_global_K": 0.0,
         "D_dipolar_K": 0.0,
         "mu_eff_muB": 10.0,
         "lattice_a_angstrom": 10.124,
@@ -157,28 +191,307 @@ class _PySpinIceSplitMix64:
         return int((self.next_u64() >> 63) & 1)
 
 
+def _parse_demag_factor(demag_factor: float | Sequence[float]) -> np.ndarray:
+    if isinstance(demag_factor, (int, float, np.number)):
+        nd_3 = np.full(3, float(demag_factor), dtype=np.float64)
+    else:
+        nd_3 = np.asarray(demag_factor, dtype=np.float64).reshape(3).copy()
+    if not np.all(np.isfinite(nd_3)) or np.any(nd_3 < 0.0):
+        raise ValueError(f"demag_factor must be finite and non-negative, got {demag_factor!r}")
+    return nd_3
+
+
+def _pyrochlore_cell_basis_16() -> Tuple[np.ndarray, np.ndarray]:
+    """Returns `(basis_pos_16, easy_axes_16)` for the 16 A-sites in one conventional cubic cell."""
+    pos_16 = np.zeros((16, 3), dtype=np.float64)
+    axes_16 = np.zeros((16, 3), dtype=np.float64)
+    idx = 0
+    for f_id in range(4):
+        for mu in range(4):
+            pos_16[idx] = _FCC_OFFSETS[f_id] + _PYRO_BASIS[mu]
+            axes_16[idx] = PYROCHLORE_EASY_AXES[mu]
+            idx += 1
+    return pos_16, axes_16
+
+
+def _expand_translation_kernel_to_dense(kernel: np.ndarray) -> np.ndarray:
+    """Expands an O(N) translation kernel of shape `(Lx, Ly, Lz, 16, 16)` to dense `(16V, 16V)`."""
+    lx, ly, lz = int(kernel.shape[0]), int(kernel.shape[1]), int(kernel.shape[2])
+    n_cells = lx * ly * lz
+    ix = np.arange(lx, dtype=np.int64)
+    iy = np.arange(ly, dtype=np.int64)
+    iz = np.arange(lz, dtype=np.int64)
+    gx, gy, gz = np.meshgrid(ix, iy, iz, indexing="ij")
+    cx = gx.reshape(-1)
+    cy = gy.reshape(-1)
+    cz = gz.reshape(-1)
+    dx = (cx[:, None] - cx[None, :]) % lx
+    dy = (cy[:, None] - cy[None, :]) % ly
+    dz = (cz[:, None] - cz[None, :]) % lz
+    # kernel[dx, dy, dz] has shape (V, V, 16, 16) -> transpose to (V, 16, V, 16) -> reshape (16V, 16V)
+    dense = np.transpose(kernel[dx, dy, dz], (0, 2, 1, 3)).reshape(16 * n_cells, 16 * n_cells)
+    return np.ascontiguousarray(dense, dtype=np.float64)
+
+
+def build_ewald_dipolar_kernel_K(
+    lx: int,
+    ly: int | None = None,
+    lz: int | None = None,
+    D_dipolar_K: float = 1.41,
+    *,
+    demag_factor: float | Sequence[float] = 0.0,
+    alpha: float | None = None,
+    n_real_cut: int | None = None,
+    n_recip_cut: int | None = None,
+) -> Tuple[np.ndarray, float]:
+    r"""
+    Computes the O(N)-memory translation-invariant 3D periodic Ewald-summed dipolar Ising coupling
+    kernel `K^{\mathrm{dip}}[\Delta c_x, \Delta c_y, \Delta c_z, p, q]` [`K`] of shape
+    `(L_x, L_y, L_z, 16, 16)` together with the per-spin macroscopic demagnetization self-offset
+    `e_{\mathrm{const, per\_spin}}` [`K`].
+
+    Exploits Bravais supercell periodicity so that `L = 8` (`N = 8,192` spins) requires only
+    `512 * 16 * 16 = 131,072` doubles (`1.05 MB`) instead of `8,192^2` (`537 MB`).
+
+    When `demag_factor` `\mathbf{N}_d \neq \mathbf{0}` (e.g., `1/3` for a spherical crystal in
+    vacuum or `(N_x, N_y, N_z)` for an ellipsoid), adds the macroscopic `\mathbf{G} = \mathbf{0}`
+    shape-demagnetization energy:
+        E_{\mathrm{demag}} / k_B = +\frac{1}{2} D r_{\mathrm{nn}}^3 \frac{4\pi}{V}
+            \sum_{i,j} \sigma_i \sigma_j (\hat{\mathbf{d}}_i \cdot \mathbf{N}_d \hat{\mathbf{d}}_j),
+    splitting `i != j` into `K^{\mathrm{dip}}` and `i == j` (`\sigma_i^2 \equiv 1`) into
+    `e_{\mathrm{const, per\_spin}} = \frac{1}{2} D r_{\mathrm{nn}}^3 \frac{4\pi}{V} \frac{\mathrm{Tr}\,\mathbf{N}_d}{3}`,
+    so `E_{\mathrm{demag}}(\mathbf{M} = \mathbf{0}) \equiv 0` to machine precision.
+    """
+    lx_i = int(lx)
+    ly_i = int(lx_i if ly is None else ly)
+    lz_i = int(lx_i if lz is None else lz)
+    if lx_i < 1 or ly_i < 1 or lz_i < 1:
+        raise ValueError(f"Supercell dimensions must be >= 1, got ({lx_i}, {ly_i}, {lz_i})")
+    nd_3 = _parse_demag_factor(demag_factor)
+
+    d_val = float(D_dipolar_K)
+    if abs(d_val) <= 1.0e-15:
+        return np.zeros((lx_i, ly_i, lz_i, 16, 16), dtype=np.float64), 0.0
+
+    lx_f, ly_f, lz_f = float(lx_i), float(ly_i), float(lz_i)
+    vol = lx_f * ly_f * lz_f
+    l_min = min(lx_f, ly_f, lz_f)
+    l_max = max(lx_f, ly_f, lz_f)
+    al = float(2.8 / l_min) if alpha is None else float(alpha)
+    nr = max(3, int(math.ceil(4.8 / (al * l_min))) + 1) if n_real_cut is None else int(n_real_cut)
+    ng = max(6, int(math.ceil(12.0 * al * l_max / (2.0 * math.pi)))) if n_recip_cut is None else int(n_recip_cut)
+
+    r_nn3 = (math.sqrt(2.0) / 4.0) ** 3
+    pref_dip = d_val * r_nn3
+    two_al_sqrtpi = 2.0 * al / math.sqrt(math.pi)
+
+    pos_16, axes_16 = _pyrochlore_cell_basis_16()
+    dd_dot = axes_16 @ axes_16.T  # (16, 16)
+
+    # All V = lx * ly * lz cell displacement vectors delta_c in [0, Lx) x [0, Ly) x [0, Lz)
+    gx, gy, gz = np.meshgrid(
+        np.arange(lx_i, dtype=np.float64),
+        np.arange(ly_i, dtype=np.float64),
+        np.arange(lz_i, dtype=np.float64),
+        indexing="ij",
+    )
+    dc_vecs = np.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], axis=1)  # (V, 3)
+    n_cells = dc_vecs.shape[0]
+    box_arr = np.array([lx_f, ly_f, lz_f], dtype=np.float64)
+
+    # Minimum-image pair displacement dr_min[dc, p, q, 3] in [-L/2, L/2]^3
+    dr_raw = dc_vecs[:, None, None, :] + (pos_16[None, :, None, :] - pos_16[None, None, :, :])  # (V, 16, 16, 3)
+    dr_min = dr_raw - np.round(dr_raw / box_arr[None, None, None, :]) * box_arr[None, None, None, :]
+    m_real = np.zeros((n_cells, 16, 16), dtype=np.float64)
+
+    # 1. Real-space lattice sum over n in [-nr, nr]^3 (only O(V * 256) pairs!)
+    for nx in range(-nr, nr + 1):
+        for ny in range(-nr, nr + 1):
+            for nz in range(-nr, nr + 1):
+                shift = np.array([nx * lx_f, ny * ly_f, nz * lz_f], dtype=np.float64)
+                r_vec = dr_min + shift[None, None, None, :]
+                r2 = np.sum(r_vec * r_vec, axis=3)
+                is_origin_shift = (nx == 0 and ny == 0 and nz == 0)
+                if is_origin_shift:
+                    r2[0, np.arange(16), np.arange(16)] = 1.0
+                r_abs = np.sqrt(r2)
+                if float(np.min(r_abs)) * al > 5.8:
+                    continue
+                erfc_ar = _ERFC_VEC(al * r_abs)
+                exp_ar2 = np.exp(-(al * al) * r2)
+                b_r = erfc_ar / (r2 * r_abs) + two_al_sqrtpi * exp_ar2 / r2
+                c_r = (3.0 * erfc_ar / (r2 * r2 * r_abs)) + two_al_sqrtpi * (
+                    3.0 / (r2 * r2) + (2.0 * al * al) / r2
+                ) * exp_ar2
+                di_r = np.einsum("pa,cpqa->cpq", axes_16, r_vec)
+                dj_r = np.einsum("qa,cpqa->cpq", axes_16, r_vec)
+                contrib = dd_dot[None, :, :] * b_r - (di_r * dj_r) * c_r
+                if is_origin_shift:
+                    contrib[0, np.arange(16), np.arange(16)] = 0.0
+                m_real += contrib
+
+    # 2. Reciprocal-space sum over G != 0 via BLAS-3 (V, M_G) @ (M_G, 256)
+    gx_1d = (2.0 * math.pi / lx_f) * np.arange(-ng, ng + 1, dtype=np.float64)
+    gy_1d = (2.0 * math.pi / ly_f) * np.arange(-ng, ng + 1, dtype=np.float64)
+    gz_1d = (2.0 * math.pi / lz_f) * np.arange(-ng, ng + 1, dtype=np.float64)
+    mgx, mgy, mgz = np.meshgrid(gx_1d, gy_1d, gz_1d, indexing="ij")
+    g_vecs = np.stack([mgx.reshape(-1), mgy.reshape(-1), mgz.reshape(-1)], axis=1)
+    g2 = np.sum(g_vecs * g_vecs, axis=1)
+    g2_cut = (2.0 * al * 5.6) ** 2
+    mask = (g2 > 1.0e-14) & (g2 <= g2_cut)
+    g_keep = g_vecs[mask]
+    g2_keep = g2[mask]
+
+    weights_g = (4.0 * math.pi / vol) * np.exp(-g2_keep / (4.0 * al * al)) / g2_keep  # (M_G,)
+    f_pg = (axes_16 @ g_keep.T) * np.exp(1.0j * (pos_16 @ g_keep.T)) * np.sqrt(weights_g)[None, :]  # (16, M_G)
+    pair_pq_g = (f_pg[:, None, :] * f_pg.conj()[None, :, :]).reshape(256, -1)  # (256, M_G)
+    cell_phase = np.exp(1.0j * (dc_vecs @ g_keep.T))  # (V, M_G)
+    m_recip = np.real(cell_phase @ pair_pq_g.T).reshape(n_cells, 16, 16)
+
+    # 3. G = 0 macroscopic shape-demagnetizing energy term (+(4 pi / V) d_p . N_d d_q)
+    e_const_per_spin_K = 0.0
+    m_demag = np.zeros((16, 16), dtype=np.float64)
+    if float(np.max(nd_3)) > 0.0:
+        d_nd_d = (axes_16 * nd_3[None, :]) @ axes_16.T  # (16, 16)
+        m_demag = (4.0 * math.pi / vol) * d_nd_d
+        # Diagonal self-term (i == j, sigma_i^2 == 1): 0.5 * pref_dip * (4pi/V) * mean_p(d_p . N_d d_p)
+        e_const_per_spin_K = 0.5 * pref_dip * (4.0 * math.pi / vol) * (float(np.sum(nd_3)) / 3.0)
+
+    k_tot = pref_dip * (m_real + m_recip + m_demag[None, :, :]).reshape(lx_i, ly_i, lz_i, 16, 16)
+    # Enforce exact lattice-inversion symmetry K[dc, p, q] == K[-dc mod L, q, p] and zero self-diagonal
+    neg_ix = (-np.arange(lx_i)) % lx_i
+    neg_iy = (-np.arange(ly_i)) % ly_i
+    neg_iz = (-np.arange(lz_i)) % lz_i
+    k_rev = np.transpose(k_tot[np.ix_(neg_ix, neg_iy, neg_iz)], (0, 1, 2, 4, 3))
+    k_tot = 0.5 * (k_tot + k_rev)
+    k_tot[0, 0, 0, np.arange(16), np.arange(16)] = 0.0
+    return np.ascontiguousarray(k_tot, dtype=np.float64), float(e_const_per_spin_K)
+
+
+def _build_pyrochlore_exchange_kernels_K(
+    lx: int,
+    ly: int,
+    lz: int,
+    *,
+    J_nn_K: float,
+    J2_global_K: float = 0.0,
+    J3a_global_K: float = 0.0,
+    J3b_global_K: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Constructs O(N) translation-invariant exchange coupling kernels `(kernel_nn_K, kernel_exch_K,
+    exch_const_per_spin_K)` of shape `(lx, ly, lz, 16, 16)` for nearest-neighbor `J_1` (`z_1 = 6`),
+    2nd-neighbor `J_2` (`z_2 = 12`), and the two symmetry-inequivalent 3rd-neighbor pyrochlore
+    shells `J_3a` (`z_3a = 6`, midpoint on an A-site chain) and `J_3b` (`z_3b = 6`, midpoint on a
+    16d B-site hexagon center), under `H_exch / k_B = -sum_a J_a sum_{<ij>_a} (S_i . S_j)`.
+    """
+    pos_16, axes_16 = _pyrochlore_cell_basis_16()
+    b4 = np.round(4.0 * pos_16).astype(np.int64)  # (16, 3) in {0, 1, 2, 3}
+    a_map: Dict[Tuple[int, int, int], int] = {
+        (int(b4[p, 0]), int(b4[p, 1]), int(b4[p, 2])): p for p in range(16)
+    }
+    b_set = {
+        (int((b4[p, 0] + 2) % 4), int((b4[p, 1] + 2) % 4), int((b4[p, 2] + 2) % 4))
+        for p in range(16)
+    }
+
+    j1_glob = 3.0 * float(J_nn_K)
+    j2_glob = float(J2_global_K)
+    j3a_glob = float(J3a_global_K)
+    j3b_glob = float(J3b_global_K)
+
+    k_nn = np.zeros((lx, ly, lz, 16, 16), dtype=np.float64)
+    k_ex = np.zeros((lx, ly, lz, 16, 16), dtype=np.float64)
+    e_const_self_sum = 0.0
+
+    for p in range(16):
+        bp = b4[p]
+        dp = axes_16[p]
+        for vx in range(-2, 3):
+            for vy in range(-2, 3):
+                for vz in range(-2, 3):
+                    r2 = vx * vx + vy * vy + vz * vz
+                    if r2 not in (2, 6, 8):
+                        continue
+                    wx = int(bp[0]) - vx
+                    wy = int(bp[1]) - vy
+                    wz = int(bp[2]) - vz
+                    q_key = (wx % 4, wy % 4, wz % 4)
+                    if q_key not in a_map:
+                        continue
+                    q = a_map[q_key]
+                    bq = b4[q]
+                    # Cell offset c_q of site q relative to cell (0,0,0) of site p:
+                    # w = 4 * c_q + b_q  =>  delta_c = (0 - c_q) mod L = (-c_q) mod L
+                    cq_x = (wx - int(bq[0])) // 4
+                    cq_y = (wy - int(bq[1])) // 4
+                    cq_z = (wz - int(bq[2])) // 4
+                    dx = (-cq_x) % lx
+                    dy = (-cq_y) % ly
+                    dz = (-cq_z) % lz
+                    dd = float(np.dot(dp, axes_16[q]))
+
+                    if r2 == 2:
+                        w_val = -j1_glob * dd  # == +J_nn_K since dd == -1/3
+                        if dx == 0 and dy == 0 and dz == 0 and q == p:
+                            e_const_self_sum += 0.5 * w_val
+                        else:
+                            k_nn[dx, dy, dz, p, q] += w_val
+                            k_ex[dx, dy, dz, p, q] += w_val
+                    elif r2 == 6:
+                        if abs(j2_glob) > 0.0:
+                            w_val = -j2_glob * dd
+                            if dx == 0 and dy == 0 and dz == 0 and q == p:
+                                e_const_self_sum += 0.5 * w_val
+                            else:
+                                k_ex[dx, dy, dz, p, q] += w_val
+                    elif r2 == 8:
+                        mid_key = (
+                            (int(bp[0]) - vx // 2) % 4,
+                            (int(bp[1]) - vy // 2) % 4,
+                            (int(bp[2]) - vz // 2) % 4,
+                        )
+                        if mid_key in a_map:
+                            w_val = -j3a_glob * dd
+                        elif mid_key in b_set:
+                            w_val = -j3b_glob * dd
+                        else:
+                            continue
+                        if abs(w_val) > 0.0:
+                            if dx == 0 and dy == 0 and dz == 0 and q == p:
+                                e_const_self_sum += 0.5 * w_val
+                            else:
+                                k_ex[dx, dy, dz, p, q] += w_val
+
+    return k_nn, k_ex, float(e_const_self_sum / 16.0)
+
+
 def build_ewald_dipolar_matrix_K(
     positions: np.ndarray,
     easy_axes: np.ndarray,
     box_lengths: Sequence[float],
     D_dipolar_K: float,
     *,
+    demag_factor: float | Sequence[float] = 0.0,
     alpha: float | None = None,
     n_real_cut: int | None = None,
     n_recip_cut: int | None = None,
 ) -> np.ndarray:
     r"""
     Computes the exact 3D periodic Ewald-summed dipolar Ising interaction matrix `M_{ij}^{\mathrm{dip}}` [`K`]
-    with conducting ("tin-foil", `N_{\mathrm{demag}} = 0`) boundary condition in cubic unit-cell units
+    with optional macroscopic shape-demagnetization factor `demag_factor` (`0.0` = conducting "tin-foil"
+    default, `1/3` = sphere in vacuum, or `(N_x, N_y, N_z)` ellipsoid) in cubic unit-cell units
     (`r_{\mathrm{nn}} = \sqrt{2} / 4`):
 
         M_{ij}^{\mathrm{dip}} = D r_{\mathrm{nn}}^3 (-\hat{\mathbf{d}}_i \cdot \nabla_i)(\hat{\mathbf{d}}_j \cdot \nabla_j) \psi_{\mathrm{Ewald}}(\mathbf{r}_i - \mathbf{r}_j)
                               = D r_{\mathrm{nn}}^3 \left[
                                   \sum_{\mathbf{n} \in \mathbb{Z}^3} \Big( (\hat{\mathbf{d}}_i \cdot \hat{\mathbf{d}}_j) B(R) - (\hat{\mathbf{d}}_i \cdot \mathbf{R})(\hat{\mathbf{d}}_j \cdot \mathbf{R}) C(R) \Big)
                                   + \frac{4\pi}{V} \sum_{\mathbf{G} \neq \mathbf{0}} \frac{(\hat{\mathbf{d}}_i \cdot \mathbf{G})(\hat{\mathbf{d}}_j \cdot \mathbf{G})}{G^2} e^{-G^2 / (4\alpha^2)} \cos(\mathbf{G} \cdot \mathbf{r}_{ij})
+                                  + \frac{4\pi}{V} (\hat{\mathbf{d}}_i \cdot \mathbf{N}_d \hat{\mathbf{d}}_j)
                                 \right]
     for `i != j` (`M_{ii} == 0`). Mathematically invariant to Ewald parameter `\alpha > 0`!
     """
+    nd_3 = _parse_demag_factor(demag_factor)
     d_val = float(D_dipolar_K)
     n_s = positions.shape[0]
     if abs(d_val) <= 1.0e-15:
@@ -252,7 +565,12 @@ def build_ewald_dipolar_matrix_K(
     recip_mat = np.real(f_ig @ f_ig.conj().T)
     np.fill_diagonal(recip_mat, 0.0)
 
-    m_tot = pref_dip * (m_ewald + recip_mat)
+    demag_mat = np.zeros((n_s, n_s), dtype=np.float64)
+    if float(np.max(nd_3)) > 0.0:
+        demag_mat = (4.0 * math.pi / vol) * ((easy_axes * nd_3[None, :]) @ easy_axes.T)
+        np.fill_diagonal(demag_mat, 0.0)
+
+    m_tot = pref_dip * (m_ewald + recip_mat + demag_mat)
     m_tot = 0.5 * (m_tot + m_tot.T)
     np.fill_diagonal(m_tot, 0.0)
     return m_tot
@@ -260,8 +578,13 @@ def build_ewald_dipolar_matrix_K(
 
 class PyrochloreSpinIceModel:
     """
-    3D Cubic FCC Pyrochlore Nearest-Neighbor & Ewald Dipolar Spin-Ice Lattice & Deterministic CMC
-    Solver (`N = 16 L_x L_y L_z` spins, `N_tet = 8 L_x L_y L_z` corner-sharing tetrahedra).
+    3D Cubic FCC Pyrochlore Nearest-Neighbor, Further-Neighbor (`J_2, J_{3a}, J_{3b}`), &
+    3D Ewald Dipolar (with optional shape demagnetization `N_d`) Spin-Ice Lattice & Deterministic
+    CMC Solver (`N = 16 L_x L_y L_z` spins, `N_tet = 8 L_x L_y L_z` corner-sharing tetrahedra).
+
+    Uses an O(N)-memory translation-invariant coupling kernel `(L_x, L_y, L_z, 16, 16)` so large
+    supercells (`L = 8`, `N = 8,192+`) run without O(N^2) matrix allocation; dense `m_*_K`
+    matrices remain available as lazy properties for backward compatibility.
     """
 
     def __init__(
@@ -273,12 +596,19 @@ class PyrochloreSpinIceModel:
         J_global_K: float | None = None,
         D_dipolar_K: float | None = None,
         J_nn_override_K: float | None = None,
+        J2_global_K: float | None = None,
+        J3a_global_K: float | None = None,
+        J3b_global_K: float | None = None,
+        demag_factor: float | Sequence[float] = 0.0,
         field_tesla: Sequence[float] = (0.0, 0.0, 0.0),
         mu_eff_muB: float | None = None,
         lattice_a_angstrom: float | None = None,
         material_preset: str | None = None,
         ewald_alpha: float | None = None,
     ) -> None:
+        j2_val = 0.0 if J2_global_K is None else float(J2_global_K)
+        j3a_val = 0.0 if J3a_global_K is None else float(J3a_global_K)
+        j3b_val = 0.0 if J3b_global_K is None else float(J3b_global_K)
         if material_preset is not None:
             key = str(material_preset).strip().lower().replace("-", "_")
             if key not in SPIN_ICE_MATERIAL_PRESETS:
@@ -292,6 +622,12 @@ class PyrochloreSpinIceModel:
             lattice_a_angstrom = (
                 float(p_cfg["lattice_a_angstrom"]) if lattice_a_angstrom is None else float(lattice_a_angstrom)
             )
+            if J2_global_K is None:
+                j2_val = float(p_cfg.get("J2_global_K", 0.0))
+            if J3a_global_K is None:
+                j3a_val = float(p_cfg.get("J3a_global_K", 0.0))
+            if J3b_global_K is None:
+                j3b_val = float(p_cfg.get("J3b_global_K", 0.0))
             self.preset_name = str(p_cfg["name"])
         else:
             J_global_K = -3.72 if J_global_K is None else float(J_global_K)
@@ -307,7 +643,11 @@ class PyrochloreSpinIceModel:
             raise ValueError(f"Supercell dimensions must be >= 1, got ({self.lx}, {self.ly}, {self.lz})")
 
         self.J_global_K = float(J_global_K)
+        self.J2_global_K = float(j2_val)
+        self.J3a_global_K = float(j3a_val)
+        self.J3b_global_K = float(j3b_val)
         self.D_dipolar_K = float(D_dipolar_K)
+        self.demag_factor = _parse_demag_factor(demag_factor)
         self.J_nn_K = float(self.J_global_K / 3.0 if J_nn_override_K is None else J_nn_override_K)
         self.D_nn_K = (5.0 / 3.0) * self.D_dipolar_K
         self.J_eff_K = self.J_nn_K + self.D_nn_K
@@ -384,42 +724,90 @@ class PyrochloreSpinIceModel:
         self.tet_spins: List[Tuple[int, int, int, int]] = tet_spins
         self.spin_tets: List[Tuple[int, int]] = [(st[0], st[1]) for st in spin_tets_list]
 
-        # Build nearest-neighbor Ising matrix M_nn [K]
-        m_nn = np.zeros((self.n_spins, self.n_spins), dtype=np.float64)
-        for sp4 in self.tet_spins:
-            for a in range(4):
-                for b in range(a + 1, 4):
-                    u, v = sp4[a], sp4[b]
-                    m_nn[u, v] += self.J_nn_K
-                    m_nn[v, u] += self.J_nn_K
-        self.m_nn_K = m_nn
-
-        # Add 3D Ewald-summed dipolar matrix M_dip [K] when D_dipolar_K != 0
-        self.m_dipolar_K = build_ewald_dipolar_matrix_K(
-            self.positions,
-            self.easy_axes,
-            self.box_lengths,
+        # Build O(N)-memory translation-invariant exchange & Ewald dipolar kernels [K]
+        self.kernel_nn_K, self.kernel_exch_K, exch_const_per_spin = _build_pyrochlore_exchange_kernels_K(
+            self.lx,
+            self.ly,
+            self.lz,
+            J_nn_K=self.J_nn_K,
+            J2_global_K=self.J2_global_K,
+            J3a_global_K=self.J3a_global_K,
+            J3b_global_K=self.J3b_global_K,
+        )
+        self.kernel_dipolar_K, dip_const_per_spin = build_ewald_dipolar_kernel_K(
+            self.lx,
+            self.ly,
+            self.lz,
             self.D_dipolar_K,
+            demag_factor=self.demag_factor,
             alpha=ewald_alpha,
         )
-        self.m_total_K = self.m_nn_K + self.m_dipolar_K
+        self.kernel_total_K = np.ascontiguousarray(self.kernel_exch_K + self.kernel_dipolar_K, dtype=np.float64)
+        self.e_const_per_spin_K = float(exch_const_per_spin + dip_const_per_spin)
+        self.e_const_K = float(self.n_spins) * self.e_const_per_spin_K
+        # Pre-transposed flat kernel for C++20 kernel CMC: ((q * n_cells + dc) << 4) + p
+        self._kernel_q_dc_p_K = np.ascontiguousarray(
+            np.transpose(self.kernel_total_K, (4, 0, 1, 2, 3)), dtype=np.float64
+        ).reshape(-1)
+
+        self._m_nn_K_cache: np.ndarray | None = None
+        self._m_exch_K_cache: np.ndarray | None = None
+        self._m_dipolar_K_cache: np.ndarray | None = None
+        self._m_total_K_cache: np.ndarray | None = None
 
         # Local Zeeman h_i [K] in -sum_i h_i sigma_i
         mub_over_kb = MUB_MEV_PER_T / KB_MEV_PER_K  # 0.671713816... K / (mu_B * T)
         self.h_zeeman_K = (self.mu_eff_muB * mub_over_kb) * (self.easy_axes @ self.field_tesla)
+
+    @property
+    def m_nn_K(self) -> np.ndarray:
+        if self._m_nn_K_cache is None:
+            self._m_nn_K_cache = _expand_translation_kernel_to_dense(self.kernel_nn_K)
+        return self._m_nn_K_cache
+
+    @property
+    def m_exch_K(self) -> np.ndarray:
+        if self._m_exch_K_cache is None:
+            self._m_exch_K_cache = _expand_translation_kernel_to_dense(self.kernel_exch_K)
+        return self._m_exch_K_cache
+
+    @property
+    def m_dipolar_K(self) -> np.ndarray:
+        if self._m_dipolar_K_cache is None:
+            self._m_dipolar_K_cache = _expand_translation_kernel_to_dense(self.kernel_dipolar_K)
+        return self._m_dipolar_K_cache
+
+    @property
+    def m_total_K(self) -> np.ndarray:
+        if self._m_total_K_cache is None:
+            self._m_total_K_cache = _expand_translation_kernel_to_dense(self.kernel_total_K)
+        return self._m_total_K_cache
+
+    def _matvec_kernel_total(self, sig_f: np.ndarray) -> np.ndarray:
+        """Exact O(N log N) periodic convolution `M_total @ sig_f` via 3D FFT (zero O(N^2) allocation)."""
+        sig_4d = np.asarray(sig_f, dtype=np.float64).reshape(self.lx, self.ly, self.lz, 16)
+        fft_sig = np.fft.rfftn(sig_4d, axes=(0, 1, 2))
+        fft_k = np.fft.rfftn(self.kernel_total_K, axes=(0, 1, 2))
+        fft_out = np.einsum("xyzpq,xyzq->xyzp", fft_k, fft_sig)
+        return np.fft.irfftn(fft_out, s=(self.lx, self.ly, self.lz), axes=(0, 1, 2)).reshape(self.n_spins)
 
     def audit_ewald_alpha_invariance(
         self,
         alpha_a: float | None = None,
         alpha_b: float | None = None,
     ) -> Dict[str, Any]:
-        """Verifies that the 3D Ewald dipolar coupling matrix is invariant to splitting `\alpha`."""
+        """Verifies that the 3D Ewald dipolar coupling kernel is invariant to splitting `\alpha`."""
         l_min = min(self.box_lengths)
         a1 = float(2.1 / l_min) if alpha_a is None else float(alpha_a)
         a2 = float(3.4 / l_min) if alpha_b is None else float(alpha_b)
-        m1 = build_ewald_dipolar_matrix_K(self.positions, self.easy_axes, self.box_lengths, max(1.0, abs(self.D_dipolar_K)), alpha=a1)
-        m2 = build_ewald_dipolar_matrix_K(self.positions, self.easy_axes, self.box_lengths, max(1.0, abs(self.D_dipolar_K)), alpha=a2)
-        max_diff = float(np.max(np.abs(m1 - m2)))
+        d_probe = max(1.0, abs(self.D_dipolar_K))
+        k1, _ = build_ewald_dipolar_kernel_K(
+            self.lx, self.ly, self.lz, d_probe, demag_factor=self.demag_factor, alpha=a1
+        )
+        k2, _ = build_ewald_dipolar_kernel_K(
+            self.lx, self.ly, self.lz, d_probe, demag_factor=self.demag_factor, alpha=a2
+        )
+        max_diff = float(np.max(np.abs(k1 - k2)))
         return {
             "alpha_a": a1,
             "alpha_b": a2,
@@ -450,9 +838,9 @@ class PyrochloreSpinIceModel:
         bits = (ints >> np.arange(n_s, dtype=np.uint32)[None, :]) & 1
         sigmas = np.where(bits == 0, 1.0, -1.0)  # (2^N, N)
 
-        # Energy E(sigma) = 0.5 * sum_{i,j} sigma_i M_{ij} sigma_j - sum_i h_i sigma_i
+        # Energy E(sigma) = 0.5 * sum_{i,j} sigma_i M_{ij} sigma_j - sum_i h_i sigma_i + e_const_K
         ms = sigmas @ self.m_total_K  # (2^N, N)
-        energies = 0.5 * np.sum(sigmas * ms, axis=1) - (sigmas @ self.h_zeeman_K)  # (2^N,)
+        energies = 0.5 * np.sum(sigmas * ms, axis=1) - (sigmas @ self.h_zeeman_K) + self.e_const_K  # (2^N,)
         e_min = float(np.min(energies))
         gs_deg = int(np.sum(np.abs(energies - e_min) < 1.0e-9))
 
@@ -470,6 +858,15 @@ class PyrochloreSpinIceModel:
         m2_frac /= float(self.n_tet)
 
         mag_vecs = (sigmas @ self.easy_axes) / float(n_s)  # (2^N, 3)
+        sub_mags = np.stack(
+            [np.mean(sigmas[:, self.sublattices == mu], axis=1) for mu in range(4)],
+            axis=1,
+        )  # (2^N, 4)
+
+        b_norm = float(np.linalg.norm(self.field_tesla))
+        has_b = b_norm > 1.0e-12
+        b_hat = (self.field_tesla / b_norm) if has_b else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        chi_molar_scale = 3.0 * (self.mu_eff_muB ** 2) * CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL
 
         t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         e_per_spin = np.zeros_like(t_arr)
@@ -479,6 +876,10 @@ class PyrochloreSpinIceModel:
         m1_out = np.zeros_like(t_arr)
         m2_out = np.zeros_like(t_arr)
         mag_out = np.zeros((t_arr.size, 3), dtype=np.float64)
+        sub_out = np.zeros((t_arr.size, 4), dtype=np.float64)
+        chi_tensor_out = np.zeros((t_arr.size, 3, 3), dtype=np.float64)
+        chi_iso_out = np.zeros_like(t_arr)
+        chi_par_out = np.zeros_like(t_arr)
 
         for it, t_val in enumerate(t_arr):
             beta = 1.0 / float(t_val)
@@ -496,7 +897,15 @@ class PyrochloreSpinIceModel:
             ice_out[it] = float(np.sum(p * ice_frac))
             m1_out[it] = float(np.sum(p * m1_frac))
             m2_out[it] = float(np.sum(p * m2_frac))
-            mag_out[it] = p @ mag_vecs
+            m_mean = p @ mag_vecs
+            mag_out[it] = m_mean
+            sub_out[it] = p @ sub_mags
+            dm = mag_vecs - m_mean[None, :]
+            cov_m = (dm * p[:, None]).T @ dm
+            chi_t = beta * float(n_s) * cov_m
+            chi_tensor_out[it] = chi_t
+            chi_iso_out[it] = float(np.trace(chi_t)) / 3.0
+            chi_par_out[it] = float(b_hat @ chi_t @ b_hat) if has_b else chi_iso_out[it]
 
         return {
             "n_spins": n_s,
@@ -512,6 +921,13 @@ class PyrochloreSpinIceModel:
             "single_monopole_density": m1_out.tolist(),
             "double_monopole_density": m2_out.tolist(),
             "magnetization_vec_per_spin": mag_out.tolist(),
+            "sublattice_magnetization_per_spin": sub_out.tolist(),
+            "chi_spin_tensor_per_K": chi_tensor_out.tolist(),
+            "chi_iso_per_K": chi_iso_out.tolist(),
+            "chi_parallel_per_K": chi_par_out.tolist(),
+            "chi_tensor_emu_per_mol_spin": (chi_molar_scale * chi_tensor_out).tolist(),
+            "chi_iso_emu_per_mol_spin": (chi_molar_scale * chi_iso_out).tolist(),
+            "chi_parallel_emu_per_mol_spin": (chi_molar_scale * chi_par_out).tolist(),
         }
 
     # ------------------------------------------------------------------
@@ -529,39 +945,90 @@ class PyrochloreSpinIceModel:
         enable_loop_updates: bool,
         enable_bkl_low_t: bool,
         record_low_t_corr: bool,
+        dense_low_t_corr: bool = True,
+        max_corr_snapshots: int = 128,
         master_seed: int,
         snapshot_stride: int = 0,
         max_snapshots_per_T: int = 64,
+        initial_sigmas: np.ndarray | None = None,
     ) -> Dict[str, Any]:
-        """Pure-Python deterministic CMC matching `cpp/spin_ice_eigen.hpp` bit-for-bit."""
+        """Pure-Python deterministic O(N)-kernel CMC matching `cpp/spin_ice_eigen.hpp` bit-for-bit."""
         t0 = time.perf_counter()
         n_s = self.n_spins
         n_tet = self.n_tet
         n_half = n_tet // 2
         n_t = int(t_desc.size)
+        lx, ly, lz = self.lx, self.ly, self.lz
         total_sweeps = max(1, int(n_therm) + int(n_meas))
         eff_chunk = max(1, int(chunk_sweeps))
         n_bins = 10
         betas = 1.0 / t_desc
+
+        # Precompute cell indices for O(N) column lookup without O(N^2) matrix allocation
+        gx_c, gy_c, gz_c = np.meshgrid(
+            np.arange(lx, dtype=np.int64),
+            np.arange(ly, dtype=np.int64),
+            np.arange(lz, dtype=np.int64),
+            indexing="ij",
+        )
+        cx_all = gx_c.reshape(-1)
+        cy_all = gy_c.reshape(-1)
+        cz_all = gz_c.reshape(-1)
+        k_tot = self.kernel_total_K  # (lx, ly, lz, 16, 16)
+
+        def kernel_col(j_idx: int) -> np.ndarray:
+            cj = j_idx >> 4
+            qj = j_idx & 15
+            dx = (cx_all - int(cx_all[cj])) % lx
+            dy = (cy_all - int(cy_all[cj])) % ly
+            dz = (cz_all - int(cz_all[cj])) % lz
+            return k_tot[dx, dy, dz, :, qj].reshape(n_s)
+
+        def kernel_entry(i_idx: int, j_idx: int) -> float:
+            ci, pi = i_idx >> 4, i_idx & 15
+            cj, qj = j_idx >> 4, j_idx & 15
+            dx = (int(cx_all[ci]) - int(cx_all[cj])) % lx
+            dy = (int(cy_all[ci]) - int(cy_all[cj])) % ly
+            dz = (int(cz_all[ci]) - int(cz_all[cj])) % lz
+            return float(k_tot[dx, dy, dz, pi, qj])
 
         # Initialize replicas identically to C++20
         sigmas: List[np.ndarray] = []
         fields: List[np.ndarray] = []
         tet_sums: List[List[int]] = []
         energies: List[float] = []
+        sub_sums: List[List[int]] = []
+
+        init_arr: np.ndarray | None = None
+        if initial_sigmas is not None:
+            arr = np.asarray(initial_sigmas, dtype=np.int8)
+            if arr.ndim == 1 and arr.size == n_s:
+                init_arr = np.where(arr >= 0, np.int8(1), np.int8(-1))
+            elif arr.ndim == 2 and arr.shape == (n_t, n_s):
+                init_arr = np.where(arr >= 0, np.int8(1), np.int8(-1))
+            else:
+                raise ValueError(
+                    f"initial_sigmas must have shape ({n_s},) or ({n_t}, {n_s}), got {arr.shape}"
+                )
 
         init_seed_base = (int(master_seed) ^ 0xA5A5F0F012345678) & _U64_MASK
         for k in range(n_t):
-            irng = _PySpinIceSplitMix64(init_seed_base, k, 0)
-            sig = np.array([1 if irng.next_bit() == 0 else -1 for _ in range(n_s)], dtype=np.int8)
+            if init_arr is not None:
+                sig = (init_arr if init_arr.ndim == 1 else init_arr[k]).copy()
+            else:
+                irng = _PySpinIceSplitMix64(init_seed_base, k, 0)
+                sig = np.array([1 if irng.next_bit() == 0 else -1 for _ in range(n_s)], dtype=np.int8)
             sv = sig.astype(np.float64)
-            fld = self.m_total_K @ sv - self.h_zeeman_K
-            en = 0.5 * float(sv @ (self.m_total_K @ sv)) - float(self.h_zeeman_K @ sv)
+            m_sv = self._matvec_kernel_total(sv)
+            fld = m_sv - self.h_zeeman_K
+            en = 0.5 * float(sv @ m_sv) - float(self.h_zeeman_K @ sv) + self.e_const_K
             ts = [int(sig[sp4[0]]) + int(sig[sp4[1]]) + int(sig[sp4[2]]) + int(sig[sp4[3]]) for sp4 in self.tet_spins]
+            ss = [int(np.sum(sig[mu::4], dtype=np.int64)) for mu in range(4)]
             sigmas.append(sig)
             fields.append(fld)
             tet_sums.append(ts)
             energies.append(en)
+            sub_sums.append(ss)
 
         bin_cnt = np.zeros((n_t, n_bins), dtype=np.float64)
         bin_e1 = np.zeros((n_t, n_bins), dtype=np.float64)
@@ -570,22 +1037,31 @@ class PyrochloreSpinIceModel:
         bin_m1 = np.zeros((n_t, n_bins), dtype=np.float64)
         bin_m2 = np.zeros((n_t, n_bins), dtype=np.float64)
         bin_mag = np.zeros((n_t, n_bins, 3), dtype=np.float64)
+        bin_mag_outer = np.zeros((n_t, n_bins, 3, 3), dtype=np.float64)
+        bin_sub = np.zeros((n_t, n_bins, 4), dtype=np.float64)
 
         total_single_flips = 0
         total_bkl_jumps = 0
         total_loop_attempts = 0
         total_loop_accepts = 0
-        corr_sum = np.zeros((n_s, n_s), dtype=np.float64)
+        use_dense_corr = bool(record_low_t_corr and dense_low_t_corr)
+        use_snap_corr = bool(record_low_t_corr and (not dense_low_t_corr) and int(max_corr_snapshots) > 0)
+        corr_sum = np.zeros((n_s, n_s), dtype=np.float64) if use_dense_corr else None
         corr_samples = 0
+        low_t_corr_snaps: List[np.ndarray] = []
+        corr_snap_stride = max(1, int(n_meas) // max(1, int(max_corr_snapshots))) if use_snap_corr else 1
         sampled_sigmas: List[List[np.ndarray]] = [[] for _ in range(n_t)]
 
         swap_acc = np.zeros(max(0, n_t - 1), dtype=np.float64)
         swap_att = np.zeros(max(0, n_t - 1), dtype=np.float64)
         pos_in_path = [-1] * n_tet
-        m_mat = self.m_total_K
         tet_spins = self.tet_spins
         spin_tets = self.spin_tets
-        easy_axes = self.easy_axes
+        sub_axes = PYROCHLORE_EASY_AXES  # (4, 3)
+
+        b_norm = float(np.linalg.norm(self.field_tesla))
+        has_field_dir = b_norm > 1.0e-12
+        b_hat = (self.field_tesla / b_norm) if has_field_dir else np.array([0.0, 0.0, 1.0], dtype=np.float64)
 
         def flip_spin(k_slot: int, idx: int) -> None:
             sig_k = sigmas[k_slot]
@@ -594,11 +1070,12 @@ class PyrochloreSpinIceModel:
             de = -2.0 * float(old_s) * float(fld_k[idx])
             sig_k[idx] = -old_s
             energies[k_slot] += de
-            fld_k -= (2.0 * float(old_s)) * m_mat[:, idx]
+            fld_k -= (2.0 * float(old_s)) * kernel_col(idx)
             ds = -2 * old_s
             t0_i, t1_i = spin_tets[idx]
             tet_sums[k_slot][t0_i] += ds
             tet_sums[k_slot][t1_i] += ds
+            sub_sums[k_slot][idx & 3] += ds
 
         num_epochs = (total_sweeps + eff_chunk - 1) // eff_chunk
         for epoch in range(num_epochs):
@@ -721,7 +1198,7 @@ class PyrochloreSpinIceModel:
                                 s_a_v = float(sig_k[sa])
                                 for ib in range(ia + 1, len(cyc)):
                                     sb = cyc[ib]
-                                    de_loop += 4.0 * float(m_mat[sa, sb]) * s_a_v * float(sig_k[sb])
+                                    de_loop += 4.0 * kernel_entry(sa, sb) * s_a_v * float(sig_k[sb])
                             if de_loop <= 1.0e-13 or rng.next_uniform_open() < math.exp(-min(700.0, beta * de_loop)):
                                 for sa in cyc:
                                     flip_spin(k_idx, sa)
@@ -741,11 +1218,22 @@ class PyrochloreSpinIceModel:
                         bin_ice[k_idx, b_id] += float(n_ice) / float(n_tet)
                         bin_m1[k_idx, b_id] += float(n_m1) / float(n_tet)
                         bin_m2[k_idx, b_id] += float(n_m2) / float(n_tet)
-                        sv_f = sig_k.astype(np.float64)
-                        bin_mag[k_idx, b_id] += (sv_f @ easy_axes) / float(n_s)
+                        ss_arr = np.asarray(sub_sums[k_idx], dtype=np.float64)
+                        m_vec = (ss_arr @ sub_axes) / float(n_s)
+                        bin_mag[k_idx, b_id] += m_vec
+                        bin_mag_outer[k_idx, b_id] += np.outer(m_vec, m_vec)
+                        bin_sub[k_idx, b_id] += ss_arr / float(n_s // 4)
                         if record_low_t_corr and k_idx == n_t - 1:
-                            corr_sum += np.outer(sv_f, sv_f)
-                            corr_samples += 1
+                            if use_dense_corr and corr_sum is not None:
+                                sv_f = sig_k.astype(np.float64)
+                                corr_sum += np.outer(sv_f, sv_f)
+                                corr_samples += 1
+                            elif (
+                                use_snap_corr
+                                and (m_idx % corr_snap_stride == 0)
+                                and len(low_t_corr_snaps) < int(max_corr_snapshots)
+                            ):
+                                low_t_corr_snaps.append(sig_k.copy())
                         if (
                             snapshot_stride > 0
                             and (m_idx % int(snapshot_stride) == 0)
@@ -767,6 +1255,7 @@ class PyrochloreSpinIceModel:
                         fields[b], fields[b + 1] = fields[b + 1], fields[b]
                         tet_sums[b], tet_sums[b + 1] = tet_sums[b + 1], tet_sums[b]
                         energies[b], energies[b + 1] = energies[b + 1], energies[b]
+                        sub_sums[b], sub_sums[b + 1] = sub_sums[b + 1], sub_sums[b]
                         if sw_end > n_therm:
                             swap_acc[b] += 1.0
 
@@ -779,6 +1268,12 @@ class PyrochloreSpinIceModel:
         m2_f = np.zeros(n_t, dtype=np.float64)
         mag_v = np.zeros((n_t, 3), dtype=np.float64)
         mag_err = np.zeros(n_t, dtype=np.float64)
+        sub_v = np.zeros((n_t, 4), dtype=np.float64)
+        chi_t = np.zeros((n_t, 3, 3), dtype=np.float64)
+        chi_iso = np.zeros(n_t, dtype=np.float64)
+        chi_iso_err = np.zeros(n_t, dtype=np.float64)
+        chi_par = np.zeros(n_t, dtype=np.float64)
+        chi_par_err = np.zeros(n_t, dtype=np.float64)
 
         for k in range(n_t):
             tot_n = float(np.sum(bin_cnt[k]))
@@ -792,9 +1287,16 @@ class PyrochloreSpinIceModel:
             ice_f[k] = float(np.sum(bin_ice[k])) / tot_n
             m1_f[k] = float(np.sum(bin_m1[k])) / tot_n
             m2_f[k] = float(np.sum(bin_m2[k])) / tot_n
-            mag_v[k] = np.sum(bin_mag[k], axis=0) / tot_n
+            m_mean = np.sum(bin_mag[k], axis=0) / tot_n
+            mag_v[k] = m_mean
+            sub_v[k] = np.sum(bin_sub[k], axis=0) / tot_n
+            m2_mat = np.sum(bin_mag_outer[k], axis=0) / tot_n
+            chi_k = beta * float(n_s) * (m2_mat - np.outer(m_mean, m_mean))
+            chi_t[k] = chi_k
+            chi_iso[k] = max(0.0, float(np.trace(chi_k)) / 3.0)
+            chi_par[k] = max(0.0, float(b_hat @ chi_k @ b_hat)) if has_field_dir else chi_iso[k]
 
-            jk_e, jk_c, jk_m = [], [], []
+            jk_e, jk_c, jk_m, jk_ci, jk_cp = [], [], [], [], []
             for b in range(n_bins):
                 if bin_cnt[k, b] <= 0.0:
                     continue
@@ -804,17 +1306,34 @@ class PyrochloreSpinIceModel:
                 e1_j = (float(np.sum(bin_e1[k])) - float(bin_e1[k, b])) / n_rem
                 e2_j = (float(np.sum(bin_e2[k])) - float(bin_e2[k, b])) / n_rem
                 mj = (np.sum(bin_mag[k], axis=0) - bin_mag[k, b]) / n_rem
+                m2_j = (np.sum(bin_mag_outer[k], axis=0) - bin_mag_outer[k, b]) / n_rem
+                chi_j = beta * float(n_s) * (m2_j - np.outer(mj, mj))
+                ci_j = max(0.0, float(np.trace(chi_j)) / 3.0)
+                cp_j = max(0.0, float(b_hat @ chi_j @ b_hat)) if has_field_dir else ci_j
                 jk_e.append(e1_j / float(n_s))
                 jk_c.append(max(0.0, beta * beta * (e2_j - e1_j * e1_j) / float(n_s)))
                 jk_m.append(float(np.linalg.norm(mj)))
+                jk_ci.append(ci_j)
+                jk_cp.append(cp_j)
             if len(jk_e) >= 2:
                 m_jk = float(len(jk_e))
                 e_err[k] = math.sqrt(((m_jk - 1.0) / m_jk) * float(np.sum((np.asarray(jk_e) - np.mean(jk_e)) ** 2)))
                 cv_err[k] = math.sqrt(((m_jk - 1.0) / m_jk) * float(np.sum((np.asarray(jk_c) - np.mean(jk_c)) ** 2)))
                 mag_err[k] = math.sqrt(((m_jk - 1.0) / m_jk) * float(np.sum((np.asarray(jk_m) - np.mean(jk_m)) ** 2)))
+                chi_iso_err[k] = math.sqrt(((m_jk - 1.0) / m_jk) * float(np.sum((np.asarray(jk_ci) - np.mean(jk_ci)) ** 2)))
+                chi_par_err[k] = math.sqrt(((m_jk - 1.0) / m_jk) * float(np.sum((np.asarray(jk_cp) - np.mean(jk_cp)) ** 2)))
 
         sw_rates = np.where(swap_att > 0.0, swap_acc / np.maximum(1.0, swap_att), 0.0)
-        corr_out = (corr_sum / float(corr_samples)) if (record_low_t_corr and corr_samples > 0) else None
+        if use_dense_corr and corr_sum is not None and corr_samples > 0:
+            corr_out: np.ndarray | None = corr_sum / float(corr_samples)
+            low_t_snaps_out: np.ndarray | None = None
+        elif use_snap_corr and len(low_t_corr_snaps) > 0:
+            low_t_snaps_out = np.asarray(low_t_corr_snaps, dtype=np.int8)
+            corr_out = low_t_snaps_out
+        else:
+            corr_out = None
+            low_t_snaps_out = None
+
         return {
             "n_spins": n_s,
             "n_tet": n_tet,
@@ -834,8 +1353,16 @@ class PyrochloreSpinIceModel:
             "double_monopole_density": m2_f,
             "magnetization_vec_per_spin": mag_v,
             "mag_parallel_err": mag_err,
+            "sublattice_magnetization_per_spin": sub_v,
+            "chi_spin_tensor_per_K": chi_t,
+            "chi_iso_per_K": chi_iso,
+            "chi_iso_err_per_K": chi_iso_err,
+            "chi_parallel_per_K": chi_par,
+            "chi_parallel_err_per_K": chi_par_err,
             "swap_accept_rate": sw_rates,
             "spin_corr_low_T": corr_out,
+            "low_t_corr_sigmas": low_t_snaps_out,
+            "final_sigmas_all_T": np.asarray(sigmas, dtype=np.int8),
             "final_low_T_sigma": sigmas[-1].astype(int).tolist(),
             "sampled_sigmas_per_T": sampled_sigmas if snapshot_stride > 0 else None,
             "backend": "python_deterministic_spin_ice_cmc",
@@ -853,8 +1380,11 @@ class PyrochloreSpinIceModel:
         enable_bkl_low_t: bool = True,
         use_stm_wavefront: bool = True,
         record_low_t_corr: bool = True,
+        dense_low_t_corr: bool | None = None,
+        max_corr_snapshots: int = 128,
         snapshot_stride: int = 0,
         max_snapshots_per_T: int = 64,
+        initial_sigmas: np.ndarray | None = None,
         use_cpp: bool = True,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -863,11 +1393,10 @@ class PyrochloreSpinIceModel:
         `temperatures_K` (automatically sorted high-`T` -> low-`T` for thermodynamic entropy
         integration from `ln 2`).
 
-        When `snapshot_stride > 0` (and `max_snapshots_per_T > 0`), records up to
-        `max_snapshots_per_T` spin configurations (`np.int8` `+1/-1` arrays of shape `(n_spins,)`)
-        per temperature every `snapshot_stride` measurement sweeps, returned under
-        `"sampled_sigmas_per_T"` ordered matching the returned descending `"temperatures_K"` grid
-        (and `None` when `snapshot_stride == 0`).
+        Uses the O(N)-memory C++20 translation-kernel backend (`run_spin_ice_cmc_kernel`) by default,
+        including when `snapshot_stride > 0`. For `dense_low_t_corr=None`, automatically records the
+        dense `(N, N)` correlation matrix for `n_spins <= 512` and compact `(M_snap, N)` `int8`
+        snapshots for larger supercells (`L >= 4`, `N >= 1,024`) to avoid O(N^2) memory exhaustion.
         """
         if int(snapshot_stride) < 0:
             raise ValueError(f"snapshot_stride must be non-negative, got {snapshot_stride}.")
@@ -884,18 +1413,43 @@ class PyrochloreSpinIceModel:
             t_grid = np.sort(t_raw)[::-1].copy()
 
         want_snaps = (int(snapshot_stride) > 0) and (int(max_snapshots_per_T) > 0)
+        eff_dense_corr = (self.n_spins <= 512) if dense_low_t_corr is None else bool(dense_low_t_corr)
+
+        b_norm = float(np.linalg.norm(self.field_tesla))
+        has_field_dir = b_norm > 1.0e-12
+        b_hat = (self.field_tesla / b_norm) if has_field_dir else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        init_flat: List[int] = []
+        if initial_sigmas is not None:
+            arr_init = np.asarray(initial_sigmas, dtype=np.int8)
+            if arr_init.ndim == 1 and arr_init.size == self.n_spins:
+                init_flat = np.where(arr_init >= 0, np.int8(1), np.int8(-1)).tolist()
+            elif arr_init.ndim == 2 and arr_init.shape == (t_grid.size, self.n_spins):
+                init_flat = np.where(arr_init >= 0, np.int8(1), np.int8(-1)).reshape(-1).tolist()
+            else:
+                raise ValueError(
+                    f"initial_sigmas must have shape ({self.n_spins},) or ({t_grid.size}, {self.n_spins}), "
+                    f"got {arr_init.shape}"
+                )
+
         force_py = os.environ.get("EQUIPOISE_PURE_PYTHON", "0") == "1"
-        can_cpp = bool(
-            (not want_snaps) and use_cpp and (not force_py) and (_cpp is not None) and hasattr(_cpp, "run_spin_ice_cmc")
+        can_cpp_kernel = bool(
+            use_cpp and (not force_py) and (_cpp is not None) and hasattr(_cpp, "run_spin_ice_cmc_kernel")
         )
 
         with scoped_solver_run(action="run_spin_ice_cmc", family="pyrochlore_spin_ice", solver="spin_ice_cmc"):
-            if can_cpp:
+            if can_cpp_kernel:
                 assert _cpp is not None
-                raw = _cpp.run_spin_ice_cmc(
-                    m_mat_K=self.m_total_K,
+                raw = _cpp.run_spin_ice_cmc_kernel(
+                    lx=self.lx,
+                    ly=self.ly,
+                    lz=self.lz,
+                    kernel_q_dc_p_K=self._kernel_q_dc_p_K,
+                    e_const_K=self.e_const_K,
                     h_zeeman_K=self.h_zeeman_K,
                     easy_axes=self.easy_axes,
+                    field_hat=b_hat,
+                    has_field_dir=has_field_dir,
                     tet_spins=[list(t) for t in self.tet_spins],
                     spin_tets=[list(s) for s in self.spin_tets],
                     temperatures_K=t_grid,
@@ -907,6 +1461,11 @@ class PyrochloreSpinIceModel:
                     enable_bkl_low_t=bool(enable_bkl_low_t),
                     use_stm_wavefront=bool(use_stm_wavefront),
                     record_low_t_corr=bool(record_low_t_corr),
+                    dense_low_t_corr=bool(eff_dense_corr),
+                    max_corr_snapshots=int(max_corr_snapshots),
+                    snapshot_stride=int(snapshot_stride) if want_snaps else 0,
+                    max_snapshots_per_T=int(max_snapshots_per_T),
+                    initial_sigmas_flat=init_flat,
                     master_seed=int(seed),
                 )
             else:
@@ -919,20 +1478,22 @@ class PyrochloreSpinIceModel:
                     enable_loop_updates=bool(enable_loop_updates),
                     enable_bkl_low_t=bool(enable_bkl_low_t),
                     record_low_t_corr=bool(record_low_t_corr),
+                    dense_low_t_corr=bool(eff_dense_corr),
+                    max_corr_snapshots=int(max_corr_snapshots),
                     master_seed=int(seed),
                     snapshot_stride=int(snapshot_stride) if want_snaps else 0,
                     max_snapshots_per_T=int(max_snapshots_per_T),
+                    initial_sigmas=initial_sigmas,
                 )
 
         cv = np.asarray(raw["specific_heat_per_spin_kB"], dtype=np.float64)
         e_arr = np.asarray(raw["energy_per_spin_K"], dtype=np.float64)
-        # First-moment energy-conserving logarithmic-mean entropy integration downward from Tr(H) == 0:
-        #   High-T 1/T^2 tail: e(T) ~ -A/T => S(inf) - S(T_0) = -e(T_0) / (2 T_0), so S(T_0)/k_B = ln 2 + e(T_0)/(2 T_0).
-        #   Interval [T_k, T_{k-1}]: Delta S_k = [e(T_{k-1}) - e(T_k)] / T_log_mean(T_{k-1}, T_k),
-        # which strictly conserves int C_v dT == e(T_0) - e(T_min) across arbitrarily sharp C_v peaks!
+        # First-moment energy-conserving logarithmic-mean entropy integration downward from Tr(H - E_const) == 0:
+        #   High-T 1/T^2 tail: e(T) - e_const ~ -A/T => S(T_0)/k_B = ln 2 + (e(T_0) - e_const) / (2 T_0).
+        #   Interval [T_k, T_{k-1}]: Delta S_k = [e(T_{k-1}) - e(T_k)] / T_log_mean(T_{k-1}, T_k).
         entropy_kB = np.zeros_like(t_grid)
         ln_t = np.log(t_grid)
-        entropy_kB[0] = math.log(2.0) + float(e_arr[0]) / (2.0 * float(t_grid[0]))
+        entropy_kB[0] = math.log(2.0) + (float(e_arr[0]) - self.e_const_per_spin_K) / (2.0 * float(t_grid[0]))
         for k in range(1, t_grid.size):
             d_lnt = float(ln_t[k - 1] - ln_t[k])
             dt_val = float(t_grid[k - 1] - t_grid[k])
@@ -941,12 +1502,25 @@ class PyrochloreSpinIceModel:
             entropy_kB[k] = entropy_kB[k - 1] - de_val / t_lmean
 
         mag_vec = np.asarray(raw["magnetization_vec_per_spin"], dtype=np.float64)
-        b_norm = float(np.linalg.norm(self.field_tesla))
-        if b_norm > 1.0e-12:
-            b_hat = self.field_tesla / b_norm
+        if has_field_dir:
             mag_proj = mag_vec @ b_hat
         else:
             mag_proj = np.linalg.norm(mag_vec, axis=1)
+
+        sub_mag = np.asarray(raw["sublattice_magnetization_per_spin"], dtype=np.float64)
+        chi_spin_tensor = np.asarray(raw["chi_spin_tensor_per_K"], dtype=np.float64)
+        chi_iso_per_K = np.asarray(raw["chi_iso_per_K"], dtype=np.float64)
+        chi_iso_err_per_K = np.asarray(raw["chi_iso_err_per_K"], dtype=np.float64)
+        chi_par_per_K = np.asarray(raw["chi_parallel_per_K"], dtype=np.float64)
+        chi_par_err_per_K = np.asarray(raw["chi_parallel_err_per_K"], dtype=np.float64)
+        chi_molar_scale = 3.0 * (self.mu_eff_muB ** 2) * CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL
+
+        raw_corr = raw.get("spin_corr_low_T")
+        if raw_corr is None:
+            corr_out_arr: np.ndarray | None = None
+        else:
+            corr_arr_np = np.asarray(raw_corr)
+            corr_out_arr = corr_arr_np if corr_arr_np.dtype == np.int8 else np.asarray(corr_arr_np, dtype=np.float64)
 
         warnings: List[str] = []
         if float(t_grid[0]) < 15.0 * max(1.0, abs(self.J_eff_K)):
@@ -966,16 +1540,21 @@ class PyrochloreSpinIceModel:
             "n_spins": self.n_spins,
             "n_tetrahedra": self.n_tet,
             "J_global_K": self.J_global_K,
+            "J2_global_K": self.J2_global_K,
+            "J3a_global_K": self.J3a_global_K,
+            "J3b_global_K": self.J3b_global_K,
             "D_dipolar_K": self.D_dipolar_K,
+            "demag_factor": self.demag_factor.tolist(),
             "J_nn_K": self.J_nn_K,
             "D_nn_K": self.D_nn_K,
             "J_eff_K": self.J_eff_K,
             "field_tesla": self.field_tesla.tolist(),
             "temperatures_K": t_grid.tolist(),
-            "energy_per_spin_K": np.asarray(raw["energy_per_spin_K"], dtype=np.float64).tolist(),
+            "energy_per_spin_K": e_arr.tolist(),
             "energy_err_K": np.asarray(raw["energy_err_K"], dtype=np.float64).tolist(),
             "specific_heat_per_spin_kB": cv.tolist(),
             "specific_heat_J_per_mol_K": (cv * R_GAS_J_PER_MOL_K).tolist(),
+            "specific_heat_over_T_J_per_mol_K2": ((cv * R_GAS_J_PER_MOL_K) / t_grid).tolist(),
             "specific_heat_err_kB": np.asarray(raw["specific_heat_err_kB"], dtype=np.float64).tolist(),
             "entropy_per_spin_kB": entropy_kB.tolist(),
             "entropy_J_per_mol_K": (entropy_kB * R_GAS_J_PER_MOL_K).tolist(),
@@ -988,12 +1567,21 @@ class PyrochloreSpinIceModel:
             "magnetization_parallel_per_spin": mag_proj.tolist(),
             "magnetization_parallel_muB_per_spin": (self.mu_eff_muB * mag_proj).tolist(),
             "mag_parallel_err": np.asarray(raw["mag_parallel_err"], dtype=np.float64).tolist(),
+            "sublattice_magnetization_per_spin": sub_mag.tolist(),
+            "sublattice_magnetization_muB_per_spin": (self.mu_eff_muB * sub_mag).tolist(),
+            "chi_spin_tensor_per_K": chi_spin_tensor.tolist(),
+            "chi_iso_per_K": chi_iso_per_K.tolist(),
+            "chi_iso_err_per_K": chi_iso_err_per_K.tolist(),
+            "chi_parallel_per_K": chi_par_per_K.tolist(),
+            "chi_parallel_err_per_K": chi_par_err_per_K.tolist(),
+            "chi_tensor_emu_per_mol_spin": (chi_molar_scale * chi_spin_tensor).tolist(),
+            "chi_iso_emu_per_mol_spin": (chi_molar_scale * chi_iso_per_K).tolist(),
+            "chi_iso_err_emu_per_mol_spin": (chi_molar_scale * chi_iso_err_per_K).tolist(),
+            "chi_parallel_emu_per_mol_spin": (chi_molar_scale * chi_par_per_K).tolist(),
+            "chi_parallel_err_emu_per_mol_spin": (chi_molar_scale * chi_par_err_per_K).tolist(),
             "swap_accept_rate": np.asarray(raw["swap_accept_rate"], dtype=np.float64).tolist(),
-            "spin_corr_low_T": (
-                None
-                if raw["spin_corr_low_T"] is None
-                else np.asarray(raw["spin_corr_low_T"], dtype=np.float64)
-            ),
+            "spin_corr_low_T": corr_out_arr,
+            "final_sigmas_all_T": np.asarray(raw["final_sigmas_all_T"], dtype=np.int8),
             "final_low_T_sigma": list(raw["final_low_T_sigma"]),
             "sampled_sigmas_per_T": raw.get("sampled_sigmas_per_T") if want_snaps else None,
             "stm_commits": int(raw["stm_commits"]),
@@ -1008,7 +1596,7 @@ class PyrochloreSpinIceModel:
 
     def compute_hhl_pinch_point_map(
         self,
-        spin_corr: np.ndarray,
+        spin_corr: np.ndarray | Dict[str, Any],
         *,
         h_range: Tuple[float, float] = (-2.5, 2.5),
         l_range: Tuple[float, float] = (-2.5, 2.5),
@@ -1019,56 +1607,333 @@ class PyrochloreSpinIceModel:
         Evaluates the diffuse neutron-scattering intensity `I(\mathbf{Q})` in the `[h, h, l]`
         scattering plane (`\mathbf{Q} = 2\pi (h, h, l)` in reciprocal lattice units of the
         conventional cubic cell `a_c = 1`), resolving the signature bow-tie dipolar **pinch points**
-        at `(0, 0, 2)`, `(1, 1, 1)`, and `(2, 2, 0)`:
+        at `(0, 0, 2)`, `(1, 1, 1)`, and `(2, 2, 0)`.
 
-          - When `polarized_sf=True` (Fennell et al. Science 326, 415 [2009] spin-flip channel
-            with neutron polarization `\mathbf{P}_n \parallel [1, -1, 0]` perpendicular to `[h, h, l]`):
-            projects onto the in-plane magnetic component perpendicular to both `\mathbf{Q}` and `[1, -1, 0]`,
-            eliminating the smooth `[1, -1, 0]` non-spin-flip background so the nodal pinch-point
-            singularities stand out with maximum contrast!
-          - When `polarized_sf=False`: evaluates full unpolarized magnetic dipole intensity
-            `sum_{i,j} e^{-i Q.(r_i - r_j)} [d_i^perp(Q) . d_j^perp(Q)] <sigma_i sigma_j>`.
+        Accepts either:
+          - a dense `(N, N)` spin correlation matrix `<\sigma_i \sigma_j>`,
+          - a compact `(M_snap, N)` snapshot array (`int8` or `float64`) for O(M_snap * N) memory,
+          - a single `(N,)` spin configuration, or
+          - a `run_cmc()` result dictionary (uses `spin_corr_low_T` or `final_low_T_sigma`).
         """
-        corr = np.asarray(spin_corr, dtype=np.float64).reshape(self.n_spins, self.n_spins)
+        if isinstance(spin_corr, dict):
+            src = spin_corr.get("spin_corr_low_T")
+            if src is None:
+                src = spin_corr.get("final_low_T_sigma")
+            if src is None:
+                raise ValueError("CMC result dict contains neither 'spin_corr_low_T' nor 'final_low_T_sigma'.")
+            arr = np.asarray(src)
+        else:
+            arr = np.asarray(spin_corr)
+
+        is_dense = (arr.ndim == 2 and arr.shape == (self.n_spins, self.n_spins) and arr.dtype != np.int8)
+        if is_dense:
+            corr = np.asarray(arr, dtype=np.float64)
+            snaps_f: np.ndarray | None = None
+        else:
+            if arr.ndim == 1 and arr.size == self.n_spins:
+                snaps_f = arr.astype(np.float64).reshape(1, self.n_spins)
+            elif arr.ndim == 2 and arr.shape[1] == self.n_spins:
+                snaps_f = arr.astype(np.float64)
+            else:
+                raise ValueError(
+                    f"spin_corr must have shape ({self.n_spins}, {self.n_spins}), (M_snap, {self.n_spins}), "
+                    f"or ({self.n_spins},), got {arr.shape}"
+                )
+            corr = None
+
         h_vals = np.linspace(float(h_range[0]), float(h_range[1]), int(n_grid), dtype=np.float64)
         l_vals = np.linspace(float(l_range[0]), float(l_range[1]), int(n_grid), dtype=np.float64)
+        hh, ll = np.meshgrid(h_vals, l_vals, indexing="ij")
+        q_grid = (2.0 * math.pi) * np.stack([hh.reshape(-1), hh.reshape(-1), ll.reshape(-1)], axis=1)  # (M_q, 3)
+        n_q = q_grid.shape[0]
+        q_norm = np.linalg.norm(q_grid, axis=1)
+        q_hat = np.where(q_norm[:, None] > 1.0e-12, q_grid / np.maximum(1.0e-12, q_norm[:, None]), np.array([[0.0, 0.0, 1.0]]))
 
         e_z_perp = np.array([1.0, -1.0, 0.0], dtype=np.float64) / math.sqrt(2.0)
-        intensity = np.zeros((h_vals.size, l_vals.size), dtype=np.float64)
+        intensity_flat = np.zeros(n_q, dtype=np.float64)
 
-        for ih, hv in enumerate(h_vals):
-            for il, lv in enumerate(l_vals):
-                q_vec = (2.0 * math.pi) * np.array([hv, hv, lv], dtype=np.float64)
-                qn = float(np.linalg.norm(q_vec))
-                phases = np.exp(-1.0j * (self.positions @ q_vec))  # (N,)
-                if polarized_sf:
-                    if qn > 1.0e-12:
-                        q_hat = q_vec / qn
-                        # Unit vector in [h, h, l] plane perpendicular to Q: e_sf = e_z_perp x q_hat
-                        e_sf = np.cross(e_z_perp, q_hat)
-                    else:
-                        e_sf = np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                    proj = (self.easy_axes @ e_sf) * phases  # (N,)
-                    val = float(np.real(np.conj(proj) @ (corr @ proj))) / float(self.n_spins)
+        # Process Q-points in batches to bound memory while using fast BLAS-3 GEMM
+        q_batch = 64
+        for q0 in range(0, n_q, q_batch):
+            q1 = min(n_q, q0 + q_batch)
+            qb = q_grid[q0:q1]  # (B, 3)
+            qhb = q_hat[q0:q1]
+            qnb = q_norm[q0:q1]
+            phases = np.exp(-1.0j * (qb @ self.positions.T))  # (B, N)
+
+            if polarized_sf:
+                e_sf = np.cross(e_z_perp[None, :], qhb)  # (B, 3)
+                e_sf = np.where(qnb[:, None] > 1.0e-12, e_sf, np.array([[0.0, 0.0, 1.0]]))
+                proj = (e_sf @ self.easy_axes.T) * phases  # (B, N)
+                if corr is not None:
+                    vals = np.real(np.sum(np.conj(proj) * (proj @ corr), axis=1)) / float(self.n_spins)
                 else:
-                    if qn > 1.0e-12:
-                        q_hat = q_vec / qn
-                        d_perp = self.easy_axes - np.outer(self.easy_axes @ q_hat, q_hat)  # (N, 3)
-                    else:
-                        d_perp = self.easy_axes
-                    amp_3 = d_perp * phases[:, None]  # (N, 3)
-                    val = 0.0
+                    assert snaps_f is not None
+                    amp = proj @ snaps_f.T  # (B, M_snap)
+                    vals = np.mean(np.abs(amp) ** 2, axis=1) / float(self.n_spins)
+            else:
+                vals = np.zeros(q1 - q0, dtype=np.float64)
+                if corr is not None:
                     for ax in range(3):
-                        v_ax = amp_3[:, ax]
-                        val += float(np.real(np.conj(v_ax) @ (corr @ v_ax)))
-                    val /= float(self.n_spins)
-                intensity[ih, il] = max(0.0, val)
+                        # d_perp[b, i, ax] = d[i, ax] - (d[i] . q_hat[b]) * q_hat[b, ax]
+                        d_dot_qh = qhb @ self.easy_axes.T  # (B, N)
+                        mask_nz = (qnb > 1.0e-12)[:, None]
+                        d_perp_ax = self.easy_axes[None, :, ax] - np.where(mask_nz, d_dot_qh * qhb[:, ax : ax + 1], 0.0)
+                        v_ax = d_perp_ax * phases
+                        vals += np.real(np.sum(np.conj(v_ax) * (v_ax @ corr), axis=1))
+                    vals /= float(self.n_spins)
+                else:
+                    assert snaps_f is not None
+                    # Compute S_vec[b, m, ax] = sum_i e^{-i Q.r_i} d_{i, ax} sigma_{m, i}
+                    # Then |S_perp|^2 = |S|^2 - |q_hat . S|^2!
+                    s_vec = np.zeros((q1 - q0, snaps_f.shape[0], 3), dtype=np.complex128)
+                    for ax in range(3):
+                        s_vec[:, :, ax] = (phases * self.easy_axes[None, :, ax]) @ snaps_f.T
+                    s_tot2 = np.sum(np.abs(s_vec) ** 2, axis=2)  # (B, M_snap)
+                    s_par = np.einsum("ba,bma->bm", qhb, s_vec)
+                    s_perp2 = np.where((qnb > 1.0e-12)[:, None], np.maximum(0.0, s_tot2 - np.abs(s_par) ** 2), s_tot2)
+                    vals = np.mean(s_perp2, axis=1) / float(self.n_spins)
+
+            intensity_flat[q0:q1] = np.maximum(0.0, vals)
 
         return {
             "h_rlu": h_vals.tolist(),
             "l_rlu": l_vals.tolist(),
             "polarized_sf": bool(polarized_sf),
-            "intensity": intensity.tolist(),
+            "intensity": intensity_flat.reshape(h_vals.size, l_vals.size).tolist(),
+        }
+
+    def compute_3d_fft_structure_factor(
+        self,
+        sigmas: np.ndarray | Dict[str, Any],
+        *,
+        q_zones: int = 2,
+    ) -> Dict[str, Any]:
+        r"""
+        Computes the exact 3D periodic magnetic structure factor `S_{\perp}(\mathbf{Q})` across
+        commensurate reciprocal lattice vectors `\mathbf{Q} = 2\pi (n_x/L_x, n_y/L_y, n_z/L_z)`
+        for `n_\alpha \in [-q_{\mathrm{zones}} L_\alpha, q_{\mathrm{zones}} L_\alpha)` in
+        O(M_{\mathrm{snap}} N \log N) time using 3D FFT over the 16-site conventional cubic basis
+        (generalizing KAME's `MonteCarlo::write3DFFT` to multi-snapshot ensemble averages).
+        """
+        if isinstance(sigmas, dict):
+            src = sigmas.get("spin_corr_low_T")
+            if src is None or (np.asarray(src).ndim == 2 and np.asarray(src).shape == (self.n_spins, self.n_spins) and np.asarray(src).dtype != np.int8):
+                src = sigmas.get("final_low_T_sigma")
+            if src is None:
+                raise ValueError("Input dict must contain snapshot array or 'final_low_T_sigma'.")
+            arr = np.asarray(src, dtype=np.float64)
+        else:
+            arr = np.asarray(sigmas, dtype=np.float64)
+
+        if arr.ndim == 1 and arr.size == self.n_spins:
+            snaps = arr.reshape(1, self.n_spins)
+        elif arr.ndim == 2 and arr.shape[1] == self.n_spins:
+            snaps = arr
+        else:
+            raise ValueError(f"sigmas must have shape ({self.n_spins},) or (M_snap, {self.n_spins}), got {arr.shape}")
+
+        m_snap = snaps.shape[0]
+        lx, ly, lz = self.lx, self.ly, self.lz
+        qz = max(1, int(q_zones))
+        pos_16, axes_16 = _pyrochlore_cell_basis_16()
+
+        # 3D FFT over Bravais cells: shape (M_snap, Lx, Ly, Lz, 16)
+        snaps_5d = snaps.reshape(m_snap, lx, ly, lz, 16)
+        # Note: np.fft.fftn computes sum_c exp(-2pi i (kx cx/Lx + ky cy/Ly + kz cz/Lz))
+        s_hat = np.fft.fftn(snaps_5d, axes=(1, 2, 3))  # (M_snap, Lx, Ly, Lz, 16)
+
+        nx_grid = np.arange(-qz * lx, qz * lx, dtype=np.int64)
+        ny_grid = np.arange(-qz * ly, qz * ly, dtype=np.int64)
+        nz_grid = np.arange(-qz * lz, qz * lz, dtype=np.int64)
+        h_rlu = nx_grid / float(lx)
+        k_rlu = ny_grid / float(ly)
+        l_rlu = nz_grid / float(lz)
+
+        # Wrap indices mod (Lx, Ly, Lz) for Bravais FFT lookup
+        ix_mod = nx_grid % lx
+        iy_mod = ny_grid % ly
+        iz_mod = nz_grid % lz
+
+        s_perp_3d = np.zeros((nx_grid.size, ny_grid.size, nz_grid.size), dtype=np.float64)
+        s_tot_3d = np.zeros((nx_grid.size, ny_grid.size, nz_grid.size), dtype=np.float64)
+
+        ky_2pi = 2.0 * math.pi * k_rlu
+        kz_2pi = 2.0 * math.pi * l_rlu
+        qy_g, qz_g = np.meshgrid(ky_2pi, kz_2pi, indexing="ij")  # (Ny, Nz)
+        phase_y = np.exp(-1.0j * np.outer(ky_2pi, pos_16[:, 1]))  # (Ny, 16)
+        phase_z = np.exp(-1.0j * np.outer(kz_2pi, pos_16[:, 2]))  # (Nz, 16)
+        phase_yz = phase_y[:, None, :] * phase_z[None, :, :]  # (Ny, Nz, 16)
+
+        for ix_i, hx in enumerate(h_rlu):
+            qx_val = 2.0 * math.pi * float(hx)
+            phase_x = np.exp(-1.0j * qx_val * pos_16[:, 0])  # (16,)
+            phase_xyz = phase_yz * phase_x[None, None, :]  # (Ny, Nz, 16)
+            # Slice s_hat[:, ix_mod, iy_mod, iz_mod, :] -> (M_snap, Ny, Nz, 16)
+            sh_slice = s_hat[:, int(ix_mod[ix_i]), :, :, :][:, iy_mod, :, :][:, :, iz_mod, :]
+            # Multiply by basis phase and project onto axes_16: (M_snap, Ny, Nz, 3)
+            m_q = np.einsum("myzp,yzp,pa->myza", sh_slice, phase_xyz, axes_16)
+            m2 = np.sum(np.abs(m_q) ** 2, axis=3)  # (M_snap, Ny, Nz)
+            q_vec_yz = np.stack([np.full_like(qy_g, qx_val), qy_g, qz_g], axis=2)  # (Ny, Nz, 3)
+            q2 = np.sum(q_vec_yz * q_vec_yz, axis=2)  # (Ny, Nz)
+            q_dot_m = np.einsum("yza,myza->myz", q_vec_yz, m_q)
+            m_perp2 = np.where(q2[None, :, :] > 1.0e-14, np.maximum(0.0, m2 - (np.abs(q_dot_m) ** 2) / np.maximum(1.0e-14, q2[None, :, :])), m2)
+            s_tot_3d[ix_i] = np.mean(m2, axis=0) / float(self.n_spins)
+            s_perp_3d[ix_i] = np.mean(m_perp2, axis=0) / float(self.n_spins)
+
+        return {
+            "h_rlu": h_rlu.tolist(),
+            "k_rlu": k_rlu.tolist(),
+            "l_rlu": l_rlu.tolist(),
+            "n_snapshots": m_snap,
+            "s_perp_3d": s_perp_3d,
+            "s_total_3d": s_tot_3d,
+        }
+
+    def compute_local_fields(
+        self,
+        sigmas: np.ndarray | Dict[str, Any],
+        *,
+        site: str = "b_site",
+        demag_factor: float | Sequence[float] | None = None,
+        x_48f: float = 0.329,
+        A_tr_T_per_muB: float = 0.0,
+        include_external_field: bool = True,
+    ) -> Dict[str, Any]:
+        r"""
+        Evaluates exact 3D periodic Ewald local magnetic fields `\mathbf{B}_{\mathrm{loc}}` [T]
+        at crystallographic probe sites for one or more spin configurations in O(M_{\mathrm{snap}} N \log N)
+        time via 3D FFT (supporting `L = 8+` supercells without dense `(N_p, 3, N_s)` allocation).
+
+        Supported `site` choices (covering all legacy KAME CMC probes):
+          - `"b_site"` / `"16d"` / `"ti"` / `"sn"`: non-magnetic pyrochlore B-site (`16d`, 16/cell)
+          - `"tet_center"` / `"8a"` / `"8b"` / `"o1_8a"`: tetrahedral-center oxygen (`8a`/`8b`, 8/cell)
+          - `"bridging_48f"` / `"48f"` / `"o2_48f"`: bridging framework oxygen (`48f`, 48/cell)
+          - `"a_site"` / `"16c"` / `"r_site"`: magnetic A-site internal exchange + dipolar field (`16c`, 16/cell)
+        """
+        if isinstance(sigmas, dict):
+            src = sigmas.get("spin_corr_low_T")
+            if src is None or (np.asarray(src).ndim == 2 and np.asarray(src).shape == (self.n_spins, self.n_spins) and np.asarray(src).dtype != np.int8):
+                src = sigmas.get("final_low_T_sigma")
+            if src is None:
+                raise ValueError("Input dict must contain snapshot array or 'final_low_T_sigma'.")
+            arr = np.asarray(src, dtype=np.float64)
+        else:
+            arr = np.asarray(sigmas, dtype=np.float64)
+
+        if arr.ndim == 1 and arr.size == self.n_spins:
+            snaps = arr.reshape(1, self.n_spins)
+        elif arr.ndim == 2 and arr.shape[1] == self.n_spins:
+            snaps = arr
+        else:
+            raise ValueError(f"sigmas must have shape ({self.n_spins},) or (M_snap, {self.n_spins}), got {arr.shape}")
+
+        nd_use: float | Sequence[float] = self.demag_factor if demag_factor is None else demag_factor
+        key = str(site).strip().lower().replace("-", "_").replace(" ", "")
+        b_ext = self.field_tesla if include_external_field else np.zeros(3, dtype=np.float64)
+
+        if key in ("a_site", "16c", "r_site", "dy", "ho", "spin"):
+            # Internal effective field along each A-site easy axis:
+            # H = 0.5 sum_{i,j} sigma_i M_{ij} sigma_j - sum_i h_i sigma_i
+            # => B_eff_along_d_i = -(sum_j M_{ij} sigma_j) / (mu_eff * mu_B / k_B) + (B_ext . d_i)
+            mub_over_kb = MUB_MEV_PER_T / KB_MEV_PER_K
+            scale_T_per_K = 1.0 / (self.mu_eff_muB * mub_over_kb)
+            b_vec = np.zeros((snaps.shape[0], self.n_spins, 3), dtype=np.float64)
+            for m in range(snaps.shape[0]):
+                h_int_K = -self._matvec_kernel_total(snaps[m])  # internal local field [K] along +d_i
+                b_vec[m] = (scale_T_per_K * h_int_K)[:, None] * self.easy_axes + b_ext[None, :]
+            b_mag = np.linalg.norm(b_vec, axis=2)
+            return {
+                "site": "a_site_16c",
+                "n_sites": self.n_spins,
+                "n_snapshots": snaps.shape[0],
+                "fields_T": b_vec,
+                "field_magnitudes_T": b_mag,
+                "mean_field_magnitude_T": float(np.mean(b_mag)),
+                "std_field_magnitude_T": float(np.std(b_mag)),
+            }
+
+        if key in ("b_site", "16d", "ti", "sn", "ti_16d", "sn_16d"):
+            basis_pos = build_pyrochlore_b_sites(self)["basis_positions_16"]
+            site_label = "b_site_16d"
+            nn_indices: np.ndarray | None = None
+            if abs(float(A_tr_T_per_muB)) > 0.0:
+                nn_indices = build_pyrochlore_b_sites(self)["b_site_nn6_a"]
+            b_dip = _evaluate_periodic_probe_fields_fft_T(
+                self,
+                basis_pos,
+                snaps,
+                demag_factor=nd_use,
+            )
+            # Reorder cell-major (M, V, 16, 3) -> (M, 16*V, 3) matches build_pyrochlore_b_sites ordering
+            b_tot = b_dip + b_ext[None, None, :]
+        elif key in ("tet_center", "tetrahedral_center", "8a", "8b", "o1_8a", "o2_8b", "o_prime"):
+            # Cell-0 basis of 8 tetrahedral centers: 4 up-tet centers, then 4 down-tet centers (unwrapped so cell-c shifts match build_pyrochlore_oxygen_sites)
+            q_shift = np.array([0.125, 0.125, 0.125], dtype=np.float64)
+            basis_up = _FCC_OFFSETS + q_shift[None, :]
+            basis_dn = _FCC_OFFSETS - q_shift[None, :]
+            basis_8 = np.vstack([basis_up, basis_dn])  # (8, 3)
+            b_cell = _evaluate_periodic_probe_fields_fft_T(
+                self,
+                basis_8,
+                snaps,
+                demag_factor=nd_use,
+            )  # (M, V*8, 3) -> reshape (M, V, 8, 3)
+            n_cells = self.lx * self.ly * self.lz
+            b_c = b_cell.reshape(snaps.shape[0], n_cells, 8, 3)
+            # Match build_pyrochlore_oxygen_sites ordering: all up-tets (V*4) then all down-tets (V*4)
+            b_up = b_c[:, :, :4, :].reshape(snaps.shape[0], 4 * n_cells, 3)
+            b_dn = b_c[:, :, 4:, :].reshape(snaps.shape[0], 4 * n_cells, 3)
+            b_tot = np.concatenate([b_up, b_dn], axis=1) + b_ext[None, None, :]
+            site_label = "tet_center_8a_8b"
+            nn_indices = np.asarray(self.tet_spins, dtype=np.int64) if abs(float(A_tr_T_per_muB)) > 0.0 else None
+        elif key in ("bridging_48f", "48f", "o2_48f", "o1_48f"):
+            dlt = float(x_48f) - 0.125
+            b48_list: List[np.ndarray] = []
+            for f_off in _FCC_OFFSETS:
+                for c_base in (np.array([0.625, 0.625, 0.625]), np.array([0.375, 0.375, 0.375])):
+                    c_ti = f_off + c_base
+                    for ax in range(3):
+                        for pm in (-1.0, +1.0):
+                            v = c_ti.copy()
+                            v[ax] += pm * dlt
+                            b48_list.append(v)
+            basis_48 = np.asarray(b48_list, dtype=np.float64)
+            b_tot = _evaluate_periodic_probe_fields_fft_T(
+                self,
+                basis_48,
+                snaps,
+                demag_factor=nd_use,
+            ) + b_ext[None, None, :]
+            site_label = "bridging_48f"
+            nn_indices = (
+                build_pyrochlore_oxygen_sites(self, x_48f=x_48f)["bridging_48f_nn2_dy"]
+                if abs(float(A_tr_T_per_muB)) > 0.0
+                else None
+            )
+        else:
+            raise ValueError(
+                f"Unsupported probe site={site!r}; use 'b_site' (16d), 'tet_center' (8a/8b), "
+                "'bridging_48f' (48f), or 'a_site' (16c)."
+            )
+
+        if nn_indices is not None and abs(float(A_tr_T_per_muB)) > 0.0:
+            thf_scale = float(A_tr_T_per_muB) * self.mu_eff_muB
+            # b_thf[m, p, a] = thf_scale * sum_{k in nn[p]} sigma[m, k] * easy_axes[k, a]
+            # nn_indices shape (N_p, z)
+            sig_nn = snaps[:, nn_indices]  # (M, N_p, z)
+            ax_nn = self.easy_axes[nn_indices]  # (N_p, z, 3)
+            b_tot = b_tot + thf_scale * np.einsum("mpz,pza->mpa", sig_nn, ax_nn)
+
+        b_mag = np.linalg.norm(b_tot, axis=2)
+        return {
+            "site": site_label,
+            "n_sites": int(b_tot.shape[1]),
+            "n_snapshots": int(snaps.shape[0]),
+            "fields_T": b_tot,
+            "field_magnitudes_T": b_mag,
+            "mean_field_magnitude_T": float(np.mean(b_mag)),
+            "std_field_magnitude_T": float(np.std(b_mag)),
         }
 
     def simulate_17o_nmr(
@@ -1479,6 +2344,157 @@ def _eval_spin52_quadrupolar_transitions_MHz(
     return freqs_15, weights_norm
 
 
+def build_pyrochlore_b_sites(model: PyrochloreSpinIceModel) -> Dict[str, Any]:
+    r"""
+    Constructs exact 3D periodic coordinates and nearest-neighbor 6-`A`-site coordination lists
+    for the non-magnetic pyrochlore `16d` B-site (`Ti^{4+}` / `Sn^{4+}` in `R_2B_2O_7`, `16 L_x L_y L_z`
+    sites shifted by `(1/2, 1/2, 1/2)` relative to the `16c` magnetic `A`-sites).
+    """
+    box = np.array(model.box_lengths, dtype=np.float64)
+    pos_16_a, _ = _pyrochlore_cell_basis_16()
+    basis_b_16 = (pos_16_a + 0.5) % 1.0
+
+    b_pos = np.zeros((model.n_spins, 3), dtype=np.float64)
+    idx = 0
+    for ix in range(model.lx):
+        for iy in range(model.ly):
+            for iz in range(model.lz):
+                cell_v = np.array([float(ix), float(iy), float(iz)], dtype=np.float64)
+                b_pos[idx : idx + 16] = (cell_v[None, :] + basis_b_16) % box[None, :]
+                idx += 16
+
+    # Build exact 6-NN A-site index table using O(N) quarter-cell integer lookup (no O(N^2) distance matrix)
+    gx, gy, gz = 4 * model.lx, 4 * model.ly, 4 * model.lz
+    a_coord = np.round(4.0 * model.positions).astype(np.int64)
+    a_lookup: Dict[Tuple[int, int, int], int] = {
+        (int(a_coord[i, 0]) % gx, int(a_coord[i, 1]) % gy, int(a_coord[i, 2]) % gz): i
+        for i in range(model.n_spins)
+    }
+    b_coord = np.round(4.0 * b_pos).astype(np.int64)
+    nn6 = np.zeros((model.n_spins, 6), dtype=np.int64)
+    # Every 16d B-site has 6 nearest A-sites at quarter-cell displacement r^2 = 2 (r = sqrt(2)/4 * a)
+    nn_vecs = [
+        (vx, vy, vz)
+        for vx in (-1, 0, 1)
+        for vy in (-1, 0, 1)
+        for vz in (-1, 0, 1)
+        if vx * vx + vy * vy + vz * vz == 2
+    ]
+    for p in range(model.n_spins):
+        bx, by, bz = int(b_coord[p, 0]), int(b_coord[p, 1]), int(b_coord[p, 2])
+        found: List[int] = []
+        for vx, vy, vz in nn_vecs:
+            key = ((bx + vx) % gx, (by + vy) % gy, (bz + vz) % gz)
+            if key in a_lookup:
+                found.append(a_lookup[key])
+        nn6[p] = found[:6]
+
+    r_ab_ang = (math.sqrt(2.0) / 4.0) * model.lattice_a_angstrom
+    return {
+        "basis_positions_16": basis_b_16,
+        "b_site_positions": b_pos,
+        "b_site_nn6_a": nn6,
+        "b_site_a_distance_angstrom": r_ab_ang,
+    }
+
+
+def _evaluate_periodic_probe_fields_fft_T(
+    model: PyrochloreSpinIceModel,
+    probe_basis_positions: np.ndarray,
+    sigmas: np.ndarray,
+    *,
+    demag_factor: float | Sequence[float] = 1.0 / 3.0,
+) -> np.ndarray:
+    r"""
+    Evaluates exact 3D periodic Ewald dipolar fields `\mathbf{B}_{\mathrm{dip}}(\mathbf{c}_a, u)` [T]
+    at all `V \cdot M_p` periodic replicas of `M_p` cell-0 probe positions `probe_basis_positions`
+    for `M_snap` spin configurations `sigmas` of shape `(M_snap, N_spins)` in O(M_snap N log N) time.
+
+    Returns array of shape `(M_snap, V * M_p, 3)` ordered cell-major `(ix, iy, iz, u)`.
+    Matches dense `build_ewald_dipolar_field_tensor_T @ sigma` to machine precision (`< 10^{-13} T`)
+    while using only `M_p * 3 * N_spins` doubles (`9.44 MB` for `48f` at `L = 8` vs `4.83 GB` dense).
+    """
+    basis_p = np.asarray(probe_basis_positions, dtype=np.float64).reshape(-1, 3)
+    m_p = basis_p.shape[0]
+    lx, ly, lz = model.lx, model.ly, model.lz
+    n_cells = lx * ly * lz
+    snaps = np.asarray(sigmas, dtype=np.float64).reshape(-1, model.n_spins)
+    m_snap = snaps.shape[0]
+
+    # Compute exact Ewald field tensor ONLY for cell-0 probe basis (M_p, 3, N_spins)
+    f0 = build_ewald_dipolar_field_tensor_T(
+        basis_p,
+        model.positions,
+        model.easy_axes,
+        model.box_lengths,
+        mu_eff_muB=model.mu_eff_muB,
+        lattice_a_angstrom=model.lattice_a_angstrom,
+        demag_factor=demag_factor,
+    )
+    # Reshape to (M_p, 3, Lx, Ly, Lz, 16)
+    f0_6d = f0.reshape(m_p, 3, lx, ly, lz, 16)
+    # Cross-correlation B(c_a, u) = sum_{c_b, q} F0[u, :, (c_b - c_a) mod L, q] * sigma(c_b, q)
+    # By FFT correlation theorem: FFT(B)[k] = conj(FFT(F0)[k]) * FFT(sigma)[k]!
+    fft_f0_conj = np.conj(np.fft.rfftn(f0_6d, axes=(2, 3, 4)))  # (M_p, 3, Lx, Ly, Lz//2+1, 16)
+    snaps_5d = snaps.reshape(m_snap, lx, ly, lz, 16)
+    fft_sig = np.fft.rfftn(snaps_5d, axes=(1, 2, 3))  # (M_snap, Lx, Ly, Lz//2+1, 16)
+
+    # Contract over basis index q=0..15 -> (M_snap, Lx, Ly, Lz//2+1, M_p, 3)
+    fft_b = np.einsum("uaxyzq,mxyzq->mxyzua", fft_f0_conj, fft_sig)
+    b_real = np.fft.irfftn(fft_b, s=(lx, ly, lz), axes=(1, 2, 3))  # (M_snap, Lx, Ly, Lz, M_p, 3)
+    return np.ascontiguousarray(b_real.reshape(m_snap, n_cells * m_p, 3), dtype=np.float64)
+
+
+def save_spin_ice_checkpoint(
+    path: str | os.PathLike[str],
+    model: PyrochloreSpinIceModel,
+    result: Dict[str, Any],
+) -> Path:
+    """Saves spin-ice CMC replica spin configurations and metadata to a compact `.npz` checkpoint."""
+    out_p = Path(path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    final_all = result.get("final_sigmas_all_T")
+    if final_all is None:
+        final_all = np.asarray(result["final_low_T_sigma"], dtype=np.int8).reshape(1, -1)
+    else:
+        final_all = np.asarray(final_all, dtype=np.int8)
+    meta = {
+        "preset_name": model.preset_name,
+        "supercell": [model.lx, model.ly, model.lz],
+        "J_global_K": model.J_global_K,
+        "J2_global_K": model.J2_global_K,
+        "J3a_global_K": model.J3a_global_K,
+        "J3b_global_K": model.J3b_global_K,
+        "D_dipolar_K": model.D_dipolar_K,
+        "demag_factor": model.demag_factor.tolist(),
+        "field_tesla": model.field_tesla.tolist(),
+        "mu_eff_muB": model.mu_eff_muB,
+        "lattice_a_angstrom": model.lattice_a_angstrom,
+        "temperatures_K": list(result["temperatures_K"]),
+    }
+    np.savez_compressed(
+        out_p,
+        final_sigmas_all_T=final_all,
+        temperatures_K=np.asarray(result["temperatures_K"], dtype=np.float64),
+        metadata_json=np.array(json.dumps(meta)),
+    )
+    return out_p
+
+
+def load_spin_ice_checkpoint(path: str | os.PathLike[str]) -> Dict[str, Any]:
+    """Loads a `.npz` spin-ice CMC checkpoint created by `save_spin_ice_checkpoint`."""
+    in_p = Path(path)
+    with np.load(in_p, allow_pickle=False) as data:
+        meta = json.loads(str(data["metadata_json"].item()))
+        sigmas = np.asarray(data["final_sigmas_all_T"], dtype=np.int8)
+        temps = np.asarray(data["temperatures_K"], dtype=np.float64)
+    return {
+        "metadata": meta,
+        "temperatures_K": temps.tolist(),
+        "final_sigmas_all_T": sigmas,
+    }
+
+
 def simulate_spin_ice_17o_nmr(
     model: PyrochloreSpinIceModel | None = None,
     *,
@@ -1504,6 +2520,7 @@ def simulate_spin_ice_17o_nmr(
     monopole_attempt_tau0_s: float = 1.0e-11,
     orbach_cef_gap_K: float = 240.0,
     orbach_tau0_s: float = 2.5e-12,
+    use_cpp: bool = True,
     seed: int = 42,
 ) -> Dict[str, Any]:
     r"""
@@ -1550,8 +2567,12 @@ def simulate_spin_ice_17o_nmr(
                     ly=mod.ly,
                     lz=mod.lz,
                     J_global_K=mod.J_global_K,
+                    J2_global_K=mod.J2_global_K,
+                    J3a_global_K=mod.J3a_global_K,
+                    J3b_global_K=mod.J3b_global_K,
                     D_dipolar_K=mod.D_dipolar_K,
                     J_nn_override_K=mod.J_nn_K,
+                    demag_factor=mod.demag_factor,
                     field_tesla=b_override,
                     mu_eff_muB=mod.mu_eff_muB,
                     lattice_a_angstrom=mod.lattice_a_angstrom,
@@ -1574,7 +2595,7 @@ def simulate_spin_ice_17o_nmr(
     n_meas_eff = max(int(n_meas), n_snaps * 10)
     stride = max(1, n_meas_eff // n_snaps)
 
-    raw_cmc = mod._run_cmc_python(
+    raw_cmc = mod.run_cmc(
         t_desc,
         n_therm=int(n_therm),
         n_meas=n_meas_eff,
@@ -1583,9 +2604,10 @@ def simulate_spin_ice_17o_nmr(
         enable_loop_updates=True,
         enable_bkl_low_t=True,
         record_low_t_corr=False,
-        master_seed=int(seed),
         snapshot_stride=stride,
         max_snapshots_per_T=n_snaps,
+        use_cpp=bool(use_cpp),
+        seed=int(seed),
     )
     snaps_all = raw_cmc["sampled_sigmas_per_T"]
     assert snaps_all is not None
@@ -1593,47 +2615,10 @@ def simulate_spin_ice_17o_nmr(
     oxy = build_pyrochlore_oxygen_sites(mod, x_48f=x_48f)
     b_ext_vec = mod.field_tesla.copy()
 
-    # Precompute Ewald dipolar + nearest-neighbor transferred-hyperfine field matrices [Tesla]
+    # Collect transitions & internal-field distributions at each requested temperature via O(N log N) 3D FFT
     do_tet = site_mode in ("both", "tet_center")
     do_48f = site_mode in ("both", "bridging_48f")
 
-    f_tet_T: np.ndarray | None = None
-    f_48f_T: np.ndarray | None = None
-    if do_tet:
-        f_tet_T = build_ewald_dipolar_field_tensor_T(
-            oxy["tet_center_positions"],
-            mod.positions,
-            mod.easy_axes,
-            mod.box_lengths,
-            mu_eff_muB=mod.mu_eff_muB,
-            lattice_a_angstrom=mod.lattice_a_angstrom,
-            demag_factor=demag_factor,
-        )
-        if abs(float(A_tr_tet_T_per_muB)) > 0.0:
-            thf_scale = float(A_tr_tet_T_per_muB) * mod.mu_eff_muB
-            nn4 = oxy["tet_center_nn4_dy"]
-            for t_i in range(mod.n_tet):
-                for sp_j in nn4[t_i]:
-                    f_tet_T[t_i, :, int(sp_j)] += thf_scale * mod.easy_axes[int(sp_j)]
-
-    if do_48f:
-        f_48f_T = build_ewald_dipolar_field_tensor_T(
-            oxy["bridging_48f_positions"],
-            mod.positions,
-            mod.easy_axes,
-            mod.box_lengths,
-            mu_eff_muB=mod.mu_eff_muB,
-            lattice_a_angstrom=mod.lattice_a_angstrom,
-            demag_factor=demag_factor,
-        )
-        if abs(float(A_tr_48f_T_per_muB)) > 0.0:
-            thf48_scale = float(A_tr_48f_T_per_muB) * mod.mu_eff_muB
-            nn2 = oxy["bridging_48f_nn2_dy"]
-            for p_i in range(nn2.shape[0]):
-                for sp_j in nn2[p_i]:
-                    f_48f_T[p_i, :, int(sp_j)] += thf48_scale * mod.easy_axes[int(sp_j)]
-
-    # Collect transitions & internal-field distributions at each requested temperature
     tet_records: List[Dict[str, Any]] = []
     b48_records: List[Dict[str, Any]] = []
     max_freq_seen = abs_gamma * (float(np.linalg.norm(b_ext_vec)) + 6.0)
@@ -1645,9 +2630,14 @@ def simulate_spin_ice_17o_nmr(
         sig_stack = np.asarray(snaps_all[k_desc], dtype=np.float64)  # (M_snap, N_spins)
         m_snap = sig_stack.shape[0]
 
-        if do_tet and f_tet_T is not None:
-            # B_tot[m, t, 3] = B_ext + einsum("taj,mj->mta", f_tet_T, sig_stack)
-            b_tet = b_ext_vec[None, None, :] + np.einsum("taj,mj->mta", f_tet_T, sig_stack)
+        if do_tet:
+            b_tet = mod.compute_local_fields(
+                sig_stack,
+                site="tet_center",
+                demag_factor=demag_factor,
+                A_tr_T_per_muB=A_tr_tet_T_per_muB,
+                include_external_field=True,
+            )["fields_T"]
             b_tet_mag = np.linalg.norm(b_tet, axis=2)  # (M_snap, N_tet)
             nu_tet = abs_gamma * b_tet_mag
             max_freq_seen = max(max_freq_seen, float(np.max(nu_tet)) + 3.0)
@@ -1707,8 +2697,15 @@ def simulate_spin_ice_17o_nmr(
                 }
             )
 
-        if do_48f and f_48f_T is not None:
-            b_48 = b_ext_vec[None, None, :] + np.einsum("paj,mj->mpa", f_48f_T, sig_stack)  # (M_snap, N_48f, 3)
+        if do_48f:
+            b_48 = mod.compute_local_fields(
+                sig_stack,
+                site="bridging_48f",
+                demag_factor=demag_factor,
+                x_48f=x_48f,
+                A_tr_T_per_muB=A_tr_48f_T_per_muB,
+                include_external_field=True,
+            )["fields_T"]  # (M_snap, N_48f, 3)
             n_48 = b_48.shape[1]
             b_48_flat = b_48.reshape(m_snap * n_48, 3)
             rots_rep = np.tile(oxy["bridging_48f_efg_rotations"], (m_snap, 1, 1))

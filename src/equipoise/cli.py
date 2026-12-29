@@ -378,6 +378,45 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_mcp.add_argument("--zmq-kernel", action="store_true", help="Publish an ipykernel ZMQ connection file when ipykernel is installed")
     p_mcp.add_argument("--connection-file", type=str, default=None, help="Optional explicit ZMQ connection file path")
 
+    # 11. spin-ice (3D Pyrochlore Dipolar Spin-Ice Deterministic CMC & Probes)
+    p_si = sub.add_parser(
+        "spin-ice",
+        help="Run 3D pyrochlore dipolar spin-ice deterministic CMC (thermodynamics, chi(T), local fields, 17O NMR, pinch points, 3D FFT)",
+    )
+    p_si.add_argument("--preset", type=str, default="dy2ti2o7", help="Material preset (dy2ti2o7, dy2ti2o7_gdsm, ho2ti2o7, dy2sn2o7, nn_spin_ice, custom)")
+    p_si.add_argument("--lx", type=int, default=2, help="Supercell size Lx (N = 16 Lx Ly Lz)")
+    p_si.add_argument("--ly", type=int, default=None, help="Supercell size Ly (default Lx)")
+    p_si.add_argument("--lz", type=int, default=None, help="Supercell size Lz (default Lx)")
+    p_si.add_argument("--J1", dest="j1", type=float, default=None, help="Override nearest-neighbor J_global_K [K]")
+    p_si.add_argument("--J2", dest="j2", type=float, default=None, help="2nd-neighbor J2_global_K [K]")
+    p_si.add_argument("--J3a", dest="j3a", type=float, default=None, help="3rd-neighbor J3a_global_K [K]")
+    p_si.add_argument("--J3b", dest="j3b", type=float, default=None, help="3rd-neighbor J3b_global_K [K]")
+    p_si.add_argument("--D-dipolar", dest="d_dipolar", type=float, default=None, help="Override dipolar coupling D_dipolar_K [K]")
+    p_si.add_argument("--demag", type=str, default="0.0", help="Demagnetization factor: scalar (e.g. 0.0, 0.3333333333333333) or Nx,Ny,Nz")
+    p_si.add_argument("--field", type=str, default="0,0,0", help="External magnetic field Bx,By,Bz [T]")
+    p_si.add_argument("--temperatures", type=_parse_one_or_more_floats, default=None, help="Explicit comma-separated temperatures [K]")
+    p_si.add_argument("--t-max", dest="t_max", type=float, default=20.0, help="Max temperature [K] for geometric ladder")
+    p_si.add_argument("--t-min", dest="t_min", type=float, default=0.3, help="Min temperature [K] for geometric ladder")
+    p_si.add_argument("--n-temp", dest="n_temp", type=int, default=16, help="Number of temperatures in geometric ladder")
+    p_si.add_argument("--n-therm", dest="n_therm", type=int, default=300, help="Thermalization sweeps per replica")
+    p_si.add_argument("--n-meas", dest="n_meas", type=int, default=900, help="Measurement sweeps per replica")
+    p_si.add_argument("--chunk-sweeps", dest="chunk_sweeps", type=int, default=10, help="Sweeps per parallel-tempering chunk")
+    p_si.add_argument("--loop-moves", dest="loop_moves", type=int, default=4, help="Short-loop worm attempts per sweep")
+    p_si.add_argument("--no-loops", action="store_true", help="Disable short-loop worm updates")
+    p_si.add_argument("--no-bkl", action="store_true", help="Disable low-T BKL rejection-free jumps")
+    p_si.add_argument("--snapshots", type=int, default=0, help="Record up to N snapshots per T (sets stride automatically)")
+    p_si.add_argument("--local-field-site", type=str, default=None, help="Evaluate 3D-FFT local fields at site (b_site, tet_center, bridging_48f, a_site)")
+    p_si.add_argument("--nmr-17o", action="store_true", help="Run 17O NMR simulation on the configured model")
+    p_si.add_argument("--pinch-points", action="store_true", help="Compute [hhl] diffuse neutron-scattering pinch-point map")
+    p_si.add_argument("--fft3d", action="store_true", help="Compute 3D FFT magnetic structure factor S_perp(Q)")
+    p_si.add_argument("--checkpoint-in", type=str, default=None, help="Warm-start initial_sigmas from a .npz checkpoint")
+    p_si.add_argument("--checkpoint-out", type=str, default=None, help="Save final replica spin configurations to a .npz checkpoint")
+    p_si.add_argument("--no-cpp", action="store_true", help="Force pure-Python + NumPy execution")
+    p_si.add_argument("--seed", type=int, default=42)
+    p_si.add_argument("--json", action="store_true", help="Print machine-readable JSON to stdout")
+    p_si.add_argument("--json-out", type=str, default=None)
+    p_si.add_argument("--html-out", type=str, default=None)
+
     args = parser.parse_args(argv)
 
     if args.cmd == "mcp":
@@ -434,6 +473,160 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not args.json:
                 print(f"Saved verification map: {gp}")
         return 0 if all_passed else 2
+
+    if args.cmd == "spin-ice":
+        import numpy as _np
+        from .spin_ice import (
+            PyrochloreSpinIceModel,
+            load_spin_ice_checkpoint,
+            render_lswt_spin_ice_html,
+            save_spin_ice_checkpoint,
+            simulate_spin_ice_17o_nmr,
+        )
+
+        demag_toks = [float(x.strip()) for x in str(args.demag).split(",") if x.strip()]
+        if len(demag_toks) == 1:
+            demag_val: float | list[float] = demag_toks[0]
+        elif len(demag_toks) == 3:
+            demag_val = demag_toks
+        else:
+            raise SystemExit("--demag must be a single float or 3 comma-separated floats (Nx,Ny,Nz).")
+
+        field_toks = [float(x.strip()) for x in str(args.field).split(",") if x.strip()]
+        if len(field_toks) != 3:
+            raise SystemExit("--field must have 3 comma-separated floats (Bx,By,Bz).")
+
+        preset_arg = None if str(args.preset).strip().lower() in ("", "none", "custom") else str(args.preset)
+        mod_kwargs: dict[str, Any] = {
+            "lx": int(args.lx),
+            "ly": args.ly,
+            "lz": args.lz,
+            "material_preset": preset_arg,
+            "demag_factor": demag_val,
+            "field_tesla": field_toks,
+        }
+        if args.j1 is not None:
+            mod_kwargs["J_global_K"] = float(args.j1)
+        if args.j2 is not None:
+            mod_kwargs["J2_global_K"] = float(args.j2)
+        if args.j3a is not None:
+            mod_kwargs["J3a_global_K"] = float(args.j3a)
+        if args.j3b is not None:
+            mod_kwargs["J3b_global_K"] = float(args.j3b)
+        if args.d_dipolar is not None:
+            mod_kwargs["D_dipolar_K"] = float(args.d_dipolar)
+
+        model = PyrochloreSpinIceModel(**mod_kwargs)
+
+        if args.temperatures is not None:
+            t_grid = [float(t) for t in args.temperatures]
+        else:
+            t_grid = _np.geomspace(float(args.t_max), float(args.t_min), max(1, int(args.n_temp))).tolist()
+
+        init_sig = None
+        if args.checkpoint_in:
+            ckpt = load_spin_ice_checkpoint(args.checkpoint_in)
+            init_sig = ckpt["final_sigmas_all_T"]
+
+        snap_stride = 0
+        max_snaps = 0
+        if int(args.snapshots) > 0:
+            max_snaps = int(args.snapshots)
+            snap_stride = max(1, int(args.n_meas) // max_snaps)
+
+        res = model.run_cmc(
+            t_grid,
+            n_therm=int(args.n_therm),
+            n_meas=int(args.n_meas),
+            chunk_sweeps=int(args.chunk_sweeps),
+            loop_moves_per_sweep=int(args.loop_moves),
+            enable_loop_updates=not bool(args.no_loops),
+            enable_bkl_low_t=not bool(args.no_bkl),
+            snapshot_stride=snap_stride,
+            max_snapshots_per_T=max_snaps,
+            initial_sigmas=init_sig,
+            use_cpp=not bool(args.no_cpp),
+            seed=int(args.seed),
+        )
+
+        if args.checkpoint_out:
+            save_spin_ice_checkpoint(args.checkpoint_out, model, res)
+
+        extras: dict[str, Any] = {}
+        if args.local_field_site:
+            lf = model.compute_local_fields(res, site=str(args.local_field_site))
+            extras["local_fields"] = {
+                "site": lf["site"],
+                "n_sites": lf["n_sites"],
+                "n_snapshots": lf["n_snapshots"],
+                "mean_field_magnitude_T": lf["mean_field_magnitude_T"],
+                "std_field_magnitude_T": lf["std_field_magnitude_T"],
+            }
+        if args.pinch_points:
+            extras["pinch_points"] = model.compute_hhl_pinch_point_map(res, n_grid=25)
+        if args.fft3d:
+            f3 = model.compute_3d_fft_structure_factor(res, q_zones=1)
+            extras["fft3d_summary"] = {
+                "shape": list(f3["s_perp_3d"].shape),
+                "n_snapshots": f3["n_snapshots"],
+                "max_s_perp": float(_np.max(f3["s_perp_3d"])),
+            }
+        if args.nmr_17o:
+            t_nmr = sorted(set([float(res["temperatures_K"][-1]), float(res["temperatures_K"][0])]))
+            extras["nmr_17o"] = simulate_spin_ice_17o_nmr(
+                model,
+                temperatures_K=t_nmr,
+                n_therm=min(200, int(args.n_therm)),
+                n_meas=min(400, int(args.n_meas)),
+                n_snapshots_per_T=12,
+                use_cpp=not bool(args.no_cpp),
+                seed=int(args.seed),
+            )
+
+        json_payload: dict[str, Any] = {
+            k: v
+            for k, v in res.items()
+            if k not in ("spin_corr_low_T", "final_sigmas_all_T", "sampled_sigmas_per_T")
+        }
+        if extras:
+            json_payload.update(extras)
+
+        if args.json_out:
+            jp = pathlib.Path(args.json_out).expanduser().resolve()
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(json_payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            if not args.json:
+                print(f"Saved JSON report: {jp}")
+        if args.html_out:
+            render_lswt_spin_ice_html(args.html_out)
+            if not args.json:
+                print(f"Saved HTML explorer: {pathlib.Path(args.html_out).expanduser().resolve()}")
+
+        if args.json:
+            print(json.dumps(json_payload, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Spin-Ice CMC [{res['preset_name']}] L={res['supercell']} (N={res['n_spins']}, "
+                f"J1={res['J_global_K']:.3f} K, J2={res['J2_global_K']:.3f} K, "
+                f"J3a={res['J3a_global_K']:.3f} K, J3b={res['J3b_global_K']:.3f} K, "
+                f"D={res['D_dipolar_K']:.3f} K, N_d={res['demag_factor']})"
+            )
+            print(f"  Backend: {res['backend']}  |  elapsed = {res['elapsed_s']:.3f}s")
+            print(
+                f"  Low-T ({res['temperatures_K'][-1]:.3f} K): "
+                f"E/N = {res['energy_per_spin_K'][-1]:+.5f} K, "
+                f"C_v = {res['specific_heat_J_per_mol_K'][-1]:.4f} J/(mol K), "
+                f"S/k_B = {res['low_T_residual_entropy_kB']:.4f} (Pauling {res['pauling_entropy_kB']:.4f}), "
+                f"f_ice = {res['ice_rule_fraction'][-1]:.4f}, "
+                f"chi_iso = {res['chi_iso_emu_per_mol_spin'][-1]:.4f} emu/mol-spin"
+            )
+            if "local_fields" in extras:
+                lf_s = extras["local_fields"]
+                print(
+                    f"  Local field [{lf_s['site']}]: "
+                    f"<|B|> = {lf_s['mean_field_magnitude_T']:.4f} +/- {lf_s['std_field_magnitude_T']:.4f} T"
+                )
+        return 0
 
     spec = _build_spec_from_args(args)
 

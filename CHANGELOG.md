@@ -6,6 +6,10 @@ All notable changes to Equipoise are listed here, newest first.
 
 Remediates the WP46 (`V25-1`) verification finding in multicomponent regular-solution tie-line flashing along with `RubyPairSpec` single-string `ignore_keys` handling and `SpinModelSpec` `replace(..., J=None)` / `with_param(..., None)` default-restoration symmetry; also includes WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
+### Added
+
+- **Translation-invariant $O(N)$ Pyrochlore Spin Ice kernel, further-neighbor ($J_2, J_{3a}, J_{3b}$) & demagnetizing-tensor CMC, 3D-FFT local fields / diffuse scattering, and `equipoise spin-ice` CLI** (`equipoise.spin_ice`, `cpp/spin_ice_eigen.hpp`, `equipoise.cli`): $O(N)$-memory translation-invariant Ewald dipolar and $(J_1, J_2, J_{3a}, J_{3b})$ exchange kernels (`build_ewald_dipolar_kernel_K`, `dy2ti2o7_gdsm` preset) with macroscopic demagnetizing factor/tensor `demag_factor` scaling to $L = 8$ ($N = 8,192$ spins), multi-core C++20 `kamestm` causal-wavefront kernel `run_spin_ice_cmc_kernel` with `0-ULP` wavefront/sync/Python parity, fluctuation susceptibility tensor (`chi_iso_per_K`, `chi_parallel_per_K`, `chi_tensor_emu_per_mol_spin`), $O(N \log N)$ 3D-FFT internal fields (`compute_local_fields` at `a_site`, `b_site`, `tet_center`, `bridging_48f`) and 3D diffuse neutron structure factors (`compute_3d_fft_structure_factor`), checkpoint warm-starting (`save_spin_ice_checkpoint`, `load_spin_ice_checkpoint`), and the `equipoise spin-ice` CLI subcommand.
+
 ### Fixed
 
 - **WP46 remediation (`equipoise.vapor_growth`, `equipoise.ruby_pair`, `equipoise.lab`, `tests/test_wp46_audit_regressions.py`, `tests/test_wp45_audit_regressions.py`, `tests/test_wp41_audit_regressions.py`)**:

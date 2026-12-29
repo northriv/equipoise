@@ -1958,23 +1958,39 @@ def _suite_spin_ice_cmc_and_ewald(seed: int) -> CrossCheckItem:
         against=("spin_ice",),
         reference_label="exact 2^16-state partition function", exact_reference="exact_enumeration",
     )
+    chi_check = _z_check(
+        "cmc_chi_iso_vs_exact_partition_function",
+        cmc16["chi_iso_per_K"],
+        cmc16["chi_iso_err_per_K"],
+        ex16["chi_iso_per_K"],
+        subject=("spin_ice",),
+        against=("spin_ice",),
+        reference_label="exact 2^16-state partition function susceptibility", exact_reference="exact_enumeration",
+    )
     ew_tol = 3.0e-3
+    max_z_cmc = worst(float(cmc_check.measured), float(chi_check.measured))
     return CrossCheckItem(
         suite="spin_ice_cmc_and_ewald",
-        title="2^16 Exact Partition Function vs Deterministic Loop+BKL CMC & 3D Ewald (N=1/3) vs Open-Sphere Dipole Sum",
+        title="2^16 Exact Partition Function vs Deterministic Loop+BKL CMC (E, chi) & 3D Ewald (N=1/3) vs Open-Sphere Dipole Sum",
         methods_compared=("Exact_2^16_Boltzmann", "Loop_BKL_Deterministic_CMC", "Ewald_vs_Spherical_Direct_Sum"),
-        metric_name="z(E_CMC vs exact) and |ΔB_Ewald| [T]",
-        measured_discrepancy=float(cmc_check.measured),
+        metric_name="z(E, chi CMC vs exact) and |ΔB_Ewald| [T]",
+        measured_discrepancy=float(max_z_cmc),
         tolerance=float(cmc_check.tolerance),
-        passed=bool(cmc_check.passed and within(ew_sphere_diff, ew_tol)),
+        passed=bool(cmc_check.passed and chi_check.passed and within(ew_sphere_diff, ew_tol)),
         elapsed_s=time.perf_counter() - t0,
         checks=(
             cmc_check,
+            chi_check,
             CheckRecord("ewald_q0_field_vs_open_sphere_sum", ew_sphere_diff, ew_tol, "independent_implementation",
                         float(np.max(np.abs(b_sph))), subject=("spin_ice",), against=("inline_lattice_sum",),
                         reference="direct dipole sum over a sphere of radius 12 a (written in the suite)"),
         ),
-        details={"cmc_vs_exact_K": cmc_err, "cmc_z": float(cmc_check.measured), "ewald_vs_sphere_T": ew_sphere_diff},
+        details={
+            "cmc_vs_exact_K": cmc_err,
+            "cmc_z": float(cmc_check.measured),
+            "chi_z": float(chi_check.measured),
+            "ewald_vs_sphere_T": ew_sphere_diff,
+        },
     )
 
 

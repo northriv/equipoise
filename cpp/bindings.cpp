@@ -3862,6 +3862,172 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         py::arg("master_seed") = 42ULL
     );
 
+    m.def(
+        "run_spin_ice_cmc_kernel",
+        [](int lx,
+           int ly,
+           int lz,
+           const Eigen::VectorXd& kernel_q_dc_p_K,
+           double e_const_K,
+           const Eigen::VectorXd& h_zeeman_K,
+           const Eigen::MatrixXd& easy_axes,
+           const Eigen::Vector3d& field_hat,
+           bool has_field_dir,
+           const std::vector<std::array<int, 4>>& tet_spins,
+           const std::vector<std::array<int, 2>>& spin_tets,
+           const Eigen::VectorXd& temperatures_K,
+           int n_therm,
+           int n_meas,
+           int chunk_sweeps,
+           int loop_moves_per_sweep,
+           bool enable_loop_updates,
+           bool enable_bkl_low_t,
+           bool use_stm_wavefront,
+           bool record_low_t_corr,
+           bool dense_low_t_corr,
+           int max_corr_snapshots,
+           int snapshot_stride,
+           int max_snapshots_per_T,
+           const std::vector<int8_t>& initial_sigmas_flat,
+           uint64_t master_seed) {
+            equipoise::SpinIceCmcResultCpp res;
+            {
+                py::gil_scoped_release release;
+                res = equipoise::run_spin_ice_cmc_kernel_cpp(
+                    lx,
+                    ly,
+                    lz,
+                    kernel_q_dc_p_K,
+                    e_const_K,
+                    h_zeeman_K,
+                    easy_axes,
+                    field_hat,
+                    has_field_dir,
+                    tet_spins,
+                    spin_tets,
+                    temperatures_K,
+                    n_therm,
+                    n_meas,
+                    chunk_sweeps,
+                    loop_moves_per_sweep,
+                    enable_loop_updates,
+                    enable_bkl_low_t,
+                    use_stm_wavefront,
+                    record_low_t_corr,
+                    dense_low_t_corr,
+                    max_corr_snapshots,
+                    snapshot_stride,
+                    max_snapshots_per_T,
+                    initial_sigmas_flat,
+                    master_seed
+                );
+            }
+            std::vector<int> final_sig(res.final_low_T_sigma.begin(), res.final_low_T_sigma.end());
+            py::dict out;
+            out["n_spins"] = res.n_spins;
+            out["n_tet"] = res.n_tet;
+            out["n_temp"] = res.n_temp;
+            out["stm_commits"] = res.stm_commits;
+            out["total_single_flips"] = res.total_single_flips;
+            out["total_bkl_jumps"] = res.total_bkl_jumps;
+            out["total_loop_attempts"] = res.total_loop_attempts;
+            out["total_loop_accepts"] = res.total_loop_accepts;
+            out["elapsed_s"] = res.elapsed_s;
+            out["energy_per_spin_K"] = res.energy_per_spin_K;
+            out["energy_err_K"] = res.energy_err_K;
+            out["specific_heat_per_spin_kB"] = res.specific_heat_per_spin_kB;
+            out["specific_heat_err_kB"] = res.specific_heat_err_kB;
+            out["ice_rule_fraction"] = res.ice_rule_fraction;
+            out["single_monopole_density"] = res.single_monopole_density;
+            out["double_monopole_density"] = res.double_monopole_density;
+            out["magnetization_vec_per_spin"] = res.magnetization_vec_per_spin;
+            out["mag_parallel_err"] = res.mag_parallel_err;
+            out["sublattice_magnetization_per_spin"] = res.sublattice_mag_per_spin;
+            py::array_t<double> chi_arr({res.n_temp, 3, 3});
+            if (res.chi_spin_tensor_flat.size() == 9 * res.n_temp) {
+                std::memcpy(chi_arr.mutable_data(), res.chi_spin_tensor_flat.data(),
+                            static_cast<size_t>(9 * res.n_temp) * sizeof(double));
+            }
+            out["chi_spin_tensor_per_K"] = chi_arr;
+            out["chi_iso_per_K"] = res.chi_iso_per_K;
+            out["chi_iso_err_per_K"] = res.chi_iso_err_per_K;
+            out["chi_parallel_per_K"] = res.chi_parallel_per_K;
+            out["chi_parallel_err_per_K"] = res.chi_parallel_err_per_K;
+            out["swap_accept_rate"] = res.swap_accept_rate;
+
+            if (res.spin_corr_low_T.size() > 0) {
+                out["spin_corr_low_T"] = py::cast(res.spin_corr_low_T);
+                out["low_t_corr_sigmas"] = py::none();
+            } else if (res.n_low_t_corr_snaps > 0) {
+                py::array_t<int8_t> corr_snaps({res.n_low_t_corr_snaps, res.n_spins});
+                std::memcpy(corr_snaps.mutable_data(), res.low_t_corr_sigmas_flat.data(),
+                            res.low_t_corr_sigmas_flat.size());
+                out["spin_corr_low_T"] = corr_snaps;
+                out["low_t_corr_sigmas"] = corr_snaps;
+            } else {
+                out["spin_corr_low_T"] = py::none();
+                out["low_t_corr_sigmas"] = py::none();
+            }
+
+            if (snapshot_stride > 0 && max_snapshots_per_T > 0) {
+                py::list snaps_outer;
+                for (int k = 0; k < res.n_temp; ++k) {
+                    py::list snaps_k;
+                    const int ns_k = res.n_sampled_snaps_per_T[static_cast<size_t>(k)];
+                    const auto& buf_k = res.sampled_sigmas_flat_per_T[static_cast<size_t>(k)];
+                    for (int m = 0; m < ns_k; ++m) {
+                        py::array_t<int8_t> arr_m(res.n_spins);
+                        std::memcpy(arr_m.mutable_data(),
+                                    buf_k.data() + static_cast<size_t>(m) * static_cast<size_t>(res.n_spins),
+                                    static_cast<size_t>(res.n_spins));
+                        snaps_k.append(std::move(arr_m));
+                    }
+                    snaps_outer.append(std::move(snaps_k));
+                }
+                out["sampled_sigmas_per_T"] = snaps_outer;
+            } else {
+                out["sampled_sigmas_per_T"] = py::none();
+            }
+
+            py::array_t<int8_t> final_all({res.n_temp, res.n_spins});
+            if (res.final_sigmas_all_T_flat.size() == static_cast<size_t>(res.n_temp) * static_cast<size_t>(res.n_spins)) {
+                std::memcpy(final_all.mutable_data(), res.final_sigmas_all_T_flat.data(),
+                            res.final_sigmas_all_T_flat.size());
+            }
+            out["final_sigmas_all_T"] = final_all;
+            out["final_low_T_sigma"] = final_sig;
+            out["backend"] = use_stm_wavefront ? "cpp20_kamestm_causal_wavefront_spin_ice_cmc"
+                                               : "cpp20_synchronous_spin_ice_cmc";
+            return out;
+        },
+        py::arg("lx"),
+        py::arg("ly"),
+        py::arg("lz"),
+        py::arg("kernel_q_dc_p_K"),
+        py::arg("e_const_K") = 0.0,
+        py::arg("h_zeeman_K"),
+        py::arg("easy_axes"),
+        py::arg("field_hat"),
+        py::arg("has_field_dir") = false,
+        py::arg("tet_spins"),
+        py::arg("spin_tets"),
+        py::arg("temperatures_K"),
+        py::arg("n_therm") = 400,
+        py::arg("n_meas") = 1200,
+        py::arg("chunk_sweeps") = 10,
+        py::arg("loop_moves_per_sweep") = 4,
+        py::arg("enable_loop_updates") = true,
+        py::arg("enable_bkl_low_t") = true,
+        py::arg("use_stm_wavefront") = true,
+        py::arg("record_low_t_corr") = true,
+        py::arg("dense_low_t_corr") = true,
+        py::arg("max_corr_snapshots") = 128,
+        py::arg("snapshot_stride") = 0,
+        py::arg("max_snapshots_per_T") = 64,
+        py::arg("initial_sigmas_flat") = std::vector<int8_t>{},
+        py::arg("master_seed") = 42ULL
+    );
+
     // -----------------------------------------------------------------------
     // 15. Multi-Orbital 2D/3D Self-Consistent FLEX, Dynamic Gap & kamestm Scan
     // -----------------------------------------------------------------------
