@@ -1,0 +1,446 @@
+diff --git a/src/equipoise/lswt.py b/src/equipoise/lswt.py
+index b9031f4..7386a12 100644
+--- a/src/equipoise/lswt.py
++++ b/src/equipoise/lswt.py
+@@ -642,6 +642,59 @@ class LinearSpinWaveModel:
+             v /= np.maximum(1.0e-12, np.linalg.norm(v, axis=1, keepdims=True))
+             candidates.append(v)
+ 
++        # dE/dn = quad @ n - lin for unit vectors n (3M components): exact Hessian for the Newton steps
++        lin = (self.spin_lengths[:, None] * self.eff_field_meV).reshape(-1)
++        quad = np.zeros((3 * m_sub, 3 * m_sub), dtype=np.float64)
++        for b in self.bonds:
++            block = float(self.spin_lengths[b.u] * self.spin_lengths[b.v]) * np.asarray(b.j_meV, dtype=np.float64)
++            su, sv = slice(3 * b.u, 3 * b.u + 3), slice(3 * b.v, 3 * b.v + 3)
++            quad[su, sv] += block
++            quad[sv, su] += block.T
++        for u in range(m_sub):
++            k_u = np.asarray(self.onsite_K_eff_meV[u], dtype=np.float64)
++            quad[3 * u : 3 * u + 3, 3 * u : 3 * u + 3] += float(self.spin_lengths[u]) ** 2 * (k_u + k_u.T)
++
++        grad_scale = max(1.0e-300, float(np.max(np.abs(quad))), float(np.max(np.abs(lin))))
++
++        def _newton(n_u: np.ndarray) -> np.ndarray:
++            """
++            Newton steps on the sphere. Soft directions (weak anisotropy, canting of an antiferromagnet in a field) have a
++            curvature many orders below the exchange, where the gradient steps stall long before the torque vanishes.
++            """
++            n_c = n_u.copy()
++            for _ in range(60):
++                grad = (quad @ n_c.reshape(-1) - lin).reshape(m_sub, 3)
++                e1, e2, _, _ = _orthonormal_local_triads(n_c)
++                tang = np.zeros((3 * m_sub, 2 * m_sub), dtype=np.float64)
++                for u in range(m_sub):
++                    tang[3 * u : 3 * u + 3, 2 * u] = e1[u]
++                    tang[3 * u : 3 * u + 3, 2 * u + 1] = e2[u]
++                g_t = tang.T @ grad.reshape(-1)
++                if float(np.max(np.abs(g_t))) <= 1.0e-15 * grad_scale:
++                    break
++                hess = tang.T @ quad @ tang - np.diag(np.repeat(np.sum(n_c * grad, axis=1), 2))
++                w, v = np.linalg.eigh(0.5 * (hess + hess.T))
++                coef = (v.T @ g_t) / np.maximum(np.abs(w), 1.0e-12 * grad_scale)
++                coef[(np.abs(w) <= 1.0e-12 * grad_scale)] = 0.0  # exact zero modes (global rotations)
++                step = (tang @ (v @ coef)).reshape(m_sub, 3)
++                size = float(np.max(np.linalg.norm(step, axis=1)))
++                step *= min(1.0, 0.3 / max(size, 1.0e-300))
++                # Energy change without the cancellation of two large numbers: g.d + d.Q.d / 2 with d = new - old
++                # (up to its rounding error, which exceeds the gain of the last steps)
++                for _ls in range(12):
++                    trial = n_c - step
++                    trial /= np.linalg.norm(trial, axis=1, keepdims=True)
++                    d = (trial - n_c).reshape(-1)
++                    if float(d @ grad.reshape(-1) + 0.5 * d @ quad @ d) <= 1.0e-14 * grad_scale:
++                        n_c = trial
++                        break
++                    step *= 0.5
++                else:
++                    break
++                if size <= 1.0e-15:
++                    break
++            return n_c
++
+         def _polish_candidate(n_init: np.ndarray) -> Tuple[float, np.ndarray, float]:
+             n_cur = n_init.copy()
+             # Stage 1: Sequential Gauss-Seidel local-field alignment + overrelaxation
+@@ -680,12 +733,12 @@ class LinearSpinWaveModel:
+                 rgrad = de_dn - np.sum(de_dn * n_u, axis=1, keepdims=True) * n_u
+                 return e_val, rgrad
+ 
+-            n_opt = n_cur.copy()
++            n_opt = _newton(n_cur)
+             e_cur, g_cur = _e_and_rgrad(n_opt)
+             alpha_bb = 0.25 / max(1.0, float(np.max(np.linalg.norm(g_cur, axis=1))))
+             for _ in range(450):
+                 gnorm_max = float(np.max(np.linalg.norm(g_cur, axis=1)))
+-                if gnorm_max < 1.0e-13:
++                if gnorm_max < max(1.0e-13, 1.0e-14 * grad_scale):
+                     break
+                 g_sq = float(np.sum(g_cur * g_cur))
+                 step = min(max(alpha_bb, 1.0e-8), 2.0)
+diff --git a/src/equipoise/spin_orbit_pairing.py b/src/equipoise/spin_orbit_pairing.py
+index 510e56d..f3ec5de 100644
+--- a/src/equipoise/spin_orbit_pairing.py
++++ b/src/equipoise/spin_orbit_pairing.py
+@@ -783,14 +783,14 @@ def solve_spin_orbit_pairing_gap(
+ # ============================================================================
+ 
+ 
+-def _local_singlet_cooper_susceptibility(
++def _local_singlet_cooper_matrix(
+     stb: SpinorTightBinding,
+     nk: Tuple[int, int],
+     kT: float,
+     mu: float,
+-) -> float:
++) -> np.ndarray:
+     """
+-    Largest eigenvalue of the static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`).
++    Static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`, Hermitian).
+     With the same attraction `U` on every orbital (as in `run_spinful_nambu_bdg`), the linearized gap equation is
+     `Delta_a = U sum_b chi_ab Delta_b`, so the instability occurs at `U * lambda_max(chi) = 1`.
+     """
+@@ -809,7 +809,17 @@ def _local_singlet_cooper_susceptibility(
+         amp = np.einsum("kasn,st,katm->kanm", uc, _I_SIGMA_Y, vc) / math.sqrt(2.0)
+         chi += np.einsum("kanm,kbnm,knm->ab", np.conj(amp), amp, pi_pp)
+     chi /= float(n1 * n2)
+-    return float(np.linalg.eigvalsh(0.5 * (chi + chi.conj().T))[-1])
++    return 0.5 * (chi + chi.conj().T)
++
++
++def _local_singlet_cooper_susceptibility(
++    stb: SpinorTightBinding,
++    nk: Tuple[int, int],
++    kT: float,
++    mu: float,
++) -> float:
++    """Largest eigenvalue of `_local_singlet_cooper_matrix`: the pairing instability is at `U * lambda_max = 1`."""
++    return float(np.linalg.eigvalsh(_local_singlet_cooper_matrix(stb, nk, kT, mu))[-1])
+ 
+ 
+ def _spin_susceptibility_q0_dir(
+@@ -1004,6 +1014,8 @@ class SpinfulBdGResult:
+     evecs: np.ndarray  # (n1, n2, 4M, 4M)
+     max_gap_meV: float
+     converged: bool
++    # Free energy per unit cell relative to the normal state (self-consistent runs only, else NaN)
++    condensation_energy_meV: float = float("nan")
+ 
+ 
+ def run_spinful_nambu_bdg(
+@@ -1023,6 +1035,11 @@ def run_spinful_nambu_bdg(
+     `H_BdG(k) = [[H_0(k) - mu, Delta(k)], [Delta(k)^dag, -(H_0(-k) - mu)^T]]`
+     (either for a prescribed `delta_k_meV` / `uniform_singlet_gap_meV` or self-consistently for
+     on-site attractive singlet interaction `pairing_u_attr_meV > 0`).
++
++    The self-consistent gap equation can have several solutions: gaps of opposite sign on different orbitals or layers
++    (never reached from a start with equal gaps, by symmetry), and metastable solutions beyond a first-order transition.
++    It is therefore iterated from the uniform gap and from the sign-changing eigenvectors of the Cooper susceptibility
++    (`max_iter` steps each), and the state of lowest free energy is returned, the normal state included.
+     """
+     n1, n2 = _normalize_nk2(nk)
+     kt = float(kT)
+@@ -1053,8 +1070,13 @@ def run_spinful_nambu_bdg(
+         u_a = _finite(pairing_u_attr_meV, "pairing_u_attr_meV")
+         if u_a <= 0.0:
+             raise ValueError("pairing_u_attr_meV must be > 0.")
+-        d0 = 0.1 * u_a * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
+-        del_k = np.broadcast_to(d0[None, None, :, :], (n1, n2, ns, ns)).copy()
++        starts = [np.full(m, 0.1 * u_a, dtype=np.complex128)]
++        if m > 1:
++            lam, vec = np.linalg.eigh(_local_singlet_cooper_matrix(stb, (n1, n2), kt, mu))
++            for lam_i, v_i in zip(lam[::-1], vec.T[::-1]):
++                if u_a * lam_i > 0.5 and abs(np.sum(v_i)) < (1.0 - 1.0e-6) * float(np.sum(np.abs(v_i))):
++                    starts.append(0.1 * u_a * v_i / v_i[int(np.argmax(np.abs(v_i)))])
++        del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
+         self_consistent = True
+     else:
+         del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
+@@ -1070,31 +1092,51 @@ def run_spinful_nambu_bdg(
+         return np.linalg.eigh(h_bdg)
+ 
+     converged = True
++    e_cond = float("nan")
+     evals, evecs = _diag(del_k)
+     if self_consistent:
+         assert pairing_u_attr_meV is not None
+         u_a = float(pairing_u_attr_meV)
+-        converged = False
+-        for _ in range(int(max_iter)):
+-            f_occ = _fermi(evals / kt)  # (n1, n2, 4M)
+-            u_blk = evecs[:, :, :ns, :]  # (n1, n2, 2M, 4M)
+-            v_blk = evecs[:, :, ns:, :]  # (n1, n2, 2M, 4M)
+-            # Anomalous average F_{alpha, beta} = (1 / N_k) sum_k <c_{k, alpha} c_{-k, beta}>
+-            #   = (1 / N_k) sum_{k, A} f(E_A) u_{alpha, A} v^*_{beta, A}
+-            f_anom = np.mean(np.einsum("ija,ijra,ijta->ijrt", f_occ, u_blk, np.conj(v_blk)), axis=(0, 1))
+-            d_new = np.zeros((ns, ns), dtype=np.complex128)
+-            for a in range(m):
++
++        def _iterate(gap: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
++            """Damped fixed-point iteration from the orbital gaps `gap`: `(gaps, evals, evecs, converged)`."""
++            e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
++            for _ in range(int(max_iter)):
++                f_occ = _fermi(e_i / kt)  # (n1, n2, 4M)
++                # Anomalous average F_{alpha, beta} = (1 / N_k) sum_k <c_{k, alpha} c_{-k, beta}>
++                #   = (1 / N_k) sum_{k, A} f(E_A) u_{alpha, A} v^*_{beta, A}
++                f_anom = np.mean(
++                    np.einsum("ija,ijra,ijta->ijrt", f_occ, v_i[:, :, :ns, :], np.conj(v_i[:, :, ns:, :])), axis=(0, 1)
++                )
+                 # Local orbital-a singlet amplitude: Delta_a = -u_a * 0.5 * (F_{a up, a dn} - F_{a dn, a up})
+-                da = -u_a * 0.5 * (f_anom[2 * a, 2 * a + 1] - f_anom[2 * a + 1, 2 * a])
+-                d_new[2 * a, 2 * a + 1] = da
+-                d_new[2 * a + 1, 2 * a] = -da
+-            del_next = np.broadcast_to(d_new[None, None, :, :], (n1, n2, ns, ns)).copy()
+-            diff = float(np.max(np.abs(del_next - del_k)))
+-            del_k = 0.5 * del_k + 0.5 * del_next
+-            evals, evecs = _diag(del_k)
+-            if diff <= float(tol) * max(1.0, float(np.max(np.abs(del_k)))):
+-                converged = True
+-                break
++                up, dn = np.arange(0, ns, 2), np.arange(1, ns, 2)
++                new = -u_a * 0.5 * (f_anom[up, dn] - f_anom[dn, up])
++                diff = float(np.max(np.abs(new - gap)))
++                gap = 0.5 * gap + 0.5 * new
++                e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
++                if diff <= float(tol) * max(1.0, float(np.max(np.abs(gap)))):
++                    return gap, e_i, v_i, True
++            return gap, e_i, v_i, False
++
++        def _omega(e_all: np.ndarray, gap: np.ndarray) -> float:
++            """Free energy per cell up to a constant that does not depend on the gap."""
++            pair = float(np.sum(np.abs(gap) ** 2)) / u_a
++            return -0.5 * kt * float(np.sum(np.mean(np.logaddexp(0.0, -e_all / kt), axis=(0, 1)))) + pair
++
++        e_normal = _omega(evals, np.zeros(m))
++        e_tol = 1.0e-10 * max(1.0, kt)
++        best: Tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None
++        for start in starts:
++            sol = _iterate(start)
++            e_sol = _omega(sol[1], sol[0]) - e_normal
++            if best is None or e_sol < e_cond - e_tol:
++                best, e_cond = sol, e_sol
++        assert best is not None
++        if e_cond > e_tol:
++            e_cond = 0.0  # the superconducting solutions are metastable: normal state (del_k = 0)
++        else:
++            gap_sc, evals, evecs, converged = best
++            del_k = np.broadcast_to(np.kron(np.diag(gap_sc), _I_SIGMA_Y)[None, None], (n1, n2, ns, ns)).copy()
+ 
+     return SpinfulBdGResult(
+         stb=stb,
+@@ -1107,6 +1149,7 @@ def run_spinful_nambu_bdg(
+         evecs=evecs,
+         max_gap_meV=float(np.max(np.abs(del_k))),
+         converged=converged,
++        condensation_energy_meV=e_cond,
+     )
+ 
+ 
+diff --git a/src/equipoise/vdw_magnetism.py b/src/equipoise/vdw_magnetism.py
+index 1799aa9..b0ed93e 100644
+--- a/src/equipoise/vdw_magnetism.py
++++ b/src/equipoise/vdw_magnetism.py
+@@ -478,7 +478,8 @@ def scan_vdw_metamagnetic_field(
+     """
+     Sweeps external magnetic field along `field_axis` on an `n_layers` vdW slab, finding the
+     global coherent-state ground state, magnetization `M(B)`, layer-resolved `<S_l>`, Γ-point
+-    magnon gap, and metamagnetic transition fields (spin-flip / spin-flop).
++    magnon gap, and metamagnetic transition fields (spin-flip / spin-flop). `transition_fields_T` lists the first-order
++    transitions, where a spin component along the field jumps by more than 0.02 S.
+     """
+     b_arr = np.asarray(fields_T, dtype=np.float64).reshape(-1)
+     if b_arr.size == 0 or not np.all(np.isfinite(b_arr)):
+@@ -550,10 +551,12 @@ def scan_vdw_metamagnetic_field(
+         col0 = mod.colpa_diagonalize(d0)
+         gap_gamma[ib] = float(np.min(col0["omega_plus_meV"])) if col0["dynamically_stable"] else float("nan")
+ 
+-    # First-order transitions: a jump of M(B) that stays when the field interval is halved repeatedly.
+-    # Continuous canting and the kink at saturation shrink with the interval and are excluded.
++    # First-order transitions: a jump of the spin directions that stays when the field interval is halved repeatedly.
++    # Continuous canting, the kink at saturation and the rotation in a tilted field shrink with the interval.
++    # The mean M is not enough: with a weak anisotropy K the spins turn by 90 degrees at a spin-flop, but M jumps only
++    # by sqrt(K / (z J)) of the saturation.
+     m_sat = abs(layer_spec.g_factor) * layer_spec.spin_s
+-    jump_min = 0.02 * m_sat
++    jump_min = 0.02
+     transitions: List[float] = []
+ 
+     def _mid(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> Tuple[float, float, np.ndarray]:
+@@ -568,11 +571,22 @@ def scan_vdw_metamagnetic_field(
+     def _comp(p: Tuple[float, float, np.ndarray]) -> np.ndarray:
+         return np.sort(p[2] @ u_axis)
+ 
++    def _jump(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> float:
++        return float(np.max(np.abs(_comp(hi) - _comp(lo))))
++
+     def _locate(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray], width_end: float) -> None:
+-        if abs(hi[1] - lo[1]) <= jump_min:
++        if _jump(lo, hi) <= jump_min:
+             return
+         if abs(hi[0] - lo[0]) <= width_end:
+-            transitions.append(0.5 * (lo[0] + hi[0]))
++            # A true jump keeps its size in a much narrower interval; a fast continuous rotation does not
++            full = _jump(lo, hi)
++            for _ in range(6):
++                mid = _mid(lo, hi)
++                lo, hi = (lo, mid) if _jump(lo, mid) >= _jump(mid, hi) else (mid, hi)
++            # At B = 0 the field does not select a direction (isotropic magnets): only a jump of M counts there
++            at_zero = lo[0] * hi[0] <= 0.0 and abs(hi[1] - lo[1]) <= jump_min * m_sat
++            if _jump(lo, hi) >= 0.5 * full and not at_zero:
++                transitions.append(0.5 * (lo[0] + hi[0]))
+             return
+         mid = _mid(lo, hi)
+         if float(np.max(np.abs(_comp(mid) - 0.5 * (_comp(lo) + _comp(hi))))) <= smooth_tol:
+@@ -583,8 +597,7 @@ def scan_vdw_metamagnetic_field(
+     if m_sat > 0.0:
+         pts = [(float(b_arr[i]), float(m_along[i]), all_dirs[i]) for i in range(n_b)]
+         for lo_p, hi_p in zip(pts[:-1], pts[1:]):
+-            d_tot = hi_p[1] - lo_p[1]
+-            if abs(d_tot) <= jump_min:
++            if _jump(lo_p, hi_p) <= jump_min:
+                 continue
+             m_p = _mid(lo_p, hi_p)
+             q1, q3 = _mid(lo_p, m_p), _mid(m_p, hi_p)
+diff --git a/tests/test_wp53_audit_regressions.py b/tests/test_wp53_audit_regressions.py
+new file mode 100644
+index 0000000..028e44c
+--- /dev/null
++++ b/tests/test_wp53_audit_regressions.py
+@@ -0,0 +1,138 @@
++"""Regression tests for WP53: state selection of the spinful BdG, weak spin-flops, classical ground states with soft directions."""
++
++from __future__ import annotations
++
++import math
++import unittest
++
++import numpy as np
++
++from equipoise import spin_orbit_pairing as sop
++from equipoise import vdw_magnetism as vdw
++from equipoise.abinitio import WannierTightBinding
++from equipoise.units import MUB_MEV_PER_T
++
++SX = np.array([[0.0, 1.0], [1.0, 0.0]], dtype=complex)
++SY = np.array([[0.0, -1j], [1j, 0.0]])
++SZ = np.diag([1.0, -1.0]).astype(complex)
++
++
++def _stb(hop: dict[tuple[int, int], np.ndarray]) -> sop.SpinorTightBinding:
++    n = len(hop[0, 0])
++    wtb = WannierTightBinding(
++        num_wann=n,
++        r_vectors=np.array([(*r, 0) for r in hop]),
++        ndegen=np.ones(len(hop), dtype=int),
++        h_r_meV=np.array(list(hop.values()), dtype=complex),
++        orbital_site_indices=[i // 2 for i in range(n)],
++        orbital_labels=[f"o{i}" for i in range(n)],
++        spinor=True,
++    )
++    return sop.SpinorTightBinding(
++        wtb=wtb,
++        num_spatial_orbitals=n // 2,
++        spatial_site_indices=tuple(range(n // 2)),
++        spatial_orbital_labels=tuple(f"p{i}" for i in range(n // 2)),
++    )
++
++
++def _square(h0: np.ndarray, t1: np.ndarray, t2: np.ndarray) -> sop.SpinorTightBinding:
++    return _stb({(0, 0): h0, (1, 0): t1, (-1, 0): t1.conj().T, (0, 1): t2, (0, -1): t2.conj().T})
++
++
++def _omega(res: sop.SpinfulBdGResult, gaps: np.ndarray, u: float) -> float:
++    """Free energy per cell of the given orbital gaps in the normal state `h_k` of `res` (own BdG matrix)."""
++    m, h = 2 * len(gaps), res.h_k
++    hole = -np.swapaxes(np.roll(h[::-1, ::-1], (1, 1), (0, 1)), -1, -2)  # odd or even mesh with k = 0 on it
++    bdg = np.zeros((*h.shape[:2], 2 * m, 2 * m), dtype=complex)
++    bdg[..., :m, :m], bdg[..., m:, m:] = h, hole
++    bdg[..., :m, m:] = np.kron(np.diag(gaps), 1j * SY)
++    bdg[..., m:, :m] = np.kron(np.diag(gaps), 1j * SY).conj().T
++    e = np.linalg.eigvalsh(bdg)
++    pair = float(np.sum(np.abs(gaps) ** 2)) / u
++    return float(-0.5 * res.kT * np.logaddexp(0.0, -e / res.kT).sum(-1).mean()) + pair
++
++
++class TestWP53BdGState(unittest.TestCase):
++    def test_layers_with_opposite_rashba_coupling_get_opposite_gaps(self) -> None:
++        a, t, al = np.diag([1.0, -1.0]), 100.0, 60.0
++        t1 = -t * np.eye(4) + 0.5j * al * np.kron(a, SY)
++        t2 = -t * np.eye(4) - 0.5j * al * np.kron(a, SX)
++        stb = _square(30.0 * np.kron(SX, np.eye(2)) - 43.9 * np.kron(np.eye(2), SZ), t1, t2)
++        res = sop.run_spinful_nambu_bdg(stb, pairing_u_attr_meV=217.5, nk=16, kT=6.0, mu=-60.0, max_iter=400)
++        g = np.array([res.delta_k[0, 0][0, 1], res.delta_k[0, 0][2, 3]])
++        # definition: inversion exchanges the layers, so that the sign-changing state has gaps (D, -D)
++        self.assertLess(abs(g[0] + g[1]), 1.0e-5 * abs(g[0]))
++        self.assertGreater(abs(g[0]), 5.0)
++        # the returned energy is that of an own BdG matrix, below the normal state and stationary in the gap
++        e = [_omega(res, x * g, 217.5) - _omega(res, 0.0 * g, 217.5) for x in (0.9, 1.0, 1.1)]
++        self.assertAlmostEqual(res.condensation_energy_meV, e[1], places=8)
++        self.assertLess(e[1], min(0.0, e[0], e[2]))
++
++    def test_normal_state_beyond_the_first_order_critical_field(self) -> None:
++        t1 = -100.0 * np.eye(2, dtype=complex)
++        for h, normal in ((18.0, False), (22.0, True)):
++            stb = _square(-h * SZ, t1, t1)
++            res = sop.run_spinful_nambu_bdg(stb, pairing_u_attr_meV=200.0, nk=32, kT=3.0, mu=-60.0, max_iter=400)
++            grid = np.linspace(0.0, 45.0, 46)
++            best = grid[int(np.argmin([_omega(res, np.array([d]), 200.0) for d in grid]))]
++            self.assertEqual(best == 0.0, normal)
++            self.assertLessEqual(abs(res.max_gap_meV - best), 0.75)  # half a grid step and the curvature
++
++
++class TestWP53SpinFlop(unittest.TestCase):
++    def _scan(self, k: float, fields: list[float], tilt: float = 0.0) -> list[float]:
++        s = 1.0
++        layer = vdw.VdWLayerSpec(lattice="square", spin_s=s, j1_iso_meV=2.0, sia_D_meV=-k / (1.0 - 0.5 / s))
++        return vdw.scan_vdw_metamagnetic_field(
++            layer,
++            n_layers=1,
++            interlayer_spec=vdw.VdWInterlayerSpec(j_perp_iso_meV=0.0),
++            fields_T=fields,
++            field_axis=(math.sin(tilt), 0.0, math.cos(tilt)),
++        )["transition_fields_T"]
++
++    def test_spin_flop_with_a_small_jump_of_the_magnetization(self) -> None:
++        k = 0.002
++        # analytic: g mu_B B = 2 S sqrt(K (z J - K)); M jumps by 1.6 % of the saturation only
++        b_sf = math.sqrt(k * (8.0 - k)) / MUB_MEV_PER_T
++        got = self._scan(k, [1.5, 3.0])
++        self.assertEqual(len(got), 1)
++        self.assertLessEqual(abs(got[0] - b_sf), 1.5 / 64.0)
++
++    def test_no_transition_without_a_jump(self) -> None:
++        # analytic: a field tilted by much more than K / (z J) turns the spins continuously; without anisotropy they
++        # are perpendicular to any field
++        self.assertEqual(self._scan(0.016, [4.0, 9.0], tilt=0.03), [])
++        self.assertEqual(self._scan(0.0, [0.0, 1.0, 2.0]), [])
++
++
++class TestWP53ClassicalGroundState(unittest.TestCase):
++    def test_canted_antiferromagnet_in_a_weak_field(self) -> None:
++        for lattice, z, s, j, b in (("square", 4, 1.0, 1.0, 1.0), ("honeycomb", 3, 2.5, 1.5, 2.0)):
++            axis = np.array([0.48, -0.6, 0.64])
++            layer, inter = vdw.VdWLayerSpec(lattice=lattice, spin_s=s, j1_iso_meV=j), vdw.VdWInterlayerSpec(j_perp_iso_meV=0.0)
++            mod = vdw.build_vdw_multilayer_lswt(layer, n_layers=1, interlayer_spec=inter, periodic_c=False, field_T=b * axis)
++            gs = mod.find_classical_ground_state(n_restarts=4)
++            # analytic: the component along the field is g mu_B B / (2 z J S) on both sublattices
++            np.testing.assert_allclose(gs["spin_dirs"] @ axis, MUB_MEV_PER_T * b / (z * j * s), rtol=1.0e-9)
++            self.assertLess(gs["max_torque_norm_meV"], 1.0e-11)
++            scan = vdw.scan_vdw_metamagnetic_field(layer, n_layers=1, interlayer_spec=inter, fields_T=[b], field_axis=axis)
++            # analytic: Goldstone mode of the rotation about the field
++            self.assertLess(abs(scan["magnon_gap_gamma_meV"][0]), 1.0e-4 * 2.0 * MUB_MEV_PER_T * b)
++
++    def test_torque_vanishes_near_a_spin_flop_in_a_tilted_field(self) -> None:
++        s, zj, k, b = 2.5, 4.5, 0.01, 9.0
++        axis = np.array([math.sin(0.02), 0.0, math.cos(0.02)])
++        layer = vdw.VdWLayerSpec(lattice="honeycomb", spin_s=s, j1_iso_meV=zj / 3.0, sia_D_meV=-k / (1.0 - 0.5 / s))
++        inter = vdw.VdWInterlayerSpec(j_perp_iso_meV=0.0)
++        mod = vdw.build_vdw_multilayer_lswt(layer, n_layers=1, interlayer_spec=inter, periodic_c=False, field_T=b * axis)
++        n = mod.find_classical_ground_state(n_restarts=4)["spin_dirs"]
++        # definition: molecular field of E = z J S^2 n1.n2 - K S^2 (n1z^2 + n2z^2) - 2 mu_B S B.(n1 + n2)
++        field = 2.0 * MUB_MEV_PER_T * b * axis - zj * s * n[::-1] + 2.0 * k * s * n[:, 2:] * np.array([0.0, 0.0, 1.0])
++        self.assertLess(float(np.max(np.abs(np.cross(s * n, field)))), 1.0e-10)
++        self.assertGreater(abs(float(n[0, 2] - n[1, 2])), 1.0)  # not yet flopped
++
++
++if __name__ == "__main__":
++    unittest.main()
