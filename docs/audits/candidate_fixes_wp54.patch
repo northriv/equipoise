@@ -1,0 +1,1248 @@
+diff --git a/src/equipoise/bec_qcp.py b/src/equipoise/bec_qcp.py
+index 29a4fd4..c99256f 100644
+--- a/src/equipoise/bec_qcp.py
++++ b/src/equipoise/bec_qcp.py
+@@ -951,7 +951,7 @@ class Quasi2DMagnonBECModel:
+             u_eff = self.effective_2d_t_matrix_u_meV(t_guess, h_t)
+             g_dimless = max(1.0e-4, 2.0 * math.pi * self.dos_2d_band_edge_per_meV * u_eff)
+             # Prokof'ev-Svistunov constant xi_mu = 13.2 for 2D weakly interacting Bose gas
+-            denom = (g_dimless / math.pi) * max(1.2, math.log(13.2 * 2.0 * math.pi / g_dimless))
++            denom = (g_dimless / math.pi) * max(1.2, math.log(13.2 / g_dimless))
+             t_next = (mu / max(1.0e-12, denom)) / KB_MEV_PER_K
+             if abs(t_next - t_guess) < 1.0e-8:
+                 t_guess = t_next
+@@ -975,8 +975,8 @@ class Quasi2DMagnonBECModel:
+         iso = get_nuclear_isotope("35Cl")
+         # gamma_n in [rad / (s * T)]: 2 pi * gamma_MHz_per_T * 10^6
+         gamma_rad_s_t = 2.0 * math.pi * abs(float(iso.gamma_MHz_per_T)) * 1.0e6
+-        # Effective longitudinal-transverse hyperfine energy coupling delta_A [J] = hbar * gamma_n * A_offdiag [T] * (g / 2)
+-        a_field_t = self.cl35_hyperfine_offdiag_T_per_muB * (0.5 * self.g_field)
++        # One magnon changes the moment of the crystal by g mu_B (Delta S_z = 1): field change A_offdiag [T / mu_B] * g
++        a_field_t = self.cl35_hyperfine_offdiag_T_per_muB * self.g_field
+         coupling_rad_s = gamma_rad_s_t * a_field_t  # [s^-1]
+         # Convert [s^-1]^2 * [hbar (meV * s)] * integral [meV^-1]:
+         hbar_mev_s = (PLANCK_HBAR_J_S / MEV_TO_J)
+@@ -1098,6 +1098,10 @@ class Quasi2DMagnonBECModel:
+                 inv_t1_grid[it, ih] = self.cl35_nmr_t1_rate_s_inv(
+                     float(tk), float(ht), pt["delta_eff_meV"], pt["sigma_an_meV"]
+                 )
++                # Below H_s and above T_c the mean-field gap is exponentially small and the free-magnon rate ~ k T / Delta
++                # diverges, although the interacting system only crosses over: no value rather than a wrong one
++                if float(ht) < self.saturation_field_T and pt["sigma_an_meV"] <= 0.0 and pt["delta_eff_meV"] < 0.5 * KB_MEV_PER_K * float(tk):
++                    inv_t1_grid[it, ih] = float("nan")
+ 
+         # Floating-point consistency only: both mixed derivatives use the same four Omega values, so they agree
+         # algebraically for ANY Omega(T, H). This is not a test of the physics and is not used as one.
+diff --git a/src/equipoise/boson.py b/src/equipoise/boson.py
+index 60834ae..6481cbb 100644
+--- a/src/equipoise/boson.py
++++ b/src/equipoise/boson.py
+@@ -485,6 +485,10 @@ class BoseHubbardChain:
+         k_est = float(obs.get("luttinger_K_est", 1.0))
+         mott_gap = obs.get("mott_charge_gap")
+         onsite_var = float(obs.get("onsite_number_variance", 1.0))
++        if self.n_max == 1 and 2 * self.n_bosons == self.n_sites and self.V > 2.0 * abs(self.t) + 1.0e-9:
++            # Hard core at half filling = XXZ chain with Delta = V / (2 |t|) > 1: charge-density wave, also on an open chain
++            # whose ends let the domain wall move (small staggered density of a finite chain)
++            return "cdw_insulator"
+         if self.V > 1e-12 and stag_bulk > 0.075 and (
+             (self.n_max == 1 and self.V > 2.0 * abs(self.t) + 1e-9)
+             or (self.n_max >= 2 and (k_est < 0.55 or (mott_gap is not None and float(mott_gap) > 0.35 * max(1e-6, abs(self.t)))))
+@@ -843,7 +847,8 @@ class BoseHubbardChain:
+             if psi1 is not None:
+                 psi1 -= float(np.dot(psi0, psi1)) * psi0
+                 n1 = float(np.linalg.norm(psi1))
+-                if n1 > 1e-10:
++                # A small remainder is a ghost of the ground state (no reorthogonalisation), not an excited state
++                if n1 > 0.5:
+                     psi1 /= n1
+                     h_psi1 = matvec(psi1)
+                     sub2 = np.array(
+@@ -864,7 +869,7 @@ class BoseHubbardChain:
+                     be2: List[float] = []
+                     vp2 = np.zeros(tot_dim, dtype=np.float64)
+                     vc2 = v1.copy()
+-                    for it2 in range(min(90, tot_dim - 1)):
++                    for it2 in range(min(180, tot_dim - 1)):
+                         w2 = matvec(vc2)
+                         if it2 > 0:
+                             w2 -= be2[-1] * vp2
+@@ -1176,7 +1181,8 @@ def run_bose_hubbard_mps(
+     scale_pen = max(abs(model.t), abs(model.U), abs(model.V), 1.0)
+     pen_w = max(float(u1_penalty_weight), 12.0 * scale_pen)
+     mpo_phys = model.build_mpo(u1_penalty_weight=0.0, include_mu=True)
+-    mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, n_target=model.n_bosons, include_mu=True)
++    # -mu N is a constant in the target sector: optimising without it keeps the penalty effective for any mu
++    mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, n_target=model.n_bosons, include_mu=False)
+ 
+     dmrg0 = run_local_dmrg_mps(
+         mpo_opt0,
+diff --git a/src/equipoise/cef_superposition.py b/src/equipoise/cef_superposition.py
+index d27a49b..01bddf4 100644
+--- a/src/equipoise/cef_superposition.py
++++ b/src/equipoise/cef_superposition.py
+@@ -28,6 +28,7 @@ positions). Pure NumPy.
+ from __future__ import annotations
+ 
+ import math
++import warnings
+ from dataclasses import dataclass
+ from typing import Dict, List, Mapping, Sequence, Tuple
+ 
+@@ -220,6 +221,16 @@ def fit_superposition_cef(
+     r0 = float(np.mean([np.linalg.norm(r) for r in ligs])) if r0_A is None else float(r0_A)
+     basis = {k: superposition_cef_hamiltonian(J, ligs, {k: 1.0}, r0_A=r0, exponents=t) for k in _RANKS}
+     mat = np.array([_traceless(basis[k]).reshape(-1) for k in _RANKS]).T
++    norms = np.linalg.norm(mat, axis=0)
++    scale = np.array([np.linalg.norm(superposition_cef_hamiltonian(J, ligs[:1], {k: 1.0}, r0_A=r0, exponents=t)) for k in _RANKS])
++    blind = norms <= 1.0e-9 * np.maximum(scale, 1.0e-300)  # rank cancelled by the symmetry of the site: A_k is not determined
++    if np.any(blind):
++        warnings.warn(
++            "The CEF of this coordination does not depend on A_k for k = "
++            + ", ".join(str(k) for k, b in zip(_RANKS, blind) if b)
++            + ": returned as NaN; displaced ligands need a value from elsewhere.",
++            stacklevel=2,
++        )
+     axis = np.asarray(rotation_axis, dtype=np.float64).reshape(3)
+     best = None
+     res_by: Dict[float, float] = {}
+@@ -227,8 +238,8 @@ def fit_superposition_cef(
+         u = rotation_unitary(J, axis, float(ang))
+         h = u @ h_t @ u.conj().T
+         coef, *_ = np.linalg.lstsq(mat, _traceless(h).reshape(-1), rcond=None)
+-        coef = np.real(coef)
+-        fit = sum(coef[i] * basis[k] for i, k in enumerate(_RANKS))
++        coef = np.where(blind, float("nan"), np.real(coef))
++        fit = sum((coef[i] * basis[k] for i, k in enumerate(_RANKS) if not blind[i]), np.zeros((dim, dim), dtype=np.complex128))
+         res = float(np.linalg.norm(_traceless(h) - _traceless(fit)) / max(1.0e-300, float(np.linalg.norm(_traceless(h)))))
+         res_by[float(ang)] = res
+         if best is None or res < best[1] - 1.0e-9:
+@@ -251,14 +262,14 @@ def stark_operators_from_displacements(
+     displacements_per_field: np.ndarray,
+     center_index: int,
+     *,
+-    step: float | None = 1.0,
++    step: float | None = None,
+ ) -> np.ndarray:
+     """
+     `D_alpha = dH_CEF / dE_alpha` (shape `(3, dim, dim)`, traceless Hermitian), by central differences of the fitted
+     superposition model with the bond vectors moved by `(u_L - u_center) E`. `ligands` are `(atom index, vector)`
+     pairs (as from `ligand_shell`) and `displacements_per_field[k, :, alpha]` the displacement of atom `k` per unit
+     field along `alpha` (as from `dfpt.field_induced_displacements`, Angstrom per MV/m). `step` is the finite field
+-    step (`1.0` by default; pass `step=None` for an automatic small fraction `1e-4 * r0_A` of the bond length).
++    step; the default moves the bonds by `1e-4 * r0_A`, whatever the unit of the field.
+     """
+     u = np.asarray(displacements_per_field, dtype=np.float64)
+     if u.ndim != 3 or u.shape[1:] != (3, 3):
+diff --git a/src/equipoise/charge_neutrality.py b/src/equipoise/charge_neutrality.py
+index 6542d0f..d2ef182 100644
+--- a/src/equipoise/charge_neutrality.py
++++ b/src/equipoise/charge_neutrality.py
+@@ -171,6 +171,36 @@ def _total_charge_cm3(
+     return rho, n, p
+ 
+ 
++def _net_charge(
++    ef: float,
++    defects: Sequence[ChargeStateDefect],
++    band_gap_eV: float,
++    temperature_K: float,
++    nc_nv: Tuple[float, float] | None,
++    fixed_charge_cm3: float,
++) -> float:
++    """
++    Net charge as (dominant charge states) + (small deviations from them), added without rounding error. Near compensation
++    the plain sum loses the deviations, which fix the Fermi level, as soon as they are below 1e-16 of the concentration.
++    """
++    kt = _KB_EV_PER_K * float(temperature_K)
++    terms: List[float] = [float(fixed_charge_cm3)]
++    for d in defects:
++        qs = d.charge_states
++        g = np.array([float(dict(d.degeneracy).get(q, 1.0)) for q in qs])
++        x = np.log(g) - np.array([float(d.formation_energy_at_vbm_eV[q]) + q * ef for q in qs]) / kt
++        w = np.exp(x - np.max(x))
++        w = w / np.sum(w)
++        q0, c = qs[int(np.argmax(w))], float(d.concentration_cm3)
++        terms.append(c * q0)
++        terms += [c * (q - q0) * float(f) for q, f in zip(qs, w) if q != q0]
++    if nc_nv is not None:
++        scale = (float(temperature_K) / 300.0) ** 1.5
++        terms.append(-float(nc_nv[0]) * scale * math.exp(min(700.0, -(float(band_gap_eV) - ef) / kt)))
++        terms.append(float(nc_nv[1]) * scale * math.exp(min(700.0, -ef / kt)))
++    return math.fsum(terms)
++
++
+ def solve_charge_neutrality(
+     defects: Sequence[ChargeStateDefect],
+     *,
+@@ -203,24 +233,21 @@ def solve_charge_neutrality(
+     args = (list(defects), float(band_gap_eV), float(temperature_K), effective_dos_cm3, float(fixed_charge_cm3))
+ 
+     lo, hi = -1.0, float(band_gap_eV) + 1.0
+-    q_lo = _total_charge_cm3(lo, *args)[0]
+-    q_hi = _total_charge_cm3(hi, *args)[0]
++    q_lo, q_hi = _net_charge(lo, *args), _net_charge(hi, *args)
+     expand = 0
+     while (q_lo < 0.0 or q_hi > 0.0) and effective_dos_cm3 is not None and expand < 40:
+         lo -= 1.0
+         hi += 1.0
+-        q_lo = _total_charge_cm3(lo, *args)[0]
+-        q_hi = _total_charge_cm3(hi, *args)[0]
++        q_lo, q_hi = _net_charge(lo, *args), _net_charge(hi, *args)
+         expand += 1
+-    scale = max(1.0, sum(abs(float(d.concentration_cm3)) * max(abs(q) for q in d.charge_states) for d in defects))
+-    if q_lo < -1.0e-12 * scale or q_hi > 1.0e-12 * scale:
++    if q_lo < 0.0 or q_hi > 0.0:
+         raise ValueError(
+             "No Fermi level makes the system neutral: total charge stays "
+             f"{'negative' if q_lo < 0 else 'positive'} (add the compensating species or free carriers)."
+         )
+     for _ in range(200):
+         mid = 0.5 * (lo + hi)
+-        if _total_charge_cm3(mid, *args)[0] > 0.0:
++        if _net_charge(mid, *args) > 0.0:
+             lo = mid
+         else:
+             hi = mid
+diff --git a/src/equipoise/defect_candidates.py b/src/equipoise/defect_candidates.py
+index 199b151..2452fdb 100644
+--- a/src/equipoise/defect_candidates.py
++++ b/src/equipoise/defect_candidates.py
+@@ -165,6 +165,14 @@ def _build_pristine_supercell(
+     )
+ 
+ 
++# (order, inversions, two-fold rotations, mirrors) -> point group of a pair of sites
++_POINT_GROUP_BY_COUNTS: Dict[Tuple[int, int, int, int], str] = {
++    (1, 0, 0, 0): "C1", (2, 1, 0, 0): "Ci", (2, 0, 1, 0): "C2", (2, 0, 0, 1): "Cs", (3, 0, 0, 0): "C3",
++    (4, 1, 1, 1): "C2h", (4, 0, 1, 2): "C2v", (4, 0, 3, 0): "D2", (6, 1, 0, 0): "S6", (6, 0, 3, 0): "D3",
++    (6, 0, 0, 3): "C3v", (6, 0, 0, 1): "C3h", (8, 1, 3, 3): "D2h", (12, 1, 3, 3): "D3d", (12, 0, 3, 4): "D3h",
++}  # fmt: skip
++
++
+ def _infer_pair_orientation_and_point_group(
+     host_name: str,
+     bond_vec_A: np.ndarray,
+@@ -226,10 +234,13 @@ def discover_space_group_operations(
+     metric = lat @ lat.T
+     metric_scale = max(1.0, float(np.max(np.abs(metric))))
+ 
+-    # Enumerate all 3x3 integer matrices W in {-1, 0, 1}^(3x3) with |det W| == 1 preserving G = L L^T
+-    grid = np.array(np.meshgrid([-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), dtype=np.int64).reshape(3, -1).T  # (27, 3)
+-    # Keep non-zero candidate rows
+-    nz_rows = grid[np.any(grid != 0, axis=1)]  # (26, 3)
++    # Enumerate all 3x3 integer matrices W with |det W| == 1 preserving G = L L^T. A row of W is a lattice vector as long as a
++    # cell vector, so its integer components are at most |a_i| |b_j| (b_j: reciprocal vector); entries beyond +-1 occur in
++    # cells that are not reduced
++    reach = [int(math.floor(float(np.max(np.linalg.norm(lat, axis=1))) * float(np.linalg.norm(inv_lat[:, j])) + 1.0e-6)) for j in range(3)]
++    grid = np.array(np.meshgrid(*[np.arange(-m, m + 1) for m in reach], indexing="ij"), dtype=np.int64).reshape(3, -1).T
++    lengths = np.einsum("ni,ij,nj->n", grid, metric, grid)
++    nz_rows = grid[np.min(np.abs(lengths[:, None] - np.diag(metric)[None, :]), axis=1) <= 1.0e-3 * metric_scale]
+     lattice_point_ops: List[np.ndarray] = []
+     for r0 in nz_rows:
+         g00 = float(r0 @ metric @ r0)
+@@ -573,9 +584,23 @@ def enumerate_defect_candidates(
+                     )
+                 )
+ 
++    def _pair_point_group(idx1: int, idx2: int, dr: np.ndarray, identical_ends: bool) -> str:
++        """Point group of a pair of sites from the space-group operations that map the pair onto itself."""
++        u1, u2 = origin_map[idx1][0], origin_map[idx2][0]
++        found: Dict[Tuple[float, ...], Tuple[int, int]] = {}
++        for op in sg_ops:
++            perm, r = op["site_permutation"], np.asarray(op["R_cart_row"], dtype=np.float64)
++            keep = perm[u1] == u1 and perm[u2] == u2 and float(np.linalg.norm(dr @ r - dr)) <= 2.0e-2
++            swap = identical_ends and perm[u1] == u2 and perm[u2] == u1 and float(np.linalg.norm(dr @ r + dr)) <= 2.0e-2
++            if keep or swap:
++                found[tuple(np.round(r, 3).reshape(-1) + 0.0)] = (round(float(np.linalg.det(r))), round(float(np.trace(r))))
++        kinds = list(found.values())
++        key = (len(kinds), kinds.count((-1, -3)), kinds.count((1, -1)), kinds.count((-1, 1)))
++        return _POINT_GROUP_BY_COUNTS[key]
++
+     # Helper to find periodic minimum-image neighbors in `pristine_sc` from a reference site
+     def _supercell_neighbor_pairs(
+-        el1: str, el2: str, max_dist_A: float
++        el1: str, el2: str, max_dist_A: float, identical_ends: bool = True
+     ) -> List[Tuple[int, int, float, np.ndarray, str]]:
+         """
+         Finds distinct `(sc_idx_1, sc_idx_2, dist_A, dr_A, orient_cls)` pairs anchored in `c_cell`,
+@@ -607,7 +632,9 @@ def enumerate_defect_candidates(
+                 if 0.2 < dist <= float(max_dist_A) + 1.0e-4:
+                     u1_id = origin_map[idx1][0]
+                     u2_id = origin_map[int(s2.index)][0]
+-                    same_el_pair = el1_c.lower() == s2.element.lower()
++                    # Swapping the ends is a symmetry only if both carry the same defect: N on h with a vacancy on k
++                    # differs from N on k with a vacancy on h
++                    same_el_pair = identical_ends and el1_c.lower() == s2.element.lower()
+                     # Check exact space-group orbit equivalence against already accepted bonds!
+                     is_equiv = False
+                     for prev_u1, prev_u2, prev_dr in seen_bond_orbits:
+@@ -641,7 +668,7 @@ def enumerate_defect_candidates(
+         def2 = str(pc.get("defect_2", "vacancy")).strip()
+         max_d = float(pc.get("max_distance_A", 2.6))
+ 
+-        pairs = _supercell_neighbor_pairs(el1, el2, max_d)
++        pairs = _supercell_neighbor_pairs(el1, el2, max_d, identical_ends=def1.lower() == def2.lower())
+         for p_ord, (idx1, idx2, dist, dr, _) in enumerate(pairs):
+             is_v1 = def1.lower() in ("v", "vac", "vacancy")
+             is_v2 = def2.lower() in ("v", "vac", "vacancy")
+@@ -664,6 +691,7 @@ def enumerate_defect_candidates(
+             orient_cls, pg_cand, ax_t = _infer_pair_orientation_and_point_group(
+                 h_label, dr, same_species_endpoints=same_end
+             )
++            pg_cand = _pair_point_group(idx1, idx2, dr, same_end)
+             mod_sc, rem_log, add_log = _apply_supercell_modifications(
+                 pristine_sc, remove_indices=rem_list, substitutions=sub_dict
+             )
+@@ -934,6 +962,9 @@ def export_doped_defect_spec(
+ # ============================================================================
+ 
+ 
++_ZFS_UNIT_MHZ: Dict[str, float] = {"mhz": 1.0, "ghz": 1.0e3, "cm^-1": 29979.2458, "cm-1": 29979.2458}
++
++
+ def parse_pyzfs_output(
+     text_or_data: str | Path | Mapping[str, Any],
+     *,
+@@ -963,9 +994,11 @@ def parse_pyzfs_output(
+             )
+         if "D" in text_or_data or "D_MHz" in text_or_data or "D_GHz" in text_or_data:
+             if "D_GHz" in text_or_data:
+-                d_val, e_val, u_use = float(text_or_data["D_GHz"]), float(text_or_data.get("E_GHz", 0.0)), "GHz"
++                e_ghz = text_or_data.get("E_GHz", 1.0e-3 * float(text_or_data.get("E_MHz", 0.0)))
++                d_val, e_val, u_use = float(text_or_data["D_GHz"]), float(e_ghz), "GHz"
+             elif "D_MHz" in text_or_data:
+-                d_val, e_val, u_use = float(text_or_data["D_MHz"]), float(text_or_data.get("E_MHz", 0.0)), "MHz"
++                e_mhz = text_or_data.get("E_MHz", 1.0e3 * float(text_or_data.get("E_GHz", 0.0)))
++                d_val, e_val, u_use = float(text_or_data["D_MHz"]), float(e_mhz), "MHz"
+             else:
+                 d_val, e_val, u_use = float(text_or_data["D"]), float(text_or_data.get("E", 0.0)), unit
+             return ZeroFieldSplittingData.from_D_E(
+@@ -1026,6 +1059,8 @@ def parse_pyzfs_output(
+             flags=re.IGNORECASE,
+         )
+         e_v = float(m_e.group(1).replace("D", "e").replace("d", "e")) if m_e else 0.0
++        if m_e and m_e.group(2):
++            e_v *= _ZFS_UNIT_MHZ[m_e.group(2).lower()] / _ZFS_UNIT_MHZ[u_d.lower()]
+         return ZeroFieldSplittingData.from_D_E(
+             d_v, e_v, unit=u_d, spin=spin, source=source, reference=reference
+         )
+@@ -1431,9 +1466,18 @@ def ingest_defect_dft_results(
+         wfc_d = parse_qe_wfc_dat(
+             qe_wfc_ground,
+             band_indices=unpaired_band_indices,
+-            lattice_vectors_angstrom=candidate.defect_supercell.lattice_vectors_angstrom,
+         )
++        cell_file = np.asarray(wfc_d["lattice_vectors_angstrom"], dtype=np.float64)
++        cell_cand = np.asarray(candidate.defect_supercell.lattice_vectors_angstrom, dtype=np.float64)
++        g_f, g_c = cell_file @ cell_file.T, cell_cand @ cell_cand.T
++        if float(np.max(np.abs(g_f - g_c))) > 0.05 * float(np.max(np.abs(g_c))):
++            raise ValueError("qe_wfc_ground was computed in another cell than the supercell of this candidate.")
+         orbs_up = [wfc_d["orbitals_by_band"][k] for k in sorted(wfc_d["orbitals_by_band"].keys())]
++        if len(orbs_up) != int(round(2.0 * float(ground_spin))):
++            raise ValueError(
++                f"qe_wfc_ground gives {len(orbs_up)} bands, but spin S = {ground_spin} has {int(round(2.0 * float(ground_spin)))} "
++                "unpaired electrons: pass their bands as unpaired_band_indices."
++            )
+         g_zfs = compute_spin_dipolar_zfs_from_orbitals(
+             wfc_d["lattice_vectors_angstrom"],
+             orbs_up,
+@@ -1773,9 +1817,12 @@ def parse_qe_wfc_dat(
+ 
+ def _inscribed_sphere_radius_A(lattice_vectors_angstrom: np.ndarray) -> float:
+     """Radius `R_c` of the largest Wigner-Seitz sphere inscribed inside the periodic supercell."""
+-    inv_lat = np.linalg.inv(np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3))
+-    perp_heights = 1.0 / np.linalg.norm(inv_lat, axis=0)
+-    return 0.5 * float(np.min(perp_heights))
++    lat = np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
++    # half the shortest lattice vector; |m_i| <= |R| / d_i with d_i the plane spacing bounds the search
++    reach = np.ceil(np.min(np.linalg.norm(lat, axis=1)) * np.linalg.norm(np.linalg.inv(lat), axis=0) + 1.0e-9).astype(int)
++    m = np.stack(np.meshgrid(*(np.arange(-n, n + 1) for n in reach), indexing="ij"), axis=-1).reshape(-1, 3)
++    length = np.linalg.norm(m[np.any(m != 0, axis=1)] @ lat, axis=1)
++    return 0.5 * float(np.min(length))
+ 
+ 
+ def compute_spin_dipolar_zfs_from_orbitals(
+@@ -1891,6 +1938,11 @@ def compute_spin_dipolar_zfs_from_orbitals(
+                     c_ij = dv_A3 * np.fft.fftn(rho_ij)
+                     w_eff -= 2.0 * (np.abs(c_ij) ** 2)
+ 
++        # chi_ij (J_ij - K_ij) with chi = -1 for opposite spins: closed shells cancel only with their up-down exchange
++        for psi_u in up_n:
++            for psi_d in dw_n:
++                w_eff += 2.0 * np.abs(dv_A3 * np.fft.fftn(np.conj(psi_u) * psi_d)) ** 2
++
+     weight_g = 4.0 * math.pi * trunc_factor * w_eff
+     pref_mhz = (
+         _DIPOLAR_PREFACTOR_MHZ_A3_PER_G2
+@@ -1994,6 +2046,31 @@ def _anisotropic_inverse_dielectric_spherical_average(eps_tensor: np.ndarray) ->
+     return float(np.sum(w_th[:, None] * w_phi * integrand)) / (4.0 * math.pi)
+ 
+ 
++def _point_charge_madelung_eV(lat: np.ndarray, eps: np.ndarray, q: int) -> float:
++    """
++    `E_iso - E_per` of a point charge `q` in a homogeneous anisotropic dielectric: Ewald sum with the splitting charge
++    `exp(-G.eps.G / 4 eta^2)`, whose `G -> 0` limit does not depend on the direction (an isotropic Gaussian does not have
++    this property, which left a dependence on its width).
++    """
++    vol, det = abs(float(np.linalg.det(lat))), float(np.linalg.det(eps))
++    rec, inv_e = 2.0 * math.pi * np.linalg.inv(lat).T, np.linalg.inv(eps)
++
++    def _vectors(cell: np.ndarray, metric: np.ndarray, r_max: float) -> np.ndarray:
++        """Lengths `sqrt(v.metric.v) <= r_max` of all non-zero vectors of the lattice `cell`."""
++        dual = np.linalg.inv(cell @ metric @ cell.T)
++        reach = [int(math.ceil(r_max * math.sqrt(float(dual[i, i])))) for i in range(3)]
++        m = np.stack(np.meshgrid(*[np.arange(-k, k + 1) for k in reach], indexing="ij"), axis=-1).reshape(-1, 3) @ cell
++        d2 = np.einsum("ni,ij,nj->n", m, metric, m)
++        return np.sqrt(d2[(d2 > 1.0e-18) & (d2 <= r_max * r_max)])
++
++    eta = math.sqrt(math.pi) * (vol / math.sqrt(det)) ** (-1.0 / 3.0)
++    x, k = _vectors(lat, inv_e, 6.0 / eta), _vectors(rec, eps, 12.0 * eta)
++    v = sum(math.erfc(eta * float(d)) / float(d) for d in x) / math.sqrt(det)
++    v += 4.0 * math.pi / vol * float(np.sum(np.exp(-k * k / (4.0 * eta * eta)) / (k * k)))
++    v -= 2.0 * eta / math.sqrt(math.pi * det) + math.pi / (vol * eta * eta)
++    return -0.5 * _E2_OVER_4PI_EPS0_EV_A * float(q * q) * v
++
++
+ def compute_fnv_charge_correction(
+     lattice_vectors_angstrom: np.ndarray,
+     charge_state: int | float,
+@@ -2011,7 +2088,7 @@ def compute_fnv_charge_correction(
+     r"""
+     Computes the anisotropic Freysoldt-Neugebauer-Van de Walle (`FNV`, PRL 102, 016402 (2009)) /
+     Kumagai-Oba (`eFNV`, PRB 89, 195205 (2014)) finite-size electrostatic supercell correction
+-    `E_corr = E_lat + q * Delta_V` [in `eV`] for a charged point defect `X^q` in pure NumPy:
++    `E_corr = E_lat - q * Delta_V` [in `eV`] for a charged point defect `X^q` in pure NumPy:
+ 
+     1. **Anisotropic Lattice Image-Charge Energy (`E_lat`)**:
+        - Evaluates `E_iso^model - E_per^model` for a localized Gaussian charge
+@@ -2022,7 +2099,7 @@ def compute_fnv_charge_correction(
+          zero-average Gaussian baseline `-2\pi q^2 \sigma_G^2 / (\bar{\varepsilon} \Omega)` so
+          `E_lat` equals the exact point-charge anisotropic Madelung energy `\alpha q^2 / (2 \varepsilon L)`
+          independently of `\sigma_G`!
+-    2. **Electrostatic Potential Alignment (`q * Delta_V`)**:
++    2. **Electrostatic Potential Alignment (`-q * Delta_V`: a rigid shift `+C` of the potential raises `E_tot[q]` by `q C`)**:
+        - Supports both Kumagai-Oba atomic-site potentials (`sample_positions_cart_A` shape `(N_atoms, 3)`)
+          and 3D volumetric `.cube` grids (from Quantum ESPRESSO `pp.x` `plot_num = 11`).
+        - Explicitly handles QE's electron-energy sign convention:
+@@ -2145,13 +2222,13 @@ def compute_fnv_charge_correction(
+         diff_far = dv_far - v_model_far
+         delta_v_align = float(np.mean(diff_far))
+         align_std_v = float(np.std(diff_far))
+-        # Note: in full FNV (E_iso - E_per) + q * Delta_V, the +-g0_gauss_shift_eV cancels identically!
++        # Note: in full FNV (E_iso - E_per) - q * Delta_V, the +-g0_gauss_shift_eV cancels identically!
+         e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
+-        e_align_report = q * delta_v_align - g0_gauss_shift_eV
+-        e_tot_corr = (e_iso_eV - e_per_eV) + q * delta_v_align
++        e_align_report = -q * delta_v_align - g0_gauss_shift_eV
++        e_tot_corr = (e_iso_eV - e_per_eV) - q * delta_v_align
+     else:
+         # Pure point-charge Madelung lattice correction: E_lat,PC = (E_iso - E_per) + 2*pi*q^2*sigma^2 / (eps * Omega)
+-        e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
++        e_lat_report = _point_charge_madelung_eV(lat, eps_mat, q)
+         e_align_report = 0.0
+         e_tot_corr = e_lat_report
+ 
+@@ -2168,7 +2245,7 @@ def compute_fnv_charge_correction(
+             source="equipoise_native_efnv",
+             convention=(
+                 "Anisotropic Kumagai-Oba / FNV electrostatic supercell correction "
+-                "E_corr = (E_iso - E_per) + q * Delta_V [eV]"
++                "E_corr = (E_iso - E_per) - q * Delta_V [eV]"
+             ),
+             reference="Freysoldt et al., PRL 102, 016402 (2009); Kumagai & Oba, PRB 89, 195205 (2014)",
+             unit="eV",
+diff --git a/src/equipoise/defect_screening.py b/src/equipoise/defect_screening.py
+index 4845480..7963c0b 100644
+--- a/src/equipoise/defect_screening.py
++++ b/src/equipoise/defect_screening.py
+@@ -35,7 +35,7 @@ spin representations) and `equipoise.symmetry` (`SO(3) \to SU(2)` spin-space lif
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ import math
+ import re
+ from typing import Any, Dict, List, Mapping, Sequence, Tuple
+@@ -549,6 +549,13 @@ def screen_defect_symmetry(
+         ground_states = [parsed_states[0]]
+     gnd = ground_states[0]
+ 
++    if not any(isinstance(m, (Mapping, DefectManifoldSpec)) for m in manifolds):
++        # Terms given by symbol only: the excited state of the optical cycle is the first one with the spin of the ground state
++        first = next((s for s in parsed_states if s is not gnd and abs(s.spin - gnd.spin) < 1.0e-9), None)
++        if first is not None:
++            parsed_states = [
++                s if s is gnd else replace(s, role="excited" if s is first else "intermediate") for s in parsed_states
++            ]
+     vib_keys = [_match_irrep_key(pg, vir) for vir in vibronic_irreps]
+     n_g = float(len(pg.elements_o3))
+ 
+@@ -712,7 +719,9 @@ def screen_defect_symmetry(
+                 for cr in channel_rows:
+                     hl = cr["from_sublevel"] if high_is_i else cr["to_sublevel"]
+                     mult_sig[hl] = mult_sig.get(hl, ()) + (int(cr["soc_coupling_multiplicity"]),)
+-                sublevel_split_and_distinct = len(set(mult_sig.values())) >= 2
++                # Equal multiplicities do not make two rates equal: sublevels that zero-field splitting separates are not
++                # related by symmetry, so an open channel is enough for them to differ (e.g. S = 3/2 in C2v, Cs, Ci)
++                sublevel_split_and_distinct = len(mult_sig) >= 2
+ 
+             is_spin_selective = bool(electronic_selective or sublevel_split_and_distinct)
+             if is_spin_selective:
+diff --git a/src/equipoise/disorder.py b/src/equipoise/disorder.py
+index 13237e3..bddb72d 100644
+--- a/src/equipoise/disorder.py
++++ b/src/equipoise/disorder.py
+@@ -691,6 +691,16 @@ def _get_u1_sector_tables(n_active: int) -> _U1SectorTables:
+ 
+ 
+ def _build_disorder_reference_lattice(
++    lattice: str, *, n_sites: int | None = None, **kwargs: Any
++) -> Tuple[int, List[Tuple[int, int]], str]:
++    """Reference lattice; refuses an `n_sites` that the 2D cluster (`l1`, `l2`, `cluster_preset`) does not have."""
++    p_tot, edges, label = _build_disorder_reference_cluster(lattice, n_sites=n_sites, **kwargs)
++    if n_sites is not None and int(n_sites) != p_tot:
++        raise ValueError(f"n_sites = {n_sites} does not match the {label} cluster of {p_tot} sites; set l1, l2 instead.")
++    return p_tot, edges, label
++
++
++def _build_disorder_reference_cluster(
+     lattice: str,
+     *,
+     n_sites: int | None = None,
+@@ -1057,9 +1067,10 @@ def run_disordered_spin_ensemble(
+         # Lowest magnetic excitation gap between ground sector and Delta |Sz| = 1 neighbor sector
+         q_mid = p_act // 2
+         e_mid = float(evals_q[q_mid][0])
++        # Odd number of spins: q_mid is Sz = -1/2 and q_mid + 1 its Kramers partner Sz = +1/2; the next multiplet has |Sz| = 3/2
+         e_adj = min(
+-            float(evals_q[max(0, q_mid - 1)][0]) if q_mid - 1 >= 0 else math.inf,
+-            float(evals_q[min(p_act, q_mid + 1)][0]) if q_mid + 1 <= p_act else math.inf,
++            float(evals_q[q_mid - 1][0]) if q_mid - 1 >= 0 else math.inf,
++            float(evals_q[q_mid + 1][0]) if p_act % 2 == 0 and q_mid + 1 <= p_act else math.inf,
+         )
+         st_gaps_s[s_idx] = abs(e_adj - e_mid)
+ 
+@@ -1674,10 +1685,9 @@ def simulate_disordered_nmr_and_stretched_t1(
+ 
+     if geom == "onsite" and probe_couplings is None:
+         m1_vs_bulk_res = float(np.max(np.abs(exact_m1_k - bulk_pred_k)))
+-    elif geom == "bond_midpoint" and probe_couplings is None and ensemble.vacancy_count == 0:
+-        # On any regular-coordination undiluted lattice (1D ring, Kagome, Triangular, Honeycomb), bond-midpoint
+-        # average ALSO equals bulk_pred_k to machine precision; check grid quadrature residual too!
+-        m1_vs_bulk_res = float(np.max(np.abs(grid_m1_k - exact_m1_k)))
++    elif geom == "bond_midpoint" and probe_couplings is None:
++        # Equal to the bulk only where every site has the same number of bonds (not on open or diluted clusters)
++        m1_vs_bulk_res = float(np.max(np.abs(exact_m1_k - bulk_pred_k)))
+     else:
+         m1_vs_bulk_res = float(np.max(np.abs(grid_m1_k - exact_m1_k)))
+ 
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+index 9107f5c..dc76ef8 100644
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -5886,7 +5886,10 @@ def _run_experiment_impl(
+                 cross_checks["luttinger_K_analytic"] = obs["luttinger_K_analytic"]
+                 cross_checks["luttinger_K_abs_error"] = obs["luttinger_K_abs_error"]
+             if abs(native.U) < 1e-12 and abs(native.V) < 1e-12 and native.n_max >= max(1, native.n_bosons):
+-                eps0 = (-2.0 * abs(native.t) - native.mu) if native.periodic else (-2.0 * abs(native.t) * math.cos(math.pi / (native.n_sites + 1.0)) - native.mu)
++                if native.periodic:  # lowest of the allowed momenta; for t < 0 on an odd ring this is not k = pi
++                    eps0 = min(-2.0 * native.t * math.cos(2.0 * math.pi * k / native.n_sites) for k in range(native.n_sites)) - native.mu
++                else:
++                    eps0 = -2.0 * abs(native.t) * math.cos(math.pi / (native.n_sites + 1.0)) - native.mu
+                 e_bec_ps = (native.n_bosons * eps0) / float(p)
+                 cross_checks["ideal_bec_exact_energy_per_site"] = round(e_bec_ps, 12)
+                 cross_checks["abs_diff_vs_ideal_bec_per_site"] = abs(float(obs["energy_per_spin"]) - e_bec_ps)
+diff --git a/src/equipoise/lswt.py b/src/equipoise/lswt.py
+index 35fb7c7..ea559a7 100644
+--- a/src/equipoise/lswt.py
++++ b/src/equipoise/lswt.py
+@@ -200,6 +200,7 @@ class LinearSpinWaveModel:
+         single_ion_renormalization: SingleIonRenormMode = "coherent_state",
+         label: str = "custom_lswt",
+         energy_scale_meV: float = 1.0,
++        lattice_to_spin_rotation: np.ndarray | None = None,
+     ) -> None:
+         m_sub = int(num_sublattices)
+         if m_sub < 1:
+@@ -292,6 +293,13 @@ class LinearSpinWaveModel:
+             else:
+                 self.g_tensors = gt.reshape(m_sub, 3, 3).copy()
+         self._periodic_vectors_unknown: bool = False
++        self._odd_exchange_on_tied_images: bool = False
++        # Rotation from the axes of positions / q to the axes of the spins (the INS dipole projector needs both)
++        self.lattice_to_spin_rotation = (
++            np.eye(3, dtype=np.float64)
++            if lattice_to_spin_rotation is None
++            else np.asarray(lattice_to_spin_rotation, dtype=np.float64).reshape(3, 3).copy()
++        )
+ 
+     @classmethod
+     def from_classical_lattice(
+@@ -332,10 +340,13 @@ class LinearSpinWaveModel:
+                     pvecs_3d.append(v3)
+ 
+         c_bonds: List[CrystalBond] = []
++        odd_tied = False  # a Dzyaloshinskii-Moriya bond split over two equally near images loses its sign off the cluster mesh
+         for u, v, j_mat in lattice.bonds:
+             dp = pos[v] - pos[u]
+             if pvecs_3d:
+                 imgs = _minimum_image_displacements(dp, pvecs_3d)
++                if len(imgs) > 1 and float(np.max(np.abs(j_mat - np.asarray(j_mat).T))) > 1.0e-12:
++                    odd_tied = True
+                 scale_img = 1.0 / float(len(imgs))
+                 for dp_img in imgs:
+                     c_bonds.append(CrystalBond(u=u, v=v, delta_pos=dp_img, j_meV=j_mat * scale_img))
+@@ -356,6 +367,7 @@ class LinearSpinWaveModel:
+             energy_scale_meV=lattice.energy_scale_meV,
+         )
+         inst._periodic_vectors_unknown = bool(periodic_vectors_unknown)
++        inst._odd_exchange_on_tied_images = odd_tied
+         return inst
+ 
+     @classmethod
+@@ -488,12 +500,22 @@ class LinearSpinWaveModel:
+                                     pvecs_unknown = True
+                                     break
+ 
+-        return cls.from_classical_lattice(
++        inst = cls.from_classical_lattice(
+             cl,
+             single_ion_renormalization=single_ion_renormalization,
+             periodic_vectors=(pvecs if pvecs else None),
+             periodic_vectors_unknown=pvecs_unknown,
+         )
++        if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
++            from .jkgamma import CRYST_TO_CUBIC_MATRIX
++
++            inst.lattice_to_spin_rotation = CRYST_TO_CUBIC_MATRIX.copy()
++        if any(abs(float(d)) > 1.0e-15 for d in sp.Dm) and any(
++            int(n) == 2 and str(b).strip().lower() == "periodic" for n, b in ((sp.l1, sp.bc_x), (sp.l2, sp.bc_y))
++        ) and sp.is_frustrated_2d_spin and sp.family == "triangular_2d":
++            # The two bonds between a pair of sites (+a and -a) are merged and their Dzyaloshinskii-Moriya parts cancel
++            inst._odd_exchange_on_tied_images = True
++        return inst
+ 
+     # ------------------------------------------------------------------
+     # Coherent-State Reference Energy, Molecular Field & Ground-State Relaxation
+@@ -1083,6 +1105,7 @@ class LinearSpinWaveModel:
+         moment_weights_plus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
+         moment_weights_minus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
+         ins_mode_weights = np.zeros((n_q, m_sub), dtype=np.float64)
++        ins_mode_weights_minus = np.zeros((n_q, m_sub), dtype=np.float64)
+ 
+         delta_s_t0 = np.zeros(m_sub, dtype=np.float64)
+         delta_s_thermal = np.zeros(m_sub, dtype=np.float64)
+@@ -1144,7 +1167,7 @@ class LinearSpinWaveModel:
+             # Transverse dipole projector P_perp(q) = I - q_hat q_hat^T
+             qn = float(np.linalg.norm(qv))
+             if qn > 1.0e-12:
+-                qh = qv / qn
++                qh = self.lattice_to_spin_rotation @ (qv / qn)
+                 p_perp = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
+             else:
+                 p_perp = np.eye(3, dtype=np.float64)
+@@ -1178,6 +1201,7 @@ class LinearSpinWaveModel:
+                 moment_weights_plus[iq, nu] = bose_create * w_mm_p
+                 moment_weights_minus[iq, nu] = nb_minus[nu] * w_mm_m
+                 ins_mode_weights[iq, nu] = float(np.real(np.sum(p_perp * (bose_create * w_mm_p))))
++                ins_mode_weights_minus[iq, nu] = float(np.real(np.sum(p_perp * (nb_minus[nu] * w_mm_m))))
+ 
+         delta_s_t0 /= float(n_q)
+         delta_s_thermal /= float(n_q)
+@@ -1186,6 +1210,12 @@ class LinearSpinWaveModel:
+         e_coh_cell = float(stat["coherent_energy_per_cell_meV"])
+         if len(unstable_q_indices) == 0:
+             zpe_cell = 0.5 * float(np.mean(np.sum(omegas, axis=1) - trace_a_arr))
++            if self.single_ion_renormalization == "classical_large_s":
++                # (S / 2) (Tr K - n.K.n): same order in 1/S as the magnon zero-point energy. In coherent_state mode the
++                # reference energy already contains it.
++                for u in range(m_sub):
++                    k_u = self.onsite_K_meV[u]
++                    zpe_cell += 0.5 * float(self.spin_lengths[u]) * float(np.trace(k_u) - n_dirs[u] @ k_u @ n_dirs[u])
+         else:
+             zpe_cell = float("nan")
+         e_lswt_cell = e_coh_cell + zpe_cell
+@@ -1203,6 +1233,11 @@ class LinearSpinWaveModel:
+                     "off-mesh momenta may suffer from periodic-wrap bond displacement aliasing. "
+                     "Construct via CrystalSpinGraph.from_unit_cell or supply metadata['periodic_vectors']."
+                 )
++        if self._odd_exchange_on_tied_images and float(np.max(np.abs(q3_arr))) > 1.0e-12:
++            warnings.append(
++                "This torus is so small (L = 2) that a bond and its periodic image have the same length: the "
++                "Dzyaloshinskii-Moriya part of the exchange cancels at momenta off the cluster mesh. Use L >= 3."
++            )
+         if len(unstable_q_indices) > 0:
+             warnings.append(
+                 f"Dynamical magnon instability detected at {len(unstable_q_indices)}/{n_q} q-points "
+@@ -1247,6 +1282,7 @@ class LinearSpinWaveModel:
+                     diff_m = w_grid[None, :] + omegas_minus[:, nu : nu + 1]
+                     gauss_m = norm_g * np.exp(-0.5 * (diff_m / sigma_g) ** 2)
+                     sqw_trace_map += tr_minus[:, nu : nu + 1] * gauss_m
++                    ins_map += ins_mode_weights_minus[:, nu : nu + 1] * gauss_m
+ 
+         return {
+             "label": self.label,
+@@ -1533,6 +1569,8 @@ def build_triangular_3sublattice_crystal_lswt(
+             st = "polarized"
+         elif abs(h_val) <= 1.0e-12 and j_z <= j_xy + 1.0e-12:
+             st = "120"
++        elif j_z < j_xy - 1.0e-12:
++            st = "umbrella"  # easy plane: lower than Y and V in any field
+         elif h_val < h_uud_center:
+             st = "Y"
+         elif abs(h_val - h_uud_center) <= 1.0e-12 or j_z > j_xy:
+@@ -1545,6 +1583,13 @@ def build_triangular_3sublattice_crystal_lswt(
+         n_dirs = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+     elif st == "uud":
+         n_dirs = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
++    elif st == "umbrella":
++        # E / (3 S^2) = -(3/2) J sin^2 t + 3 J_z cos^2 t - h cos t / S
++        cos_u = min(1.0, h_val / (3.0 * s_val * (j_xy + 2.0 * j_z)))
++        sin_u = math.sqrt(max(0.0, 1.0 - cos_u * cos_u))
++        n_dirs = np.array(
++            [[sin_u * math.cos(x), sin_u * math.sin(x), cos_u] for x in (0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0)]
++        )
+     elif st == "120":
+         n_dirs = np.array(
+             [
+@@ -1571,10 +1616,52 @@ def build_triangular_3sublattice_crystal_lswt(
+             dtype=np.float64,
+         )
+     elif st == "V":
+-        # Coplanar V state: A = B = (sin a, 0, cos a), C = (-sin b, 0, cos b); relax deterministically from V seed!
+-        v_seed = np.array([[0.5, 0.0, 0.8660254], [0.5, 0.0, 0.8660254], [-0.8660254, 0.0, 0.5]], dtype=np.float64)
+-        res_v = mod.find_classical_ground_state(initial_guesses=[v_seed], n_restarts=4, seed=17)
+-        n_dirs = res_v["spin_dirs"]
++        # Coplanar V state: A = B = (sin a, 0, cos a), C = (-sin b, 0, cos b). It belongs to a continuous family of
++        # classically degenerate states when J_z = J, so it is solved within the V family (two angles), not searched.
++        def _v_dirs(a: float, b: float) -> np.ndarray:
++            return np.array(
++                [[math.sin(a), 0.0, math.cos(a)], [math.sin(a), 0.0, math.cos(a)], [-math.sin(b), 0.0, math.cos(b)]]
++            )
++
++        h_red = h_val / (3.0 * s_val)
++
++        def _v_grad_hess(a: float, b: float) -> Tuple[np.ndarray, np.ndarray]:
++            # E / (3 S^2) = cos^2 a + 2 cos a cos b (times J_z) + sin^2 a - 2 sin a sin b (times J) - h_red (2 cos a + cos b)
++            sa, ca, sb, cb = math.sin(a), math.cos(a), math.sin(b), math.cos(b)
++            grad = np.array(
++                [
++                    2.0 * (j_xy - j_z) * sa * ca - 2.0 * j_z * sa * cb - 2.0 * j_xy * ca * sb + 2.0 * h_red * sa,
++                    -2.0 * j_z * ca * sb - 2.0 * j_xy * sa * cb + h_red * sb,
++                ]
++            )
++            off = 2.0 * j_z * sa * sb - 2.0 * j_xy * ca * cb
++            hess = np.array(
++                [
++                    [
++                        2.0 * (j_xy - j_z) * (ca * ca - sa * sa) - 2.0 * j_z * ca * cb + 2.0 * j_xy * sa * sb + 2.0 * h_red * ca,
++                        off,
++                    ],
++                    [off, -2.0 * j_z * ca * cb + 2.0 * j_xy * sa * sb + h_red * cb],
++                ]
++            )
++            return grad, hess
++
++        def _v_energy(a: float, b: float) -> float:
++            return (
++                j_z * (math.cos(a) ** 2 + 2.0 * math.cos(a) * math.cos(b))
++                + j_xy * (math.sin(a) ** 2 - 2.0 * math.sin(a) * math.sin(b))
++                - h_red * (2.0 * math.cos(a) + math.cos(b))
++            )
++
++        grid = np.linspace(0.0, math.pi, 61)
++        _, a_v, b_v = min((_v_energy(a, b), a, b) for a in grid[:31] for b in grid)
++        for _ in range(60):
++            grad_v, hess_v = _v_grad_hess(a_v, b_v)
++            step_v = np.linalg.lstsq(hess_v, grad_v, rcond=1.0e-12)[0]
++            a_v, b_v = a_v - float(step_v[0]), b_v - float(step_v[1])
++            if float(np.max(np.abs(step_v))) < 1.0e-15:
++                break
++        n_dirs = _v_dirs(a_v, b_v)
+     else:
+         raise ValueError(f"Unknown triangular state={state!r}")
+     return mod, n_dirs
+@@ -1722,7 +1809,7 @@ def build_kagome_3sublattice_crystal_lswt(
+         label="kagome_3sublattice_crystal",
+     )
+ 
+-    h_sat = max(0.0, (2.0 * j_xy + 4.0 * j_z) * s_val)
++    h_sat = max(0.0, (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * abs(dz)) * s_val)
+     st = state
+     if st == "auto":
+         if j_xy < 0.0 and j_z < 0.0 and h_val >= 0.0:
+@@ -1735,7 +1822,7 @@ def build_kagome_3sublattice_crystal_lswt(
+     elif st == "q0_120":
+         # Choose positive-chirality 120-deg coplanar order in xy-plane stabilized by D_z >= 0,
+         # canting out of plane under axial field h_z: cos(theta) = h_z / [(2 J_xy + 4 J_z + 2 sqrt(3) D_z) S]
+-        denom = (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * max(0.0, dz)) * s_val
++        denom = (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * abs(dz)) * s_val
+         cos_t = float(np.clip(h_val / max(1.0e-15, denom), -1.0, 1.0)) if abs(h_val) > 0.0 else 0.0
+         sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
+         # Check chirality of D_z (S_0 x S_1)_z < 0 when dz > 0:
+@@ -1803,7 +1890,7 @@ def build_honeycomb_jkgamma_crystal_lswt(
+       - `theta_deg = 90, phi_deg = 0`: in-plane field along `a || [11-2]` (planar thermal Hall active),
+       - `theta_deg = 90, phi_deg = 90`: in-plane field along `b || [-110]` (`C_{2b}` Dirac transition line).
+     """
+-    from .jkgamma import field_cryst_to_cubic, uniaxial_g_tensor_cubic
++    from .jkgamma import CRYST_TO_CUBIC_MATRIX, field_cryst_to_cubic, uniaxial_g_tensor_cubic
+ 
+     a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+     a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
+@@ -1854,6 +1941,7 @@ def build_honeycomb_jkgamma_crystal_lswt(
+         eff_field_meV=h_eff,
+         g_tensors=g_cub,
+         label="honeycomb_jkgamma_crystal",
++        lattice_to_spin_rotation=CRYST_TO_CUBIC_MATRIX,
+     )
+     init_guesses: List[np.ndarray] = []
+     hn = float(np.linalg.norm(h_eff))
+@@ -1925,28 +2013,53 @@ def run_lswt_experiment(
+         temperature_K=temperature_K,
+         broadening_fwhm_meV=broadening_fwhm_meV,
+     )
++    # Energy, ordered moment and 1/S validity are Brillouin-zone averages: the path is for the dispersion only. A finite
++    # supercell without known periods has no Brillouin zone; its own normal modes (q = 0) are then the whole spectrum.
++    warnings = list(spec_res["warnings"])
++    if model.lattice_vectors is not None and model.lattice_vectors.shape[0] > 0:
++        # about 1200 (1D: 400) momenta of the chemical cell, whatever the supercell
++        dim_bz = int(model.lattice_vectors.shape[0])
++        n_mesh = 2 * max(3, math.ceil(0.5 * ((400.0 if dim_bz == 1 else 1200.0) / model.num_sublattices) ** (1.0 / dim_bz)))
++        coarse, avg = (
++            model.compute_brillouin_zone_ground_state(spin_dirs=n_dirs, n_grid=n_g) for n_g in (n_mesh // 2, n_mesh)
++        )
++    else:
++        avg = coarse = model.solve_spectrum(np.zeros((1, 3)), spin_dirs=n_dirs)
++    warnings = [w for w in warnings if not w.startswith("1/S quantum spin contraction")]
++    warnings += [w for w in avg["warnings"] if w not in warnings]
++    delta_s = None if avg["ordered_spin_length_t0"] is None else model.spin_lengths - np.asarray(avg["ordered_spin_length_t0"])
++    delta_c = None if coarse["ordered_spin_length_t0"] is None else model.spin_lengths - np.asarray(coarse["ordered_spin_length_t0"])
++    order_valid = bool(avg["one_over_s_order_valid"])
++    if delta_s is not None and delta_c is not None and avg["dynamically_stable"]:
++        # A contraction that keeps growing with the mesh diverges logarithmically (1D antiferromagnet)
++        growth = float(np.max(np.abs(delta_s - delta_c) / model.spin_lengths))
++        if growth > 0.05:
++            order_valid = False
++            warnings.append(
++                f"The 1/S spin contraction is not converged with the Brillouin-zone mesh (change {growth:.3f} S from "
++                f"{n_mesh // 2} to {n_mesh} points per direction): no long-range order in LSWT."
++            )
++    n_sub = float(model.num_sublattices)
+     esr_res = model.solve_esr_afmr_modes(spin_dirs=n_dirs)
+     omegas_arr = np.asarray(spec_res["omegas_meV"], dtype=np.float64)
+     min_gap = float(np.min(omegas_arr)) if omegas_arr.size > 0 else 0.0
+     max_bw = float(np.max(omegas_arr)) if omegas_arr.size > 0 else 0.0
+ 
+     return {
+-        "energy": spec_res["lswt_ground_energy_per_cell_meV"],
+-        "energy_per_spin": spec_res["lswt_ground_energy_per_spin_meV"],
++        "energy": avg["lswt_ground_energy_per_spin_meV"] * n_sub,
++        "energy_per_spin": avg["lswt_ground_energy_per_spin_meV"],
+         "classical_energy_per_spin": spec_res["classical_coherent_energy_per_spin_meV"],
+-        "zero_point_energy_per_spin": spec_res["zero_point_energy_shift_per_spin_meV"],
++        "zero_point_energy_per_spin": avg["zero_point_energy_shift_per_spin_meV"],
+         "gap": min_gap,
+         "magnon_bandwidth_meV": max_bw,
+         "dynamically_stable": spec_res["dynamically_stable"],
+-        "one_over_s_order_valid": spec_res["one_over_s_order_valid"],
+-        "mean_ordered_spin_length_t0": float(np.mean(spec_res["ordered_spin_length_t0"])),
+-        "max_spin_contraction_ratio": float(
+-            np.max(np.asarray(spec_res["spin_contraction_delta_S_t0"]) / model.spin_lengths)
+-        ),
++        "one_over_s_order_valid": order_valid,
++        "mean_ordered_spin_length_t0": None if delta_s is None else float(np.mean(model.spin_lengths - delta_s)),
++        "max_spin_contraction_ratio": None if delta_s is None else float(np.max(delta_s / model.spin_lengths)),
+         "max_torque_norm_meV": spec_res["stationarity_audit"]["max_torque_norm_meV"],
+         "max_paraunitary_residual": spec_res["max_paraunitary_residual"],
+         "esr_active_modes_GHz": [m["frequency_GHz"] for m in esr_res["active_modes"]],
+         "esr_afmr": esr_res,
+         "lswt_spectrum": spec_res,
+-        "warnings": spec_res["warnings"],
++        "warnings": warnings,
+     }
+diff --git a/src/equipoise/metts.py b/src/equipoise/metts.py
+index b6de4b4..54fb0d8 100644
+--- a/src/equipoise/metts.py
++++ b/src/equipoise/metts.py
+@@ -907,10 +907,10 @@ def run_metts_thermodynamics(
+ 
+             for step in range(n_warm + n_samp):
+                 stm_check_stopped()
+-                next_b_idx = [
+-                    (prev_b_idx[s_i] + 1 + int(rng.integers(0, max(1, n_bases - 1)))) % n_bases
+-                    for s_i in range(n_sites)
+-                ]
++                # One common basis for all sites: with independent choices some sites are always measured along the easy
++                # axis and keep the sign of the magnetisation (no ergodicity for easy-axis ferromagnets)
++                b_next = (prev_b_idx[0] + 1 + int(rng.integers(0, max(1, n_bases - 1)))) % n_bases
++                next_b_idx = [b_next] * n_sites
+                 site_b = [bases[b_i] for b_i in next_b_idx]
+                 prev_b_idx = next_b_idx
+                 do_meas = step >= n_warm
+diff --git a/src/equipoise/odmr_uncertainty.py b/src/equipoise/odmr_uncertainty.py
+index 1a1f02c..1058b2c 100644
+--- a/src/equipoise/odmr_uncertainty.py
++++ b/src/equipoise/odmr_uncertainty.py
+@@ -212,7 +212,14 @@ def _evaluate_single_odmr_point(
+     sensitivity_profile: str,
+     cycle_builder: Callable[[Mapping[str, float]], OpticalCycleModel] | None = None,
+ ) -> Dict[str, float | np.ndarray]:
+-    cyc = cycle_builder(params) if cycle_builder is not None else apply_optical_cycle_parameter_overrides(base_cycle, params)
++    if cycle_builder is not None:
++        cyc = cycle_builder(params)
++    else:
++        # Only values that differ from the cycle's own ones are written into it: the flat parameters are averages over
++        # channels and |m_s| and defaults for missing keys, so writing all of them back changes a cycle that is no preset
++        own = extract_nominal_optical_cycle_parameters(base_cycle)
++        changed = {k: v for k, v in params.items() if k not in own or float(v) != own[k]}
++        cyc = apply_optical_cycle_parameter_overrides(base_cycle, changed)
+     probe = ODMRProbe.from_optical_cycle(cyc)
+     las = float(params.get("laser_rate_per_us", 1.5))
+     rabi = float(params.get("mw_rabi_MHz", 2.0))
+@@ -225,7 +232,7 @@ def _evaluate_single_odmr_point(
+     if fwhm is None or not np.isfinite(float(fwhm)) or float(fwhm) <= 0.0:
+         # Fallback Lorentzian linewidth estimate from pure dephasing + power broadening
+         g_phi = float(cyc.relaxation_cfg.get("dephasing_rate_per_us", 1.2))
+-        fwhm_val = max(0.2, g_phi / math.pi + 2.0 * rabi)
++        fwhm_val = max(0.2, g_phi / (2.0 * math.pi) + 2.0 * rabi)
+     else:
+         fwhm_val = float(fwhm)
+ 
+@@ -238,7 +245,10 @@ def _evaluate_single_odmr_point(
+         g_eff=g_iso,
+         profile=sensitivity_profile,
+     )
+-    pol_0 = float(cw.get("steady_state_ms0_population", cw.get("off_resonant_ms0_population", 0.0)))
++    labels = [str(x) for x in cw["ground_ms_labels"]]
++    pops = np.asarray(cw["ground_ms_populations"], dtype=np.float64)
++    is_0 = [abs(float(x.split("=")[-1])) < 1.0e-9 for x in labels]
++    pol_0 = float(pops[is_0][0]) if any(is_0) else float("nan")  # half-integer spin: no m_s = 0
+     return {
+         "peak_contrast": c_peak,
+         "fwhm_MHz": fwhm_val,
+@@ -309,7 +319,13 @@ def evaluate_odmr_parameter_uncertainty(
+     if freqs_MHz is None:
+         d_ghz = float(nom_params.get("zfs_D_GHz", 2.870))
+         c_mhz = abs(d_ghz) * 1.0e3
+-        f_grid = np.linspace(c_mhz - 65.0, c_mhz + 65.0, 81, dtype=np.float64)
++        # the window must hold the lines at b_ext_T, with the same step
++        g_man = base_cycle.ground_manifold
++        e_g = np.linalg.eigvalsh(base_cycle._manifold_spin_nuclear_hamiltonian_MHz(g_man, np.asarray(b_ext_T, dtype=np.float64)))
++        e_0 = np.linalg.eigvalsh(base_cycle._manifold_spin_nuclear_hamiltonian_MHz(g_man, np.zeros(3)))
++        reach = 65.0 + float(np.max(np.abs(e_g - e_0))) + float(np.max(np.abs(e_g[::-1] - e_0[::-1])))
++        n_side = int(math.ceil(reach / 1.625))
++        f_grid = c_mhz + 1.625 * np.arange(-n_side, n_side + 1, dtype=np.float64)
+     else:
+         f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
+ 
+diff --git a/src/equipoise/p1_bath.py b/src/equipoise/p1_bath.py
+index e7d2ef1..531c9bf 100644
+--- a/src/equipoise/p1_bath.py
++++ b/src/equipoise/p1_bath.py
+@@ -705,7 +705,9 @@ def _simulate_monte_carlo(
+         if env is not None:
+             e_perp = np.linalg.norm(e_fields[:, :2], axis=1)
+             pad += 2.0 * float(np.percentile(e_perp, 95.0)) * env.d_perp_Hz_cm_per_V * 1.0e-6
+-        freqs = np.linspace(lo - pad, hi + pad, 4001)
++        w_l = float(intrinsic_fwhm_MHz)
++        near = np.unique(np.round(np.asarray(nv_lines, dtype=np.float64).reshape(-1), 6))[:, None] + np.linspace(-12.0, 12.0, 241) * w_l
++        freqs = np.unique(np.concatenate([np.linspace(lo - pad, hi + pad, 4001), near.reshape(-1)]))
+     else:
+         freqs = np.asarray(freqs_MHz, dtype=np.float64)
+     spectrum = _lorentzian_sum(freqs, all_c, all_w, float(intrinsic_fwhm_MHz))
+@@ -1130,7 +1132,11 @@ def _simulate_enumerate(
+     if freqs_MHz is None:
+         lo = min(g[0][0] for g in class_grids)
+         hi = max(g[0][-1] for g in class_grids)
+-        freqs = np.linspace(lo, hi, 8001)
++        # Uniform grid plus points that resolve every line (its own fine grid within 12 widths of the unshifted line)
++        w_l = float(intrinsic_fwhm_MHz) + 2.0 * float(ka)
++        near = [gx[np.abs(gx - f0) < 12.0 * w_l] for (gx, _), f0 in zip(class_grids, nu_b)]
++        near = [g[:: max(1, int(0.05 * w_l / (g[1] - g[0])))] if g.size > 1 else g for g in near]
++        freqs = np.unique(np.concatenate([np.linspace(lo, hi, 8001), *near]))
+     else:
+         freqs = np.asarray(freqs_MHz, dtype=np.float64)
+     spectrum = np.zeros_like(freqs)
+diff --git a/src/equipoise/pulsed_odmr.py b/src/equipoise/pulsed_odmr.py
+index 2250c58..faa6ea6 100644
+--- a/src/equipoise/pulsed_odmr.py
++++ b/src/equipoise/pulsed_odmr.py
+@@ -72,8 +72,8 @@ _SENSITIVITY_PREFACTORS: Dict[str, Tuple[float, str]] = {
+         "P_F = 4 / (3 sqrt(3)) ~ 0.769800 applied to pi-pulse Fourier-limited pulsed ODMR linewidth",
+     ),
+     "ramsey": (
+-        0.5,
+-        "DC Ramsey fringe maximum-slope prefactor with effective linewidth Delta_nu = 1 / (pi T_2^*)",
++        math.e,
++        "P_F = e: DC Ramsey at tau = T_2^* (fringe decay 1/e), C = peak-to-peak contrast, Delta_nu = 1 / (pi T_2^*)",
+     ),
+     "hahn_ac": (
+         math.pi / 4.0,
+@@ -394,6 +394,9 @@ def run_pulsed_protocol(
+                     cands.append((abs(df - f_abs), a, b, val))
+         if not cands:
+             return 1.0
++        # A forbidden line (nuclear flip, mixed ladder) must not set the pulse length of an allowed one next to it
++        strongest = max(c[3] for c in cands if c[0] <= min(x[0] for x in cands) + max(1.0e-3, 4.0 * abs(float(rabi_mhz))))
++        cands = [c for c in cands if c[3] >= 0.05 * strongest]
+         min_det = min(c[0] for c in cands)
+         tol = max(1.0e-3, 0.25 * abs(float(rabi_mhz)))
+         res = [c for c in cands if c[0] <= min_det + tol]
+@@ -420,7 +423,7 @@ def run_pulsed_protocol(
+             if _rho0_eig_pops is not None:
+                 p_u = float(_rho0_eig_pops[u])
+                 p_nbr = float(np.mean([float(_rho0_eig_pops[b if a == u else a]) for a, b, _ in edges_u]))
+-                score = abs(p_u - p_nbr) + 1.0e-6 * p_u
++                score = (abs(p_u - p_nbr) + 1.0e-6 * p_u) * rss_u * rss_u  # population moved per unit time
+             else:
+                 score = rss_u
+             if score > best_score:
+@@ -441,11 +444,26 @@ def run_pulsed_protocol(
+     }
+     final_rhos: List[np.ndarray] = []
+ 
++    # One pulse length for the whole frequency sweep: that of the strongest line inside the swept window
++    f_ref_sweep: float | None = None
++    if _auto_tf_enabled and sweep_param in ("mw_freq_MHz", "f_mw") and _h_g_evals is not None and _o_eig_abs is not None:
++        f_abs_sw = np.abs(sweep_vals)
++        lines = [
++            (float(_o_eig_abs[a, b]) * math.sqrt(abs(float(_rho0_eig_pops[a] - _rho0_eig_pops[b]))), abs(float(_h_g_evals[b] - _h_g_evals[a])))
++            for a in range(_h_g_evals.size)
++            for b in range(a + 1, _h_g_evals.size)
++        ]
++        inside = [x for x in lines if float(np.min(f_abs_sw)) <= x[1] <= float(np.max(f_abs_sw))]
++        if inside:
++            f_ref_sweep = max(inside)[1]
++        else:
++            f_ref_sweep = min(((abs(x[1] - float(np.mean(f_abs_sw))), x[1]) for x in lines if x[0] > 0.05 * max(lines)[0]))[1]
++
+     for idx_pt, sv in enumerate(sweep_vals):
+         ctx: Dict[str, float] = {k: float(v) for k, v in defaults_raw.items() if isinstance(v, (int, float, np.floating, np.integer))}
+         ctx[sweep_param] = float(sv)
+         if _auto_tf_enabled:
+-            f_cur = float(ctx.get("mw_freq_MHz", ctx.get("f_mw", 0.0)))
++            f_cur = float(ctx.get("mw_freq_MHz", ctx.get("f_mw", 0.0))) if f_ref_sweep is None else f_ref_sweep
+             r_cur = abs(float(ctx.get("mw_rabi_MHz", 0.0)))
+             auto_tf = _transition_rabi_factor_for_freq(f_cur, r_cur)
+             om_eff = r_cur * auto_tf
+diff --git a/src/equipoise/spin_orbit_pairing.py b/src/equipoise/spin_orbit_pairing.py
+index d7d1460..497e3a5 100644
+--- a/src/equipoise/spin_orbit_pairing.py
++++ b/src/equipoise/spin_orbit_pairing.py
+@@ -1072,14 +1072,17 @@ def run_spinful_nambu_bdg(
+         u_a = _finite(pairing_u_attr_meV, "pairing_u_attr_meV")
+         if u_a <= 0.0:
+             raise ValueError("pairing_u_attr_meV must be > 0.")
+-        starts = [np.full(m, 0.1 * u_a, dtype=np.complex128)]
++        # |<c_up c_dn>| <= 1/2 bounds every gap by U / 2. Starting there finds the large-gap state, which a small start
++        # misses wherever the normal state is a local minimum as well (first-order transition in a field)
++        amp = 0.5 * u_a
++        starts = [np.full(m, amp, dtype=np.complex128), np.full(m, 0.2 * amp, dtype=np.complex128)]
+         chi_mat: np.ndarray | None = None
+         if m > 1:
+             chi_mat = _local_singlet_cooper_matrix(stb, (n1, n2), kt, mu)
+             lam, vec = np.linalg.eigh(chi_mat)
+             for lam_i, v_i in zip(lam[::-1], vec.T[::-1]):
+                 if u_a * lam_i > 0.5 and abs(np.sum(v_i)) < (1.0 - 1.0e-4) * math.sqrt(float(m)):
+-                    starts.append(0.1 * u_a * v_i / v_i[int(np.argmax(np.abs(v_i)))])
++                    starts.append(amp * v_i / v_i[int(np.argmax(np.abs(v_i)))])
+         del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
+         self_consistent = True
+     else:
+@@ -1102,7 +1105,7 @@ def run_spinful_nambu_bdg(
+         assert pairing_u_attr_meV is not None
+         u_a = float(pairing_u_attr_meV)
+ 
+-        def _iterate(gap: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
++        def _iterate(gap: np.ndarray, tol_it: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+             """Damped fixed-point iteration from the orbital gaps `gap`: `(gaps, evals, evecs, converged)`."""
+             e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
+             for _ in range(int(max_iter)):
+@@ -1118,7 +1121,7 @@ def run_spinful_nambu_bdg(
+                 diff = float(np.max(np.abs(new - gap)))
+                 gap = 0.5 * gap + 0.5 * new
+                 e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
+-                if diff <= float(tol) * max(1.0, float(np.max(np.abs(gap)))):
++                if diff <= tol_it * max(1.0, float(np.max(np.abs(gap)))):
+                     return gap, e_i, v_i, True
+             return gap, e_i, v_i, False
+ 
+@@ -1130,12 +1133,32 @@ def run_spinful_nambu_bdg(
+         e_normal = _omega(evals, np.zeros(m))
+         e_tol = 1.0e-10 * max(1.0, kt)
+         best: Tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None
++        # The free energy is stationary at a solution: a loose convergence is enough to rank them
++        tol_rank = max(float(tol), 1.0e-4)
+         for start in starts:
+-            sol = _iterate(start)
++            sol = _iterate(start, tol_rank)
+             e_sol = _omega(sol[1], sol[0]) - e_normal
+             if best is None or e_sol < e_cond - e_tol:
+                 best, e_cond = sol, e_sol
+         assert best is not None
++        # Several orbitals: also try to flip the sign of one gap, to remove it, or to open it, until nothing is gained
++        improved = m > 1
++        while improved:
++            improved = False
++            for a in range(m):
++                gap_b = best[0]
++                ref = gap_b[int(np.argmax(np.abs(gap_b)))]
++                phase = ref / abs(ref) if abs(ref) > 0.0 else 1.0
++                small = abs(gap_b[a]) <= 0.05 * abs(ref)
++                for new_a in (amp * phase, -amp * phase) if small else (-gap_b[a], 0.0):
++                    trial = gap_b.copy()
++                    trial[a] = new_a
++                    sol = _iterate(trial, tol_rank)
++                    e_sol = _omega(sol[1], sol[0]) - e_normal
++                    if e_sol < e_cond - max(e_tol, 1.0e-9 * abs(e_cond)):
++                        best, e_cond, improved = sol, e_sol, True
++        best = _iterate(best[0], float(tol))
++        e_cond = _omega(best[1], best[0]) - e_normal
+         if e_cond > e_tol:
+             lam_max = (
+                 float(np.linalg.eigvalsh(chi_mat)[-1])
+diff --git a/src/equipoise/stm.py b/src/equipoise/stm.py
+index c6f5491..e72039d 100644
+--- a/src/equipoise/stm.py
++++ b/src/equipoise/stm.py
+@@ -1313,6 +1313,10 @@ class RunNode(XNodeBase):
+             obs = result.get("observables")
+             if isinstance(obs, Mapping):
+                 updates["final_scalars"] = _extract_scalar_observables(obs)
++                e_final = obs.get("energy_per_spin")
++                if isinstance(e_final, (int, float)) and "best_energy_per_spin" in self._py_payload:
++                    # Sweep energies of unfinished trials can belong to another particle number: keep the returned value
++                    updates["best_energy_per_spin"] = float(e_final)
+             if isinstance(result.get("points"), list) and result["points"]:
+                 pts = result["points"]
+                 pscal: List[Mapping[str, Any]] = []
+diff --git a/src/equipoise/thermal_hall.py b/src/equipoise/thermal_hall.py
+index aacfb7c..1ccd2c1 100644
+--- a/src/equipoise/thermal_hall.py
++++ b/src/equipoise/thermal_hall.py
+@@ -58,7 +58,7 @@ interacting and bosonic thermal Hall regimes in pure Python + NumPy (zero `scipy
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ import math
+ from typing import Any, Dict, List, Mapping, Sequence, Tuple
+ 
+@@ -438,6 +438,64 @@ def compute_magnon_thermal_hall(
+     min_gap_tol_meV: float = 1.0e-4,
+     sticking_gap_tol_meV: float = 1.0e-3,
+     torque_tol_meV: float = 1.0e-7,
++) -> MagnonThermalHallResult:
++    """
++    2D Matsumoto-Murakami-Shindou topological magnon thermal Hall conductance
++    `(kappa_xy^{2D}(T) / T) / (kappa_0 / T)` and integer symplectic Chern numbers of a periodic 2D
++    `LinearSpinWaveModel`.
++
++    The Brillouin-zone sum converges as `1 / nk^2`: the conductance is extrapolated from `nk // 2` and `nk`
++    (`nk >= 16`), with a warning where the extrapolation still changes it by more than 5 %.
++    """
++    kw: Dict[str, Any] = dict(
++        interlayer_spacing_angstrom=interlayer_spacing_angstrom,
++        min_gap_tol_meV=min_gap_tol_meV,
++        sticking_gap_tol_meV=sticking_gap_tol_meV,
++        torque_tol_meV=torque_tol_meV,
++    )
++    if spin_dirs is None:
++        spin_dirs = lswt_model.find_classical_ground_state()["spin_dirs"]
++    fine = _magnon_thermal_hall_on_mesh(lswt_model, temperatures_K, spin_dirs=spin_dirs, nk=nk, **kw)
++    n1, n0 = int(nk), int(nk) // 2
++    if n0 < 8:
++        return fine
++    coarse = _magnon_thermal_hall_on_mesh(lswt_model, temperatures_K, spin_dirs=spin_dirs, nk=n0, **kw)
++    if tuple(fine.band_chern_numbers) != tuple(coarse.band_chern_numbers):
++        return replace(fine, warnings=[*fine.warnings, f"Chern numbers differ between nk = {n0} and {n1}: increase nk."])
++
++    def _extra(name: str) -> Any:
++        a, b = getattr(coarse, name), getattr(fine, name)
++        return None if a is None or b is None else b + (b - a) * (n0 * n0) / float(n1 * n1 - n0 * n0)
++
++    new = {name: _extra(name) for name in _HALL_MESH_FIELDS}
++    k_f, k_x = np.asarray(fine.kappa_xy_over_T_over_kappa0), np.asarray(new["kappa_xy_over_T_over_kappa0"])
++    warnings = list(fine.warnings)
++    if float(np.max(np.abs(k_x - k_f))) > 0.05 * float(np.max(np.abs(k_x))):
++        warnings.append(f"kappa_xy is not converged at nk = {n1}: the extrapolation in 1 / nk^2 changes it by more than 5 %.")
++    return replace(fine, warnings=warnings, **new)
++
++
++_HALL_MESH_FIELDS = (
++    "kappa_xy_over_T_over_kappa0",
++    "kappa_xy_2d_over_T_W_per_K2",
++    "kappa_xy_2d_W_per_K",
++    "kappa_xy_2d_high_T_asymptote_W_per_K",
++    "high_T_T_times_kappa_over_kappa0_K",
++    "kappa_xy_3d_over_T_W_per_K2_m",
++    "kappa_xy_3d_W_per_K_m",
++)
++
++
++def _magnon_thermal_hall_on_mesh(
++    lswt_model: LinearSpinWaveModel,
++    temperatures_K: Sequence[float] | np.ndarray,
++    *,
++    spin_dirs: np.ndarray | None = None,
++    nk: int = 32,
++    interlayer_spacing_angstrom: float | None = None,
++    min_gap_tol_meV: float = 1.0e-4,
++    sticking_gap_tol_meV: float = 1.0e-3,
++    torque_tol_meV: float = 1.0e-7,
+ ) -> MagnonThermalHallResult:
+     """
+     Computes the 2D Matsumoto-Murakami-Shindou topological magnon thermal Hall conductance
+@@ -638,7 +696,7 @@ class ShastrySutherlandTriplonThermalHall:
+       - Interdimer exchange `J' \approx 3.74–3.90 meV` (`J' / J \approx 0.60–0.63 < 0.675`),
+       - Intradimer DM `D_{\mathrm{intra}} \approx 0.18–0.30 meV` (in-plane perpendicular to dimer bond),
+       - Interdimer out-of-plane DM `D_\perp' \approx 0.10–0.21 meV` and buckled in-plane `D_\parallel'`,
+-      - `c`-axis `g_z \approx 2.28`, interlayer `c / 2 \approx 6.56 \text{\AA}` per `CuBO_3` layer.
++      - `c`-axis `g_z \approx 2.28`, interlayer `c / 2 \approx 3.325 \text{\AA}` per `CuBO_3` layer.
+     """
+ 
+     CRITICAL_DIMER_RATIO_J_PRIME_OVER_J: float = 0.675
+@@ -652,7 +710,7 @@ class ShastrySutherlandTriplonThermalHall:
+         D_inter_perp_meV: float = 0.18,
+         D_inter_par_meV: float = 0.12,
+         g_z: float = 2.28,
+-        interlayer_spacing_angstrom: float | None = 6.56,
++        interlayer_spacing_angstrom: float | None = 3.325,
+     ) -> None:
+         j_d = float(J_dimer_meV)
+         j_p = float(J_prime_meV)
+@@ -1021,7 +1079,7 @@ def compute_triplon_thermal_hall(
+     zeeman_z_meV: float | None = None,
+     g_z: float = 2.28,
+     nk: int = 28,
+-    interlayer_spacing_angstrom: float | None = 6.56,
++    interlayer_spacing_angstrom: float | None = 3.325,
+ ) -> TriplonThermalHallResult:
+     """Convenience entry point for `ShastrySutherlandTriplonThermalHall.solve_thermal_hall(...)`."""
+     solver = ShastrySutherlandTriplonThermalHall(
+@@ -1170,9 +1228,19 @@ def compute_open_cluster_kubo_thermal_hall(
+         cov_det = float(np.linalg.det(centered.T @ centered))
+         if cov_det <= 1.0e-16:
+             raise ValueError("2D site_positions are collinear; transverse xy Hall area vanishes.")
+-        span_x = max(0.5, float(np.max(r_xy[:, 0]) - np.min(r_xy[:, 0])))
+-        span_y = max(0.5, float(np.max(r_xy[:, 1]) - np.min(r_xy[:, 1])))
+-        area_2d = max(0.5 * float(p_sites), span_x * span_y)
++        # Area of the convex hull of the sites: kappa_xy must not depend on the unit of length
++        pts = sorted({(float(x), float(y)) for x, y in centered})
++        hull: List[Tuple[float, float]] = []
++        for chain in (pts, pts[::-1]):
++            part: List[Tuple[float, float]] = []
++            for c in chain:
++                while len(part) > 1 and (part[-1][0] - part[-2][0]) * (c[1] - part[-2][1]) <= (part[-1][1] - part[-2][1]) * (
++                    c[0] - part[-2][0]
++                ):
++                    part.pop()
++                part.append(c)
++            hull += part[:-1]
++        area_2d = 0.5 * abs(sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(hull, hull[1:] + hull[:1])))
+     else:
+         area_2d = float(cluster_area)
+         if area_2d <= 0.0:
