@@ -26,7 +26,7 @@
 <circle cx="592.2" cy="680.4" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>dmft → dmft
 [impurity_and_dmft] bethe_dmft_fixed_point_residual: 6.6e-04 / 5.0e-03 — WEAK: reference is self consistency</title></circle>
 <circle cx="650.7" cy="633.9" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>thermal_hall → thermal_hall
-[thermal_hall_and_bec_qcp] random_u1_gauge_invariance: 4.2e-17 / 1.0e-07 — WEAK: reference is self consistency
+[thermal_hall_and_bec_qcp] random_u1_gauge_invariance: 1.8e-16 / 1.0e-07 — WEAK: reference is self consistency
 [thermal_hall_and_bec_qcp] open_cluster_origin_shift_invariance: 1.7e-17 / 1.0e-07 — WEAK: reference is self consistency</title></circle>
 <circle cx="704.3" cy="528.0" r="6.5" class="vm-edge" stroke="#94a3b8" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.5"><title>disorder → disorder
 [disorder_sdrg_stretched_nmr] site_sum_identity_chi: 1.2e-17 / 1.0e-10 — WEAK: reference is self consistency
@@ -50,7 +50,7 @@
 <circle cx="708.9" cy="488.3" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>spin_ice → spin_ice
 [spin_ice_cmc_and_ewald] cmc_chi_iso_vs_exact_partition_function vs exact 2^16-state partition function susceptibility: 1.8 / 5 — WEAK: z tolerance x error bar is 0.1 x the signal</title></circle>
 <path d="M 681.2 612.2 Q 521.9 524.0 602.1 687.5" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.63 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.5 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 521.2 247.2 Q 487.9 422.9 489.9 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
@@ -185,11 +185,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 705.8 401.0 Q 536.4 458.2 693.2 372.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 705.8 401.0 Q 536.8 484.7 696.7 584.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 1.6e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="587.8" cy="682.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -439,7 +439,7 @@
 [vdw_sco_magnetism_and_spin_orbit_pairing] sco_lattice_field_and_exchange_vs_inline_multiplet_sum vs sum over the 6^4 states of four S = 0 / S = 2 ions with elastic coupling, exchange and field: 1.8e-15 / 1.0e-12</title></path>
 <path d="M 708.4 555.5 Q 549.9 490.9 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.8" opacity="0.75"><title>vdw_magnetism → analytic
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_tyablikov_mermin_wagner_and_exact_callen_integral vs 2D Mermin-Wagner T_C = 0 and exact Callen-Watson lattice integral for S=3/2 XXZ FM: 3.1e-13 / 1.1e-04
-[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs exact bilayer spin-flip field J_perp S / (g mu_B): 9.8e-05 / 2.0e-04
+[vdw_sco_magnetism_and_spin_orbit_pairing] vdw_multilayer_lswt_and_bilayer_spin_flip_field vs exact bilayer spin-flip field J_perp S / (g mu_B): 1.5e-06 / 2.0e-04
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_square_fm_magnon_dispersion_with_quantum_anisotropy_gap vs closed-form 2|J|S(2 - cos qx - cos qy) + 2|D|(S - 1/2): 2.6e-17 / 1.0e-10
 [vdw_sco_magnetism_and_spin_orbit_pairing] vdw_four_state_anisotropic_exchange_recovery vs exact recovery of synthetic 3x3 J_{ab} + D_SIA from non-collinear supercell energies: 1.3e-13 / 2.1e-10</title></path>
 <path d="M 419.8 711.7 Q 487.5 537.3 588.3 694.9" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>spin_orbit_pairing → fluctuation_pairing
@@ -584,5 +584,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-103-gb826550 · 2026-12-29T14:51:00Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-106-g603be57 · 2026-12-29T16:05:04Z</text>
 </svg>
