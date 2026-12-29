@@ -478,7 +478,8 @@ def scan_vdw_metamagnetic_field(
     """
     Sweeps external magnetic field along `field_axis` on an `n_layers` vdW slab, finding the
     global coherent-state ground state, magnetization `M(B)`, layer-resolved `<S_l>`, Γ-point
-    magnon gap, and metamagnetic transition fields (spin-flip / spin-flop).
+    magnon gap, and metamagnetic transition fields (spin-flip / spin-flop). `transition_fields_T` lists the
+    first-order transitions, where a spin component along the field jumps by more than 0.02 S.
     """
     b_arr = np.asarray(fields_T, dtype=np.float64).reshape(-1)
     if b_arr.size == 0 or not np.all(np.isfinite(b_arr)):
@@ -550,10 +551,12 @@ def scan_vdw_metamagnetic_field(
         col0 = mod.colpa_diagonalize(d0)
         gap_gamma[ib] = float(np.min(col0["omega_plus_meV"])) if col0["dynamically_stable"] else float("nan")
 
-    # First-order transitions: a jump of M(B) that stays when the field interval is halved repeatedly.
-    # Continuous canting and the kink at saturation shrink with the interval and are excluded.
+    # First-order transitions: a jump of the spin directions that stays when the field interval is halved repeatedly.
+    # Continuous canting, the kink at saturation and the rotation in a tilted field shrink with the interval.
+    # The mean M is not enough: with a weak anisotropy K the spins turn by 90 degrees at a spin-flop, but M jumps only
+    # by sqrt(K / (z J)) of the saturation.
     m_sat = abs(layer_spec.g_factor) * layer_spec.spin_s
-    jump_min = 0.02 * m_sat
+    jump_min = 0.02
     transitions: List[float] = []
 
     def _mid(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> Tuple[float, float, np.ndarray]:
@@ -568,11 +571,22 @@ def scan_vdw_metamagnetic_field(
     def _comp(p: Tuple[float, float, np.ndarray]) -> np.ndarray:
         return np.sort(p[2] @ u_axis)
 
+    def _jump(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray]) -> float:
+        return float(np.max(np.abs(_comp(hi) - _comp(lo))))
+
     def _locate(lo: Tuple[float, float, np.ndarray], hi: Tuple[float, float, np.ndarray], width_end: float) -> None:
-        if abs(hi[1] - lo[1]) <= jump_min:
+        if _jump(lo, hi) <= jump_min:
             return
         if abs(hi[0] - lo[0]) <= width_end:
-            transitions.append(0.5 * (lo[0] + hi[0]))
+            # A true jump keeps its size in a much narrower interval; a fast continuous rotation does not
+            full = _jump(lo, hi)
+            for _ in range(6):
+                mid = _mid(lo, hi)
+                lo, hi = (lo, mid) if _jump(lo, mid) >= _jump(mid, hi) else (mid, hi)
+            # At B = 0 the field does not select a direction (isotropic magnets): only a jump of M counts there
+            at_zero = lo[0] * hi[0] <= 0.0 and abs(hi[1] - lo[1]) <= jump_min * m_sat
+            if _jump(lo, hi) >= 0.5 * full and not at_zero:
+                transitions.append(0.5 * (lo[0] + hi[0]))
             return
         mid = _mid(lo, hi)
         if float(np.max(np.abs(_comp(mid) - 0.5 * (_comp(lo) + _comp(hi))))) <= smooth_tol:
@@ -583,16 +597,16 @@ def scan_vdw_metamagnetic_field(
     if m_sat > 0.0:
         pts = [(float(b_arr[i]), float(m_along[i]), all_dirs[i]) for i in range(n_b)]
         for lo_p, hi_p in zip(pts[:-1], pts[1:]):
-            d_tot = hi_p[1] - lo_p[1]
-            if abs(d_tot) <= jump_min:
+            if _jump(lo_p, hi_p) <= jump_min:
                 continue
             m_p = _mid(lo_p, hi_p)
             q1, q3 = _mid(lo_p, m_p), _mid(m_p, hi_p)
             d_comp = np.diff(np.array([_comp(p) for p in (lo_p, q1, m_p, q3, hi_p)]), axis=0)
             if float(np.max(np.abs(d_comp - np.mean(d_comp, axis=0)))) <= smooth_tol:
                 continue
+            w_end = max(abs(hi_p[0] - lo_p[0]) / 64.0, 1.0e-14 * max(1.0, abs(lo_p[0]), abs(hi_p[0])))
             for c_lo, c_hi in ((lo_p, q1), (q1, m_p), (m_p, q3), (q3, hi_p)):
-                _locate(c_lo, c_hi, abs(hi_p[0] - lo_p[0]) / 64.0)
+                _locate(c_lo, c_hi, w_end)
 
     return {
         "fields_T": b_arr,

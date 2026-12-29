@@ -783,14 +783,14 @@ def solve_spin_orbit_pairing_gap(
 # ============================================================================
 
 
-def _local_singlet_cooper_susceptibility(
+def _local_singlet_cooper_matrix(
     stb: SpinorTightBinding,
     nk: Tuple[int, int],
     kT: float,
     mu: float,
-) -> float:
+) -> np.ndarray:
     """
-    Largest eigenvalue of the static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`).
+    Static uniform on-site spin-singlet Cooper susceptibility `chi_ab(T, B)` (`M x M`, Hermitian).
     With the same attraction `U` on every orbital (as in `run_spinful_nambu_bdg`), the linearized gap equation is
     `Delta_a = U sum_b chi_ab Delta_b`, so the instability occurs at `U * lambda_max(chi) = 1`.
     """
@@ -809,7 +809,17 @@ def _local_singlet_cooper_susceptibility(
         amp = np.einsum("kasn,st,katm->kanm", uc, _I_SIGMA_Y, vc) / math.sqrt(2.0)
         chi += np.einsum("kanm,kbnm,knm->ab", np.conj(amp), amp, pi_pp)
     chi /= float(n1 * n2)
-    return float(np.linalg.eigvalsh(0.5 * (chi + chi.conj().T))[-1])
+    return 0.5 * (chi + chi.conj().T)
+
+
+def _local_singlet_cooper_susceptibility(
+    stb: SpinorTightBinding,
+    nk: Tuple[int, int],
+    kT: float,
+    mu: float,
+) -> float:
+    """Largest eigenvalue of `_local_singlet_cooper_matrix`: the pairing instability is at `U * lambda_max = 1`."""
+    return float(np.linalg.eigvalsh(_local_singlet_cooper_matrix(stb, nk, kT, mu))[-1])
 
 
 def _spin_susceptibility_q0_dir(
@@ -1004,6 +1014,8 @@ class SpinfulBdGResult:
     evecs: np.ndarray  # (n1, n2, 4M, 4M)
     max_gap_meV: float
     converged: bool
+    # Free energy per unit cell relative to the normal state (self-consistent runs only, else NaN)
+    condensation_energy_meV: float = float("nan")
 
 
 def run_spinful_nambu_bdg(
@@ -1023,6 +1035,13 @@ def run_spinful_nambu_bdg(
     `H_BdG(k) = [[H_0(k) - mu, Delta(k)], [Delta(k)^dag, -(H_0(-k) - mu)^T]]`
     (either for a prescribed `delta_k_meV` / `uniform_singlet_gap_meV` or self-consistently for
     on-site attractive singlet interaction `pairing_u_attr_meV > 0`).
+
+    The self-consistent gap equation can have several solutions: gaps of opposite sign on different orbitals or layers
+    (never reached from a start with equal gaps, by symmetry), orbital-selective states, and metastable solutions beyond
+    a first-order transition. It is therefore iterated from the uniform gap and from non-uniform eigenvectors of the
+    Cooper susceptibility (`max_iter` steps each), and the state of lowest free energy is returned, the normal state
+    included. Its free-energy difference per unit cell relative to the normal state is stored in
+    `condensation_energy_meV`.
     """
     n1, n2 = _normalize_nk2(nk)
     kt = float(kT)
@@ -1053,8 +1072,15 @@ def run_spinful_nambu_bdg(
         u_a = _finite(pairing_u_attr_meV, "pairing_u_attr_meV")
         if u_a <= 0.0:
             raise ValueError("pairing_u_attr_meV must be > 0.")
-        d0 = 0.1 * u_a * np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y)
-        del_k = np.broadcast_to(d0[None, None, :, :], (n1, n2, ns, ns)).copy()
+        starts = [np.full(m, 0.1 * u_a, dtype=np.complex128)]
+        chi_mat: np.ndarray | None = None
+        if m > 1:
+            chi_mat = _local_singlet_cooper_matrix(stb, (n1, n2), kt, mu)
+            lam, vec = np.linalg.eigh(chi_mat)
+            for lam_i, v_i in zip(lam[::-1], vec.T[::-1]):
+                if u_a * lam_i > 0.5 and abs(np.sum(v_i)) < (1.0 - 1.0e-4) * math.sqrt(float(m)):
+                    starts.append(0.1 * u_a * v_i / v_i[int(np.argmax(np.abs(v_i)))])
+        del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
         self_consistent = True
     else:
         del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
@@ -1070,31 +1096,61 @@ def run_spinful_nambu_bdg(
         return np.linalg.eigh(h_bdg)
 
     converged = True
+    e_cond = float("nan")
     evals, evecs = _diag(del_k)
     if self_consistent:
         assert pairing_u_attr_meV is not None
         u_a = float(pairing_u_attr_meV)
-        converged = False
-        for _ in range(int(max_iter)):
-            f_occ = _fermi(evals / kt)  # (n1, n2, 4M)
-            u_blk = evecs[:, :, :ns, :]  # (n1, n2, 2M, 4M)
-            v_blk = evecs[:, :, ns:, :]  # (n1, n2, 2M, 4M)
-            # Anomalous average F_{alpha, beta} = (1 / N_k) sum_k <c_{k, alpha} c_{-k, beta}>
-            #   = (1 / N_k) sum_{k, A} f(E_A) u_{alpha, A} v^*_{beta, A}
-            f_anom = np.mean(np.einsum("ija,ijra,ijta->ijrt", f_occ, u_blk, np.conj(v_blk)), axis=(0, 1))
-            d_new = np.zeros((ns, ns), dtype=np.complex128)
-            for a in range(m):
+
+        def _iterate(gap: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+            """Damped fixed-point iteration from the orbital gaps `gap`: `(gaps, evals, evecs, converged)`."""
+            e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
+            for _ in range(int(max_iter)):
+                f_occ = _fermi(e_i / kt)  # (n1, n2, 4M)
+                # Anomalous average F_{alpha, beta} = (1 / N_k) sum_k <c_{k, alpha} c_{-k, beta}>
+                #   = (1 / N_k) sum_{k, A} f(E_A) u_{alpha, A} v^*_{beta, A}
+                f_anom = np.mean(
+                    np.einsum("ija,ijra,ijta->ijrt", f_occ, v_i[:, :, :ns, :], np.conj(v_i[:, :, ns:, :])), axis=(0, 1)
+                )
                 # Local orbital-a singlet amplitude: Delta_a = -u_a * 0.5 * (F_{a up, a dn} - F_{a dn, a up})
-                da = -u_a * 0.5 * (f_anom[2 * a, 2 * a + 1] - f_anom[2 * a + 1, 2 * a])
-                d_new[2 * a, 2 * a + 1] = da
-                d_new[2 * a + 1, 2 * a] = -da
-            del_next = np.broadcast_to(d_new[None, None, :, :], (n1, n2, ns, ns)).copy()
-            diff = float(np.max(np.abs(del_next - del_k)))
-            del_k = 0.5 * del_k + 0.5 * del_next
-            evals, evecs = _diag(del_k)
-            if diff <= float(tol) * max(1.0, float(np.max(np.abs(del_k)))):
+                up, dn = np.arange(0, ns, 2), np.arange(1, ns, 2)
+                new = -u_a * 0.5 * (f_anom[up, dn] - f_anom[dn, up])
+                diff = float(np.max(np.abs(new - gap)))
+                gap = 0.5 * gap + 0.5 * new
+                e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
+                if diff <= float(tol) * max(1.0, float(np.max(np.abs(gap)))):
+                    return gap, e_i, v_i, True
+            return gap, e_i, v_i, False
+
+        def _omega(e_all: np.ndarray, gap: np.ndarray) -> float:
+            """Free energy per cell up to a constant that does not depend on the gap."""
+            pair = float(np.sum(np.abs(gap) ** 2)) / u_a
+            return -0.5 * kt * float(np.sum(np.mean(np.logaddexp(0.0, -e_all / kt), axis=(0, 1)))) + pair
+
+        e_normal = _omega(evals, np.zeros(m))
+        e_tol = 1.0e-10 * max(1.0, kt)
+        best: Tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None
+        for start in starts:
+            sol = _iterate(start)
+            e_sol = _omega(sol[1], sol[0]) - e_normal
+            if best is None or e_sol < e_cond - e_tol:
+                best, e_cond = sol, e_sol
+        assert best is not None
+        if e_cond > e_tol:
+            lam_max = (
+                float(np.linalg.eigvalsh(chi_mat)[-1])
+                if chi_mat is not None
+                else _local_singlet_cooper_susceptibility(stb, (n1, n2), kt, mu)
+            )
+            if u_a * lam_max <= 1.0 + 1.0e-10:
+                e_cond = 0.0  # the superconducting solutions are metastable: normal state (del_k = 0)
                 converged = True
-                break
+            else:
+                gap_sc, evals, evecs, converged = best
+                del_k = np.broadcast_to(np.kron(np.diag(gap_sc), _I_SIGMA_Y)[None, None], (n1, n2, ns, ns)).copy()
+        else:
+            gap_sc, evals, evecs, converged = best
+            del_k = np.broadcast_to(np.kron(np.diag(gap_sc), _I_SIGMA_Y)[None, None], (n1, n2, ns, ns)).copy()
 
     return SpinfulBdGResult(
         stb=stb,
@@ -1107,6 +1163,7 @@ def run_spinful_nambu_bdg(
         evecs=evecs,
         max_gap_meV=float(np.max(np.abs(del_k))),
         converged=converged,
+        condensation_energy_meV=e_cond,
     )
 
 

@@ -2,9 +2,9 @@
 
 All notable changes to Equipoise are listed here, newest first.
 
-## [Unreleased] (WP52 + WP51 + WP50 + WP49 + WP48 + WP47 + WP46 + WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
+## [Unreleased] (WP53 + WP52 + WP51 + WP50 + WP49 + WP48 + WP47 + WP46 + WP45 + WP44 + WP43 + WP42 + WP41 + WP40 + WP39)
 
-Remediates the WP52 (`V30-1`–`V30-4`), WP51 (`V29-1`–`V29-17`), and WP50 (`P1`–`P5`, `V1`–`V5`, `S1`–`S3`) audit findings across the three new 2D van der Waals modules (`spin_orbit_pairing`, `vdw_magnetism`, `spin_crossover`) and their `vdw` cross-verification suite; also includes WP49 (`V28-1`–`V28-3`), WP48 (`V27-1`–`V27-9`), WP47 (`V26-1`, `V26-2`), WP46 (`V25-1`), WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
+Remediates the WP53 (`V31-1`–`V31-3`), WP52 (`V30-1`–`V30-4`), WP51 (`V29-1`–`V29-17`), and WP50 (`P1`–`P5`, `V1`–`V5`, `S1`–`S3`) audit findings across the three new 2D van der Waals modules (`spin_orbit_pairing`, `vdw_magnetism`, `spin_crossover`), `lswt`, and their `vdw` cross-verification suite; also includes WP49 (`V28-1`–`V28-3`), WP48 (`V27-1`–`V27-9`), WP47 (`V26-1`, `V26-2`), WP46 (`V25-1`), WP45 (`V24-1`, `V24-2`), WP44 (`V23-1`), WP43 (`V22-1`–`V22-4`), WP42 (`V21-1`–`V21-10`), WP41 (`V20-1`–`V20-9`), WP40 (`V19-1`–`V19-13`), WP39 (`V18-1`–`V18-95`), and Round 3 cross-module audit fixes.
 
 ### Added
 
@@ -12,6 +12,11 @@ Remediates the WP52 (`V30-1`–`V30-4`), WP51 (`V29-1`–`V29-17`), and WP50 (`P
 - **Translation-invariant $O(N)$ Pyrochlore Spin Ice kernel, further-neighbor ($J_2, J_{3a}, J_{3b}$) & demagnetizing-tensor CMC, 3D-FFT local fields / diffuse scattering, and `equipoise spin-ice` CLI** (`equipoise.spin_ice`, `cpp/spin_ice_eigen.hpp`, `equipoise.cli`): $O(N)$-memory translation-invariant Ewald dipolar and $(J_1, J_2, J_{3a}, J_{3b})$ exchange kernels (`build_ewald_dipolar_kernel_K`, `dy2ti2o7_gdsm` preset) with macroscopic demagnetizing factor/tensor `demag_factor` scaling to $L = 8$ ($N = 8,192$ spins), multi-core C++20 `kamestm` causal-wavefront kernel `run_spin_ice_cmc_kernel` with `0-ULP` wavefront/sync/Python parity, fluctuation susceptibility tensor (`chi_iso_per_K`, `chi_parallel_per_K`, `chi_tensor_emu_per_mol_spin`), $O(N \log N)$ 3D-FFT internal fields (`compute_local_fields` at `a_site`, `b_site`, `tet_center`, `bridging_48f`) and 3D diffuse neutron structure factors (`compute_3d_fft_structure_factor`), checkpoint warm-starting (`save_spin_ice_checkpoint`, `load_spin_ice_checkpoint`), and the `equipoise spin-ice` CLI subcommand.
 
 ### Fixed
+
+- **WP53 remediation (`equipoise.spin_orbit_pairing`, `equipoise.vdw_magnetism`, `equipoise.lswt`, `tests/test_wp53_audit_regressions.py`)**:
+  - Split `_local_singlet_cooper_matrix` from `_local_singlet_cooper_susceptibility`, added `condensation_energy_meV` to `SpinfulBdGResult`, and iterated `run_spinful_nambu_bdg` from both the uniform gap and non-uniform eigenvectors of the Cooper susceptibility matrix, returning the lowest free-energy state including the normal state (preserving `converged=False` when the normal state is linearly unstable and iterations exhaust `max_iter`, `V31-1`).
+  - Switched `scan_vdw_metamagnetic_field` transition detection from mean magnetization jumps (`0.02 * m_sat`) to sorted per-spin field-axis component jumps (`0.02`) and added 6 extra bisection steps after `width_end` (excluding zero-field direction ambiguity without a magnetization jump) so weak-anisotropy spin-flops are found without reporting smooth tilted-field rotations (`V31-2`).
+  - Added exact sphere-tangent Riemannian Newton polishing (projecting out Goldstone zero modes with cancellation-free quadratic line search) and scale-aware Barzilai–Borwein/local-polish stopping tolerances inside `LinearSpinWaveModel.find_classical_ground_state` so soft-curvature configurations converge to machine-precision torque (`V31-3`); added `tests/test_wp53_audit_regressions.py`.
 
 - **WP52 remediation (`equipoise.spin_orbit_pairing`, `equipoise.spin_crossover`, `equipoise.vdw_magnetism`, `equipoise.cross_check`, `tests/test_wp51_audit_regressions.py`, `tests/test_wp52_audit_regressions.py`)**:
   - Computed the full $M \times M$ orbital on-site singlet Cooper susceptibility matrix $\chi_{ab}(T, B)$ and solved $U \lambda_{\max}(\chi) = 1$ in `_local_singlet_cooper_susceptibility` / `compute_ising_pauli_critical_field` so multi-orbital models match `run_spinful_nambu_bdg` $T_{c0}$ and $H_{c2,\parallel}$ (`V30-1`).

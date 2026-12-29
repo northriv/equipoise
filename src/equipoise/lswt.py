@@ -642,6 +642,58 @@ class LinearSpinWaveModel:
             v /= np.maximum(1.0e-12, np.linalg.norm(v, axis=1, keepdims=True))
             candidates.append(v)
 
+        # dE/dn = quad @ n - lin for unit vectors n (3M components): exact Hessian for the Newton steps
+        lin = (self.spin_lengths[:, None] * self.eff_field_meV).reshape(-1)
+        quad = np.zeros((3 * m_sub, 3 * m_sub), dtype=np.float64)
+        for b in self.bonds:
+            block = float(self.spin_lengths[b.u] * self.spin_lengths[b.v]) * np.asarray(b.j_meV, dtype=np.float64)
+            su, sv = slice(3 * b.u, 3 * b.u + 3), slice(3 * b.v, 3 * b.v + 3)
+            quad[su, sv] += block
+            quad[sv, su] += block.T
+        for u in range(m_sub):
+            k_u = np.asarray(self.onsite_K_eff_meV[u], dtype=np.float64)
+            quad[3 * u : 3 * u + 3, 3 * u : 3 * u + 3] += float(self.spin_lengths[u]) ** 2 * (k_u + k_u.T)
+
+        grad_scale = max(1.0e-300, float(np.max(np.abs(quad))), float(np.max(np.abs(lin))))
+
+        def _newton(n_u: np.ndarray) -> np.ndarray:
+            """
+            Newton steps on the sphere. Soft directions (weak anisotropy, canting of an antiferromagnet in a field)
+            have a curvature many orders below the exchange, where gradient steps stall long before the torque vanishes.
+            """
+            n_c = n_u.copy()
+            for _ in range(60):
+                grad = (quad @ n_c.reshape(-1) - lin).reshape(m_sub, 3)
+                e1, e2, _, _ = _orthonormal_local_triads(n_c)
+                tang = np.zeros((3 * m_sub, 2 * m_sub), dtype=np.float64)
+                for u in range(m_sub):
+                    tang[3 * u : 3 * u + 3, 2 * u] = e1[u]
+                    tang[3 * u : 3 * u + 3, 2 * u + 1] = e2[u]
+                g_t = tang.T @ grad.reshape(-1)
+                if float(np.max(np.abs(g_t))) <= 1.0e-15 * grad_scale:
+                    break
+                hess = tang.T @ quad @ tang - np.diag(np.repeat(np.sum(n_c * grad, axis=1), 2))
+                w, v = np.linalg.eigh(0.5 * (hess + hess.T))
+                coef = (v.T @ g_t) / np.maximum(np.abs(w), 1.0e-12 * grad_scale)
+                coef[(np.abs(w) <= 1.0e-12 * grad_scale)] = 0.0  # exact zero modes (global rotations)
+                step = (tang @ (v @ coef)).reshape(m_sub, 3)
+                size = float(np.max(np.linalg.norm(step, axis=1)))
+                step *= min(1.0, 0.3 / max(size, 1.0e-300))
+                # Energy change without cancellation of two large numbers: g.d + d.Q.d / 2 with d = new - old
+                for _ls in range(12):
+                    trial = n_c - step
+                    trial /= np.linalg.norm(trial, axis=1, keepdims=True)
+                    d = (trial - n_c).reshape(-1)
+                    if float(d @ grad.reshape(-1) + 0.5 * d @ quad @ d) <= 1.0e-14 * grad_scale:
+                        n_c = trial
+                        break
+                    step *= 0.5
+                else:
+                    break
+                if size <= 1.0e-15:
+                    break
+            return n_c
+
         def _polish_candidate(n_init: np.ndarray) -> Tuple[float, np.ndarray, float]:
             n_cur = n_init.copy()
             # Stage 1: Sequential Gauss-Seidel local-field alignment + overrelaxation
@@ -680,12 +732,12 @@ class LinearSpinWaveModel:
                 rgrad = de_dn - np.sum(de_dn * n_u, axis=1, keepdims=True) * n_u
                 return e_val, rgrad
 
-            n_opt = n_cur.copy()
+            n_opt = _newton(n_cur)
             e_cur, g_cur = _e_and_rgrad(n_opt)
             alpha_bb = 0.25 / max(1.0, float(np.max(np.linalg.norm(g_cur, axis=1))))
             for _ in range(450):
                 gnorm_max = float(np.max(np.linalg.norm(g_cur, axis=1)))
-                if gnorm_max < 1.0e-13:
+                if gnorm_max < max(1.0e-13, 1.0e-14 * grad_scale):
                     break
                 g_sq = float(np.sum(g_cur * g_cur))
                 step = min(max(alpha_bb, 1.0e-8), 2.0)
@@ -717,7 +769,7 @@ class LinearSpinWaveModel:
             if float(np.max(np.abs(self.onsite_K_eff_meV))) <= 1.0e-15:
                 for _ in range(25):
                     _, _, tq2 = self.coherent_state_energy_and_molecular_field(n_opt)
-                    if float(np.max(np.linalg.norm(tq2, axis=1))) < 1.0e-13:
+                    if float(np.max(np.linalg.norm(tq2, axis=1))) < max(1.0e-13, 1.0e-14 * grad_scale):
                         break
                     for u in range(m_sub):
                         h_u = self.eff_field_meV[u].copy()
