@@ -223,6 +223,9 @@ def _monolayer_geometry_and_bonds(
             if abs(spec.j2_iso_meV) > 0.0:
                 for dv in (a1_p + a2_p, 2.0 * a2_p - a1_p, 2.0 * a1_p - a2_p):
                     bonds.append(CrystalBond(0, 0, dv, j2_mat))
+            if abs(spec.j3_iso_meV) > 0.0:
+                for dv in (a1_p, a2_p, a2_p - a1_p):
+                    bonds.append(CrystalBond(0, 0, 2.0 * dv, j3_mat))
             return np.stack([a1_p, a2_p], axis=0), pos, bonds
 
         # 3-sublattice sqrt(3) x sqrt(3) cell supporting 120-deg and FM orders
@@ -241,6 +244,11 @@ def _monolayer_geometry_and_bonds(
                 else:
                     v = (u + 1) % 3
                 bonds.append(CrystalBond(u, v, dv, j1_base))
+                if abs(spec.j3_iso_meV) > 0.0:
+                    bonds.append(CrystalBond(u, (2 * v - u) % 3, 2.0 * dv, j3_mat))
+            if abs(spec.j2_iso_meV) > 0.0:
+                for dv in (a1_p + a2_p, 2.0 * a2_p - a1_p, 2.0 * a1_p - a2_p):
+                    bonds.append(CrystalBond(u, u, dv, j2_mat))
         return np.stack([a1, a2], axis=0), pos, bonds
 
     # Honeycomb lattice: primitive (M=2) or rectangular 4-sublattice cell (M=4, zig-zag / stripy)
@@ -534,13 +542,35 @@ def scan_vdw_metamagnetic_field(
         gap_gamma[ib] = float(np.min(col0["omega_plus_meV"])) if col0["dynamically_stable"] else float("nan")
 
     # Detect metamagnetic transitions where |Delta M| exceeds 15% of saturation moment
+    # and the jump persists under local bisection subdivision (filtering smooth canting ramps).
     m_sat = layer_spec.g_factor * layer_spec.spin_s
     transitions: List[float] = []
     if n_b >= 2 and m_sat > 0.0:
         dm = np.abs(np.diff(m_along))
         for i in range(n_b - 1):
             if dm[i] > 0.15 * m_sat:
-                transitions.append(0.5 * float(b_arr[i] + b_arr[i + 1]))
+                left, right = float(b_arr[i]), float(b_arr[i + 1])
+                ml, mr = float(m_along[i]), float(m_along[i + 1])
+                for _ in range(3):
+                    mid = 0.5 * (left + right)
+                    one = scan_vdw_metamagnetic_field(
+                        layer_spec,
+                        n_layers=n_layers,
+                        interlayer_spec=interlayer_spec,
+                        fields_T=[mid],
+                        field_axis=u_axis,
+                        single_ion_renormalization=single_ion_renormalization,
+                        seed=seed,
+                    )
+                    mm = float(one["magnetization_muB_per_ion"][0])
+                    if abs(mm - ml) > abs(mr - mm):
+                        right, mr = mid, mm
+                    else:
+                        left, ml = mid, mm
+                    if abs(mr - ml) <= 0.15 * m_sat:
+                        break
+                else:
+                    transitions.append(0.5 * (left + right))
 
     return {
         "fields_T": b_arr,
@@ -791,6 +821,56 @@ class TyablikovResult:
     psi_integral_per_meV: np.ndarray
 
 
+def _percolates_along_reciprocal_axis(model: LinearSpinWaveModel, b_vec: np.ndarray, tol: float = 1.0e-9) -> bool:
+    """
+    Returns True iff nonzero bonds form at least one closed cycle with non-vanishing phase winding
+    along `b_vec` (so `D(q + q_c b_vec)` cannot be gauged back to `D(q)` by a sublattice phase).
+    """
+    m_sub = int(model.num_sublattices)
+    adj: List[List[Tuple[int, float]]] = [[] for _ in range(m_sub)]
+    for b in model.bonds:
+        if float(np.max(np.abs(b.j_meV))) <= 1.0e-15:
+            continue
+        d_phase = float(np.dot(b.delta_pos, b_vec))
+        u, v = int(b.u), int(b.v)
+        adj[u].append((v, d_phase))
+        adj[v].append((u, -d_phase))
+
+    phi: List[float | None] = [None] * m_sub
+    for root in range(m_sub):
+        if phi[root] is not None:
+            continue
+        phi[root] = 0.0
+        stack = [root]
+        while stack:
+            u = stack.pop()
+            pu = phi[u]
+            assert pu is not None
+            for v, dp in adj[u]:
+                pv = phi[v]
+                if pv is None:
+                    phi[v] = pu + dp
+                    stack.append(v)
+                elif abs(pv - (pu + dp)) > tol:
+                    return True
+    return False
+
+
+def _rpa_mesh_spec(
+    model: LinearSpinWaveModel,
+    periodic_dim: int | None,
+    nk: int | Sequence[int],
+) -> Tuple[np.ndarray, int, Tuple[int, ...]]:
+    b_rec, dim = _reciprocal_vectors(model.lattice_vectors, periodic_dim)
+    shape = _normalize_nk_tuple(nk, dim)
+    # Repeating uncoupled planes (or a finite open slab embedded in a 3D supercell) has no dispersion
+    # along the stacking reciprocal axis and must remain subject to 2D Mermin-Wagner physics.
+    if periodic_dim is None and dim == 3 and not _percolates_along_reciprocal_axis(model, b_rec[2]):
+        b_rec, dim = _reciprocal_vectors(model.lattice_vectors, 2)
+        shape = shape[:2]
+    return b_rec, dim, shape
+
+
 def solve_tyablikov_callen_tc(
     lswt_model: LinearSpinWaveModel,
     *,
@@ -813,8 +893,7 @@ def solve_tyablikov_callen_tc(
         n_dirs = np.asarray(spin_dirs, dtype=np.float64).reshape(lswt_model.num_sublattices, 3)
     lswt_model.audit_stationarity(n_dirs, strict=True)
 
-    b_rec, d_per = _reciprocal_vectors(lswt_model.lattice_vectors, periodic_dim)
-    nk_tup = _normalize_nk_tuple(nk, d_per)
+    b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
 
     # First check unshifted Gamma-inclusive mesh for exact gap & Mermin-Wagner compliance
     q_gamma, w_gamma = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=False)
@@ -908,9 +987,11 @@ def scan_tyablikov_magnetization(
 
     tc_res = solve_tyablikov_callen_tc(lswt_model, spin_dirs=spin_dirs, nk=nk, periodic_dim=periodic_dim)
     n_dirs = tc_res.spin_dirs
-    b_rec, d_per = _reciprocal_vectors(lswt_model.lattice_vectors, periodic_dim)
-    nk_tup = _normalize_nk_tuple(nk, d_per)
+    b_rec, d_per, nk_tup = _rpa_mesh_spec(lswt_model, periodic_dim, nk)
     q_pts, weights = _build_q_grid_and_weights(b_rec, nk_tup, shift_half=(d_per == 3))
+    if d_per == 2 and 0.0 < tc_res.magnon_gap_meV < 0.05 * tc_res.magnon_bandwidth_meV:
+        _, _, _, iq = _eval_rpa_psi_and_phi(lswt_model, n_dirs, q_pts, weights)
+        q_pts, weights = _refine_2d_soft_cell(q_pts, weights, b_rec, (nk_tup[0], nk_tup[1]), iq, levels=2, sub_n=7)
     s_arr = lswt_model.spin_lengths.copy()
     m_sub = lswt_model.num_sublattices
     has_field = float(np.max(np.abs(lswt_model.eff_field_meV))) > 1.0e-9
@@ -920,7 +1001,7 @@ def scan_tyablikov_magnetization(
     order = np.argsort(t_arr)
     for idx in order:
         tv = float(t_arr[idx])
-        if (not has_field) and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K > 0.0):
+        if tv > 0.0 and (not has_field) and (tc_res.mermin_wagner_disordered or tv >= tc_res.tc_K > 0.0):
             m_out[idx] = 0.0
             continue
         if tv == 0.0:

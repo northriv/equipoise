@@ -103,18 +103,15 @@ def _minus_k_2d(arr: np.ndarray) -> np.ndarray:
 
 
 def _pp_cooper_kernel(xi_a: np.ndarray, xi_b: np.ndarray, kT: float) -> np.ndarray:
-    """Particle-particle Cooper kernel `(1 - f(xi_a) - f(xi_b)) / (2 (xi_a + xi_b)) > 0`."""
+    """Particle-particle Cooper kernel `(1 - f(xi_a) - f(xi_b)) / (xi_a + xi_b) > 0`."""
     s = xi_a + xi_b
     xm = 0.5 * (xi_a - xi_b) / kT
     fm = _fermi(xm)
-    # Limit as xi_a + xi_b -> 0: 1 / (4 kT cosh^2(xi_a / (2 kT))) = f(xi_a)(1 - f(xi_a)) / kT
-    # Actually check: d/dx [-f(x)] = f(x)(1-f(x))/kT, and (1 - f(x) - f(-x + s)) / (2 s)
-    # Since f(-x) = 1 - f(x), 1 - f(x) - f(-x + s) = f(-x) - f(-x + s) ~ -s * f'(-x) = s * f(x)(1-f(x)) / kT
-    # Divided by 2*s gives: 0.5 * f(x)(1 - f(x)) / kT!
-    lim = 0.5 * fm * (1.0 - fm) / kT
+    # Continuous limit as xi_a + xi_b -> 0: f(xi_a) (1 - f(xi_a)) / kT.
+    lim = fm * (1.0 - fm) / kT
     small = np.abs(s) < 1.0e-5 * kT
     safe = np.where(small, 1.0, s)
-    quot = (1.0 - _fermi(xi_a / kT) - _fermi(xi_b / kT)) / (2.0 * safe)
+    quot = (1.0 - _fermi(xi_a / kT) - _fermi(xi_b / kT)) / safe
     return np.where(small, lim, quot)
 
 
@@ -573,9 +570,9 @@ def _hermitian_lanczos_top_k(
         off = beta[: m_used - 1]
         tri += np.diag(off, 1) + np.diag(off, -1)
     vals, ritz = np.linalg.eigh(tri)
-    order = np.argsort(vals)[::-1][:k_want]
+    order = np.argsort(vals)[::-1]
     top_vals = vals[order]
-    top_vecs = (ritz[:, order].T @ q_basis[:m_used]).T  # (dim, k_want)
+    top_vecs = (ritz[:, order].T @ q_basis[:m_used]).T  # (dim, m_used)
     return np.asarray(top_vals, dtype=np.float64), top_vecs
 
 
@@ -591,6 +588,7 @@ def solve_spin_orbit_pairing_gap(
     """
     Solves the gauge-invariant, antisymmetrized spin-orbital linearized Cooper pairing equation
     `-P_asym K_pp^{1/2} (V_dir * (K_pp^{1/2} P_asym v)) = lambda v` on the 2D BZ mesh.
+    Returns at most `n_eig` numerically nonzero modes sorted by decreasing eigenvalue.
     """
     if not rpa.stable or rpa.chi_pauli is None:
         raise FluctuationPairingRefusal(
@@ -691,7 +689,11 @@ def solve_spin_orbit_pairing_gap(
         out = -np.einsum("ijab,ijb->ija", k_pp_half, conv)
         return _p_asym(out).reshape(dim)
 
+    if int(n_eig) < 1:
+        raise ValueError(f"n_eig must be >= 1, got {n_eig}.")
     k_want = min(int(n_eig), dim)
+    v_norm = float(np.max(np.abs(v_dir)))
+    eig_tol = 64.0 * float(np.finfo(np.float64).eps) * d_pair * v_norm * float(np.max(pi_pp))
     if dim <= 512:
         mat = np.zeros((dim, dim), dtype=np.complex128)
         e_vec = np.zeros(dim, dtype=np.complex128)
@@ -701,11 +703,16 @@ def solve_spin_orbit_pairing_gap(
             e_vec[col] = 0.0
         mat = 0.5 * (mat + mat.conj().T)
         all_vals, all_vecs = np.linalg.eigh(mat)
-        order = np.argsort(all_vals)[::-1][:k_want]
+        order = np.argsort(all_vals)[::-1]
+        order = order[np.abs(all_vals[order]) > eig_tol][:k_want]
         vals = np.asarray(all_vals[order], dtype=np.float64)
         vecs = all_vecs[:, order]
     else:
-        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
+        all_vals, all_vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
+        keep = np.flatnonzero(np.abs(all_vals) > eig_tol)[:k_want]
+        vals = np.asarray(all_vals[keep], dtype=np.float64)
+        vecs = all_vecs[:, keep]
+    k_want = int(vals.size)
 
     gaps_out = np.zeros((k_want, n1, n2, ns, ns), dtype=np.complex128)
     s_weights = np.zeros(k_want, dtype=np.float64)
@@ -768,9 +775,8 @@ def _local_singlet_cooper_susceptibility(
     # Normalized local s-wave spin-singlet pair operator: (1 / sqrt(2 M)) sum_a (c_{a,up} c_{a,dn} - c_{a,dn} c_{a,up})
     p_mat = np.kron(np.eye(m, dtype=np.complex128), _I_SIGMA_Y) / math.sqrt(2.0 * float(m))
     # Matrix elements <n(k), m(-k) | P> = (u_k^dag @ P @ u_mk^*)_{n, m}
-    amp = np.einsum("ijna,ab,ijmb->ijnm", np.conj(np.swapaxes(u_k, -2, -1)), p_mat, np.conj(u_mk))
-    # Factor 2 converts singlet trace norm to standard BCS N(0) ln(1.13 W / kT) susceptibility
-    return float(2.0 * np.mean(np.sum((np.abs(amp) ** 2) * pi_pp, axis=(-2, -1))))
+    amp = np.swapaxes(u_k.conj(), -2, -1) @ p_mat @ u_mk.conj()
+    return float(np.mean(np.sum((np.abs(amp) ** 2) * pi_pp, axis=(-2, -1))))
 
 
 def _spin_susceptibility_q0_dir(
@@ -1184,7 +1190,9 @@ def compute_quantum_geometric_superfluid_weight(
     tr_tot = float(np.trace(js_tot))
     tr_geom = float(np.trace(js_geom))
     geom_frac = float(tr_geom / tr_tot) if abs(tr_tot) > 1.0e-15 else 0.0
-    bkt_kt = 0.5 * math.pi * js_iso
+    # Keep finite-mesh grand-potential curvature available in phase_stiffness_*,
+    # while reporting zero BKT scale in the normal state (gap == 0) or unconverged BdG state.
+    bkt_kt = 0.0 if (bdg.max_gap_meV == 0.0 or not bdg.converged) else 0.5 * math.pi * js_iso
     return QuantumGeometricStiffnessResult(
         phase_stiffness_total_meV=js_tot,
         phase_stiffness_conventional_meV=js_conv,
@@ -1238,8 +1246,8 @@ def compute_2d_crpa_screened_interactions(
         raise ValueError(f"kT must be > 0, got {kt}.")
     m_tot = int(wtb.num_wann)
     tgt = tuple(int(x) for x in target_orbitals)
-    if not tgt or any(not (0 <= x < m_tot) for x in tgt):
-        raise ValueError(f"target_orbitals must be non-empty indices in 0..{m_tot - 1}, got {tgt}.")
+    if not tgt or len(set(tgt)) != len(tgt) or any(not (0 <= x < m_tot) for x in tgt):
+        raise ValueError(f"target_orbitals must be distinct indices in 0..{m_tot - 1}, got {tgt}.")
 
     if isinstance(u_bare_onsite_meV, (int, float, np.integer, np.floating)):
         u_bare_vec = np.full(m_tot, float(u_bare_onsite_meV), dtype=np.float64)
@@ -1262,7 +1270,10 @@ def compute_2d_crpa_screened_interactions(
     # Spin degeneracy factor: 2 for spinless WTB, 1 for spinor WTB
     spin_deg = 1.0 if wtb.spinor else 2.0
     # Projector weight w_target(k, n) = sum_{a in target} |u_{a, n}(k)|^2 in [0, 1]
-    w_tgt = np.sum(np.abs(u_k[:, :, list(tgt), :]) ** 2, axis=2)  # (n1, n2, M_tot)
+    if len(tgt) == m_tot:
+        w_tgt = np.ones((n1, n2, m_tot), dtype=np.float64)
+    else:
+        w_tgt = np.clip(np.sum(np.abs(u_k[:, :, list(tgt), :]) ** 2, axis=2), 0.0, 1.0)  # (n1, n2, M_tot)
     n_k = n1 * n2
 
     # Density-density polarization X0_{a, b}(q) >= 0 (X0 = -Pi)

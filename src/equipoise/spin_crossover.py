@@ -537,7 +537,11 @@ def solve_sco_mean_field(
     if t == 0.0:
         low_stable = (df_hl + gam_c) >= 0.0
         high_stable = (df_hl - gam_c) <= 0.0
-        if low_stable and high_stable and gam_c > 0.0:
+        if gam_c < 0.0:
+            # Anticooperative convexity (-Gamma > 0) admits an interior mixed ground state gamma in (0, 1).
+            g_low = g_high = min(1.0, max(0.0, (df_hl + gam_c) / (2.0 * gam_c)))
+            bistable = False
+        elif low_stable and high_stable and gam_c > 0.0:
             g_low, g_high = 0.0, 1.0
             bistable = True
         elif df_hl <= 0.0:
@@ -812,19 +816,14 @@ def compute_sco_coexistence_and_hysteresis(
     if is_first:
         mf_coex = solve_sco_mean_field(model, t_half, p, b, eps)
         dgamma = float(mf_coex.gamma_high_branch - mf_coex.gamma_low_branch)
-        # Heating branch loses LS stability when Delta_f(T) = -Delta_f_sp(T) (Delta_f decreases with T)
-        t_up = _find_bracketed_root(
-            lambda tt: model.delta_single_ion_free_energy_meV(tt, p, b, eps)
-            + _spinodal_df_halfwidth_meV(gam_c, KB_MEV_PER_K * tt),
-            t_half,
-            t_bounds_K[1],
-        )
-        t_down = _find_bracketed_root(
-            lambda tt: model.delta_single_ion_free_energy_meV(tt, p, b, eps)
-            - _spinodal_df_halfwidth_meV(gam_c, KB_MEV_PER_K * tt),
-            t_bounds_K[0],
-            t_half,
-        )
+        # Search outward from coexistence along both directions regardless of sign(Delta_S).
+        def _edge(tt: float) -> float:
+            return abs(model.delta_single_ion_free_energy_meV(tt, p, b, eps)) - _spinodal_df_halfwidth_meV(
+                gam_c, KB_MEV_PER_K * tt
+            )
+
+        t_up = _find_bracketed_root(_edge, t_half, t_bounds_K[1])
+        t_down = _find_bracketed_root(_edge, t_half, t_bounds_K[0])
         hyst = float((t_up - t_down) if (t_up is not None and t_down is not None) else 0.0)
     else:
         dgamma = 0.0
@@ -903,13 +902,40 @@ def scan_sco_magnetic_phase_diagram(
         # Self-consistent T = T_mag(gamma_eq(T, P)) on [0, tc0]
         g0 = solve_sco_mean_field(model, 0.0, float(p_val), field_T, strain_ab).gamma_equilibrium
         if _t_mag_from_gamma(g0) <= 0.0:
-            # Check if thermal population above T = 0 pushes gamma_eq > pc (re-entrant HS)
-            t_grid = np.linspace(0.0, tc0, 129)
+            # Resolve both regular crossings and narrow near-tangent re-entrant magnetic windows.
+            def _excess(tt: float) -> float:
+                gt = solve_sco_mean_field(model, tt, float(p_val), field_T, strain_ab).gamma_equilibrium
+                return _t_mag_from_gamma(gt) - tt
+
+            grid = np.linspace(0.0, tc0, 129).tolist()
+            values = [_excess(t) for t in grid]
             t_sol = 0.0
-            for tt in t_grid[1:]:
-                gt = solve_sco_mean_field(model, float(tt), float(p_val), field_T, strain_ab).gamma_equilibrium
-                if _t_mag_from_gamma(gt) >= float(tt):
-                    t_sol = float(tt)
+            for j in range(len(grid) - 1, 0, -1):
+                lo, hi = grid[j], grid[j]
+                if values[j] >= 0.0:
+                    hi = grid[min(j + 1, len(grid) - 1)]
+                elif j < len(grid) - 1 and values[j - 1] < values[j] >= values[j + 1]:
+                    left, right = grid[j - 1], grid[j + 1]
+                    for _ in range(50):
+                        u_pt = (2.0 * left + right) / 3.0
+                        v_pt = (left + 2.0 * right) / 3.0
+                        if _excess(u_pt) < _excess(v_pt):
+                            left = u_pt
+                        else:
+                            right = v_pt
+                    lo, hi = 0.5 * (left + right), grid[j + 1]
+                    if _excess(lo) < 0.0:
+                        continue
+                else:
+                    continue
+                for _ in range(60):
+                    mid = 0.5 * (lo + hi)
+                    if _excess(mid) >= 0.0:
+                        lo = mid
+                    else:
+                        hi = mid
+                t_sol = lo
+                break
             t_mag_arr[i] = t_sol
             gamma_at_tmag[i] = solve_sco_mean_field(model, t_sol, float(p_val), field_T, strain_ab).gamma_equilibrium
         else:
