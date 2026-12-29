@@ -1,0 +1,269 @@
+diff --git a/cpp/spin_ice_eigen.hpp b/cpp/spin_ice_eigen.hpp
+index 32a7a78..f82dc40 100644
+--- a/cpp/spin_ice_eigen.hpp
++++ b/cpp/spin_ice_eigen.hpp
+@@ -326,7 +326,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
+                 for (int step = 0; step < n_spins; ++step) {
+                     const int idx = rng.next_index(n_spins);
+                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(idx)]) * st.local_field_K(idx);
+-                    if (de <= 0.0 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
++                    // dE below 1e-10 K counts as zero (_DE_TIE_K in spin_ice.py): the rounding of an exact tie must not
++                    // decide whether a random number is drawn.
++                    if (de <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
+                         flip_single_spin(st, idx);
+                         acc.single_flips += 1;
+                     }
+@@ -416,7 +418,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
+                         }
+                     }
+ 
+-                    if (de_loop <= 1.0e-13 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
++                    if (de_loop <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
+                         for (int a = loop_start_pos; a < total_len; ++a) {
+                             flip_single_spin(st, path_spins[static_cast<size_t>(a)]);
+                         }
+@@ -1127,7 +1129,9 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
+                 for (int step = 0; step < n_spins; ++step) {
+                     const int idx = rng.next_index(n_spins);
+                     const double de = -2.0 * static_cast<double>(st.sigma[static_cast<size_t>(idx)]) * st.local_field_K(idx);
+-                    if (de <= 0.0 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
++                    // dE below 1e-10 K counts as zero (_DE_TIE_K in spin_ice.py): the rounding of an exact tie must not
++                    // decide whether a random number is drawn.
++                    if (de <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de))) {
+                         flip_single_spin(st, idx);
+                         acc.single_flips += 1;
+                     }
+@@ -1213,7 +1217,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
+                         }
+                     }
+ 
+-                    if (de_loop <= 1.0e-13 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
++                    if (de_loop <= 1.0e-10 || rng.next_uniform_open() < std::exp(-std::min(700.0, beta * de_loop))) {
+                         for (int a = loop_start_pos; a < total_len; ++a) {
+                             flip_single_spin(st, path_spins[static_cast<size_t>(a)]);
+                         }
+diff --git a/src/equipoise/spin_ice.py b/src/equipoise/spin_ice.py
+index a05eba7..68a9d95 100644
+--- a/src/equipoise/spin_ice.py
++++ b/src/equipoise/spin_ice.py
+@@ -147,6 +147,20 @@ _PYRO_BASIS: np.ndarray = np.array(
+ )
+ 
+ 
++# Energy changes [K] up to this value count as zero (accepted without a random number) in the single-spin and loop
++# updates. Exact ties (dE = 0) are common in small cells; the couplings carry rounding of 1e-16 that depends on the
++# number of BLAS threads, and the sign of such a dE must not decide whether a random number is drawn. Same value in
++# `cpp/spin_ice_eigen.hpp`.
++_DE_TIE_K = 1.0e-10
++
++
++def _positive_temperatures(temperatures_K: Any, name: str = "temperatures_K") -> np.ndarray:
++    t = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
++    if t.size == 0 or not np.all(np.isfinite(t) & (t > 0.0)):
++        raise ValueError(f"All {name} must be finite and strictly positive.")
++    return t
++
++
+ def _deterministic_swap_uniform_py(master_seed: int, epoch: int, bond: int) -> float:
+     """Bit-for-bit match to `equipoise::deterministic_swap_uniform` in `cpp/kame_concurrency.hpp`."""
+     z = (
+@@ -479,7 +493,6 @@ def build_ewald_dipolar_matrix_K(
+     alpha: float | None = None,
+     n_real_cut: int | None = None,
+     n_recip_cut: int | None = None,
+-    exclude_self: bool = False,
+ ) -> np.ndarray:
+     r"""
+     Computes the exact 3D periodic Ewald-summed dipolar Ising interaction matrix `M_{ij}^{\mathrm{dip}}` [`K`]
+@@ -658,6 +671,12 @@ class PyrochloreSpinIceModel:
+         self.mu_eff_muB = float(mu_eff_muB)
+         self.lattice_a_angstrom = float(lattice_a_angstrom)
+         self.field_tesla = np.asarray(field_tesla, dtype=np.float64).reshape(3).copy()
++        for name in (
++            "J_global_K", "J2_global_K", "J3a_global_K", "J3b_global_K", "D_dipolar_K", "J_nn_K", "mu_eff_muB",
++            "lattice_a_angstrom", "field_tesla",
++        ):
++            if not np.all(np.isfinite(getattr(self, name))):
++                raise ValueError(f"{name} must be finite, got {getattr(self, name)!r}.")
+ 
+         # Build 16 * Lx * Ly * Lz sites, 4 * Lx * Ly * Lz up-tetrahedra, 4 * Lx * Ly * Lz down-tetrahedra
+         n_cells = self.lx * self.ly * self.lz
+@@ -876,7 +895,7 @@ class PyrochloreSpinIceModel:
+         b_hat = (self.field_tesla / b_norm) if has_b else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+         chi_molar_scale = 3.0 * (self.mu_eff_muB ** 2) * CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL
+ 
+-        t_arr = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
++        t_arr = _positive_temperatures(temperatures_K)
+         e_per_spin = np.zeros_like(t_arr)
+         cv_per_spin = np.zeros_like(t_arr)
+         s_per_spin = np.zeros_like(t_arr)
+@@ -1151,7 +1170,7 @@ class PyrochloreSpinIceModel:
+                         for _ in range(n_s):
+                             idx = rng.next_index(n_s)
+                             de = -2.0 * float(sig_k[idx]) * float(fld_k[idx])
+-                            if de <= 0.0 or rng.next_uniform_open() < math.exp(-min(700.0, beta * de)):
++                            if de <= _DE_TIE_K or rng.next_uniform_open() < math.exp(-min(700.0, beta * de)):
+                                 flip_spin(k_idx, idx)
+                                 total_single_flips += 1
+ 
+@@ -1209,7 +1228,7 @@ class PyrochloreSpinIceModel:
+                                 for ib in range(ia + 1, len(cyc)):
+                                     sb = cyc[ib]
+                                     de_loop += 4.0 * kernel_entry(sa, sb) * s_a_v * float(sig_k[sb])
+-                            if de_loop <= 1.0e-13 or rng.next_uniform_open() < math.exp(-min(700.0, beta * de_loop)):
++                            if de_loop <= _DE_TIE_K or rng.next_uniform_open() < math.exp(-min(700.0, beta * de_loop)):
+                                 for sa in cyc:
+                                     flip_spin(k_idx, sa)
+                                 total_loop_accepts += 1
+@@ -1413,14 +1432,14 @@ class PyrochloreSpinIceModel:
+         if int(max_snapshots_per_T) < 0:
+             raise ValueError(f"max_snapshots_per_T must be non-negative, got {max_snapshots_per_T}.")
+ 
++        if int(n_meas) < 1 or int(n_therm) < 0:
++            raise ValueError(f"n_meas must be at least 1 and n_therm at least 0, got {n_meas} and {n_therm}.")
++
+         if temperatures_K is None:
+             # 28-replica grid spanning 60 K down to 0.15 K for accurate Ramirez entropy integration
+             t_grid = np.geomspace(60.0, 0.15, 28, dtype=np.float64)
+         else:
+-            t_raw = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+-            if np.any(t_raw <= 0.0):
+-                raise ValueError("All temperatures_K must be strictly positive.")
+-            t_grid = np.sort(t_raw)[::-1].copy()
++            t_grid = np.sort(_positive_temperatures(temperatures_K))[::-1].copy()
+ 
+         want_snaps = (int(snapshot_stride) > 0) and (int(max_snapshots_per_T) > 0)
+         eff_dense_corr = (self.n_spins <= 512) if dense_low_t_corr is None else bool(dense_low_t_corr)
+@@ -2678,9 +2697,7 @@ def simulate_spin_ice_17o_nmr(
+     gamma_17o = float(iso.gamma_MHz_per_T)  # -5.7718497 MHz / T
+     abs_gamma = abs(gamma_17o)
+ 
+-    t_req = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
+-    if np.any(t_req <= 0.0):
+-        raise ValueError("temperatures_K must be strictly positive.")
++    t_req = _positive_temperatures(temperatures_K)
+     # Augment with high-T Parallel-Tempering anchor replicas if max(T) < 12 K so low-T ice states thermalize thoroughly!
+     t_anchors = [24.0, 12.0, 6.0, 3.0] if float(np.max(t_req)) < 10.0 else []
+     t_union = np.unique(np.round(np.concatenate([t_req, np.asarray(t_anchors, dtype=np.float64)]), 8))
+diff --git a/tests/test_wp49_audit_regressions.py b/tests/test_wp49_audit_regressions.py
+new file mode 100644
+index 0000000..7a0fe29
+--- /dev/null
++++ b/tests/test_wp49_audit_regressions.py
+@@ -0,0 +1,116 @@
++# Copyright (c) 2026 Kentaro KITAGAWA
++# SPDX-License-Identifier: MIT
++"""Regression tests for WP49 (V28-1 to V28-3), and for repairs of WP47 and WP48 that no test noticed when removed."""
++
++from __future__ import annotations
++
++import inspect
++import math
++import unittest
++import warnings
++
++import numpy as np
++
++import equipoise as eq
++from equipoise.spin_ice import (
++    PyrochloreSpinIceModel,
++    build_ewald_dipolar_matrix_K,
++    simulate_spin_ice_17o_nmr,
++)
++
++
++def _energy(m: eq.SpinModelSpec) -> float:
++    return float(eq.run_experiment(m, solver="ed", compute_gap=False)["observables"]["energy"])
++
++
++class TestWP49SpinIce(unittest.TestCase):
++    def test_v28_1_run_does_not_depend_on_the_last_digits_of_the_couplings(self) -> None:
++        # definition: the splitting parameter of the Ewald sum is not physical; energy changes of exactly zero are common
++        # in small cells, and their rounding (which depends on the number of BLAS threads) must not change the run.
++        cell = dict(lx=1, ly=1, lz=2, material_preset="dy2ti2o7", demag_factor=1.0 / 3.0)
++        a, b = PyrochloreSpinIceModel(**cell), PyrochloreSpinIceModel(**cell, ewald_alpha=2.5)
++        self.assertFalse(np.array_equal(a.kernel_total_K, b.kernel_total_K))
++        self.assertLess(float(np.max(np.abs(a.kernel_total_K - b.kernel_total_K))), 1.0e-11)
++        for use_cpp in (True, False):
++            for seed in range(4):
++                x, y = (
++                    m.run_cmc([4.0, 2.0, 1.0], n_therm=20, n_meas=60, seed=seed, use_cpp=use_cpp) for m in (a, b)
++                )
++                np.testing.assert_array_equal(x["final_sigmas_all_T"], y["final_sigmas_all_T"])
++                np.testing.assert_allclose(x["energy_per_spin_K"], y["energy_per_spin_K"], atol=1.0e-10)
++
++    def test_v28_2_inputs_without_a_meaning_are_refused(self) -> None:
++        base = dict(lx=1, material_preset="dy2ti2o7")
++        for name in ("J_global_K", "J2_global_K", "J3a_global_K", "J3b_global_K", "D_dipolar_K", "mu_eff_muB",
++                     "lattice_a_angstrom", "J_nn_override_K", "field_tesla"):
++            for value in (math.nan, math.inf):
++                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
++                    PyrochloreSpinIceModel(**base, **{name: (0.0, value, 0.0) if name == "field_tesla" else value})
++        m = PyrochloreSpinIceModel(**base)
++        for bad in (math.nan, math.inf, 0.0, -1.0):
++            with self.subTest(temperature=bad):
++                self.assertRaises(ValueError, m.run_cmc, [bad, 1.0], n_therm=1, n_meas=2)
++                self.assertRaises(ValueError, m.exact_partition_function_thermodynamics, [bad, 1.0])
++                self.assertRaises(ValueError, simulate_spin_ice_17o_nmr, m, temperatures_K=[bad])
++        self.assertRaises(ValueError, m.run_cmc, [1.0], n_therm=1, n_meas=0)
++        self.assertRaises(ValueError, m.run_cmc, [1.0], n_therm=-1, n_meas=2)
++
++    def test_v28_3_no_argument_without_effect(self) -> None:
++        self.assertNotIn("exclude_self", inspect.signature(build_ewald_dipolar_matrix_K).parameters)
++
++    def test_as_many_configurations_as_spins(self) -> None:
++        # An (N, N) array of +-1 is a stack of N configurations, whatever its number type (V27-2).
++        m = PyrochloreSpinIceModel(lx=1, material_preset="dy2ti2o7")
++        conf = np.random.default_rng(4).choice([-1, 1], size=(m.n_spins, m.n_spins))
++        fft = m.compute_3d_fft_structure_factor(conf.astype(float), q_zones=1)
++        for idx in ((0, 1, 1), (0, 0, 1), (0, 0, 0)):
++            q = 2.0 * math.pi * np.array([fft[k][i] for k, i in zip(("h_rlu", "k_rlu", "l_rlu"), idx)])
++            amp = (conf * np.exp(-1j * (m.positions @ q))) @ m.easy_axes  # analytic: direct sum
++            want = np.sum(np.abs(amp) ** 2, axis=1) - np.abs(amp @ q) ** 2 / float(q @ q)
++            self.assertAlmostEqual(float(fft["s_perp_3d"][idx]), float(np.mean(want)) / m.n_spins, places=9)
++        for dtype in (np.int8, np.int64):
++            other = m.compute_3d_fft_structure_factor(conf.astype(dtype), q_zones=1)
++            np.testing.assert_allclose(other["s_perp_3d"], fft["s_perp_3d"], atol=1.0e-12)
++        self.assertEqual(m.compute_local_fields(conf, site="b_site")["n_snapshots"], m.n_spins)
++        frozen = np.tile(conf[0], (m.n_spins, 1)) * conf[0][:, None]  # integers: N configurations, not a matrix
++        self.assertEqual(m.compute_local_fields(frozen, site="b_site")["n_snapshots"], m.n_spins)
++
++    def test_nmr_without_a_model_runs_the_shape_that_was_given(self) -> None:
++        # The Monte Carlo run uses the factor too, not only the local fields (V27-3): same numbers as with the model.
++        kw = dict(temperatures_K=(4.0, 8.0, 16.0), n_therm=20, n_meas=100, n_snapshots_per_T=10, seed=4)
++        mod = dict(lx=1, material_preset="ho2ti2o7", field_tesla=(0.1, 0.1, 0.4), demag_factor=(0.1, 0.3, 0.6))
++        a = simulate_spin_ice_17o_nmr(None, **mod, **kw)
++        b = simulate_spin_ice_17o_nmr(PyrochloreSpinIceModel(**mod), **kw)
++        c = simulate_spin_ice_17o_nmr(PyrochloreSpinIceModel(**{**mod, "demag_factor": 0.0}), demag_factor=mod["demag_factor"], **kw)
++        ice = [np.array([[rec["ice_rule_fraction"], rec["single_monopole_density"]] for rec in r["results_per_T"]]) for r in (a, b, c)]
++        np.testing.assert_array_equal(ice[0], ice[1])
++        self.assertGreater(float(np.max(np.abs(ice[0] - ice[2]))), 1.0e-3)  # control: another shape gives another run
++
++
++class TestWP49SpinModelSpec(unittest.TestCase):
++    def test_v26_1_marker_of_an_intended_zero_exchange_goes_with_J(self) -> None:
++        ladder = dict(family="tj_lattice", l1=2, l2=2, bc_y="open", n_holes=2)
++        zero = eq.SpinModelSpec(**ladder, J=0.0, metadata={"allow_zero_J": True})
++        never = eq.SpinModelSpec(**ladder)
++        self.assertGreater(abs(_energy(zero) - _energy(never)), 1.0e-2)
++        self.assertLess(abs(_energy(zero.with_param("J", None)) - _energy(never)), 1.0e-9)
++
++    def test_v26_2_every_family_without_sectors(self) -> None:
++        for family, size in (
++            ("heisenberg_xyz_chain", dict(n_sites=4)), ("triangular_2d", dict(l1=3, l2=2)), ("kagome_2d", dict(l1=1, l2=1)),
++            ("shastry_sutherland_2d", dict(l1=1, l2=1)), ("kitaev_honeycomb", dict(l1=2, l2=2)),
++            ("kitaev_heisenberg", dict(l1=2, l2=2)), ("jkgamma_j3", dict(l1=2, l2=2)), ("toric_code_2d", dict(l1=2, l2=2)),
++            ("tv_chain_1d", dict(n_sites=6)), ("bose_hubbard_1d", dict(n_sites=4)),
++        ):
++            with self.subTest(family=family):
++                eq.SpinModelSpec(family=family, **size)
++                self.assertRaisesRegex(ValueError, "sz_target", eq.SpinModelSpec, family=family, **size, two_sz=2)
++        with self.assertWarnsRegex(UserWarning, "sz_target"):
++            eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, sz_target=0, pinning_field=0.4)
++        with warnings.catch_warnings():
++            warnings.simplefilter("error")
++            eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, pinning_field=0.4)
++
++
++if __name__ == "__main__":
++    unittest.main()
