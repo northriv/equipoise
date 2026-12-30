@@ -126,7 +126,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 ```
 
 <!-- verification-matrix:begin -->
-*30 suites, 223 checks (30/30 suites passed, 19 weak checks). Of 89 modules, 89 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 167 s (cpp backend, `v0.11.0-119-g9975e1a`, 2026-12-30).*
+*30 suites, 223 checks (30/30 suites passed, 19 weak checks). Of 89 modules, 89 are under a strong check, 0 under weak checks only, 0 serve only as a reference, and 0 are in no suite. Total run time 166 s (cpp backend, `v0.11.0-123-g2331564`, 2026-12-30).*
 
 | Suite (`--suite`) | Modules compared | References (number of checks) | Worst measured / tolerance | Verdict |
 | :--- | :--- | :--- | :---: | :---: |
@@ -134,7 +134,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `toric` | `clifford`, `kitaev` ↔ `lab` (ED); `camps` ↔ `lab` (ED); `clifford` ↔ analytic | analytic 2 · independent 2 (2 exact) | 0 (`stabilizer_tableau_e0_vs_ed`) | ✅ declared |
 | `spin1` | `spin1` ↔ analytic; `spin1` ↔ `spin1`; `spin1` ↔ literature (ED); `spin1` ↔ literature | analytic 1 · independent 2 · literature 3 (2 exact) | 0.21 (`heisenberg_bulk_e0_vs_white_huse1993`) | ✅ declared |
 | `fermion` | `fermion` ↔ `fermion` (ED); `kondo` ↔ `kondo` (ED) | independent 3 (3 exact) | 0 (`hubbard_fermionic_camps_e0_vs_ed`) | ✅ declared |
-| `thermo` | `ftlm` ↔ analytic; `sectors` ↔ `ftlm` (ED); `purification` ↔ `ftlm` (ED); `metts` ↔ `ftlm` (ED); `ftlm` ↔ `sectors` (ED); `sectors` ↔ literature (ED) | analytic 2 · independent 8 (8 exact, 1 weak) · literature 2 (2 exact) | 0.53 (`heisenberg_chain_c_max_klumper_johnston_2000`) | ✅ mixed |
+| `thermo` | `ftlm` ↔ analytic; `sectors` ↔ `ftlm` (ED); `purification` ↔ `ftlm` (ED); `metts` ↔ `ftlm` (ED); `ftlm` ↔ `sectors` (ED); `sectors` ↔ literature (ED) | analytic 2 · independent 8 (8 exact) · literature 2 (2 exact) | 0.53 (`heisenberg_chain_c_max_klumper_johnston_2000`) | ✅ declared |
 | `dynamics` | `thermo_dynamics` ↔ `thermo_dynamics` (ED) | independent 2 (2 exact) | 0.17 (`barthel_tfd_wightman_vs_lehmann`) | ✅ declared |
 | `cef` | `downfolding`, `single_ion` ↔ analytic; `purification` ↔ `multiplet_lattice` (ED); `effective_models`, `downfolding` ↔ analytic; `downfolding`, `single_ion` ↔ literature; `single_ion` ↔ literature | analytic 2 · independent 1 (1 exact) · literature 3 | 0.23 (`fock_sw_vs_rau_lee_kee`) | ✅ declared |
 | `impurity` | `dmft` ↔ `impurity` (ED); `dmft` ↔ analytic; `dmft` ↔ self-consistency | analytic 1 · independent 1 (1 exact) · self-consistency 1 (1 weak) | 0.13 (`bethe_dmft_fixed_point_residual`) | ✅ mixed |
@@ -147,7 +147,7 @@ PYTHONPATH=src:cpp python3 -m equipoise compare-dynamics --model heisenberg_xyz_
 | `rpa` | `fluctuation_pairing` ↔ `fluctuation_pairing`; `fluctuation_pairing` ↔ analytic; `fluctuation_pairing` ↔ self-consistency; `fluctuation_pairing` ↔ literature; `fluctuation_pairing`, `fluctuation_eliashberg`, `fluctuation_flex_gap` ↔ `multilayer_hubbard`, `tj_model` (ED) | analytic 1 · independent 2 (1 exact) · literature 1 · self-consistency 2 (2 weak) | 3.3e-06 (`gap_equation_eigen_residual`) | ✅ mixed |
 | `tpq` | `tpq` ↔ `ftlm` (ED); `tpq` ↔ `thermo_dynamics` (ED); `mps_dynamics`, `camps` ↔ `mps_dynamics` (ED); `mps_dynamics` ↔ `camps`; `mps_dynamics` ↔ analytic | analytic 1 · independent 5 (4 exact) | 0.38 (`zero_t_first_moment_chebyshev_vs_tdvp2`) | ✅ declared |
 | `continuation` | `analytic_continuation` ↔ `dmft` (ED); `analytic_continuation` ↔ analytic; `fluctuation_flex` ↔ `fluctuation_dynamic` (free-fermion exact); `fluctuation_flex`, `analytic_continuation` ↔ analytic | analytic 3 · independent 4 (4 exact, 3 weak) | 0.55 (`flex_weak_coupling_sigma_vs_direct_second_order`) | ✅ mixed |
-| `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman` (ED); `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 · independent 2 (1 exact) | 0.31 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ declared |
+| `rixs` | `rixs_raman`, `kitaev` ↔ `rixs_raman` (ED); `rixs_raman` ↔ analytic; `rixs_raman` ↔ `rixs_raman` | analytic 2 (1 weak) · independent 2 (1 exact) | 0.31 (`kramers_heisenberg_vs_ucl_rixs`) | ✅ mixed |
 | `sdw` | `broken_symmetry_rpa` ↔ analytic; `broken_symmetry_rpa` ↔ self-consistency; `broken_symmetry_rpa` ↔ `broken_symmetry_rpa` | analytic 1 · independent 1 · self-consistency 2 (2 weak) | 0.17 (`hf_finite_difference_vs_longitudinal_rpa`) | ✅ mixed |
 | `sse` | `sse_qmc` ↔ `ftlm` (ED); `sse_qmc` ↔ in-suite ED; `sse_qmc` ↔ literature; `sse_qmc`, `analytic_continuation` ↔ self-consistency; `sse_qmc` ↔ analytic | analytic 1 · independent 5 (5 exact) · literature 1 · self-consistency 1 (1 weak) | 0.47 (`sse_chi_parallel_vs_exact_gibbs`) | ✅ mixed |
 | `tj` | `tj_model` ↔ `tj_model` (ED); `effective_models`, `tj_model`, `multilayer_hubbard` ↔ analytic; `multilayer_hubbard` ↔ `lattice_graph` (ED); `tj_model` ↔ in-suite ED; `purification` ↔ `tj_model` (ED); `tj_model`, `effective_models` ↔ `multilayer_hubbard` (ED) | analytic 2 · independent 6 (6 exact) | 0.17 (`sw_3site_energy_order`) | ✅ declared |
