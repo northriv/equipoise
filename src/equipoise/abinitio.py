@@ -1608,6 +1608,11 @@ def parse_cif_structure(
     into a validated `CrystalStructure`, with full Wyckoff orbit provenance (`wyckoff_orbits`)
     and optional Bravais centering reduction (`reduce_to_primitive=True` for `A, B, C, I, F` cells
     while keeping global Cartesian crystal axes `(a, b, c*)` unrotated!).
+
+    Occupancies: a site with occupancy 0 is not an atom and is left out (`skipped_zero_occupancy_sites`).
+    `CrystalStructure` holds one atom per position; when several listed sites share a position (mixed
+    occupancy), the first one listed is kept, the others are dropped, and `shared_position_conflicts`
+    and `warnings` name both. The composition is then not that of the CIF.
     """
     txt = _read_text_or_path(text_or_path)
     mag_elems = {_strip_element_symbol(e) for e in magnetic_elements}
@@ -1782,6 +1787,9 @@ def parse_cif_structure(
     sites_out: List[CrystalSite] = []
     wyckoff_orbits: List[Dict[str, Any]] = []
     partial_occupancy_warnings: List[str] = []
+    skipped_zero_occupancy: List[str] = []
+    shared_position_conflicts: List[Dict[str, Any]] = []
+    site_row: List[int] = []  # row of the CIF loop each entry of `sites_out` came from
 
     def _wrap01(f_vec: np.ndarray) -> np.ndarray:
         w = f_vec - np.floor(f_vec)
@@ -1798,12 +1806,17 @@ def parse_cif_structure(
             dtype=np.float64,
         )
         occ = _parse_cif_float(row[col_occ]) if col_occ >= 0 else 1.0
+        if occ == 0.0:
+            skipped_zero_occupancy.append(raw_lbl)
+            partial_occupancy_warnings.append(f"Wyckoff site {raw_lbl} ({elem}) has occupancy 0 and was left out.")
+            continue
         if abs(occ - 1.0) > 1.0e-3:
             partial_occupancy_warnings.append(
                 f"Wyckoff site {raw_lbl} ({elem}) has partial occupancy {occ:.4f} != 1.0."
             )
 
         orbit_indices: List[int] = []
+        blocking_rows: List[int] = []
         for w_m, t_v in symops:
             f_conv = _wrap01(w_m @ f_asym + t_v)
             r_cart = f_conv @ lat_conv
@@ -1818,11 +1831,14 @@ def parse_cif_structure(
                 d_ang = float(np.linalg.norm(df @ lat_target))
                 if d_ang <= float(symprec_angstrom):
                     is_dup = True
+                    if site_row[existing.index] != r_idx and site_row[existing.index] not in blocking_rows:
+                        blocking_rows.append(site_row[existing.index])
                     break
             if is_dup:
                 continue
 
             new_idx = len(sites_out)
+            site_row.append(r_idx)
             sites_out.append(
                 CrystalSite(
                     index=new_idx,
@@ -1835,6 +1851,17 @@ def parse_cif_structure(
                 )
             )
             orbit_indices.append(new_idx)
+
+        for b_row in blocking_rows:
+            kept_lbl = atom_rows[b_row][col_lbl] if col_lbl >= 0 else f"site_{b_row + 1}"
+            kept_el = _strip_element_symbol(atom_rows[b_row][col_sym] if col_sym >= 0 else kept_lbl)
+            shared_position_conflicts.append(
+                {"kept": kept_lbl, "kept_element": kept_el, "dropped": raw_lbl, "dropped_element": elem}
+            )
+            partial_occupancy_warnings.append(
+                f"Site {raw_lbl} ({elem}) shares a position with {kept_lbl} ({kept_el}); only {kept_lbl} was kept, "
+                "so the composition of the structure is not that of the CIF."
+            )
 
         if orbit_indices:
             wyckoff_orbits.append(
@@ -1881,6 +1908,8 @@ def parse_cif_structure(
         "formula_units_Z": gcd_use,
         "wyckoff_orbits": wyckoff_orbits,
         "num_symops": len(symops),
+        "skipped_zero_occupancy_sites": skipped_zero_occupancy,
+        "shared_position_conflicts": shared_position_conflicts,
         "warnings": partial_occupancy_warnings,
     }
 
@@ -7682,6 +7711,7 @@ def parse_qe_atomic_proj_wannier(
     min_svd_singular_value: float = 1.0e-3,
     hopping_cutoff: float = 1.0e-6,
     alat_angstrom: float | None = None,
+    weak_projection_singular_value: float = 0.1,
 ) -> Dict[str, Any]:
     r"""
     One-shot SVD Lowdin projected-Wannier `H(R)` reconstruction directly from a Quantum ESPRESSO
@@ -7737,6 +7767,17 @@ def parse_qe_atomic_proj_wannier(
         `max_band_projection_eigenvalue_error_eV` is in this mode the largest distance of a model
         eigenvalue from the nearest DFT eigenvalue. The window edges and widths are choices: report
         them and check the sensitivity of the result to them.
+
+    Checking the selected bands: `max_band_projection_eigenvalue_error_eV` of `"top_weight"` compares the
+    model with the bands that were selected. It is of the order of rounding errors for any selection, right
+    or wrong, and says nothing about whether these are the bands of the target orbitals. The quantity that
+    does is the smallest singular value `s` of `A_sub(k)`: `s^2` is the weight, inside the selected bands, of
+    the combination of target orbitals they describe worst (1 for a complete description). Below
+    `min_svd_singular_value` the function refuses. Below `weak_projection_singular_value` (default 0.1, that
+    is 1 % of the weight) it returns the model with an entry in `warnings` and the `k` indices (from 0, in
+    the order of the file) in `weak_projection_k_indices`: typically a deep ligand band was taken in place
+    of a target band. Raise the lower edge of `energy_window_eV` or use `"smooth_window"`, and compare with
+    the DFT bands near `E_F`. A value above the threshold does not prove that the selection is right.
 
     Orbital orientation: `projwfc.x` labels real harmonics in the Cartesian axes of the cell. In a
     sqrt(2) x sqrt(2) cell the metal-ligand bonds are rotated by 45 degrees, and the sigma-bonding
@@ -8387,12 +8428,28 @@ def parse_qe_atomic_proj_wannier(
             if err_k > max_fourier_err:
                 max_fourier_err = err_k
 
+    svals = np.array(min_svals)  # in the k order of the file
+    weak_k = [int(i) for i in np.where(~(svals >= float(weak_projection_singular_value)))[0]]
+    out_warnings: List[str] = []
+    if weak_k:
+        ik_w = int(np.argmin(svals))
+        out_warnings.append(
+            f"weak_atomic_projection: at {len(weak_k)} of {nk} k points the selected bands hold less than "
+            f"{100.0 * float(weak_projection_singular_value) ** 2:.2g} % of the weight of some combination of the target "
+            f"orbitals (smallest singular value {svals[ik_w]:.3g} at k index {ik_w} of the file). The band selection is "
+            "probably wrong there; narrow energy_window_eV or use band_selection='smooth_window', and compare with the "
+            "DFT bands."
+        )
+
     return {
         "wtb": wtb,
         "fermi_energy_eV": ef_eV,
         "energy_unit": energy_unit,
         "mean_subspace_weight": float(np.mean(mean_weights)),
         "min_svd_singular_value": float(np.min(min_svals)),
+        "min_svd_k_index": int(np.argmin(svals)),
+        "weak_projection_k_indices": weak_k,
+        "warnings": out_warnings,
         "max_band_projection_eigenvalue_error_eV": float(max_eig_err),
         "max_grid_fourier_eigenvalue_error_eV": float(max_fourier_err),
         "sublattice_gauge_sign": float(sgn_chosen),
