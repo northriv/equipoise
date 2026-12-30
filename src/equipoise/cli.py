@@ -866,6 +866,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  WARNING         = {cert['fock_cutoff_warning']}")
             if ob.get("ground_state_warning"):
                 print(f"  WARNING         = {ob['ground_state_warning']}")
+            if ob.get("free_majorana_caveat"):
+                print(f"  Caveat          = {ob['free_majorana_caveat']}")
             if ob.get("regime_diagnosis"):
                 print(f"  Impurity regime = {ob['regime_diagnosis']}")
             if ob.get("phase_diagnosis"):
@@ -942,7 +944,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             print(f"1D Parameter Scan [{spec.family}, P={spec.P}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
-            s0 = s_list[0]
             for note in spec._unused_input_notes:
                 print(f"  WARNING: {note}")
             _print_ground_state_warnings(
@@ -955,10 +956,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for pt in res["points"]
                 for sk in s_list
             )
-            for pt in res["points"]:
-                r0 = pt["runs"][s0]
+            for pt, sk in ((pt, sk) for pt in res["points"] for sk in s_list):
+                r0 = pt["runs"][sk]
+                lead = f"{args.param} = {pt['param_value']:+7.4f}" + ("" if len(s_list) == 1 else f" | {sk}")
                 if not r0.get("eligible"):
-                    print(f"  {args.param} = {pt['param_value']:+7.4f} | {s0} REFUSED ({r0.get('reason')})")
+                    print(f"  {args.param} = {pt['param_value']:+7.4f} | {sk} REFUSED ({r0.get('reason')})")
                     continue
                 ob = r0.get("observables", {})
                 e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
@@ -969,7 +971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     pba = ob.get("pair_interband_BA_conn")
                     pxy = ob.get("pair_intralayer_perp_disjoint_mean")
                     print(
-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                        f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
                         f"P_perp(1) = {pp if pp is not None else 0.0:+.5f} | P_BA = {pba if pba is not None else 0.0:+.5f} | "
                         f"P_intra_xy = {pxy if pxy is not None else 0.0:+.5f} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
                     )
@@ -979,7 +981,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         prl_c = ob.get("pair_rung_leg_cross_conn_sum")
                         sg_s = f"{ob['spin_gap']:.4f}" if isinstance(ob.get("spin_gap"), (int, float)) else "N/A"
                         print(
-                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                            f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
                             f"P_rung = {pr_c if pr_c is not None else 0.0:+.5f} | P_rl = {prl_c if prl_c is not None else 0.0:+.5f} | "
                             f"spin_gap = {sg_s} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
                         )
@@ -987,7 +989,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         p_conn = ob.get("pair_swave_conn_nonlocal_sum", ob.get("pair_triplet_pwave_conn_nonlocal_sum"))
                         p_str = f"{p_conn:+.5f}" if isinstance(p_conn, (int, float)) else "N/A"
                         print(
-                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                            f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
                             f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
                         )
                 elif spec.is_spin1:
@@ -995,7 +997,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     szb = ob.get("staggered_zz_bulk", 0.0)
                     ds = ob.get("spt_entanglement_doublet_splitting", 0.0)
                     print(
-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
+                        f"  {lead} | E/L = {e_str} | "
                         f"O_str^z = {oz:+.5f} | (-1)^r<SzSz> = {szb:+.5f} | |p0-p1| = {ds:.4f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
                     )
                 elif spec.is_bosonic:
@@ -1003,12 +1005,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     kl = ob.get("luttinger_K_est", 0.0)
                     vn = ob.get("onsite_number_variance", 0.0)
                     print(
-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
+                        f"  {lead} | E/L = {e_str} | "
                         f"f_cond = {fc:.5f} | K_LL = {kl:.5f} | Var(n) = {vn:.5f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
                     )
                 else:
                     print(
-                        f"  {args.param} = {pt['param_value']:+7.4f} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
+                        f"  {lead} | ||[H,W_p]|| = {pt['max_flux_commutator_hs_norm']:.4f} | "
                         f"E/P = {e_str} | <W_p> = {w_str} | gap = {g_str}"
                     )
         return 0
