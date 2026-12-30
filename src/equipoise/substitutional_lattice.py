@@ -37,6 +37,7 @@ from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -229,6 +230,13 @@ def get_builtin_host_cif(name: str) -> str:
     return _BUILTIN_HOST_CIFS[key]
 
 
+def _structure_with_warnings(parsed: Mapping[str, Any]) -> CrystalStructure:
+    """The structure of a parsed CIF; what the reader left out or changed is told as a `UserWarning`."""
+    for msg in parsed["warnings"]:
+        warnings.warn(f"CIF {parsed['data_block'] or 'structure'}: {msg}", UserWarning, stacklevel=3)
+    return parsed["structure"]
+
+
 def resolve_crystal_structure(
     structure_or_cif: CrystalStructure | str | Path,
     *,
@@ -239,16 +247,16 @@ def resolve_crystal_structure(
         return structure_or_cif
     if isinstance(structure_or_cif, Path):
         txt = structure_or_cif.read_text(encoding="utf-8")
-        return parse_cif_structure(txt, reduce_to_primitive=reduce_to_primitive)["structure"]
+        return _structure_with_warnings(parse_cif_structure(txt, reduce_to_primitive=reduce_to_primitive))
     if isinstance(structure_or_cif, str):
         s = structure_or_cif.strip()
         if s.lower() in _BUILTIN_HOST_CIFS:
-            return parse_cif_structure(_BUILTIN_HOST_CIFS[s.lower()], reduce_to_primitive=reduce_to_primitive)["structure"]
-        if "data_" in s or "_cell_length_a" in s:
-            return parse_cif_structure(s, reduce_to_primitive=reduce_to_primitive)["structure"]
+            return _structure_with_warnings(parse_cif_structure(_BUILTIN_HOST_CIFS[s.lower()], reduce_to_primitive=reduce_to_primitive))
+        if "data_" in s or "_cell_length_a" in s or "_cell.length_a" in s:
+            return _structure_with_warnings(parse_cif_structure(s, reduce_to_primitive=reduce_to_primitive))
         p = Path(s)
         if p.exists():
-            return parse_cif_structure(p.read_text(encoding="utf-8"), reduce_to_primitive=reduce_to_primitive)["structure"]
+            return _structure_with_warnings(parse_cif_structure(p.read_text(encoding="utf-8"), reduce_to_primitive=reduce_to_primitive))
         raise ValueError(f"Could not resolve {structure_or_cif!r} as preset name, CIF path, or CIF text.")
     raise TypeError(f"Expected CrystalStructure, preset name, or CIF path/text, got {type(structure_or_cif).__name__}.")
 
