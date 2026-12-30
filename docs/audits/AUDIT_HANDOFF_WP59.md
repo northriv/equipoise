@@ -13,7 +13,7 @@
 |---|---|---|---|
 | `V37-1` | 2 | `tj_lattice` で `J_prime` を使っているのに、「使われず、無視される」と警告する | 2×2、`J_prime` = 1.28: エネルギーは −2.53 → −3.13 と変わる |
 | `V37-2` | 2 | 表示されるハミルトニアンに、エネルギーを変える項がない。結合を並べて渡した t-J 模型では、違う値を表示する | t = 2 の鎖に「−1.0000」と表示する |
-| `V37-3` | 2 | `scan_parameter` の `mps` と `camps` で、「既定の Sᶻ だけを解いた」という警告が消える（5 つの模型） | `hubbard_1d`、hz = 4.76: −1.953（正しくは −9.524） |
+| `V37-3` | 2 | C++ つきのとき、`scan_parameter` の `mps` と `camps` で、「既定の Sᶻ だけを解いた」という警告が消える（5 つの模型） | `hubbard_1d`、hz = 4.76: −1.953（正しくは −9.524） |
 | `V37-4` | 2 | 不純物だけの磁場 `hz_imp` と、層ごとの磁場 `layer_fields` で、同じ警告が出ない | 不純物 3 サイト、`hz_imp` = −5: −4.617（正しくは −6.546） |
 | `V37-5` | 2 | `tj_lattice` が `Gamma` と `J3` を黙って捨てる。ほかのフェルミオン模型は断る | 警告なし → 断る |
 | `V37-6` | 1 | 結合を並べて渡す模型が、`J`、`Gamma`、`J3`、`Dm`、`V_imp` などを黙って捨てる | 4 サイトの鎖、`Dm` = (0, 0, 0.5): −1.616（正しくは −1.744） |
@@ -33,7 +33,8 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp59.py              # 全件�
 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp59.py V37-6        # 一部だけ
 ```
 
-- `23223fa` では、10 件とも FAIL です。
+- `23223fa` では、C++ つきで 10 件とも FAIL です（種 37、5、77。`V37-8` は種によらないので 1 回だけ）。
+- 純 Python の `23223fa` では、`V37-3` だけ PASS します。C++ の経路だけの問題だからです。ほかの 9 件は FAIL です（種 37）。`V37-3` の修正は、C++ つきで確かめてください。
 - 直したら、少なくとも 3 つの種で、C++ 拡張のある環境とない環境の両方で通してください。
 - 値を合わせるために、コードや合格判定を調整しないでください。
 
@@ -82,7 +83,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp59.py V37-6        # 一部�
 
 ### `V37-3`、`V37-4` 「既定の Sᶻ だけを解いた」という警告（重要度 2）
 
-- **`V37-3`**: `scan_parameter` は、`mps` と `camps` をまとめて計算する別の経路を使います（`lab.py:8350`）。この経路は証明書を自分で作るので、`run_experiment` で足した警告（`lab.py:7225`）が入りません。`hubbard_1d`、`hubbard_2d`、`multilayer_hubbard_2d`、`kondo_lattice_1d`、`periodic_anderson_1d` で起きます。`ed` では出ます。
+- **`V37-3`**: C++ 拡張があると、`scan_parameter` は `mps` と `camps` の全部の点をまとめて計算します（`lab.py:8350`）。この経路は証明書を自分で作るので、`run_experiment` で足した警告（`lab.py:7225`）が入りません。`hubbard_1d`、`hubbard_2d`、`multilayer_hubbard_2d`、`kondo_lattice_1d`、`periodic_anderson_1d` で起きます。`ed` のときと、C++ 拡張がないときは出ます。スピン 1 の鎖と `anderson_impurity_1d` も同じ経路を使いますが、警告は出ます。
 - **`V37-4`**: 判定が、一様な磁場しか見ていません。`anderson_impurity_1d` の `hz_imp` と、`tj_lattice`、`multilayer_hubbard_2d` の `metadata["layer_fields"]` でも、別の Sᶻ が低くなります。
 
 **直し方。** 試作は、判定を関数 1 つにまとめ、両方の経路から呼びます。
@@ -149,5 +150,6 @@ git apply docs/audits/candidate_fixes_wp59.patch
 ```
 
 - 変えるファイルは、`src/equipoise/lab.py`、`src/equipoise/cli.py`、`tests/test_wp58_audit_regressions.py` です。`tests/test_wp59_audit_regressions.py` を足します。
-- 足したテスト 8 件は、`23223fa` ではすべて失敗し、試作ではすべて通ります（17 秒）。
-- 合格判定と全テストの結果: **確認中**です。終わったらここに書きます。
+- 足したテスト 8 件は、C++ つきの `23223fa` ではすべて失敗し、試作ではすべて通ります（17 秒）。純 Python の `23223fa` では、`V37-3` のテストだけ通ります。
+- 合格判定は、C++ つきと純 Python の両方で、種 37、5、77 の 10 件とも PASS です。WP58 の 7 件（種 36、5）と WP57 の 9 件も、C++ つきで PASS のままです。
+- 全テストの結果: **確認中**です。終わったらここに書きます。
