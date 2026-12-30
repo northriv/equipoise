@@ -54,6 +54,7 @@ from .kitaev3d import KitaevHyperhoneycomb3D
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
+    _spec_active_local_fields,
     analyze_model,
     compare_solvers,
     run_experiment,
@@ -457,6 +458,8 @@ def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
     if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.B_cubic or ())):
         return False, 0.0, 0
     if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.Dm or ())):
+        return False, 0.0, 0
+    if _spec_active_local_fields(sp) is not None:
         return False, 0.0, 0
     jx = float(sp.J if sp.Jx is None else sp.Jx)
     jy = float(sp.J if sp.Jy is None else sp.Jy)

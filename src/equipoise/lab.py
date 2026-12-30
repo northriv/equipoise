@@ -573,7 +573,7 @@ class SpinModelSpec:
     D: float | None = None
     hz: float | None = None
     hx: float | None = None
-    # Generalized d = n_max + 1 Bosonic lattice parameters (bose_hubbard_1d)
+    # Generalized d = n_max + 1 Bosonic lattice parameters (bose_hubbard_1d; note: on fixed-N hubbard_1d/hubbard_2d/tv_chain_1d sectors mu multiplies a constant particle count and does not shift within-sector energies)
     n_max: int = 3
     n_bosons: int | None = None
     mu: float = 0.0
@@ -950,6 +950,27 @@ class SpinModelSpec:
             for k_ferm in ("t", "mu", "eps_f", "V_hyb", "U", "V"):
                 if k_ferm in given and getattr(self, k_ferm) is not None and abs(float(getattr(self, k_ferm))) > 1.0e-15:
                     unused_params.append(f"{k_ferm}={getattr(self, k_ferm)}")
+        unused_by_family = {
+            "tv_chain_1d": ("J", "J_dimer", "U", "eps_f", "V_hyb"),
+            "hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb"),
+            "hubbard_2d": ("J", "J_dimer", "eps_f", "V_hyb"),
+            "multilayer_hubbard_2d": ("J", "J_dimer", "V", "eps_f", "V_hyb"),
+            "kondo_lattice_1d": ("J", "J_dimer", "U", "V", "eps_f", "V_hyb"),
+            "periodic_anderson_1d": ("J", "J_dimer", "V"),
+            "bose_hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb", "hx", "hz", "h111"),
+            "anderson_impurity_1d": ("J", "J_dimer", "V"),
+            "tj_lattice": ("eps_f", "V_hyb"),
+            "toric_code_2d": ("J", "J_dimer"),
+        }.get(self.family, ())
+        for k_un in unused_by_family:
+            if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
+                unused_params.append(f"{k_un}={getattr(self, k_un)}")
+        if self.family == "bose_hubbard_1d" and "B_cubic" in given and self.B_cubic is not None and any(
+            abs(float(x)) > 1.0e-15 for x in self.B_cubic
+        ):
+            unused_params.append(f"B_cubic={self.B_cubic}")
+        if self.family == "toric_code_2d" and "Dm" in given and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ())):
+            unused_params.append(f"Dm={self.Dm}")
         if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None and not (
             self.is_custom_spin_lattice or _family_takes_local_fields(self)
         ):
@@ -2118,6 +2139,8 @@ class SpinModelSpec:
             s += f" {fm.U:+.4f} sum_i n_{{i,up}} n_{{i,dn}}"
             if abs(fm.V) > 1e-15:
                 s += f" {fm.V:+.4f} sum_<ij> n_i n_j"
+            if abs(fm.hz) > 1e-15:
+                s += f" {-fm.hz:+.4f} sum_i S_i^z"
             return (
                 f"{s}   [{fm.lx}x{fm.ly}={fm.n_sites} sites, P={fm.P} modes, bc=({fm.bc_x},{fm.bc_y}), "
                 f"sector (N_up={fm.n_up}, N_dn={fm.n_down}), doping delta={fm.hole_doping:+.3f}]"
@@ -2130,6 +2153,8 @@ class SpinModelSpec:
             s += f" {self.U:+.4f} sum_i n_{{i,up}} n_{{i,dn}}"
             if abs(self.V) > 1e-15:
                 s += f" {self.V:+.4f} sum_<ij> n_i n_j"
+            if abs(fm.hz) > 1e-15:
+                s += f" {-fm.hz:+.4f} sum_i S_i^z"
             return f"{s}   [L={fm.n_sites} sites, P={fm.P} modes, sector (N_up={fm.n_up}, N_dn={fm.n_down}), doping delta={fm.hole_doping:+.3f}]"
         if self.family == "tv_chain_1d":
             fm = self.to_fermionic_model()
@@ -2169,9 +2194,10 @@ class SpinModelSpec:
             return s + "   [S = sigma/2]"
         if self.is_custom_fermion_lattice:
             fg = self.to_fermion_graph()
+            hz_str = f" {-fg.hz:+.4f} sum_i S_i^z" if abs(fg.hz) > 1e-15 else ""
             return (
                 f"H = -sum_<ij>,s t_ij (c_{{is}}^dag c_{{js}} + h.c.) + sum_i U_i n_{{i,up}} n_{{i,dn}} "
-                f"+ sum_<ij> V_ij n_i n_j + sum_<ij> J_ij S_i.S_j   "
+                f"+ sum_<ij> V_ij n_i n_j + sum_<ij> J_ij S_i.S_j{hz_str}   "
                 f"[{fg.label}: N_orb={fg.n_orbitals}, P={fg.P}, #hop={len(fg.hop_bonds)}, "
                 f"sector=({fg.n_up},{fg.n_down}) dim={fg.sector_dimension:,d}]"
             )
@@ -7197,6 +7223,28 @@ def _run_experiment_impl(
             )
         stat_err["sampling_warnings"] = sampling_warnings
 
+    if (
+        spec.family
+        in (
+            "hubbard_1d",
+            "hubbard_2d",
+            "multilayer_hubbard_2d",
+            "anderson_impurity_1d",
+            "kondo_lattice_1d",
+            "periodic_anderson_1d",
+            "tj_lattice",
+            "custom_fermion_lattice",
+        )
+        and abs(float(spec.resolved_b_cubic()[2])) > 1.0e-12
+        and spec.two_sz is None
+        and not ({"two_sz", "sz_target", "n_up", "n_down"} & spec._effective_explicit_keys())
+        and not obs.get("ground_state_warning")
+    ):
+        obs["ground_state_warning"] = (
+            "Only the default S^z sector was solved. In the longitudinal field a sector with another S^z can have a lower energy: "
+            "solve each two_sz and take the lowest energy to get the ground state."
+        )
+
     certificate: Dict[str, Any] = {
         "hermitian_verified": True,
         "hamiltonian_formula": spec.rendered_hamiltonian_formula(),
@@ -7223,7 +7271,7 @@ def _run_experiment_impl(
                 "ground_state_warning": obs.get("ground_state_warning"),
             }
             if obs.get("ground_state_missed")
-            else {}
+            else ({"ground_state_warning": obs["ground_state_warning"]} if obs.get("ground_state_warning") else {})
         ),
         "cross_checks": cross_checks,
         "finite_size_constraints": {

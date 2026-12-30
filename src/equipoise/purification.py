@@ -67,7 +67,7 @@ from .camps import (
     apply_clifford_gates_statevector,
 )
 from .frames import IdentityFrame, UnitaryFrame, resolve_named_frame
-from .lab import SpinModelSpec, build_pauli_hamiltonian
+from .lab import SpinModelSpec, _spec_active_local_fields, build_pauli_hamiltonian
 from .single_ion import spin_matrices
 from .spin1 import LocalHilbertSpace, LocalOperatorMPO, safe_svd
 from .stm import RunNode, scoped_solver_run, stm_check_stopped
@@ -3389,14 +3389,18 @@ def benchmark_purification_gauges(
         and abs(float(sp.Jx) - float(sp.Jy)) <= 1.0e-14
         and abs(float(sp.Jz or 0.0)) <= 1.0e-14
         and (sp.Dm is None or all(abs(float(x)) <= 1.0e-14 for x in sp.Dm))
-        and (sp.B_cubic is None or (abs(float(sp.B_cubic[0])) <= 1.0e-14 and abs(float(sp.B_cubic[1])) <= 1.0e-14))
+        # The closed form is the uniform chain in a uniform longitudinal field: no transverse field in any
+        # notation (B_cubic, hx, h111), no vacancy, no site-dependent field.
+        and bool(np.all(np.abs(np.asarray(sp.resolved_b_cubic(), dtype=np.float64)[:2]) <= 1.0e-14))
+        and not sp.vacancy_sites
+        and _spec_active_local_fields(sp) is None
     )
     dim_full = (3 ** sp.resolved_n_sites()) if sp.is_spin1 else (1 << min(30, sp.P))
 
     ref_info: Dict[str, Any]
     if is_open_xx:
         e_sc = energy_to_mev(1.0, str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV")
-        hz_eff = float(sp.B_cubic[2]) if sp.B_cubic is not None else 0.0
+        hz_eff = float(sp.resolved_b_cubic()[2])
         g_mat_ref, _, _ = _resolve_g_and_vv(
             sp,
             g_tensor_override=None,

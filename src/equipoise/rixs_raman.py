@@ -2627,10 +2627,12 @@ def compute_rixs_spectrum(
             r_nsc = proj_nsc_qw[:, None, :] * inv_z2[None, :, None]
 
         # 2. Spin-conserving SC (`Delta S = 0` bimagnon / 2-Majorana) channel via Hermitian real/imag
-        #    parts `V_c^{(cos)}(q)` and `V_c^{(sin)}(q)` of `V_c(q) = (1/sqrt(P)) sum_j exp(-i q . R_j) V_c^{(j)}`!
-        #    Note: for inversion-symmetric / real bond lattices (or when summing `|V^{(cos)}|^2 + |V^{(sin)}|^2`),
-        #    `<0 | V_c(q)^dag delta(w - (H - E_0)) V_c(q) | 0> = I[V_c^{(cos)}] + I[V_c^{(sin)}]` (up to chiral cross-term,
-        #    computed via `(V^{(cos)} +- V^{(sin)})` polarization if needed; on inversion-symmetric lattices cross-term == 0!).
+        #    parts `V_c^{(cos)}(q)` and `V_c^{(sin)}(q)` of `V_c(q) = (1/sqrt(P)) sum_j exp(-i q . R_j) V_c^{(j)}`.
+        #    Note: `<0 | V_c(q)^dag delta(w - (H - E_0)) V_c(q) | 0> = I[V_c^{(cos)}] + I[V_c^{(sin)}] + 2 Im <0| V_c^{(cos)} delta(...) V_c^{(sin)} |0>`.
+        #    Exact Lanczos (`ucl_ed`) evaluates the full complex operator `V_c^{(cos)} - i V_c^{(sin)}`, whereas real scalar
+        #    Chebyshev (`ucl_camps_chebyshev`) sums `I[V_c^{(cos)}] + I[V_c^{(sin)}]` (the `(q, -q)` mean; real combinations
+        #    `V_c^{(cos)} +- V_c^{(sin)}` only yield `Re`, not `Im`, so the odd-in-`q` cross-term is zero only when inversion
+        #    or time-reversal symmetry holds, and emits a warning otherwise).
         r_sc = np.zeros((n_q, n_win, n_wl), dtype=np.float64)
         gs_spin_mat = sqw_res.audit.get("gs_spin_matrix", None) if isinstance(sqw_res.audit, Mapping) else None
         site_s_exp = sqw_res.audit.get("site_spin_expectation", None) if isinstance(sqw_res.audit, Mapping) else None
@@ -2662,6 +2664,7 @@ def compute_rixs_spectrum(
                     UserWarning,
                     stacklevel=2,
                 )
+        sc_mean_warned = False
         if abs(w_sc_pol) > 1.0e-15:
             if has_core_pert:
                 for iq in range(n_q):
@@ -2711,6 +2714,20 @@ def compute_rixs_spectrum(
                                     axis=1,
                                 )
                     else:
+                        # I[cos] + I[sin] leaves out 2 Im <cos| delta(w - H + E_0) |sin>, which is odd in q: it is zero when
+                        # the ground state is real (no term with an odd number of sigma^y) or the cluster has inversion.
+                        if op_cos.num_terms > 0 and op_sin.num_terms > 0 and not sc_mean_warned:
+                            odd_y = np.sum(np.asarray(h_tab_meV.x_bits) & np.asarray(h_tab_meV.z_bits), axis=1) % 2 == 1
+                            if bool(np.any(odd_y & (np.abs(np.asarray(h_tab_meV.weights)) > 1.0e-12))):
+                                import warnings as _warnings
+
+                                sc_mean_warned = True
+                                msg_sc = (
+                                    "ucl_camps_chebyshev gives the spin-conserving channel as the mean of q and -q; the part that is "
+                                    "odd in q (nonzero without inversion and time-reversal symmetry) is left out. Use method='ucl_ed'."
+                                )
+                                ucl_warnings.append(msg_sc)
+                                _warnings.warn(msg_sc, UserWarning, stacklevel=2)
                         gsm = str(gs_mode).strip().lower()
                         gs_map = {"mps": 0, "camps": 1, "camps_id": 1, "camps_flux": 2, "flux_mps": 3}
                         for op_q in (op_cos, op_sin):

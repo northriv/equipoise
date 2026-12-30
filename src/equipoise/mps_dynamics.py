@@ -45,7 +45,7 @@ import numpy as np
 from .camps import CliffordAugmentedMPS, PauliSumTable, build_stabilizer_disentangler
 from .ftlm import _resolve_spin_g_tensor
 from .jkgamma import JKGammaJ3Honeycomb, deduplicate_pauli_terms
-from .lab import GenericPauliSpinModel, SpinModelSpec, build_pauli_hamiltonian
+from .lab import GenericPauliSpinModel, SpinModelSpec, _spec_active_local_fields, build_pauli_hamiltonian
 from .lattice_graph import CrystalSpinGraph
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
@@ -1655,6 +1655,7 @@ def run_zero_t_mps_dynamical_structure_factor(
                 or bool(vac_set)
                 or has_open_bc
                 or has_pinning
+                or _spec_active_local_fields(sp) is not None
                 or not q_commensurate
             )
             if unverified_equiv:

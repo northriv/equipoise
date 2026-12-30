@@ -2844,11 +2844,8 @@ def run_finite_t_spin_dynamics(
         warn_non_ti_subset=(not has_nmr_req),
         q_vectors=qs,
     )
-    nmr_srcs_tfd = (
-        auto_srcs
-        if (isinstance(source_sites, str) and source_sites.strip().lower() in ("auto", "unit_cell"))
-        else srcs
-    )
+    # `srcs` is already the unit cell on a translation-invariant cluster and every site on any other one.
+    nmr_srcs_tfd = srcs
     src_idx_map_tfd = {int(s): i for i, s in enumerate(srcs)}
     nmr_src_idxs_tfd = [src_idx_map_tfd[int(s)] for s in nmr_srcs_tfd if int(s) in src_idx_map_tfd] or list(range(len(srcs)))
     period_vecs_tfd = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))

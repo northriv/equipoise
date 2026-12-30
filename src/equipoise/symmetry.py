@@ -3947,6 +3947,11 @@ class SymmetryReducedSolver:
 
         n_s = dyn_dec.discovery.num_sites
         pos, q_def, auto_srcs = _extract_lattice_geometry(dyn_dec.original_spec, n_s)
+        from .thermo_dynamics import _is_translation_invariant_cluster as _is_ti_cluster
+
+        if not _is_ti_cluster(dyn_dec.original_spec, n_s):
+            # Vacancies, site fields or open ends: the unit cell does not represent the cluster, average over every site.
+            auto_srcs = tuple(range(n_s))
         if dyn_dec.site_positions.shape[0] == n_s:
             pos = dyn_dec.site_positions
         qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
