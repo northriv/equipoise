@@ -104,6 +104,15 @@ class AsyncKernelJob:
     run_history: List[str] = field(default_factory=list)
 
 
+def _show_repeated_warnings_again() -> None:
+    """
+    Lets a warning that an earlier cell has shown appear once more. Entering and leaving `catch_warnings` makes Python
+    forget what it has shown and keeps the filters, which belong to the user and to all running cells.
+    """
+    with warnings.catch_warnings():
+        pass
+
+
 def _collect_result_warnings(val: Any) -> List[str]:
     """Extracts ground-state, Fock-cutoff, and unused-input warnings from an Equipoise result mapping."""
     if not isinstance(val, Mapping):
@@ -115,7 +124,7 @@ def _collect_result_warnings(val: Any) -> List[str]:
             out.append(msg)
 
     for gw in val.get("geometry_warnings") or ():
-        if isinstance(gw, str) and "are not used by family" in gw:
+        if isinstance(gw, str) and ("are not used by family" in gw or "open boundary is not used" in gw):
             _add(gw)
     obs = val.get("observables")
     if isinstance(obs, Mapping):
@@ -123,7 +132,7 @@ def _collect_result_warnings(val: Any) -> List[str]:
     cert = val.get("certificate")
     if isinstance(cert, Mapping):
         for gw in cert.get("geometry_warnings") or ():
-            if isinstance(gw, str) and "are not used by family" in gw:
+            if isinstance(gw, str) and ("are not used by family" in gw or "open boundary is not used" in gw):
                 _add(gw)
         _add(cert.get("ground_state_warning"))
         _add(cert.get("fock_cutoff_warning"))
@@ -444,19 +453,18 @@ class EmbeddedLabKernel:
             err_text: str | None = None
 
             with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("always", UserWarning)
-                    if self._stdio_redirected:
+                _show_repeated_warnings_again()
+                if self._stdio_redirected:
+                    try:
+                        val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
+                    except Exception:
+                        err_text = traceback.format_exc()
+                else:
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                         try:
                             val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
                         except Exception:
                             err_text = traceback.format_exc()
-                    else:
-                        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
-                            try:
-                                val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
-                            except Exception:
-                                err_text = traceback.format_exc()
 
                 plots, drop_repr = self._capture_matplotlib_and_visuals(val)
 
@@ -507,10 +515,9 @@ class EmbeddedLabKernel:
             self._tls_job.job = job
             try:
                 with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("always", UserWarning)
-                        with bind_async_job_context(_on_run_started, job.stop_event):
-                            val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
+                    _show_repeated_warnings_again()
+                    with bind_async_job_context(_on_run_started, job.stop_event):
+                        val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
                 with self._jobs_lock:
                     job.stdout = out_buf.getvalue()
                     job.stderr = err_buf.getvalue()

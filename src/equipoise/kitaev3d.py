@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import warnings
 from collections import deque
-from typing import Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -563,6 +563,56 @@ class KitaevHyperhoneycomb3D:
         if best is None:
             raise ValueError("No flux-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
         return best[1]
+
+    def _physical_energy(self, u_vec: np.ndarray) -> Tuple[float, np.ndarray]:
+        """Lowest energy of the spins in the flux sector of `u_vec`, and the Majorana energies `eps >= 0`."""
+        k_mat = self.majorana_matrix(u_vec)
+        eps = np.linalg.eigvalsh(1j * k_mat)[self.P // 2 :]
+        e_vac = -float(np.sum(eps))
+        if float(eps[0]) <= 1.0e-9 * float(eps[-1]):
+            return e_vac, eps  # with a zero mode both fermion parities have the vacuum energy
+        # With the sites interleaved A, B, A, B, ... Pf K = det M at kappa = 0
+        pf = KitaevHoneycombModel._pfaffian_sign(k_mat) if self.kappa != 0.0 else float(np.linalg.slogdet(k_mat[0::2, 1::2])[0])
+        allowed = self._parity_base_sign() * float(np.prod(u_vec)) * pf > 0.0
+        return (e_vac if allowed else e_vac + 2.0 * float(eps[0])), eps
+
+    def physical_ground_state(self, *, n_random: int = 24, seed: int = 0) -> Dict[str, Any]:
+        """
+        Lowest state of the spins (fermion parity as the projector demands) over the eight boundary twists of the
+        flux-free sector and, for `P <= 64`, over flux sectors reached by single-bond descent from random gauge fields.
+        On such small tori loops around the torus are shorter than the decagons, and a sector with fluxes can be lowest.
+        """
+        best_u: np.ndarray | None = None
+        best_e, best_eps = math.inf, np.zeros(0)
+        starts = [self.uniform_flux_bonds((a, b, c)) for a in (1, -1) for b in (1, -1) for c in (1, -1)]
+        cands = list(starts)
+        local = self.P <= 64
+        if local:
+            rng = np.random.default_rng(seed)
+            n_b = len(self.bonds)
+            starts += [rng.choice([-1.0, 1.0], size=n_b) for _ in range(int(n_random))]
+            for u in starts:
+                u, e_now = u.copy(), math.inf
+                while True:
+                    flips = u[None, :] * (1.0 - 2.0 * np.eye(n_b))
+                    e_flip = np.sum(np.abs(np.linalg.eigvalsh(1j * np.stack([self.majorana_matrix(v) for v in flips]))), axis=1) * -0.5
+                    j = int(np.argmin(e_flip))
+                    if e_flip[j] >= e_now - 1.0e-10:
+                        break
+                    e_now, u = float(e_flip[j]), flips[j]
+                cands.append(u)
+        for u in cands:
+            e, eps = self._physical_energy(u)
+            if e < best_e - 1.0e-10:
+                best_u, best_e, best_eps = u, e, eps
+        assert best_u is not None
+        return {
+            "energy": best_e,
+            "u_vec": best_u,
+            "min_positive_majorana_energy": float(best_eps[0]),
+            "mean_flux": float(np.mean(self.plaquette_10_fluxes(best_u))),
+            "sectors_searched": "flux_free_twists_and_local_flux_descent" if local else "flux_free_twists",
+        }
 
     def dynamical_spin_correlations(
         self,

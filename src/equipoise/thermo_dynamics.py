@@ -228,7 +228,9 @@ def _extract_lattice_geometry(
 
         hh = KitaevHyperhoneycomb3D(int(spec.l1), int(spec.l2), int(spec.l3))
         if hasattr(hh, "positions") and hh.positions is not None:
-            pos = np.asarray(hh.positions, dtype=np.float64).reshape(num_sites, 3)
+            vac_hh = {int(v) for v in (getattr(spec, "vacancy_sites", ()) or ())}
+            act_hh = [i for i in range(hh.P) if i not in vac_hh]
+            pos = np.asarray(hh.positions, dtype=np.float64)[act_hh].reshape(num_sites, 3)
         else:
             # Canonical 4-site (10,3)b orthorhombic unit-cell coordinates
             l1_h, l2_h, l3_h = int(spec.l1), int(spec.l2), int(spec.l3)

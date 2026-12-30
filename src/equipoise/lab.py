@@ -831,15 +831,25 @@ class SpinModelSpec:
         has_gamma = abs(float(self.Gamma)) > 1.0e-15
         has_j3 = abs(float(self.J3)) > 1.0e-15
         has_j = abs(float(self.J)) > 1.0e-15
+        extra_input_notes: List[str] = []
+        if self.family == "hyperhoneycomb_3d":
+            if has_j:
+                raise ValueError(
+                    "Heisenberg coupling J is not supported on 'hyperhoneycomb_3d'; "
+                    "use family='custom_spin_lattice' and encode J in custom_bonds."
+                )
+            if self.bc_x != "periodic" or self.bc_y != "periodic":
+                if {"boundary", "bc_x", "bc_y"} & given:
+                    import warnings
+
+                    bc_note = "hyperhoneycomb_3d is always a 3-torus; the requested open boundary is not used."
+                    extra_input_notes.append(bc_note)
+                    warnings.warn(bc_note, UserWarning, stacklevel=2)
+                self.bc_x, self.bc_y = "periodic", "periodic"
         if self.family == "kitaev_honeycomb":
             if has_j:
-                import warnings
-
-                warnings.warn(
-                    "Heisenberg coupling J is not supported on 'kitaev_honeycomb' and is ignored by quantum Kitaev solvers; "
-                    "use family='kitaev_heisenberg' or 'jkgamma_j3'.",
-                    UserWarning,
-                    stacklevel=2,
+                raise ValueError(
+                    "Heisenberg coupling J is not supported on 'kitaev_honeycomb'; use family='kitaev_heisenberg' or 'jkgamma_j3'."
                 )
             if has_gamma:
                 raise ValueError(
@@ -973,8 +983,6 @@ class SpinModelSpec:
             "anderson_impurity_1d": ("J", "J_dimer", "V"),
             "tj_lattice": ("eps_f", "V_hyb"),
             "toric_code_2d": ("J", "J_dimer"),
-            "kitaev_honeycomb": ("J", "J_dimer"),
-            "hyperhoneycomb_3d": ("J", "J_dimer"),
         }.get(self.family, ())
         for k_un in unused_by_family:
             if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
@@ -1020,14 +1028,13 @@ class SpinModelSpec:
         ):
             unused_params.append("metadata['local_fields']")
         # `analyze_model` repeats the text, so that results, saved pages and MCP answers carry it as well.
-        self._unused_input_notes: Tuple[str, ...] = ()
+        self._unused_input_notes: Tuple[str, ...] = tuple(extra_input_notes)
         if unused_params:
             import warnings as _warnings
 
-            self._unused_input_notes = (
-                f"Parameter(s) {', '.join(unused_params)} are not used by family={self.family!r} and will be ignored.",
-            )
-            _warnings.warn(self._unused_input_notes[0], UserWarning, stacklevel=2)
+            param_note = f"Parameter(s) {', '.join(unused_params)} are not used by family={self.family!r} and will be ignored."
+            self._unused_input_notes = (*self._unused_input_notes, param_note)
+            _warnings.warn(param_note, UserWarning, stacklevel=2)
 
     def _effective_explicit_keys(self) -> set[str]:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
@@ -3997,6 +4004,10 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
                 if abs(eff_b[ax_i]) > 1e-15:
                     terms.append((-0.5 * float(eff_b[ax_i]), [(q, ch)]))
         h_tab = deduplicate_pauli_terms(hh.P, terms)
+        if spec.vacancy_sites:
+            h_tab, _, _ = _compact_pauli_table_vacancies(h_tab, (), spec.vacancy_sites)
+            gen = GenericPauliSpinModel(h_tab.num_qubits, h_tab, (), l1=spec.l1, l2=spec.l2)
+            return _apply_spin_half_local_fields(spec, h_tab, PauliSumTable.from_terms(h_tab.num_qubits, []), gen)
         empty_p = PauliSumTable.from_terms(hh.P, [])
         return _apply_spin_half_local_fields(spec, h_tab, empty_p, hh)
 
@@ -5275,7 +5286,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         "majorana_qmc": {
             "eligible": bool(
                 pure_kitaev_bilinear
-                and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
+                and (abs(spec.kappa) <= 1.0e-15 if spec.family == "hyperhoneycomb_3d" else (spec.bc_x == "periodic" and spec.bc_y == "periodic"))
                 and p <= 864
             ),
             "decision_basis": "registered_sign_free_model_and_flux_commutator",
@@ -5283,7 +5294,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
                 if (
                     pure_kitaev_bilinear
-                    and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
+                    and (abs(spec.kappa) <= 1.0e-15 if spec.family == "hyperhoneycomb_3d" else (spec.bc_x == "periodic" and spec.bc_y == "periodic"))
                     and p <= 864
                 )
                 else (
@@ -5484,7 +5495,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             "num_spins": p,
             "hilbert_space_dim_log2": p,
             "num_pauli_terms": h_tab.num_terms,
-            "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (3 * spec.l1 * spec.l2 * spec.l3),
+            "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (4 * spec.l1 * spec.l2 * spec.l3),
             "canonical_sector_dim": (
                 spec.to_kondo_lattice_model().sector_dimension
                 if spec.is_kondo_lattice
@@ -6154,20 +6165,20 @@ def _run_experiment_impl(
         kx, ky, kz = spec.resolved_kitaev_couplings()
         if spec.family == "hyperhoneycomb_3d":
             hh: KitaevHyperhoneycomb3D = native
-            ev = np.linalg.eigvalsh(1j * hh.majorana_matrix())
-            pos = ev[hh.P // 2 :]
-            e0 = -float(np.sum(pos))
+            gs_hh = hh.physical_ground_state()
+            e0 = float(gs_hh["energy"])
             obs = {
                 "energy": e0,
                 "energy_per_spin": e0 / p,
                 "energy_variance": 0.0,
-                "min_positive_majorana_energy": float(np.min(pos)),
-                "mean_flux": 1.0,
-                "sectors_searched": "flux_free_single_gauge",
-                "parity_projected": False,
+                "min_positive_majorana_energy": gs_hh["min_positive_majorana_energy"],
+                "mean_flux": gs_hh["mean_flux"],
+                "sectors_searched": gs_hh["sectors_searched"],
+                "parity_projected": True,
                 "free_majorana_caveat": (
-                    "Flux-free gauge without fermion-parity projection; the physical ground state can lie higher by up to "
-                    "2 * min_positive_majorana_energy (and has not been checked against ED on this lattice)."
+                    "Lowest state found by descent over the flux sectors of this small torus; the search is not exhaustive."
+                    if hh.P <= 64
+                    else "Only the flux-free sector (eight boundary twists) was searched; on a finite torus a sector with fluxes can be lower."
                 ),
                 "elapsed_s": time.perf_counter() - t0,
             }

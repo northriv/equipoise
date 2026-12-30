@@ -141,11 +141,13 @@ class TestReadmeGolden15Families(unittest.TestCase):
         self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 1.0 / (2.0 * math.pi ** 2), delta=0.05 / (2.0 * math.pi ** 2))
         self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.05125, delta=3e-4)  # snapshot: L=16 fit
 
-        # 6. hyperhoneycomb_3d: 3D (10,3)b Weyl spin liquid zero-flux Majorana ground state (2x2x2, P = 32, S = sigma/2)
+        # 6. hyperhoneycomb_3d: ground state of the 32 spins of the 2x2x2 torus (S = sigma/2). Loops around this small torus
+        #    are shorter than the decagons, and the lowest state has flux -1 in every decagon.
         sp_hh = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, K=1.0)
         ob_hh = run_experiment(sp_hh, solver="free_majorana", use_cpp=False)["observables"]
-        self.assertAlmostEqual(ob_hh["mean_flux"], 1.0, places=12)
-        self.assertAlmostEqual(ob_hh["energy_per_spin"], -0.1858269098, places=9)
+        self.assertAlmostEqual(ob_hh["mean_flux"], -1.0, places=12)
+        # ref: exact diagonalisation in flux sectors, docs/audits/audit_repro_wp60.py (V38-1): -7.766563146 at K = 1.2
+        self.assertAlmostEqual(ob_hh["energy_per_spin"], -7.766563146 / 1.2 / 32, places=9)
 
     def test_fermionic_chains_and_ladders_7_to_9(self):
         # 7. hubbard_1d: README L=6 open doped chain (N = 2 up + 2 dn) Wick zero, attractive U=-3, repulsive U=+4

@@ -417,9 +417,9 @@ def _extract_spin_half_bonds_and_positions(
             msg,
             {"solver": "rixs_raman", "eligible": False, "family": sp.family, "reason": msg},
         )
-    if sp.family == "kitaev_honeycomb" and abs(float(sp.kappa)) > 1.0e-15:
+    if sp.family in ("kitaev_honeycomb", "hyperhoneycomb_3d") and abs(float(sp.kappa)) > 1.0e-15:
         msg = (
-            f"Refusing 2-spin Loudon-Fleury bond extraction on kitaev_honeycomb with 3-spin chiral kappa={sp.kappa}: "
+            f"Refusing 2-spin Loudon-Fleury bond extraction on {sp.family} with 3-spin chiral kappa={sp.kappa}: "
             "set kappa=0 for 2-spin superexchange Raman/RIXS."
         )
         raise SolverRefusalError(
@@ -518,8 +518,12 @@ def _extract_spin_half_bonds_and_positions(
         hh = KitaevHyperhoneycomb3D(
             sp.l1, sp.l2, sp.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz
         )
-        p = int(hh.P)
-        pos3 = np.asarray(hh.positions, dtype=np.float64).copy()
+        vac_hh = {int(v) for v in (sp.vacancy_sites or ())}
+        act_hh = [i for i in range(int(hh.P)) if i not in vac_hh]
+        map_hh = {orig: idx for idx, orig in enumerate(act_hh)}
+        p = len(act_hh)
+        pos_all = np.asarray(hh.positions, dtype=np.float64)
+        pos3 = pos_all[act_hh].copy()
         s3 = math.sqrt(3.0)
         sup_vecs_hh = [
             float(sp.l1) * np.array([s3, 0.0, 0.0], dtype=np.float64),
@@ -530,12 +534,13 @@ def _extract_spin_half_bonds_and_positions(
         bonds_out = []
         for u, v, ch, _ in hh.bonds:
             kv = k_map[ch]
-            if abs(kv) > 1.0e-15:
-                dv = _minimum_image_displacement(pos3[int(v)] - pos3[int(u)], sup_vecs_hh)
+            if abs(kv) > 1.0e-15 and int(u) in map_hh and int(v) in map_hh:
+                dv = _minimum_image_displacement(pos_all[int(v)] - pos_all[int(u)], sup_vecs_hh)
+                u_c, v_c = map_hh[int(u)], map_hh[int(v)]
                 dn = float(np.linalg.norm(dv))
                 d_hat = dv / dn if dn > 1.0e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
                 bonds_out.append(
-                    _ExtractedBondTerm(int(u), int(v), d_hat, [(0.25 * e_scale * kv, [(int(u), ch), (int(v), ch)])])
+                    _ExtractedBondTerm(u_c, v_c, d_hat, [(0.25 * e_scale * kv, [(u_c, ch), (v_c, ch)])])
                 )
         return sp, p, e_scale, pos3, bonds_out
 
