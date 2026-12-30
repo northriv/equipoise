@@ -1,0 +1,276 @@
+diff --git a/cpp/impurity_eigen.hpp b/cpp/impurity_eigen.hpp
+index 365505a..c056bef 100644
+--- a/cpp/impurity_eigen.hpp
++++ b/cpp/impurity_eigen.hpp
+@@ -1566,11 +1566,13 @@ private:
+     ) const {
+         using cd = std::complex<double>;
+         const int L = n_sites_;
+-        const int k_states = std::min(std::max(3, chi_max), 8);
++        const bool fixed_imp = imp_occ.first >= 0 && imp_occ.second >= 0;
++        // A fixed impurity needs more starting states: two-site updates cannot reach a cut sector that none of them has
++        const int k_states = std::min(std::max(3, chi_max), fixed_imp ? 32 : 8);
+         std::vector<std::vector<uint8_t>> bitstrings;
+         bitstrings.reserve(static_cast<size_t>(k_states));
+ 
+-        if (imp_occ.first >= 0 && imp_occ.second >= 0) {
++        if (fixed_imp) {
+             const int iu = imp_occ.first;
+             const int idn = imp_occ.second;
+             const int rem_u = n_up_ - iu;
+@@ -1578,8 +1580,14 @@ private:
+             std::vector<uint8_t> b1(static_cast<size_t>(P_), 0);
+             b1[0] = static_cast<uint8_t>(iu);
+             b1[1] = static_cast<uint8_t>(idn);
+-            for (int k = 0; k < rem_u; ++k) b1[static_cast<size_t>(2 * (1 + k))] = 1;
+-            for (int k = 0; k < rem_d; ++k) b1[static_cast<size_t>(2 * (L - 1 - k) + 1)] = 1;
++            // Staggered bath spins, as in the coupled chain (all up spins on one side is a poor start: sweeps get stuck)
++            std::vector<int> order_u, order_d;
++            for (int x = 1; x < L; x += 2) order_u.push_back(x);
++            for (int x = 2; x < L; x += 2) order_u.push_back(x);
++            for (int x = 2; x < L; x += 2) order_d.push_back(x);
++            for (int x = (L % 2 == 0) ? L - 1 : L - 2; x >= 1; x -= 2) order_d.push_back(x);
++            for (int k = 0; k < rem_u; ++k) b1[static_cast<size_t>(2 * order_u[static_cast<size_t>(k)])] = 1;
++            for (int k = 0; k < rem_d; ++k) b1[static_cast<size_t>(2 * order_d[static_cast<size_t>(k)] + 1)] = 1;
+             bitstrings.push_back(std::move(b1));
+             auto sample_bath = [&](int count) {
+                 std::vector<int> pool(static_cast<size_t>(std::max(0, L - 1)));
+@@ -1652,7 +1660,7 @@ private:
+         Eigen::VectorXcd amps(k_act);
+         for (int ki = 0; ki < k_act; ++ki) amps(ki) = cd(nd(rng), 0.25 * nd(rng));
+         amps(0) = cd(1.4, 0.0);
+-        if (k_act >= 2 && n_up_ == n_down_) amps(1) = cd(1.4, 0.0);
++        if (!fixed_imp && k_act >= 2 && n_up_ == n_down_) amps(1) = cd(1.4, 0.0);
+         amps.normalize();
+ 
+         std::vector<SiteTensor> tensors(static_cast<size_t>(P_));
+@@ -1666,7 +1674,7 @@ private:
+                 const int rl = (q == 0) ? 0 : ki;
+                 const int rr = (q == P_ - 1) ? 0 : ki;
+                 tensors[static_cast<size_t>(q)][occ](rl, rr) += (q == 0) ? amps(ki) : cd(1.0, 0.0);
+-                if (dl > 1 && dr > 1) {
++                if (dl > 1 && dr > 1 && (!fixed_imp || q >= 2)) {
+                     const int tp = cum_par[static_cast<size_t>(ki)][static_cast<size_t>(q)];
+                     std::vector<int> partners;
+                     for (int kp = 0; kp < dr; ++kp) {
+diff --git a/src/equipoise/bec_qcp.py b/src/equipoise/bec_qcp.py
+index 9729d2a..44dbd98 100644
+--- a/src/equipoise/bec_qcp.py
++++ b/src/equipoise/bec_qcp.py
+@@ -498,7 +498,7 @@ class Quasi2DMagnonBECModel:
+             `U_{\mathrm{eff}}(T, H) = [U_{\mathrm{bare}}^{-1} + \Pi_{\mathrm{2D}}(\mathcal{E}(T, H))]^{-1}`
+         (with `U_{\mathrm{bare}}^{-1} = 0` when `u_bare_meV == math.inf`, or empirical lattice UV scale
+         `3(J_{xy} + J_z)` by default) using a `C^\infty` infrared energy regulator
+-        `\mathcal{E}(T, H) = \sqrt{(2 k_B T)^2 + \mu(H)^2 + (2 J_\perp)^2}` so `\Omega(T, H)` is everywhere
++        `\mathcal{E}(T, H) = [(2 k_B T)^4 + \mu(H)^4 + (2 J_\perp)^4]^{1/4}` so `\Omega(T, H)` is everywhere
+         `C^\infty` inside each phase and `U_{\mathrm{eff}} \to 0^+` logarithmically at the 2D QCP.
+         """
+         if not self.t_matrix_renormalization:
+@@ -507,7 +507,7 @@ class Quasi2DMagnonBECModel:
+             return self.u_bare_meV
+         kbt = KB_MEV_PER_K * float(temperature_K)
+         mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
+-        e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
++        e_scale = ((2.0 * kbt) ** 4 + mu ** 4 + (2.0 * self.J_perp_meV) ** 4 + 1.0e-48) ** 0.25
+         pi_2d = float(np.sum(self._eps_2d_weights / (2.0 * self._eps_2d_nodes + e_scale)))
+         inv_u0 = 0.0 if math.isinf(self.u_bare_meV) else (1.0 / self.u_bare_meV)
+         return 1.0 / (inv_u0 + pi_2d)
+@@ -553,9 +553,9 @@ class Quasi2DMagnonBECModel:
+             return u_eff, 0.0
+         kbt = KB_MEV_PER_K * float(temperature_K)
+         mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
+-        e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
++        e_scale = ((2.0 * kbt) ** 4 + mu ** 4 + (2.0 * self.J_perp_meV) ** 4 + 1.0e-48) ** 0.25
+         denom = 2.0 * self._eps_2d_nodes + e_scale
+-        desc_dt = (4.0 * KB_MEV_PER_K * kbt) / e_scale
++        desc_dt = 2.0 * KB_MEV_PER_K * (2.0 * kbt / e_scale) ** 3
+         dpi_dt = -float(np.sum(self._eps_2d_weights / (denom * denom))) * desc_dt
+         return u_eff, -0.25 * (mu * mu) * dpi_dt
+ 
+@@ -568,27 +568,24 @@ class Quasi2DMagnonBECModel:
+         """
+         Smooth quasi-condensate Bogoliubov stiffness `s_qc(mu_+, Delta, T)` and its exact
+         partial derivatives `(s_qc, ds_qc/dDelta, d^2 s_qc/dDelta^2, ds_qc/dT)`.
+-        Vanishes continuously as `C^6` at `H -> H_s` (`mu_+ -> 0^+`), depends smoothly on
++        Vanishes as `mu_+^3` at `H -> H_s` (`mu_+ -> 0^+`), depends smoothly on
+         `J_perp >= 0` (no jump between `J_perp = 0` and `J_perp -> 0^+`), and suppresses
+         infrared screening for `k_B T >> mu_+` so high-T thermodynamics agree with ED.
+         """
+-        c_qc, a_qc, b_3d, b_T = 0.72, 8.0, 4.0, 4.5
++        # calibrated: c_qc and b_T on the density of the 12-site ED (T = 1.2-4 K, H = 4-5.9 T) and on the measured T_c(H)
++        # (Matsumoto et al. 2024). Limits on any change: dM/dH >= 0 and S >= 0 for all T and H < H_s.
++        c_qc, a_qc, b_3d, b_T = 0.30, 8.0, 4.0, 4.5
+         mu2 = mu_p * mu_p
+-        mu4 = mu2 * mu2
+-        mu6 = mu4 * mu2
+-        g2 = (a_qc * d_val) ** 2 + (b_3d * 2.0 * self.J_perp_meV) ** 2
+-        t6 = (b_T * float(kbt_meV)) ** 6
+-        den = mu6 + mu4 * g2 + t6
++        t2 = (b_T * float(kbt_meV)) ** 2
++        den = mu2 + (a_qc * d_val) ** 2 + (b_3d * 2.0 * self.J_perp_meV) ** 2 + t2
+         if den <= 1.0e-80:
+             return 0.0, 0.0, 0.0, 0.0
+-        num = c_qc * (mu6 * mu_p)
++        num = c_qc * (mu2 * mu_p)
+         sqc = num / den
+-        dden_dd = mu4 * (2.0 * (a_qc * a_qc) * d_val)
+-        d2den_dd2 = mu4 * (2.0 * (a_qc * a_qc))
++        dden_dd = 2.0 * (a_qc * a_qc) * d_val
+         dsqc_dd = -num * dden_dd / (den * den)
+-        d2sqc_dd2 = num * (2.0 * (dden_dd * dden_dd) / (den ** 3) - d2den_dd2 / (den * den))
+-        dden_dT = 6.0 * ((b_T * float(kbt_meV)) ** 5) * (b_T * KB_MEV_PER_K)
+-        dsqc_dT = -num * dden_dT / (den * den)
++        d2sqc_dd2 = num * (2.0 * (dden_dd * dden_dd) / (den ** 3) - 2.0 * (a_qc * a_qc) / (den * den))
++        dsqc_dT = -num * (2.0 * b_T * b_T * float(kbt_meV) * KB_MEV_PER_K) / (den * den)
+         return sqc, dsqc_dd, d2sqc_dd2, dsqc_dT
+ 
+     def _bose_free_energy_and_density(
+@@ -602,7 +599,7 @@ class Quasi2DMagnonBECModel:
+         Evaluates `(omega_Bose [meV], n_th, dn_th / d_delta)` at `delta_eff_meV >= 0`.
+         When `mu_qc_meV > 0` (`quasi_condensate_screening=True`, `H < H_s`), infrared
+         modes `eps_k << s_qc` experience smooth 2D BKT quasi-condensate Bogoliubov stiffness
+-        `s_qc(mu_+, Delta, T)` continuous in `J_perp >= 0` and `C^6`-smooth across `H = H_s`,
++        `s_qc(mu_+, Delta, T)` continuous in `J_perp >= 0` and `~ mu_+^3` at `H = H_s`,
+         implementing Popov / Prokof'ev-Svistunov Fock exchange suppression in the infrared while
+         recovering exact Hartree+Fock `2 U_eff` at `Delta >> mu_+`, `k_B T >> mu_+`, and `H >= H_s`.
+         """
+diff --git a/src/equipoise/impurity.py b/src/equipoise/impurity.py
+index 2a99f45..a71c499 100644
+--- a/src/equipoise/impurity.py
++++ b/src/equipoise/impurity.py
+@@ -1228,7 +1228,8 @@ def run_anderson_impurity_camps(
+         tr_rng: np.random.Generator,
+         imp_occ: Tuple[int, int] | None = None,
+     ) -> List[np.ndarray]:
+-        k_states = min(max(3, int(chi_max)), 8)
++        # A fixed impurity needs more starting states: two-site updates cannot reach a cut sector that none of them has
++        k_states = min(max(3, int(chi_max)), 8 if imp_occ is None else 32)
+         bitstrings: List[np.ndarray] = []
+ 
+         if imp_occ is not None:
+@@ -1239,9 +1240,10 @@ def run_anderson_impurity_camps(
+             b1 = np.zeros(P, dtype=np.uint8)
+             b1[0] = iu
+             b1[1] = idn
+-            for x in bath_sites[:rem_u]:
++            # Staggered bath spins, as in the coupled chain (all up spins on one side is a poor start: sweeps get stuck)
++            for x in (bath_sites[0::2] + bath_sites[1::2])[:rem_u]:
+                 b1[2 * x] = 1
+-            for x in bath_sites[len(bath_sites) - rem_d :] if rem_d > 0 else []:
++            for x in (bath_sites[1::2] + bath_sites[0::2][::-1])[:rem_d]:
+                 b1[2 * x + 1] = 1
+             bitstrings.append(b1)
+             while len(bitstrings) < k_states:
+@@ -1310,7 +1312,7 @@ def run_anderson_impurity_camps(
+                 rl = 0 if q == 0 else k_i
+                 rr = 0 if q == P - 1 else k_i
+                 ten[rl, occ_b, rr] += amps[k_i] if q == 0 else 1.0
+-                if imp_occ is None and dl > 1 and dr > 1:
++                if dl > 1 and dr > 1 and (imp_occ is None or q >= 2):
+                     tp = int(cum_par[k_i, q])
+                     partners = [kp for kp in range(dr) if kp != rr and int(cum_par[kp, q]) == tp]
+                     if partners:
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+index 946e07d..e82abdf 100644
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -3062,6 +3062,12 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
+                 kwargs["B_cubic"] = None
+             else:
+                 kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
++        if "B_cubic" in changed:
++            # The new field replaces the one that hx/hz stood for (a field sweep with dataclasses.replace)
++            for k_h in ("hx", "hz"):
++                if k_h not in changed:
++                    kwargs[k_h] = None
++                    explicit.discard(k_h)
+         if "J" in changed and "J_dimer" not in changed:
+             kwargs["J_dimer"] = None
+             if kwargs["J"] is None:
+diff --git a/src/equipoise/mcp_server.py b/src/equipoise/mcp_server.py
+index 09a42bb..ccde7e3 100644
+--- a/src/equipoise/mcp_server.py
++++ b/src/equipoise/mcp_server.py
+@@ -814,7 +814,11 @@ def serve_stdio(
+             out.flush()
+             continue
+ 
+-        resp = dispatcher.handle_jsonrpc(req)
++        # Valid JSON that is not a request object (a number, a list) must not end the server either
++        if isinstance(req, dict):
++            resp = dispatcher.handle_jsonrpc(req)
++        else:
++            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: a JSON object is expected."}}
+         if resp is not None:
+             raw = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+             if use_content_length:
+diff --git a/tests/test_wp56_audit_regressions.py b/tests/test_wp56_audit_regressions.py
+new file mode 100644
+index 0000000..ecdd626
+--- /dev/null
++++ b/tests/test_wp56_audit_regressions.py
+@@ -0,0 +1,64 @@
++# Copyright (c) 2026 Kentaro KITAGAWA
++# SPDX-License-Identifier: MIT
++"""Regression tests for WP56 (V34-1 to V34-6): wide (T, H) range of the magnon-BEC model, uncoupled impurity, field replacement."""
++import dataclasses
++import io
++import json
++import math
++import pathlib
++import tempfile
++import unittest
++
++import numpy as np
++
++from equipoise import SpinModelSpec, run_experiment
++from equipoise.bec_qcp import KB_MEV_PER_K, Quasi2DMagnonBECModel
++from equipoise.mcp_server import serve_stdio
++
++
++class TestWP56AuditRegressions(unittest.TestCase):
++    def test_v34_1_susceptibility_and_entropy_are_not_negative(self) -> None:
++        for kw in ({}, {"J_perp_meV": 0.0}, {"J_xy_meV": 0.35, "J_z_meV": 0.5}, {"J_xy_meV": 0.5, "J_z_meV": 0.3}):
++            q = Quasi2DMagnonBECModel(**kw)
++            for t in (0.15, 0.3, 0.6, 1.0, 1.4, 1.8, 2.2, 3.0):
++                for h in q.saturation_field_T * np.linspace(0.66, 1.05, 14):
++                    p, m = (q.point_state(t + d, float(h)).grand_potential_meV for d in (1.0e-3, -1.0e-3))
++                    # ref: dM/dH = beta Var(M) >= 0 and S = -dOmega/dT >= 0 hold for every T > 0 (statistical mechanics)
++                    self.assertGreater(q.point_state(t, float(h)).dM_dH_muB_per_T, -1.0e-6, (kw, t, h))
++                    self.assertGreater((m - p) / (2.0e-3 * KB_MEV_PER_K), -1.0e-5, (kw, t, h))
++
++    def test_v34_4_uncoupled_impurity_separates_from_the_bath(self) -> None:
++        for n_sites, n_elec, u, eps, seed in ((6, 5, 0.0, -2.3, 1), (6, 5, 0.0, -2.3, 2), (6, 6, 3.0, -1.2, 3), (6, 3, 4.7, -1.6, 1), (6, 2, 0.0, 0.3, 2)):
++            lev = np.sort(-2.0 * np.cos(math.pi * np.arange(1, n_sites) / n_sites))
++            up, dn = (n_elec + 1) // 2, n_elec // 2
++            # analytic: V_hyb = 0, lowest sum of the impurity level and the free-electron levels of the open bath
++            exact = min(
++                eps * (a + b) + u * a * b + lev[: up - a].sum() + lev[: dn - b].sum()
++                for a in (0, 1) for b in (0, 1) if 0 <= up - a < n_sites and 0 <= dn - b < n_sites
++            )
++            spec = SpinModelSpec(family="anderson_impurity_1d", n_sites=n_sites, boundary="open", t=1.0, U=u, eps_f=eps, V_hyb=0.0, n_elec=n_elec)
++            e = run_experiment(spec, solver="mps", chi_max=32, n_sweeps=10, seed=seed)["observables"]["energy"]
++            self.assertAlmostEqual(e, exact, delta=1.0e-4, msg=str((n_sites, n_elec, u, eps)))
++
++    def test_v34_5_replace_b_cubic_sets_the_field(self) -> None:
++        kw = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0)
++        base = SpinModelSpec(**kw, hz=0.5)
++        for h in (0.0, 1.0, 2.0):
++            swept = dataclasses.replace(base, B_cubic=(0.0, 0.0, h))
++            e, r = (run_experiment(s, solver="ed")["observables"]["energy"] for s in (swept, SpinModelSpec(**kw, B_cubic=(0.0, 0.0, h))))
++            self.assertAlmostEqual(e, r, places=10)
++        self.assertEqual(dataclasses.replace(base, hz=2.0).B_cubic, (0.0, 0.0, 2.0))
++
++    def test_v34_6_json_that_is_no_object_does_not_end_the_server(self) -> None:
++        good = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).encode() + b"\n"
++        for line in (b"5\n", b"[1, 2]\n", b'"text"\n'):
++            with tempfile.TemporaryDirectory() as d:
++                out = io.BytesIO()
++                serve_stdio(stdin=io.BytesIO(line + good), stdout=out, workspace_dir=pathlib.Path(d))
++            replies = [json.loads(x) for x in out.getvalue().splitlines()]
++            self.assertEqual([r.get("id") for r in replies], [None, 7])
++            self.assertEqual(replies[0]["error"]["code"], -32600)
++
++
++if __name__ == "__main__":
++    unittest.main()
