@@ -30,7 +30,7 @@ import threading
 import time
 import traceback
 import uuid
-from typing import Any, BinaryIO, Dict, List, Mapping
+from typing import Any, BinaryIO, Dict, List, Mapping, Set, Tuple
 
 from . import __version__
 from .lab import (
@@ -421,6 +421,73 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 class EquipoiseMcpDispatcher:
     """In-process KAME-style embedded-kernel, STM & declarative MCP dispatcher."""
 
+    _TOOL_ALLOWED_ARGS: Dict[str, Set[str]] = {
+        **{
+            str(t["name"]): set((t.get("inputSchema") or {}).get("properties", {}).keys())
+            for t in MCP_TOOLS
+        },
+        "list_models": set(),
+        "run_experiment": {
+            "model_spec",
+            "solver",
+            "temperature",
+            "temperatures",
+            "chi_max",
+            "n_sweeps",
+            "n_trials",
+            "compute_gap",
+            "compute_magic",
+            "seed",
+            "use_cpp",
+            "json_out",
+            "html_out",
+            "_run_node",
+        },
+        "compare_solvers": {
+            "model_spec",
+            "solvers",
+            "chi_max",
+            "n_sweeps",
+            "n_trials",
+            "compute_gap",
+            "compute_magic",
+            "seed",
+            "use_cpp",
+            "json_out",
+            "html_out",
+            "_run_node",
+        },
+        "scan_parameter": {
+            "model_spec",
+            "param_name",
+            "values",
+            "solvers",
+            "chi_max",
+            "n_sweeps",
+            "n_trials",
+            "compute_gap",
+            "compute_magic",
+            "seed",
+            "use_cpp",
+            "json_out",
+            "html_out",
+            "_run_node",
+        },
+        "start_async_job": {"action", "params"},
+        "get_job_status": {"job_id"},
+    }
+    _TOOL_REQUIRED_ARGS: Dict[str, Set[str]] = {
+        **{
+            str(t["name"]): set((t.get("inputSchema") or {}).get("required") or ())
+            for t in MCP_TOOLS
+        },
+        "run_experiment": {"model_spec"},
+        "compare_solvers": {"model_spec"},
+        "scan_parameter": {"model_spec", "param_name", "values"},
+        "start_async_job": {"action"},
+        "get_job_status": {"job_id"},
+    }
+
     def __init__(
         self,
         *,
@@ -440,18 +507,27 @@ class EquipoiseMcpDispatcher:
         if enable_zmq_kernel or os.environ.get("EQUIPOISE_ZMQ_KERNEL") == "1":
             self.kernel.try_start_zmq_kernel(connection_file=zmq_connection_file)
 
-    @staticmethod
-    def _maybe_write_outputs(result: Dict[str, Any], args: Mapping[str, Any]) -> None:
+    def _resolve_workspace_output_path(self, raw_path: Any) -> pathlib.Path:
+        p = pathlib.Path(str(raw_path)).expanduser()
+        if not p.is_absolute():
+            p = self.kernel.workspace_dir / p
+        resolved = p.resolve()
+        ws_root = self.kernel.workspace_dir.resolve()
+        if not resolved.is_relative_to(ws_root):
+            raise ValueError(f"Output path {resolved} is outside workspace directory {ws_root}.")
+        return resolved
+
+    def _maybe_write_outputs(self, result: Dict[str, Any], args: Mapping[str, Any]) -> None:
         json_out = args.get("json_out")
         html_out = args.get("html_out")
         saved: Dict[str, str] = {}
         if json_out:
-            jp = pathlib.Path(str(json_out)).expanduser().resolve()
+            jp = self._resolve_workspace_output_path(json_out)
             jp.parent.mkdir(parents=True, exist_ok=True)
             jp.write_text(json.dumps(result, indent=2), encoding="utf-8")
             saved["json_out"] = str(jp)
         if html_out and result.get("eligible", True):
-            hp = pathlib.Path(str(html_out)).expanduser().resolve()
+            hp = self._resolve_workspace_output_path(html_out)
             hp.parent.mkdir(parents=True, exist_ok=True)
             hp.write_text(render_experiment_html(result), encoding="utf-8")
             saved["html_out"] = str(hp)
@@ -460,6 +536,9 @@ class EquipoiseMcpDispatcher:
 
     def _build_api_payload(self, topic: str) -> Dict[str, Any]:
         t = str(topic or "all").lower()
+        valid_topics = ("all", "overview", "stm_snapshot", "models", "guardrails")
+        if t not in valid_topics:
+            raise ValueError(f"Unknown equipoise_api topic {topic!r}; expected one of {valid_topics}.")
         out: Dict[str, Any] = {"topic": t}
         if t in ("all", "overview"):
             out["overview"] = EQUIPOISE_API_REFERENCE["overview"]
@@ -472,7 +551,21 @@ class EquipoiseMcpDispatcher:
         return out
 
     def call_tool(self, name: str, arguments: Mapping[str, Any] | None = None) -> Any:
+        if name not in self._TOOL_ALLOWED_ARGS:
+            raise ValueError(f"Unknown MCP tool {name!r}")
+        if arguments is not None and not isinstance(arguments, Mapping):
+            raise ValueError(f"MCP tool {name!r} arguments must be a JSON object / mapping.")
         args = dict(arguments or {})
+        allowed_keys = self._TOOL_ALLOWED_ARGS[name]
+        unknown_keys = sorted(str(k) for k in args.keys() if str(k) not in allowed_keys)
+        if unknown_keys:
+            raise ValueError(
+                f"Unknown argument(s) {unknown_keys} for MCP tool {name!r}; "
+                f"allowed arguments: {sorted(k for k in allowed_keys if not k.startswith('_'))}."
+            )
+        missing_req = sorted(k for k in self._TOOL_REQUIRED_ARGS.get(name, set()) if k not in args)
+        if missing_req:
+            raise ValueError(f"Missing required argument(s) {missing_req} for MCP tool {name!r}.")
 
         # --- Primary KAME-style embedded kernel, STM & notebook tools ---
         if name == "equipoise_api":
@@ -550,6 +643,7 @@ class EquipoiseMcpDispatcher:
                 compute_gap=bool(args.get("compute_gap", True)),
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
+                use_cpp=bool(args.get("use_cpp", True)),
                 allow_refusal_dict=True,
                 run_node=r_node,
             )
@@ -568,6 +662,7 @@ class EquipoiseMcpDispatcher:
                 compute_gap=bool(args.get("compute_gap", False)),
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
+                use_cpp=bool(args.get("use_cpp", True)),
                 run_node=r_node,
             )
             self._maybe_write_outputs(res, args)
@@ -587,6 +682,7 @@ class EquipoiseMcpDispatcher:
                 compute_gap=bool(args.get("compute_gap", True)),
                 compute_magic=bool(args.get("compute_magic", False)),
                 seed=int(args.get("seed", 42)),
+                use_cpp=bool(args.get("use_cpp", True)),
                 run_node=r_node,
             )
             self._maybe_write_outputs(res, args)
@@ -814,7 +910,15 @@ def serve_stdio(
             out.flush()
             continue
 
-        resp = dispatcher.handle_jsonrpc(req)
+        # Valid JSON that is not a request object (e.g. a number, array, or string) must not terminate the server
+        if isinstance(req, dict):
+            resp = dispatcher.handle_jsonrpc(req)
+        else:
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: a JSON object is expected."},
+            }
         if resp is not None:
             raw = json.dumps(resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             if use_content_length:

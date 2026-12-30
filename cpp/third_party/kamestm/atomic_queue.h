@@ -35,6 +35,7 @@
 // include reordering).
 #include <cstdlib>
 #include <cassert>
+#include <stdexcept>
 #include <type_traits>
 
 //! Atomic FIFO with a pre-defined size for POD-type data of non-zero values (e.g. pointers).
@@ -42,7 +43,9 @@
 template <typename T, unsigned int SIZE, typename const_ref = T>
 class atomic_nonzero_pod_queue {
 public:
-    struct nospace_error {};
+    struct nospace_error : public std::runtime_error {
+        nospace_error() : std::runtime_error("atomic_nonzero_pod_queue capacity exceeded") {}
+    };
 
     atomic_nonzero_pod_queue() : m_pFirst(m_ptrs), m_pLast(m_ptrs), m_count(0) {
         memset(m_ptrs, 0, SIZE * sizeof(T));

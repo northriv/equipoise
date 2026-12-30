@@ -1078,9 +1078,15 @@ public:
             worker(0);
         } else {
 #if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
-            dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
-                worker(cid);
-            });
+            if (!equipoise::is_forked_child_process() && equipoise::effective_worker_threads() > 1U) {
+                dispatch_apply(n_chunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t cid) {
+                    worker(cid);
+                });
+            } else {
+                parallel_for_std_threads(n_chunks, [&](size_t cid) {
+                    worker(cid);
+                });
+            }
 #else
             parallel_for_std_threads(n_chunks, [&](size_t cid) {
                 worker(cid);

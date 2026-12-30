@@ -3580,7 +3580,7 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
     }
 
     // Phase 1: Lock-free work-stealing queue with opportunistic O(1) wait-free neighbor Snapshot warm-start!
-    auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+    auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
     for (int i = 0; i < n_pts; ++i) {
         task_q->push(static_cast<uint64_t>(i + 1));
     }
@@ -3659,7 +3659,7 @@ inline FlexScanStmResultCpp scan_flex_parameter_stm_cpp(
                 if (i + 1 < n_pts) ctoks.push_back((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i + 1));
             }
             const int ccnt = static_cast<int>(ctoks.size());
-            auto cq = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+            auto cq = std::make_unique<equipoise::UnlimitedTaskQueue>();
             for (uint64_t ct : ctoks) cq->push(ct);
             auto done_c = std::make_shared<std::atomic<int>>(0);
             if (run_h) {

@@ -507,7 +507,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
             bond_nodes[static_cast<size_t>(b)]->insert(rep_nodes[static_cast<size_t>(b + 1)]);
         }
 
-        auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 512>>();
+        auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
         auto encode_token = [](int ep, int k_idx) noexcept -> uint64_t {
             return (static_cast<uint64_t>(ep + 1) << 16) | static_cast<uint64_t>(k_idx);
         };
@@ -1338,7 +1338,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
             bond_nodes[static_cast<size_t>(b)]->insert(rep_nodes[static_cast<size_t>(b + 1)]);
         }
 
-        auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 512>>();
+        auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
         auto encode_token = [](int ep, int k_idx) noexcept -> uint64_t {
             return (static_cast<uint64_t>(ep + 1) << 16) | static_cast<uint64_t>(k_idx);
         };

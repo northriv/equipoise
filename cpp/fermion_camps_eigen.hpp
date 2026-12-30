@@ -1058,7 +1058,7 @@ public:
 
         // Phase 1: Flattened lock-free work-stealing over all (point, trial) tasks
         const int total_tasks = n_pts * nt;
-        auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+        auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
         for (int i = 0; i < n_pts; ++i) {
             for (int tr = 0; tr < nt; ++tr) {
                 const uint64_t tok = (uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr);
@@ -1144,7 +1144,7 @@ public:
                     }
                 }
                 const int coop_cnt = static_cast<int>(coop_tokens.size());
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 for (uint64_t ct : coop_tokens) coop_q->push(ct);
                 auto done_coop = std::make_shared<std::atomic<int>>(0);
                 if (run_h) {

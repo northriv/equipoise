@@ -448,16 +448,35 @@ def allowed_couplings(
         kq = _quantity_kinds(q)
         comps = list(np.ndindex(*([3] * len(kq))))
         reps = [_quantity_sign(q, op) * tensor_representation(op.rotation, kq) for op in ops]
+        is_sym2 = len(kq) == 2 and bool(q.symmetric)
         for ci, comp in enumerate(comps):
+            if is_sym2 and comp[0] > comp[1]:
+                continue
             name = f"{q.name}_" + "".join(labels[c] for c in comp)
             if name in sign_table:
                 continue
             row: List[Optional[int]] = []
-            for rep in reps:
-                col = rep[:, ci]
-                others = np.delete(col, ci)
-                row.append(int(np.sign(col[ci])) if abs(abs(col[ci]) - 1.0) < 1.0e-8 and np.all(np.abs(others) < 1.0e-8)
-                           else None)
+            if is_sym2 and comp[0] != comp[1]:
+                ci_swap = 3 * comp[1] + comp[0]
+                u_sym = np.zeros(9, dtype=np.float64)
+                u_sym[ci] = float(np.sqrt(0.5))
+                u_sym[ci_swap] = float(np.sqrt(0.5))
+                for rep in reps:
+                    img = rep @ u_sym
+                    proj = float(np.dot(u_sym, img))
+                    if abs(abs(proj) - 1.0) < tol and float(np.linalg.norm(img - np.sign(proj) * u_sym)) < tol:
+                        row.append(int(np.sign(proj)))
+                    else:
+                        row.append(None)
+            else:
+                for rep in reps:
+                    col = rep[:, ci]
+                    others = np.delete(col, ci)
+                    row.append(
+                        int(np.sign(col[ci]))
+                        if abs(abs(col[ci]) - 1.0) < tol and np.all(np.abs(others) < tol)
+                        else None
+                    )
             sign_table[name] = tuple(row)
     return AllowedCouplings(
         dimension=len(basis_list),

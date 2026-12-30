@@ -27,6 +27,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #include "allocator.h"
 #include "atomic_queue.h"
@@ -756,20 +759,77 @@ inline void parallel_for_std_threads(size_t count, Fn&& fn) {
 //   - an outer parallel loop (`scan_*_stm`, `n_trials > 1`, `parallel_for_std_threads`) is active,
 //   - `effective_worker_threads() <= 1`, or
 //   - estimated work `total_work_units < min_work_to_parallelize`.
+inline int current_process_pid_() noexcept {
+#if !defined(_WIN32)
+    return static_cast<int>(::getpid());
+#else
+    return 0;
+#endif
+}
+
+inline int root_process_pid_() noexcept {
+    static const int s_root = current_process_pid_();
+    return s_root;
+}
+
+inline bool is_forked_child_process() noexcept {
+    return current_process_pid_() != root_process_pid_();
+}
+
+// Lock-free unbounded static work-queue replacement for sweep task pools (never overflows at > 2,048 tasks).
+struct UnlimitedTaskQueue {
+    std::vector<uint64_t> items;
+    std::atomic<std::size_t> head{0};
+
+    void push(uint64_t v) {
+        if (v == 0ULL) {
+            throw std::invalid_argument("UnlimitedTaskQueue requires nonzero tokens");
+        }
+        items.push_back(v);
+    }
+
+    uint64_t atomicPopAny() noexcept {
+        const std::size_t idx = head.fetch_add(1, std::memory_order_relaxed);
+        return (idx < items.size()) ? items[idx] : 0ULL;
+    }
+};
+
 class PersistentChunkWorkerPool {
 public:
     using TaskCallback = void (*)(void* ctx, std::size_t lo, std::size_t hi, std::size_t w_idx, std::size_t n_w);
 
     static PersistentChunkWorkerPool& instance() {
-        static PersistentChunkWorkerPool s_pool;
-        return s_pool;
+        static std::atomic<PersistentChunkWorkerPool*> s_pool{nullptr};
+        static std::mutex s_init_mtx;
+        const int pid = current_process_pid_();
+        PersistentChunkWorkerPool* cur = s_pool.load(std::memory_order_acquire);
+        if (cur != nullptr && cur->owner_pid_ == pid) {
+            return *cur;
+        }
+        // In a post-fork child (`cur != nullptr && cur->owner_pid_ != pid`), `s_init_mtx` is idle unless
+        // another thread forked concurrently; allocate a fresh pool without touching dead parent threads!
+        if (cur != nullptr && cur->owner_pid_ != pid) {
+            auto* fresh = new PersistentChunkWorkerPool(pid);
+            s_pool.compare_exchange_strong(cur, fresh, std::memory_order_acq_rel);
+            return *s_pool.load(std::memory_order_acquire);
+        }
+        std::lock_guard<std::mutex> lk(s_init_mtx);
+        cur = s_pool.load(std::memory_order_relaxed);
+        if (cur == nullptr || cur->owner_pid_ != pid) {
+            cur = new PersistentChunkWorkerPool(pid);
+            s_pool.store(cur, std::memory_order_release);
+        }
+        return *cur;
     }
 
     ~PersistentChunkWorkerPool() {
-        shutdown();
+        if (owner_pid_ == current_process_pid_()) {
+            shutdown();
+        }
     }
 
     void shutdown() noexcept {
+        if (owner_pid_ != current_process_pid_()) return;
         std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(dispatch_mtx_);
@@ -875,7 +935,7 @@ public:
     }
 
 private:
-    PersistentChunkWorkerPool() = default;
+    explicit PersistentChunkWorkerPool(int pid = current_process_pid_()) noexcept : owner_pid_(pid) {}
 
     static void chunk_bounds_(std::size_t count, std::size_t n_w, std::size_t w_idx, std::size_t& lo, std::size_t& hi) noexcept {
         const std::size_t base = count / n_w;
@@ -956,6 +1016,7 @@ private:
     std::size_t pending_helpers_ = 0;
     StmRunHandleCpp* parent_run_ptr_ = nullptr;
     std::exception_ptr worker_exc_ = nullptr;
+    int owner_pid_ = 0;
 };
 
 template <typename ChunkFn>
@@ -977,7 +1038,7 @@ inline void shutdown_persistent_worker_pool() noexcept {
 
 // Generic 1D Causal-Wavefront Lock-Free STM Parallel-Tempering Runner (shared by 2D & 3D QMC).
 // Executes `num_epochs` chunks across `n_t` temperature replicas with zero global barriers:
-//   - Work tokens `((epoch + 1) << 16) | k_idx` flow through `atomic_nonzero_pod_queue<uint64_t, 512>`.
+//   - Work tokens `((epoch + 1) << 16) | k_idx` flow through `atomic_nonzero_pod_queue<uint64_t, 4096>`.
 //   - Adjacent swaps `(b, b+1)` commit atomically on 2-child `bond_nodes[b]` via `kamestm` as soon as
 //     both neighbors reach `epoch + 1` (enforced livelock-free with Dekker `seq_cst` StoreLoad visibility).
 // Returns total STM transaction commits executed across the ladder.
@@ -1048,7 +1109,7 @@ int64_t run_causal_wavefront_stm_qmc(
     }
 
     // Lock-free MPMC work queue (at most n_t <= 256 tokens ever coexist in flight -> capacity 512 never overflows)
-    auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 512>>();
+    auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
     auto encode_token = [](int epoch, int k_idx) noexcept -> uint64_t {
         return (static_cast<uint64_t>(epoch + 1) << 16) | static_cast<uint64_t>(k_idx);
     };

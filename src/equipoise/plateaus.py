@@ -2224,7 +2224,7 @@ def solve_magnetization_plateaus(
                     f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: "
                     "transverse local_fields (x or y) break [H_0, S_tot^z] = 0."
                 )
-            if not sp.is_custom_spin_lattice:
+            if not (sp.is_custom_spin_lattice or sp.is_frustrated_2d_spin):
                 base_mod.local_hz = base_mod.local_hz.copy() + lf_arr[:, 2]
 
     if energy_unit is None:
@@ -2392,17 +2392,66 @@ def solve_magnetization_plateaus(
                 }
             )
 
-        # Complete un-scanned sectors needed for exact finite-T partition sums and/or S^z < 0 site-field asymmetry!
+        # Complete un-scanned sectors needed for exact finite-T partition sums and/or exact global saturation_field_h!
         if need_full_spectrum:
             extra_ft_hi = n_act if has_static_site_hz else (n_act // 2)
             for nd_extra in range(nd_cap + 1, extra_ft_hi + 1):
                 stm_check_stopped()
                 _eval_full_sector_eigs(nd_extra)
 
-        if nd_cap == n_act // 2:
+        # When a partial sector window (nd_cap < n_act // 2) is requested on a tractable cluster
+        # (comb(n_act, n_act // 2) <= min(eff_max_dim, 65_536)), also evaluate the remaining sector ground-state
+        # energies so saturation_field_h and M(h) reflect the exact global lower convex hull rather than an
+        # artificial chord to the partial-window boundary nd_cap.
+        global_extra_pos: List[Dict[str, Any]] = []
+        can_complete_global_hull = (
+            nd_cap < n_act // 2
+            and int(math.comb(n_act, n_act // 2)) <= min(int(eff_max_dim), 65_536)
+        )
+        if can_complete_global_hull:
+            for nd_g in range(n_act // 2, nd_cap, -1):
+                stm_check_stopped()
+                tsz_g = n_act - 2 * nd_g
+                if tsz_g in full_eigs_by_two_sz:
+                    ev_g = full_eigs_by_two_sz[tsz_g]
+                    e0_g = float(ev_g[0])
+                    ig_g = float(ev_g[1] - ev_g[0]) if ev_g.size >= 2 else 0.0
+                    dim_g = int(ev_g.size)
+                else:
+                    dim_g = int(math.comb(n_act, nd_g))
+                    r_g = base_mod.exact_u1_sector_ed(
+                        n_down=nd_g,
+                        include_zeeman=False,
+                        include_site_fields=True,
+                        compute_gap=False,
+                        compute_correlations=False,
+                        compute_local_sz=False,
+                        compute_variance=False,
+                        k_lowest=1,
+                        seed=seed,
+                        max_sector_dim=eff_max_dim,
+                        use_cpp=use_cpp,
+                    )
+                    e0_g = float(r_g["energy"])
+                    ig_g = 0.0
+                global_extra_pos.append(
+                    {
+                        "n_down": int(nd_g),
+                        "two_sz": int(tsz_g),
+                        "sz": 0.5 * float(tsz_g),
+                        "m_over_msat": float(tsz_g) / float(max(1, n_act)),
+                        "dim": int(dim_g),
+                        "energy_zero_field": e0_g,
+                        "energy_per_spin_zero_field": e0_g / float(max(1, n_act)),
+                        "intra_sector_gap": ig_g,
+                    }
+                )
+
+        if nd_cap == n_act // 2 or can_complete_global_hull:
+            pos_all_records = global_extra_pos + sector_records
             if has_static_site_hz:
                 # Static pinning_field / local_hz breaks E_0(-S^z) == E_0(+S^z); evaluate S^z < 0 sectors explicitly!
-                for nd_neg in range(n_act, nd_cap, -1):
+                for nd_neg in range(n_act, n_act // 2, -1):
                     stm_check_stopped()
                     tsz_neg = n_act - 2 * nd_neg
                     if tsz_neg in full_eigs_by_two_sz:
@@ -2420,7 +2469,7 @@ def solve_magnetization_plateaus(
                             compute_correlations=False,
                             compute_local_sz=False,
                             compute_variance=False,
-                            k_lowest=2 if dim_neg <= 65_536 else 1,
+                            k_lowest=2 if (nd_cap == n_act // 2 and dim_neg <= 65_536) else 1,
                             seed=seed,
                             max_sector_dim=eff_max_dim,
                             use_cpp=use_cpp,
@@ -2441,7 +2490,7 @@ def solve_magnetization_plateaus(
                         }
                     )
             else:
-                for rec in reversed(sector_records):
+                for rec in reversed(pos_all_records):
                     if int(rec["two_sz"]) > 0:
                         tsz_neg = -int(rec["two_sz"])
                         neg_sector_records.append(
@@ -2457,7 +2506,8 @@ def solve_magnetization_plateaus(
                             }
                         )
 
-        hull_pool: List[Dict[str, Any]] = neg_sector_records + sector_records
+        has_global_hull = bool(nd_cap == n_act // 2 or can_complete_global_hull)
+        hull_pool: List[Dict[str, Any]] = neg_sector_records + global_extra_pos + sector_records
         max_abs_e0 = max((abs(float(r["energy_zero_field"])) for r in hull_pool), default=1.0)
         e_scale_rel = max_abs_e0 if max_abs_e0 > 0.0 else 1.0
         eff_collinear_tol = float(collinear_tol) * e_scale_rel
@@ -2487,7 +2537,7 @@ def solve_magnetization_plateaus(
             i_next = hull_indices[1]
             de_01 = hull_pool[i_next]["energy_zero_field"] - hull_pool[i_first]["energy_zero_field"]
             dsz_01 = hull_pool[i_next]["sz"] - hull_pool[i_first]["sz"]
-            if nd_cap == n_act // 2:
+            if has_global_hull:
                 if de_01 <= eff_collinear_tol:
                     hull_indices.pop(0)
                 else:
@@ -2498,11 +2548,14 @@ def solve_magnetization_plateaus(
                 else:
                     break
 
-        # Evaluate structure factors S^{zz}(Q) on hull vertices
+        # Evaluate structure factors S^{zz}(Q) on hull vertices within the requested sector window
         corr_dim_cap = 5_000_000 if (use_cpp and _can_use_plateau_cpp()) else 250_000
         hull_two_sz_set = {int(hull_pool[idx_h]["two_sz"]) for idx_h in hull_indices}
+        min_window_two_sz = int(n_act - 2 * nd_cap)
         if compute_correlations_on_hull:
             for idx_h in hull_indices:
+                if int(hull_pool[idx_h]["two_sz"]) < min_window_two_sz:
+                    continue
                 nd_h = int(hull_pool[idx_h]["n_down"])
                 if int(hull_pool[idx_h]["dim"]) <= corr_dim_cap:
                     rc = base_mod.exact_u1_sector_ed(
@@ -2532,7 +2585,7 @@ def solve_magnetization_plateaus(
         for pos_h, idx_cur in enumerate(hull_indices):
             cur = hull_pool[idx_cur]
             if pos_h == 0:
-                if nd_cap == n_act // 2:
+                if has_global_hull:
                     h_c1 = 0.0
                     lower_bounded = True
                 else:
@@ -2544,8 +2597,10 @@ def solve_magnetization_plateaus(
                     0.0,
                     (cur["energy_zero_field"] - prev["energy_zero_field"]) / (cur["sz"] - prev["sz"]),
                 )
-                lower_bounded = True
                 d_two_sz = int(cur["two_sz"]) - int(prev["two_sz"])
+                lower_bounded = bool(
+                    has_global_hull or not (hull_indices[pos_h - 1] == 0 and d_two_sz > 2)
+                )
                 if d_two_sz > 2:
                     skipped = [
                         hull_pool[k]["two_sz"]
@@ -2591,6 +2646,10 @@ def solve_magnetization_plateaus(
             frac_m = Fraction(int(cur["two_sz"]), int(max(1, n_act)))
             oya = audit_plateau_commensurability(base_mod, abs(frac_m))
 
+            if not has_global_hull and int(cur["two_sz"]) < min_window_two_sz:
+                continue
+            if nd_cap < n_act // 2 and int(cur["two_sz"]) < min_window_two_sz:
+                continue
             hull_steps.append(
                 {
                     "two_sz": int(cur["two_sz"]),
@@ -2610,8 +2669,18 @@ def solve_magnetization_plateaus(
                 }
             )
 
-        h_sat = float(hull_steps[-1]["h_c1"]) if hull_steps else 0.0
-        mean_fs_step = (2.0 * h_sat / float(max(1, n_act))) if h_sat > 1.0e-12 else 1.0
+        if hull_steps and not hull_steps[-1]["hc1_within_scanned_window"]:
+            h_sat = float("nan")
+            unb_msg = (
+                f"Saturation jump reaches the partial-window boundary n_down={nd_cap} on N_active={n_act} "
+                "(comb(N_active, N_active//2) exceeds exact completion cap); saturation_field_h cannot be certified "
+                "from the truncated window and is reported as NaN."
+            )
+            warnings_list.append(unb_msg)
+            warnings.warn(unb_msg, UserWarning, stacklevel=2)
+        else:
+            h_sat = float(hull_steps[-1]["h_c1"]) if hull_steps else 0.0
+        mean_fs_step = (2.0 * h_sat / float(max(1, n_act))) if (math.isfinite(h_sat) and h_sat > 1.0e-12) else 1.0
 
         # Identify prominent OYA-commensurate candidate plateaus while rejecting 1/N finite-size steps
         # (gapless m=0 finite-size gaps with enh ~ 1.0 and weakly correlated high-m steps with low S^zz(Q)).
@@ -2718,7 +2787,7 @@ def solve_magnetization_plateaus(
                 rec["energy_zero_field_K"] = (float(rec["energy_zero_field"]) * e_scale_mev) / KB_MEV_PER_K
             if abs(float(g_zz)) > 1.0e-12:
                 t_per_model_h = e_scale_mev / (abs(float(g_zz)) * MUB_MEV_PER_T)
-                h_sat_tesla = h_sat * t_per_model_h
+                h_sat_tesla = (h_sat * t_per_model_h) if math.isfinite(h_sat) else None
                 for st in hull_steps:
                     st["B_c1_T"] = float(st["h_c1"]) * t_per_model_h
                     st["B_c2_T"] = None if st["h_c2"] is None else float(st["h_c2"]) * t_per_model_h
@@ -2737,7 +2806,7 @@ def solve_magnetization_plateaus(
             b_grid_arr = np.asarray(field_grid_tesla, dtype=np.float64).reshape(-1)
             h_grid = (b_grid_arr * abs(float(g_zz)) * MUB_MEV_PER_T) / e_scale_mev
         elif field_grid_h is None:
-            h_top = max(1.0, 1.15 * h_sat)
+            h_top = max(1.0, 1.15 * h_sat) if math.isfinite(h_sat) else 1.0
             h_low = float(hull_steps[0]["h_c1"]) if hull_steps else 0.0
             h_grid = np.linspace(h_low, h_top, 241, dtype=np.float64)
         else:

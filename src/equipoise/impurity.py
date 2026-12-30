@@ -1228,7 +1228,8 @@ def run_anderson_impurity_camps(
         tr_rng: np.random.Generator,
         imp_occ: Tuple[int, int] | None = None,
     ) -> List[np.ndarray]:
-        k_states = min(max(3, int(chi_max)), 8)
+        # A fixed impurity needs more starting states: two-site updates cannot reach a cut sector that none of them has
+        k_states = min(max(3, int(chi_max)), 8 if imp_occ is None else 32)
         bitstrings: List[np.ndarray] = []
 
         if imp_occ is not None:
@@ -1239,9 +1240,10 @@ def run_anderson_impurity_camps(
             b1 = np.zeros(P, dtype=np.uint8)
             b1[0] = iu
             b1[1] = idn
-            for x in bath_sites[:rem_u]:
+            # Staggered bath spins, as in the coupled chain (all up spins on one side is a poor start: sweeps get stuck)
+            for x in (bath_sites[0::2] + bath_sites[1::2])[:rem_u]:
                 b1[2 * x] = 1
-            for x in bath_sites[len(bath_sites) - rem_d :] if rem_d > 0 else []:
+            for x in (bath_sites[1::2] + bath_sites[0::2][::-1])[:rem_d]:
                 b1[2 * x + 1] = 1
             bitstrings.append(b1)
             while len(bitstrings) < k_states:
@@ -1310,7 +1312,7 @@ def run_anderson_impurity_camps(
                 rl = 0 if q == 0 else k_i
                 rr = 0 if q == P - 1 else k_i
                 ten[rl, occ_b, rr] += amps[k_i] if q == 0 else 1.0
-                if imp_occ is None and dl > 1 and dr > 1:
+                if dl > 1 and dr > 1 and (imp_occ is None or q >= 2):
                     tp = int(cum_par[k_i, q])
                     partners = [kp for kp in range(dr) if kp != rr and int(cum_par[kp, q]) == tp]
                     if partners:

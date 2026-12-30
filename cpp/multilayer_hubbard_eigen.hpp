@@ -537,7 +537,7 @@ public:
         }
 
         const int total_tasks = n_pts * nt;
-        auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+        auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
         for (int i = 0; i < n_pts; ++i)
             for (int tr = 0; tr < nt; ++tr)
                 task_q->push((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr));
@@ -600,7 +600,7 @@ public:
                     if (i + 1 < n_pts) ctoks.push_back((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i + 1));
                 }
                 const int ccnt = static_cast<int>(ctoks.size());
-                auto cq = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto cq = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 for (uint64_t ct : ctoks) cq->push(ct);
                 auto done_c = std::make_shared<std::atomic<int>>(0);
                 if (run_h) {

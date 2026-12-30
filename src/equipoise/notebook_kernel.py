@@ -169,9 +169,15 @@ class EmbeddedLabKernel:
         self.workspace_dir = pathlib.Path(workspace_dir or os.getcwd()).expanduser().resolve()
         env_nb = os.environ.get("EQUIPOISE_NOTEBOOK_PATH")
         if notebook_path is not None:
-            self.default_notebook_path = pathlib.Path(notebook_path).expanduser().resolve()
+            nb_p = pathlib.Path(notebook_path).expanduser()
+            if not nb_p.is_absolute():
+                nb_p = self.workspace_dir / nb_p
+            self.default_notebook_path = nb_p.resolve()
         elif env_nb:
-            self.default_notebook_path = pathlib.Path(env_nb).expanduser().resolve()
+            nb_p = pathlib.Path(env_nb).expanduser()
+            if not nb_p.is_absolute():
+                nb_p = self.workspace_dir / nb_p
+            self.default_notebook_path = nb_p.resolve()
         else:
             existing_nbs = sorted(self.workspace_dir.glob("*.ipynb"))
             self.default_notebook_path = (

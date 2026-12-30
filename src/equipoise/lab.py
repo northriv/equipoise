@@ -912,6 +912,44 @@ class SpinModelSpec:
             if has_j3:
                 raise ValueError(f"Third-neighbor coupling J3 is not supported on {self.family!r}.")
 
+        # Warn on explicitly supplied non-zero couplings that are unused by the chosen family (V32-55)
+        unused_params: List[str] = []
+        if not self.is_frustrated_2d_spin:
+            if ({"J_prime", "J_inter"} & given) and self.J_prime is not None and abs(float(self.J_prime)) > 1.0e-15:
+                unused_params.append(f"J_prime={self.J_prime}")
+            if ({"Jz_prime", "Jz_inter"} & given) and self.Jz_prime is not None and abs(float(self.Jz_prime)) > 1.0e-15:
+                unused_params.append(f"Jz_prime={self.Jz_prime}")
+        if self.family not in ("heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+            for k_xyz in ("Jx", "Jy", "Jz"):
+                if k_xyz in given and getattr(self, k_xyz) is not None:
+                    unused_params.append(f"{k_xyz}={getattr(self, k_xyz)}")
+        if self.family not in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
+            if "K" in given and abs(float(self.K)) > 1.0e-15:
+                unused_params.append(f"K={self.K}")
+            for k_kit in ("Kx", "Ky", "Kz"):
+                if k_kit in given and getattr(self, k_kit) is not None:
+                    unused_params.append(f"{k_kit}={getattr(self, k_kit)}")
+        if not self.is_spin1:
+            if ({"D_aniso", "D"} & given) and abs(float(self.D_aniso)) > 1.0e-15:
+                unused_params.append(f"D_aniso={self.D_aniso}")
+            if ({"beta_bq", "beta"} & given) and abs(float(self.beta_bq)) > 1.0e-15:
+                unused_params.append(f"beta_bq={self.beta_bq}")
+        if self.family != "toric_code_2d":
+            for k_tc in ("Je", "Jm", "hx_toric", "hz_toric"):
+                if k_tc in given and abs(float(getattr(self, k_tc))) > 1.0e-15:
+                    unused_params.append(f"{k_tc}={getattr(self, k_tc)}")
+        if not (self.is_frustrated_2d_spin or self.is_custom_spin_lattice):
+            if "pinning_field" in given and abs(float(self.pinning_field)) > 1.0e-15:
+                unused_params.append(f"pinning_field={self.pinning_field}")
+        if unused_params:
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"Parameter(s) {', '.join(unused_params)} are not used by family={self.family!r} and will be ignored.",
+                UserWarning,
+                stacklevel=2,
+            )
+
     def _effective_explicit_keys(self) -> set[str]:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         if "explicit_keys" in meta:
@@ -1204,7 +1242,7 @@ class SpinModelSpec:
                 )
         l1_r, l2_r = self.resolved_frustrated_2d_dims()
         j_val, jz_val, jp, jzp = self.resolved_frustrated_2d_couplings()
-        return FrustratedSpin2DModel(
+        mod_f2d = FrustratedSpin2DModel(
             self.family,
             l1=l1_r,
             l2=l2_r,
@@ -1223,6 +1261,10 @@ class SpinModelSpec:
             pinning_field=self.pinning_field,
             pinning_sublattice=self.pinning_sublattice,
         )
+        if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None:
+            lf_arr = np.asarray(self.metadata["local_fields"], dtype=np.float64).reshape(mod_f2d.n_sites, 3)
+            mod_f2d.local_hz = mod_f2d.local_hz.copy() + lf_arr[:, 2]
+        return mod_f2d
 
     def resolved_multilayer_dims(self) -> Tuple[int, int, int]:
         nl = int(self.n_layers) if self.n_layers is not None else max(2, int(self.l3))
@@ -2660,11 +2702,18 @@ class SpinModelSpec:
             hx_v = data.get("hx")
             hz_v = data.get("hz")
             if hx_v is not None or hz_v is not None:
+                has_explicit_b = kw.get("B_cubic") is not None and not saved_before
                 cur_b = list(kw["B_cubic"]) if kw.get("B_cubic") is not None else [0.0, 0.0, 0.0]
                 if hx_v is not None:
-                    cur_b[0] = float(hx_v)
+                    bx_f = float(hx_v)
+                    if has_explicit_b and abs(cur_b[0]) > 1.0e-15 and abs(cur_b[0] - bx_f) > 1.0e-12:
+                        raise ValueError(f"Conflicting hx={bx_f!r} and B_cubic[0]={cur_b[0]!r}.")
+                    cur_b[0] = bx_f
                 if hz_v is not None:
-                    cur_b[2] = float(hz_v)
+                    bz_f = float(hz_v)
+                    if has_explicit_b and abs(cur_b[2]) > 1.0e-15 and abs(cur_b[2] - bz_f) > 1.0e-12:
+                        raise ValueError(f"Conflicting hz={bz_f!r} and B_cubic[2]={cur_b[2]!r}.")
+                    cur_b[2] = bz_f
                 if kw.get("B_cubic") is not None or any(abs(c) > 0.0 for c in cur_b):
                     kw["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
         if "boundary" in data and data["boundary"] is not None:
@@ -3062,6 +3111,12 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
                 kwargs["B_cubic"] = None
             else:
                 kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
+        if "B_cubic" in changed:
+            # The new field replaces the one that hx/hz stood for (e.g. a field sweep with dataclasses.replace)
+            for k_h in ("hx", "hz"):
+                if k_h not in changed:
+                    kwargs[k_h] = None
+                    explicit.discard(k_h)
         if "J" in changed and "J_dimer" not in changed:
             kwargs["J_dimer"] = None
             if kwargs["J"] is None:
@@ -3377,6 +3432,113 @@ def _compact_pauli_table_vacancies(
     return h_comp, plaqs_comp, act_sites
 
 
+def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
+    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
+    if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
+        return None
+    if (
+        spec.is_fermionic
+        or spec.is_impurity
+        or spec.is_kondo_lattice
+        or spec.is_periodic_anderson
+        or spec.is_multilayer_hubbard
+        or spec.is_custom_fermion_lattice
+        or spec.is_bosonic
+        or spec.is_spin1
+        or spec.is_tj_lattice
+    ):
+        return None
+    p_full = int(spec.P)
+    lf_arr = np.asarray(spec.metadata["local_fields"], dtype=np.float64).reshape(p_full, 3)
+    vac_set = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p_full}
+    act = [i for i in range(p_full) if i not in vac_set]
+    if not act or float(np.max(np.abs(lf_arr[act]))) <= 1.0e-15:
+        return None
+    return lf_arr
+
+
+def _add_pauli_terms_to_table(h_tab: PauliSumTable, extra_terms: Sequence[Tuple[float, List[Tuple[int, str]]]]) -> PauliSumTable:
+    """Merges `extra_terms` into `h_tab`, combining duplicate Pauli strings accurately."""
+    if not extra_terms:
+        return h_tab
+    p = int(h_tab.num_qubits)
+    h_ext = deduplicate_pauli_terms(p, list(extra_terms))
+    if h_ext.num_terms == 0:
+        return h_tab
+    if h_tab.num_terms == 0:
+        return h_ext
+    xb = np.vstack([h_tab.x_bits, h_ext.x_bits])
+    zb = np.vstack([h_tab.z_bits, h_ext.z_bits])
+    signed_w = np.concatenate(
+        [
+            h_tab.weights * np.where(h_tab.signs != 0, -1.0, 1.0),
+            h_ext.weights * np.where(h_ext.signs != 0, -1.0, 1.0),
+        ]
+    )
+    row_map: Dict[Tuple[bytes, bytes], int] = {}
+    uniq_x: List[np.ndarray] = []
+    uniq_z: List[np.ndarray] = []
+    uniq_w: List[float] = []
+    for r_i in range(xb.shape[0]):
+        key = (xb[r_i].tobytes(), zb[r_i].tobytes())
+        if key in row_map:
+            uniq_w[row_map[key]] += float(signed_w[r_i])
+        else:
+            row_map[key] = len(uniq_w)
+            uniq_x.append(xb[r_i])
+            uniq_z.append(zb[r_i])
+            uniq_w.append(float(signed_w[r_i]))
+    keep = [i for i, wv in enumerate(uniq_w) if abs(wv) > 1.0e-15]
+    if not keep:
+        return PauliSumTable.from_terms(p, [])
+    w_arr = np.array([abs(uniq_w[i]) for i in keep], dtype=np.float64)
+    s_arr = np.array([1 if uniq_w[i] < 0.0 else 0 for i in keep], dtype=np.uint8)
+    return PauliSumTable(
+        num_qubits=p,
+        x_bits=np.ascontiguousarray(np.stack([uniq_x[i] for i in keep], axis=0), dtype=np.uint8),
+        z_bits=np.ascontiguousarray(np.stack([uniq_z[i] for i in keep], axis=0), dtype=np.uint8),
+        signs=np.ascontiguousarray(s_arr, dtype=np.uint8),
+        weights=np.ascontiguousarray(w_arr, dtype=np.float64),
+    )
+
+
+def _apply_spin_half_local_fields(
+    spec: SpinModelSpec,
+    h_tab: PauliSumTable,
+    p_tab: PauliSumTable,
+    native: Any,
+    *,
+    axes: Tuple[Tuple[int, str], ...] = ((0, "x"), (1, "y"), (2, "z")),
+) -> Tuple[PauliSumTable, PauliSumTable, Any]:
+    lf = _spec_active_local_fields(spec)
+    if lf is None:
+        return h_tab, p_tab, native
+    p_full = int(spec.P)
+    vac_set = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p_full}
+    act_sites = [i for i in range(p_full) if i not in vac_set]
+    if h_tab.num_qubits == len(act_sites):
+        q_pairs = list(enumerate(act_sites))
+    else:
+        q_pairs = [(i, i) for i in act_sites]
+    extra: List[Tuple[float, List[Tuple[int, str]]]] = []
+    for q_idx, orig_i in q_pairs:
+        for ax_i, ch in axes:
+            hv = float(lf[orig_i, ax_i])
+            if abs(hv) > 1.0e-15:
+                extra.append((-0.5 * hv, [(q_idx, ch)]))
+    if not extra:
+        return h_tab, p_tab, native
+    h_new = _add_pauli_terms_to_table(h_tab, extra)
+    plaqs = list(getattr(native, "plaquettes", ()) or ())
+    if vac_set and h_new.num_qubits == p_full:
+        h_new, plaqs, _ = _compact_pauli_table_vacancies(h_new, plaqs, spec.vacancy_sites)
+        p_new = PauliSumTable.from_terms(h_new.num_qubits, [(1.0, ops) for ops in plaqs])
+    else:
+        p_new = p_tab
+    gen = GenericPauliSpinModel(h_new.num_qubits, h_new, plaqs, l1=spec.l1, l2=spec.l2)
+    return h_new, p_new, gen
+
+
 def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSumTable, Any]:
     """
     Constructs `(hamiltonian_pauli_table, conserved_plaquette_table, native_model)` for `spec`.
@@ -3414,13 +3576,15 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
                 model.hamiltonian_pauli_table(), model.plaquettes, spec.vacancy_sites
             )
             p_c = PauliSumTable.from_terms(h_c.num_qubits, [(1.0, ops) for ops in pl_c])
-            return h_c, p_c, GenericPauliSpinModel(h_c.num_qubits, h_c, pl_c, l1=spec.l1, l2=spec.l2)
-        return model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model
+            return _apply_spin_half_local_fields(
+                spec, h_c, p_c, GenericPauliSpinModel(h_c.num_qubits, h_c, pl_c, l1=spec.l1, l2=spec.l2)
+            )
+        return _apply_spin_half_local_fields(spec, model.hamiltonian_pauli_table(), model.plaquette_pauli_table(), model)
 
     if fam == "kitaev_honeycomb":
         kx, ky, kz = spec.resolved_kitaev_couplings()
         isotropic_k = abs(kx - ky) < 1e-14 and abs(ky - kz) < 1e-14
-        if isotropic_k and abs(spec.kappa) < 1e-15 and not spec.vacancy_sites:
+        if isotropic_k and abs(spec.kappa) < 1e-15 and not spec.vacancy_sites and _spec_active_local_fields(spec) is None:
             model = JKGammaJ3Honeycomb(
                 spec.l1,
                 spec.l2,
@@ -3475,10 +3639,10 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
             h_tab, pl_c, _ = _compact_pauli_table_vacancies(h_tab, base.plaquettes, spec.vacancy_sites)
             p_tab = PauliSumTable.from_terms(h_tab.num_qubits, [(1.0, ops) for ops in pl_c])
             gen = GenericPauliSpinModel(h_tab.num_qubits, h_tab, pl_c, l1=spec.l1, l2=spec.l2)
-            return h_tab, p_tab, gen
+            return _apply_spin_half_local_fields(spec, h_tab, p_tab, gen)
         p_tab = base.plaquette_pauli_table()
         gen = GenericPauliSpinModel(base.P, h_tab, base.plaquettes, l1=spec.l1, l2=spec.l2)
-        return h_tab, p_tab, gen
+        return _apply_spin_half_local_fields(spec, h_tab, p_tab, gen)
 
     if fam == "toric_code_2d":
         tc = KitaevToricCode(spec.l1, spec.l2)
@@ -3507,7 +3671,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
                 terms.append((-hz_tot, [(q, "z")]))
         h_tab = deduplicate_pauli_terms(tc.P, terms)
         p_tab = PauliSumTable.from_terms(tc.P, [(1.0, ops) for ops in plaqs])
-        return h_tab, p_tab, tc
+        return _apply_spin_half_local_fields(spec, h_tab, p_tab, tc)
 
     if fam == "heisenberg_xyz_chain":
         p_full = int(spec.resolved_n_sites())
@@ -3553,7 +3717,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
         h_tab = deduplicate_pauli_terms(p, terms)
         empty_p = PauliSumTable.from_terms(p, [])
         gen = GenericPauliSpinModel(p, h_tab, (), l1=p, l2=1)
-        return h_tab, empty_p, gen
+        return _apply_spin_half_local_fields(spec, h_tab, empty_p, gen)
 
     if fam == "hyperhoneycomb_3d":
         kx, ky, kz = spec.resolved_kitaev_couplings()
@@ -3570,7 +3734,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
                     terms.append((-0.5 * float(eff_b[ax_i]), [(q, ch)]))
         h_tab = deduplicate_pauli_terms(hh.P, terms)
         empty_p = PauliSumTable.from_terms(hh.P, [])
-        return h_tab, empty_p, hh
+        return _apply_spin_half_local_fields(spec, h_tab, empty_p, hh)
 
     if fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
         fm = spec.to_fermionic_model()
@@ -3619,7 +3783,15 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
 
     if spec.is_frustrated_2d_spin:
         fm2 = spec.to_frustrated_2d_model()
-        return fm2.hamiltonian_pauli_table(), fm2.plaquette_pauli_table(), fm2
+        # Longitudinal local_fields[:, 2] is already incorporated into fm2.local_hz; only transverse x/y
+        # components break U(1)_Sz and require wrapping into GenericPauliSpinModel.
+        return _apply_spin_half_local_fields(
+            spec,
+            fm2.hamiltonian_pauli_table(),
+            fm2.plaquette_pauli_table(),
+            fm2,
+            axes=((0, "x"), (1, "y")),
+        )
 
     if fam == "spin1_haldane_chain":
         raise ValueError(
@@ -4792,10 +4964,12 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
     _kx_el, _ky_el, _kz_el = spec.resolved_kitaev_couplings()
     _k_scale_el = max(1.0, abs(_kx_el), abs(_ky_el), abs(_kz_el))
     _k_tol_el = 1e-12 * _k_scale_el
+    has_loc_f_el = _spec_active_local_fields(spec) is not None
     pure_kitaev_bilinear = (
         spec.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d")
         and flux_conserved
         and not spec.vacancy_sites
+        and not has_loc_f_el
         and abs(spec.J) <= _k_tol_el
         and abs(spec.Gamma) <= _k_tol_el
         and abs(spec.J3) <= _k_tol_el
@@ -4807,12 +4981,13 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         and abs(spec.hz_toric) <= 1e-15
         and b_norm <= 1e-15
         and not spec.vacancy_sites
+        and not has_loc_f_el
     )
     stabilizer_eligible = bool(
         all_comm
         and (
             _toric_zero_field
-            or (b_norm <= 1e-15 and h_tab.num_terms <= 2 * p)
+            or (b_norm <= 1e-15 and not has_loc_f_el and h_tab.num_terms <= 2 * p)
         )
     )
 
@@ -6151,6 +6326,7 @@ def _run_experiment_impl(
             is_u1_xxz = (
                 spec.family == "heisenberg_xyz_chain"
                 and spec.Dm == (0.0, 0.0, 0.0)
+                and _spec_active_local_fields(spec) is None
                 and abs(jx_c - jy_c) < 1e-14
                 and abs(eff_bx_c) < 1e-14
                 and abs(eff_by_c) < 1e-14
@@ -6855,7 +7031,13 @@ def _run_experiment_impl(
                         "mz": float(np.mean(single_vals[:, 2])),
                         "magnetization_m_over_msat": 2.0 * float(np.mean(single_vals[:, 2])),
                         "local_sz": single_vals[:, 2].tolist(),
+                        "local_spins": single_vals.tolist(),
+                        "num_qubits": int(p_eff),
+                        "bond_entropies": [float(x) for x in best_r.get("mps_bond_entropies", ())],
+                        "mps_bond_entropies": [float(x) for x in best_r.get("mps_bond_entropies", ())],
                         "half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+                        "mps_half_cut_entropy": float(best_r["mps_half_cut_entropy"]),
+                        "max_entropy": float(best_r["mps_max_entropy"]),
                         "mps_max_entropy": float(best_r["mps_max_entropy"]),
                         "mean_flux": float(best_r["mean_flux"]) if len(gen_mod.plaquettes) > 0 else float("nan"),
                         "num_clifford_gates": int(best_r["num_clifford_gates"]),
@@ -6874,6 +7056,33 @@ def _run_experiment_impl(
 
     if chosen == "ed" and temps_arr is not None and "temperatures" not in obs:
         obs["temperatures"] = [float(x) for x in temps_arr]
+    if chosen == "ed":
+        # Remove unused variational DMRG/CAMPS struct placeholder keys emitted by shared C++ result structs
+        for _ed_drop in ("disentangle_moves", "num_clifford_gates", "sweep_energies", "max_bond_dim_used", "chi_max", "fermion_parity_error"):
+            obs.pop(_ed_drop, None)
+    elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
+        # Unify canonical entropy, chi_max, and convergence keys across C++20 and pure-Python MPS/CAMPS backends
+        for _k_short, _k_mps in (
+            ("max_entropy", "mps_max_entropy"),
+            ("half_cut_entropy", "mps_half_cut_entropy"),
+            ("bond_entropies", "mps_bond_entropies"),
+        ):
+            if _k_mps in obs and _k_short not in obs:
+                obs[_k_short] = obs[_k_mps]
+            elif _k_short in obs and _k_mps not in obs:
+                obs[_k_mps] = obs[_k_short]
+        obs.setdefault("chi_max", int(chi_max))
+        if "converged" not in obs and obs.get("energy_variance") is not None and obs.get("energy") is not None:
+            _ev_chk = float(obs["energy_variance"])
+            _e0_chk = max(1.0, abs(float(obs["energy"])))
+            if math.isfinite(_ev_chk):
+                obs["converged"] = bool(_ev_chk <= 1.0e-6 * _e0_chk * _e0_chk)
+    elif chosen == "majorana_qmc":
+        if "replica_temperatures" not in obs and "temperatures" in obs:
+            obs["replica_temperatures"] = list(obs["temperatures"])
+        if "min_swap_rate" not in obs:
+            _sw = [float(x) for x in (obs.get("swap_acceptance_rate") or []) if x is not None and math.isfinite(float(x))]
+            obs["min_swap_rate"] = min(_sw) if _sw else None
     if isinstance(native, Spin1HaldaneChain) and chosen != "aklt_exact":
         native.compare_with_other_sectors(obs, seed=seed)
     if isinstance(native, Spin1HaldaneChain) and obs.get("local_sz") is not None:

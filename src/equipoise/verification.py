@@ -191,7 +191,9 @@ class CheckRecord:
     def weak_reasons(self) -> list:
         out = []
         r = self.tolerance_to_signal
-        if r is not None and r > WEAK_TOLERANCE_RATIO:
+        if r is None:
+            out.append("no signal_scale given")
+        elif r > WEAK_TOLERANCE_RATIO:
             if self.error_bar is not None:
                 out.append(f"z tolerance x error bar is {r:.2g} x the signal")
             else:
@@ -246,21 +248,113 @@ def assert_falsifiable(
         raise AssertionError(f"{what}: accepts a known-wrong input, so it cannot detect this error")
 
 
+def _student_t_two_sided_log_p(t_abs: float, df: int) -> float:
+    """
+    Exact log two-sided tail probability `ln P(|T_df| >= t_abs)` for `t_abs >= 0` and integer `df >= 1`,
+    using positive hypergeometric / incomplete-beta series free of catastrophic subtraction or underflow.
+    """
+    if t_abs <= 0.0:
+        return 0.0
+    nu = float(df)
+    x = nu / (nu + t_abs * t_abs)  # x = cos^2(theta) in (0, 1]
+    log_beta = math.lgamma(0.5 * nu) + math.lgamma(0.5) - math.lgamma(0.5 * (nu + 1.0))
+    if x <= 0.5:
+        # Tail series I_x(nu/2, 1/2) = [x^(nu/2) / ((nu/2) B(nu/2, 1/2))] * sum_{k>=0} [(1/2)_k / k!] * [nu / (nu + 2k)] * x^k
+        log_x = -math.log1p((t_abs * t_abs) / nu)
+        s = 0.0
+        poch_over_fact = 1.0
+        xk = 1.0
+        for k in range(120):
+            term = poch_over_fact * (nu / (nu + 2.0 * k)) * xk
+            s += term
+            if term <= 1.0e-17 * s:
+                break
+            poch_over_fact *= (0.5 + k) / (k + 1.0)
+            xk *= x
+        return 0.5 * nu * log_x - math.log(0.5 * nu) - log_beta + math.log(s)
+
+    # Central series A = 1 - p = I_{1-x}(1/2, nu/2) with y = 1 - x = t^2 / (nu + t^2) < 0.5 (so A < 0.75, zero cancellation!)
+    y = (t_abs * t_abs) / (nu + t_abs * t_abs)
+    s_c = 0.0
+    poch_b = 1.0
+    yk = 1.0
+    b_param = 0.5 * nu
+    for k in range(120):
+        term = poch_b * (1.0 / (1.0 + 2.0 * k)) * yk
+        s_c += term
+        if term <= 1.0e-17 * s_c:
+            break
+        poch_b *= (1.0 - b_param + k) / (k + 1.0)
+        yk *= y
+    a_cdf = min(1.0 - 1.0e-16, max(0.0, (2.0 * math.sqrt(y) / math.exp(log_beta)) * s_c))
+    return math.log1p(-a_cdf)
+
+
+def _normal_two_sided_z_from_log_p(log_p: float) -> float:
+    """
+    Inverts `p = erfc(z / sqrt(2))` (`log_p = ln p <= 0`) to `z >= 0` across both moderate and extreme tails.
+    """
+    if not math.isfinite(log_p):
+        return math.nan
+    if log_p >= 0.0:
+        return 0.0
+    if log_p > -650.0:
+        p = math.exp(log_p)
+        if p >= 1.0:
+            return 0.0
+        # Initial guess from asymptotic / rational tail, refined by Halley steps on f(z) = erfc(z / sqrt(2)) - p
+        if p > 0.5:
+            z = math.sqrt(0.5 * math.pi) * (1.0 - p)
+        else:
+            u = -math.log(max(1.0e-300, math.sqrt(0.5 * math.pi) * p))
+            z = math.sqrt(max(1.0e-12, 2.0 * u - math.log(max(1.0, 2.0 * u))))
+        inv_s2 = 1.0 / math.sqrt(2.0)
+        pdf_pref = math.sqrt(2.0 / math.pi)
+        for _ in range(4):
+            f = math.erfc(z * inv_s2) - p
+            fp = -pdf_pref * math.exp(-0.5 * z * z)
+            if abs(fp) <= 1.0e-300:
+                break
+            step = f / (fp - 0.5 * f * z)
+            z = max(0.0, z - step)
+            if abs(step) <= 1.0e-15 * max(1.0, z):
+                break
+        return z
+
+    # Extreme tail (log_p <= -650): erfc(z / sqrt(2)) ~ sqrt(2/pi) * exp(-z^2/2) / z * (1 - 1/z^2 + 3/z^4)
+    u = -log_p - 0.5 * math.log(0.5 * math.pi)
+    z = math.sqrt(2.0 * u - math.log(2.0 * u))
+    for _ in range(3):
+        z2 = z * z
+        asymp_corr = math.log1p(-1.0 / z2 + 3.0 / (z2 * z2)) if z2 > 16.0 else 0.0
+        g = -0.5 * z2 - math.log(z) + 0.5 * math.log(2.0 / math.pi) + asymp_corr - log_p
+        gp = -z - 1.0 / z
+        z -= g / gp
+    return z
+
+
 def batch_zscore(batches: Any, reference: Any) -> Dict[str, float]:
     """
-    Compares the mean of `B >= 2` statistically independent batch estimates (array `(B, ...)`, e.g. spectra
+    Compares the mean of `B >= 6` statistically independent batch estimates (array `(B, ...)`, e.g. spectra
     from TPQ / Monte Carlo runs with different seeds) with a `reference` of the same shape, in units of the
     standard error of that mean.
 
+    Refuses `B < 6` (`df < 5`), where the heavy Student-`t` tail makes raw `err / sem` unfit for a `3 sigma`
+    `z`-test (e.g. `B = 2` exceeds `3` in `20.5%` of unbiased Gaussian draws).
+
     Returns `rel_l2_err = ||mean - ref|| / ||ref||`, `rel_l2_sem = sqrt(sum var / B) / ||ref||` (the L2 norm
-    of the per-point standard error of the mean, with the unbiased batch variance), and `z = rel_l2_err /
-    rel_l2_sem`. For an unbiased estimator `z` is O(1); a systematic error grows `z` like `sqrt(B)`.
+    of the per-point standard error of the mean, with the unbiased batch variance), `z = rel_l2_err / rel_l2_sem`
+    (so `z <= z_max` detects shifts above `z_max * sem`, matching `CheckRecord.tolerance_to_signal`), together
+    with `student_t_two_sided_p = P(|T_{B-1}| >= z)` and `z_normal_equiv` (`P(|Z| >= z_normal_equiv) == P(|T_{B-1}| >= z)`).
     `z` is NaN if the batches have zero spread or anything is non-finite, so it can never pass silently.
     """
     arr = np.asarray(batches)
     ref = np.asarray(reference)
-    if arr.ndim < 1 or arr.shape[0] < 2:
-        raise ValueError("batch_zscore needs at least two independent batches")
+    if arr.ndim < 1 or arr.shape[0] < 6:
+        raise ValueError(
+            f"batch_zscore requires at least 6 independent batches (df >= 5) to estimate standard errors; "
+            f"got {arr.shape[0] if arr.ndim >= 1 else 0}"
+        )
     if arr.shape[1:] != ref.shape:
         raise ValueError(f"batch shape {arr.shape[1:]} does not match reference shape {ref.shape}")
     n_b = int(arr.shape[0])
@@ -270,10 +364,21 @@ def batch_zscore(batches: Any, reference: Any) -> Dict[str, float]:
     var = np.sum(np.abs(arr - mean[None, ...]) ** 2, axis=0) / float(n_b - 1)
     sem = math.sqrt(float(np.sum(var)) / float(n_b))
     if not (math.isfinite(err) and math.isfinite(sem) and ref_norm > 0.0) or sem <= 0.0:
-        return {"rel_l2_err": math.nan, "rel_l2_sem": math.nan, "z": math.nan, "n_batches": float(n_b)}
+        return {
+            "rel_l2_err": math.nan,
+            "rel_l2_sem": math.nan,
+            "z": math.nan,
+            "z_normal_equiv": math.nan,
+            "student_t_two_sided_p": math.nan,
+            "n_batches": float(n_b),
+        }
+    z_raw = err / sem
+    log_p = _student_t_two_sided_log_p(z_raw, n_b - 1)
     return {
         "rel_l2_err": err / ref_norm,
         "rel_l2_sem": sem / ref_norm,
-        "z": err / sem,
+        "z": z_raw,
+        "z_normal_equiv": _normal_two_sided_z_from_log_p(log_p),
+        "student_t_two_sided_p": math.exp(log_p) if log_p > -745.0 else 0.0,
         "n_batches": float(n_b),
     }

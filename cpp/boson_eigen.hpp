@@ -554,7 +554,7 @@ public:
             }
         }
         const int total_tasks = static_cast<int>(tasks.size());
-        auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+        auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
         for (uint64_t tk : tasks) task_q->push(tk);
 
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
@@ -630,7 +630,7 @@ public:
                     if (i + 1 < n_pts) c_tasks.push_back((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(i + 1));
                 }
                 const int n_ct = static_cast<int>(c_tasks.size());
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 for (uint64_t tk : c_tasks) coop_q->push(tk);
                 auto done_ct = std::make_shared<std::atomic<int>>(0);
                 if (run_h) {

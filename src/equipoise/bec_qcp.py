@@ -498,7 +498,7 @@ class Quasi2DMagnonBECModel:
             `U_{\mathrm{eff}}(T, H) = [U_{\mathrm{bare}}^{-1} + \Pi_{\mathrm{2D}}(\mathcal{E}(T, H))]^{-1}`
         (with `U_{\mathrm{bare}}^{-1} = 0` when `u_bare_meV == math.inf`, or empirical lattice UV scale
         `3(J_{xy} + J_z)` by default) using a `C^\infty` infrared energy regulator
-        `\mathcal{E}(T, H) = \sqrt{(2 k_B T)^2 + \mu(H)^2 + (2 J_\perp)^2}` so `\Omega(T, H)` is everywhere
+        `\mathcal{E}(T, H) = [(2 k_B T)^4 + \mu(H)^4 + (2 J_\perp)^4]^{1/4}` so `\Omega(T, H)` is everywhere
         `C^\infty` inside each phase and `U_{\mathrm{eff}} \to 0^+` logarithmically at the 2D QCP.
         """
         if not self.t_matrix_renormalization:
@@ -507,7 +507,7 @@ class Quasi2DMagnonBECModel:
             return self.u_bare_meV
         kbt = KB_MEV_PER_K * float(temperature_K)
         mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
-        e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
+        e_scale = ((2.0 * kbt) ** 4 + mu ** 4 + (2.0 * self.J_perp_meV) ** 4 + 1.0e-48) ** 0.25
         pi_2d = float(np.sum(self._eps_2d_weights / (2.0 * self._eps_2d_nodes + e_scale)))
         inv_u0 = 0.0 if math.isinf(self.u_bare_meV) else (1.0 / self.u_bare_meV)
         return 1.0 / (inv_u0 + pi_2d)
@@ -553,9 +553,9 @@ class Quasi2DMagnonBECModel:
             return u_eff, 0.0
         kbt = KB_MEV_PER_K * float(temperature_K)
         mu = self.g_mub_meV_per_T * (self.saturation_field_T - float(field_T))
-        e_scale = math.sqrt((2.0 * kbt) ** 2 + mu * mu + (2.0 * self.J_perp_meV) ** 2 + 1.0e-24)
+        e_scale = ((2.0 * kbt) ** 4 + mu ** 4 + (2.0 * self.J_perp_meV) ** 4 + 1.0e-48) ** 0.25
         denom = 2.0 * self._eps_2d_nodes + e_scale
-        desc_dt = (4.0 * KB_MEV_PER_K * kbt) / e_scale
+        desc_dt = 2.0 * KB_MEV_PER_K * (2.0 * kbt / e_scale) ** 3
         dpi_dt = -float(np.sum(self._eps_2d_weights / (denom * denom))) * desc_dt
         return u_eff, -0.25 * (mu * mu) * dpi_dt
 
@@ -568,27 +568,24 @@ class Quasi2DMagnonBECModel:
         """
         Smooth quasi-condensate Bogoliubov stiffness `s_qc(mu_+, Delta, T)` and its exact
         partial derivatives `(s_qc, ds_qc/dDelta, d^2 s_qc/dDelta^2, ds_qc/dT)`.
-        Vanishes continuously as `C^6` at `H -> H_s` (`mu_+ -> 0^+`), depends smoothly on
+        Vanishes as `mu_+^3` at `H -> H_s` (`mu_+ -> 0^+`), depends smoothly on
         `J_perp >= 0` (no jump between `J_perp = 0` and `J_perp -> 0^+`), and suppresses
         infrared screening for `k_B T >> mu_+` so high-T thermodynamics agree with ED.
         """
-        c_qc, a_qc, b_3d, b_T = 0.72, 8.0, 4.0, 4.5
+        # calibrated: c_qc and b_T on the density of the 12-site ED (T = 1.2-4 K, H = 4-5.9 T) and on the measured T_c(H)
+        # (Matsumoto et al. 2024). Limits on any change: dM/dH >= 0 and S >= 0 for all T and H < H_s.
+        c_qc, a_qc, b_3d, b_T = 0.30, 8.0, 4.0, 4.5
         mu2 = mu_p * mu_p
-        mu4 = mu2 * mu2
-        mu6 = mu4 * mu2
-        g2 = (a_qc * d_val) ** 2 + (b_3d * 2.0 * self.J_perp_meV) ** 2
-        t6 = (b_T * float(kbt_meV)) ** 6
-        den = mu6 + mu4 * g2 + t6
+        t2 = (b_T * float(kbt_meV)) ** 2
+        den = mu2 + (a_qc * d_val) ** 2 + (b_3d * 2.0 * self.J_perp_meV) ** 2 + t2
         if den <= 1.0e-80:
             return 0.0, 0.0, 0.0, 0.0
-        num = c_qc * (mu6 * mu_p)
+        num = c_qc * (mu2 * mu_p)
         sqc = num / den
-        dden_dd = mu4 * (2.0 * (a_qc * a_qc) * d_val)
-        d2den_dd2 = mu4 * (2.0 * (a_qc * a_qc))
+        dden_dd = 2.0 * (a_qc * a_qc) * d_val
         dsqc_dd = -num * dden_dd / (den * den)
-        d2sqc_dd2 = num * (2.0 * (dden_dd * dden_dd) / (den ** 3) - d2den_dd2 / (den * den))
-        dden_dT = 6.0 * ((b_T * float(kbt_meV)) ** 5) * (b_T * KB_MEV_PER_K)
-        dsqc_dT = -num * dden_dT / (den * den)
+        d2sqc_dd2 = num * (2.0 * (dden_dd * dden_dd) / (den ** 3) - 2.0 * (a_qc * a_qc) / (den * den))
+        dsqc_dT = -num * (2.0 * b_T * b_T * float(kbt_meV) * KB_MEV_PER_K) / (den * den)
         return sqc, dsqc_dd, d2sqc_dd2, dsqc_dT
 
     def _bose_free_energy_and_density(
@@ -602,7 +599,7 @@ class Quasi2DMagnonBECModel:
         Evaluates `(omega_Bose [meV], n_th, dn_th / d_delta)` at `delta_eff_meV >= 0`.
         When `mu_qc_meV > 0` (`quasi_condensate_screening=True`, `H < H_s`), infrared
         modes `eps_k << s_qc` experience smooth 2D BKT quasi-condensate Bogoliubov stiffness
-        `s_qc(mu_+, Delta, T)` continuous in `J_perp >= 0` and `C^6`-smooth across `H = H_s`,
+        `s_qc(mu_+, Delta, T)` continuous in `J_perp >= 0` and `~ mu_+^3` at `H = H_s`,
         implementing Popov / Prokof'ev-Svistunov Fock exchange suppression in the infrared while
         recovering exact Hartree+Fock `2 U_eff` at `Delta >> mu_+`, `k_B T >> mu_+`, and `H >= H_s`.
         """

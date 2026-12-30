@@ -33,6 +33,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import io
 import re
 import subprocess
@@ -40,7 +41,7 @@ import sys
 import tokenize
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -144,6 +145,102 @@ PASSED_RE = re.compile(r"\bpassed\s*=")
 COMPARE_RE = re.compile(r"(?<![<>=!])(<=|>=|<|>)(?![<>=])")
 
 
+def check_cross_check_ast(path: str, lines: List[str], only_lines: Optional[Set[int]] = None) -> List[Violation]:
+    """
+    AST-level V2/V3 verifier for `cross_check.py`:
+      - V2: catches builtin `max(...)` / `min(...)` even across line breaks (e.g. `max\\n(...)`).
+      - V3: catches `<`, `<=`, `>`, `>=` inside any `passed=` keyword expression, including multi-line
+            expressions, expressions that mix `within(...)` with a bare comparison, and boolean helper
+            variables (`ok = ...; CrossCheckItem(..., passed=ok)`).
+    """
+    src = "\n".join(lines)
+    try:
+        tree = ast.parse(src, filename=path)
+    except SyntaxError:
+        out_fb: List[Violation] = []
+        for idx in range(len(lines)):
+            if only_lines is None or (idx + 1) in only_lines:
+                out_fb.extend(check_cross_check_line(path, lines, idx))
+        return out_fb
+
+    seen: Set[Tuple[str, int]] = set()
+    out: List[Violation] = []
+
+    def _emit(rule: str, lineno: int, msg: str) -> None:
+        if lineno < 1 or lineno > len(lines):
+            return
+        if OPT_OUT in lines[lineno - 1]:
+            return
+        if only_lines is not None and lineno not in only_lines:
+            return
+        key = (rule, lineno)
+        if key not in seen:
+            seen.add(key)
+            out.append(Violation(rule, path, lineno, lines[lineno - 1], msg))
+
+    # V2: builtin max/min anywhere in cross_check.py
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("max", "min"):
+            _emit("V2", node.lineno, "builtin max()/min() drops NaN; use worst() or numpy")
+
+    # V3: inspect passed= keyword arguments and any local boolean helper assignments they reference
+    def _scan_verdict_expr(expr: ast.AST, assigns: Dict[str, ast.AST], visited_vars: Set[str], fallback_line: int) -> None:
+        if isinstance(expr, ast.Call):
+            fn = expr.func
+            fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if fn_name == "within":
+                # Arguments inside within(value, tol) are already guarded by within()
+                return
+            if fn_name in ("all", "any"):
+                return
+            for arg in expr.args:
+                _scan_verdict_expr(arg, assigns, visited_vars, fallback_line)
+            for kw_sub in expr.keywords:
+                _scan_verdict_expr(kw_sub.value, assigns, visited_vars, fallback_line)
+            return
+        if isinstance(expr, ast.Compare):
+            if any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in expr.ops):
+                ln = getattr(expr, "lineno", fallback_line)
+                if only_lines is not None and ln not in only_lines and fallback_line in only_lines:
+                    ln = fallback_line
+                _emit("V3", ln, "verdict uses a bare comparison; use within(value, tol)")
+            return
+        if isinstance(expr, ast.Name):
+            if expr.id in assigns and expr.id not in visited_vars:
+                visited_vars.add(expr.id)
+                _scan_verdict_expr(assigns[expr.id], assigns, visited_vars, fallback_line)
+            return
+        for child in ast.iter_child_nodes(expr):
+            _scan_verdict_expr(child, assigns, visited_vars, fallback_line)
+
+    scopes: List[ast.AST] = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    for scope in scopes:
+        body = getattr(scope, "body", [])
+        assigns: Dict[str, ast.AST] = {}
+        for stmt in body:
+            for sub_st in ast.walk(stmt):
+                if isinstance(sub_st, ast.Assign):
+                    if isinstance(sub_st.value, ast.Tuple):
+                        continue
+                    for tgt in sub_st.targets:
+                        if isinstance(tgt, ast.Name):
+                            assigns[tgt.id] = sub_st.value
+                elif isinstance(sub_st, ast.AnnAssign) and isinstance(sub_st.target, ast.Name) and sub_st.value is not None:
+                    if not isinstance(sub_st.value, ast.Tuple):
+                        assigns[sub_st.target.id] = sub_st.value
+        # Only inspect calls directly belonging to this function/module scope (avoid duplicate walks in nested defs)
+        nested_defs = {n for n in ast.walk(scope) if n is not scope and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        nested_nodes = {sub for nd in nested_defs for sub in ast.walk(nd)}
+        for node in ast.walk(scope):
+            if node in nested_nodes:
+                continue
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "passed":
+                        _scan_verdict_expr(kw.value, assigns, set(), kw.lineno)
+
+    out.sort(key=lambda v: (v.line, v.rule))
+    return out
 def check_cross_check_line(path: str, lines: List[str], idx: int) -> List[Violation]:
     line = lines[idx]
     if OPT_OUT in line:
@@ -170,6 +267,8 @@ def check_file(rel: str, only_lines: Optional[Set[int]] = None) -> List[Violatio
     if not path.is_file():
         return []
     lines = path.read_text(encoding="utf-8").splitlines()
+    if _is_cross_check(rel):
+        return check_cross_check_ast(rel, lines, only_lines)
     out: List[Violation] = []
     for idx in range(len(lines)):
         if only_lines is not None and (idx + 1) not in only_lines:
@@ -178,8 +277,6 @@ def check_file(rel: str, only_lines: Optional[Set[int]] = None) -> List[Violatio
             v = check_test_line(rel, lines, idx)
             if v is not None:
                 out.append(v)
-        elif _is_cross_check(rel):
-            out.extend(check_cross_check_line(rel, lines, idx))
     return out
 
 
@@ -231,14 +328,13 @@ def check_explicit_path(raw_path: str) -> List[Violation]:
         label = str(raw_path)
     lines = p.read_text(encoding="utf-8").splitlines()
     is_cc = resolved == (ROOT / "src/equipoise/cross_check.py").resolve() or p.name == "cross_check.py"
+    if is_cc:
+        return check_cross_check_ast(label, lines)
     out: List[Violation] = []
     for idx in range(len(lines)):
-        if is_cc:
-            out.extend(check_cross_check_line(label, lines, idx))
-        else:
-            v = check_test_line(label, lines, idx)
-            if v is not None:
-                out.append(v)
+        v = check_test_line(label, lines, idx)
+        if v is not None:
+            out.append(v)
     return out
 
 

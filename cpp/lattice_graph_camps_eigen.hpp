@@ -29,6 +29,7 @@
 //        strong-bond dimer + multi-Slater parity-graded seeding and lock-free `kamestm`
 //        cooperative continuation (`scan_models_stm`).
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/SVD>
@@ -1100,7 +1101,7 @@ public:
 
         // Phase 1: Lock-free MPMC work-stealing over all (point_idx, trial_idx) tasks
         {
-            auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
+            auto work_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
             for (int i = 0; i < n_pts; ++i) {
                 for (int t = 0; t < trials; ++t) {
                     const uint64_t tok = (1ULL << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(t);
@@ -1182,7 +1183,7 @@ public:
             const int warm_polish = std::min(polish_sweeps, std::max(1, warm_sweeps / 2));
 
             for (int rd = 0; rd < coop_rounds; ++rd) {
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 int coop_tasks = 0;
                 for (int i = 0; i < n_pts; ++i) {
                     if (i - 1 >= 0 && models[static_cast<size_t>(i)]->P() >= 2
@@ -1970,7 +1971,7 @@ public:
 
         // Phase 1: Lock-free MPMC work-stealing across all (point_idx, trial_idx) tasks
         {
-            auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
+            auto work_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
             for (int i = 0; i < n_pts; ++i) {
                 for (int t = 0; t < trials; ++t) {
                     work_q->push((1ULL << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(t));
@@ -2046,7 +2047,7 @@ public:
             };
 
             for (int rd = 0; rd < coop_rounds; ++rd) {
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 4096>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 int coop_tasks = 0;
                 for (int i = 0; i < n_pts; ++i) {
                     if (i - 1 >= 0 && same_sector(i, i - 1)) {

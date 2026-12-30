@@ -886,7 +886,7 @@ public:
         // Phase 1: Lock-free work-stealing over all (field_idx, trial_idx) initial searches
         {
             const int total_tasks = total_p1;
-            auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+            auto work_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
             for (int i = 0; i < n_b; ++i) {
                 for (int t = 0; t < trials; ++t) {
                     work_q->push((1ULL << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(t));
@@ -950,7 +950,7 @@ public:
             const int warm_polish = std::min(polish_sweeps, std::max(1, warm_sweeps / 2));
 
             for (int rd = 0; rd < coop_rounds; ++rd) {
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 int coop_tasks = 0;
                 for (int i = 0; i < n_b; ++i) {
                     if (i - 1 >= 0) {

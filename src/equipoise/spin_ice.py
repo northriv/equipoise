@@ -1545,18 +1545,31 @@ class PyrochloreSpinIceModel:
 
         cv = np.asarray(raw["specific_heat_per_spin_kB"], dtype=np.float64)
         e_arr = np.asarray(raw["energy_per_spin_K"], dtype=np.float64)
+        e_err_arr = np.asarray(raw["energy_err_K"], dtype=np.float64)
         # First-moment energy-conserving logarithmic-mean entropy integration downward from Tr(H - E_const) == 0:
         #   High-T 1/T^2 tail: e(T) - e_const ~ -A/T => S(T_0)/k_B = ln 2 + (e(T_0) - e_const) / (2 T_0).
         #   Interval [T_k, T_{k-1}]: Delta S_k = [e(T_{k-1}) - e(T_k)] / T_log_mean(T_{k-1}, T_k).
         entropy_kB = np.zeros_like(t_grid)
+        entropy_err_kB = np.zeros_like(t_grid)
         ln_t = np.log(t_grid)
-        entropy_kB[0] = math.log(2.0) + (float(e_arr[0]) - self.e_const_per_spin_K) / (2.0 * float(t_grid[0]))
+        inv_t_lmean = np.zeros(t_grid.size, dtype=np.float64)
+        inv_2t0 = 1.0 / (2.0 * float(t_grid[0]))
+        entropy_kB[0] = math.log(2.0) + (float(e_arr[0]) - self.e_const_per_spin_K) * inv_2t0
+        entropy_err_kB[0] = abs(inv_2t0) * float(e_err_arr[0])
         for k in range(1, t_grid.size):
             d_lnt = float(ln_t[k - 1] - ln_t[k])
             dt_val = float(t_grid[k - 1] - t_grid[k])
             t_lmean = (dt_val / d_lnt) if abs(d_lnt) > 1.0e-12 else float(t_grid[k])
+            inv_t_lmean[k] = 1.0 / t_lmean
             de_val = float(e_arr[k - 1] - e_arr[k])
-            entropy_kB[k] = entropy_kB[k - 1] - de_val / t_lmean
+            entropy_kB[k] = entropy_kB[k - 1] - de_val * inv_t_lmean[k]
+            # Exact linear coefficients d(S_k)/d(e_j) for quadrature error propagation over j = 0..k
+            var_s = ((inv_2t0 - inv_t_lmean[1]) * float(e_err_arr[0])) ** 2
+            for j_i in range(1, k):
+                c_kj = inv_t_lmean[j_i] - inv_t_lmean[j_i + 1]
+                var_s += (c_kj * float(e_err_arr[j_i])) ** 2
+            var_s += (inv_t_lmean[k] * float(e_err_arr[k])) ** 2
+            entropy_err_kB[k] = math.sqrt(max(0.0, var_s))
 
         mag_vec = np.asarray(raw["magnetization_vec_per_spin"], dtype=np.float64)
         if has_field_dir:
@@ -1614,9 +1627,12 @@ class PyrochloreSpinIceModel:
             "specific_heat_over_T_J_per_mol_K2": ((cv * R_GAS_J_PER_MOL_K) / t_grid).tolist(),
             "specific_heat_err_kB": np.asarray(raw["specific_heat_err_kB"], dtype=np.float64).tolist(),
             "entropy_per_spin_kB": entropy_kB.tolist(),
+            "entropy_err_per_spin_kB": entropy_err_kB.tolist(),
             "entropy_J_per_mol_K": (entropy_kB * R_GAS_J_PER_MOL_K).tolist(),
+            "entropy_err_J_per_mol_K": (entropy_err_kB * R_GAS_J_PER_MOL_K).tolist(),
             "pauling_entropy_kB": 0.5 * math.log(1.5),
             "low_T_residual_entropy_kB": float(entropy_kB[-1]),
+            "low_T_residual_entropy_err_kB": float(entropy_err_kB[-1]),
             "ice_rule_fraction": np.asarray(raw["ice_rule_fraction"], dtype=np.float64).tolist(),
             "single_monopole_density": np.asarray(raw["single_monopole_density"], dtype=np.float64).tolist(),
             "double_monopole_density": np.asarray(raw["double_monopole_density"], dtype=np.float64).tolist(),
@@ -2055,8 +2071,8 @@ def scan_kagome_ice_111_field(
     lx: int = 2,
     material_preset: str = "dy2ti2o7",
     temperature_K: float = 0.30,
-    n_therm: int = 250,
-    n_meas: int = 750,
+    n_therm: int = 1500,
+    n_meas: int = 1500,
     loop_moves_per_sweep: int = 5,
     seed: int = 42,
 ) -> Dict[str, Any]:
@@ -2064,13 +2080,30 @@ def scan_kagome_ice_111_field(
     Scans magnetic field `B || [111]` across the 2D **Kagome-Ice `3.33 mu_B/ion` (`(1/3) mu_eff`)
     plateau** and the Sakakibara liquid-gas-type monopole metamagnetic jump to `5.00 mu_B/ion`
     (`(1/2) mu_eff`, `3-in-1-out / 1-in-3-out`) saturation.
+
+    Notes:
+      - `entropy_at_temperature_kB` (and its backward-compatible alias `residual_entropy_kB`) reports
+        the thermodynamic entropy `S(temperature_K) / k_B` integrated downward from `T_max >= 60 K`
+        with 1-sigma propagated uncertainty `entropy_err_kB` (`residual_entropy_err_kB`).
     """
     b_hat = np.array([1.0, 1.0, 1.0], dtype=np.float64) / math.sqrt(3.0)
     t_target = float(temperature_K)
-    # Short 8-temperature PT ladder down to t_target so every field point thermalizes cleanly
-    t_ladder = np.geomspace(max(20.0, 12.0 * t_target), t_target, 8, dtype=np.float64)
+    # 16-temperature PT ladder anchored at T_max >= 60 K for accurate Ramirez high-T entropy integration
+    t_ladder = np.geomspace(max(60.0, 30.0 * t_target), t_target, 16, dtype=np.float64)
+
+    scan_warnings: List[str] = []
+    if int(n_therm) < 800:
+        import warnings as _warnings
+
+        msg_th = (
+            f"n_therm={int(n_therm)} < 800 in scan_kagome_ice_111_field: short thermalization can "
+            "underestimate the Kagome-ice residual entropy; use n_therm >= 1500 for quantitative entropy."
+        )
+        scan_warnings.append(msg_th)
+        _warnings.warn(msg_th, UserWarning, stacklevel=2)
 
     points: List[Dict[str, Any]] = []
+    max_cv_target = 0.0
     for ib, b_mag in enumerate(fields_tesla):
         b_vec = float(b_mag) * b_hat
         mod = PyrochloreSpinIceModel(lx=lx, material_preset=material_preset, field_tesla=b_vec)
@@ -2088,6 +2121,10 @@ def scan_kagome_ice_111_field(
             if abs(float(b_mag)) <= 1.0e-12
             else float(res["magnetization_parallel_per_spin"][-1])
         )
+        s_t = float(res["low_T_residual_entropy_kB"])
+        s_err = float(res["low_T_residual_entropy_err_kB"])
+        cv_t = float(res["specific_heat_per_spin_kB"][-1])
+        max_cv_target = max(max_cv_target, cv_t)
         points.append(
             {
                 "B_111_T": float(b_mag),
@@ -2096,9 +2133,20 @@ def scan_kagome_ice_111_field(
                 "M_err_over_mu_eff": float(res["mag_parallel_err"][-1]),
                 "ice_rule_fraction": float(res["ice_rule_fraction"][-1]),
                 "single_monopole_density": float(res["single_monopole_density"][-1]),
-                "residual_entropy_kB": float(res["low_T_residual_entropy_kB"]),
+                "specific_heat_at_temperature_kB": cv_t,
+                "entropy_at_temperature_kB": s_t,
+                "entropy_err_kB": s_err,
+                "residual_entropy_kB": s_t,
+                "residual_entropy_err_kB": s_err,
             }
         )
+
+    if max_cv_target > 0.05:
+        msg_cv = (
+            f"Specific heat C_v(T={t_target:.3g} K) reaches {max_cv_target:.3f} k_B/spin (> 0.05): "
+            "residual_entropy_kB reports finite-temperature S(temperature_K)/k_B rather than T -> 0 residual entropy."
+        )
+        scan_warnings.append(msg_cv)
 
     return {
         "material_preset": material_preset,
@@ -2107,6 +2155,7 @@ def scan_kagome_ice_111_field(
         "kagome_ice_plateau_theory_over_mu_eff": 1.0 / 3.0,
         "saturation_111_theory_over_mu_eff": 0.5,
         "points": points,
+        "warnings": scan_warnings,
     }
 
 

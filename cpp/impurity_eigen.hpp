@@ -713,7 +713,7 @@ public:
         }
 
         const int total_tasks = n_pts * nt;
-        auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+        auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
         for (int i = 0; i < n_pts; ++i) {
             for (int tr = 0; tr < nt; ++tr) {
                 const uint64_t tok = (uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr);
@@ -805,7 +805,7 @@ public:
                     }
                 }
                 const int coop_cnt = static_cast<int>(coop_tokens.size());
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 for (uint64_t ct : coop_tokens) coop_q->push(ct);
                 auto done_coop = std::make_shared<std::atomic<int>>(0);
                 if (run_h) {
@@ -1566,11 +1566,13 @@ private:
     ) const {
         using cd = std::complex<double>;
         const int L = n_sites_;
-        const int k_states = std::min(std::max(3, chi_max), 8);
+        const bool fixed_imp = imp_occ.first >= 0 && imp_occ.second >= 0;
+        // A fixed impurity needs more starting states: two-site updates cannot reach a cut sector that none of them has
+        const int k_states = std::min(std::max(3, chi_max), fixed_imp ? 32 : 8);
         std::vector<std::vector<uint8_t>> bitstrings;
         bitstrings.reserve(static_cast<size_t>(k_states));
 
-        if (imp_occ.first >= 0 && imp_occ.second >= 0) {
+        if (fixed_imp) {
             const int iu = imp_occ.first;
             const int idn = imp_occ.second;
             const int rem_u = n_up_ - iu;
@@ -1578,8 +1580,14 @@ private:
             std::vector<uint8_t> b1(static_cast<size_t>(P_), 0);
             b1[0] = static_cast<uint8_t>(iu);
             b1[1] = static_cast<uint8_t>(idn);
-            for (int k = 0; k < rem_u; ++k) b1[static_cast<size_t>(2 * (1 + k))] = 1;
-            for (int k = 0; k < rem_d; ++k) b1[static_cast<size_t>(2 * (L - 1 - k) + 1)] = 1;
+            // Staggered bath spins, as in the coupled chain (all up spins on one side is a poor start: sweeps get stuck)
+            std::vector<int> order_u, order_d;
+            for (int x = 1; x < L; x += 2) order_u.push_back(x);
+            for (int x = 2; x < L; x += 2) order_u.push_back(x);
+            for (int x = 2; x < L; x += 2) order_d.push_back(x);
+            for (int x = (L % 2 == 0) ? L - 1 : L - 2; x >= 1; x -= 2) order_d.push_back(x);
+            for (int k = 0; k < rem_u; ++k) b1[static_cast<size_t>(2 * order_u[static_cast<size_t>(k)])] = 1;
+            for (int k = 0; k < rem_d; ++k) b1[static_cast<size_t>(2 * order_d[static_cast<size_t>(k)] + 1)] = 1;
             bitstrings.push_back(std::move(b1));
             auto sample_bath = [&](int count) {
                 std::vector<int> pool(static_cast<size_t>(std::max(0, L - 1)));
@@ -1652,7 +1660,7 @@ private:
         Eigen::VectorXcd amps(k_act);
         for (int ki = 0; ki < k_act; ++ki) amps(ki) = cd(nd(rng), 0.25 * nd(rng));
         amps(0) = cd(1.4, 0.0);
-        if (k_act >= 2 && n_up_ == n_down_) amps(1) = cd(1.4, 0.0);
+        if (!fixed_imp && k_act >= 2 && n_up_ == n_down_) amps(1) = cd(1.4, 0.0);
         amps.normalize();
 
         std::vector<SiteTensor> tensors(static_cast<size_t>(P_));
@@ -1666,7 +1674,7 @@ private:
                 const int rl = (q == 0) ? 0 : ki;
                 const int rr = (q == P_ - 1) ? 0 : ki;
                 tensors[static_cast<size_t>(q)][occ](rl, rr) += (q == 0) ? amps(ki) : cd(1.0, 0.0);
-                if (dl > 1 && dr > 1) {
+                if (dl > 1 && dr > 1 && (!fixed_imp || q >= 2)) {
                     const int tp = cum_par[static_cast<size_t>(ki)][static_cast<size_t>(q)];
                     std::vector<int> partners;
                     for (int kp = 0; kp < dr; ++kp) {

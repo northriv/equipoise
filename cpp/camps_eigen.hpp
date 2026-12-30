@@ -1281,14 +1281,23 @@ public:
 
         std::vector<CampsRunResultCpp> results(trials);
 #if defined(__APPLE__) && !defined(EQUIPOISE_PORTABLE_CPP)
-        CampsRunResultCpp* res_ptr = results.data();
-        dispatch_apply(static_cast<size_t>(trials), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
-            ScopedParallelNestingGuard nest_guard(true);
-            uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
-            res_ptr[t] = this->run_single_trial_(
-                chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
-            );
-        });
+        if (!equipoise::is_forked_child_process() && equipoise::effective_worker_threads() > 1U) {
+            CampsRunResultCpp* res_ptr = results.data();
+            dispatch_apply(static_cast<size_t>(trials), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t t) {
+                ScopedParallelNestingGuard nest_guard(true);
+                uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+                res_ptr[t] = this->run_single_trial_(
+                    chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
+                );
+            });
+        } else {
+            parallel_for_std_threads(static_cast<size_t>(trials), [&](size_t t) {
+                uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
+                results[t] = run_single_trial_(
+                    chi_max, n_sweeps, mode, use_flux_init, polish_sweeps, lanczos_iter, tol, t_seed
+                );
+            });
+        }
 #else
         parallel_for_std_threads(static_cast<size_t>(trials), [&](size_t t) {
             uint64_t t_seed = seed + 0x9E3779B97F4A7C15ULL * static_cast<uint64_t>(t);
@@ -1370,7 +1379,7 @@ public:
         // Phase 1: Lock-free work-stealing over all (field_idx, trial_idx) tasks simultaneously
         {
             const int total_tasks = total_p1;
-            auto work_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+            auto work_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
             for (int i = 0; i < n_h; ++i) {
                 for (int t = 0; t < trials; ++t) {
                     const uint64_t tok = (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(t) | (1ULL << 32);
@@ -1437,7 +1446,7 @@ public:
             const int warm_polish = std::min(polish_sweeps, std::max(1, warm_sweeps / 2));
 
             for (int rd = 0; rd < coop_rounds; ++rd) {
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 int coop_tasks = 0;
                 for (int i = 0; i < n_h; ++i) {
                     if (i - 1 >= 0) {

@@ -552,7 +552,7 @@ public:
             }
         }
         const int total_tasks = static_cast<int>(tasks.size());
-        auto task_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+        auto task_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
         for (uint64_t tk : tasks) task_q->push(tk);
 
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
@@ -635,7 +635,7 @@ public:
                     }
                 }
                 const int coop_cnt = static_cast<int>(coop_tokens.size());
-                auto coop_q = std::make_unique<atomic_nonzero_pod_queue<uint64_t, 2048>>();
+                auto coop_q = std::make_unique<equipoise::UnlimitedTaskQueue>();
                 for (uint64_t ct : coop_tokens) coop_q->push(ct);
                 auto done_coop = std::make_shared<std::atomic<int>>(0);
                 if (run_h) {

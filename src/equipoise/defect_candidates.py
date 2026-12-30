@@ -1369,6 +1369,10 @@ class IngestedDefectPackage:
             float(m): (k_isc_ms0 if abs(abs(m) - min_abs_ms) <= 1.0e-9 else k_isc_ms1)
             for m in ms_vals_g
         }
+        rates_by_ms_shelf = {
+            float(m): (k_shelf_ms0 if abs(abs(m) - min_abs_ms) <= 1.0e-9 else k_shelf_ms1)
+            for m in ms_vals_g
+        }
         transitions = [
             {"from": "ground", "to": "excited", "kind": "optical_pump", "spin_conserving": True},
             {
@@ -1389,7 +1393,7 @@ class IngestedDefectPackage:
                 "from": "shelving",
                 "to": "ground",
                 "kind": "isc",
-                "rates_by_ms": {0.0: k_shelf_ms0, 1.0: k_shelf_ms1, -1.0: k_shelf_ms1},
+                "rates_by_ms": rates_by_ms_shelf,
             },
         ]
         return OpticalCycleModel(

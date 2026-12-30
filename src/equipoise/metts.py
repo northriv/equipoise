@@ -43,6 +43,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
+import warnings
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -749,7 +750,17 @@ def run_metts_thermodynamics(
     elif ev_low in ("tebd", "tebd2", "w1_mpo", "tdvp2", "hybrid_w1_tdvp2"):
         if ev_low.startswith("tebd") and not ext0.is_nearest_neighbor_1d:
             raise ValueError(f"TEBD requires nearest-neighbor 1D interactions (got {fam_label!r}).")
-        ev_used = ev_low
+        if ev_low == "tdvp2" and not ext0.is_nearest_neighbor_1d:
+            warnings.warn(
+                f"METTS collapses to chi=1 product states where pure 2-site TDVP projects out non-nearest-neighbor "
+                f"1D couplings on {fam_label!r}; upgrading evolver='tdvp2' to 'hybrid_w1_tdvp2' (initial W^I MPO "
+                "subspace enrichment before 2-site TDVP steps).",
+                UserWarning,
+                stacklevel=2,
+            )
+            ev_used = "hybrid_w1_tdvp2"
+        else:
+            ev_used = ev_low
     else:
         raise ValueError(f"Unknown evolver {evolver!r}.")
 
