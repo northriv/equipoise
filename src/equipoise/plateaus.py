@@ -2680,6 +2680,13 @@ def solve_magnetization_plateaus(
             warnings.warn(unb_msg, UserWarning, stacklevel=2)
         else:
             h_sat = float(hull_steps[-1]["h_c1"]) if hull_steps else 0.0
+            if hull_steps and not has_global_hull:
+                lb_msg = (
+                    f"saturation_field_h = {h_sat:.6g} comes from the sectors n_down = 0..{nd_cap} only: it is a lower bound of "
+                    "the saturation field, and it is exact only if no state with more magnons is lower (magnons may attract)."
+                )
+                warnings_list.append(lb_msg)
+                warnings.warn(lb_msg, UserWarning, stacklevel=2)
         mean_fs_step = (2.0 * h_sat / float(max(1, n_act))) if (math.isfinite(h_sat) and h_sat > 1.0e-12) else 1.0
 
         # Identify prominent OYA-commensurate candidate plateaus while rejecting 1/N finite-size steps

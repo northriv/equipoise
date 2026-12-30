@@ -46,7 +46,7 @@ import numpy as np
 
 from .analytic_continuation import continue_matsubara, continue_maxent
 from .jkgamma import JKGammaJ3Honeycomb
-from .lab import SolverRefusalError, SpinModelSpec
+from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
 from .plateaus import FrustratedSpin2DModel
 from .resonance import get_nuclear_isotope, moriya_t1_form_factor_rate
 from .stm import (
@@ -436,6 +436,52 @@ def _orthonormal_periodic_basis(
 
 
 def _extract_raw_spin_half_bonds_and_geometry(
+    sp: SpinModelSpec,
+    *,
+    energy_unit: str | None = None,
+    field_tesla: Sequence[float] | None = None,
+    field_direction: Sequence[float] | None = None,
+    g_tensor_override: np.ndarray | None = None,
+) -> Tuple[
+    int,
+    List[Tuple[int, int, np.ndarray, np.ndarray]],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    float,
+    Tuple[bool, bool, bool],
+    str,
+    np.ndarray,
+    int,
+    np.ndarray | None,
+]:
+    """
+    Like `_extract_raw_uniform_field_bonds_and_geometry`, plus the per-site fields of `metadata["local_fields"]`
+    (`-sum_i h_i . S_i`, in the energy unit of the spec, indexed by original sites).
+    """
+    out = _extract_raw_uniform_field_bonds_and_geometry(
+        sp,
+        energy_unit=energy_unit,
+        field_tesla=field_tesla,
+        field_direction=field_direction,
+        g_tensor_override=g_tensor_override,
+    )
+    lf = _spec_active_local_fields(sp)
+    if lf is None or sp.family == "custom_spin_lattice":  # the graph of a custom lattice already carries its fields
+        return out
+    vac = {int(v) for v in (sp.vacancy_sites or ())}
+    act = [i for i in range(lf.shape[0]) if i not in vac]
+    site_h = np.array(np.broadcast_to(np.asarray(out[2], dtype=np.float64), (out[0], 3)))
+    if len(act) != out[0]:
+        raise SolverRefusalError(
+            f"metadata['local_fields'] has {len(act)} active sites, the lattice has {out[0]}.",
+            {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": "local_fields shape"},
+        )
+    site_h += float(energy_to_mev(1.0, str(out[7]))) * lf[act]
+    return out[:2] + (site_h,) + out[3:]
+
+
+def _extract_raw_uniform_field_bonds_and_geometry(
     sp: SpinModelSpec,
     *,
     energy_unit: str | None = None,

@@ -250,44 +250,41 @@ def assert_falsifiable(
 
 def _student_t_two_sided_log_p(t_abs: float, df: int) -> float:
     """
-    Exact log two-sided tail probability `ln P(|T_df| >= t_abs)` for `t_abs >= 0` and integer `df >= 1`,
-    using positive hypergeometric / incomplete-beta series free of catastrophic subtraction or underflow.
+    Log of the two-sided tail probability `P(|T_df| >= t_abs) = I_x(df/2, 1/2)`, `x = df / (df + t^2)`, for
+    `t_abs >= 0`, by the continued fraction of the incomplete beta function (modified Lentz). The fraction is
+    taken for `I_x` when `x < (a + 1) / (a + b + 2)`, otherwise for the complement `1 - I_x` (then `t^2 < ~3`,
+    the probability is of order one, and the subtraction loses no digits).
     """
     if t_abs <= 0.0:
         return 0.0
-    nu = float(df)
-    x = nu / (nu + t_abs * t_abs)  # x = cos^2(theta) in (0, 1]
-    log_beta = math.lgamma(0.5 * nu) + math.lgamma(0.5) - math.lgamma(0.5 * (nu + 1.0))
-    if x <= 0.5:
-        # Tail series I_x(nu/2, 1/2) = [x^(nu/2) / ((nu/2) B(nu/2, 1/2))] * sum_{k>=0} [(1/2)_k / k!] * [nu / (nu + 2k)] * x^k
-        log_x = -math.log1p((t_abs * t_abs) / nu)
-        s = 0.0
-        poch_over_fact = 1.0
-        xk = 1.0
-        for k in range(120):
-            term = poch_over_fact * (nu / (nu + 2.0 * k)) * xk
-            s += term
-            if term <= 1.0e-17 * s:
-                break
-            poch_over_fact *= (0.5 + k) / (k + 1.0)
-            xk *= x
-        return 0.5 * nu * log_x - math.log(0.5 * nu) - log_beta + math.log(s)
+    a, b = 0.5 * float(df), 0.5
+    r = (t_abs * t_abs) / float(df)
+    x, y = 1.0 / (1.0 + r), r / (1.0 + r)
+    log_x = -math.log1p(r)
+    log_front = a * log_x + b * math.log(y) + math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
 
-    # Central series A = 1 - p = I_{1-x}(1/2, nu/2) with y = 1 - x = t^2 / (nu + t^2) < 0.5 (so A < 0.75, zero cancellation!)
-    y = (t_abs * t_abs) / (nu + t_abs * t_abs)
-    s_c = 0.0
-    poch_b = 1.0
-    yk = 1.0
-    b_param = 0.5 * nu
-    for k in range(120):
-        term = poch_b * (1.0 / (1.0 + 2.0 * k)) * yk
-        s_c += term
-        if term <= 1.0e-17 * s_c:
-            break
-        poch_b *= (1.0 - b_param + k) / (k + 1.0)
-        yk *= y
-    a_cdf = min(1.0 - 1.0e-16, max(0.0, (2.0 * math.sqrt(y) / math.exp(log_beta)) * s_c))
-    return math.log1p(-a_cdf)
+    def _beta_cf(p: float, q: float, u: float) -> float:
+        tiny = 1.0e-300
+        c, d = 1.0, 1.0 - (p + q) * u / (p + 1.0)
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        h = d
+        for m in range(1, 1001):
+            for num in (
+                m * (q - m) * u / ((p + 2 * m - 1.0) * (p + 2 * m)),
+                -(p + m) * (p + q + m) * u / ((p + 2 * m) * (p + 2 * m + 1.0)),
+            ):
+                d = 1.0 + num * d
+                d = 1.0 / (d if abs(d) > tiny else tiny)
+                c = 1.0 + num / c
+                c = c if abs(c) > tiny else tiny
+                h *= d * c
+            if abs(d * c - 1.0) < 1.0e-15:
+                return h
+        raise ArithmeticError(f"incomplete beta continued fraction did not converge (t={t_abs}, df={df})")
+
+    if x < (a + 1.0) / (a + b + 2.0):
+        return min(0.0, log_front + math.log(_beta_cf(a, b, x) / a))
+    return math.log1p(-math.exp(log_front) * _beta_cf(b, a, y) / b)
 
 
 def _normal_two_sided_z_from_log_p(log_p: float) -> float:

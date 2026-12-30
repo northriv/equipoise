@@ -274,7 +274,7 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
             wtb_2d = res_2d["wtb"]
             if any(int(rv[2]) != 0 for rv in wtb_2d.r_vectors):
                 return False
-            return within(h_r(wtb_2d, (0, 0, 0), 1, 3).real - t_perp, 1.0e-10)
+            return within(abs(h_r(wtb_2d, (0, 0, 0), 1, 3).real - t_perp), 1.0e-10)
 
         assert_falsifiable(keeps_t_perp, "kz0_slice", "kz_average", what="2D projection keeps t_perp at Rz != 0")
         res_2d = eq.parse_qe_atomic_proj_wannier(xml_txt, project_2d_kz_average=True, **kwargs)  # default method

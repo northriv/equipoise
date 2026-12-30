@@ -941,6 +941,19 @@ class SpinModelSpec:
         if not (self.is_frustrated_2d_spin or self.is_custom_spin_lattice):
             if "pinning_field" in given and abs(float(self.pinning_field)) > 1.0e-15:
                 unused_params.append(f"pinning_field={self.pinning_field}")
+        if self.family == "toric_code_2d":
+            if "Gamma" in given and has_gamma:
+                unused_params.append(f"Gamma={self.Gamma}")
+            if "J3" in given and has_j3:
+                unused_params.append(f"J3={self.J3}")
+        if _family_takes_local_fields(self) or self.is_custom_spin_lattice or self.is_spin1:
+            for k_ferm in ("t", "mu", "eps_f", "V_hyb", "U", "V"):
+                if k_ferm in given and getattr(self, k_ferm) is not None and abs(float(getattr(self, k_ferm))) > 1.0e-15:
+                    unused_params.append(f"{k_ferm}={getattr(self, k_ferm)}")
+        if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None and not (
+            self.is_custom_spin_lattice or _family_takes_local_fields(self)
+        ):
+            unused_params.append("metadata['local_fields']")
         if unused_params:
             import warnings as _warnings
 
@@ -3432,11 +3445,9 @@ def _compact_pauli_table_vacancies(
     return h_comp, plaqs_comp, act_sites
 
 
-def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
-    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
-    if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
-        return None
-    if (
+def _family_takes_local_fields(spec: SpinModelSpec) -> bool:
+    """`metadata['local_fields']` enters the Hamiltonian of the spin-1/2 lattice families only."""
+    return not (
         spec.is_fermionic
         or spec.is_impurity
         or spec.is_kondo_lattice
@@ -3446,7 +3457,14 @@ def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
         or spec.is_bosonic
         or spec.is_spin1
         or spec.is_tj_lattice
-    ):
+    )
+
+
+def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
+    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
+    if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
+        return None
+    if not _family_takes_local_fields(spec):
         return None
     p_full = int(spec.P)
     lf_arr = np.asarray(spec.metadata["local_fields"], dtype=np.float64).reshape(p_full, 3)
@@ -7704,6 +7722,7 @@ def _classify_variational_eigenstate_quality(
                 and abs(float(spec.Gamma)) < 1.0e-14
                 and abs(float(spec.J3)) < 1.0e-14
                 and all(abs(float(b)) < 1.0e-14 for b in spec.resolved_b_cubic())
+                and _spec_active_local_fields(spec) is None
             )
             e_maj: float | None = None
             if pure_kitaev:

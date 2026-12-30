@@ -36,7 +36,7 @@ from equipoise.mcp_server import EquipoiseMcpDispatcher, serve_stdio
 from equipoise.notebook_kernel import EmbeddedLabKernel
 from equipoise.plateaus import FrustratedSpin2DModel, solve_magnetization_plateaus
 from equipoise.symmetry import SymmetryReducedSolver
-from equipoise.verification import CheckRecord, batch_zscore, within
+from equipoise.verification import CheckRecord, assert_falsifiable, batch_zscore, within
 
 
 class TestWP54MinorRegressions(unittest.TestCase):
@@ -102,6 +102,13 @@ class TestWP54MinorRegressions(unittest.TestCase):
             run_experiment(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, boundary="open", J=1.0), solver="ed")["observables"]["energy"]
         )
         self.assertNotAlmostEqual(e_tr_ed, e_tr_no_lf, places=3)
+        # independent dense matrix of H = sum_b S_i . S_j - sum_i h_i . S_i (open chain of 4 sites)
+        s_ops = [np.array([[0, 1], [1, 0]]) / 2, np.array([[0, -1j], [1j, 0]]) / 2, np.diag([0.5, -0.5])]
+        site_op = lambda i, a: np.kron(np.kron(np.eye(2**i), s_ops[a]), np.eye(2 ** (3 - i)))  # noqa: E731
+        h_dense = sum(site_op(i, a) @ site_op(i + 1, a) for i in range(3) for a in range(3)) - sum(
+            lf_tr[i][a] * site_op(i, a) for i in range(4) for a in range(3)
+        )
+        self.assertAlmostEqual(e_tr_ed, float(np.linalg.eigvalsh(h_dense)[0]), places=9)
 
     def test_run_experiment_cpp_and_python_observable_entropy_keys_match(self) -> None:
         try:
@@ -291,6 +298,20 @@ class TestWP54MinorRegressions(unittest.TestCase):
         self.assertGreater(zb_shift["z"], 300.0)  # analytic: shift 2.0 / sem 0.00577 = 346.4 > 300
         self.assertGreater(zb_shift["z_normal_equiv"], 6.0)  # analytic: P(|T_5| >= 346.4) = 3.8e-12 => Gaussian z = 6.94 > 6.0
 
+        # t^2 < nu (many batches): closed form for odd nu, 1 - p = (2/pi) [theta + sin(theta) (cos + (2/3) cos^3 + (2/3)(4/5) cos^5 + ...)]
+        for n_b, t_val in ((32, 4.0), (16, 3.0), (64, 2.0), (6, 1.5)):
+            nu = n_b - 1
+            th = np.arctan(t_val / np.sqrt(nu))
+            coef, tot = 1.0, 0.0
+            for k in range(1, nu - 1, 2):
+                tot += coef * np.cos(th) ** k
+                coef *= (k + 1) / (k + 2)
+            p_exact = 1.0 - (2.0 / np.pi) * (th + np.sin(th) * tot)
+            base = np.linspace(-1.0, 1.0, n_b)
+            base = base / base.std(ddof=1)
+            zb = batch_zscore(1.0 + 0.01 * (base + t_val / np.sqrt(n_b)), np.array(1.0))
+            self.assertLess(abs(zb["student_t_two_sided_p"] / p_exact - 1.0), 1.0e-8)  # analytic: closed form above
+
         # AST linter in tools/check_verification_rules.py catches multi-line and variable-indirected passed= comparisons
         root = pathlib.Path(__file__).resolve().parents[1]
         spec_mod = importlib.util.spec_from_file_location("check_verification_rules", root / "tools" / "check_verification_rules.py")
@@ -363,16 +384,20 @@ class TestWP54MinorRegressions(unittest.TestCase):
                 np.eye(2, dtype=np.complex128),
             )
 
-        # 2. 3D Hyperhoneycomb Kitaev C++ Majorana QMC fermion-parity projection:
-        # On 2x2x2 (P = 32), exact physical parity-projected E_0/P = -0.79779184, whereas unprojected gives -0.80901699!
-        py_hh = kitaev3d.KitaevHyperhoneycomb3D(2, 2, 2, jx=0.25, jy=0.25, jz=0.25)
-        tw_phys = py_hh.lowest_physical_twist()
-        u_phys = py_hh.uniform_flux_bonds(tw_phys)
-        eps_pos = np.linalg.eigvalsh(1j * py_hh.majorana_matrix(u_phys))[py_hh.P // 2 :]
-        e0_phys_per_spin = float(-np.sum(eps_pos) / py_hh.P)
-        cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 2, 0.25, 0.25, 0.25)
-        qmc = cpp_hh.thermodynamics_qmc_parallel(np.geomspace(0.015, 2.5, 14), n_therm=80, n_sweeps=160, swap_interval=1, seed=42)
-        self.assertAlmostEqual(float(qmc["energy_per_spin"][0]), e0_phys_per_spin, delta=2.5e-3)
+        # 2. 3D hyperhoneycomb Kitaev C++ Majorana QMC, fermion-parity projection. On the 2x2x1 torus (16 spins) at T / J = 0.10
+        # the projection moves the energy by more than 10 standard errors; on 2x2x2 the shift is only 1e-3 J at most.
+        temps_k = [0.06, 0.10, 0.18, 0.35, 0.65, 1.2, 2.0, 3.0]
+        cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 1, 1.0, 1.0, 1.0)
+        runs = [cpp_hh.thermodynamics_qmc_parallel(temps_k, n_therm=100, n_sweeps=1000, swap_interval=1, seed=s) for s in range(1, 5)]
+        e_mean = float(np.mean([r["energy_per_spin"][1] for r in runs]))
+        e_sem = float(np.sqrt(np.mean([float(r["energy_err"][1]) ** 2 for r in runs]) / len(runs)))
+        # ref: own sum over all 512 flux sectors with the physical parity (docs/audits/audit_repro_wp57.py, _kitaev3d_energy)
+        e_phys = -0.8383238
+        # ref: the same sum without the parity projection (what the code returned before the repair)
+        e_unprojected = -0.8352477
+        assert_falsifiable(
+            lambda ref: within(abs(e_mean - ref) / e_sem, 5.0), e_phys, e_unprojected, what="3D Kitaev QMC energy with the parity projection"
+        )
 
         # 3. > 600-point C++ STM sweep (700 points * 4 trials = 2800 tasks > 2048 old queue limit) & set_max_threads(1)
         try:

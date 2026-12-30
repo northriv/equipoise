@@ -61,7 +61,7 @@ import numpy as np
 
 from .ftlm import _build_spin1_operators, _build_spin_half_operators, _resolve_spin_g_tensor
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
-from .lab import SpinModelSpec
+from .lab import SpinModelSpec, _spec_active_local_fields
 from .spin1 import LocalOperatorMPO
 from .purification import (
     _ExtractedPhysicalHamiltonian,
@@ -414,6 +414,8 @@ def _resolve_component_indices(components: Sequence[str | int]) -> Tuple[Tuple[s
 def _is_translation_invariant_cluster(spec: Any, num_sites: int) -> bool:
     """Return True iff the cluster is translation-invariant (no vacancies, periodic BCs, uniform graph)."""
     if getattr(spec, "vacancy_sites", None):
+        return False
+    if isinstance(spec, SpinModelSpec) and _spec_active_local_fields(spec) is not None:
         return False
     if abs(float(getattr(spec, "pinning_field", 0.0) or 0.0)) > 1.0e-12:
         return False

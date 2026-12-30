@@ -72,7 +72,7 @@ from .ftlm import (
     _lanczos_ritz_decomposition,
     _resolve_spin_g_tensor,
 )
-from .lab import SpinModelSpec, analyze_model
+from .lab import SpinModelSpec, _spec_active_local_fields, analyze_model
 from .multilayer_hubbard import MultilayerHubbardModel
 from .plateaus import FrustratedSpin2DModel
 from .single_ion import _expm1c
@@ -327,6 +327,9 @@ def _try_extract_u1_sz_bonds(
     """
     if sp.is_spin1:
         return None
+    lf = _spec_active_local_fields(sp)
+    if lf is not None and float(np.max(np.abs(lf[:, :2]))) > 1.0e-15:
+        return None  # a transverse site field breaks [H, S_tot^z] = 0
     scale = float(energy_scale_meV)
     b_cub = tuple(float(x) for x in sp.resolved_b_cubic())
     if frustrated_model is not None or sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
@@ -393,7 +396,7 @@ def _try_extract_u1_sz_bonds(
         s_map = {orig: idx for idx, orig in enumerate(act)}
         n_s = len(act)
         hz_v = scale * float(eff_b[2])
-        hz_site = [hz_v] * n_s
+        hz_site = [hz_v + (0.0 if lf is None else scale * float(lf[i, 2])) for i in act]
         max_b = p_full if (str(sp.bc_x) == "periodic" and p_full > 2) else (p_full - 1)
         btups = [
             (s_map[i], s_map[(i + 1) % p_full], scale * jx, scale * jz, scale * dm[2])

@@ -86,7 +86,7 @@ class TestWP38AuditRegressions(unittest.TestCase):
             )
             p0_after = float(out_g["ground_spin_populations"][0, 0])
             assert_falsifiable(
-                lambda p: within(p, 2.0e-2),  # analytic: exact resonant pi-pulse empties starting state (RWA residual < 2e-2)
+                lambda p: within(abs(p), 2.0e-2),  # analytic: exact resonant pi-pulse empties starting state (RWA residual < 2e-2)
                 p0_after,
                 0.5,
                 what=f"V18-72 auto pi-pulse inversion at g={g_val}",

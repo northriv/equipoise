@@ -141,7 +141,8 @@ class TestWP49SpinModelSpec(unittest.TestCase):
             eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, sz_target=0, pinning_field=0.4)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, pinning_field=0.4)
+            # a family that uses the pinning field: on a chain it is unused and named in a warning of its own
+            eq.SpinModelSpec(family="triangular_2d", l1=3, l2=2, J=1.0, pinning_field=0.4)
 
 
 if __name__ == "__main__":

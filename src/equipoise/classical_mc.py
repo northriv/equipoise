@@ -58,7 +58,7 @@ import numpy as np
 
 from .jkgamma import JKGammaJ3Honeycomb
 from .kitaev3d import KitaevHyperhoneycomb3D
-from .lab import SolverRefusalError, SpinModelSpec
+from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
 from .plateaus import FrustratedSpin2DModel
 from .stm import scoped_solver_run, stm_check_stopped, stm_publish_qmc_sweep
 from .units import (
@@ -287,6 +287,40 @@ class ClassicalSpinLattice:
 
     @classmethod
     def from_spec(
+        cls,
+        spec: SpinModelSpec | Mapping[str, Any],
+        *,
+        spin_length: float | None = None,
+        energy_unit: str | None = None,
+        field_tesla: Sequence[float] | None = None,
+        g_tensor_override: np.ndarray | None = None,
+    ) -> "ClassicalSpinLattice":
+        """
+        Compiles a declarative `SpinModelSpec` into a `ClassicalSpinLattice` (see `_from_spec_uniform_field`) and adds
+        the per-site fields of `metadata["local_fields"]` (`-sum_i h_i . S_i`, energy unit of the spec, original sites).
+        """
+        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        lat = cls._from_spec_uniform_field(
+            sp,
+            spin_length=spin_length,
+            energy_unit=energy_unit,
+            field_tesla=field_tesla,
+            g_tensor_override=g_tensor_override,
+        )
+        lf = _spec_active_local_fields(sp)
+        if lf is None or sp.family == "custom_spin_lattice":  # the graph of a custom lattice already carries its fields
+            return lat
+        vac = {int(v) for v in (sp.vacancy_sites or ())}
+        act = [i for i in range(lf.shape[0]) if i not in vac]
+        if len(act) != lat.num_sites:
+            raise ValueError(f"metadata['local_fields'] has {len(act)} active sites, the lattice has {lat.num_sites}.")
+        extra = lat.energy_scale_meV * lf[act]
+        lat.eff_field_meV = lat.eff_field_meV + extra
+        lat.pinned_field_meV = lat.pinned_field_meV + extra
+        return lat
+
+    @classmethod
+    def _from_spec_uniform_field(
         cls,
         spec: SpinModelSpec | Mapping[str, Any],
         *,
@@ -720,6 +754,8 @@ def luttinger_tisza_lower_bound(
     `E_cl / N >= lambda_min(M) * S^2` on the symmetric `(3N) x (3N)` bilinear interaction matrix
     `H_0(S) = S_flat^T M S_flat` under the weak spherical constraint `sum_i |S_i|^2 = N S^2`,
     and checks whether the lowest eigenspace satisfies uniform local norm `|S_i| == S`.
+    Applies to the bilinear exchange interaction `H_0(S)` only (uniform Zeeman fields and
+    site-dependent `metadata["local_fields"]` linear terms are excluded).
     """
     if isinstance(spec_or_lattice, ClassicalSpinLattice):
         lat = spec_or_lattice

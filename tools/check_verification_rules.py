@@ -184,14 +184,12 @@ def check_cross_check_ast(path: str, lines: List[str], only_lines: Optional[Set[
             _emit("V2", node.lineno, "builtin max()/min() drops NaN; use worst() or numpy")
 
     # V3: inspect passed= keyword arguments and any local boolean helper assignments they reference
-    def _scan_verdict_expr(expr: ast.AST, assigns: Dict[str, ast.AST], visited_vars: Set[str], fallback_line: int) -> None:
+    def _scan_verdict_expr(expr: ast.AST, assigns: Dict[str, List[ast.AST]], visited_vars: Set[str], fallback_line: int) -> None:
         if isinstance(expr, ast.Call):
             fn = expr.func
             fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
             if fn_name == "within":
                 # Arguments inside within(value, tol) are already guarded by within()
-                return
-            if fn_name in ("all", "any"):
                 return
             for arg in expr.args:
                 _scan_verdict_expr(arg, assigns, visited_vars, fallback_line)
@@ -208,7 +206,10 @@ def check_cross_check_ast(path: str, lines: List[str], only_lines: Optional[Set[
         if isinstance(expr, ast.Name):
             if expr.id in assigns and expr.id not in visited_vars:
                 visited_vars.add(expr.id)
-                _scan_verdict_expr(assigns[expr.id], assigns, visited_vars, fallback_line)
+                for val in assigns[expr.id]:
+                    _scan_verdict_expr(val, assigns, visited_vars, fallback_line)
+            return
+        if isinstance(expr, ast.comprehension):  # `for x in xs if x > 0` selects items, it does not judge them
             return
         for child in ast.iter_child_nodes(expr):
             _scan_verdict_expr(child, assigns, visited_vars, fallback_line)
@@ -216,18 +217,22 @@ def check_cross_check_ast(path: str, lines: List[str], only_lines: Optional[Set[
     scopes: List[ast.AST] = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
     for scope in scopes:
         body = getattr(scope, "body", [])
-        assigns: Dict[str, ast.AST] = {}
+        assigns: Dict[str, List[ast.AST]] = {}  # every value a name gets in this scope, in source order
+
+        def _bind(target: ast.AST, value: ast.AST) -> None:
+            if isinstance(target, ast.Name):
+                assigns.setdefault(target.id, []).append(value)
+            elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
+                for t_el, v_el in zip(target.elts, value.elts):
+                    _bind(t_el, v_el)
+
         for stmt in body:
             for sub_st in ast.walk(stmt):
                 if isinstance(sub_st, ast.Assign):
-                    if isinstance(sub_st.value, ast.Tuple):
-                        continue
                     for tgt in sub_st.targets:
-                        if isinstance(tgt, ast.Name):
-                            assigns[tgt.id] = sub_st.value
-                elif isinstance(sub_st, ast.AnnAssign) and isinstance(sub_st.target, ast.Name) and sub_st.value is not None:
-                    if not isinstance(sub_st.value, ast.Tuple):
-                        assigns[sub_st.target.id] = sub_st.value
+                        _bind(tgt, sub_st.value)
+                elif isinstance(sub_st, (ast.AnnAssign, ast.AugAssign)) and sub_st.value is not None:
+                    _bind(sub_st.target, sub_st.value)
         # Only inspect calls directly belonging to this function/module scope (avoid duplicate walks in nested defs)
         nested_defs = {n for n in ast.walk(scope) if n is not scope and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
         nested_nodes = {sub for nd in nested_defs for sub in ast.walk(nd)}

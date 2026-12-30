@@ -63,7 +63,7 @@ from .camps import CliffordAugmentedMPS, PauliSumTable
 from .jkgamma import JKGammaJ3Honeycomb, deduplicate_pauli_terms
 from .kitaev import KitaevHoneycombModel
 from .kitaev3d import KitaevHyperhoneycomb3D
-from .lab import GenericPauliSpinModel, SolverRefusalError, SpinModelSpec, build_pauli_hamiltonian
+from .lab import GenericPauliSpinModel, SolverRefusalError, SpinModelSpec, _spec_active_local_fields, build_pauli_hamiltonian
 from .lattice_graph import CrystalSpinGraph
 from .mps_dynamics import (
     _coerce_spin_half_spec,
@@ -820,8 +820,8 @@ def exact_kitaev_majorana_raman(
         msg = "Refusing free_majorana co-tree / torus Raman on open/cylinder boundary: requires periodic torus (bc_x='periodic', bc_y='periodic')."
         raise SolverRefusalError(msg, {"solver": "free_majorana_raman", "eligible": False, "reason": msg})
     b_cub = np.asarray(sp.resolved_b_cubic(), dtype=np.float64)
-    if float(np.linalg.norm(b_cub)) > 1.0e-15 or abs(float(sp.kappa)) > 1.0e-15:
-        msg = "Refusing bipartite free_majorana Raman when magnetic field B != 0 or 3-spin kappa != 0."
+    if float(np.linalg.norm(b_cub)) > 1.0e-15 or abs(float(sp.kappa)) > 1.0e-15 or _spec_active_local_fields(sp) is not None:
+        msg = "Refusing bipartite free_majorana Raman when magnetic field B != 0, local_fields != 0, or 3-spin kappa != 0."
         raise SolverRefusalError(msg, {"solver": "free_majorana_raman", "eligible": False, "reason": msg})
 
     if energy_unit is not None:
@@ -1518,6 +1518,7 @@ def compute_magnetic_raman(
         has_zero_field = (
             float(np.linalg.norm(sp.resolved_b_cubic())) <= 1.0e-12
             and abs(float(getattr(sp, "pinning_field", 0.0))) <= 1.0e-12
+            and _spec_active_local_fields(sp) is None
         )
         is_exact_kitaev_torus = (
             sp.family == "kitaev_honeycomb"
@@ -2650,7 +2651,9 @@ def compute_rixs_spectrum(
         else:
             q_bragg = np.abs(np.sum(q_exp_m, axis=1)) ** 2
             el_qw = ((abs(w_sc_pol) ** 2) * q_bragg[:, None]) * inv_z2[None, :]
-            if float(np.linalg.norm(sp.resolved_b_cubic())) > 1.0e-12 and float(np.linalg.norm(w_nsc_vec)) > 1.0e-15:
+            if (
+                float(np.linalg.norm(sp.resolved_b_cubic())) > 1.0e-12 or _spec_active_local_fields(sp) is not None
+            ) and float(np.linalg.norm(w_nsc_vec)) > 1.0e-15:
                 import warnings as _warnings
                 _warnings.warn(
                     "UCL elastic intensity includes only the spin-conserving charge term because "
