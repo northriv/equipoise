@@ -1,0 +1,752 @@
+diff --git a/src/equipoise/abinitio.py b/src/equipoise/abinitio.py
+--- a/src/equipoise/abinitio.py
++++ b/src/equipoise/abinitio.py
+@@ -1522,6 +1522,69 @@
+     return float(cleaned)
+ 
+ 
++_SHARED_SITE_ANGSTROM = 0.1  # listed sites closer than this share one position
++_CLOSE_CONTACT_ANGSTROM = 0.5  # shorter than any chemical bond
++
++
++def _parse_cif_occupancy(token: str) -> float:
++    """Occupancy of a CIF row; `.` and `?` stand for the CIF default of 1."""
++    return 1.0 if str(token).strip() in (".", "?") else _parse_cif_float(token)
++
++
++def _quote_cif_token(token: str) -> str:
++    """Quotes a CIF value that would not survive as a bare word (empty, with white space, or starting like a tag)."""
++    t = str(token)
++    if t and not re.search(r"\s", t) and t[0] not in "_#$'\";[]" and not re.match(r"(?i)(data_|loop_|save_)", t):
++        return t
++    return f'"{t}"' if "'" in t else f"'{t}'"
++
++
++def _symmetrized_cif_position(
++    tokens: Sequence[str],
++    symops: Sequence[Tuple[np.ndarray, np.ndarray]],
++    lat: np.ndarray,
++    symprec_angstrom: float,
++) -> np.ndarray:
++    """
++    Fractional position of one CIF row, moved onto its special position. CIF coordinates are rounded (0.3333 for 1/3,
++    or `y = 2 x` rounded on its own), so the images of a special position differ by up to three units of the last
++    digit per axis, which is more than `symprec_angstrom` in a large cell. The mean over all operations that map the
++    position onto itself within that error is exactly invariant. Numbers with fewer than three decimals are exact.
++    """
++    f0 = np.array([_parse_cif_float(t) for t in tokens], dtype=np.float64)
++    tol = 0.0
++    for t, a_vec in zip(tokens, lat):
++        m = re.search(r"\.(\d+)", str(t))
++        if m is not None and len(m.group(1)) >= 3:
++            tol += 3.0 * 10.0 ** (-len(m.group(1))) * float(np.linalg.norm(a_vec))
++    tol = max(tol, float(symprec_angstrom))
++    shifts = []
++    for w_m, t_v in symops:
++        df = w_m @ f0 + t_v - f0
++        df -= np.round(df)
++        if float(np.linalg.norm(df @ lat)) <= tol:
++            shifts.append(df)
++    return f0 + np.mean(shifts, axis=0) if shifts else f0
++
++
++def _close_contact_warnings(sites: Sequence["CrystalSite"], lat: np.ndarray) -> List[str]:
++    """Names the listed sites whose atoms are closer than any bond."""
++    if len(sites) < 2:
++        return []
++    f = np.array([s.frac_coords for s in sites], dtype=np.float64)
++    found: Dict[Tuple[str, str], float] = {}
++    for i in range(len(sites) - 1):
++        df = f[i + 1 :] - f[i]
++        df -= np.round(df)
++        for j in np.where(np.linalg.norm(df @ lat, axis=1) < _CLOSE_CONTACT_ANGSTROM)[0]:
++            key = (sites[i].label, sites[i + 1 + int(j)].label)
++            found[key] = min(found.get(key, math.inf), float(np.linalg.norm(df[j] @ lat)))
++    return [
++        f"Atoms of the sites {a} and {b} are only {d:.3f} Angstrom apart; they cannot both be present in one cell."
++        for (a, b), d in found.items()
++    ]
++
++
+ def _tokenize_cif_line(line: str) -> List[str]:
+     """Splits a CIF data line into tokens while preserving single- and double-quoted strings."""
+     return [
+@@ -1611,8 +1674,11 @@
+ 
+     Occupancies: a site with occupancy 0 is not an atom and is left out (`skipped_zero_occupancy_sites`).
+     `CrystalStructure` holds one atom per position; when several listed sites share a position (mixed
+-    occupancy), the first one listed is kept, the others are dropped, and `shared_position_conflicts`
+-    and `warnings` name both. The composition is then not that of the CIF.
++    occupancy, also with positions up to 0.1 Angstrom apart), the first one listed is kept, the others are
++    dropped, and `shared_position_conflicts` and `warnings` name both. The composition is then not that of the CIF.
++
++    Rounded coordinates (0.3333 for 1/3) are moved onto the special position they stand for. Symmetry operations
++    are read from the CIF only: without them the centering of the space-group symbol is applied, and `warnings` says so.
+     """
+     txt = _read_text_or_path(text_or_path)
+     mag_elems = {_strip_element_symbol(e) for e in magnetic_elements}
+@@ -1728,6 +1794,7 @@
+     if not atom_rows:
+         raise ValueError("CIF contains no `_atom_site_fract_x/y/z` loop.")
+ 
++    missing_symop_warnings: List[str] = []
+     if not symop_strings:
+         # Centering fallback from leading Hermann-Mauguin letter when explicit symops are omitted
+         lead = hm_symbol[0].upper() if hm_symbol else "P"
+@@ -1740,6 +1807,13 @@
+             "F": ["x,y,z", "x,y+1/2,z+1/2", "x+1/2,y,z+1/2", "x+1/2,y+1/2,z"],
+         }
+         symop_strings = centering_ops.get(lead, ["x,y,z"])
++        it_number = scalars.get("_space_group_it_number") or scalars.get("_symmetry_int_tables_number") or "1"
++        if hm_symbol.replace(" ", "")[1:] not in ("1", "") or it_number.strip() not in ("1", ".", "?"):
++            missing_symop_warnings.append(
++                f"The CIF lists no symmetry operations (space group {hm_symbol!r}, number {it_number}); only "
++                f"{len(symop_strings)} centering operation(s) were applied, so symmetry-equivalent atoms are missing unless the CIF "
++                "lists them all."
++            )
+ 
+     symops = [_parse_cif_symop_xyz(s) for s in symop_strings]
+ 
+@@ -1786,7 +1860,7 @@
+ 
+     sites_out: List[CrystalSite] = []
+     wyckoff_orbits: List[Dict[str, Any]] = []
+-    partial_occupancy_warnings: List[str] = []
++    partial_occupancy_warnings: List[str] = list(missing_symop_warnings)
+     skipped_zero_occupancy: List[str] = []
+     shared_position_conflicts: List[Dict[str, Any]] = []
+     site_row: List[int] = []  # row of the CIF loop each entry of `sites_out` came from
+@@ -1801,11 +1875,7 @@
+         raw_lbl = row[col_lbl] if col_lbl >= 0 else f"site_{r_idx + 1}"
+         raw_el = row[col_sym] if col_sym >= 0 else raw_lbl
+         elem = _strip_element_symbol(raw_el)
+-        f_asym = np.array(
+-            [_parse_cif_float(row[col_fx]), _parse_cif_float(row[col_fy]), _parse_cif_float(row[col_fz])],
+-            dtype=np.float64,
+-        )
+-        occ = _parse_cif_float(row[col_occ]) if col_occ >= 0 else 1.0
++        occ = _parse_cif_occupancy(row[col_occ]) if col_occ >= 0 else 1.0
+         if occ == 0.0:
+             skipped_zero_occupancy.append(raw_lbl)
+             partial_occupancy_warnings.append(f"Wyckoff site {raw_lbl} ({elem}) has occupancy 0 and was left out.")
+@@ -1814,6 +1884,14 @@
+             partial_occupancy_warnings.append(
+                 f"Wyckoff site {raw_lbl} ({elem}) has partial occupancy {occ:.4f} != 1.0."
+             )
++        xyz_tokens = [row[col_fx], row[col_fy], row[col_fz]]
++        f_listed = np.array([_parse_cif_float(t) for t in xyz_tokens], dtype=np.float64)
++        f_asym = _symmetrized_cif_position(xyz_tokens, symops, lat_conv, float(symprec_angstrom))
++        moved = float(np.linalg.norm((f_asym - f_listed) @ lat_conv))
++        if moved > 0.01:
++            partial_occupancy_warnings.append(
++                f"Site {raw_lbl} ({elem}) was moved by {moved:.3f} Angstrom onto the special position that its rounded coordinates stand for."
++            )
+ 
+         orbit_indices: List[int] = []
+         blocking_rows: List[int] = []
+@@ -1829,9 +1907,10 @@
+                 df = f_tgt - np.asarray(existing.frac_coords, dtype=np.float64)
+                 df -= np.round(df)
+                 d_ang = float(np.linalg.norm(df @ lat_target))
+-                if d_ang <= float(symprec_angstrom):
++                same_row = site_row[existing.index] == r_idx
++                if d_ang <= (float(symprec_angstrom) if same_row else max(float(symprec_angstrom), _SHARED_SITE_ANGSTROM)):
+                     is_dup = True
+-                    if site_row[existing.index] != r_idx and site_row[existing.index] not in blocking_rows:
++                    if not same_row and site_row[existing.index] not in blocking_rows:
+                         blocking_rows.append(site_row[existing.index])
+                     break
+             if is_dup:
+@@ -1859,8 +1938,8 @@
+                 {"kept": kept_lbl, "kept_element": kept_el, "dropped": raw_lbl, "dropped_element": elem}
+             )
+             partial_occupancy_warnings.append(
+-                f"Site {raw_lbl} ({elem}) shares a position with {kept_lbl} ({kept_el}); only {kept_lbl} was kept, "
+-                "so the composition of the structure is not that of the CIF."
++                f"Site {raw_lbl} ({elem}) shares a position with {kept_lbl} ({kept_el}); only {kept_lbl} was kept"
++                + (", as one atom of the same element." if kept_el == elem else ", so the composition of the structure is not that of the CIF.")
+             )
+ 
+         if orbit_indices:
+@@ -1871,11 +1950,15 @@
+                     "multiplicity": len(orbit_indices),
+                     "representative_site_index": orbit_indices[0],
+                     "site_indices": orbit_indices,
+-                    "asymmetric_frac_conv": f_asym.tolist(),
++                    "asymmetric_frac_conv": f_listed.tolist(),
+                     "occupancy": occ,
+                 }
+             )
+ 
++    if not sites_out:
++        raise ValueError(f"The CIF holds no atom: every listed site has occupancy 0 ({', '.join(skipped_zero_occupancy)}).")
++    partial_occupancy_warnings += _close_contact_warnings(sites_out, lat_target)
++
+     # Compose compact empirical / unit-cell formula preserving element encounter order
+     elem_totals: Dict[str, int] = {}
+     for s in sites_out:
+@@ -6460,6 +6543,7 @@
+     i_fx = _col(atom_hdrs, "_atom_site_fract_x", "_atom_site.fract_x")
+     i_fy = _col(atom_hdrs, "_atom_site_fract_y", "_atom_site.fract_y")
+     i_fz = _col(atom_hdrs, "_atom_site_fract_z", "_atom_site.fract_z")
++    i_occ = _col(atom_hdrs, "_atom_site_occupancy", "_atom_site.occupancy")
+     if min(i_lbl, i_fx, i_fy, i_fz) < 0:
+         raise ValueError("mCIF `_atom_site` loop is missing label or fractional coordinate columns.")
+ 
+@@ -6481,14 +6565,22 @@
+     moments_cart_list: List[np.ndarray] = []
+     wyckoff_labels: List[str] = []
+     max_sym_moment_inconsistency = 0.0
++    out_warnings: List[str] = []
++    skipped_zero_occupancy: List[str] = []
++    shared_position_conflicts: List[Dict[str, Any]] = []
++    space_ops = [(w_m, t_v) for w_m, t_v, _ in full_ops]
+ 
+     for r in atom_rows:
+         lbl = r[i_lbl]
+         elem = _strip_element_symbol(r[i_sym] if i_sym >= 0 else lbl)
+-        f0 = np.array(
+-            [_parse_cif_float(r[i_fx]), _parse_cif_float(r[i_fy]), _parse_cif_float(r[i_fz])],
+-            dtype=np.float64,
+-        ) % 1.0
++        occ = _parse_cif_occupancy(r[i_occ]) if i_occ >= 0 else 1.0
++        if occ == 0.0:
++            skipped_zero_occupancy.append(lbl)
++            out_warnings.append(f"Site {lbl} ({elem}) has occupancy 0 and was left out.")
++            continue
++        if abs(occ - 1.0) > 1.0e-3:
++            out_warnings.append(f"Site {lbl} ({elem}) has partial occupancy {occ:.4f} != 1.0.")
++        f0 = _symmetrized_cif_position([r[i_fx], r[i_fy], r[i_fz]], space_ops, lat, float(symprec_angstrom)) % 1.0
+         m0_cryst = asym_moments.get(lbl, np.zeros(3, dtype=np.float64))
+         has_mag = (lbl in asym_moments) or (float(np.linalg.norm(m0_cryst)) > 1.0e-12)
+ 
+@@ -6521,6 +6613,24 @@
+                     max_sym_moment_inconsistency,
+                     float(np.linalg.norm(ms - m_avg_cryst)),
+                 )
++            blocker = next(
++                (
++                    s
++                    for s in expanded_sites
++                    if s.label != lbl
++                    and float(np.linalg.norm(((f_pt - np.asarray(s.frac_coords) + 0.5) % 1.0 - 0.5) @ lat)) <= _SHARED_SITE_ANGSTROM
++                ),
++                None,
++            )
++            if blocker is not None:
++                conflict = {"kept": blocker.label, "kept_element": blocker.element, "dropped": lbl, "dropped_element": elem}
++                if conflict not in shared_position_conflicts:
++                    shared_position_conflicts.append(conflict)
++                    out_warnings.append(
++                        f"Site {lbl} ({elem}) shares a position with {blocker.label} ({blocker.element}); only {blocker.label} and "
++                        "its moment were kept."
++                    )
++                continue
+             m_cart = e_axes @ m_avg_cryst
+             c_pt = f_pt @ lat
+             idx_cur = len(expanded_sites)
+@@ -6549,6 +6659,7 @@
+         or "P1"
+     )
+     struct = CrystalStructure(lat, expanded_sites, formula=msg_name)
++    out_warnings += _close_contact_warnings(expanded_sites, lat)
+ 
+     return {
+         "magnetic_space_group": msg_name,
+@@ -6560,6 +6671,9 @@
+         "is_antiferromagnetic_compensated": bool(float(np.linalg.norm(net_m_cart)) <= 1.0e-6),
+         "max_symmetry_moment_inconsistency_muB": max_sym_moment_inconsistency,
+         "num_magnetic_symops": len(full_ops),
++        "skipped_zero_occupancy_sites": skipped_zero_occupancy,
++        "shared_position_conflicts": shared_position_conflicts,
++        "warnings": out_warnings,
+     }
+ 
+ 
+@@ -7406,9 +7520,8 @@
+         if ("_atom_site_fract_x" in hdrs or "_atom_site.fract_x" in hdrs) and not atom_rows:
+             atom_hdrs, atom_rows = hdrs, rws
+             atom_loop_idx = l_idx
+-    had_explicit_symops = bool(op_strings)
+-    if not op_strings:
+-        hm_lead = str(base_parsed.get("space_group", "P 1")).strip()[:1].upper() or "P"
++    if not op_strings:  # the same centering fallback as in `parse_cif_structure`
++        hm_lead = str(base_parsed["space_group_hm"]).strip()[:1].upper() or "P"
+         op_strings = {
+             "P": ["x,y,z"],
+             "A": ["x,y,z", "x,y+1/2,z+1/2"],
+@@ -7441,32 +7554,50 @@
+         float(cp["gamma_deg"]),
+     )
+ 
++    i_occ = _col(("_atom_site_occupancy", "_atom_site.occupancy"))
++    row_occ = [_parse_cif_occupancy(r[i_occ]) if i_occ >= 0 else 1.0 for r in atom_rows]
++    row_frac = [
++        _symmetrized_cif_position([r[i_fx], r[i_fy], r[i_fz]], symops, lat_conv, float(symprec_angstrom)) if occ_r != 0.0 else np.zeros(3)
++        for r, occ_r in zip(atom_rows, row_occ)
++    ]
++    # rows that share a position with an earlier one: {row: (kept row, rotation that takes the kept site there)}
++    follows: Dict[int, Tuple[int, np.ndarray]] = {}
++    for r_j in range(len(atom_rows)):
++        for r_k in range(r_j):
++            if r_j in follows or r_k in follows or row_occ[r_j] == 0.0 or row_occ[r_k] == 0.0:
++                continue
++            for w_mat, t_vec in symops:
++                df = w_mat @ row_frac[r_k] + t_vec - row_frac[r_j]
++                df -= np.round(df)
++                if float(np.linalg.norm(df @ lat_conv)) <= max(float(symprec_angstrom), _SHARED_SITE_ANGSTROM):
++                    follows[r_j] = (r_k, w_mat)
++                    break
++
+     def _build_displaced_cif(row_idx: int, delta_frac_vec: np.ndarray) -> str:
+         out_cif: List[str] = ["data_wyckoff_displaced"]
+-        sg_name = str(base_parsed.get("space_group", "P 1")).strip() or "P 1"
+-        out_cif.append(f"_space_group_name_H-M_alt '{sg_name}'")
++        out_cif.append(f"_space_group_name_H-M_alt {_quote_cif_token(base_parsed['space_group_hm'])}")
+         out_cif.append(f"_cell_length_a {abc_lengths[0]:.8f}")
+         out_cif.append(f"_cell_length_b {abc_lengths[1]:.8f}")
+         out_cif.append(f"_cell_length_c {abc_lengths[2]:.8f}")
+         out_cif.append(f"_cell_angle_alpha {float(cp['alpha_deg']):.6f}")
+         out_cif.append(f"_cell_angle_beta {float(cp['beta_deg']):.6f}")
+         out_cif.append(f"_cell_angle_gamma {float(cp['gamma_deg']):.6f}")
+-        if had_explicit_symops:
+-            out_cif.append("loop_")
+-            out_cif.append("_space_group_symop_operation_xyz")
+-            for op_s in op_strings:
+-                out_cif.append(f"'{op_s}'")
++        out_cif.append("loop_")
++        out_cif.append("_space_group_symop_operation_xyz")
++        for op_s in op_strings:
++            out_cif.append(f"'{op_s}'")
+         out_cif.append("loop_")
+         for h_s in atom_hdrs:
+             out_cif.append(h_s)
+         f_cols = (i_fx, i_fy, i_fz)
+         for r_i, r_toks in enumerate(atom_rows):
+-            toks_cp = list(r_toks)
++            if row_occ[r_i] == 0.0:
++                continue
++            # A site that shares the position of the displaced one (mixed occupancy) moves with it.
++            move = delta_frac_vec if r_i == row_idx else (follows[r_i][1] @ delta_frac_vec if follows.get(r_i, (-1,))[0] == row_idx else np.zeros(3))
++            toks_cp = [_quote_cif_token(t) for t in r_toks]
+             for ax_k, fc_col in enumerate(f_cols):
+-                fv = _parse_cif_float(toks_cp[fc_col])
+-                if r_i == row_idx:
+-                    fv += float(delta_frac_vec[ax_k])
+-                toks_cp[fc_col] = f"{fv:.8f}"
++                toks_cp[fc_col] = f"{float(row_frac[r_i][ax_k] + move[ax_k]):.12f}"
+             out_cif.append("  ".join(toks_cp))
+         return "\n".join(out_cif) + "\n"
+ 
+@@ -7474,12 +7605,12 @@
+     free_modes: List[Dict[str, Any]] = []
+     n_sites_base = len(base_struct.sites)
+ 
++    skipped_coordinates: List[str] = []
+     for r_i, r_toks in enumerate(atom_rows):
+         w_lbl = r_toks[i_lbl]
+-        f0 = np.array(
+-            [_parse_cif_float(r_toks[i_fx]), _parse_cif_float(r_toks[i_fy]), _parse_cif_float(r_toks[i_fz])],
+-            dtype=np.float64,
+-        ) % 1.0
++        if row_occ[r_i] == 0.0 or r_i in follows:
++            continue
++        f0 = row_frac[r_i] % 1.0
+         # Identify stabilizer rotation matrices W where (W f0 + t - f0) == 0 (mod 1)
+         stab_w: List[np.ndarray] = []
+         for w_mat, t_vec in symops:
+@@ -7540,9 +7671,10 @@
+                 reduce_to_primitive=reduce_to_primitive,
+                 symprec_angstrom=symprec_angstrom,
+             )["structure"]
++            coord_tag = f"{w_lbl}_{ax_name}"
+             if len(st_plus.sites) != n_sites_base or len(st_minus.sites) != n_sites_base:
++                skipped_coordinates.append(coord_tag)
+                 continue
+-            coord_tag = f"{w_lbl}_{ax_name}"
+             free_modes.append(
+                 {
+                     "coord": coord_tag,
+@@ -7562,6 +7694,8 @@
+         "conventional_cell_parameters": cp,
+         "num_free_coordinates": len(free_modes),
+         "free_coordinates": [m["coord"] for m in free_modes],
++        "skipped_coordinates": skipped_coordinates,
++        "warnings": list(base_parsed["warnings"]),
+         "modes": free_modes,
+     }
+ 
+@@ -7776,8 +7910,10 @@
+     `min_svd_singular_value` the function refuses. Below `weak_projection_singular_value` (default 0.1, that
+     is 1 % of the weight) it returns the model with an entry in `warnings` and the `k` indices (from 0, in
+     the order of the file) in `weak_projection_k_indices`: typically a deep ligand band was taken in place
+-    of a target band. Raise the lower edge of `energy_window_eV` or use `"smooth_window"`, and compare with
+-    the DFT bands near `E_F`. A value above the threshold does not prove that the selection is right.
++    of a target band; raise the lower edge of `energy_window_eV` or use `"smooth_window"`. If the target band has
++    left the window (with `"smooth_window"`, `s` also carries the weight of the window), widen the window. The entry in
++    `warnings` tells which of the two applies. Compare with the DFT bands near `E_F`. With `"kz0_slice"` only
++    the `k` points with `k_z = 0` are judged. A value above the threshold does not prove that the selection is right.
+ 
+     Orbital orientation: `projwfc.x` labels real harmonics in the Cartesian axes of the cell. In a
+     sqrt(2) x sqrt(2) cell the metal-ligand bonds are rotated by 45 degrees, and the sigma-bonding
+@@ -7876,11 +8012,14 @@
+         emin, emax = float(energy_window_eV[0]), float(energy_window_eV[1])
+     hk_all = np.zeros((nk, n_orb, n_orb), dtype=np.complex128)
+     min_svals: List[float] = []
++    worst_weight_in_out: List[Tuple[float, float]] = []
+     mean_weights: List[float] = []
+     max_eig_err = 0.0
+     if band_selection not in ("top_weight", "smooth_window"):
+         raise ValueError(f"Unknown band_selection: {band_selection!r}.")
+     smooth = band_selection == "smooth_window"
++    if not 0.0 <= float(weak_projection_singular_value) <= 1.0:
++        raise ValueError(f"weak_projection_singular_value must lie in [0, 1], got {weak_projection_singular_value!r}.")
+     s_lo, s_hi = float(window_smearing_eV[0]), float(window_smearing_eV[1])
+     if smooth and not (s_lo > 0.0 and s_hi > 0.0):
+         raise ValueError("window_smearing_eV must be two positive widths.")
+@@ -7930,6 +8069,10 @@
+         hk = 0.5 * (hk + hk.conj().T)
+         hk_all[ik] = hk
+         min_svals.append(s_min)
++        # weight of the combination described worst: in the bands inside and outside the window
++        p_worst = np.abs(ovp[ik] @ vh_m[-1].conj()) ** 2
++        in_window = (ek >= emin) & (ek <= emax)
++        worst_weight_in_out.append((float(np.sum(p_worst[in_window])), float(np.sum(p_worst[~in_window]))))
+         if smooth:
+             mean_weights.append(float(np.sum(f_w[sel] ** 2 * w_sub[sel]) / max(float(np.sum(f_w[sel] ** 2)), 1.0e-300)))
+             e_mod = np.linalg.eigvalsh(hk)
+@@ -7970,6 +8113,8 @@
+             if len(kp_nodes) == nspin_xml * nk:
+                 kp_nodes = kp_nodes[(spin_channel - 1) * nk : spin_channel * nk]
+ 
++    file_index_on_grid: List[int] = list(range(nk))
++
+     def _validate_and_order_crystal_kgrid(
+         k_frac_in: np.ndarray,
+         hk_in: np.ndarray,
+@@ -8003,6 +8148,7 @@
+                 f"({nkx},{nky},{nkz}) grid modulo reciprocal lattice vectors."
+             )
+         order = np.argsort(flat_idx)
++        file_index_on_grid[:] = [int(i) for i in order]
+         ix_g, iy_g, iz_g = np.meshgrid(
+             np.arange(nkx, dtype=np.float64) / float(nkx),
+             np.arange(nky, dtype=np.float64) / float(nky),
+@@ -8429,16 +8575,30 @@
+                 max_fourier_err = err_k
+ 
+     svals = np.array(min_svals)  # in the k order of the file
+-    weak_k = [int(i) for i in np.where(~(svals >= float(weak_projection_singular_value)))[0]]
++    used_k = sorted(file_index_on_grid[::nkz] if kz0_slice else file_index_on_grid)
++    weak_k = [i for i in used_k if not svals[i] >= float(weak_projection_singular_value)]
+     out_warnings: List[str] = []
+     if weak_k:
+-        ik_w = int(np.argmin(svals))
++        ik_w = min(weak_k, key=lambda i: svals[i])
++        n_low = sum(sum(worst_weight_in_out[i]) < 0.1 for i in weak_k)
++        n_out = sum(sum(w) >= 0.1 and w[1] > w[0] for w in (worst_weight_in_out[i] for i in weak_k))
++        n_in = len(weak_k) - n_low - n_out
++        advice = []
++        if n_out:
++            advice.append(f"at {n_out} of them most of this weight lies in bands outside energy_window_eV: widen the window")
++        if n_in:
++            advice.append(
++                f"at {n_in} of them most of this weight lies in other bands inside energy_window_eV: "
++                + ("shift or widen the window" if smooth else "narrow the window or use band_selection='smooth_window'")
++            )
++        if n_low:
++            advice.append(f"at {n_low} of them all bands of the file together hold less than 10 % of it: compute more bands")
+         out_warnings.append(
+-            f"weak_atomic_projection: at {len(weak_k)} of {nk} k points the selected bands hold less than "
++            f"weak_atomic_projection: at {len(weak_k)} of {len(used_k)} k points the selected bands"
++            f"{', weighted with the window,' if smooth else ''} hold less than "
+             f"{100.0 * float(weak_projection_singular_value) ** 2:.2g} % of the weight of some combination of the target "
+             f"orbitals (smallest singular value {svals[ik_w]:.3g} at k index {ik_w} of the file). The band selection is "
+-            "probably wrong there; narrow energy_window_eV or use band_selection='smooth_window', and compare with the "
+-            "DFT bands."
++            f"probably wrong there; {'; '.join(advice)}. Compare with the DFT bands."
+         )
+ 
+     return {
+diff --git a/src/equipoise/substitutional_lattice.py b/src/equipoise/substitutional_lattice.py
+--- a/src/equipoise/substitutional_lattice.py
++++ b/src/equipoise/substitutional_lattice.py
+@@ -37,6 +37,7 @@
+ import math
+ from pathlib import Path
+ from typing import Any, Dict, List, Mapping, Sequence, Tuple
++import warnings
+ 
+ import numpy as np
+ 
+@@ -229,6 +230,13 @@
+     return _BUILTIN_HOST_CIFS[key]
+ 
+ 
++def _structure_with_warnings(parsed: Mapping[str, Any]) -> CrystalStructure:
++    """The structure of a parsed CIF; what the reader left out or changed is told as a `UserWarning`."""
++    for msg in parsed["warnings"]:
++        warnings.warn(f"CIF {parsed['data_block'] or 'structure'}: {msg}", UserWarning, stacklevel=3)
++    return parsed["structure"]
++
++
+ def resolve_crystal_structure(
+     structure_or_cif: CrystalStructure | str | Path,
+     *,
+@@ -239,16 +247,16 @@
+         return structure_or_cif
+     if isinstance(structure_or_cif, Path):
+         txt = structure_or_cif.read_text(encoding="utf-8")
+-        return parse_cif_structure(txt, reduce_to_primitive=reduce_to_primitive)["structure"]
++        return _structure_with_warnings(parse_cif_structure(txt, reduce_to_primitive=reduce_to_primitive))
+     if isinstance(structure_or_cif, str):
+         s = structure_or_cif.strip()
+         if s.lower() in _BUILTIN_HOST_CIFS:
+-            return parse_cif_structure(_BUILTIN_HOST_CIFS[s.lower()], reduce_to_primitive=reduce_to_primitive)["structure"]
++            return _structure_with_warnings(parse_cif_structure(_BUILTIN_HOST_CIFS[s.lower()], reduce_to_primitive=reduce_to_primitive))
+         if "data_" in s or "_cell_length_a" in s:
+-            return parse_cif_structure(s, reduce_to_primitive=reduce_to_primitive)["structure"]
++            return _structure_with_warnings(parse_cif_structure(s, reduce_to_primitive=reduce_to_primitive))
+         p = Path(s)
+         if p.exists():
+-            return parse_cif_structure(p.read_text(encoding="utf-8"), reduce_to_primitive=reduce_to_primitive)["structure"]
++            return _structure_with_warnings(parse_cif_structure(p.read_text(encoding="utf-8"), reduce_to_primitive=reduce_to_primitive))
+         raise ValueError(f"Could not resolve {structure_or_cif!r} as preset name, CIF path, or CIF text.")
+     raise TypeError(f"Expected CrystalStructure, preset name, or CIF path/text, got {type(structure_or_cif).__name__}.")
+ 
+diff --git a/tests/test_wp61_audit_regressions.py b/tests/test_wp61_audit_regressions.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_wp61_audit_regressions.py
+@@ -0,0 +1,231 @@
++"""Regression tests for the WP61 audit findings (V39-1 to V39-10)."""
++
++import unittest
++import warnings
++from collections import Counter
++
++import numpy as np
++
++from equipoise import substitutional_lattice as sl
++from equipoise.abinitio import (
++    RYDBERG_TO_EV,
++    generate_wyckoff_jacobian_structures,
++    parse_cif_structure,
++    parse_mcif_magnetic_structure,
++    parse_qe_atomic_proj_wannier,
++)
++from equipoise.verification import assert_falsifiable, within
++
++INVERSION = ("x,y,z", "-x,-y,-z")
++P3 = ("x,y,z", "-y,x-y,z", "-x+y,-x,z")
++COLS = "label occupancy fract_x fract_y fract_z type_symbol"
++
++
++def _cif(rows, ops=INVERSION, cell=(4.0, 4.0, 8.0, 90, 90, 90), group=None, cols=COLS, extra=""):
++    keys = ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta", "angle_gamma")
++    text = "data_test\n" + "".join(f"_cell_{k} {v}\n" for k, v in zip(keys, cell))
++    if group:
++        text += f"_space_group_name_H-M_alt '{group}'\n"
++    if ops:
++        text += "loop_\n_space_group_symop_operation_xyz\n" + "".join(f"'{o}'\n" for o in ops)
++    return text + "loop_\n" + "".join(f"_atom_site_{c}\n" for c in cols.split()) + "\n".join(rows) + "\n" + extra
++
++
++def _count(structure):
++    return dict(Counter(s.element for s in structure.sites))
++
++
++def _largest_shift(a, b):
++    d = np.array([s.frac_coords for s in a.sites]) - np.array([s.frac_coords for s in b.sites])
++    d -= np.round(d)
++    return float(np.abs(d @ np.asarray(b.lattice_vectors_angstrom)).max())
++
++
++def _projections(hams, n_target):
++    """atomic_proj.xml of model Hamiltonians whose first `n_target` basis states are the target orbitals."""
++    out = [
++        f'<PROJECTIONS><HEADER NUMBER_OF_BANDS="{len(hams[0])}" NUMBER_OF_K-POINTS="{len(hams)}" '
++        f'NUMBER_OF_SPIN_COMPONENTS="1" NUMBER_OF_ATOMIC_WFC="{n_target}" FERMI_ENERGY="0.0"/><EIGENSTATES>'
++    ]
++    for h in hams:
++        e, v = np.linalg.eigh(h)
++        out.append("<E>" + " ".join(f"{q / RYDBERG_TO_EV:.15f}" for q in e) + "</E><PROJS>")
++        for o in range(n_target):
++            out.append(f'<ATOMIC_WFC index="{o + 1}" spin="1">' + " ".join(f"{q:.15f} 0.0" for q in v[o]) + "</ATOMIC_WFC>")
++        out.append("</PROJS>")
++    return "\n".join(out) + "</EIGENSTATES></PROJECTIONS>"
++
++
++def _wannier(text, n_target, kgrid, **kw):
++    return parse_qe_atomic_proj_wannier(text, state_indices=list(range(1, n_target + 1)), kgrid=kgrid, energy_unit="eV", **kw)
++
++
++class TestWP61CifReader(unittest.TestCase):
++    def test_rounded_special_position_is_one_atom_in_a_large_cell(self):
++        # definition: (1/3, 2/3, z) is a onefold position of P3 and (x, y, z) a threefold one
++        for a in (5.0, 11.0, 15.0, 30.0):
++            for third in ("0.333 0.667", "0.3333 0.6667", "0.33333 0.66667"):
++                text = _cif([f"Fe1 1 {third} 0.25 Fe", "O1 1 0.12 0.31 0.4 O"], P3, (a, a, 9.0, 90, 90, 120))
++                res = parse_cif_structure(text)
++                self.assertEqual(_count(res["structure"]), {"Fe": 1, "O": 3})
++                fe = np.array(res["structure"].sites[0].frac_coords) % 1.0
++                off = np.abs(np.sort(fe[:2]) - np.array([1.0, 2.0]) / 3.0).max()
++                self.assertTrue(within(off, 1.0e-12))
++        # Negative control: a site that is off the axis by more than the rounding keeps its three atoms
++        far = _cif(["Fe1 1 0.3400 0.6667 0.25 Fe"], P3, (30.0, 30.0, 9.0, 90, 90, 120))
++        self.assertEqual(_count(parse_cif_structure(far)["structure"]), {"Fe": 3})
++
++    def test_missing_symmetry_operations_are_named(self):
++        rows = ["Sr1 1 0 0 0 Sr", "Ti1 1 0.5 0.5 0.5 Ti", "O1 1 0.5 0.5 0 O"]
++
++        def named(args):
++            return any("no symmetry operations" in w for w in parse_cif_structure(_cif(rows, *args))["warnings"])
++
++        cube = (3.9, 3.9, 3.9, 90, 90, 90)
++        assert_falsifiable(named, ((), cube, "P m -3 m"), ((), cube, "P 1"), what="CIF without symmetry operations")
++        self.assertFalse(named((INVERSION, cube, "P -1")))
++
++    def test_occupancy_defaults_and_empty_structures(self):
++        for token in (".", "?"):  # ref: CIF core dictionary, _atom_site_occupancy has the default 1.0
++            self.assertEqual(_count(parse_cif_structure(_cif([f"La1 {token} 0 0 0 La"]))["structure"]), {"La": 1})
++        with self.assertRaisesRegex(ValueError, "occupancy 0"):
++            parse_cif_structure(_cif(["La1 0 0 0 0 La"]))
++        res = parse_cif_structure(_cif(["La1 1 0 0 0 La", "H1 0 ? ? ? H"]))
++        self.assertEqual((_count(res["structure"]), res["skipped_zero_occupancy_sites"]), ({"La": 1}, ["H1"]))
++
++    def test_sites_that_nearly_coincide_are_reported(self):
++        def result(d, second="Sr1 0.5 0 0 {:.6f} Sr"):
++            return parse_cif_structure(_cif(["La1 0.5 0 0 0.3 La", second.format(0.3 + d / 8.0)]))
++
++        def named(d):
++            return any("La1" in w and "Sr1" in w for w in result(d)["warnings"])
++
++        for d in (0.0, 0.02, 0.08):
++            assert_falsifiable(named, d, 1.2, what=f"two sites {d} Angstrom apart")
++            self.assertEqual(_count(result(d)["structure"]), {"La": 2})
++            self.assertEqual(len(result(d)["shared_position_conflicts"]), 1)
++        self.assertTrue(named(0.3))
++        self.assertEqual(_count(result(0.3)["structure"]), {"La": 2, "Sr": 2})
++
++    def test_two_valences_of_one_element_keep_the_composition(self):
++        def wrong_composition(el):
++            text = _cif(["Fe1 0.4 0 0 0 Fe2+", f"M2 0.6 0 0 0 {el}3+"])
++            return any("composition" in w for w in parse_cif_structure(text)["warnings"])
++
++        assert_falsifiable(lambda el: not wrong_composition(el), "Fe", "Mn", what="Fe2+ and Fe3+ on one site")
++
++    def test_warnings_reach_the_functions_that_take_a_cif(self):
++        mixed = _cif(["Li1 0.1 0 0 0 Li", "Ni1 0.9 0 0 0 Ni", "O1 1 0.5 0.5 0.25 O"])
++        ordered = _cif(["Ni1 1 0 0 0 Ni", "O1 1 0.5 0.5 0.25 O"])
++        for call in (sl.resolve_crystal_structure, lambda c: sl.enumerate_neighbor_shells(c, "O", anion_element=None)):
++
++            def told(text, f=call):
++                with warnings.catch_warnings(record=True) as rec:
++                    warnings.simplefilter("always")
++                    f(text)
++                return any("Li1" in str(w.message) and "Ni1" in str(w.message) for w in rec)
++
++            assert_falsifiable(told, mixed, ordered, what="mixed host site")
++
++
++class TestWP61DisplacedStructures(unittest.TestCase):
++    def test_displaced_structures_keep_the_lattice_of_the_base(self):
++        text = _cif(["La1 1 0 0 0.36 La", "O1 1 0.5 0 0.1234 O"], (), (4.1, 4.3, 8.2, 90, 90, 90), "C 2/m")
++        for reduce, volume in ((True, 4.1 * 4.3 * 8.2 / 2.0), (False, 4.1 * 4.3 * 8.2)):  # analytic: cell volume
++            res = generate_wyckoff_jacobian_structures(text, step_angstrom=0.02, reduce_to_primitive=reduce)
++            self.assertEqual(len(res["modes"]), 6)
++            for st in [res["base_structure"]] + [m[k] for m in res["modes"] for k in ("plus_structure", "minus_structure")]:
++                vol = abs(float(np.linalg.det(np.asarray(st.lattice_vectors_angstrom))))
++                self.assertTrue(within(abs(vol - volume), 1.0e-9 * volume))
++
++    def test_empty_and_mixed_sites(self):
++        o = "O1 1 0.5 0.5 0.1 O"
++        la = "La1 {} 0.13 0.21 0.36 La"
++        ref = generate_wyckoff_jacobian_structures(_cif([la.format(1), o]), step_angstrom=0.02)
++        cases = {
++            "empty site": [la.format(1), "Ba1 0 0.13 0.21 0.36 Ba", o],
++            "mixed site": [la.format(0.5), "Ba1 0.5 0.13 0.21 0.36 Ba", o],
++            "mixed site listed at the inverted position": [la.format(0.5), "Ba1 0.5 -0.13 -0.21 -0.36 Ba", o],
++        }
++        for what, rows in cases.items():
++            res = generate_wyckoff_jacobian_structures(_cif(rows), step_angstrom=0.02)
++            self.assertEqual(res["free_coordinates"], ref["free_coordinates"], what)
++            for m, m_ref in zip(res["modes"], ref["modes"]):
++                self.assertTrue(within(_largest_shift(m["plus_structure"], m_ref["plus_structure"]), 1.0e-9), what)
++                self.assertFalse(within(_largest_shift(m["plus_structure"], res["base_structure"]), 1.0e-3), what)
++
++    def test_quoted_text_columns_survive(self):
++        text = _cif(["La1 1 0 0 0.36 La 'heavy atom'", "O1 1 0.5 0.5 0.1 O ''"], cols=COLS + " details")
++        self.assertEqual(len(generate_wyckoff_jacobian_structures(text)["modes"]), 6)
++
++
++class TestWP61MagneticCif(unittest.TestCase):
++    MOMENTS = "loop_\n" + "".join(f"_atom_site_moment.{c}\n" for c in ("label", "crystalaxis_x", "crystalaxis_y", "crystalaxis_z")) + "Mn1 0 0 3\nFe1 0 0 4\n"
++
++    def _net(self, occ_mn, occ_fe):
++        rows = [f"Mn1 {occ_mn} 0.5 0.5 0.5 Mn", f"Fe1 {occ_fe} 0.5 0.5 0.5 Fe", "O1 1 0 0 0 O"]
++        return parse_mcif_magnetic_structure(_cif(rows, extra=self.MOMENTS))
++
++    def test_occupancy_is_used(self):
++        res = self._net(1, 0)
++        self.assertTrue(within(abs(res["net_moment_cart_muB"][2] - 3.0), 1.0e-12))  # analytic: the Mn moment alone
++        self.assertEqual((_count(res["structure"]), res["skipped_zero_occupancy_sites"]), ({"Mn": 1, "O": 1}, ["Fe1"]))
++        res = self._net(0, 1)
++        self.assertTrue(within(abs(res["net_moment_cart_muB"][2] - 4.0), 1.0e-12))  # analytic: the Fe moment alone
++
++    def test_mixed_site_is_named(self):
++        res = self._net(0.5, 0.5)
++        self.assertEqual(_count(res["structure"]), {"Mn": 1, "O": 1})
++        self.assertEqual([c["dropped"] for c in res["shared_position_conflicts"]], ["Fe1"])
++        self.assertTrue(any("Mn1" in w and "Fe1" in w for w in res["warnings"]))
++
++
++class TestWP61ProjectedWannierWarning(unittest.TestCase):
++    def test_advice_removes_the_problem(self):
++        # The target band rises above the window at some k: only a wider window helps
++        hams = [np.array([[3.9 + 1.5 * np.cos(2 * np.pi * i / 8), 0.4, 0], [0.4, -3.0, 0.2], [0, 0.2, -6.0]]) for i in range(8)]
++        text = _projections(hams, 1)
++        first = " ".join(_wannier(text, 1, (8, 1, 1), energy_window_eV=(-7, 4.5))["warnings"])
++        self.assertIn("widen the window", first)
++        self.assertNotIn("narrow", first)
++
++        def quiet(window):
++            return _wannier(text, 1, (8, 1, 1), energy_window_eV=window)["warnings"] == []
++
++        assert_falsifiable(quiet, (-7, 7), (-3.5, 4.5), what="window after the advice")
++
++    def test_advice_for_a_ligand_band_is_to_narrow(self):
++        def ham(c):
++            m = np.diag([-1.0, -1.0, -1.0 + 0.05 * c, -1.6, -0.4])
++            m[0, 2], m[1, 3], m[1, 4], m[0, 1] = 1.4, 0.4 + 0.15 * c, 0.4 + 0.15 * c, 0.03
++            return np.triu(m) + np.triu(m, 1).T
++
++        text = _projections([ham(c) for c in (1, 0, -1, 0)], 2)
++        first = " ".join(_wannier(text, 2, (4, 1, 1), energy_window_eV=(-3.5, 4.5))["warnings"])
++        self.assertIn("narrow the window", first)
++        self.assertNotIn("widen", first)
++        self.assertEqual(_wannier(text, 2, (4, 1, 1), energy_window_eV=(-1.3, 4.5))["warnings"], [])
++
++    def test_smooth_window_does_not_recommend_itself(self):
++        text = _projections([np.diag([4.0, -3.0])] * 4, 1)
++        res = _wannier(text, 1, (4, 1, 1), energy_window_eV=(-4, 3.9), band_selection="smooth_window", window_smearing_eV=(0.1, 0.1))
++        self.assertIn("widen the window", " ".join(res["warnings"]))
++        self.assertNotIn("smooth_window'", " ".join(res["warnings"]))
++
++    def test_threshold_is_validated_and_unused_k_points_are_not_judged(self):
++        ks = [(i / 3, j / 3, l / 4) for i in range(3) for j in range(3) for l in range(4)]
++        text = _projections([np.array([[-1.0 + 3 * (1 - np.cos(2 * np.pi * k[2])), 0.3], [0.3, -3.0]]) for k in ks], 1)
++        for bad in (float("nan"), -1.0, 5.0):
++            with self.assertRaisesRegex(ValueError, "weak_projection_singular_value"):
++                _wannier(text, 1, (3, 3, 4), kpoints_crystal=ks, energy_window_eV=(-9, 9), weak_projection_singular_value=bad)
++
++        def flagged_kz(average):
++            res = _wannier(text, 1, (3, 3, 4), kpoints_crystal=ks, energy_window_eV=(-4, 3), project_2d_kz_average=average)
++            return sorted({ks[i][2] for i in res["weak_projection_k_indices"]})
++
++        self.assertEqual(flagged_kz(False), [0.5])
++        self.assertEqual(flagged_kz(True), [])
++
++
++if __name__ == "__main__":
++    unittest.main()
