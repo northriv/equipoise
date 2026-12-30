@@ -1,0 +1,629 @@
+diff --git a/src/equipoise/classical_mc.py b/src/equipoise/classical_mc.py
+--- a/src/equipoise/classical_mc.py
++++ b/src/equipoise/classical_mc.py
+@@ -58,7 +58,7 @@
+ 
+ from .jkgamma import JKGammaJ3Honeycomb
+ from .kitaev3d import KitaevHyperhoneycomb3D
+-from .lab import SolverRefusalError, SpinModelSpec
++from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
+ from .plateaus import FrustratedSpin2DModel
+ from .stm import scoped_solver_run, stm_check_stopped, stm_publish_qmc_sweep
+ from .units import (
+@@ -290,6 +290,40 @@
+         cls,
+         spec: SpinModelSpec | Mapping[str, Any],
+         *,
++        spin_length: float | None = None,
++        energy_unit: str | None = None,
++        field_tesla: Sequence[float] | None = None,
++        g_tensor_override: np.ndarray | None = None,
++    ) -> "ClassicalSpinLattice":
++        """
++        Compiles a declarative `SpinModelSpec` into a `ClassicalSpinLattice` (see `_from_spec_uniform_field`) and adds
++        the per-site fields of `metadata["local_fields"]` (`-sum_i h_i . S_i`, energy unit of the spec, original sites).
++        """
++        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
++        lat = cls._from_spec_uniform_field(
++            sp,
++            spin_length=spin_length,
++            energy_unit=energy_unit,
++            field_tesla=field_tesla,
++            g_tensor_override=g_tensor_override,
++        )
++        lf = _spec_active_local_fields(sp)
++        if lf is None or sp.family == "custom_spin_lattice":  # the graph of a custom lattice already carries its fields
++            return lat
++        vac = {int(v) for v in (sp.vacancy_sites or ())}
++        act = [i for i in range(lf.shape[0]) if i not in vac]
++        if len(act) != lat.num_sites:
++            raise ValueError(f"metadata['local_fields'] has {len(act)} active sites, the lattice has {lat.num_sites}.")
++        extra = lat.energy_scale_meV * lf[act]
++        lat.eff_field_meV = lat.eff_field_meV + extra
++        lat.pinned_field_meV = lat.pinned_field_meV + extra
++        return lat
++
++    @classmethod
++    def _from_spec_uniform_field(
++        cls,
++        spec: SpinModelSpec | Mapping[str, Any],
++        *,
+         spin_length: float | None = None,
+         energy_unit: str | None = None,
+         field_tesla: Sequence[float] | None = None,
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -941,6 +941,10 @@
+         if not (self.is_frustrated_2d_spin or self.is_custom_spin_lattice):
+             if "pinning_field" in given and abs(float(self.pinning_field)) > 1.0e-15:
+                 unused_params.append(f"pinning_field={self.pinning_field}")
++        if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None and not (
++            self.is_custom_spin_lattice or _family_takes_local_fields(self)
++        ):
++            unused_params.append("metadata['local_fields']")
+         if unused_params:
+             import warnings as _warnings
+ 
+@@ -3432,11 +3436,9 @@
+     return h_comp, plaqs_comp, act_sites
+ 
+ 
+-def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
+-    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
+-    if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
+-        return None
+-    if (
++def _family_takes_local_fields(spec: SpinModelSpec) -> bool:
++    """`metadata['local_fields']` enters the Hamiltonian of the spin-1/2 lattice families only."""
++    return not (
+         spec.is_fermionic
+         or spec.is_impurity
+         or spec.is_kondo_lattice
+@@ -3446,7 +3448,14 @@
+         or spec.is_bosonic
+         or spec.is_spin1
+         or spec.is_tj_lattice
+-    ):
++    )
++
++
++def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
++    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
++    if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
++        return None
++    if not _family_takes_local_fields(spec):
+         return None
+     p_full = int(spec.P)
+     lf_arr = np.asarray(spec.metadata["local_fields"], dtype=np.float64).reshape(p_full, 3)
+diff --git a/src/equipoise/plateaus.py b/src/equipoise/plateaus.py
+--- a/src/equipoise/plateaus.py
++++ b/src/equipoise/plateaus.py
+@@ -2680,6 +2680,13 @@
+             warnings.warn(unb_msg, UserWarning, stacklevel=2)
+         else:
+             h_sat = float(hull_steps[-1]["h_c1"]) if hull_steps else 0.0
++            if hull_steps and not has_global_hull:
++                lb_msg = (
++                    f"saturation_field_h = {h_sat:.6g} comes from the sectors n_down = 0..{nd_cap} only: it is a lower bound of "
++                    "the saturation field, and it is exact only if no state with more magnons is lower (magnons may attract)."
++                )
++                warnings_list.append(lb_msg)
++                warnings.warn(lb_msg, UserWarning, stacklevel=2)
+         mean_fs_step = (2.0 * h_sat / float(max(1, n_act))) if (math.isfinite(h_sat) and h_sat > 1.0e-12) else 1.0
+ 
+         # Identify prominent OYA-commensurate candidate plateaus while rejecting 1/N finite-size steps
+diff --git a/src/equipoise/sse_qmc.py b/src/equipoise/sse_qmc.py
+--- a/src/equipoise/sse_qmc.py
++++ b/src/equipoise/sse_qmc.py
+@@ -46,7 +46,7 @@
+ 
+ from .analytic_continuation import continue_matsubara, continue_maxent
+ from .jkgamma import JKGammaJ3Honeycomb
+-from .lab import SolverRefusalError, SpinModelSpec
++from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
+ from .plateaus import FrustratedSpin2DModel
+ from .resonance import get_nuclear_isotope, moriya_t1_form_factor_rate
+ from .stm import (
+@@ -439,6 +439,52 @@
+     sp: SpinModelSpec,
+     *,
+     energy_unit: str | None = None,
++    field_tesla: Sequence[float] | None = None,
++    field_direction: Sequence[float] | None = None,
++    g_tensor_override: np.ndarray | None = None,
++) -> Tuple[
++    int,
++    List[Tuple[int, int, np.ndarray, np.ndarray]],
++    np.ndarray,
++    np.ndarray,
++    np.ndarray,
++    float,
++    Tuple[bool, bool, bool],
++    str,
++    np.ndarray,
++    int,
++    np.ndarray | None,
++]:
++    """
++    Like `_extract_raw_uniform_field_bonds_and_geometry`, plus the per-site fields of `metadata["local_fields"]`
++    (`-sum_i h_i . S_i`, in the energy unit of the spec, indexed by original sites).
++    """
++    out = _extract_raw_uniform_field_bonds_and_geometry(
++        sp,
++        energy_unit=energy_unit,
++        field_tesla=field_tesla,
++        field_direction=field_direction,
++        g_tensor_override=g_tensor_override,
++    )
++    lf = _spec_active_local_fields(sp)
++    if lf is None or sp.family == "custom_spin_lattice":  # the graph of a custom lattice already carries its fields
++        return out
++    vac = {int(v) for v in (sp.vacancy_sites or ())}
++    act = [i for i in range(lf.shape[0]) if i not in vac]
++    site_h = np.array(np.broadcast_to(np.asarray(out[2], dtype=np.float64), (out[0], 3)))
++    if len(act) != out[0]:
++        raise SolverRefusalError(
++            f"metadata['local_fields'] has {len(act)} active sites, the lattice has {out[0]}.",
++            {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": "local_fields shape"},
++        )
++    site_h += float(energy_to_mev(1.0, str(out[7]))) * lf[act]
++    return out[:2] + (site_h,) + out[3:]
++
++
++def _extract_raw_uniform_field_bonds_and_geometry(
++    sp: SpinModelSpec,
++    *,
++    energy_unit: str | None = None,
+     field_tesla: Sequence[float] | None = None,
+     field_direction: Sequence[float] | None = None,
+     g_tensor_override: np.ndarray | None = None,
+diff --git a/src/equipoise/thermo_dynamics.py b/src/equipoise/thermo_dynamics.py
+--- a/src/equipoise/thermo_dynamics.py
++++ b/src/equipoise/thermo_dynamics.py
+@@ -61,7 +61,7 @@
+ 
+ from .ftlm import _build_spin1_operators, _build_spin_half_operators, _resolve_spin_g_tensor
+ from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
+-from .lab import SpinModelSpec
++from .lab import SpinModelSpec, _spec_active_local_fields
+ from .spin1 import LocalOperatorMPO
+ from .purification import (
+     _ExtractedPhysicalHamiltonian,
+@@ -415,6 +415,8 @@
+     """Return True iff the cluster is translation-invariant (no vacancies, periodic BCs, uniform graph)."""
+     if getattr(spec, "vacancy_sites", None):
+         return False
++    if isinstance(spec, SpinModelSpec) and _spec_active_local_fields(spec) is not None:
++        return False
+     if abs(float(getattr(spec, "pinning_field", 0.0) or 0.0)) > 1.0e-12:
+         return False
+     fam = getattr(spec, "family", None)
+diff --git a/src/equipoise/tpq.py b/src/equipoise/tpq.py
+--- a/src/equipoise/tpq.py
++++ b/src/equipoise/tpq.py
+@@ -72,7 +72,7 @@
+     _lanczos_ritz_decomposition,
+     _resolve_spin_g_tensor,
+ )
+-from .lab import SpinModelSpec, analyze_model
++from .lab import SpinModelSpec, _spec_active_local_fields, analyze_model
+ from .multilayer_hubbard import MultilayerHubbardModel
+ from .plateaus import FrustratedSpin2DModel
+ from .single_ion import _expm1c
+@@ -327,6 +327,9 @@
+     """
+     if sp.is_spin1:
+         return None
++    lf = _spec_active_local_fields(sp)
++    if lf is not None and float(np.max(np.abs(lf[:, :2]))) > 1.0e-15:
++        return None  # a transverse site field breaks [H, S_tot^z] = 0
+     scale = float(energy_scale_meV)
+     b_cub = tuple(float(x) for x in sp.resolved_b_cubic())
+     if frustrated_model is not None or sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+@@ -393,7 +396,7 @@
+         s_map = {orig: idx for idx, orig in enumerate(act)}
+         n_s = len(act)
+         hz_v = scale * float(eff_b[2])
+-        hz_site = [hz_v] * n_s
++        hz_site = [hz_v + (0.0 if lf is None else scale * float(lf[i, 2])) for i in act]
+         max_b = p_full if (str(sp.bc_x) == "periodic" and p_full > 2) else (p_full - 1)
+         btups = [
+             (s_map[i], s_map[(i + 1) % p_full], scale * jx, scale * jz, scale * dm[2])
+diff --git a/src/equipoise/verification.py b/src/equipoise/verification.py
+--- a/src/equipoise/verification.py
++++ b/src/equipoise/verification.py
+@@ -250,44 +250,41 @@
+ 
+ def _student_t_two_sided_log_p(t_abs: float, df: int) -> float:
+     """
+-    Exact log two-sided tail probability `ln P(|T_df| >= t_abs)` for `t_abs >= 0` and integer `df >= 1`,
+-    using positive hypergeometric / incomplete-beta series free of catastrophic subtraction or underflow.
++    Log of the two-sided tail probability `P(|T_df| >= t_abs) = I_x(df/2, 1/2)`, `x = df / (df + t^2)`, for
++    `t_abs >= 0`, by the continued fraction of the incomplete beta function (modified Lentz). The fraction is
++    taken for `I_x` when `x < (a + 1) / (a + b + 2)`, otherwise for the complement `1 - I_x` (then `t^2 < ~3`,
++    the probability is of order one, and the subtraction loses no digits).
+     """
+     if t_abs <= 0.0:
+         return 0.0
+-    nu = float(df)
+-    x = nu / (nu + t_abs * t_abs)  # x = cos^2(theta) in (0, 1]
+-    log_beta = math.lgamma(0.5 * nu) + math.lgamma(0.5) - math.lgamma(0.5 * (nu + 1.0))
+-    if x <= 0.5:
+-        # Tail series I_x(nu/2, 1/2) = [x^(nu/2) / ((nu/2) B(nu/2, 1/2))] * sum_{k>=0} [(1/2)_k / k!] * [nu / (nu + 2k)] * x^k
+-        log_x = -math.log1p((t_abs * t_abs) / nu)
+-        s = 0.0
+-        poch_over_fact = 1.0
+-        xk = 1.0
+-        for k in range(120):
+-            term = poch_over_fact * (nu / (nu + 2.0 * k)) * xk
+-            s += term
+-            if term <= 1.0e-17 * s:
+-                break
+-            poch_over_fact *= (0.5 + k) / (k + 1.0)
+-            xk *= x
+-        return 0.5 * nu * log_x - math.log(0.5 * nu) - log_beta + math.log(s)
++    a, b = 0.5 * float(df), 0.5
++    r = (t_abs * t_abs) / float(df)
++    x, y = 1.0 / (1.0 + r), r / (1.0 + r)
++    log_x = -math.log1p(r)
++    log_front = a * log_x + b * math.log(y) + math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+ 
+-    # Central series A = 1 - p = I_{1-x}(1/2, nu/2) with y = 1 - x = t^2 / (nu + t^2) < 0.5 (so A < 0.75, zero cancellation!)
+-    y = (t_abs * t_abs) / (nu + t_abs * t_abs)
+-    s_c = 0.0
+-    poch_b = 1.0
+-    yk = 1.0
+-    b_param = 0.5 * nu
+-    for k in range(120):
+-        term = poch_b * (1.0 / (1.0 + 2.0 * k)) * yk
+-        s_c += term
+-        if term <= 1.0e-17 * s_c:
+-            break
+-        poch_b *= (1.0 - b_param + k) / (k + 1.0)
+-        yk *= y
+-    a_cdf = min(1.0 - 1.0e-16, max(0.0, (2.0 * math.sqrt(y) / math.exp(log_beta)) * s_c))
+-    return math.log1p(-a_cdf)
++    def _beta_cf(p: float, q: float, u: float) -> float:
++        tiny = 1.0e-300
++        c, d = 1.0, 1.0 - (p + q) * u / (p + 1.0)
++        d = 1.0 / (d if abs(d) > tiny else tiny)
++        h = d
++        for m in range(1, 1001):
++            for num in (
++                m * (q - m) * u / ((p + 2 * m - 1.0) * (p + 2 * m)),
++                -(p + m) * (p + q + m) * u / ((p + 2 * m) * (p + 2 * m + 1.0)),
++            ):
++                d = 1.0 + num * d
++                d = 1.0 / (d if abs(d) > tiny else tiny)
++                c = 1.0 + num / c
++                c = c if abs(c) > tiny else tiny
++                h *= d * c
++            if abs(d * c - 1.0) < 1.0e-15:
++                return h
++        raise ArithmeticError(f"incomplete beta continued fraction did not converge (t={t_abs}, df={df})")
++
++    if x < (a + 1.0) / (a + b + 2.0):
++        return min(0.0, log_front + math.log(_beta_cf(a, b, x) / a))
++    return math.log1p(-math.exp(log_front) * _beta_cf(b, a, y) / b)
+ 
+ 
+ def _normal_two_sided_z_from_log_p(log_p: float) -> float:
+diff --git a/tools/check_verification_rules.py b/tools/check_verification_rules.py
+--- a/tools/check_verification_rules.py
++++ b/tools/check_verification_rules.py
+@@ -184,15 +184,13 @@
+             _emit("V2", node.lineno, "builtin max()/min() drops NaN; use worst() or numpy")
+ 
+     # V3: inspect passed= keyword arguments and any local boolean helper assignments they reference
+-    def _scan_verdict_expr(expr: ast.AST, assigns: Dict[str, ast.AST], visited_vars: Set[str], fallback_line: int) -> None:
++    def _scan_verdict_expr(expr: ast.AST, assigns: Dict[str, List[ast.AST]], visited_vars: Set[str], fallback_line: int) -> None:
+         if isinstance(expr, ast.Call):
+             fn = expr.func
+             fn_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+             if fn_name == "within":
+                 # Arguments inside within(value, tol) are already guarded by within()
+                 return
+-            if fn_name in ("all", "any"):
+-                return
+             for arg in expr.args:
+                 _scan_verdict_expr(arg, assigns, visited_vars, fallback_line)
+             for kw_sub in expr.keywords:
+@@ -208,7 +206,10 @@
+         if isinstance(expr, ast.Name):
+             if expr.id in assigns and expr.id not in visited_vars:
+                 visited_vars.add(expr.id)
+-                _scan_verdict_expr(assigns[expr.id], assigns, visited_vars, fallback_line)
++                for val in assigns[expr.id]:
++                    _scan_verdict_expr(val, assigns, visited_vars, fallback_line)
++            return
++        if isinstance(expr, ast.comprehension):  # `for x in xs if x > 0` selects items, it does not judge them
+             return
+         for child in ast.iter_child_nodes(expr):
+             _scan_verdict_expr(child, assigns, visited_vars, fallback_line)
+@@ -216,18 +217,22 @@
+     scopes: List[ast.AST] = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+     for scope in scopes:
+         body = getattr(scope, "body", [])
+-        assigns: Dict[str, ast.AST] = {}
++        assigns: Dict[str, List[ast.AST]] = {}  # every value a name gets in this scope, in source order
++
++        def _bind(target: ast.AST, value: ast.AST) -> None:
++            if isinstance(target, ast.Name):
++                assigns.setdefault(target.id, []).append(value)
++            elif isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)):
++                for t_el, v_el in zip(target.elts, value.elts):
++                    _bind(t_el, v_el)
++
+         for stmt in body:
+             for sub_st in ast.walk(stmt):
+                 if isinstance(sub_st, ast.Assign):
+-                    if isinstance(sub_st.value, ast.Tuple):
+-                        continue
+                     for tgt in sub_st.targets:
+-                        if isinstance(tgt, ast.Name):
+-                            assigns[tgt.id] = sub_st.value
+-                elif isinstance(sub_st, ast.AnnAssign) and isinstance(sub_st.target, ast.Name) and sub_st.value is not None:
+-                    if not isinstance(sub_st.value, ast.Tuple):
+-                        assigns[sub_st.target.id] = sub_st.value
++                        _bind(tgt, sub_st.value)
++                elif isinstance(sub_st, (ast.AnnAssign, ast.AugAssign)) and sub_st.value is not None:
++                    _bind(sub_st.target, sub_st.value)
+         # Only inspect calls directly belonging to this function/module scope (avoid duplicate walks in nested defs)
+         nested_defs = {n for n in ast.walk(scope) if n is not scope and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+         nested_nodes = {sub for nd in nested_defs for sub in ast.walk(nd)}
+diff --git a/tests/test_projected_wannier_landau_and_threads.py b/tests/test_projected_wannier_landau_and_threads.py
+--- a/tests/test_projected_wannier_landau_and_threads.py
++++ b/tests/test_projected_wannier_landau_and_threads.py
+@@ -274,7 +274,7 @@
+             wtb_2d = res_2d["wtb"]
+             if any(int(rv[2]) != 0 for rv in wtb_2d.r_vectors):
+                 return False
+-            return within(h_r(wtb_2d, (0, 0, 0), 1, 3).real - t_perp, 1.0e-10)
++            return within(abs(h_r(wtb_2d, (0, 0, 0), 1, 3).real - t_perp), 1.0e-10)
+ 
+         assert_falsifiable(keeps_t_perp, "kz0_slice", "kz_average", what="2D projection keeps t_perp at Rz != 0")
+         res_2d = eq.parse_qe_atomic_proj_wannier(xml_txt, project_2d_kz_average=True, **kwargs)  # default method
+diff --git a/tests/test_wp38_audit_regressions.py b/tests/test_wp38_audit_regressions.py
+--- a/tests/test_wp38_audit_regressions.py
++++ b/tests/test_wp38_audit_regressions.py
+@@ -86,7 +86,7 @@
+             )
+             p0_after = float(out_g["ground_spin_populations"][0, 0])
+             assert_falsifiable(
+-                lambda p: within(p, 2.0e-2),  # analytic: exact resonant pi-pulse empties starting state (RWA residual < 2e-2)
++                lambda p: within(abs(p), 2.0e-2),  # analytic: exact resonant pi-pulse empties starting state (RWA residual < 2e-2)
+                 p0_after,
+                 0.5,
+                 what=f"V18-72 auto pi-pulse inversion at g={g_val}",
+diff --git a/tests/test_wp54_minor_regressions.py b/tests/test_wp54_minor_regressions.py
+--- a/tests/test_wp54_minor_regressions.py
++++ b/tests/test_wp54_minor_regressions.py
+@@ -36,7 +36,7 @@
+ from equipoise.notebook_kernel import EmbeddedLabKernel
+ from equipoise.plateaus import FrustratedSpin2DModel, solve_magnetization_plateaus
+ from equipoise.symmetry import SymmetryReducedSolver
+-from equipoise.verification import CheckRecord, batch_zscore, within
++from equipoise.verification import CheckRecord, assert_falsifiable, batch_zscore, within
+ 
+ 
+ class TestWP54MinorRegressions(unittest.TestCase):
+@@ -102,6 +102,13 @@
+             run_experiment(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, boundary="open", J=1.0), solver="ed")["observables"]["energy"]
+         )
+         self.assertNotAlmostEqual(e_tr_ed, e_tr_no_lf, places=3)
++        # independent dense matrix of H = sum_b S_i . S_j - sum_i h_i . S_i (open chain of 4 sites)
++        s_ops = [np.array([[0, 1], [1, 0]]) / 2, np.array([[0, -1j], [1j, 0]]) / 2, np.diag([0.5, -0.5])]
++        site_op = lambda i, a: np.kron(np.kron(np.eye(2**i), s_ops[a]), np.eye(2 ** (3 - i)))  # noqa: E731
++        h_dense = sum(site_op(i, a) @ site_op(i + 1, a) for i in range(3) for a in range(3)) - sum(
++            lf_tr[i][a] * site_op(i, a) for i in range(4) for a in range(3)
++        )
++        self.assertAlmostEqual(e_tr_ed, float(np.linalg.eigvalsh(h_dense)[0]), places=9)
+ 
+     def test_run_experiment_cpp_and_python_observable_entropy_keys_match(self) -> None:
+         try:
+@@ -291,6 +298,20 @@
+         self.assertGreater(zb_shift["z"], 300.0)  # analytic: shift 2.0 / sem 0.00577 = 346.4 > 300
+         self.assertGreater(zb_shift["z_normal_equiv"], 6.0)  # analytic: P(|T_5| >= 346.4) = 3.8e-12 => Gaussian z = 6.94 > 6.0
+ 
++        # t^2 < nu (many batches): closed form for odd nu, 1 - p = (2/pi) [theta + sin(theta) (cos + (2/3) cos^3 + (2/3)(4/5) cos^5 + ...)]
++        for n_b, t_val in ((32, 4.0), (16, 3.0), (64, 2.0), (6, 1.5)):
++            nu = n_b - 1
++            th = np.arctan(t_val / np.sqrt(nu))
++            coef, tot = 1.0, 0.0
++            for k in range(1, nu - 1, 2):
++                tot += coef * np.cos(th) ** k
++                coef *= (k + 1) / (k + 2)
++            p_exact = 1.0 - (2.0 / np.pi) * (th + np.sin(th) * tot)
++            base = np.linspace(-1.0, 1.0, n_b)
++            base = base / base.std(ddof=1)
++            zb = batch_zscore(1.0 + 0.01 * (base + t_val / np.sqrt(n_b)), np.array(1.0))
++            self.assertLess(abs(zb["student_t_two_sided_p"] / p_exact - 1.0), 1.0e-8)  # analytic: closed form above
++
+         # AST linter in tools/check_verification_rules.py catches multi-line and variable-indirected passed= comparisons
+         root = pathlib.Path(__file__).resolve().parents[1]
+         spec_mod = importlib.util.spec_from_file_location("check_verification_rules", root / "tools" / "check_verification_rules.py")
+@@ -363,16 +384,20 @@
+                 np.eye(2, dtype=np.complex128),
+             )
+ 
+-        # 2. 3D Hyperhoneycomb Kitaev C++ Majorana QMC fermion-parity projection:
+-        # On 2x2x2 (P = 32), exact physical parity-projected E_0/P = -0.79779184, whereas unprojected gives -0.80901699!
+-        py_hh = kitaev3d.KitaevHyperhoneycomb3D(2, 2, 2, jx=0.25, jy=0.25, jz=0.25)
+-        tw_phys = py_hh.lowest_physical_twist()
+-        u_phys = py_hh.uniform_flux_bonds(tw_phys)
+-        eps_pos = np.linalg.eigvalsh(1j * py_hh.majorana_matrix(u_phys))[py_hh.P // 2 :]
+-        e0_phys_per_spin = float(-np.sum(eps_pos) / py_hh.P)
+-        cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 2, 0.25, 0.25, 0.25)
+-        qmc = cpp_hh.thermodynamics_qmc_parallel(np.geomspace(0.015, 2.5, 14), n_therm=80, n_sweeps=160, swap_interval=1, seed=42)
+-        self.assertAlmostEqual(float(qmc["energy_per_spin"][0]), e0_phys_per_spin, delta=2.5e-3)
++        # 2. 3D hyperhoneycomb Kitaev C++ Majorana QMC, fermion-parity projection. On the 2x2x1 torus (16 spins) at T / J = 0.10
++        # the projection moves the energy by more than 10 standard errors; on 2x2x2 the shift is only 1e-3 J at most.
++        temps_k = [0.06, 0.10, 0.18, 0.35, 0.65, 1.2, 2.0, 3.0]
++        cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 1, 1.0, 1.0, 1.0)
++        runs = [cpp_hh.thermodynamics_qmc_parallel(temps_k, n_therm=100, n_sweeps=1000, swap_interval=1, seed=s) for s in range(1, 5)]
++        e_mean = float(np.mean([r["energy_per_spin"][1] for r in runs]))
++        e_sem = float(np.sqrt(np.mean([float(r["energy_err"][1]) ** 2 for r in runs]) / len(runs)))
++        # ref: own sum over all 512 flux sectors with the physical parity (docs/audits/audit_repro_wp57.py, _kitaev3d_energy)
++        e_phys = -0.8383238
++        # ref: the same sum without the parity projection (what the code returned before the repair)
++        e_unprojected = -0.8352477
++        assert_falsifiable(
++            lambda ref: within(abs(e_mean - ref) / e_sem, 5.0), e_phys, e_unprojected, what="3D Kitaev QMC energy with the parity projection"
++        )
+ 
+         # 3. > 600-point C++ STM sweep (700 points * 4 trials = 2800 tasks > 2048 old queue limit) & set_max_threads(1)
+         try:
+diff --git a/tests/test_wp57_audit_regressions.py b/tests/test_wp57_audit_regressions.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_wp57_audit_regressions.py
+@@ -0,0 +1,148 @@
++"""Regression tests of WP57 (docs/audits/AUDIT_HANDOFF_WP57.md): `metadata["local_fields"]` in every solver that accepts the model."""
++
++import importlib.util
++import pathlib
++import sys
++import unittest
++import warnings
++
++import numpy as np
++
++from equipoise.classical_mc import ClassicalSpinLattice
++from equipoise.lab import SpinModelSpec
++from equipoise.lswt import run_lswt_experiment
++from equipoise.sse_qmc import run_sse_thermodynamics
++from equipoise.thermo_dynamics import exact_lehmann_dynamical_spin_correlations
++from equipoise.tpq import run_tpq_thermodynamics
++from equipoise.units import KB_MEV_PER_K
++from equipoise.verification import assert_falsifiable, within
++
++S_OPS = [np.array([[0, 1], [1, 0]]) / 2, np.array([[0, -1j], [1j, 0]]) / 2, np.diag([0.5, -0.5])]
++
++
++def _site_op(n, i, a):
++    return np.kron(np.kron(np.eye(2**i), S_OPS[a]), np.eye(2 ** (n - 1 - i)))
++
++
++def _ring_hamiltonian(n, jz, fields):
++    """Independent dense matrix: sum_i (Sx Sx + Sy Sy + jz Sz Sz)_{i,i+1} - sum_i h_i . S_i on a ring."""
++    h = np.zeros((2**n, 2**n), complex)
++    for i in range(n):
++        for a, g in enumerate((1.0, 1.0, jz)):
++            h += g * _site_op(n, i, a) @ _site_op(n, (i + 1) % n, a) - fields[i][a] * _site_op(n, i, a)
++    return h
++
++
++def _thermal_energy_per_site(h, n, t_k):
++    w = np.linalg.eigvalsh(h)
++    p = np.exp(-(w - w[0]) / (KB_MEV_PER_K * t_k))
++    return float(p @ w / p.sum() / n)
++
++
++class TestWP57LocalFields(unittest.TestCase):
++    def setUp(self):
++        self.jz = 0.8
++        self.hz = np.zeros((6, 3))
++        self.hz[:, 2] = [0.9, -0.7, 0.5, -0.8, 0.6, -0.4]
++        self.kw = dict(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic", J=1.0, Jz=self.jz)
++
++    def _spec(self, fields, **extra):
++        return SpinModelSpec(metadata={"local_fields": np.asarray(fields).tolist()}, **{**self.kw, **extra})
++
++    def test_sse_energy_matches_dense_matrix(self):
++        temps = [8.0, 20.0]
++        exact = [_thermal_energy_per_site(_ring_hamiltonian(6, self.jz, self.hz), 6, t) for t in temps]
++        without = [_thermal_energy_per_site(_ring_hamiltonian(6, self.jz, 0 * self.hz), 6, t) for t in temps]
++        res = run_sse_thermodynamics(self._spec(self.hz), temps, n_therm=1000, n_sweeps=20000, seed=3)
++        e = np.asarray(res.internal_energy_per_site_meV)
++        err = np.asarray(res.internal_energy_err_meV)
++        assert_falsifiable(
++            lambda ref: within(float(np.max(np.abs(e - np.asarray(ref)) / err)), 5.0), exact, without, what="SSE energy with local fields"
++        )
++
++    def test_classical_energy_and_polarised_magnons(self):
++        rng = np.random.default_rng(57)
++        fields = rng.normal(size=(6, 3))
++        s = rng.normal(size=(6, 3))
++        s /= 2.0 * np.linalg.norm(s, axis=1)[:, None]
++        g = np.array([1.0, 1.0, self.jz])
++        own = sum(float(np.sum(g * s[i] * s[(i + 1) % 6])) for i in range(6)) - float(np.sum(fields * s))
++        lat = ClassicalSpinLattice.from_spec(self._spec(fields))
++        self.assertLess(abs(float(np.ravel(lat.evaluate_energies_meV(s))[0]) - own), 1.0e-10)
++        # polarised open ferromagnet: the spin-wave gap is the lowest eigenvalue of the exact one-magnon matrix
++        h = np.array([0.4, 1.1, 0.7, 1.4, 0.5, 0.9])
++        m = np.diag(h.copy())
++        for i in range(5):
++            m[i, i] += 0.5
++            m[i + 1, i + 1] += 0.5
++            m[i, i + 1] -= 0.5
++            m[i + 1, i] -= 0.5
++        fz = np.zeros((6, 3))
++        fz[:, 2] = h
++        gap = run_lswt_experiment(self._spec(fz, boundary="open", J=-1.0, Jz=-1.0))["gap"]
++        self.assertLess(abs(gap - float(np.linalg.eigvalsh(m)[0])), 1.0e-6)
++
++    def test_dynamics_sums_over_all_source_sites(self):
++        n, t_k = 8, 8.0
++        fields = np.zeros((n, 3))
++        fields[:, 2] = [1.2, 0.0, 0.0, -0.4, 0.0, 0.3, 0.0, 0.0]
++        w, v = np.linalg.eigh(_ring_hamiltonian(n, self.jz, fields))
++        p = np.exp(-(w - w[0]) / (KB_MEV_PER_K * t_k))
++        d = np.diag((v * (p / p.sum())) @ v.conj().T).real
++        sz = [np.diag(_site_op(n, i, 2)).real for i in range(n)]
++        corr = np.array([[(d * a * b).sum() - (d * a).sum() * (d * b).sum() for b in sz] for a in sz])
++        res = exact_lehmann_dynamical_spin_correlations(
++            self._spec(fields, n_sites=n), [t_k], components=("z",), observable="spin", omegas_meV=np.linspace(-16.0, 16.0, 1601)
++        )
++        s0 = float(np.ravel(np.trapezoid(np.asarray(res.sqw_components), res.omegas_meV, axis=-1))[0]) / (2.0 * np.pi)
++        # sum rule: (1/N) sum_ij of the connected correlation; control: site 0 alone. 5 % covers the tails outside the window
++        assert_falsifiable(lambda ref: within(abs(s0 / ref - 1.0), 0.05), corr.sum() / n, corr[0].sum(), what="S(q=0) with local fields")
++
++    def test_tpq_u1_sectors_use_or_refuse_the_fields(self):
++        temps = [8.0, 25.0]
++        rng = np.random.default_rng(5)
++        for fields in (self.hz, 0.8 * rng.normal(size=(6, 3))):
++            exact = np.array([_thermal_energy_per_site(_ring_hamiltonian(6, self.jz, fields), 6, t) for t in temps])
++            with warnings.catch_warnings():
++                warnings.simplefilter("ignore")
++                res = run_tpq_thermodynamics(
++                    self._spec(fields), temps, n_samples=40, use_u1_sectors=True, compute_susceptibility=False, seed=2
++                )
++            err = np.hypot(np.asarray(res.internal_energy_err_meV), 1.0e-3)
++            z = np.abs(np.asarray(res.internal_energy_per_site_meV) - exact) / err
++            self.assertTrue(within(float(np.max(z)), 5.0), msg=f"{res.method_used}: {z}")
++
++    def test_families_without_local_fields_say_so(self):
++        for family, kw in (("spin1_haldane_chain", dict(n_sites=4)), ("hubbard_1d", dict(n_sites=3, U=2.0))):
++            n = int(SpinModelSpec(family=family, **kw).P)
++            with self.assertWarnsRegex(UserWarning, "local_fields"):
++                SpinModelSpec(family=family, metadata={"local_fields": np.ones((n, 3)).tolist()}, **kw)
++        with warnings.catch_warnings():
++            warnings.simplefilter("error")
++            self._spec(self.hz)
++
++
++class TestWP57Lint(unittest.TestCase):
++    def test_verdicts_hidden_in_all_reassignment_and_tuples(self):
++        path = pathlib.Path(__file__).resolve().parents[1] / "tools" / "check_verification_rules.py"
++        spec = importlib.util.spec_from_file_location("_check_rules_wp57", path)
++        mod = importlib.util.module_from_spec(spec)
++        sys.modules["_check_rules_wp57"] = mod
++        spec.loader.exec_module(mod)
++
++        def found(body):
++            return len(mod.check_cross_check_ast("src/equipoise/cross_check.py", ["def f():"] + body.splitlines())) > 0
++
++        for body in (
++            "    return C(passed=all(v < 1 for v in r))",
++            "    ok = within(a, 1)\n    ok &= v < 2\n    return C(passed=ok)",
++            "    ok = v < 2\n    ok = ok and within(a, 1)\n    return C(passed=ok)",
++            "    ok, d = (v < 2), 3\n    return C(passed=ok)",
++        ):
++            self.assertTrue(found(body), msg=body)
++        for body in ("    return C(passed=within(worst([v for v in r if v > 1]), 1.0))", "    return C(passed=all(c.passed for c in cs))"):
++            self.assertFalse(found(body), msg=body)
++
++
++if __name__ == "__main__":
++    unittest.main()
