@@ -1,0 +1,402 @@
+diff --git a/src/equipoise/cross_check.py b/src/equipoise/cross_check.py
+--- a/src/equipoise/cross_check.py
++++ b/src/equipoise/cross_check.py
+@@ -54,6 +54,7 @@
+ from .lab import (
+     SolverRefusalError,
+     SpinModelSpec,
++    _spec_active_local_fields,
+     analyze_model,
+     compare_solvers,
+     run_experiment,
+@@ -458,6 +459,8 @@
+         return False, 0.0, 0
+     if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.Dm or ())):
+         return False, 0.0, 0
++    if _spec_active_local_fields(sp) is not None:
++        return False, 0.0, 0
+     jx = float(sp.J if sp.Jx is None else sp.Jx)
+     jy = float(sp.J if sp.Jy is None else sp.Jy)
+     jz = float(sp.J if sp.Jz is None else sp.Jz)
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -950,6 +950,22 @@
+             for k_ferm in ("t", "mu", "eps_f", "V_hyb", "U", "V"):
+                 if k_ferm in given and getattr(self, k_ferm) is not None and abs(float(getattr(self, k_ferm))) > 1.0e-15:
+                     unused_params.append(f"{k_ferm}={getattr(self, k_ferm)}")
++        unused_by_family = {
++            "tv_chain_1d": ("J", "J_dimer", "U", "eps_f", "V_hyb"),
++            "hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb"),
++            "bose_hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb", "hx", "hz", "h111"),
++            "anderson_impurity_1d": ("J", "J_dimer", "V"),
++            "toric_code_2d": ("J", "J_dimer"),
++        }.get(self.family, ())
++        for k_un in unused_by_family:
++            if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
++                unused_params.append(f"{k_un}={getattr(self, k_un)}")
++        if self.family == "bose_hubbard_1d" and "B_cubic" in given and self.B_cubic is not None and any(
++            abs(float(x)) > 1.0e-15 for x in self.B_cubic
++        ):
++            unused_params.append(f"B_cubic={self.B_cubic}")
++        if self.family == "toric_code_2d" and "Dm" in given and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ())):
++            unused_params.append(f"Dm={self.Dm}")
+         if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None and not (
+             self.is_custom_spin_lattice or _family_takes_local_fields(self)
+         ):
+@@ -7197,6 +7213,28 @@
+             )
+         stat_err["sampling_warnings"] = sampling_warnings
+ 
++    if (
++        spec.family
++        in (
++            "hubbard_1d",
++            "hubbard_2d",
++            "multilayer_hubbard_2d",
++            "anderson_impurity_1d",
++            "kondo_lattice_1d",
++            "periodic_anderson_1d",
++            "tj_lattice",
++            "custom_fermion_lattice",
++        )
++        and abs(float(spec.resolved_b_cubic()[2])) > 1.0e-12
++        and spec.two_sz is None
++        and not ({"two_sz", "sz_target", "n_up", "n_down"} & spec._effective_explicit_keys())
++        and not obs.get("ground_state_warning")
++    ):
++        obs["ground_state_warning"] = (
++            "Only the default S^z sector was solved. In the longitudinal field a sector with another S^z can have a lower energy: "
++            "solve each two_sz and take the lowest energy to get the ground state."
++        )
++
+     certificate: Dict[str, Any] = {
+         "hermitian_verified": True,
+         "hamiltonian_formula": spec.rendered_hamiltonian_formula(),
+@@ -7223,7 +7261,7 @@
+                 "ground_state_warning": obs.get("ground_state_warning"),
+             }
+             if obs.get("ground_state_missed")
+-            else {}
++            else ({"ground_state_warning": obs["ground_state_warning"]} if obs.get("ground_state_warning") else {})
+         ),
+         "cross_checks": cross_checks,
+         "finite_size_constraints": {
+diff --git a/src/equipoise/mps_dynamics.py b/src/equipoise/mps_dynamics.py
+--- a/src/equipoise/mps_dynamics.py
++++ b/src/equipoise/mps_dynamics.py
+@@ -45,7 +45,7 @@
+ from .camps import CliffordAugmentedMPS, PauliSumTable, build_stabilizer_disentangler
+ from .ftlm import _resolve_spin_g_tensor
+ from .jkgamma import JKGammaJ3Honeycomb, deduplicate_pauli_terms
+-from .lab import GenericPauliSpinModel, SpinModelSpec, build_pauli_hamiltonian
++from .lab import GenericPauliSpinModel, SpinModelSpec, _spec_active_local_fields, build_pauli_hamiltonian
+ from .lattice_graph import CrystalSpinGraph
+ from .plateaus import FrustratedSpin2DModel
+ from .stm import _cpp, scoped_solver_run
+@@ -1655,6 +1655,7 @@
+                 or bool(vac_set)
+                 or has_open_bc
+                 or has_pinning
++                or _spec_active_local_fields(sp) is not None
+                 or not q_commensurate
+             )
+             if unverified_equiv:
+diff --git a/src/equipoise/purification.py b/src/equipoise/purification.py
+--- a/src/equipoise/purification.py
++++ b/src/equipoise/purification.py
+@@ -67,7 +67,7 @@
+     apply_clifford_gates_statevector,
+ )
+ from .frames import IdentityFrame, UnitaryFrame, resolve_named_frame
+-from .lab import SpinModelSpec, build_pauli_hamiltonian
++from .lab import SpinModelSpec, _spec_active_local_fields, build_pauli_hamiltonian
+ from .single_ion import spin_matrices
+ from .spin1 import LocalHilbertSpace, LocalOperatorMPO, safe_svd
+ from .stm import RunNode, scoped_solver_run, stm_check_stopped
+@@ -3389,14 +3389,18 @@
+         and abs(float(sp.Jx) - float(sp.Jy)) <= 1.0e-14
+         and abs(float(sp.Jz or 0.0)) <= 1.0e-14
+         and (sp.Dm is None or all(abs(float(x)) <= 1.0e-14 for x in sp.Dm))
+-        and (sp.B_cubic is None or (abs(float(sp.B_cubic[0])) <= 1.0e-14 and abs(float(sp.B_cubic[1])) <= 1.0e-14))
++        # The closed form is the uniform chain in a uniform longitudinal field: no transverse field in any
++        # notation (B_cubic, hx, h111), no vacancy, no site-dependent field.
++        and bool(np.all(np.abs(np.asarray(sp.resolved_b_cubic(), dtype=np.float64)[:2]) <= 1.0e-14))
++        and not sp.vacancy_sites
++        and _spec_active_local_fields(sp) is None
+     )
+     dim_full = (3 ** sp.resolved_n_sites()) if sp.is_spin1 else (1 << min(30, sp.P))
+ 
+     ref_info: Dict[str, Any]
+     if is_open_xx:
+         e_sc = energy_to_mev(1.0, str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV")
+-        hz_eff = float(sp.B_cubic[2]) if sp.B_cubic is not None else 0.0
++        hz_eff = float(sp.resolved_b_cubic()[2])
+         g_mat_ref, _, _ = _resolve_g_and_vv(
+             sp,
+             g_tensor_override=None,
+diff --git a/src/equipoise/rixs_raman.py b/src/equipoise/rixs_raman.py
+--- a/src/equipoise/rixs_raman.py
++++ b/src/equipoise/rixs_raman.py
+@@ -2662,6 +2662,7 @@
+                     UserWarning,
+                     stacklevel=2,
+                 )
++        sc_mean_warned = False
+         if abs(w_sc_pol) > 1.0e-15:
+             if has_core_pert:
+                 for iq in range(n_q):
+@@ -2711,6 +2712,20 @@
+                                     axis=1,
+                                 )
+                     else:
++                        # I[cos] + I[sin] leaves out 2 Im <cos| delta(w - H + E_0) |sin>, which is odd in q: it is zero when
++                        # the ground state is real (no term with an odd number of sigma^y) or the cluster has inversion.
++                        if op_cos.num_terms > 0 and op_sin.num_terms > 0 and not sc_mean_warned:
++                            odd_y = np.sum(np.asarray(h_tab_meV.x_bits) & np.asarray(h_tab_meV.z_bits), axis=1) % 2 == 1
++                            if bool(np.any(odd_y & (np.abs(np.asarray(h_tab_meV.weights)) > 1.0e-12))):
++                                import warnings as _warnings
++
++                                sc_mean_warned = True
++                                msg_sc = (
++                                    "ucl_camps_chebyshev gives the spin-conserving channel as the mean of q and -q; the part that is "
++                                    "odd in q (nonzero without inversion and time-reversal symmetry) is left out. Use method='ucl_ed'."
++                                )
++                                ucl_warnings.append(msg_sc)
++                                _warnings.warn(msg_sc, UserWarning, stacklevel=2)
+                         gsm = str(gs_mode).strip().lower()
+                         gs_map = {"mps": 0, "camps": 1, "camps_id": 1, "camps_flux": 2, "flux_mps": 3}
+                         for op_q in (op_cos, op_sin):
+diff --git a/src/equipoise/symmetry.py b/src/equipoise/symmetry.py
+--- a/src/equipoise/symmetry.py
++++ b/src/equipoise/symmetry.py
+@@ -3947,6 +3947,11 @@
+ 
+         n_s = dyn_dec.discovery.num_sites
+         pos, q_def, auto_srcs = _extract_lattice_geometry(dyn_dec.original_spec, n_s)
++        from .thermo_dynamics import _is_translation_invariant_cluster as _is_ti_cluster
++
++        if not _is_ti_cluster(dyn_dec.original_spec, n_s):
++            # Vacancies, site fields or open ends: the unit cell does not represent the cluster, average over every site.
++            auto_srcs = tuple(range(n_s))
+         if dyn_dec.site_positions.shape[0] == n_s:
+             pos = dyn_dec.site_positions
+         qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
+diff --git a/src/equipoise/thermo_dynamics.py b/src/equipoise/thermo_dynamics.py
+--- a/src/equipoise/thermo_dynamics.py
++++ b/src/equipoise/thermo_dynamics.py
+@@ -2844,11 +2844,8 @@
+         warn_non_ti_subset=(not has_nmr_req),
+         q_vectors=qs,
+     )
+-    nmr_srcs_tfd = (
+-        auto_srcs
+-        if (isinstance(source_sites, str) and source_sites.strip().lower() in ("auto", "unit_cell"))
+-        else srcs
+-    )
++    # `srcs` is already the unit cell on a translation-invariant cluster and every site on any other one.
++    nmr_srcs_tfd = srcs
+     src_idx_map_tfd = {int(s): i for i, s in enumerate(srcs)}
+     nmr_src_idxs_tfd = [src_idx_map_tfd[int(s)] for s in nmr_srcs_tfd if int(s) in src_idx_map_tfd] or list(range(len(srcs)))
+     period_vecs_tfd = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
+diff --git a/tests/test_wp58_audit_regressions.py b/tests/test_wp58_audit_regressions.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_wp58_audit_regressions.py
+@@ -0,0 +1,196 @@
++# Copyright (c) 2026 Kentaro KITAGAWA
++# SPDX-License-Identifier: MIT
++"""Regression tests of WP58 (docs/audits/AUDIT_HANDOFF_WP58.md): clusters without translation symmetry in references, dynamics, 1/T1 and RIXS."""
++
++import unittest
++import warnings
++
++import numpy as np
++
++from equipoise.cross_check import compare_finite_t_solvers
++from equipoise.lab import SpinModelSpec, run_experiment
++from equipoise.mps_dynamics import run_zero_t_mps_dynamical_structure_factor
++from equipoise.purification import benchmark_purification_gauges
++from equipoise.rixs_raman import compute_rixs_spectrum
++from equipoise.symmetry import SymmetryReducedSolver
++from equipoise.thermo_dynamics import run_finite_t_spin_dynamics
++from equipoise.units import KB_MEV_PER_K
++from equipoise.verification import assert_falsifiable, within
++
++S_OPS = [np.array([[0, 1], [1, 0]]) / 2, np.array([[0, -1j], [1j, 0]]) / 2, np.diag([0.5, -0.5])]
++FIELD_Z = [0.9, -1.1, 0.3, 1.2, -0.7, 0.5]
++
++
++def _site_ops(n):
++    return [[np.kron(np.kron(np.eye(2**i), S_OPS[a]), np.eye(2 ** (n - 1 - i))) for a in range(3)] for i in range(n)]
++
++
++def _hamiltonian(s, bonds, exchange, fields):
++    """Independent dense matrix: sum_b sum_a exchange[a] S_i^a S_j^a - sum_i h_i . S_i."""
++    h = np.zeros(s[0][0].shape, complex)
++    for i, j in bonds:
++        for a in range(3):
++            h += exchange[a] * s[i][a] @ s[j][a]
++    for i in range(len(s)):
++        for a in range(3):
++            h -= fields[i][a] * s[i][a]
++    return h
++
++
++def _chain(n, periodic):
++    return [(i, (i + 1) % n) for i in range(n if periodic else n - 1)]
++
++
++def _along_z(hz):
++    return [[0.0, 0.0, float(h)] for h in hz]
++
++
++def _relaxation(h, t_k, sites, eta):
++    """Golden rule: mean over `sites` of the x and y noise at zero frequency, Gaussian broadening eta."""
++    w, v = np.linalg.eigh(h)
++    p = np.exp(-(w - w[0]) / (KB_MEV_PER_K * t_k))
++    p /= p.sum()
++    g = np.exp(-((w[:, None] - w[None, :]) ** 2) / (2 * eta**2))
++    return sum(float(np.sum(p[:, None] * abs(v.conj().T @ op @ v) ** 2 * g)) for s in sites for op in s[:2]) / len(sites)
++
++
++class TestWP58AuditRegressions(unittest.TestCase):
++    def test_free_fermion_reference_only_for_the_uniform_open_chain(self):
++        n, t_k = 5, 8.0
++        cases = {
++            "uniform": ({}, _along_z([0.0] * n), True),
++            "site fields": ({"metadata": {"local_fields": _along_z(FIELD_Z[:n])}}, _along_z(FIELD_Z[:n]), False),
++            "field along 111": ({"h111": 0.6}, [[0.6 / np.sqrt(3.0)] * 3] * n, False),
++        }
++        for name, (extra, fields, closed_form) in cases.items():
++            with self.subTest(case=name):
++                sp = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, boundary="open", J=0.0, Jx=1.0, Jy=1.0, Jz=0.0, **extra)
++                w = np.linalg.eigvalsh(_hamiltonian(_site_ops(n), _chain(n, False), (1.0, 1.0, 0.0), fields))
++                p = np.exp(-(w - w[0]) / (KB_MEV_PER_K * t_k))
++                u = float(p @ w / p.sum() / n)
++                runs = compare_finite_t_solvers(sp, [t_k], solvers=None).runs
++                self.assertEqual("free_xx_exact" in runs, closed_form)
++                bench = benchmark_purification_gauges(sp, [t_k])
++                row = bench["candidates"][0]
++                result = row["result"] if isinstance(row, dict) else row.result
++                err = row["max_abs_energy_err_meV"] if isinstance(row, dict) else row.max_abs_energy_err_meV
++                self.assertTrue(within(abs(float(np.ravel(result.internal_energy_per_site_meV)[0]) - u), 1.0e-3 * abs(u)))
++                self.assertTrue(within(abs(float(err)), 1.0e-3 * abs(u)), msg=bench["reference_kind"])
++
++    def test_vacancy_does_not_use_the_uniform_free_fermion_reference(self):
++        sp = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=5, boundary="open", J=0.0, Jx=1.0, Jy=1.0, Jz=0.0, vacancy_sites=(2,))
++        self.assertNotEqual(benchmark_purification_gauges(sp, [8.0])["reference_kind"], "exact_xx_analytical")
++
++    def test_zero_temperature_dynamics_averages_over_all_sites(self):
++        n = 6
++        s = _site_ops(n)
++        fields = _along_z(FIELD_Z)
++        g = np.linalg.eigh(_hamiltonian(s, _chain(n, True), (1.0, 1.0, 1.0), fields))[1][:, 0]
++        q = 2 * np.pi / n * np.array([0.0, 1.0, 3.0])
++        mean = np.array([[np.vdot(g, s[i][a] @ g).real for a in range(3)] for i in range(n)])
++        c = np.array([[sum(np.vdot(g, s[i][a] @ s[j][a] @ g) for a in range(3)) - mean[i] @ mean[j] for j in range(n)] for i in range(n)])
++        ph = np.exp(1j * q[:, None] * np.arange(n))
++        exact = np.einsum("qi,ij,qj->q", ph.conj(), c, ph).real / n
++        site_0 = np.einsum("qi,i->q", ph.conj(), c[:, 0]).real
++        sp = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, boundary="periodic", J=1.0, metadata={"local_fields": fields})
++        r = run_zero_t_mps_dynamical_structure_factor(
++            sp, q_vectors=q[:, None], omegas_meV=np.linspace(-3.0, 9.0, 61), method="tdvp2", eta_broadening_meV=0.8, t_max_meV_inv=2.0, dt_meV_inv=0.1
++        )
++
++        def ok(x):
++            return within(float(np.max(np.abs(x - exact)) / np.max(exact)), 0.02)
++
++        assert_falsifiable(ok, np.asarray(r.static_sq_total, float), site_0, what="average over all sites, not site 0 alone")
++
++    def test_relaxation_rate_averages_over_all_sites(self):
++        n, t_k, eta = 5, 8.0, 0.8
++        s = _site_ops(n)
++        fields = _along_z([3.06, -3.83, 0.63, -0.85, -0.68])
++        kept = [0, 1, 3, 4, 5]
++        cut = [(kept.index(i), kept.index(j)) for i, j in _chain(n + 1, True) if 2 not in (i, j)]
++        zero = _along_z([0.0] * n)
++        iso = (1.0, 1.0, 1.0)
++        base = _relaxation(_hamiltonian(s, _chain(n, True), iso, zero), t_k, s, eta)
++        h_f = _hamiltonian(s, _chain(n, True), iso, fields)
++        own = {"site fields": _relaxation(h_f, t_k, s, eta) / base, "vacancy": _relaxation(_hamiltonian(s, cut, iso, zero), t_k, s, eta) / base}
++        specs = {
++            "uniform": SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, boundary="periodic", J=1.0),
++            "site fields": SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, boundary="periodic", J=1.0, metadata={"local_fields": fields}),
++            "vacancy": SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n + 1, boundary="periodic", J=1.0, vacancy_sites=(2,)),
++        }
++        kw = dict(t_max_meV_inv=5.0, dt_meV_inv=0.1, eta_broadening_meV=eta, nmr_isotope="63Cu", hyperfine_T_per_muB=1.0)
++        routes = {
++            "barthel_tfd": lambda sp: run_finite_t_spin_dynamics(sp, [t_k], method="barthel_tfd", **kw),
++            "symmetry": lambda sp: SymmetryReducedSolver(sp).solve_dynamical_correlations([t_k], **kw),
++        }
++        measured = {}
++        for route, run in routes.items():
++            rate = {k: float(np.ravel(run(sp).nmr_inv_t1_s_inv)[0]) for k, sp in specs.items()}
++            measured[route] = rate["site fields"] / rate["uniform"]
++            for case, want in own.items():
++                with self.subTest(route=route, case=case):
++                    self.assertTrue(within(abs(rate[case] / rate["uniform"] / want - 1.0), 0.02))
++        site_0 = _relaxation(h_f, t_k, s[:1], eta) / base
++        for x in measured.values():
++            assert_falsifiable(lambda v: within(abs(v / own["site fields"] - 1.0), 0.02), x, site_0, what="average over all sites, not site 0 alone")
++
++    def test_rixs_chebyshev_names_the_missing_part_odd_in_q(self):
++        fields = np.random.default_rng(58).normal(size=(6, 3)) * 0.7
++        kw = dict(q_vectors=[[0.9], [-0.9]], omega_loss_meV=np.linspace(-20.0, 40.0, 1501), gamma_core_meV=60.0, eps_in=(1.0, 0.0, 0.0), eps_out=(1.0, 0.0, 0.0), eta_broadening_meV=0.3, n_cheb=40)
++        for metadata, odd_part in (({}, False), ({"local_fields": fields.tolist()}, True)):
++            sp = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, boundary="open", J=1.0, metadata=metadata)
++            exact = np.asarray(compute_rixs_spectrum(sp, method="ucl_ed", **kw).rixs_spin_conserving_per_meV)[:, 0].sum(axis=1)
++            with warnings.catch_warnings(record=True) as rec:
++                warnings.simplefilter("always")
++                r = compute_rixs_spectrum(sp, method="ucl_camps_chebyshev", **kw)
++            x = np.asarray(r.rixs_spin_conserving_per_meV)[:, 0].sum(axis=1)
++            self.assertEqual(any("odd in q" in str(w.message) for w in rec), odd_part)
++            self.assertEqual(abs(exact[0] / exact[1] - 1.0) > 0.05, odd_part)
++            self.assertTrue(within(float(np.max(np.abs(x / np.mean(exact) - 1.0))), 0.03))
++
++    def test_inputs_without_effect_are_named(self):
++        table = {
++            "tv_chain_1d": ({"n_sites": 6}, ("J", "J_dimer", "U", "eps_f", "V_hyb"), ("t", "V")),
++            "hubbard_1d": ({"n_sites": 4}, ("J", "J_dimer", "eps_f", "V_hyb"), ("t", "U", "V")),
++            "bose_hubbard_1d": ({"n_sites": 4}, ("J", "J_dimer", "eps_f", "V_hyb", "hx", "hz", "h111", "B_cubic"), ("t", "U", "V")),
++            "anderson_impurity_1d": ({"n_sites": 4}, ("J", "J_dimer", "V"), ("eps_f", "V_hyb")),
++            "toric_code_2d": ({"l1": 2, "l2": 2}, ("J", "J_dimer", "Dm"), ("Je", "hx")),
++        }
++
++        def run(family, kw):
++            with warnings.catch_warnings(record=True) as rec:
++                warnings.simplefilter("always")
++                sp = SpinModelSpec(family=family, **kw)
++            with warnings.catch_warnings():
++                warnings.simplefilter("ignore")
++                energy = float(run_experiment(sp, solver="ed")["observables"]["energy"])
++            return energy, " ".join(str(w.message) for w in rec if "not used" in str(w.message))
++
++        for family, (base, idle, used) in table.items():
++            e0, _ = run(family, base)
++            for p in idle + used:
++                with self.subTest(family=family, parameter=p):
++                    e, text = run(family, {**base, p: (0.0, 0.0, 2.3) if p in ("B_cubic", "Dm") else 2.3})
++                    self.assertEqual(f"{p}=" in text, p in idle)
++                    self.assertEqual(within(abs(e - e0), 1.0e-9), p in idle)
++
++    def test_spinful_fermions_in_a_field_name_the_unsolved_sectors(self):
++        families = {"hubbard_1d": 4, "hubbard_2d": 0, "multilayer_hubbard_2d": 0, "anderson_impurity_1d": 4, "kondo_lattice_1d": 4, "periodic_anderson_1d": 4}
++        shape = {"hubbard_2d": {"l1": 2, "l2": 2}, "multilayer_hubbard_2d": {"l1": 2, "l2": 1, "n_layers": 2}}
++        for family, n in families.items():
++            kw = shape.get(family, {"n_sites": n})
++
++            def solve(**extra):
++                r = run_experiment(SpinModelSpec(family=family, **kw, **extra), solver="ed")
++                return float(r["observables"]["energy"]), r["certificate"].get("ground_state_warning")
++
++            with self.subTest(family=family):
++                e, text = solve(hz=5.0)
++                self.assertIsNotNone(text)
++                self.assertLess(solve(hz=5.0, two_sz=4)[0], e - 1.0)
++                self.assertIsNone(solve()[1])
++                self.assertIsNone(solve(hz=5.0, two_sz=4)[1])
++
++
++if __name__ == "__main__":
++    unittest.main()
