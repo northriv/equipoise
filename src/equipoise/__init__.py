@@ -1155,6 +1155,20 @@ from .spin_orbit_pairing import (
     run_spinful_nambu_bdg,
     solve_spin_orbit_pairing_gap,
 )
+from .tpsc_correlations import (
+    SpinorTPSCResult,
+    TPSC3DOrderingResult,
+    TPSCPairingResult,
+    TPSCResult,
+    find_tpsc_3d_ordering_temperature,
+    quasi2d_periodic_wannier,
+    run_spinor_tpsc,
+    run_tpsc,
+    scan_tpsc_temperature,
+    solve_spinor_tpsc_pairing_gap,
+    solve_tpsc_pairing_gap,
+    tpsc_to_flex_result,
+)
 
 __version__ = "0.18.0"
 
@@ -2116,4 +2130,16 @@ __all__ = [
     "run_spinful_nambu_bdg",
     "compute_quantum_geometric_superfluid_weight",
     "compute_2d_crpa_screened_interactions",
+    "TPSCResult",
+    "TPSCPairingResult",
+    "TPSC3DOrderingResult",
+    "SpinorTPSCResult",
+    "quasi2d_periodic_wannier",
+    "run_tpsc",
+    "tpsc_to_flex_result",
+    "solve_tpsc_pairing_gap",
+    "scan_tpsc_temperature",
+    "find_tpsc_3d_ordering_temperature",
+    "run_spinor_tpsc",
+    "solve_spinor_tpsc_pairing_gap",
 ]

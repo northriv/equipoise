@@ -79,7 +79,7 @@ MODULE_FAMILIES: Tuple[ModuleFamily, ...] = (
         ("impurity", "dmft", "fluctuation_pairing", "fluctuation_dynamic", "fluctuation_filon",
          "fluctuation_eliashberg", "fluctuation_instability", "fluctuation_flex", "fluctuation_flex_gap",
          "fluctuation_flex_hf", "fluctuation_nmr", "broken_symmetry_rpa", "superconducting_nambu",
-         "spin_orbit_pairing"),
+         "spin_orbit_pairing", "tpsc_correlations"),
     ),
     ModuleFamily(
         "materials", "Materials, crystal fields & NMR", "物質・結晶場・NMR", "#d97706",

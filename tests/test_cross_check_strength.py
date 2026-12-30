@@ -639,6 +639,59 @@ class TestVdWSCOMagnetismAndSpinOrbitPairingStrength(unittest.TestCase):
 
         assert_falsifiable(passes_tc, 1.0, 0.5, what="linearized Cooper gap eigenvalue normalization at T_c")
 
+    def test_tpsc_weak_coupling_self_energy_rejects_wrong_prefactor(self):
+        from equipoise.fluctuation_flex import run_flex
+        from equipoise.fluctuation_pairing import hubbard_kernel, layered_stack_wannier
+        from equipoise.tpsc_correlations import run_tpsc
+
+        wtb = layered_stack_wannier(n_layers=1, t=1.0, t_perp=0.0)
+        tpsc = run_tpsc(wtb, U=0.06, nk=6, kT=0.25, density=0.70, n_freq=48, compute_self_energy=True)
+        flx = run_flex(wtb, hubbard_kernel([0], 0.06), kT=0.25, density=0.70, nk=6, n_freq=48, tol=1.0e-11, max_iter=80)
+        assert tpsc.sigma_tpsc is not None
+        mid = slice(40, 56)
+        scale = float(np.max(np.abs(flx.sigma[mid])))
+
+        def passes(prefactor: float) -> bool:
+            # definition: suite tolerance 2.5 % on weak-coupling TPSC vs FLEX self-energy.
+            return float(np.max(np.abs(prefactor * tpsc.sigma_tpsc[mid] - flx.sigma[mid]))) <= 2.5e-2 * scale
+
+        assert_falsifiable(passes, 1.0, 1.06, what="TPSC weak-coupling self-energy prefactor vs FLEX")
+
+    def test_tpsc_3d_cell_green_integral_rejects_wrong_dimension_scaling(self):
+        from equipoise.fluctuation_filon import _gauss_legendre
+        from equipoise.tpsc_correlations import _schwinger_3d_cell_integral
+
+        x_gl, w_gl = _gauss_legendre(16)
+        t_max = math.asinh(1.0)
+        t_gl = 0.5 * t_max * (x_gl + 1.0)
+        exact = 24.0 * 0.5 * t_max * float(np.dot(w_gl, np.arctan(np.tanh(t_gl))))
+
+        def passes(a2_val: float) -> bool:
+            val = _schwinger_3d_cell_integral(0.0, 1.0, 1.0, a2_val)
+            # definition: suite tolerance 1e-10 relative on 3D critical cell Green integral.
+            return abs(val - exact) <= 1.0e-10 * exact
+
+        assert_falsifiable(passes, 1.0, 0.99, what="3D TPSC critical cell Schwinger integral")
+
+    def test_tpsc_spinor_su2_parity_rejects_exchange_anisotropy(self):
+        from equipoise.fluctuation_pairing import layered_stack_wannier
+        from equipoise.spin_orbit_pairing import SpinorTightBinding
+        from equipoise.tpsc_correlations import run_spinor_tpsc, run_tpsc
+
+        wtb = layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.20, t_perp=0.0)
+        ref = run_tpsc(wtb, U=3.5, nk=(6, 6), kT=0.25, density=0.85, n_freq=24, compute_self_energy=False)
+        stb = SpinorTightBinding.from_spinless_wannier(wtb, ising_soc=0.0, rashba_soc=0.0)
+        scale = float(ref.u_spin_sites[0])
+
+        def passes(gz_val: float) -> bool:
+            r = run_spinor_tpsc(
+                stb, U=3.5, spin_exchange_anisotropy=(1.0, 1.0, gz_val), nk=(6, 6), kT=0.25, density=0.85, n_freq=24
+            )
+            # definition: suite tolerance 1e-9 relative on SU(2) spinor TPSC parity.
+            return abs(float(r.u_spin_sites[0]) - scale) <= 1.0e-9 * scale
+
+        assert_falsifiable(passes, 1.0, 1.05, what="SU(2) spinor TPSC vs spinless TPSC parity")
+
 
 if __name__ == "__main__":
     unittest.main()

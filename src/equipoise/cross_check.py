@@ -4343,6 +4343,82 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
     ).exact_sector_ed(compute_gap=False)
     imp_int_err = abs(float(ed_si["energy"]) - float(fg_si["energy"]))
 
+    # 8. Two-Particle Self-Consistent (TPSC) Pauli sum rules, particle-hole symmetry, Galitskii-Migdal & FLEX weak-U parity
+    from . import fluctuation_flex as ff_mod
+    from . import tpsc_correlations as tpsc_mod
+
+    wtb_tpsc = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=0.0, t_perp=0.0)
+    tpsc_08 = tpsc_mod.run_tpsc(wtb_tpsc, U=4.0, nk=8, kT=0.25, density=0.80, n_freq=64, compute_self_energy=True)
+    tpsc_12 = tpsc_mod.run_tpsc(wtb_tpsc, U=4.0, nk=8, kT=0.25, density=1.20, n_freq=64, compute_self_energy=False)
+    tpsc_u_scale = float(tpsc_08.u_spin_sites[0])
+    tpsc_mw_pen = 0.0 if (tpsc_08.alpha_spin_bare_rpa > 1.0 and tpsc_08.alpha_spin_tpsc < 1.0) else 1.0e9
+    tpsc_pauli_ph_err = (
+        worst(
+            tpsc_08.pauli_sum_rule_residual,
+            tpsc_08.ansatz_residual,
+            tpsc_12.pauli_sum_rule_residual,
+            abs(float(tpsc_08.u_spin_sites[0]) - float(tpsc_12.u_spin_sites[0])),
+            abs(float(tpsc_08.u_charge_sites[0]) - float(tpsc_12.u_charge_sites[0])),
+        )
+        + tpsc_mw_pen
+    )
+    assert tpsc_08.galitskii_migdal_potential_energy is not None
+    tpsc_gm_scale = abs(float(tpsc_08.ansatz_potential_energy))
+    tpsc_gm_err = abs(float(tpsc_08.galitskii_migdal_potential_energy) - float(tpsc_08.ansatz_potential_energy))
+
+    tpsc_wk = tpsc_mod.run_tpsc(wtb_tpsc, U=0.06, nk=6, kT=0.25, density=0.70, n_freq=48, compute_self_energy=True)
+    flx_wk = ff_mod.run_flex(
+        wtb_tpsc, fp.hubbard_kernel([0], 0.06), kT=0.25, density=0.70, nk=6, n_freq=48, tol=1.0e-11, max_iter=80
+    )
+    assert tpsc_wk.sigma_tpsc is not None
+    mid_wk = slice(48 - 8, 48 + 8)
+    tpsc_wk_scale = float(np.max(np.abs(flx_wk.sigma[mid_wk])))
+    tpsc_wk_err = float(np.max(np.abs(tpsc_wk.sigma_tpsc[mid_wk] - flx_wk.sigma[mid_wk])))
+
+    # 3D critical singular-cell Green integral vs exact 1D analytic reduction 24 * int_0^{arsinh(1)} arctan(tanh t) dt,
+    # plus 3D TPSC fluctuation suppression 0 < T_SDW^TPSC(t_z=0.4) < T_SDW^TPSC(t_z=1.0) < T_SDW^RPA(t_z=1.0)
+    from . import fluctuation_filon as ff_filon
+
+    x_gl16, w_gl16 = ff_filon._gauss_legendre(16)
+    t_max_cube = math.asinh(1.0)
+    t_gl = 0.5 * t_max_cube * (x_gl16 + 1.0)
+    cube_green_exact = 24.0 * 0.5 * t_max_cube * float(np.dot(w_gl16, np.arctan(np.tanh(t_gl))))
+    cube_green_sch = tpsc_mod._schwinger_3d_cell_integral(0.0, 1.0, 1.0, 1.0)
+    wtb_3d_cc = tpsc_mod.quasi2d_periodic_wannier(t=1.0, t_prime=0.0, t_z=1.0)
+    wtb_q2d_cc = tpsc_mod.quasi2d_periodic_wannier(t=1.0, t_prime=0.0, t_z=0.15)
+    ord_3d_cc = tpsc_mod.find_tpsc_3d_ordering_temperature(
+        wtb_3d_cc, U=4.0, density=1.0, nk=(6, 6, 6), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
+    )
+    ord_q2d_cc = tpsc_mod.find_tpsc_3d_ordering_temperature(
+        wtb_q2d_cc, U=4.0, density=1.0, nk=(6, 6, 6), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
+    )
+    tpsc_3d_pen = (
+        0.0
+        if (
+            ord_3d_cc.bracket_converged
+            and ord_q2d_cc.bracket_converged
+            and 0.0 < ord_q2d_cc.kT_sdw_tpsc < ord_3d_cc.kT_sdw_tpsc < ord_3d_cc.kT_sdw_rpa
+        )
+        else 1.0e9
+    )
+    tpsc_3d_err = abs(cube_green_sch - cube_green_exact) + tpsc_3d_pen
+
+    # Spinor Pauli-channel TPSC at zero SOC vs spinless TPSC parity
+    from . import spin_orbit_pairing as sop_mod
+
+    wtb_sp_cc = fp.layered_stack_wannier(n_layers=1, t=1.0, t_prime=-0.20, t_perp=0.0)
+    tpsc_ref_cc = tpsc_mod.run_tpsc(wtb_sp_cc, U=3.5, nk=(6, 6), kT=0.25, density=0.85, n_freq=32, compute_self_energy=False)
+    stb_su2_cc = sop_mod.SpinorTightBinding.from_spinless_wannier(wtb_sp_cc, ising_soc=0.0, rashba_soc=0.0)
+    tpsc_sp_cc = tpsc_mod.run_spinor_tpsc(stb_su2_cc, U=3.5, nk=(6, 6), kT=0.25, density=0.85, n_freq=32)
+    tpsc_sp_scale = float(tpsc_ref_cc.u_spin_sites[0])
+    tpsc_sp_err = worst(
+        abs(float(tpsc_sp_cc.u_spin_sites[0]) - float(tpsc_ref_cc.u_spin_sites[0])),
+        abs(float(tpsc_sp_cc.u_charge_sites[0]) - float(tpsc_ref_cc.u_charge_sites[0])),
+        abs(float(tpsc_sp_cc.double_occupancy_orbitals[0]) - float(tpsc_ref_cc.double_occupancy_orbitals[0])),
+        abs(float(tpsc_sp_cc.local_spin_sq_xyz[0, 2]) - float(tpsc_sp_cc.local_spin_sq_xyz[0, 0])),
+        tpsc_sp_cc.pauli_sum_rule_residual,
+    )
+
     checks = (
         CheckRecord("filon_vs_direct_band_sum_nonperiodic", filon_err, 1.0e-8 * filon_scale, "independent_implementation",
                     filon_scale, subject=("fluctuation_filon", "fluctuation_dynamic"), against=("fluctuation_dynamic",),
@@ -4371,8 +4447,36 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
         CheckRecord("impurity_siam_interacting_vs_fermion_graph_ed", imp_int_err, 1.0e-8 * abs(float(fg_si["energy"])),
                     "independent_implementation", abs(float(fg_si["energy"])), subject=("impurity",),
                     against=("lattice_graph",), reference="FermionGraphModel canonical sector ED", exact_reference="ED"),
+        CheckRecord("tpsc_pauli_sum_rule_and_particle_hole_symmetry", tpsc_pauli_ph_err, 1.0e-8 * tpsc_u_scale,
+                    "analytic", tpsc_u_scale, subject=("tpsc_correlations",),
+                    reference="exact Pauli local-moment sum rule D_spin == D_charge, Mermin-Wagner alpha_S < 1, and bipartite PH symmetry n <-> 2 - n"),
+        CheckRecord("tpsc_galitskii_migdal_potential_energy_identity", tpsc_gm_err, 1.5e-2 * tpsc_gm_scale,
+                    "analytic", tpsc_gm_scale, subject=("tpsc_correlations",),
+                    reference="Vilk-Tremblay Galitskii-Migdal identity Tr[Sigma^(1) G^(0)] == U (D^* - n^2 / 4)"),
+        CheckRecord("tpsc_weak_coupling_self_energy_vs_flex", tpsc_wk_err, 2.5e-2 * tpsc_wk_scale,
+                    "independent_implementation", tpsc_wk_scale, subject=("tpsc_correlations",),
+                    against=("fluctuation_flex",), reference="weak-coupling (U = 0.06 t) O(U^2) self-energy parity with fluctuation_flex.run_flex"),
+        CheckRecord("tpsc_3d_critical_cell_green_integral_and_ordering", tpsc_3d_err, 1.0e-10 * cube_green_exact,
+                    "analytic", cube_green_exact, subject=("tpsc_correlations",),
+                    reference="exact 3D singular-cell integral 24 * int_0^{arsinh(1)} arctan(tanh t) dt and 3D TPSC ordering 0 < T_SDW^TPSC(t_z) < T_SDW^RPA"),
+        CheckRecord("tpsc_spinor_pauli_su2_parity_vs_spinless_tpsc", tpsc_sp_err, 1.0e-9 * tpsc_sp_scale,
+                    "independent_implementation", tpsc_sp_scale, subject=("tpsc_correlations",),
+                    against=("spin_orbit_pairing",), reference="4P x 4P spinor Pauli-channel TPSC at zero SOC vs spinless run_tpsc"),
     )
-    disc = worst(filon_err / filon_scale, ad_err, inst_dir_err / target_lam, pp_err / abs(exact_pp), hf_err / hf_scale, kor_err, imp_int_err)
+    disc = worst(
+        filon_err / filon_scale,
+        ad_err,
+        inst_dir_err / target_lam,
+        pp_err / abs(exact_pp),
+        hf_err / hf_scale,
+        kor_err,
+        imp_int_err,
+        tpsc_pauli_ph_err / tpsc_u_scale,
+        tpsc_gm_err / tpsc_gm_scale,
+        tpsc_wk_err / tpsc_wk_scale,
+        tpsc_3d_err / cube_green_exact,
+        tpsc_sp_err / tpsc_sp_scale,
+    )
     tol = 3.0e-2
     return CrossCheckItem(
         suite="dynamic_fluctuations_flex_and_nmr",
@@ -4395,6 +4499,11 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
             "moriya_rel_err": mor_err / abs(ref_mor),
             "impurity_u0_err": imp_u0_err,
             "impurity_int_err": imp_int_err,
+            "tpsc_pauli_ph_err": tpsc_pauli_ph_err,
+            "tpsc_gm_rel_err": tpsc_gm_err / tpsc_gm_scale,
+            "tpsc_weak_flex_rel_err": tpsc_wk_err / tpsc_wk_scale,
+            "tpsc_3d_cube_green_rel_err": tpsc_3d_err / cube_green_exact,
+            "tpsc_spinor_su2_rel_err": tpsc_sp_err / tpsc_sp_scale,
         },
     )
 
@@ -7074,6 +7183,8 @@ _SUITE_ALIASES: Dict[str, str] = {
     "flex_gap": "dynamic_fluctuations_flex_and_nmr",
     "flex_hf": "dynamic_fluctuations_flex_and_nmr",
     "fluctuation_nmr": "dynamic_fluctuations_flex_and_nmr",
+    "tpsc": "dynamic_fluctuations_flex_and_nmr",
+    "tpsc_correlations": "dynamic_fluctuations_flex_and_nmr",
     "cce": "defect_spin_decoherence_and_odmr",
     "p1_bath": "defect_spin_decoherence_and_odmr",
     "open_system": "defect_spin_decoherence_and_odmr",
