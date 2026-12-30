@@ -507,6 +507,7 @@ class EmbeddedLabKernel:
             active_run = job.active_run
             res_repr = job.result_repr
             out_s = job.stdout
+            err_s = job.stderr
 
         elapsed = (finished if finished is not None else time.time()) - started
         payload: Dict[str, Any] = {
@@ -518,6 +519,8 @@ class EmbeddedLabKernel:
         if active_run is not None:
             payload["run_path"] = f"runs/{active_run.run_id}"
             payload["snapshot"] = active_run.take_snapshot().summary()
+        if err_s:
+            payload["stderr"] = err_s[-4000:]  # Python warnings end up here
         if status == "done":
             if res_repr is not None:
                 payload["result_preview"] = res_repr

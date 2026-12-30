@@ -365,14 +365,14 @@
       <div class="grid-2">
         <div class="card">
           <h3 id="title-t1-left">Recovery of the nuclear magnetization R(t)</h3>
-          <p id="desc-t1-left">Circles: exact Lehmann ensemble recovery. Solid teal: stretched fit <code>exp[−(t/T₁*)^β]</code>. Dashed rose: unstretched single-exponential <code>β = 1</code> reference at the same <code>T₁*</code>.</p>
+          <p id="desc-t1-left">Circles: multi-site Lehmann ensemble recovery (Lorentzian broadening <code>η = 0.15 meV</code>; low-T <code>1/T₁</code> rates scale strongly with <code>η</code>). Solid teal: stretched fit <code>exp[−(t/T₁*)^β]</code>. Dashed rose: unstretched single-exponential <code>β = 1</code> reference at the same <code>T₁*</code>.</p>
           <canvas id="cv-t1-rec" width="580" height="315"></canvas>
           <div class="legend">
-            <span><i class="sw" style="background:#38bdf8"></i>Exact Multi-Site Lehmann R(t)</span>
+            <span><i class="sw" style="background:#38bdf8"></i>Multi-Site Lehmann R(t) (η = 0.15 meV)</span>
             <span><i class="sw" style="background:#2dd4bf"></i>Stretched Fit exp[−(t / T₁*)^β]</span>
             <span><i class="sw" style="background:#fb7185"></i>Single-Exponential exp(−t / T₁*) (β = 1)</span>
           </div>
-          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> relaxation rate of every site from its exact spin fluctuation spectrum; recovery curves of all sites and samples summed, then fitted. <b>Status</b> exact per sample; 12 sites. <b>Code</b> <code>disorder.simulate_disordered_nmr_and_stretched_t1, disorder.fit_stretched_exponential_recovery</code></div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> relaxation rate of every site from its spin fluctuation spectrum broadened with Lorentzian <code>η = 0.15 meV</code> (<code>0.15 × J_scale</code>); recovery curves of all sites and samples summed, then fitted. <b>Status</b> 12-site discrete spectrum broadened with <code>η = 0.15 meV</code>; low-T <code>1/T₁</code> rates scale strongly with <code>η</code> (not thermodynamic-limit exact rates). <b>Code</b> <code>disorder.simulate_disordered_nmr_and_stretched_t1, disorder.fit_stretched_exponential_recovery</code></div>
         </div>
         <div class="card">
           <h3>Stretching exponent β(T) and the mean relaxation time</h3>
@@ -382,7 +382,7 @@
             <span><i class="sw" style="background:#2dd4bf"></i>Stretched Exponent β(T) ∈ (0, 1]</span>
             <span><i class="sw" style="background:#fbbf24"></i>Inverse Johnston Ratio T₁* / ⟨T₁⟩_Johnston</span>
           </div>
-          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> stretched-exponential fits of the summed recovery at each temperature. <b>Status</b> exact rates per sample; 12 sites. <b>Code</b> <code>disorder.fit_stretched_exponential_recovery</code></div>
+          <div class="method"><b>Model</b> 12-site kagome or honeycomb cluster with random bonds (selector), several disorder samples. <b>Method</b> stretched-exponential fits of the summed recovery at each temperature (broadening <code>η = 0.15 meV</code>). <b>Status</b> 12-site discrete spectrum broadened with <code>η = 0.15 meV</code>; low-T <code>1/T₁</code> rates scale strongly with <code>η</code>. <b>Code</b> <code>disorder.fit_stretched_exponential_recovery</code></div>
         </div>
       </div>
     </div>

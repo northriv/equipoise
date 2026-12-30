@@ -567,13 +567,30 @@ public:
     ) const {
         const auto t_start = std::chrono::steady_clock::now();
         ensure_pauli_tables_built_();
-        const int nt = std::max(1, n_trials);
+        const int nt_base = std::max(1, n_trials);
+        std::vector<std::pair<int, int>> imp_parts;
+        if (std::abs(V_hyb_) <= 1.0e-12) {
+            for (int iu = 0; iu <= 1; ++iu) {
+                for (int idn = 0; idn <= 1; ++idn) {
+                    if (n_up_ - iu >= 0 && n_up_ - iu <= n_sites_ - 1 &&
+                        n_down_ - idn >= 0 && n_down_ - idn <= n_sites_ - 1) {
+                        imp_parts.emplace_back(iu, idn);
+                    }
+                }
+            }
+        }
+        if (imp_parts.size() < 2) {
+            imp_parts.clear();
+            imp_parts.emplace_back(-1, -1);
+        }
+        const int n_parts = static_cast<int>(imp_parts.size());
+        const int nt = nt_base * n_parts;
         std::vector<ImpurityIncumbentState> trials(static_cast<size_t>(nt));
 
         if (nt == 1) {
             run_single_trial_(
                 chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol, seed,
-                nullptr, &trials[0], compute_variance
+                nullptr, &trials[0], compute_variance, imp_parts[0]
             );
         } else {
             const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
@@ -582,12 +599,14 @@ public:
             auto worker = [&]() {
                 ScopedParallelNestingGuard nest_guard(n_workers > 1);
                 while (true) {
-                    const int tr = next_tr.fetch_add(1, std::memory_order_relaxed);
-                    if (tr >= nt) break;
-                    const uint64_t t_seed = seed + 1009ULL * static_cast<uint64_t>(tr);
+                    const int idx_all = next_tr.fetch_add(1, std::memory_order_relaxed);
+                    if (idx_all >= nt) break;
+                    const int p_idx = idx_all / nt_base;
+                    const int tr = idx_all % nt_base;
+                    const uint64_t t_seed = seed + 1009ULL * static_cast<uint64_t>(tr) + 7919ULL * static_cast<uint64_t>(p_idx);
                     run_single_trial_(
                         chi_max, n_sweeps, mode, polish_sweeps, lanczos_iter, tol, t_seed,
-                        nullptr, &trials[static_cast<size_t>(tr)], false
+                        nullptr, &trials[static_cast<size_t>(idx_all)], false, imp_parts[static_cast<size_t>(p_idx)]
                     );
                 }
             };
@@ -1539,51 +1558,83 @@ private:
         }
     }
 
-    std::vector<SiteTensor> build_parity_graded_seed_mps_(int chi_max, std::mt19937_64& rng) const {
+    std::vector<SiteTensor> build_parity_graded_seed_mps_(
+        int chi_max,
+        std::mt19937_64& rng,
+        std::pair<int, int> imp_occ = {-1, -1}
+    ) const {
         using cd = std::complex<double>;
         const int L = n_sites_;
         const int k_states = std::min(std::max(3, chi_max), 8);
         std::vector<std::vector<uint8_t>> bitstrings;
         bitstrings.reserve(static_cast<size_t>(k_states));
 
-        // 1. Impurity singly occupied (up) + staggered bath spins
-        std::vector<uint8_t> b1(static_cast<size_t>(P_), 0);
-        std::vector<int> u_sites;
-        for (int x = 0; x < L && static_cast<int>(u_sites.size()) < n_up_; x += 2) u_sites.push_back(x);
-        for (int x = 0; x < L && static_cast<int>(u_sites.size()) < n_up_; ++x) {
-            if (std::find(u_sites.begin(), u_sites.end(), x) == u_sites.end()) u_sites.push_back(x);
-        }
-        std::vector<int> d_sites;
-        for (int x = 1; x < L && static_cast<int>(d_sites.size()) < n_down_; x += 2) d_sites.push_back(x);
-        for (int x = L - 1; x >= 0 && static_cast<int>(d_sites.size()) < n_down_; --x) {
-            if (std::find(d_sites.begin(), d_sites.end(), x) == d_sites.end()) d_sites.push_back(x);
-        }
-        for (int x : u_sites) b1[static_cast<size_t>(2 * x)] = 1;
-        for (int x : d_sites) b1[static_cast<size_t>(2 * x + 1)] = 1;
-        bitstrings.push_back(b1);
-
-        // 2. Opposite-spin Kondo singlet partner
-        if (n_up_ == n_down_) {
-            std::vector<uint8_t> b2(static_cast<size_t>(P_), 0);
-            for (int x = 0; x < L; ++x) {
-                b2[static_cast<size_t>(2 * x)] = b1[static_cast<size_t>(2 * x + 1)];
-                b2[static_cast<size_t>(2 * x + 1)] = b1[static_cast<size_t>(2 * x)];
+        if (imp_occ.first >= 0 && imp_occ.second >= 0) {
+            const int iu = imp_occ.first;
+            const int idn = imp_occ.second;
+            const int rem_u = n_up_ - iu;
+            const int rem_d = n_down_ - idn;
+            std::vector<uint8_t> b1(static_cast<size_t>(P_), 0);
+            b1[0] = static_cast<uint8_t>(iu);
+            b1[1] = static_cast<uint8_t>(idn);
+            for (int k = 0; k < rem_u; ++k) b1[static_cast<size_t>(2 * (1 + k))] = 1;
+            for (int k = 0; k < rem_d; ++k) b1[static_cast<size_t>(2 * (L - 1 - k) + 1)] = 1;
+            bitstrings.push_back(std::move(b1));
+            auto sample_bath = [&](int count) {
+                std::vector<int> pool(static_cast<size_t>(std::max(0, L - 1)));
+                std::iota(pool.begin(), pool.end(), 1);
+                std::shuffle(pool.begin(), pool.end(), rng);
+                pool.resize(static_cast<size_t>(std::max(0, count)));
+                return pool;
+            };
+            while (static_cast<int>(bitstrings.size()) < k_states) {
+                std::vector<uint8_t> bk(static_cast<size_t>(P_), 0);
+                bk[0] = static_cast<uint8_t>(iu);
+                bk[1] = static_cast<uint8_t>(idn);
+                for (int x : sample_bath(rem_u)) bk[static_cast<size_t>(2 * x)] = 1;
+                for (int x : sample_bath(rem_d)) bk[static_cast<size_t>(2 * x + 1)] = 1;
+                bitstrings.push_back(std::move(bk));
             }
-            bitstrings.push_back(std::move(b2));
-        }
+        } else {
+            // 1. Impurity singly occupied (up) + staggered bath spins
+            std::vector<uint8_t> b1(static_cast<size_t>(P_), 0);
+            std::vector<int> u_sites;
+            for (int x = 0; x < L && static_cast<int>(u_sites.size()) < n_up_; x += 2) u_sites.push_back(x);
+            for (int x = 0; x < L && static_cast<int>(u_sites.size()) < n_up_; ++x) {
+                if (std::find(u_sites.begin(), u_sites.end(), x) == u_sites.end()) u_sites.push_back(x);
+            }
+            std::vector<int> d_sites;
+            for (int x = 1; x < L && static_cast<int>(d_sites.size()) < n_down_; x += 2) d_sites.push_back(x);
+            for (int x = L - 1; x >= 0 && static_cast<int>(d_sites.size()) < n_down_; --x) {
+                if (std::find(d_sites.begin(), d_sites.end(), x) == d_sites.end()) d_sites.push_back(x);
+            }
+            for (int x : u_sites) b1[static_cast<size_t>(2 * x)] = 1;
+            for (int x : d_sites) b1[static_cast<size_t>(2 * x + 1)] = 1;
+            bitstrings.push_back(b1);
 
-        auto sample_k = [&](int count) {
-            std::vector<int> pool(static_cast<size_t>(L));
-            std::iota(pool.begin(), pool.end(), 0);
-            std::shuffle(pool.begin(), pool.end(), rng);
-            pool.resize(static_cast<size_t>(count));
-            return pool;
-        };
-        while (static_cast<int>(bitstrings.size()) < k_states) {
-            std::vector<uint8_t> bk(static_cast<size_t>(P_), 0);
-            for (int x : sample_k(n_up_)) bk[static_cast<size_t>(2 * x)] = 1;
-            for (int x : sample_k(n_down_)) bk[static_cast<size_t>(2 * x + 1)] = 1;
-            bitstrings.push_back(std::move(bk));
+            // 2. Opposite-spin Kondo singlet partner
+            if (n_up_ == n_down_) {
+                std::vector<uint8_t> b2(static_cast<size_t>(P_), 0);
+                for (int x = 0; x < L; ++x) {
+                    b2[static_cast<size_t>(2 * x)] = b1[static_cast<size_t>(2 * x + 1)];
+                    b2[static_cast<size_t>(2 * x + 1)] = b1[static_cast<size_t>(2 * x)];
+                }
+                bitstrings.push_back(std::move(b2));
+            }
+
+            auto sample_k = [&](int count) {
+                std::vector<int> pool(static_cast<size_t>(L));
+                std::iota(pool.begin(), pool.end(), 0);
+                std::shuffle(pool.begin(), pool.end(), rng);
+                pool.resize(static_cast<size_t>(count));
+                return pool;
+            };
+            while (static_cast<int>(bitstrings.size()) < k_states) {
+                std::vector<uint8_t> bk(static_cast<size_t>(P_), 0);
+                for (int x : sample_k(n_up_)) bk[static_cast<size_t>(2 * x)] = 1;
+                for (int x : sample_k(n_down_)) bk[static_cast<size_t>(2 * x + 1)] = 1;
+                bitstrings.push_back(std::move(bk));
+            }
         }
 
         const int k_act = static_cast<int>(bitstrings.size());
@@ -1817,7 +1868,8 @@ private:
         uint64_t seed,
         const ImpurityIncumbentState* warm_start,
         ImpurityIncumbentState* out_inc,
-        bool compute_variance
+        bool compute_variance,
+        std::pair<int, int> imp_occ = {-1, -1}
     ) const {
         using cd = std::complex<double>;
         const bool allow_clifford_moves = (mode == 1 || mode == 2);
@@ -1836,7 +1888,7 @@ private:
             }
         } else {
             std::mt19937_64 rng(seed);
-            tensors = build_parity_graded_seed_mps_(chi_max, rng);
+            tensors = build_parity_graded_seed_mps_(chi_max, rng, imp_occ);
         }
 
         // Right-canonicalize MPS

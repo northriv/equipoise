@@ -181,7 +181,7 @@ def _kitaev_vortex_free_e0_per_cell(l_torus: int, *, jz: float = 1.0) -> float:
 def _kitaev_bott_index(model: KitaevHoneycombModel, u_vec: np.ndarray) -> float:
     """
     Real-space Bott index of the occupied (negative-energy) Majorana modes of `i K(u)` on the `l1 x l2` torus
-    (Loring-Hastings): `(1/2pi) Im Tr log(V U V^dag U^dag)` with `U, V = exp(2 pi i r_{1,2} / l_{1,2})` projected on
+    (Loring-Hastings): `(1/2pi) Im Tr log(U V U^dag V^dag)` with `U, V = exp(2 pi i r_{1,2} / l_{1,2})` projected on
     the occupied modes. No Bloch transform and no Berry curvature; returned unrounded.
     """
     ev, vs = np.linalg.eigh(1j * model.majorana_matrix(u_vec))
@@ -191,7 +191,7 @@ def _kitaev_bott_index(model: KitaevHoneycombModel, u_vec: np.ndarray) -> float:
     v_diag = np.exp(2j * math.pi * (cell % model.l2) / model.l2)
     up = occ.conj().T @ (u_diag[:, None] * occ)
     vp = occ.conj().T @ (v_diag[:, None] * occ)
-    lam = np.linalg.eigvals(vp @ up @ vp.conj().T @ up.conj().T)
+    lam = np.linalg.eigvals(up @ vp @ up.conj().T @ vp.conj().T)
     return float(np.sum(np.angle(lam)) / (2.0 * math.pi))
 
 

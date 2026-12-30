@@ -1143,7 +1143,8 @@ U1SzSectorResultCpp run_u1_sz_sector_typed(
     out.sector_dimension = dim;
 
     const int n_want = std::max(1, k_lowest);
-    const bool need_state = compute_local_sz || compute_szz || compute_variance;
+    const bool need_gs_for_gap = (n_want >= 2 && dim > 128);
+    const bool need_state = compute_local_sz || compute_szz || compute_variance || need_gs_for_gap;
     std::vector<Scalar> gs_vec;
 
     if (dim == 1) {
@@ -1296,11 +1297,11 @@ U1SzSectorResultCpp run_u1_sz_sector_typed(
         out.lowest_eigenvalues = evals.head(std::min(m_k, std::max(n_want, 4)));
         out.energy = evals(0);
 
-        if (!need_state) {
-            const double b_end = parallel_norm(w.data(), dim, team);
-            const double ritz_res = b_end * std::abs(evecs(m_k - 1, 0));
-            out.energy_variance = ritz_res * ritz_res;
-        } else {
+        const double b_end = parallel_norm(w.data(), dim, team);
+        const double ritz_res = b_end * std::abs(evecs(m_k - 1, 0));
+        out.energy_variance = ritz_res * ritz_res;
+
+        if (need_state) {
             gs_vec.assign(static_cast<size_t>(dim), Scalar{});
             for (int k = 0; k < m_k; ++k) {
                 const double c_k = evecs(k, 0);
@@ -1385,11 +1386,10 @@ U1SzSectorResultCpp run_u1_sz_sector_typed(
         out.lowest_eigenvalues = filter_cullum_willoughby_evals(
             alphas, betas, evals, evecs, std::max(n_want, 4)
         );
-        if (!need_state) {
-            const double b_end = parallel_norm(w.data(), dim, team);
-            const double ritz_res = b_end * std::abs(evecs(m_k - 1, 0));
-            out.energy_variance = ritz_res * ritz_res;
-        } else {
+        const double b_end = parallel_norm(w.data(), dim, team);
+        const double ritz_res = b_end * std::abs(evecs(m_k - 1, 0));
+        out.energy_variance = ritz_res * ritz_res;
+        if (need_state) {
             // Pass 2: replay deterministic 3-term recurrence from identical seed to accumulate gs_vec
             gs_vec.assign(static_cast<size_t>(dim), Scalar{});
             std::fill(v_prev.begin(), v_prev.end(), Scalar{});
@@ -1437,6 +1437,179 @@ U1SzSectorResultCpp run_u1_sz_sector_typed(
                 parallel_axpy(make_amp<Scalar>(-e_rayleigh, 0.0), gs_vec.data(), w.data(), dim, team);
                 const double res = parallel_norm(w.data(), dim, team);
                 out.energy_variance = res * res;
+            }
+        }
+    }
+
+    // A single start vector can miss intra-sector ground-state degeneracy (or lose accuracy on the 2nd level
+    // in 3-term mode without full reorthogonalization); run a dedicated 2nd Lanczos pass orthogonal to gs_vec.
+    if (dim > 128 && n_want >= 2 && !gs_vec.empty()) {
+        const int n_steps2 = static_cast<int>(std::min<int64_t>(max_iter, dim - 1));
+        std::vector<Scalar> v_cur2;
+        fill_random_unit_vector(v_cur2, dim, seed + 7919ULL, team);
+        for (int pass = 0; pass < 2; ++pass) {
+            const Scalar ov0 = parallel_vdot(gs_vec.data(), v_cur2.data(), dim, team);
+            parallel_axpy(-ov0, gs_vec.data(), v_cur2.data(), dim, team);
+        }
+        const double vn0 = parallel_norm(v_cur2.data(), dim, team);
+        if (vn0 > 1.0e-13) {
+            parallel_scale_copy(1.0 / vn0, v_cur2.data(), v_cur2.data(), dim, team);
+            std::vector<Scalar> w2(static_cast<size_t>(dim), Scalar{});
+            std::vector<double> al2;
+            std::vector<double> be2;
+            al2.reserve(static_cast<size_t>(n_steps2));
+            be2.reserve(static_cast<size_t>(n_steps2));
+            const double res_target2 = std::max(1.0e-7, std::sqrt(std::max(1.0e-15, tol)));
+
+            if (!out.used_three_term_mode) {
+                std::vector<std::vector<Scalar>> basis2;
+                basis2.reserve(static_cast<size_t>(n_steps2));
+                basis2.push_back(std::move(v_cur2));
+
+                op.apply(basis2[0].data(), w2.data(), team);
+                const Scalar ov_w0 = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                parallel_axpy(-ov_w0, gs_vec.data(), w2.data(), dim, team);
+                const double a20 = real_val(parallel_vdot(basis2[0].data(), w2.data(), dim, team));
+                al2.push_back(a20);
+                parallel_axpy(make_amp<Scalar>(-a20, 0.0), basis2[0].data(), w2.data(), dim, team);
+
+                double prev_e1_o = std::numeric_limits<double>::quiet_NaN();
+                for (int step = 1; step < n_steps2; ++step) {
+                    if (run_h && (step % 4 == 0)) run_h->check_or_throw_stopped();
+                    const double b2v = parallel_norm(w2.data(), dim, team);
+                    if (b2v < 1.0e-14) break;
+                    std::vector<Scalar> v_nxt2(static_cast<size_t>(dim));
+                    parallel_scale_copy(1.0 / b2v, w2.data(), v_nxt2.data(), dim, team);
+
+                    const size_t m_cur2 = 1 + basis2.size();
+                    for (int pass = 0; pass < 2; ++pass) {
+                        std::vector<Scalar> ovs(m_cur2, Scalar{});
+                        if (team.num_workers() <= 1 || dim < 65536) {
+                            for (size_t j = 0; j < m_cur2; ++j) {
+                                const Scalar* bj = (j == 0) ? gs_vec.data() : basis2[j - 1].data();
+                                Scalar s{};
+                                for (int64_t i = 0; i < dim; ++i) s += conj_val(bj[i]) * v_nxt2[static_cast<size_t>(i)];
+                                ovs[j] = s;
+                            }
+                            for (size_t j = 0; j < m_cur2; ++j) {
+                                const Scalar neg_ov = -ovs[j];
+                                const Scalar* bj = (j == 0) ? gs_vec.data() : basis2[j - 1].data();
+                                for (int64_t i = 0; i < dim; ++i) v_nxt2[static_cast<size_t>(i)] += neg_ov * bj[i];
+                            }
+                        } else {
+                            constexpr int64_t kGsChunk = 65536;
+                            const size_t n_ch = static_cast<size_t>((dim + kGsChunk - 1) / kGsChunk);
+                            std::vector<Scalar> part_ov(n_ch * m_cur2, Scalar{});
+                            team.parallel_for_chunks(n_ch, [&](size_t cid, size_t /*wid*/) {
+                                const int64_t i0 = static_cast<int64_t>(cid) * kGsChunk;
+                                const int64_t i1 = std::min<int64_t>(dim, i0 + kGsChunk);
+                                for (size_t j = 0; j < m_cur2; ++j) {
+                                    const Scalar* bj = (j == 0) ? gs_vec.data() : basis2[j - 1].data();
+                                    Scalar loc{};
+                                    for (int64_t i = i0; i < i1; ++i) loc += conj_val(bj[i]) * v_nxt2[static_cast<size_t>(i)];
+                                    part_ov[cid * m_cur2 + j] = loc;
+                                }
+                            });
+                            for (size_t cid = 0; cid < n_ch; ++cid) {
+                                for (size_t j = 0; j < m_cur2; ++j) ovs[j] += part_ov[cid * m_cur2 + j];
+                            }
+                            team.parallel_for_chunks(n_ch, [&](size_t cid, size_t /*wid*/) {
+                                const int64_t i0 = static_cast<int64_t>(cid) * kGsChunk;
+                                const int64_t i1 = std::min<int64_t>(dim, i0 + kGsChunk);
+                                for (size_t j = 0; j < m_cur2; ++j) {
+                                    const Scalar neg_ov = -ovs[j];
+                                    const Scalar* bj = (j == 0) ? gs_vec.data() : basis2[j - 1].data();
+                                    for (int64_t i = i0; i < i1; ++i) v_nxt2[static_cast<size_t>(i)] += neg_ov * bj[i];
+                                }
+                            });
+                        }
+                    }
+                    const double nrm2 = parallel_norm(v_nxt2.data(), dim, team);
+                    if (nrm2 < 1.0e-13) break;
+                    parallel_scale_copy(1.0 / nrm2, v_nxt2.data(), v_nxt2.data(), dim, team);
+
+                    be2.push_back(b2v);
+                    basis2.push_back(std::move(v_nxt2));
+
+                    op.apply(basis2.back().data(), w2.data(), team);
+                    parallel_axpy(make_amp<Scalar>(-b2v, 0.0), basis2[basis2.size() - 2].data(), w2.data(), dim, team);
+                    const Scalar ov_s = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                    parallel_axpy(-ov_s, gs_vec.data(), w2.data(), dim, team);
+                    const double a2k = real_val(parallel_vdot(basis2.back().data(), w2.data(), dim, team));
+                    al2.push_back(a2k);
+                    parallel_axpy(make_amp<Scalar>(-a2k, 0.0), basis2.back().data(), w2.data(), dim, team);
+
+                    if (step >= 16 && (step % 8 == 0)) {
+                        Eigen::VectorXd ev2_chk;
+                        Eigen::MatrixXd ec2_chk;
+                        solve_tridiagonal_sym(al2, be2, ev2_chk, ec2_chk);
+                        const double cur_e1 = ev2_chk(0);
+                        const double b_n2 = parallel_norm(w2.data(), dim, team);
+                        const double rr2 = b_n2 * std::abs(ec2_chk(step, 0));
+                        if (!std::isnan(prev_e1_o) && std::abs(cur_e1 - prev_e1_o) < tol && rr2 <= res_target2) {
+                            break;
+                        }
+                        prev_e1_o = cur_e1;
+                    }
+                }
+            } else {
+                std::vector<Scalar> v_prev2(static_cast<size_t>(dim), Scalar{});
+                op.apply(v_cur2.data(), w2.data(), team);
+                const Scalar ov_w0 = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                parallel_axpy(-ov_w0, gs_vec.data(), w2.data(), dim, team);
+                const double a20 = real_val(parallel_vdot(v_cur2.data(), w2.data(), dim, team));
+                al2.push_back(a20);
+                parallel_axpy(make_amp<Scalar>(-a20, 0.0), v_cur2.data(), w2.data(), dim, team);
+                const Scalar ov_w0c = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                parallel_axpy(-ov_w0c, gs_vec.data(), w2.data(), dim, team);
+
+                double prev_e1_o = std::numeric_limits<double>::quiet_NaN();
+                for (int step = 1; step < n_steps2; ++step) {
+                    if (run_h && (step % 2 == 0)) run_h->check_or_throw_stopped();
+                    const double b2v = parallel_norm(w2.data(), dim, team);
+                    if (b2v < 1.0e-14) break;
+                    std::swap(v_prev2, v_cur2);
+                    parallel_scale_copy(1.0 / b2v, w2.data(), v_cur2.data(), dim, team);
+                    be2.push_back(b2v);
+
+                    op.apply(v_cur2.data(), w2.data(), team);
+                    parallel_axpy(make_amp<Scalar>(-b2v, 0.0), v_prev2.data(), w2.data(), dim, team);
+                    const Scalar ov_s = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                    parallel_axpy(-ov_s, gs_vec.data(), w2.data(), dim, team);
+                    const double a2k = real_val(parallel_vdot(v_cur2.data(), w2.data(), dim, team));
+                    al2.push_back(a2k);
+                    parallel_axpy(make_amp<Scalar>(-a2k, 0.0), v_cur2.data(), w2.data(), dim, team);
+                    const Scalar ov_sc = parallel_vdot(gs_vec.data(), w2.data(), dim, team);
+                    parallel_axpy(-ov_sc, gs_vec.data(), w2.data(), dim, team);
+
+                    if (step >= 20 && (step % 4 == 0)) {
+                        Eigen::VectorXd ev2_chk;
+                        Eigen::MatrixXd ec2_chk;
+                        solve_tridiagonal_sym(al2, be2, ev2_chk, ec2_chk);
+                        const double cur_e1 = ev2_chk(0);
+                        const double b_n2 = parallel_norm(w2.data(), dim, team);
+                        const double rr2 = b_n2 * std::abs(ec2_chk(step, 0));
+                        if (!std::isnan(prev_e1_o) && std::abs(cur_e1 - prev_e1_o) < tol &&
+                            (rr2 <= res_target2 || (step >= 40 && rr2 <= 1.0e-4))) {
+                            break;
+                        }
+                        prev_e1_o = cur_e1;
+                    }
+                }
+            }
+
+            Eigen::VectorXd ev2;
+            Eigen::MatrixXd ec2;
+            solve_tridiagonal_sym(al2, be2, ev2, ec2);
+            const double e1_orth = std::max(out.energy, ev2(0));
+            if (out.lowest_eigenvalues.size() < 2) {
+                Eigen::VectorXd tmp_ev(2);
+                tmp_ev(0) = out.energy;
+                tmp_ev(1) = e1_orth;
+                out.lowest_eigenvalues = tmp_ev;
+            } else {
+                out.lowest_eigenvalues(0) = out.energy;
+                out.lowest_eigenvalues(1) = e1_orth;
             }
         }
     }

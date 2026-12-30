@@ -485,6 +485,10 @@ class BoseHubbardChain:
         k_est = float(obs.get("luttinger_K_est", 1.0))
         mott_gap = obs.get("mott_charge_gap")
         onsite_var = float(obs.get("onsite_number_variance", 1.0))
+        if self.n_max == 1 and 2 * self.n_bosons == self.n_sites and self.V > 2.0 * abs(self.t) + 1.0e-9:
+            # Hard core at half filling = XXZ chain with Delta = V / (2 |t|) > 1: charge-density wave, also on an open chain
+            # whose ends let the domain wall move (small staggered density of a finite chain)
+            return "cdw_insulator"
         if self.V > 1e-12 and stag_bulk > 0.075 and (
             (self.n_max == 1 and self.V > 2.0 * abs(self.t) + 1e-9)
             or (self.n_max >= 2 and (k_est < 0.55 or (mott_gap is not None and float(mott_gap) > 0.35 * max(1e-6, abs(self.t)))))
@@ -843,7 +847,8 @@ class BoseHubbardChain:
             if psi1 is not None:
                 psi1 -= float(np.dot(psi0, psi1)) * psi0
                 n1 = float(np.linalg.norm(psi1))
-                if n1 > 1e-10:
+                # A small remainder is a ghost of the ground state (no reorthogonalisation), not an excited state
+                if n1 > 0.5:
                     psi1 /= n1
                     h_psi1 = matvec(psi1)
                     sub2 = np.array(
@@ -864,7 +869,7 @@ class BoseHubbardChain:
                     be2: List[float] = []
                     vp2 = np.zeros(tot_dim, dtype=np.float64)
                     vc2 = v1.copy()
-                    for it2 in range(min(90, tot_dim - 1)):
+                    for it2 in range(min(180, tot_dim - 1)):
                         w2 = matvec(vc2)
                         if it2 > 0:
                             w2 -= be2[-1] * vp2
@@ -1176,7 +1181,8 @@ def run_bose_hubbard_mps(
     scale_pen = max(abs(model.t), abs(model.U), abs(model.V), 1.0)
     pen_w = max(float(u1_penalty_weight), 12.0 * scale_pen)
     mpo_phys = model.build_mpo(u1_penalty_weight=0.0, include_mu=True)
-    mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, n_target=model.n_bosons, include_mu=True)
+    # -mu N is a constant in the target sector: optimising without it keeps the penalty effective for any mu
+    mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, n_target=model.n_bosons, include_mu=False)
 
     dmrg0 = run_local_dmrg_mps(
         mpo_opt0,

@@ -286,12 +286,16 @@ def _classify_candidate_verdict(
     both_near_exact = has_ed and (err_cand <= 2e-5) and (err_base <= 2e-5)
     beats_equal_chi = (err_cand < err_base - 1e-6) or (de_vs_base < -1e-6) or (both_near_exact and ent_reduced)
     if beats_equal_chi:
+        same_time = eq_time_mps is not None and float(eq_time_mps["wall_time_s"]) >= 0.9 * float(rec["wall_time_s"])
+        if err_eq is None or (not same_time and err_eq >= err_cand):
+            return (
+                "equal_chi_win",
+                f"Beats equal-chi MPS ({err_base:.2e} -> {err_cand:.2e}, S_EE^max {s_base:.4f} -> {s_cand:.4f}); an MPS "
+                "run of the same wall time was not made, so nothing is said about equal wall time.",
+            )
         if err_eq is not None and eq_time_mps is not None:
             # Did equal-wall-time MPS at larger chi meaningfully outperform this frame?
-            # Check both absolute (> 1e-5) and relative (< 0.35 * err_cand above noise floor 1e-7) superiority.
-            eq_much_better = (err_cand > 1e-7) and (
-                (err_eq < err_cand - 1e-5) or (err_eq < 0.35 * err_cand and (err_cand - err_eq) > 2e-7)
-            )
+            eq_much_better = err_eq < err_cand - 1e-9
             if eq_much_better:
                 return (
                     "equal_chi_win_time_tradeoff",
@@ -644,7 +648,7 @@ def benchmark_frames(
         rec["verdict"] = v_code
         rec["verdict_reason"] = v_reason
 
-        if v_code in ("strict_win", "equal_chi_win_time_tradeoff"):
+        if v_code in ("strict_win", "equal_chi_win", "equal_chi_win_time_tradeoff"):
             cand_metric = (
                 float(rec["ed_abs_energy_error_per_unit"])
                 if (has_ed and rec.get("ed_abs_energy_error_per_unit") is not None)
@@ -677,8 +681,8 @@ def benchmark_frames(
         "selection_policy": (
             "Selects a non-identity Frame as recommended_frame ONLY on 'strict_win' (better/equal physical "
             "energy error & variance at both equal chi and equal wall-time budget with no sector drift); "
-            "reports 'equal_chi_win_time_tradeoff' separately in recommended_equal_chi_frame; rejects "
-            "'entanglement_only_trap' and 'neutral_no_gain' in favor of 'identity_mps'."
+            "reports 'equal_chi_win' (no equal-wall-time MPS run) and 'equal_chi_win_time_tradeoff' separately "
+            "in recommended_equal_chi_frame; rejects 'entanglement_only_trap' and 'neutral_no_gain' in favor of 'identity_mps'."
         ),
     }
 
@@ -732,11 +736,11 @@ def run_representative_frame_suite(
     include_kitaev_p18_ed: bool = False,
 ) -> Dict[str, Any]:
     """
-    Executes the canonical 4-case `FrameBenchmark` diagnostic suite across all four frame verdicts:
+    Executes the canonical 4-case `FrameBenchmark` diagnostic suite across frame verdicts:
       1. Width-3 `[111]`-field AFM Kitaev cylinder (`kitaev_honeycomb`, `3x3`, `P = 18`) -> `strict_win`
-         (beats both equal-`chi` and equal-wall-time MPS in variance and ED error)
-      2. 1D Kondo-Heisenberg lattice (`kondo_lattice_1d`, `L = 6`, `P = 18`, Hybrid `(12, 4, 4)`) -> `strict_win`
-         (15x smaller exact sector-ED error at virtually identical wall-clock time)
+         when `include_equal_time_mps=True` (otherwise `equal_chi_win`)
+      2. 1D Kondo-Heisenberg lattice (`kondo_lattice_1d`, `L = 6`, `P = 18`, Hybrid `(12, 4, 4)`) -> `equal_chi_win` /
+         `equal_chi_win_time_tradeoff` (lower equal-`chi` error; C++ equal-time comparison depends on CPU/chi budget)
       3. 1D Spinless `t-V` chain (`tv_chain_1d`, `L = 10`, 4-coset `U(1)` vs 12-coset `Z_2^F`) ->
          `neutral_no_gain` (4-coset) vs `equal_chi_win_time_tradeoff` (12-coset on small 1D chain)
       4. 2D Multilayer Hubbard-Heisenberg (`multilayer_hubbard_2d`, `2x2x2` bilayer) ->

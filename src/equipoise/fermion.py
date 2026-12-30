@@ -2351,7 +2351,35 @@ class FermionicLatticeModel:
             ),
         }
 
-    def _build_sector_seed_mps_tensors(self, chi_max: int, rng: np.random.Generator) -> List[np.ndarray]:
+    def _hopping_components(self) -> List[List[int]]:
+        """Sites connected by hopping (more than one piece when a vacancy cuts a chain)."""
+        vac = set(self.vacancy_sites)
+        bonds = list(self.nn_bonds()) + (list(self.nnn_bonds()) if abs(self.t_prime) > 1e-15 else [])
+        left = [x for x in range(self.n_sites) if x not in vac]
+        comps: List[List[int]] = []
+        while left:
+            comp = {left[0]}
+            while True:
+                more = {b for a, b in [*bonds, *[(j, i) for i, j in bonds]] if a in comp and b not in vac} - comp
+                if not more:
+                    break
+                comp |= more
+            comps.append(sorted(comp))
+            left = [x for x in left if x not in comp]
+        return comps
+
+    def _particle_partitions(self, comps: List[List[int]]) -> List[Tuple[Tuple[int, ...], ...]]:
+        """All ways to share the particles (per spin species) among the pieces. Hopping cannot change them."""
+        import itertools
+
+        def split(total: int) -> List[Tuple[int, ...]]:
+            return [p for p in itertools.product(*[range(min(len(c), total) + 1) for c in comps]) if sum(p) == total]
+
+        return list(itertools.product(*[split(n) for n in ((self.n_up, self.n_down) if self.spinful else (self.n_elec,))]))
+
+    def _build_sector_seed_mps_tensors(
+        self, chi_max: int, rng: np.random.Generator, partition: Tuple[Tuple[int, ...], ...] | None = None
+    ) -> List[np.ndarray]:
         """
         Builds a diversified initial MPS directly inside the target canonical `(N_up, N_down)` or `N_elec`
         Fock sector by summing `K = min(max(3, chi_max), 8)` distinct physical Slater configurations
@@ -2564,6 +2592,17 @@ class FermionicLatticeModel:
                     bk[int(x)] = 1
                 bitstrings.append(bk)
 
+        if partition is not None:  # seeds with a fixed number of particles on every disconnected piece
+            comps = self._hopping_components()
+            bitstrings = []
+            for _ in range(k_states):
+                bk = np.zeros(P, dtype=np.uint8)
+                for sp_i, counts in enumerate(partition):
+                    for comp, cnt in zip(comps, counts):
+                        for x in rng.choice(comp, size=cnt, replace=False):
+                            bk[2 * int(x) + sp_i if self.spinful else int(x)] = 1
+                bitstrings.append(bk)
+
         # Build direct-sum rank-K MPS with random complex amplitudes
         n_states = len(bitstrings)
         amps = rng.normal(size=n_states) + 0.3j * rng.normal(size=n_states)
@@ -2691,12 +2730,28 @@ def run_fermionic_camps(
     tot_trials = max(1, int(n_trials))
     adapter.n_trials = tot_trials
 
-    for tr in range(tot_trials):
-        adapter.trial_idx = tr
+    # Pieces without hopping between them (a chain cut by a vacancy): the sweeps cannot move particles from one piece to
+    # another, so every way to share the particles is tried in a short run and the best ones are solved in full.
+    partitions: List[Any] = [None]
+    comps = model._hopping_components()
+    if len(comps) >= 2:
+        scan: List[Tuple[float, Any]] = []
+        for p_i, part in enumerate(model._particle_partitions(comps)):
+            rng = np.random.default_rng(int(seed) + 7919 * (p_i + 1))
+            chi_s = min(int(chi_max), 16)
+            slv = CliffordAugmentedMPS(
+                adapter, chi_max=chi_s, mode="mps", use_flux_init=False, seed=int(seed) + p_i,
+                init_tensors=model._build_sector_seed_mps_tensors(chi_s, rng, part), cosets=CL2_PARITY_EVEN_FERMION_COSETS,
+            )
+            scan.append((float(slv.run(n_sweeps=min(int(n_sweeps), 4), polish_sweeps=0)["energy"]), part))
+        partitions = [p for _, p in sorted(scan, key=lambda x: x[0])[:3]]
+
+    for tr in range(tot_trials * len(partitions)):
+        adapter.trial_idx = tr // len(partitions)
         tr_seed = int(seed) + 1009 * tr
         rng = np.random.default_rng(tr_seed)
         # Every trial starts in a freshly diversified Z_2^F parity-graded canonical multi-Slater seed MPS
-        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng)
+        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng, partitions[tr % len(partitions)])
         slv = CliffordAugmentedMPS(
             adapter,
             chi_max=chi_max,

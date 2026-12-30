@@ -911,6 +911,11 @@ def run_metts_thermodynamics(
                     (prev_b_idx[s_i] + 1 + int(rng.integers(0, max(1, n_bases - 1)))) % n_bases
                     for s_i in range(n_sites)
                 ]
+                if step % 4 == 0:
+                    # One common basis for all sites: with independent choices some sites are always measured along the
+                    # easy axis and keep the sign of the magnetisation (no ergodicity for easy-axis ferromagnets). Not at
+                    # every step, because it doubles the scatter for isotropic antiferromagnets
+                    next_b_idx = [next_b_idx[0]] * n_sites
                 site_b = [bases[b_i] for b_i in next_b_idx]
                 prev_b_idx = next_b_idx
                 do_meas = step >= n_warm

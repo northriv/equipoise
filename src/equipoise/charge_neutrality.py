@@ -171,6 +171,36 @@ def _total_charge_cm3(
     return rho, n, p
 
 
+def _net_charge(
+    ef: float,
+    defects: Sequence[ChargeStateDefect],
+    band_gap_eV: float,
+    temperature_K: float,
+    nc_nv: Tuple[float, float] | None,
+    fixed_charge_cm3: float,
+) -> float:
+    """
+    Net charge as (dominant charge states) + (small deviations from them), added without rounding error. Near compensation
+    the plain sum loses the deviations, which fix the Fermi level, as soon as they are below 1e-16 of the concentration.
+    """
+    kt = _KB_EV_PER_K * float(temperature_K)
+    terms: List[float] = [float(fixed_charge_cm3)]
+    for d in defects:
+        qs = d.charge_states
+        g = np.array([float(dict(d.degeneracy).get(q, 1.0)) for q in qs])
+        x = np.log(g) - np.array([float(d.formation_energy_at_vbm_eV[q]) + q * ef for q in qs]) / kt
+        w = np.exp(x - np.max(x))
+        w = w / np.sum(w)
+        q0, c = qs[int(np.argmax(w))], float(d.concentration_cm3)
+        terms.append(c * q0)
+        terms += [c * (q - q0) * float(f) for q, f in zip(qs, w) if q != q0]
+    if nc_nv is not None:
+        scale = (float(temperature_K) / 300.0) ** 1.5
+        terms.append(-float(nc_nv[0]) * scale * math.exp(min(700.0, -(float(band_gap_eV) - ef) / kt)))
+        terms.append(float(nc_nv[1]) * scale * math.exp(min(700.0, -ef / kt)))
+    return math.fsum(terms)
+
+
 def solve_charge_neutrality(
     defects: Sequence[ChargeStateDefect],
     *,
@@ -203,24 +233,21 @@ def solve_charge_neutrality(
     args = (list(defects), float(band_gap_eV), float(temperature_K), effective_dos_cm3, float(fixed_charge_cm3))
 
     lo, hi = -1.0, float(band_gap_eV) + 1.0
-    q_lo = _total_charge_cm3(lo, *args)[0]
-    q_hi = _total_charge_cm3(hi, *args)[0]
+    q_lo, q_hi = _net_charge(lo, *args), _net_charge(hi, *args)
     expand = 0
     while (q_lo < 0.0 or q_hi > 0.0) and effective_dos_cm3 is not None and expand < 40:
         lo -= 1.0
         hi += 1.0
-        q_lo = _total_charge_cm3(lo, *args)[0]
-        q_hi = _total_charge_cm3(hi, *args)[0]
+        q_lo, q_hi = _net_charge(lo, *args), _net_charge(hi, *args)
         expand += 1
-    scale = max(1.0, sum(abs(float(d.concentration_cm3)) * max(abs(q) for q in d.charge_states) for d in defects))
-    if q_lo < -1.0e-12 * scale or q_hi > 1.0e-12 * scale:
+    if q_lo < 0.0 or q_hi > 0.0:
         raise ValueError(
             "No Fermi level makes the system neutral: total charge stays "
             f"{'negative' if q_lo < 0 else 'positive'} (add the compensating species or free carriers)."
         )
     for _ in range(200):
         mid = 0.5 * (lo + hi)
-        if _total_charge_cm3(mid, *args)[0] > 0.0:
+        if _net_charge(mid, *args) > 0.0:
             lo = mid
         else:
             hi = mid

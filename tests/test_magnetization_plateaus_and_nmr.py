@@ -152,9 +152,9 @@ class TestMagnetizationPlateausAndNMR(unittest.TestCase):
         )
         self.assertEqual(nmr_uud["num_distinct_nmr_sites"], 2)
         lines = nmr_uud["sublattice_internal_fields"]
-        self.assertEqual([ln["multiplicity"] for ln in lines], [4, 8])
-        self.assertAlmostEqual(lines[0]["weight"], 1.0 / 3.0, places=12)
-        self.assertAlmostEqual(lines[1]["weight"], 2.0 / 3.0, places=12)
+        self.assertEqual([ln["multiplicity"] for ln in lines], [8, 4])
+        self.assertAlmostEqual(lines[0]["weight"], 2.0 / 3.0, places=12)
+        self.assertAlmostEqual(lines[1]["weight"], 1.0 / 3.0, places=12)
 
     def test_kagome_27_localized_magnon_crystal_and_two_ninths_saturation_jump(self) -> None:
         sp_kag27 = eq.SpinModelSpec(family="kagome_2d", l1=3, l2=3, boundary="torus", J=1.0)

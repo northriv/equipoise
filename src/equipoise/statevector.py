@@ -227,11 +227,14 @@ def kramers_doublet_splittings(levels: np.ndarray, *, periodic_2pi: bool = True)
 def adjacent_gap_ratio(
     levels: np.ndarray,
     *,
-    periodic_2pi: bool = True,
+    periodic_2pi: bool | None = None,
     kramers_doublets: bool = False,
     kramers_tol: float = 1e-8,
 ) -> float:
     """
+    `levels` are eigenphases on the circle (`periodic_2pi=True`) or energies on the line (`False`); by default, complex
+    eigenvalues and real levels that fit in one turn are taken as phases, and a wider real spectrum as energies.
+
     Computes the Oganesyan-Huse / Atas et al. mean adjacent level-spacing ratio `<r>`:
       - Integrable (Poisson)                  : <r> ~= 0.3863
       - Chaotic circular orthogonal (COE)     : <r> ~= 0.5295
@@ -243,6 +246,9 @@ def adjacent_gap_ratio(
     are verified to form Kramers pairs within `kramers_tol` (branch-cut-safe on `S^1`) and collapsed
     to doublet centers before computing consecutive gap ratios.
     """
+    if periodic_2pi is None:
+        lv = np.asarray(levels)
+        periodic_2pi = bool(np.iscomplexobj(lv) or lv.size == 0 or float(np.ptp(lv)) <= 2.0 * math.pi)
     if kramers_doublets:
         vals, splits = kramers_doublet_splittings(levels, periodic_2pi=periodic_2pi)
         max_split = float(np.max(splits))

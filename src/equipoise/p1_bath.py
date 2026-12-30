@@ -705,7 +705,9 @@ def _simulate_monte_carlo(
         if env is not None:
             e_perp = np.linalg.norm(e_fields[:, :2], axis=1)
             pad += 2.0 * float(np.percentile(e_perp, 95.0)) * env.d_perp_Hz_cm_per_V * 1.0e-6
-        freqs = np.linspace(lo - pad, hi + pad, 4001)
+        w_l = float(intrinsic_fwhm_MHz)
+        near = np.unique(np.round(np.asarray(nv_lines, dtype=np.float64).reshape(-1), 6))[:, None] + np.linspace(-12.0, 12.0, 241) * w_l
+        freqs = np.unique(np.concatenate([np.linspace(lo - pad, hi + pad, 4001), near.reshape(-1)]))
     else:
         freqs = np.asarray(freqs_MHz, dtype=np.float64)
     spectrum = _lorentzian_sum(freqs, all_c, all_w, float(intrinsic_fwhm_MHz))
@@ -1130,7 +1132,11 @@ def _simulate_enumerate(
     if freqs_MHz is None:
         lo = min(g[0][0] for g in class_grids)
         hi = max(g[0][-1] for g in class_grids)
-        freqs = np.linspace(lo, hi, 8001)
+        # Uniform grid plus points that resolve every line (its own fine grid within 12 widths of the unshifted line)
+        w_l = float(intrinsic_fwhm_MHz) + 2.0 * float(ka)
+        near = [gx[np.abs(gx - f0) < 12.0 * w_l] for (gx, _), f0 in zip(class_grids, nu_b)]
+        near = [g[:: max(1, int(0.05 * w_l / (g[1] - g[0])))] if g.size > 1 else g for g in near]
+        freqs = np.unique(np.concatenate([np.linspace(lo, hi, 8001), *near]))
     else:
         freqs = np.asarray(freqs_MHz, dtype=np.float64)
     spectrum = np.zeros_like(freqs)

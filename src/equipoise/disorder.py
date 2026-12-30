@@ -691,6 +691,16 @@ def _get_u1_sector_tables(n_active: int) -> _U1SectorTables:
 
 
 def _build_disorder_reference_lattice(
+    lattice: str, *, n_sites: int | None = None, **kwargs: Any
+) -> Tuple[int, List[Tuple[int, int]], str]:
+    """Reference lattice; refuses an `n_sites` that the 2D cluster (`l1`, `l2`, `cluster_preset`) does not have."""
+    p_tot, edges, label = _build_disorder_reference_cluster(lattice, n_sites=n_sites, **kwargs)
+    if n_sites is not None and int(n_sites) != p_tot:
+        raise ValueError(f"n_sites = {n_sites} does not match the {label} cluster of {p_tot} sites; set l1, l2 instead.")
+    return p_tot, edges, label
+
+
+def _build_disorder_reference_cluster(
     lattice: str,
     *,
     n_sites: int | None = None,
@@ -1057,9 +1067,10 @@ def run_disordered_spin_ensemble(
         # Lowest magnetic excitation gap between ground sector and Delta |Sz| = 1 neighbor sector
         q_mid = p_act // 2
         e_mid = float(evals_q[q_mid][0])
+        # Odd number of spins: q_mid is Sz = -1/2 and q_mid + 1 its Kramers partner Sz = +1/2; the next multiplet has |Sz| = 3/2
         e_adj = min(
-            float(evals_q[max(0, q_mid - 1)][0]) if q_mid - 1 >= 0 else math.inf,
-            float(evals_q[min(p_act, q_mid + 1)][0]) if q_mid + 1 <= p_act else math.inf,
+            float(evals_q[q_mid - 1][0]) if q_mid - 1 >= 0 else math.inf,
+            float(evals_q[q_mid + 1][0]) if p_act % 2 == 0 and q_mid + 1 <= p_act else math.inf,
         )
         st_gaps_s[s_idx] = abs(e_adj - e_mid)
 
@@ -1674,10 +1685,9 @@ def simulate_disordered_nmr_and_stretched_t1(
 
     if geom == "onsite" and probe_couplings is None:
         m1_vs_bulk_res = float(np.max(np.abs(exact_m1_k - bulk_pred_k)))
-    elif geom == "bond_midpoint" and probe_couplings is None and ensemble.vacancy_count == 0:
-        # On any regular-coordination undiluted lattice (1D ring, Kagome, Triangular, Honeycomb), bond-midpoint
-        # average ALSO equals bulk_pred_k to machine precision; check grid quadrature residual too!
-        m1_vs_bulk_res = float(np.max(np.abs(grid_m1_k - exact_m1_k)))
+    elif geom == "bond_midpoint" and probe_couplings is None:
+        # Equal to the bulk only where every site has the same number of bonds (not on open or diluted clusters)
+        m1_vs_bulk_res = float(np.max(np.abs(exact_m1_k - bulk_pred_k)))
     else:
         m1_vs_bulk_res = float(np.max(np.abs(grid_m1_k - exact_m1_k)))
 

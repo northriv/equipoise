@@ -268,6 +268,12 @@ class SectorDecomposition:
             raise ValueError(
                 f"Full U(1)_Sz enumeration across all magnetization sectors requires P <= 20 (got P = {n_sites})."
             )
+        n_vac = len(set(sp.vacancy_sites or ()))
+        if n_vac and n_sites > int(sp.resolved_n_sites()) - n_vac and not sp.is_custom_spin_lattice:
+            raise ValueError(
+                f"The sector decomposition of {sp.family!r} keeps a removed site as a free spin (R ln 2 of entropy per vacancy); "
+                "use run_ftlm_thermodynamics, or a custom_spin_lattice without the site."
+            )
 
         # Condition A: Exact polynomial-time algebraic verification of ||[H, S_tot^z]||_HS == 0!
         # In the Pauli representation, [P_m, sum_j Z_j] == 0 for every independent Pauli string iff wait:
@@ -452,7 +458,7 @@ class SectorDecomposition:
             hc = KitaevHoneycombModel(sp.l1, sp.l2)
             a1 = np.array([1.0, 0.0], dtype=np.float64)
             a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-            tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
+            tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
             pos = np.zeros((n_sites, 2), dtype=np.float64)
             for r1 in range(sp.l1):
                 for r2 in range(sp.l2):
@@ -493,11 +499,11 @@ class SectorDecomposition:
     ) -> "SectorDecomposition":
         s1_mod = sp.to_spin1_model()
         # Condition A: Verify exact U(1)_Sz conservation on Spin-1 chain
-        hx_mev = e_scale * float(s1_mod.hx)
+        hx_mev = e_scale * math.hypot(float(s1_mod.hx), float(s1_mod.hy))
         if abs(hx_mev) > float(tol):
             raise SectorConservationError(
                 f"Refusing U(1)_Sz sector decomposition for spin1_haldane_chain: transverse field "
-                f"hx = {hx_mev:.4e} meV breaks [H, S_tot^z] = 0."
+                f"|(hx, hy)| = {hx_mev:.4e} meV breaks [H, S_tot^z] = 0."
             )
 
         n_full = int(s1_mod.n_sites)
@@ -873,7 +879,7 @@ class SectorDecomposition:
         hc = KitaevHoneycombModel(sp.l1, sp.l2)
         a1 = np.array([1.0, 0.0], dtype=np.float64)
         a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-        tau = np.array([0.0, 1.0 / math.sqrt(3.0)], dtype=np.float64)
+        tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
         pos = np.zeros((p_qubits, 2), dtype=np.float64)
         for r1 in range(sp.l1):
             for r2 in range(sp.l2):
@@ -1279,6 +1285,8 @@ class SectorDecomposition:
         )
 
         fam = sp.family
+        if sp.vacancy_sites:
+            raise ValueError(f"The fermion sector decomposition of {fam!r} keeps a removed site as a free atom; vacancy_sites is not supported.")
         up_q: List[int] = []
         dn_q: List[int] = []
         sp_q: List[int] = []
@@ -4140,7 +4148,7 @@ class SectorResolvedThermalSolver:
                             poles_s = ew2_s - e_init
                             for ti in range(n_t):
                                 giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
-                                    bw_factors[ti] * mel_s / float(len(rep_indices))
+                                    bw_factors[ti] * mel_s * float(len(rep_indices)) / float(r_samp)
                                 )
 
             # 2) Hole removal from sector q_idx (here q_idx plays the role of q', and c_a maps q_idx -> q_minus!)
@@ -4185,7 +4193,7 @@ class SectorResolvedThermalSolver:
                             poles_s = e_init - ew2_s
                             for ti in range(n_t):
                                 giw_sub_acc[ti, :, 0, 0] += (1.0 / (1j * matsubara_w[ti][:, None] - poles_s[None, :])) @ (
-                                    bw_factors[ti] * mel_s / float(len(rep_indices))
+                                    bw_factors[ti] * mel_s * float(len(rep_indices)) / float(r_samp)
                                 )
 
         all_reps = tuple(range(r_samp))

@@ -14,6 +14,8 @@ from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 
+from .kitaev import KitaevHoneycombModel
+
 from .clifford import (
     SymplecticCliffordSimulator,
     _pauli_g_phase_rows,
@@ -242,11 +244,11 @@ class KitaevHyperhoneycomb3D:
     (`4` sites per unit cell, `P = 4 * L1 * L2 * L3` spins):
       - Elementary conserved `Z_2` flux loops of length `10` (`shortest_loop_girth() == 10`)
       - Time-reversal symmetric `kappa = 0`: gapless **1D Majorana nodal ring** in 3D k-space
-        (for `|J_z| < J_x + J_y`) vs gapped 3D `Z_2` loop-gas phase (`|J_z| > J_x + J_y`)
+        (when each of `|J_x|, |J_y|, |J_z|` is below the sum of the other two) vs gapped 3D `Z_2` loop-gas phase
       - Time-reversal broken (`kappa != 0` or zero-field chiral 3-step 2-spin Floquet `U_z U_y U_x`):
         **3D Majorana Weyl spin liquid** with quantized 2D slice Chern jumps `C(k_1) : 0 <-> +-1`
       - Exact real-time dynamical spin correlations `<sigma_a^alpha(t) sigma_b^alpha(0)>` via
-        3D 4-plaquette vison-loop quench Bogoliubov determinants
+        3D vison-loop quench (a flipped `x` or `y` bond changes 6 decagons, a `z` bond 8) Bogoliubov determinants
     """
 
     # Canonical unit-cell displacements (sub_a in {0, 2} -> sub_b in {1, 3}, (dn1, dn2, dn3), bond_type)
@@ -423,7 +425,7 @@ class KitaevHyperhoneycomb3D:
                     step[sa, sb_sub] = -s * ph
                     step[sb_sub, sa] = s * np.conj(ph)
                 u_tot = step @ u_tot
-            return 0.5j * (u_tot.conj().T - u_tot)
+            return 0.5j * (u_tot - u_tot.conj().T)  # i log(U): the sign for which kappa_eff > 0 acts as kappa > 0
 
         h = np.zeros((4, 4), dtype=np.complex128)
         for sa, sb_sub, (d1, d2, d3), ch in self._UNIT_BONDS:
@@ -456,6 +458,8 @@ class KitaevHyperhoneycomb3D:
             raise ValueError("axis must be 0, 1, or 2")
         if k_slices is None:
             k_slices = np.linspace(0.15, 2.0 * math.pi - 0.15, 12)
+        if floquet_tau is None and self.kappa == 0.0:
+            return [0] * len(k_slices)  # time-reversal symmetric; the flux of a nodal ring is rounding noise
         ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
         out: List[int] = []
         for kv in k_slices:
@@ -511,8 +515,61 @@ class KitaevHyperhoneycomb3D:
                         out[n1, n2, n3, t_idx] = prod_val
         return out
 
+    def uniform_flux_bonds(self, twist: Tuple[int, int, int] = (1, 1, 1)) -> np.ndarray:
+        """Flux-free gauge with boundary signs `twist` on the bonds that wrap around the three torus directions."""
+        u = np.ones(len(self.bonds), dtype=np.float64)
+        dims = (self.l1, self.l2, self.l3)
+        b_idx = 0
+        for n in np.ndindex(*dims):
+            for _, _, d, _ in self._UNIT_BONDS:
+                for ax in range(3):
+                    if n[ax] + d[ax] >= dims[ax]:
+                        u[b_idx] *= float(twist[ax])
+                b_idx += 1
+        return u
+
+    def _parity_base_sign(self) -> float:
+        """Sign `s_0` of the projector `prod_j b^x_j b^y_j b^z_j c_j = +1` in `(-1)^F = s_0 prod(u) sgn det M(u)`."""
+        order: List[int] = []
+        slot = {"x": 0, "y": 1, "z": 2}
+        for a, b, ch, _ in self.bonds:
+            order += [4 * a + slot[ch], 4 * b + slot[ch]]
+        order += [4 * j + 3 for j in range(0, self.P, 2)] + [4 * j + 3 for j in range(1, self.P, 2)]
+        sign, seen = 1, [False] * len(order)
+        for i in range(len(order)):
+            length, q = 0, i
+            while not seen[q]:
+                seen[q], q, length = True, order[q], length + 1
+            if length and length % 2 == 0:
+                sign = -sign
+        n = self.P // 2
+        phase = (-1j) ** ((4 * n) % 4) * (-1) ** ((n * (n - 1) // 2 + n) % 2)
+        return float(sign) * float(np.real(phase))
+
+    def lowest_physical_twist(self) -> Tuple[int, int, int]:
+        """Twist of the lowest flux-free Majorana vacuum without zero modes whose fermion parity the projector allows."""
+        best: Tuple[float, Tuple[int, int, int]] | None = None
+        base = self._parity_base_sign()
+        for tw in [(a, b, c) for a in (1, -1) for b in (1, -1) for c in (1, -1)]:
+            u = self.uniform_flux_bonds(tw)
+            k_mat = self.majorana_matrix(u)
+            eps = np.linalg.eigvalsh(1j * k_mat)[self.P // 2 :]
+            if float(np.min(eps)) <= 1.0e-9 * float(np.max(eps)):
+                continue
+            # With the sites interleaved A, B, A, B, ... Pf K = det M at kappa = 0
+            pf = KitaevHoneycombModel._pfaffian_sign(k_mat) if self.kappa != 0.0 else float(np.linalg.slogdet(k_mat[0::2, 1::2])[0])
+            if base * float(np.prod(u)) * pf > 0.0 and (best is None or -float(np.sum(eps)) < best[0] - 1.0e-12):
+                best = (-float(np.sum(eps)), tw)
+        if best is None:
+            raise ValueError("No flux-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
+        return best[1]
+
     def dynamical_spin_correlations(
-        self, times: Sequence[float] | np.ndarray, *, bond_type: str = "z"
+        self,
+        times: Sequence[float] | np.ndarray,
+        *,
+        bond_type: str = "z",
+        twist: Tuple[int, int, int] | None = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Computes exact real-time 3D dynamical spin correlations `<sigma_a^alpha(t) sigma_b^alpha(0)>`
@@ -524,7 +581,7 @@ class KitaevHyperhoneycomb3D:
         if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
             raise ValueError("times must be a non-empty 1D array of finite non-negative times")
         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
-        u0 = np.ones(len(self.bonds), dtype=np.float64)
+        u0 = self.uniform_flux_bonds(self.lowest_physical_twist() if twist is None else twist)
         u1 = u0.copy()
         u1[b_idx0] *= -1.0
 

@@ -1072,14 +1072,17 @@ def run_spinful_nambu_bdg(
         u_a = _finite(pairing_u_attr_meV, "pairing_u_attr_meV")
         if u_a <= 0.0:
             raise ValueError("pairing_u_attr_meV must be > 0.")
-        starts = [np.full(m, 0.1 * u_a, dtype=np.complex128)]
+        # |<c_up c_dn>| <= 1/2 bounds every gap by U / 2. Starting there finds the large-gap state, which a small start
+        # misses wherever the normal state is a local minimum as well (first-order transition in a field)
+        amp = 0.5 * u_a
+        starts = [np.full(m, amp, dtype=np.complex128), np.full(m, 0.2 * amp, dtype=np.complex128)]
         chi_mat: np.ndarray | None = None
         if m > 1:
             chi_mat = _local_singlet_cooper_matrix(stb, (n1, n2), kt, mu)
             lam, vec = np.linalg.eigh(chi_mat)
             for lam_i, v_i in zip(lam[::-1], vec.T[::-1]):
                 if u_a * lam_i > 0.5 and abs(np.sum(v_i)) < (1.0 - 1.0e-4) * math.sqrt(float(m)):
-                    starts.append(0.1 * u_a * v_i / v_i[int(np.argmax(np.abs(v_i)))])
+                    starts.append(amp * v_i / v_i[int(np.argmax(np.abs(v_i)))])
         del_k = np.zeros((n1, n2, ns, ns), dtype=np.complex128)
         self_consistent = True
     else:
@@ -1102,7 +1105,7 @@ def run_spinful_nambu_bdg(
         assert pairing_u_attr_meV is not None
         u_a = float(pairing_u_attr_meV)
 
-        def _iterate(gap: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+        def _iterate(gap: np.ndarray, tol_it: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
             """Damped fixed-point iteration from the orbital gaps `gap`: `(gaps, evals, evecs, converged)`."""
             e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
             for _ in range(int(max_iter)):
@@ -1118,7 +1121,7 @@ def run_spinful_nambu_bdg(
                 diff = float(np.max(np.abs(new - gap)))
                 gap = 0.5 * gap + 0.5 * new
                 e_i, v_i = _diag(np.kron(np.diag(gap), _I_SIGMA_Y)[None, None])
-                if diff <= float(tol) * max(1.0, float(np.max(np.abs(gap)))):
+                if diff <= tol_it * max(1.0, float(np.max(np.abs(gap)))):
                     return gap, e_i, v_i, True
             return gap, e_i, v_i, False
 
@@ -1130,12 +1133,32 @@ def run_spinful_nambu_bdg(
         e_normal = _omega(evals, np.zeros(m))
         e_tol = 1.0e-10 * max(1.0, kt)
         best: Tuple[np.ndarray, np.ndarray, np.ndarray, bool] | None = None
+        # The free energy is stationary at a solution: a loose convergence is enough to rank them
+        tol_rank = max(float(tol), 1.0e-4)
         for start in starts:
-            sol = _iterate(start)
+            sol = _iterate(start, tol_rank)
             e_sol = _omega(sol[1], sol[0]) - e_normal
             if best is None or e_sol < e_cond - e_tol:
                 best, e_cond = sol, e_sol
         assert best is not None
+        # Several orbitals: also try to flip the sign of one gap, to remove it, or to open it, until nothing is gained
+        improved = m > 1
+        while improved:
+            improved = False
+            for a in range(m):
+                gap_b = best[0]
+                ref = gap_b[int(np.argmax(np.abs(gap_b)))]
+                phase = ref / abs(ref) if abs(ref) > 0.0 else 1.0
+                small = abs(gap_b[a]) <= 0.05 * abs(ref)
+                for new_a in (amp * phase, -amp * phase) if small else (-gap_b[a], 0.0):
+                    trial = gap_b.copy()
+                    trial[a] = new_a
+                    sol = _iterate(trial, tol_rank)
+                    e_sol = _omega(sol[1], sol[0]) - e_normal
+                    if e_sol < e_cond - max(e_tol, 1.0e-9 * abs(e_cond)):
+                        best, e_cond, improved = sol, e_sol, True
+        best = _iterate(best[0], float(tol))
+        e_cond = _omega(best[1], best[0]) - e_normal
         if e_cond > e_tol:
             lam_max = (
                 float(np.linalg.eigvalsh(chi_mat)[-1])

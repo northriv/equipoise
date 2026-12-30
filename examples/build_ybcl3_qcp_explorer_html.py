@@ -484,6 +484,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       let started = false;
       for (let i = 0; i < xs.length; i++) {
         if (xs[i] < xmin - 1e-9 || xs[i] > xmax + 1e-9) continue;
+        if (ys[i] == null || !Number.isFinite(ys[i])) { started = false; continue; }
         const px = xToPx(xs[i], pad, w, xmin, xmax);
         const py = yToPx(ys[i], pad, h, ymin, ymax);
         if (!started) { ctx.moveTo(px, py); started = true; } else ctx.lineTo(px, py);
@@ -759,12 +760,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       let vmin = Infinity, vmax = -Infinity;
       for (let it = 0; it < nt; it++) for (let ih = 0; ih < nh; ih++) {
         const v = mat[it][ih];
+        if (v == null || !Number.isFinite(v)) continue;
         vmin = Math.min(vmin, v); vmax = Math.max(vmax, v);
       }
       const cw = (c1.w - padMap.l - padMap.r) / nh, ch = (c1.h - padMap.t - padMap.b) / nt;
       for (let it = 0; it < nt; it++) {
         for (let ih = 0; ih < nh; ih++) {
           const v = mat[it][ih];
+          if (v == null || !Number.isFinite(v)) continue;
           c1.ctx.fillStyle = heatmapColor(v, vmin, vmax, isDiv);
           c1.ctx.fillRect(padMap.l + ih * cw, padMap.t + (nt - 1 - it) * ch, Math.ceil(cw), Math.ceil(ch));
         }
@@ -970,7 +973,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         drawAxes(c2.ctx, c2.w, c2.h, pad, hmin, 7.6, -3.5, 3.5, "Magnetic Field H ∥ a (T)", "log₁₀(1 / T₁ [s⁻¹])");
         if (isFull) drawVerticalGuide(c2.ctx, B.dilute_min_H_T, pad, c2.w, c2.h, hmin, 7.6, "#94a3b8", "0.65 H_s");
         drawVerticalGuide(c2.ctx, B.H_s_T, pad, c2.w, c2.h, hmin, 7.6, "#2dd4bf", "H_s");
-        const clampLog = (arr) => arr.map(v => Math.max(-3.5, Math.min(3.5, Math.log10(Math.max(1e-4, v)))));
+        const clampLog = (arr) => arr.map(v => (v == null || !Number.isFinite(v)) ? null : Math.max(-3.5, Math.min(3.5, Math.log10(Math.max(1e-4, v)))));
         // Reference Bose curves from 2D map (~0.16 K, ~0.50 K, ~0.65 K, 1.10 K)
         const i016 = nearestIdx(Mnmr.temperatures_K, 0.16);
         const i050 = nearestIdx(Mnmr.temperatures_K, 0.50);

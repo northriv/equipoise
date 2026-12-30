@@ -77,7 +77,9 @@ def spinor_fock_lift_so4(o_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.
     for idx in range(4):
         if used[idx]:
             continue
-        grp = np.flatnonzero((~used) & (np.abs(c_vals - c_vals[idx]) < 1e-6))
+        # Compare angles, not cosines: near pi the cosines of clearly different angles agree to 1e-6
+        ang = np.arccos(np.clip(c_vals, -1.0, 1.0))
+        grp = np.flatnonzero((~used) & (np.abs(ang - ang[idx]) < 1e-6))
         used[grp] = True
         q_g = q_vecs[:, grp]
         c_mean = float(np.clip(np.mean(c_vals[grp]), -1.0, 1.0))
@@ -652,40 +654,59 @@ class KitaevHoneycombModel:
         """
         if nk < 7:
             raise ValueError("nk must be >= 7")
-        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
-        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
-        j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
+        if floquet_tau is None and self.kappa == 0.0:
+            return 0  # time-reversal symmetric (gapless or toric-code phase); the flux of a Dirac point is rounding noise
+        n_k = int(nk)
+        nu_prev: int | None = None
+        while True:
+            flux, _ = self._bloch_berry_flux(n_k, floquet_tau=floquet_tau, floquet_order=floquet_order)
+            nu = int(np.rint(float(np.sum(flux))))
+            if nu_prev == nu and float(np.max(np.abs(flux))) < 0.25:
+                return nu
+            if n_k > 1000:
+                warnings.warn("Chern number not converged on the finest mesh: the Majorana gap is too small.", stacklevel=2)
+                return nu
+            nu_prev, n_k = nu, 2 * n_k
 
-        for i, k1 in enumerate(ks):
-            e1 = np.exp(1j * k1)
-            for j, k2 in enumerate(ks):
-                e2 = np.exp(1j * k2)
-                if floquet_tau is None:
-                    f = self.jz + self.jx * e1 + self.jy * e2
-                    d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
-                    h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
-                else:
-                    u_k = np.eye(2, dtype=np.complex128)
-                    for ch in floquet_order:
-                        ph = 1.0 if ch == "z" else (e1 if ch == "x" else e2)
-                        c, s = math.cos(2.0 * floquet_tau * j_lookup[ch]), math.sin(2.0 * floquet_tau * j_lookup[ch])
-                        step = np.array([[c, -s * ph], [s * np.conj(ph), c]], dtype=np.complex128)
-                        u_k = step @ u_k
-                    h = 0.5j * (u_k.conj().T - u_k)
-                _, vs = np.linalg.eigh(h)
-                vecs[i, j] = vs[:, 0]
-
-        flux = 0.0
-        for i in range(nk):
-            ip = (i + 1) % nk
-            for j in range(nk):
-                jp = (j + 1) % nk
-                u1 = np.vdot(vecs[i, j], vecs[ip, j])
-                u2 = np.vdot(vecs[ip, j], vecs[ip, jp])
-                u3 = np.vdot(vecs[ip, jp], vecs[i, jp])
-                u4 = np.vdot(vecs[i, jp], vecs[i, j])
-                flux += float(np.angle(u1 * u2 * u3 * u4))
-        return int(np.rint(flux / (2.0 * math.pi)))
+    def _bloch_berry_flux(
+        self, nk: int, *, floquet_tau: float | None = None, floquet_order: str = "xyz"
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Berry flux / 2 pi of the lower band through every plaquette of an `nk x nk` mesh and its mean band energy. The Bloch
+        matrix is the lattice transform of `i K(u)` (`majorana_matrix`), so `nu` has the sign of `kappa` (Kitaev 2006), and
+        for a drive the one of the effective Hamiltonian `i log(U) / (2 tau)`.
+        """
+        k = 2.0 * math.pi * np.arange(nk) / nk
+        k1, k2 = np.meshgrid(k, k, indexing="ij")
+        e1, e2 = np.exp(1j * k1), np.exp(1j * k2)
+        h = np.zeros((nk, nk, 2, 2), dtype=np.complex128)
+        if floquet_tau is None:
+            f = self.jz + self.jx * e1 + self.jy * e2
+            d = -2.0 * self.kappa * (np.sin(k1 - k2) + np.sin(k2) - np.sin(k1))
+            h[..., 0, 0], h[..., 0, 1], h[..., 1, 0], h[..., 1, 1] = d, 1j * f, -1j * np.conj(f), -d
+        else:
+            j_lookup = {"x": self.jx, "y": self.jy, "z": self.jz}
+            u_k = np.broadcast_to(np.eye(2, dtype=np.complex128), h.shape)
+            for ch in floquet_order:
+                ph = {"z": np.ones_like(e1), "x": e1, "y": e2}[ch]
+                c, s = math.cos(2.0 * floquet_tau * j_lookup[ch]), math.sin(2.0 * floquet_tau * j_lookup[ch])
+                step = np.zeros_like(h)
+                step[..., 0, 0], step[..., 0, 1], step[..., 1, 0], step[..., 1, 1] = c, -s * ph, s * np.conj(ph), c
+                u_k = step @ u_k
+            h = 0.5j * (u_k - np.conj(np.swapaxes(u_k, -1, -2)))
+        ev, vs = np.linalg.eigh(h)
+        v = vs[..., 0]
+        v_i, v_j = np.roll(v, -1, axis=0), np.roll(v, -1, axis=1)
+        v_ij = np.roll(v_i, -1, axis=1)
+        # Curvature for the true atom positions: B sits at -(a1 + a2) / 3 from the A site of its cell. Without this phase the
+        # thermal average depends on the choice of the cell (kappa_xy would change when the crystal is rotated by 120 degrees).
+        step = np.array([1.0, np.exp(2j * math.pi / (3.0 * nk))])
+        v_i, v_j, v_ij = v_i * step, v_j * step, v_ij * step * step
+        dot = lambda a, b: np.sum(np.conj(a) * b, axis=-1)
+        flux = np.angle(dot(v, v_i) * dot(v_i, v_ij) * dot(v_ij, v_j) * dot(v_j, v)) / (2.0 * math.pi)
+        e = ev[..., 1]
+        e_i = np.roll(e, -1, axis=0)
+        return flux, 0.25 * (e + e_i + np.roll(e, -1, axis=1) + np.roll(e_i, -1, axis=1))
 
     def floquet_majorana_propagator(
         self,
@@ -961,12 +982,28 @@ class KitaevHoneycombModel:
                 e_maj = min(e_maj, -float(np.sum(eps[self.P // 2 :])))
         return e_spin, e_maj, max_comm
 
+    def lowest_physical_twist(self) -> Tuple[int, int]:
+        """
+        Boundary twist of the vortex-free state that `|Psi_0>` stands for: the lowest Majorana vacuum whose fermion parity
+        the gauge projection allows. A vacuum of the wrong parity, or with zero modes, is not a state of the spins.
+        """
+        best: Tuple[float, Tuple[int, int]] | None = None
+        for tw in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+            u = self.uniform_flux_bonds(twist=tw)
+            eps = self.majorana_spectrum(u)[self.P // 2 :]
+            if float(np.min(eps)) > 1.0e-9 * float(np.max(eps)) and self._sector_parity_sign(u) > 0.0:
+                if best is None or -float(np.sum(eps)) < best[0] - 1.0e-12:
+                    best = (-float(np.sum(eps)), tw)
+        if best is None:
+            raise ValueError("No vortex-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
+        return best[1]
+
     def dynamical_spin_correlations(
         self,
         times: Sequence[float] | np.ndarray,
         *,
         bond_type: str = "z",
-        twist: Tuple[int, int] = (1, 1),
+        twist: Tuple[int, int] | None = None,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) exact
@@ -984,6 +1021,8 @@ class KitaevHoneycombModel:
         if t_arr.ndim != 1 or len(t_arr) < 1 or not np.all(np.isfinite(t_arr)) or np.any(t_arr < 0.0):
             raise ValueError("times must be a non-empty 1D array of finite non-negative times")
         a0, b0, b_idx0 = self.bonds_by_type[bond_type][0]
+        if twist is None:
+            twist = self.lowest_physical_twist()
         u0 = self.uniform_flux_bonds(twist=twist)
         u1 = u0.copy()
         u1[b_idx0] *= -1.0
@@ -1314,34 +1353,25 @@ class KitaevHoneycombModel:
         if t_arr.ndim != 1 or np.any(t_arr <= 0.0):
             raise ValueError("temperatures must be a 1D array of strictly positive values")
 
-        ks = np.linspace(0.0, 2.0 * math.pi, nk, endpoint=False)
-        vecs = np.zeros((nk, nk, 2), dtype=np.complex128)
-        eps_grid = np.zeros((nk, nk), dtype=np.float64)
-        for i, k1 in enumerate(ks):
-            e1 = np.exp(1j * k1)
-            for j, k2 in enumerate(ks):
-                e2 = np.exp(1j * k2)
-                f = self.jz + self.jx * e1 + self.jy * e2
-                d = 2.0 * self.kappa * (math.sin(k1 - k2) + math.sin(k2) - math.sin(k1))
-                h = np.array([[d, 1j * f], [-1j * np.conj(f), -d]], dtype=np.complex128)
-                ev, vs = np.linalg.eigh(h)
-                vecs[i, j] = vs[:, 0]
-                eps_grid[i, j] = float(ev[1])
+        if self.kappa == 0.0:
+            return np.zeros(t_arr.size, dtype=np.float64)  # time reversal
+        n_k = int(nk)
+        out = self._thermal_hall_on_mesh(t_arr, n_k)
+        while True:
+            n_k *= 2
+            finer = self._thermal_hall_on_mesh(t_arr, n_k)
+            change = float(np.max(np.abs(finer - out)))
+            out = finer
+            if change < 1.0e-3:
+                return out
+            if n_k > 1000:
+                warnings.warn(
+                    f"kappa_xy / T still changes by {change:.1e} on the finest mesh: the Majorana gap is too small.", stacklevel=2
+                )
+                return out
 
-        vecs_ip = np.roll(vecs, -1, axis=0)
-        vecs_jp = np.roll(vecs, -1, axis=1)
-        vecs_ipjp = np.roll(vecs_ip, -1, axis=1)
-        u1 = np.sum(np.conj(vecs) * vecs_ip, axis=-1)
-        u2 = np.sum(np.conj(vecs_ip) * vecs_ipjp, axis=-1)
-        u3 = np.sum(np.conj(vecs_ipjp) * vecs_jp, axis=-1)
-        u4 = np.sum(np.conj(vecs_jp) * vecs, axis=-1)
-        berry_plaq = np.angle(u1 * u2 * u3 * u4) / (2.0 * math.pi)
-        eps_plaq = 0.25 * (
-            eps_grid
-            + np.roll(eps_grid, -1, axis=0)
-            + np.roll(eps_grid, -1, axis=1)
-            + np.roll(np.roll(eps_grid, -1, axis=0), -1, axis=1)
-        )
+    def _thermal_hall_on_mesh(self, t_arr: np.ndarray, nk: int) -> np.ndarray:
+        berry_plaq, eps_plaq = self._bloch_berry_flux(nk)
 
         gl_nodes, gl_weights = np.polynomial.legendre.leggauss(40)
         u_q = 0.5 * (gl_nodes + 1.0)
@@ -1371,7 +1401,7 @@ class KitaevHoneycombModel:
         n_times: int = 400,
         eta: float = 0.08,
         bond_type: str = "z",
-        twist: Tuple[int, int] = (1, 1),
+        twist: Tuple[int, int] | None = None,
     ) -> Dict[str, np.ndarray | float]:
         """
         Computes Knolle-Kovrizhin-Chalker-Moessner (`Phys. Rev. Lett. 112, 207203 (2014)`) frequency-domain
@@ -1387,6 +1417,8 @@ class KitaevHoneycombModel:
         if t_max <= 0.0 or n_times < 8 or eta <= 0.0:
             raise ValueError("Require t_max > 0, n_times >= 8, and eta > 0")
 
+        if twist is None:
+            twist = self.lowest_physical_twist()
         times = np.linspace(0.0, float(t_max), int(n_times))
         s_aa, s_ab, losch = self.dynamical_spin_correlations(times, bond_type=bond_type, twist=twist)
 
@@ -1726,6 +1758,42 @@ class KitaevHoneycombModel:
         }
 
     def thermodynamics_majorana_qmc(
+        self,
+        temperatures: Sequence[float] | np.ndarray,
+        *,
+        n_therm: int = 80,
+        n_sweeps: int = 200,
+        swap_interval: int = 2,
+        rng: np.random.Generator | None = None,
+    ) -> Dict[str, np.ndarray]:
+        """
+        Majorana quantum Monte Carlo at the requested temperatures (see `_majorana_qmc_on_grid`). The entropy is the integral
+        of `C / T` from high temperature, so the replicas run on a denser ladder that reaches `10 J`; `swap_acceptance_rate`
+        and `min_swap_rate` refer to that ladder, whose temperatures are returned as `replica_temperatures`.
+        """
+        t_req = np.asarray(temperatures, dtype=np.float64)
+        if t_req.ndim != 1 or len(t_req) < 2 or np.any(t_req <= 0.0):
+            raise ValueError("temperatures must be a 1D array of >= 2 strictly positive values")
+        knots = np.unique(np.append(t_req, max(float(np.max(t_req)), 10.0 * max(abs(self.jx), abs(self.jy), abs(self.jz)))))
+        ladder = [knots[:1]]
+        for lo, hi in zip(knots[:-1], knots[1:]):
+            n_seg = max(1, int(math.ceil(math.log(hi / lo) / math.log(1.25))))
+            ladder.append(lo * (hi / lo) ** (np.arange(1, n_seg + 1) / n_seg))
+        t_all = np.concatenate(ladder)
+        full = self._majorana_qmc_on_grid(t_all, n_therm=n_therm, n_sweeps=n_sweeps, swap_interval=swap_interval, rng=rng)
+        # ln Z(beta) = P ln 2 - int_0^beta E d beta with cubic Hermite steps (dE/d beta = -C / beta^2): the energies carry far
+        # less noise than C, and the narrow flux peak of C at low temperature is not missed.
+        beta = 1.0 / t_all[::-1]
+        e_b, de_b = full["energy_per_spin"][::-1], -full["specific_heat_per_spin"][::-1] / beta**2
+        h = np.diff(beta)
+        steps = 0.5 * h * (e_b[:-1] + e_b[1:]) + h**2 * (de_b[:-1] - de_b[1:]) / 12.0
+        log_z = math.log(2.0) - np.cumsum(np.concatenate(([0.5 * beta[0] * e_b[0]], steps)))
+        full["entropy_per_spin"] = (log_z + beta * e_b)[::-1]
+        pick = np.array([int(np.argmin(np.abs(t_all - t))) for t in t_req], dtype=np.int64)
+        per_t = {k: v for k, v in full.items() if isinstance(v, np.ndarray) and len(v) == len(t_all)}
+        return {**full, **{k: v[pick] for k, v in per_t.items()}, "temperatures": t_req.copy(), "replica_temperatures": t_all}
+
+    def _majorana_qmc_on_grid(
         self,
         temperatures: Sequence[float] | np.ndarray,
         *,

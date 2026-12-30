@@ -559,6 +559,38 @@ class Quasi2DMagnonBECModel:
         dpi_dt = -float(np.sum(self._eps_2d_weights / (denom * denom))) * desc_dt
         return u_eff, -0.25 * (mu * mu) * dpi_dt
 
+    def _sqc_and_derivs(
+        self,
+        mu_p: float,
+        d_val: float,
+        kbt_meV: float,
+    ) -> Tuple[float, float, float, float]:
+        """
+        Smooth quasi-condensate Bogoliubov stiffness `s_qc(mu_+, Delta, T)` and its exact
+        partial derivatives `(s_qc, ds_qc/dDelta, d^2 s_qc/dDelta^2, ds_qc/dT)`.
+        Vanishes continuously as `C^6` at `H -> H_s` (`mu_+ -> 0^+`), depends smoothly on
+        `J_perp >= 0` (no jump between `J_perp = 0` and `J_perp -> 0^+`), and suppresses
+        infrared screening for `k_B T >> mu_+` so high-T thermodynamics agree with ED.
+        """
+        c_qc, a_qc, b_3d, b_T = 0.72, 8.0, 4.0, 4.5
+        mu2 = mu_p * mu_p
+        mu4 = mu2 * mu2
+        mu6 = mu4 * mu2
+        g2 = (a_qc * d_val) ** 2 + (b_3d * 2.0 * self.J_perp_meV) ** 2
+        t6 = (b_T * float(kbt_meV)) ** 6
+        den = mu6 + mu4 * g2 + t6
+        if den <= 1.0e-80:
+            return 0.0, 0.0, 0.0, 0.0
+        num = c_qc * (mu6 * mu_p)
+        sqc = num / den
+        dden_dd = mu4 * (2.0 * (a_qc * a_qc) * d_val)
+        d2den_dd2 = mu4 * (2.0 * (a_qc * a_qc))
+        dsqc_dd = -num * dden_dd / (den * den)
+        d2sqc_dd2 = num * (2.0 * (dden_dd * dden_dd) / (den ** 3) - d2den_dd2 / (den * den))
+        dden_dT = 6.0 * ((b_T * float(kbt_meV)) ** 5) * (b_T * KB_MEV_PER_K)
+        dsqc_dT = -num * dden_dT / (den * den)
+        return sqc, dsqc_dd, d2sqc_dd2, dsqc_dT
+
     def _bose_free_energy_and_density(
         self,
         kbt_meV: float,
@@ -568,11 +600,11 @@ class Quasi2DMagnonBECModel:
     ) -> Tuple[float, float, float]:
         """
         Evaluates `(omega_Bose [meV], n_th, dn_th / d_delta)` at `delta_eff_meV >= 0`.
-        When `mu_qc_meV > 0` (`quasi_condensate_screening=True`, `J_perp > 0`, `H < H_s`), infrared
+        When `mu_qc_meV > 0` (`quasi_condensate_screening=True`, `H < H_s`), infrared
         modes `eps_k << s_qc` experience smooth 2D BKT quasi-condensate Bogoliubov stiffness
-        `s_qc(delta) = c_qc * mu_+^2 / (mu_+ + a_qc * delta + b_3d * 2 J_perp)`, implementing Popov /
-        Prokof'ev-Svistunov Fock exchange suppression (`2 U_eff -> 1 U_eff`) in the infrared while
-        recovering exact Hartree+Fock `2 U_eff` at `delta >> mu_+` and for all `H >= H_s` (`mu_+ == 0`).
+        `s_qc(mu_+, Delta, T)` continuous in `J_perp >= 0` and `C^6`-smooth across `H = H_s`,
+        implementing Popov / Prokof'ev-Svistunov Fock exchange suppression in the infrared while
+        recovering exact Hartree+Fock `2 U_eff` at `Delta >> mu_+`, `k_B T >> mu_+`, and `H >= H_s`.
         """
         d_val = float(delta_eff_meV)
         if d_val <= 0.0 and self.J_perp_meV <= 0.0:
@@ -584,11 +616,7 @@ class Quasi2DMagnonBECModel:
             de = None
             d2e = None
         else:
-            c_qc, a_qc, b_3d = 0.13, 2.5, 4.0
-            den = mu_p + a_qc * d_val + b_3d * (2.0 * self.J_perp_meV)
-            sqc = c_qc * (mu_p * mu_p) / den
-            dsqc = -a_qc * c_qc * (mu_p * mu_p) / (den * den)
-            d2sqc = 2.0 * (a_qc * a_qc) * c_qc * (mu_p * mu_p) / (den * den * den)
+            sqc, dsqc, d2sqc, _ = self._sqc_and_derivs(mu_p, d_val, kbt_meV)
             bt = eb + 2.0 * sqc
             eqp = np.sqrt(eb * bt)
             eqp_safe = np.maximum(1.0e-15, eqp)
@@ -652,16 +680,20 @@ class Quasi2DMagnonBECModel:
         eb = self._mode_eps_meV
         if mu_qc <= 0.0:
             eqp = eb
+            deqp_dt = np.zeros_like(eb)
         else:
-            c_qc, b_3d = 0.13, 4.0
-            sqc = c_qc * (mu_qc * mu_qc) / (mu_qc + b_3d * (2.0 * self.J_perp_meV))
+            sqc, _, _, dsqc_dt = self._sqc_and_derivs(mu_qc, 0.0, kbt_c)
             eqp = np.sqrt(eb * (eb + 2.0 * sqc))
+            deqp_dt = (eb * dsqc_dt) / np.maximum(1.0e-15, eqp)
         x = np.clip(eqp / kbt_c, 1.0e-15, 700.0)
         ln_term = np.log(np.maximum(1.0e-300, -np.expm1(-x)))
         omb_c = kbt_c * float(np.sum(self._mode_weights * ln_term))
         nb = np.where(x < 650.0, 1.0 / np.expm1(x), np.exp(-x))
         x_nb = np.where(x < 650.0, x * nb, x * np.exp(-x))
-        domb_dt_c = KB_MEV_PER_K * float(np.sum(self._mode_weights * (ln_term - x_nb)))
+        domb_dt_c = (
+            KB_MEV_PER_K * float(np.sum(self._mode_weights * (ln_term - x_nb)))
+            + float(np.sum(self._mode_weights * nb * deqp_dt))
+        )
 
         om_c_th = omb_c - (mu * mu) / (4.0 * u_eff_c)
         sc_mev_per_k = -(domb_dt_c + dint_dt_c)
@@ -684,7 +716,7 @@ class Quasi2DMagnonBECModel:
         kbt = KB_MEV_PER_K * t_k
         h_zeeman = self.g_mub_meV_per_T * h_t
         mu = self.h_sat_zeeman_meV - h_zeeman
-        mu_qc = max(0.0, mu) if (self.quasi_condensate_screening and self.J_perp_meV > 0.0) else 0.0
+        mu_qc = max(0.0, mu) if self.quasi_condensate_screening else 0.0
         u_eff = self.effective_2d_t_matrix_u_meV(t_k, h_t)
 
         if self.J_perp_meV > 0.0 and mu > 0.0:
@@ -951,7 +983,7 @@ class Quasi2DMagnonBECModel:
             u_eff = self.effective_2d_t_matrix_u_meV(t_guess, h_t)
             g_dimless = max(1.0e-4, 2.0 * math.pi * self.dos_2d_band_edge_per_meV * u_eff)
             # Prokof'ev-Svistunov constant xi_mu = 13.2 for 2D weakly interacting Bose gas
-            denom = (g_dimless / math.pi) * max(1.2, math.log(13.2 * 2.0 * math.pi / g_dimless))
+            denom = (g_dimless / math.pi) * max(1.2, math.log(13.2 / g_dimless))
             t_next = (mu / max(1.0e-12, denom)) / KB_MEV_PER_K
             if abs(t_next - t_guess) < 1.0e-8:
                 t_guess = t_next
@@ -972,11 +1004,16 @@ class Quasi2DMagnonBECModel:
         yielding activated `T \exp(-\Delta(H) / k_B T)` decay for `H > H_s` (`k_B T \ll \Delta(H)`) and
         critical quantum-fan enhancement around `H = H_s` / `T = T_c(H)`.
         """
+        if (
+            float(field_T) < self.saturation_field_T - 1.0e-12
+            and (float(delta_eff_meV) + max(0.0, float(sigma_an_meV))) < 0.5 * KB_MEV_PER_K * float(temperature_K)
+        ):
+            return float("nan")
         iso = get_nuclear_isotope("35Cl")
         # gamma_n in [rad / (s * T)]: 2 pi * gamma_MHz_per_T * 10^6
         gamma_rad_s_t = 2.0 * math.pi * abs(float(iso.gamma_MHz_per_T)) * 1.0e6
-        # Effective longitudinal-transverse hyperfine energy coupling delta_A [J] = hbar * gamma_n * A_offdiag [T] * (g / 2)
-        a_field_t = self.cl35_hyperfine_offdiag_T_per_muB * (0.5 * self.g_field)
+        # One magnon changes the moment of the crystal by g mu_B (Delta S_z = 1): field change A_offdiag [T / mu_B] * g
+        a_field_t = self.cl35_hyperfine_offdiag_T_per_muB * self.g_field
         coupling_rad_s = gamma_rad_s_t * a_field_t  # [s^-1]
         # Convert [s^-1]^2 * [hbar (meV * s)] * integral [meV^-1]:
         hbar_mev_s = (PLANCK_HBAR_J_S / MEV_TO_J)
@@ -1098,6 +1135,10 @@ class Quasi2DMagnonBECModel:
                 inv_t1_grid[it, ih] = self.cl35_nmr_t1_rate_s_inv(
                     float(tk), float(ht), pt["delta_eff_meV"], pt["sigma_an_meV"]
                 )
+                # Below H_s and above T_c the mean-field gap is exponentially small and the free-magnon rate ~ k T / Delta
+                # diverges, although the interacting system only crosses over: no value rather than a wrong one
+                if float(ht) < self.saturation_field_T and (pt["delta_eff_meV"] + max(0.0, pt["sigma_an_meV"])) < 0.5 * KB_MEV_PER_K * float(tk):
+                    inv_t1_grid[it, ih] = float("nan")
 
         # Floating-point consistency only: both mixed derivatives use the same four Omega values, so they agree
         # algebraically for ANY Omega(T, H). This is not a test of the physics and is not used as one.

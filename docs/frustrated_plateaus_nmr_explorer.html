@@ -560,9 +560,9 @@
 
       <div class="kpi-row">
         <div class="kpi"><div class="k">Isotope &amp; IUPAC γ / 2π</div><div class="v" id="nmr-kpi-iso">⁵⁹Co (I = 7/2, 10.1021 MHz/T)</div></div>
-        <div class="kpi"><div class="k">Distinct NMR Sublattice Sites</div><div class="v" style="color:var(--teal)" id="nmr-kpi-sites">2 sites (4 : 8)</div></div>
-        <div class="kpi"><div class="k">Internal Hyperfine Fields B_int,z</div><div class="v" id="nmr-kpi-bint">−2.765 T / −1.118 T</div></div>
-        <div class="kpi"><div class="k">Central Larmor Splitting Δν</div><div class="v" style="color:var(--amber)" id="nmr-kpi-split">16.637 MHz</div></div>
+        <div class="kpi"><div class="k">Distinct NMR Sublattice Sites</div><div class="v" style="color:var(--teal)" id="nmr-kpi-sites">2 sites (8 : 4)</div></div>
+        <div class="kpi"><div class="k">Internal Hyperfine Fields B_int,z</div><div class="v" id="nmr-kpi-bint">−4.335 T / +3.670 T</div></div>
+        <div class="kpi"><div class="k">Central Larmor Splitting Δν</div><div class="v" style="color:var(--amber)" id="nmr-kpi-split">80.874 MHz</div></div>
       </div>
 
       <div class="panel" style="margin-bottom:14px;">
@@ -1601,8 +1601,8 @@
         name: "⁵⁹Co", spinI: 3.5, gamma: 10.1021310,
         b0: 10.0, ahf: -5.0, nuq: 0.40, fwhm: 0.25,
         groups: [
-          { label: "Sublattice A (minority 4 sites)", mult: 4, weight: 1/3, muEff: 0.55292 },
-          { label: "Sublattices B,C (majority 8 sites)", mult: 8, weight: 2/3, muEff: 0.22354 }
+          { label: "Sublattices A,B (majority 8 up sites)", mult: 8, weight: 2/3, muEff: 0.86704 },
+          { label: "Sublattice C (minority 4 down sites)", mult: 4, weight: 1/3, muEff: -0.73409 }
         ],
         unpinnedMu: 1.0 / 3.0, totalSites: 12
       },
@@ -1674,7 +1674,7 @@
           <td>${l.label}</td>
           <td>${l.mult}</td>
           <td>${l.weight.toFixed(4)}</td>
-          <td>+${l.muEff.toFixed(4)}</td>
+          <td>${(l.muEff >= 0 ? "+" : "") + l.muEff.toFixed(4)}</td>
           <td>${(l.bint >= 0 ? "+" : "") + l.bint.toFixed(4)}</td>
           <td><strong>${l.nu0.toFixed(3)}</strong></td>
         </tr>

@@ -321,7 +321,7 @@ py::dict spin1_obs_to_py_dict(const Spin1ObservablesCpp& r) {
     d["energy_per_spin"] = r.energy_per_spin;
     d["energy_per_bond"] = r.energy_per_bond;
     d["energy_variance"] = r.energy_variance;
-    d["gap"] = r.has_gap ? py::cast(r.haldane_gap) : py::none();
+    d["gap"] = r.has_lowest_gap ? py::cast(r.lowest_gap) : (r.has_gap ? py::cast(r.haldane_gap) : py::none());
     d["haldane_gap"] = r.has_gap ? py::cast(r.haldane_gap) : py::none();
     d["intra_sector_gap"] = r.has_intra_gap ? py::cast(r.intra_sector_gap) : py::none();
     d["edge_triplet_splitting"] = r.has_edge_splitting ? py::cast(r.edge_triplet_splitting) : py::none();

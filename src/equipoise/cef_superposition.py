@@ -28,6 +28,7 @@ positions). Pure NumPy.
 from __future__ import annotations
 
 import math
+import warnings
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Sequence, Tuple
 
@@ -220,6 +221,16 @@ def fit_superposition_cef(
     r0 = float(np.mean([np.linalg.norm(r) for r in ligs])) if r0_A is None else float(r0_A)
     basis = {k: superposition_cef_hamiltonian(J, ligs, {k: 1.0}, r0_A=r0, exponents=t) for k in _RANKS}
     mat = np.array([_traceless(basis[k]).reshape(-1) for k in _RANKS]).T
+    norms = np.linalg.norm(mat, axis=0)
+    scale = np.array([np.linalg.norm(superposition_cef_hamiltonian(J, ligs[:1], {k: 1.0}, r0_A=r0, exponents=t)) for k in _RANKS])
+    blind = norms <= 1.0e-9 * np.maximum(scale, 1.0e-300)  # rank cancelled by the symmetry of the site: A_k is not determined
+    if np.any(blind):
+        warnings.warn(
+            "The CEF of this coordination does not depend on A_k for k = "
+            + ", ".join(str(k) for k, b in zip(_RANKS, blind) if b)
+            + ": returned as NaN; displaced ligands need a value from elsewhere.",
+            stacklevel=2,
+        )
     axis = np.asarray(rotation_axis, dtype=np.float64).reshape(3)
     best = None
     res_by: Dict[float, float] = {}
@@ -227,8 +238,8 @@ def fit_superposition_cef(
         u = rotation_unitary(J, axis, float(ang))
         h = u @ h_t @ u.conj().T
         coef, *_ = np.linalg.lstsq(mat, _traceless(h).reshape(-1), rcond=None)
-        coef = np.real(coef)
-        fit = sum(coef[i] * basis[k] for i, k in enumerate(_RANKS))
+        coef = np.where(blind, float("nan"), np.real(coef))
+        fit = sum((coef[i] * basis[k] for i, k in enumerate(_RANKS) if not blind[i]), np.zeros((dim, dim), dtype=np.complex128))
         res = float(np.linalg.norm(_traceless(h) - _traceless(fit)) / max(1.0e-300, float(np.linalg.norm(_traceless(h)))))
         res_by[float(ang)] = res
         if best is None or res < best[1] - 1.0e-9:
@@ -251,14 +262,14 @@ def stark_operators_from_displacements(
     displacements_per_field: np.ndarray,
     center_index: int,
     *,
-    step: float | None = 1.0,
+    step: float | None = None,
 ) -> np.ndarray:
     """
     `D_alpha = dH_CEF / dE_alpha` (shape `(3, dim, dim)`, traceless Hermitian), by central differences of the fitted
     superposition model with the bond vectors moved by `(u_L - u_center) E`. `ligands` are `(atom index, vector)`
     pairs (as from `ligand_shell`) and `displacements_per_field[k, :, alpha]` the displacement of atom `k` per unit
     field along `alpha` (as from `dfpt.field_induced_displacements`, Angstrom per MV/m). `step` is the finite field
-    step (`1.0` by default; pass `step=None` for an automatic small fraction `1e-4 * r0_A` of the bond length).
+    step; the default moves the bonds by `1e-4 * r0_A`, whatever the unit of the field.
     """
     u = np.asarray(displacements_per_field, dtype=np.float64)
     if u.ndim != 3 or u.shape[1:] != (3, 3):

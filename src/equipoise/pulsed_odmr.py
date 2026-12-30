@@ -72,8 +72,8 @@ _SENSITIVITY_PREFACTORS: Dict[str, Tuple[float, str]] = {
         "P_F = 4 / (3 sqrt(3)) ~ 0.769800 applied to pi-pulse Fourier-limited pulsed ODMR linewidth",
     ),
     "ramsey": (
-        0.5,
-        "DC Ramsey fringe maximum-slope prefactor with effective linewidth Delta_nu = 1 / (pi T_2^*)",
+        math.e,
+        "P_F = e: DC Ramsey at tau = T_2^* (fringe decay 1/e), C = peak-to-peak contrast, Delta_nu = 1 / (pi T_2^*)",
     ),
     "hahn_ac": (
         math.pi / 4.0,
@@ -394,6 +394,9 @@ def run_pulsed_protocol(
                     cands.append((abs(df - f_abs), a, b, val))
         if not cands:
             return 1.0
+        # A forbidden line (nuclear flip, mixed ladder) must not set the pulse length of an allowed one next to it
+        strongest = max(c[3] for c in cands if c[0] <= min(x[0] for x in cands) + max(1.0e-3, 4.0 * abs(float(rabi_mhz))))
+        cands = [c for c in cands if c[3] >= 0.05 * strongest]
         min_det = min(c[0] for c in cands)
         tol = max(1.0e-3, 0.25 * abs(float(rabi_mhz)))
         res = [c for c in cands if c[0] <= min_det + tol]
@@ -420,7 +423,7 @@ def run_pulsed_protocol(
             if _rho0_eig_pops is not None:
                 p_u = float(_rho0_eig_pops[u])
                 p_nbr = float(np.mean([float(_rho0_eig_pops[b if a == u else a]) for a, b, _ in edges_u]))
-                score = abs(p_u - p_nbr) + 1.0e-6 * p_u
+                score = (abs(p_u - p_nbr) + 1.0e-6 * p_u) * rss_u * rss_u  # population moved per unit time
             else:
                 score = rss_u
             if score > best_score:
@@ -441,11 +444,26 @@ def run_pulsed_protocol(
     }
     final_rhos: List[np.ndarray] = []
 
+    # One pulse length for the whole frequency sweep: that of the strongest line inside the swept window
+    f_ref_sweep: float | None = None
+    if _auto_tf_enabled and sweep_param in ("mw_freq_MHz", "f_mw") and _h_g_evals is not None and _o_eig_abs is not None:
+        f_abs_sw = np.abs(sweep_vals)
+        lines = [
+            (float(_o_eig_abs[a, b]) * math.sqrt(abs(float(_rho0_eig_pops[a] - _rho0_eig_pops[b]))), abs(float(_h_g_evals[b] - _h_g_evals[a])))
+            for a in range(_h_g_evals.size)
+            for b in range(a + 1, _h_g_evals.size)
+        ]
+        inside = [x for x in lines if float(np.min(f_abs_sw)) <= x[1] <= float(np.max(f_abs_sw))]
+        if inside:
+            f_ref_sweep = max(inside)[1]
+        else:
+            f_ref_sweep = min(((abs(x[1] - float(np.mean(f_abs_sw))), x[1]) for x in lines if x[0] > 0.05 * max(lines)[0]))[1]
+
     for idx_pt, sv in enumerate(sweep_vals):
         ctx: Dict[str, float] = {k: float(v) for k, v in defaults_raw.items() if isinstance(v, (int, float, np.floating, np.integer))}
         ctx[sweep_param] = float(sv)
         if _auto_tf_enabled:
-            f_cur = float(ctx.get("mw_freq_MHz", ctx.get("f_mw", 0.0)))
+            f_cur = float(ctx.get("mw_freq_MHz", ctx.get("f_mw", 0.0))) if f_ref_sweep is None else f_ref_sweep
             r_cur = abs(float(ctx.get("mw_rabi_MHz", 0.0)))
             auto_tf = _transition_rabi_factor_for_freq(f_cur, r_cur)
             om_eff = r_cur * auto_tf

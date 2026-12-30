@@ -165,6 +165,14 @@ def _build_pristine_supercell(
     )
 
 
+# (order, inversions, two-fold rotations, mirrors) -> point group of a pair of sites
+_POINT_GROUP_BY_COUNTS: Dict[Tuple[int, int, int, int], str] = {
+    (1, 0, 0, 0): "C1", (2, 1, 0, 0): "Ci", (2, 0, 1, 0): "C2", (2, 0, 0, 1): "Cs", (3, 0, 0, 0): "C3",
+    (4, 1, 1, 1): "C2h", (4, 0, 1, 2): "C2v", (4, 0, 3, 0): "D2", (6, 1, 0, 0): "S6", (6, 0, 3, 0): "D3",
+    (6, 0, 0, 3): "C3v", (6, 0, 0, 1): "C3h", (8, 1, 3, 3): "D2h", (12, 1, 3, 3): "D3d", (12, 0, 3, 4): "D3h",
+}  # fmt: skip
+
+
 def _infer_pair_orientation_and_point_group(
     host_name: str,
     bond_vec_A: np.ndarray,
@@ -226,10 +234,13 @@ def discover_space_group_operations(
     metric = lat @ lat.T
     metric_scale = max(1.0, float(np.max(np.abs(metric))))
 
-    # Enumerate all 3x3 integer matrices W in {-1, 0, 1}^(3x3) with |det W| == 1 preserving G = L L^T
-    grid = np.array(np.meshgrid([-1, 0, 1], [-1, 0, 1], [-1, 0, 1], indexing="ij"), dtype=np.int64).reshape(3, -1).T  # (27, 3)
-    # Keep non-zero candidate rows
-    nz_rows = grid[np.any(grid != 0, axis=1)]  # (26, 3)
+    # Enumerate all 3x3 integer matrices W with |det W| == 1 preserving G = L L^T. A row of W is a lattice vector as long as a
+    # cell vector, so its integer components are at most |a_i| |b_j| (b_j: reciprocal vector); entries beyond +-1 occur in
+    # cells that are not reduced
+    reach = [int(math.floor(float(np.max(np.linalg.norm(lat, axis=1))) * float(np.linalg.norm(inv_lat[:, j])) + 1.0e-6)) for j in range(3)]
+    grid = np.array(np.meshgrid(*[np.arange(-m, m + 1) for m in reach], indexing="ij"), dtype=np.int64).reshape(3, -1).T
+    lengths = np.einsum("ni,ij,nj->n", grid, metric, grid)
+    nz_rows = grid[np.min(np.abs(lengths[:, None] - np.diag(metric)[None, :]), axis=1) <= 1.0e-3 * metric_scale]
     lattice_point_ops: List[np.ndarray] = []
     for r0 in nz_rows:
         g00 = float(r0 @ metric @ r0)
@@ -573,9 +584,23 @@ def enumerate_defect_candidates(
                     )
                 )
 
+    def _pair_point_group(idx1: int, idx2: int, dr: np.ndarray, identical_ends: bool) -> str:
+        """Point group of a pair of sites from the space-group operations that map the pair onto itself."""
+        u1, u2 = origin_map[idx1][0], origin_map[idx2][0]
+        found: Dict[Tuple[float, ...], Tuple[int, int]] = {}
+        for op in sg_ops:
+            perm, r = op["site_permutation"], np.asarray(op["R_cart_row"], dtype=np.float64)
+            keep = perm[u1] == u1 and perm[u2] == u2 and float(np.linalg.norm(dr @ r - dr)) <= 2.0e-2
+            swap = identical_ends and perm[u1] == u2 and perm[u2] == u1 and float(np.linalg.norm(dr @ r + dr)) <= 2.0e-2
+            if keep or swap:
+                found[tuple(np.round(r, 3).reshape(-1) + 0.0)] = (round(float(np.linalg.det(r))), round(float(np.trace(r))))
+        kinds = list(found.values())
+        key = (len(kinds), kinds.count((-1, -3)), kinds.count((1, -1)), kinds.count((-1, 1)))
+        return _POINT_GROUP_BY_COUNTS[key]
+
     # Helper to find periodic minimum-image neighbors in `pristine_sc` from a reference site
     def _supercell_neighbor_pairs(
-        el1: str, el2: str, max_dist_A: float
+        el1: str, el2: str, max_dist_A: float, identical_ends: bool = True
     ) -> List[Tuple[int, int, float, np.ndarray, str]]:
         """
         Finds distinct `(sc_idx_1, sc_idx_2, dist_A, dr_A, orient_cls)` pairs anchored in `c_cell`,
@@ -607,7 +632,9 @@ def enumerate_defect_candidates(
                 if 0.2 < dist <= float(max_dist_A) + 1.0e-4:
                     u1_id = origin_map[idx1][0]
                     u2_id = origin_map[int(s2.index)][0]
-                    same_el_pair = el1_c.lower() == s2.element.lower()
+                    # Swapping the ends is a symmetry only if both carry the same defect: N on h with a vacancy on k
+                    # differs from N on k with a vacancy on h
+                    same_el_pair = identical_ends and el1_c.lower() == s2.element.lower()
                     # Check exact space-group orbit equivalence against already accepted bonds!
                     is_equiv = False
                     for prev_u1, prev_u2, prev_dr in seen_bond_orbits:
@@ -641,7 +668,7 @@ def enumerate_defect_candidates(
         def2 = str(pc.get("defect_2", "vacancy")).strip()
         max_d = float(pc.get("max_distance_A", 2.6))
 
-        pairs = _supercell_neighbor_pairs(el1, el2, max_d)
+        pairs = _supercell_neighbor_pairs(el1, el2, max_d, identical_ends=def1.lower() == def2.lower())
         for p_ord, (idx1, idx2, dist, dr, _) in enumerate(pairs):
             is_v1 = def1.lower() in ("v", "vac", "vacancy")
             is_v2 = def2.lower() in ("v", "vac", "vacancy")
@@ -664,6 +691,7 @@ def enumerate_defect_candidates(
             orient_cls, pg_cand, ax_t = _infer_pair_orientation_and_point_group(
                 h_label, dr, same_species_endpoints=same_end
             )
+            pg_cand = _pair_point_group(idx1, idx2, dr, same_end)
             mod_sc, rem_log, add_log = _apply_supercell_modifications(
                 pristine_sc, remove_indices=rem_list, substitutions=sub_dict
             )
@@ -934,6 +962,9 @@ def export_doped_defect_spec(
 # ============================================================================
 
 
+_ZFS_UNIT_MHZ: Dict[str, float] = {"mhz": 1.0, "ghz": 1.0e3, "cm^-1": 29979.2458, "cm-1": 29979.2458}
+
+
 def parse_pyzfs_output(
     text_or_data: str | Path | Mapping[str, Any],
     *,
@@ -963,9 +994,11 @@ def parse_pyzfs_output(
             )
         if "D" in text_or_data or "D_MHz" in text_or_data or "D_GHz" in text_or_data:
             if "D_GHz" in text_or_data:
-                d_val, e_val, u_use = float(text_or_data["D_GHz"]), float(text_or_data.get("E_GHz", 0.0)), "GHz"
+                e_ghz = text_or_data.get("E_GHz", 1.0e-3 * float(text_or_data.get("E_MHz", 0.0)))
+                d_val, e_val, u_use = float(text_or_data["D_GHz"]), float(e_ghz), "GHz"
             elif "D_MHz" in text_or_data:
-                d_val, e_val, u_use = float(text_or_data["D_MHz"]), float(text_or_data.get("E_MHz", 0.0)), "MHz"
+                e_mhz = text_or_data.get("E_MHz", 1.0e3 * float(text_or_data.get("E_GHz", 0.0)))
+                d_val, e_val, u_use = float(text_or_data["D_MHz"]), float(e_mhz), "MHz"
             else:
                 d_val, e_val, u_use = float(text_or_data["D"]), float(text_or_data.get("E", 0.0)), unit
             return ZeroFieldSplittingData.from_D_E(
@@ -1026,6 +1059,8 @@ def parse_pyzfs_output(
             flags=re.IGNORECASE,
         )
         e_v = float(m_e.group(1).replace("D", "e").replace("d", "e")) if m_e else 0.0
+        if m_e and m_e.group(2):
+            e_v *= _ZFS_UNIT_MHZ[m_e.group(2).lower()] / _ZFS_UNIT_MHZ[u_d.lower()]
         return ZeroFieldSplittingData.from_D_E(
             d_v, e_v, unit=u_d, spin=spin, source=source, reference=reference
         )
@@ -1431,9 +1466,18 @@ def ingest_defect_dft_results(
         wfc_d = parse_qe_wfc_dat(
             qe_wfc_ground,
             band_indices=unpaired_band_indices,
-            lattice_vectors_angstrom=candidate.defect_supercell.lattice_vectors_angstrom,
         )
+        cell_file = np.asarray(wfc_d["lattice_vectors_angstrom"], dtype=np.float64)
+        cell_cand = np.asarray(candidate.defect_supercell.lattice_vectors_angstrom, dtype=np.float64)
+        g_f, g_c = cell_file @ cell_file.T, cell_cand @ cell_cand.T
+        if float(np.max(np.abs(g_f - g_c))) > 0.05 * float(np.max(np.abs(g_c))):
+            raise ValueError("qe_wfc_ground was computed in another cell than the supercell of this candidate.")
         orbs_up = [wfc_d["orbitals_by_band"][k] for k in sorted(wfc_d["orbitals_by_band"].keys())]
+        if len(orbs_up) != int(round(2.0 * float(ground_spin))):
+            raise ValueError(
+                f"qe_wfc_ground gives {len(orbs_up)} bands, but spin S = {ground_spin} has {int(round(2.0 * float(ground_spin)))} "
+                "unpaired electrons: pass their bands as unpaired_band_indices."
+            )
         g_zfs = compute_spin_dipolar_zfs_from_orbitals(
             wfc_d["lattice_vectors_angstrom"],
             orbs_up,
@@ -1773,9 +1817,12 @@ def parse_qe_wfc_dat(
 
 def _inscribed_sphere_radius_A(lattice_vectors_angstrom: np.ndarray) -> float:
     """Radius `R_c` of the largest Wigner-Seitz sphere inscribed inside the periodic supercell."""
-    inv_lat = np.linalg.inv(np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3))
-    perp_heights = 1.0 / np.linalg.norm(inv_lat, axis=0)
-    return 0.5 * float(np.min(perp_heights))
+    lat = np.asarray(lattice_vectors_angstrom, dtype=np.float64).reshape(3, 3)
+    # half the shortest lattice vector; |m_i| <= |R| / d_i with d_i the plane spacing bounds the search
+    reach = np.ceil(np.min(np.linalg.norm(lat, axis=1)) * np.linalg.norm(np.linalg.inv(lat), axis=0) + 1.0e-9).astype(int)
+    m = np.stack(np.meshgrid(*(np.arange(-n, n + 1) for n in reach), indexing="ij"), axis=-1).reshape(-1, 3)
+    length = np.linalg.norm(m[np.any(m != 0, axis=1)] @ lat, axis=1)
+    return 0.5 * float(np.min(length))
 
 
 def compute_spin_dipolar_zfs_from_orbitals(
@@ -1891,6 +1938,11 @@ def compute_spin_dipolar_zfs_from_orbitals(
                     c_ij = dv_A3 * np.fft.fftn(rho_ij)
                     w_eff -= 2.0 * (np.abs(c_ij) ** 2)
 
+        # chi_ij (J_ij - K_ij) with chi = -1 for opposite spins: closed shells cancel only with their up-down exchange
+        for psi_u in up_n:
+            for psi_d in dw_n:
+                w_eff += 2.0 * np.abs(dv_A3 * np.fft.fftn(np.conj(psi_u) * psi_d)) ** 2
+
     weight_g = 4.0 * math.pi * trunc_factor * w_eff
     pref_mhz = (
         _DIPOLAR_PREFACTOR_MHZ_A3_PER_G2
@@ -1994,6 +2046,31 @@ def _anisotropic_inverse_dielectric_spherical_average(eps_tensor: np.ndarray) ->
     return float(np.sum(w_th[:, None] * w_phi * integrand)) / (4.0 * math.pi)
 
 
+def _point_charge_madelung_eV(lat: np.ndarray, eps: np.ndarray, q: int) -> float:
+    """
+    `E_iso - E_per` of a point charge `q` in a homogeneous anisotropic dielectric: Ewald sum with the splitting charge
+    `exp(-G.eps.G / 4 eta^2)`, whose `G -> 0` limit does not depend on the direction (an isotropic Gaussian does not have
+    this property, which left a dependence on its width).
+    """
+    vol, det = abs(float(np.linalg.det(lat))), float(np.linalg.det(eps))
+    rec, inv_e = 2.0 * math.pi * np.linalg.inv(lat).T, np.linalg.inv(eps)
+
+    def _vectors(cell: np.ndarray, metric: np.ndarray, r_max: float) -> np.ndarray:
+        """Lengths `sqrt(v.metric.v) <= r_max` of all non-zero vectors of the lattice `cell`."""
+        dual = np.linalg.inv(cell @ metric @ cell.T)
+        reach = [int(math.ceil(r_max * math.sqrt(float(dual[i, i])))) for i in range(3)]
+        m = np.stack(np.meshgrid(*[np.arange(-k, k + 1) for k in reach], indexing="ij"), axis=-1).reshape(-1, 3) @ cell
+        d2 = np.einsum("ni,ij,nj->n", m, metric, m)
+        return np.sqrt(d2[(d2 > 1.0e-18) & (d2 <= r_max * r_max)])
+
+    eta = math.sqrt(math.pi) * (vol / math.sqrt(det)) ** (-1.0 / 3.0)
+    x, k = _vectors(lat, inv_e, 6.0 / eta), _vectors(rec, eps, 12.0 * eta)
+    v = sum(math.erfc(eta * float(d)) / float(d) for d in x) / math.sqrt(det)
+    v += 4.0 * math.pi / vol * float(np.sum(np.exp(-k * k / (4.0 * eta * eta)) / (k * k)))
+    v -= 2.0 * eta / math.sqrt(math.pi * det) + math.pi / (vol * eta * eta)
+    return -0.5 * _E2_OVER_4PI_EPS0_EV_A * float(q * q) * v
+
+
 def compute_fnv_charge_correction(
     lattice_vectors_angstrom: np.ndarray,
     charge_state: int | float,
@@ -2011,7 +2088,7 @@ def compute_fnv_charge_correction(
     r"""
     Computes the anisotropic Freysoldt-Neugebauer-Van de Walle (`FNV`, PRL 102, 016402 (2009)) /
     Kumagai-Oba (`eFNV`, PRB 89, 195205 (2014)) finite-size electrostatic supercell correction
-    `E_corr = E_lat + q * Delta_V` [in `eV`] for a charged point defect `X^q` in pure NumPy:
+    `E_corr = E_lat - q * Delta_V` [in `eV`] for a charged point defect `X^q` in pure NumPy:
 
     1. **Anisotropic Lattice Image-Charge Energy (`E_lat`)**:
        - Evaluates `E_iso^model - E_per^model` for a localized Gaussian charge
@@ -2022,7 +2099,7 @@ def compute_fnv_charge_correction(
          zero-average Gaussian baseline `-2\pi q^2 \sigma_G^2 / (\bar{\varepsilon} \Omega)` so
          `E_lat` equals the exact point-charge anisotropic Madelung energy `\alpha q^2 / (2 \varepsilon L)`
          independently of `\sigma_G`!
-    2. **Electrostatic Potential Alignment (`q * Delta_V`)**:
+    2. **Electrostatic Potential Alignment (`-q * Delta_V`: a rigid shift `+C` of the potential raises `E_tot[q]` by `q C`)**:
        - Supports both Kumagai-Oba atomic-site potentials (`sample_positions_cart_A` shape `(N_atoms, 3)`)
          and 3D volumetric `.cube` grids (from Quantum ESPRESSO `pp.x` `plot_num = 11`).
        - Explicitly handles QE's electron-energy sign convention:
@@ -2145,13 +2222,13 @@ def compute_fnv_charge_correction(
         diff_far = dv_far - v_model_far
         delta_v_align = float(np.mean(diff_far))
         align_std_v = float(np.std(diff_far))
-        # Note: in full FNV (E_iso - E_per) + q * Delta_V, the +-g0_gauss_shift_eV cancels identically!
+        # Note: in full FNV (E_iso - E_per) - q * Delta_V, the +-g0_gauss_shift_eV cancels identically!
         e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
-        e_align_report = q * delta_v_align - g0_gauss_shift_eV
-        e_tot_corr = (e_iso_eV - e_per_eV) + q * delta_v_align
+        e_align_report = -q * delta_v_align - g0_gauss_shift_eV
+        e_tot_corr = (e_iso_eV - e_per_eV) - q * delta_v_align
     else:
         # Pure point-charge Madelung lattice correction: E_lat,PC = (E_iso - E_per) + 2*pi*q^2*sigma^2 / (eps * Omega)
-        e_lat_report = (e_iso_eV - e_per_eV) + g0_gauss_shift_eV
+        e_lat_report = _point_charge_madelung_eV(lat, eps_mat, q)
         e_align_report = 0.0
         e_tot_corr = e_lat_report
 
@@ -2168,7 +2245,7 @@ def compute_fnv_charge_correction(
             source="equipoise_native_efnv",
             convention=(
                 "Anisotropic Kumagai-Oba / FNV electrostatic supercell correction "
-                "E_corr = (E_iso - E_per) + q * Delta_V [eV]"
+                "E_corr = (E_iso - E_per) - q * Delta_V [eV]"
             ),
             reference="Freysoldt et al., PRL 102, 016402 (2009); Kumagai & Oba, PRB 89, 195205 (2014)",
             unit="eV",

@@ -1137,11 +1137,19 @@ class GaussianOrbitalFrame(UnitaryFrame):
             return u_many
 
         # General SO(2P) via real skew-symmetric generator log(O) using eigendecomposition of O
+        # Eigenvalue -1 (even-dimensional eigenspace since det O = 1): rotate its real basis pairwise by pi. `np.angle` gives +pi for
+        # both partners there, and the real part of the logarithm would drop them.
+        _, sv_m, vh_m = np.linalg.svd(self.majorana_ortho + np.eye(2 * p))
+        q_neg = vh_m[sv_m < 1.0e-9].T
+        o_reg = self.majorana_ortho @ (np.eye(2 * p) - 2.0 * q_neg @ q_neg.T)
+        k_pi = np.zeros((2 * p, 2 * p), dtype=np.float64)
+        for c in range(0, q_neg.shape[1] - 1, 2):
+            k_pi += math.pi * (np.outer(q_neg[:, c + 1], q_neg[:, c]) - np.outer(q_neg[:, c], q_neg[:, c + 1]))
         with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            ew, vecs = np.linalg.eig(self.majorana_ortho.astype(np.complex128))
+            ew, vecs = np.linalg.eig(o_reg.astype(np.complex128))
             angles = np.angle(ew)
             k_gen = np.real(vecs @ np.diag(1j * angles) @ np.linalg.inv(vecs))
-        k_gen = 0.5 * (k_gen - k_gen.T)
+        k_gen = 0.5 * (k_gen - k_gen.T) + k_pi
         # U_G^dag gamma_a U_G = (e^K gamma)_a with U_G = exp(+(1/4) sum_{a,b} K_{ab} gamma_a gamma_b)
         # Check: [(1/4) sum K_{cd} gamma_c gamma_d, gamma_a] = -sum_c K_{ac} gamma_c => e^{-ad} gamma_a = (e^K gamma)_a!
         gen_mat = np.zeros((dim, dim), dtype=np.complex128)
@@ -1420,8 +1428,9 @@ def _solve_fermionic_rhf(
         for sa, sb, _, _, _ in mm.interlayer_vertical_rungs():
             h_kin[sa, sb] -= mm.t_perp
             h_kin[sb, sa] -= mm.t_perp
-        h1_u = h_kin - 0.5 * mm.hz * np.eye(L)
-        h1_d = h_kin + 0.5 * mm.hz * np.eye(L)
+        hz_layer = np.array([mm.hz + mm.layer_fields[mm.site_coords(s)[2]] for s in range(L)], dtype=np.float64)
+        h1_u = h_kin - 0.5 * np.diag(hz_layer)
+        h1_d = h_kin + 0.5 * np.diag(hz_layer)
         u_vec = np.full(L, mm.U if use_interactions else 0.0, dtype=np.float64)
         v_mat = np.zeros((L, L), dtype=np.float64)
         j_mat = np.zeros((L, L), dtype=np.float64)
@@ -1863,6 +1872,10 @@ def run_framed_experiment(
     """
     t0 = time.perf_counter()
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    if sp.family == "custom_fermion_lattice":
+        raise ValueError("run_framed_experiment does not fix the particle numbers of custom_fermion_lattice; use run_experiment.")
+    if sp.vacancy_sites and (isinstance(frame, GaussianOrbitalFrame) or (isinstance(frame, str) and "gaussian" in frame.lower())):
+        raise ValueError("Gaussian orbital frames do not support vacancy_sites: the orbitals would mix in the empty sites.")
     if sp.is_spin1 or sp.is_bosonic:
         raise ValueError(
             f"Qubit/fermion UnitaryFrame solver targets d = 2 models (got {sp.family!r} with d = {sp.local_hilbert_dim})."
@@ -2226,7 +2239,7 @@ def run_framed_experiment(
             )
             for ax in ("x", "y", "z")
         ]
-        obs["mag_111"] = float(sum(mag_xyz)) / math.sqrt(3.0)
+        obs["mag_111"] = 0.5 * float(sum(mag_xyz)) / math.sqrt(3.0)  # <S> = <sigma> / 2, as in run_experiment
 
     sector_preserved: bool | None = None
     if is_fermion_sector or fam == "kondo_lattice_1d":

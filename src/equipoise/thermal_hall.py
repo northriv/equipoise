@@ -58,7 +58,7 @@ interacting and bosonic thermal Hall regimes in pure Python + NumPy (zero `scipy
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
@@ -183,8 +183,13 @@ def _symplectic_berry_curvature_and_c2_hall(
     forced_multiplet_groups: Sequence[Tuple[int, ...]] | None = None,
     sticking_gap_tol_meV: float = 1.0e-3,
     interlayer_spacing_angstrom: float | None = None,
+    site_phases: Tuple[np.ndarray, np.ndarray] | None = None,
 ) -> Dict[str, Any]:
     """
+    `site_phases = (tau . b1, tau . b2)` (one entry per site of the cell) names the atom positions behind the periodic vectors
+    `psi(q) = exp(i tau . q) u(q)`. The Berry curvature is the one of `u(q)`: at finite temperature it is weighted with the band
+    energy, and the curvature of `psi` would depend on which equivalent atom is listed in the unit cell.
+
     Shared 4-corner-symmetrized symplectic FHS / Cayley non-Abelian Wilson-loop engine for any
     `2M x M` Bloch-periodic Colpa particle bundle `psi_grid` of shape `(nk, nk, 2M, M)` satisfying
     `psi_grid^dag @ Sigma_z @ psi_grid = I_M` and strictly positive band energies `omega_grid_meV`
@@ -201,6 +206,10 @@ def _symplectic_berry_curvature_and_c2_hall(
         np.roll(np.roll(psi_grid, -1, axis=0), -1, axis=1),
         np.roll(psi_grid, -1, axis=1),
     ]
+    if site_phases is not None:
+        s1 = np.exp(-1.0j * np.tile(np.asarray(site_phases[0], dtype=np.float64), 2) / nk1)[None, None, :, None]
+        s2 = np.exp(-1.0j * np.tile(np.asarray(site_phases[1], dtype=np.float64), 2) / nk2)[None, None, :, None]
+        p_corners = [p_corners[0], p_corners[1] * s1, p_corners[2] * s1 * s2, p_corners[3] * s2]
     w_corners = np.stack(
         [
             omega_grid_meV,
@@ -440,6 +449,65 @@ def compute_magnon_thermal_hall(
     torque_tol_meV: float = 1.0e-7,
 ) -> MagnonThermalHallResult:
     """
+    2D Matsumoto-Murakami-Shindou topological magnon thermal Hall conductance
+    `(kappa_xy^{2D}(T) / T) / (kappa_0 / T)` and integer symplectic Chern numbers of a periodic 2D
+    `LinearSpinWaveModel`.
+
+    The Brillouin-zone sum converges as `1 / nk^2`: the conductance is extrapolated from `nk // 2` and `nk`
+    (`nk >= 16`), with a warning where the extrapolation still changes it by more than 5 %.
+    """
+    kw: Dict[str, Any] = dict(
+        interlayer_spacing_angstrom=interlayer_spacing_angstrom,
+        min_gap_tol_meV=min_gap_tol_meV,
+        sticking_gap_tol_meV=sticking_gap_tol_meV,
+        torque_tol_meV=torque_tol_meV,
+    )
+    if spin_dirs is None:
+        spin_dirs = lswt_model.find_classical_ground_state()["spin_dirs"]
+    fine = _magnon_thermal_hall_on_mesh(lswt_model, temperatures_K, spin_dirs=spin_dirs, nk=nk, **kw)
+    n1, n0 = int(nk), int(nk) // 2
+    if n0 < 8:
+        return fine
+    coarse = _magnon_thermal_hall_on_mesh(lswt_model, temperatures_K, spin_dirs=spin_dirs, nk=n0, **kw)
+    topology = [(r.band_chern_numbers, r.composite_multiplet_groups, r.composite_chern_numbers) for r in (coarse, fine)]
+    if topology[0] != topology[1]:  # band_chern_numbers is None where bands touch
+        return replace(fine, warnings=[*fine.warnings, f"Chern numbers differ between nk = {n0} and {n1}: increase nk."])
+
+    def _extra(name: str) -> Any:
+        a, b = getattr(coarse, name), getattr(fine, name)
+        return None if a is None or b is None else b + (b - a) * (n0 * n0) / float(n1 * n1 - n0 * n0)
+
+    new = {name: _extra(name) for name in _HALL_MESH_FIELDS}
+    k_f, k_x = np.asarray(fine.kappa_xy_over_T_over_kappa0), np.asarray(new["kappa_xy_over_T_over_kappa0"])
+    warnings = list(fine.warnings)
+    if float(np.max(np.abs(k_x - k_f))) > 0.05 * float(np.max(np.abs(k_x))):
+        warnings.append(f"kappa_xy is not converged at nk = {n1}: the extrapolation in 1 / nk^2 changes it by more than 5 %.")
+    return replace(fine, warnings=warnings, **new)
+
+
+_HALL_MESH_FIELDS = (
+    "kappa_xy_over_T_over_kappa0",
+    "kappa_xy_2d_over_T_W_per_K2",
+    "kappa_xy_2d_W_per_K",
+    "kappa_xy_2d_high_T_asymptote_W_per_K",
+    "high_T_T_times_kappa_over_kappa0_K",
+    "kappa_xy_3d_over_T_W_per_K2_m",
+    "kappa_xy_3d_W_per_K_m",
+)
+
+
+def _magnon_thermal_hall_on_mesh(
+    lswt_model: LinearSpinWaveModel,
+    temperatures_K: Sequence[float] | np.ndarray,
+    *,
+    spin_dirs: np.ndarray | None = None,
+    nk: int = 32,
+    interlayer_spacing_angstrom: float | None = None,
+    min_gap_tol_meV: float = 1.0e-4,
+    sticking_gap_tol_meV: float = 1.0e-3,
+    torque_tol_meV: float = 1.0e-7,
+) -> MagnonThermalHallResult:
+    """
     Computes the 2D Matsumoto-Murakami-Shindou topological magnon thermal Hall conductance
     `(kappa_xy^{2D}(T) / T) / (kappa_0 / T)` and integer symplectic Chern numbers from a periodic
     2D `LinearSpinWaveModel`.
@@ -530,6 +598,7 @@ def compute_magnon_thermal_hall(
         w_grid,
         t_arr,
         sticking_gap_tol_meV=sticking_gap_tol_meV,
+        site_phases=(taus @ b1, taus @ b2),
         interlayer_spacing_angstrom=interlayer_spacing_angstrom,
     )
     return MagnonThermalHallResult(
@@ -638,7 +707,7 @@ class ShastrySutherlandTriplonThermalHall:
       - Interdimer exchange `J' \approx 3.74–3.90 meV` (`J' / J \approx 0.60–0.63 < 0.675`),
       - Intradimer DM `D_{\mathrm{intra}} \approx 0.18–0.30 meV` (in-plane perpendicular to dimer bond),
       - Interdimer out-of-plane DM `D_\perp' \approx 0.10–0.21 meV` and buckled in-plane `D_\parallel'`,
-      - `c`-axis `g_z \approx 2.28`, interlayer `c / 2 \approx 6.56 \text{\AA}` per `CuBO_3` layer.
+      - `c`-axis `g_z \approx 2.28`, interlayer `c / 2 \approx 3.325 \text{\AA}` per `CuBO_3` layer.
     """
 
     CRITICAL_DIMER_RATIO_J_PRIME_OVER_J: float = 0.675
@@ -652,7 +721,7 @@ class ShastrySutherlandTriplonThermalHall:
         D_inter_perp_meV: float = 0.18,
         D_inter_par_meV: float = 0.12,
         g_z: float = 2.28,
-        interlayer_spacing_angstrom: float | None = 6.56,
+        interlayer_spacing_angstrom: float | None = 3.325,
     ) -> None:
         j_d = float(J_dimer_meV)
         j_p = float(J_prime_meV)
@@ -1021,7 +1090,7 @@ def compute_triplon_thermal_hall(
     zeeman_z_meV: float | None = None,
     g_z: float = 2.28,
     nk: int = 28,
-    interlayer_spacing_angstrom: float | None = 6.56,
+    interlayer_spacing_angstrom: float | None = 3.325,
 ) -> TriplonThermalHallResult:
     """Convenience entry point for `ShastrySutherlandTriplonThermalHall.solve_thermal_hall(...)`."""
     solver = ShastrySutherlandTriplonThermalHall(
@@ -1170,9 +1239,19 @@ def compute_open_cluster_kubo_thermal_hall(
         cov_det = float(np.linalg.det(centered.T @ centered))
         if cov_det <= 1.0e-16:
             raise ValueError("2D site_positions are collinear; transverse xy Hall area vanishes.")
-        span_x = max(0.5, float(np.max(r_xy[:, 0]) - np.min(r_xy[:, 0])))
-        span_y = max(0.5, float(np.max(r_xy[:, 1]) - np.min(r_xy[:, 1])))
-        area_2d = max(0.5 * float(p_sites), span_x * span_y)
+        # Area of the convex hull of the sites: kappa_xy must not depend on the unit of length
+        pts = sorted({(float(x), float(y)) for x, y in centered})
+        hull: List[Tuple[float, float]] = []
+        for chain in (pts, pts[::-1]):
+            part: List[Tuple[float, float]] = []
+            for c in chain:
+                while len(part) > 1 and (part[-1][0] - part[-2][0]) * (c[1] - part[-2][1]) <= (part[-1][1] - part[-2][1]) * (
+                    c[0] - part[-2][0]
+                ):
+                    part.pop()
+                part.append(c)
+            hull += part[:-1]
+        area_2d = 0.5 * abs(sum(a[0] * b[1] - a[1] * b[0] for a, b in zip(hull, hull[1:] + hull[:1])))
     else:
         area_2d = float(cluster_area)
         if area_2d <= 0.0:
@@ -1460,7 +1539,7 @@ def verify_thermal_hall_solvable_limits(
     # 1. Polarized Kagome FM+DM: Colpa 6x6 vs independent 3x3 exact S_tot^z = N/2 - 1 spin-flip Bloch Hamiltonian
     j_fm, dz, hz = 1.0, 0.25, 0.40
     mod_kag, n_kag = build_kagome_ferromagnet_dm_lswt(J_fm_meV=j_fm, Dm_z_meV=dz, field_z_meV=hz)
-    res_colpa = compute_magnon_thermal_hall(mod_kag, temps, spin_dirs=n_kag, nk=nk)
+    res_colpa = _magnon_thermal_hall_on_mesh(mod_kag, temps, spin_dirs=n_kag, nk=nk)  # same mesh as psi_1mag, not extrapolated
 
     b1, b2, _ = _reciprocal_2d_vectors(mod_kag.lattice_vectors, "exact_1magnon_check")
     taus = mod_kag.sublattice_positions
@@ -1492,7 +1571,7 @@ def verify_thermal_hall_solvable_limits(
             ph = np.exp(1.0j * (taus @ qv))
             psi_1mag[i, j, :3, :] = ph[:, None] * vs
 
-    core_1mag = _symplectic_berry_curvature_and_c2_hall(psi_1mag, w_1mag, temps)
+    core_1mag = _symplectic_berry_curvature_and_c2_hall(psi_1mag, w_1mag, temps, site_phases=(taus @ b1, taus @ b2))
     band_err_1mag = float(np.max(np.abs(w_1mag - res_colpa.omega_grid_meV)))
     kxy_err_1mag = float(np.max(np.abs(core_1mag["kappa_xy_over_T_over_kappa0"] - res_colpa.kappa_xy_over_T_over_kappa0)))
 

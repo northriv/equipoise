@@ -35,7 +35,7 @@ spin representations) and `equipoise.symmetry` (`SO(3) \to SU(2)` spin-space lif
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
@@ -549,6 +549,13 @@ def screen_defect_symmetry(
         ground_states = [parsed_states[0]]
     gnd = ground_states[0]
 
+    if not any(isinstance(m, (Mapping, DefectManifoldSpec)) for m in manifolds):
+        # Terms given by symbol only: the excited state of the optical cycle is the first one with the spin of the ground state
+        first = next((s for s in parsed_states if s is not gnd and abs(s.spin - gnd.spin) < 1.0e-9), None)
+        if first is not None:
+            parsed_states = [
+                s if s is gnd else replace(s, role="excited" if s is first else "intermediate") for s in parsed_states
+            ]
     vib_keys = [_match_irrep_key(pg, vir) for vir in vibronic_irreps]
     n_g = float(len(pg.elements_o3))
 
@@ -712,7 +719,9 @@ def screen_defect_symmetry(
                 for cr in channel_rows:
                     hl = cr["from_sublevel"] if high_is_i else cr["to_sublevel"]
                     mult_sig[hl] = mult_sig.get(hl, ()) + (int(cr["soc_coupling_multiplicity"]),)
-                sublevel_split_and_distinct = len(set(mult_sig.values())) >= 2
+                # Equal multiplicities do not make two rates equal: sublevels that zero-field splitting separates are not
+                # related by symmetry, so an open channel is enough for them to differ (e.g. S = 3/2 in C2v, Cs, Ci)
+                sublevel_split_and_distinct = len(mult_sig) >= 2
 
             is_spin_selective = bool(electronic_selective or sublevel_split_and_distinct)
             if is_spin_selective:

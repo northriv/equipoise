@@ -7,7 +7,8 @@ Verifies that `benchmark_frames` evaluates candidate unitary frames by equal-`ch
 equal-wall-time physical energy error, `sigma_H^2 / P^2` variance, observable residuals,
 fermion-parity drift, and Pauli locality (`M_eff / M_0`, `Span_eff / Span_0`), honestly
 distinguishing:
-  - `"strict_win"` (magnetic-field Kitaev stabilizer frame, 12-coset `t-V` chain, Kondo hybrid `(12,4,4)`),
+  - `"strict_win"` (beats both equal-`chi` and equal-wall-time MPS when equal-wall-time MPS is run),
+  - `"equal_chi_win"` (beats equal-`chi` MPS when no equal-wall-time MPS run is requested),
   - `"neutral_no_gain"` (4-coset `U(1)_N` on 1D spinless `t-V` chain),
   - `"entanglement_only_trap"` (2D `2x2x2` multilayer Hubbard where Schmidt entropy drops while
     2D Jordan-Wigner Pauli span stretches and variational energy worsens vs equal-`chi` MPS).
@@ -83,8 +84,9 @@ class TestFrameBenchmark(unittest.TestCase):
             ],
         )
         by_kit = {c["name"]: c for c in rep_kit["candidates"]}
-        self.assertEqual(by_kit["clifford_flux_dual"]["verdict"], "strict_win")
-        self.assertEqual(rep_kit["recommended_frame"], "clifford_flux_dual")
+        self.assertEqual(by_kit["clifford_flux_dual"]["verdict"], "equal_chi_win")
+        self.assertEqual(rep_kit["recommended_frame"], "identity_mps")
+        self.assertEqual(rep_kit["recommended_equal_chi_frame"], "clifford_flux_dual")
         self.assertLess(
             by_kit["clifford_flux_dual"]["ed_abs_energy_error_per_unit"],
             by_kit["identity_mps"]["ed_abs_energy_error_per_unit"],
@@ -103,8 +105,9 @@ class TestFrameBenchmark(unittest.TestCase):
             use_cpp=False,
         )
         by_klm = {c["name"]: c for c in rep_klm["candidates"]}
-        self.assertEqual(by_klm["clifford_hybrid_12_4_4"]["verdict"], "strict_win")
-        self.assertEqual(rep_klm["recommended_frame"], "clifford_hybrid_12_4_4")
+        self.assertEqual(by_klm["clifford_hybrid_12_4_4"]["verdict"], "equal_chi_win")
+        self.assertEqual(rep_klm["recommended_frame"], "identity_mps")
+        self.assertEqual(rep_klm["recommended_equal_chi_frame"], "clifford_hybrid_12_4_4")
         self.assertLess(by_klm["clifford_hybrid_12_4_4"]["entropy_ratio_vs_mps"], 0.65)
         self.assertLess(by_klm["clifford_hybrid_12_4_4"]["fermion_parity_drift"], 1e-4)
 
@@ -135,7 +138,8 @@ class TestFrameBenchmark(unittest.TestCase):
             include_equal_time_mps=False,
             use_cpp=False,
         )
-        self.assertEqual(rep_dimer["recommended_frame"], "clifford_z2f_12coset")
+        self.assertEqual(rep_dimer["recommended_frame"], "identity_mps")
+        self.assertEqual(rep_dimer["recommended_equal_chi_frame"], "clifford_z2f_12coset")
 
         # 2. On 2x2x2 2D bilayer with finite in-plane hopping, if 12-coset CAMPS lowers entropy while energy is higher
         #    than equal-chi MPS, FrameBenchmark MUST flag 'entanglement_only_trap' and recommend 'identity_mps'!

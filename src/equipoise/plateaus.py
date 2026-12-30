@@ -1852,17 +1852,26 @@ def _lanczos_lowest_eigenpairs(
     max_iter: int = 180,
     tol: float = 1.0e-12,
     seed: int = 42,
+    orthogonal_to: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Full-reorthogonalized Lanczos solver returning `(lowest_evals, ground_eigenvector)`."""
+    """
+    Full-reorthogonalized Lanczos solver returning `(lowest_evals, ground_eigenvector)`.
+
+    One start vector finds one state of a degenerate level, so for `k_eigs >= 2` a second run in the space orthogonal to the
+    ground state supplies the second level (the same energy when the ground state is degenerate).
+    """
     rng = np.random.default_rng(seed)
     if dtype == np.complex128:
         v0 = rng.normal(size=dim) + 1j * rng.normal(size=dim)
     else:
         v0 = rng.normal(size=dim)
     v0 = np.asarray(v0, dtype=dtype)
+    fixed: List[np.ndarray] = [] if orthogonal_to is None else [np.asarray(orthogonal_to, dtype=dtype)]
+    for fv in fixed + fixed:
+        v0 = v0 - np.vdot(fv, v0) * fv
     v0 /= float(np.linalg.norm(v0))
 
-    n_steps = min(int(max_iter), dim)
+    n_steps = min(int(max_iter), dim - len(fixed))
     basis: List[np.ndarray] = [v0]
     alphas: List[float] = []
     betas: List[float] = []
@@ -1880,7 +1889,7 @@ def _lanczos_lowest_eigenpairs(
         v_nxt = w / b_val
         # Two-pass classical Gram-Schmidt against Krylov basis
         for _ in range(2):
-            for bv in basis:
+            for bv in fixed + basis:
                 v_nxt = v_nxt - np.vdot(bv, v_nxt) * bv
         nrm = float(np.linalg.norm(v_nxt))
         if nrm < 1.0e-13:
@@ -1905,6 +1914,8 @@ def _lanczos_lowest_eigenpairs(
             prev_e0 = float(ev_chk[0])
 
     m_k = len(alphas)
+    if m_k == 0:
+        return np.zeros(0, dtype=np.float64), np.zeros(dim, dtype=dtype)
     t_tri = np.diag(np.asarray(alphas, dtype=np.float64))
     if betas:
         b_arr = np.asarray(betas, dtype=np.float64)
@@ -1916,7 +1927,14 @@ def _lanczos_lowest_eigenpairs(
         if abs(float(coeff)) > 1.0e-16:
             gs += coeff * basis[idx_b]
     gs /= max(1.0e-15, float(np.linalg.norm(gs)))
-    return np.asarray(ev[: min(m_k, max(k_eigs, 4))], dtype=np.float64), gs
+    lowest = np.asarray(ev[: min(m_k, max(k_eigs, 4))], dtype=np.float64)
+    if k_eigs >= 2 and orthogonal_to is None and dim >= 2:
+        second, _ = _lanczos_lowest_eigenpairs(
+            apply_h, dim, dtype=dtype, k_eigs=1, max_iter=max_iter, tol=tol, seed=seed + 1009, orthogonal_to=gs
+        )
+        lowest = np.concatenate((lowest[:1], second[: max(k_eigs, 4) - 1]))
+        lowest[1:] = np.maximum(lowest[1:], lowest[0])
+    return lowest, gs
 
 
 # ============================================================================
@@ -2670,8 +2688,11 @@ def solve_magnetization_plateaus(
             if ju_norm in ("j", "exchange", "dimensionless"):
                 raise ValueError("j_coupling_unit must be a physical energy/temperature unit such as 'meV' or 'K'.")
             # 1 model unit of J corresponds to `j_coupling_value` in `j_coupling_unit` (`meV` or `K`)
+            # An energy scale is positive: `J = -1` with `j_coupling_value = -1 K` and with `+1 K` name the same ferromagnet
             j_ref_model = abs(float(base_mod.J)) if abs(float(base_mod.J)) > 1.0e-12 else 1.0
-            j_phys_mev = float(energy_to_mev(float(j_coupling_value), j_coupling_unit))
+            j_phys_mev = abs(float(energy_to_mev(float(j_coupling_value), j_coupling_unit)))
+            if float(j_coupling_value) < 0.0 and float(base_mod.J) > 1.0e-12:
+                raise ValueError("j_coupling_value is negative but the model has J > 0; give the sign of the exchange in the model.")
             e_scale_mev = j_phys_mev / j_ref_model
         elif eu_norm not in ("j", "exchange", "dimensionless", "model"):
             eu_lookup = "j" if eu_norm in ("joule", "joules") else energy_unit
@@ -2901,6 +2922,7 @@ def scan_field_magnetization(
     m_over_msat: List[float] = []
     variances: List[float] = []
     chosen_solver = ""
+    s_z_to_m = 1.0 if base_sp.is_spin1 else 2.0  # <S^z> per site over the spin length
 
     for idx_f, h_val in enumerate(f_arr):
         d_sp = base_sp.to_dict()
@@ -2911,16 +2933,29 @@ def scan_field_magnetization(
         d_sp["B_cryst"] = None
         d_sp["B_spherical_cryst"] = None
         d_sp["B_cubic"] = (float(h_val * u_ax[0]), float(h_val * u_ax[1]), float(h_val * u_ax[2]))
-        sp_h = SpinModelSpec.from_dict(d_sp)
-
-        res = run_experiment(
-            sp_h,
-            solver=solver,
-            chi_max=chi_max,
-            n_sweeps=n_sweeps,
-            compute_gap=False,
-            seed=seed + 13 * idx_f,
-        )
+        # Spin-1 chains solve one S^z sector at a time: compare all of them for a field along z, none otherwise
+        if base_sp.is_spin1:
+            n_s1 = int(base_sp.resolved_n_sites()) - len(base_sp.vacancy_sites or ())
+            d_sp["two_sz"] = None
+            along_z = float(np.hypot(u_ax[0], u_ax[1])) < 1.0e-12 or h_val == 0.0
+            sector_list: List[Any] = list(range(-n_s1, n_s1 + 1)) if along_z else [None]
+        else:
+            sector_list = ["as given"]
+        res = None
+        for sec in sector_list:
+            if sec != "as given":
+                d_sp["sz_target"] = sec
+            cand = run_experiment(
+                SpinModelSpec.from_dict(d_sp),
+                solver=solver,
+                chi_max=chi_max,
+                n_sweeps=n_sweeps,
+                compute_gap=False,
+                seed=seed + 13 * idx_f,
+            )
+            if res is None or float(cand["observables"]["energy"]) < float(res["observables"]["energy"]) - 1.0e-10:
+                res = cand
+        assert res is not None
         chosen_solver = str(res["solver"])
         obs = res["observables"]
         energies.append(float(obs["energy"]))
@@ -2931,12 +2966,12 @@ def scan_field_magnetization(
             m_over_msat.append(float(obs["magnetization_m_over_msat"]))
         elif all(k in obs for k in ("mx", "my", "mz")):
             m_vec = np.array([float(obs["mx"]), float(obs["my"]), float(obs["mz"])], dtype=np.float64)
-            m_over_msat.append(2.0 * float(np.dot(u_ax, m_vec)))
+            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
         elif "mag_xyz" in obs and obs["mag_xyz"] is not None and len(obs["mag_xyz"]) == 3:
             m_vec = np.asarray(obs["mag_xyz"], dtype=np.float64).reshape(3)
-            m_over_msat.append(2.0 * float(np.dot(u_ax, m_vec)))
+            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
         elif "local_sz" in obs and abs(u_ax[2]) > 0.999999:
-            m_over_msat.append(2.0 * float(np.mean(obs["local_sz"])))
+            m_over_msat.append(s_z_to_m * float(np.mean(obs["local_sz"])))
         else:
             # Finite-difference fallback if solver didn't return vector magnetization
             m_over_msat.append(float("nan"))
@@ -2967,9 +3002,9 @@ def simulate_plateau_nmr_spectrum(
     hyperfine_T_per_muB: float | Sequence[float] | np.ndarray = -10.0,
     probe_geometry: str = "onsite",  # "onsite", "dimer_bridging", "bond_midpoint", or custom `ligand_couplings`
     ligand_couplings: Sequence[Sequence[Tuple[int, float | np.ndarray]]] | None = None,
-    g_tensor: float | Sequence[float] | np.ndarray = 2.0,
+    g_tensor: float | Sequence[float] | np.ndarray | None = None,
     pinning_field: float | None = None,
-    pinning_sublattice: int = 0,
+    pinning_sublattice: int | None = None,
     interior_margin: float = 0.0,
     nu_Q_MHz: float = 0.0,
     eta: float = 0.0,
@@ -3021,10 +3056,29 @@ def simulate_plateau_nmr_spectrum(
     is_full_torus = (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic") or (
         base_mod.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS
     )
+    if g_tensor is None:
+        if not isinstance(spec_or_model, FrustratedSpin2DModel):  # the rule of solve_magnetization_plateaus
+            from .thermo_dynamics import _resolve_spin_g_tensor
+
+            g_tensor = _resolve_spin_g_tensor(sp, None, is_spin1=False)
+        elif np.allclose(base_mod.g_tensor, np.eye(3, dtype=np.float64), atol=1.0e-15):
+            g_tensor = 2.0
+        else:
+            g_tensor = np.asarray(base_mod.g_tensor, dtype=np.float64)
+    if pinning_sublattice is None:
+        pinning_sublattice = int(base_mod.pinning_sublattice)
+    if pinning_field is None and abs(float(base_mod.pinning_field)) > 1.0e-15:
+        pinning_field = float(base_mod.pinning_field)
+    if float(np.hypot(base_mod.eff_field[0], base_mod.eff_field[1])) > 1.0e-12:
+        raise ValueError("simulate_plateau_nmr_spectrum needs a field along z: a transverse field breaks the S^z sector of the plateau.")
     if pinning_field is None:
         j_scale = max(abs(base_mod.J), abs(base_mod.J_prime), 1.0e-3)
         pin_used = (0.01 * j_scale) if (is_full_torus and oya["oya_min_supercell_factor_k_ssb"] > 1 or (is_full_torus and base_mod.family == "shastry_sutherland_2d" and float(oya["target_m_over_msat_float"]) > 0.0)) else 0.0
         auto_pinned = abs(pin_used) > 0.0
+        if auto_pinned and base_mod.family != "shastry_sutherland_2d":
+            # The minority sublattice of the up-up-down plateau points down. The pin has to beat the splitting of the finite
+            # torus (0.08 J on 12 sites), or the ground state stays a mixture of the three patterns.
+            pin_used = -0.3 * j_scale
     else:
         pin_used = float(pinning_field)
         auto_pinned = False
@@ -3064,6 +3118,7 @@ def simulate_plateau_nmr_spectrum(
             pinning_field=pin_used,
             pinning_sublattice=pinning_sublattice,
         )
+        mod_calc.local_hz = np.asarray(base_mod.local_hz, dtype=np.float64).copy()
     sec_res = mod_calc.exact_u1_sector_ed(
         n_down=nd_target,
         include_zeeman=True,

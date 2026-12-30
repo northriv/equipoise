@@ -225,6 +225,7 @@ sp_tri = eq.SpinModelSpec(family="triangular_2d", cluster_preset="bernu_12", J=1
 plat = eq.solve_magnetization_plateaus(sp_tri)
 nmr_uud = eq.simulate_plateau_nmr_spectrum(sp_tri, target_m_over_msat=(1, 3), isotope="59Co", b_ext_T=10.0, hyperfine_T_per_muB=-5.0)
 assert nmr_uud["num_distinct_nmr_sites"] == 2  # 2:1 (8 up : 4 down) bimodal uud splitting
+assert [g["multiplicity"] for g in nmr_uud["sublattice_internal_fields"]] == [8, 4]
 
 # 5. Zero-overhead arbitrary crystal graphs (z=5 Ghosh-Shastry Maple-Leaf & full pair-hopping Kanamori 2-orbital chain)
 g_maple = eq.CrystalSpinGraph.maple_leaf_2d(2, 1, J_dimer=2.5, J_tri=1.0, J_hex=1.0, bc_x="periodic", bc_y="periodic")

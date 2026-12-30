@@ -90,7 +90,7 @@ from .units import (
 TRIGONAL_C3_TO_CUBIC_MATRIX: np.ndarray = CRYST_TO_CUBIC_MATRIX.copy()
 
 
-def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0) -> np.ndarray:
+def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0, frame: np.ndarray | None = None) -> np.ndarray:
     """
     Converts spherical angles `(theta_deg, phi_deg)` measured from the trigonal `C_3` (`c || [111]`)
     axis (`theta = 0` along `Z_c3 = [1, 1, 1]/sqrt(3)`; `theta = 90, phi = 0` along
@@ -101,19 +101,25 @@ def direction_c3_to_cubic(theta_deg: float = 0.0, phi_deg: float = 0.0) -> np.nd
     ph = math.radians(float(phi_deg))
     st = math.sin(th)
     v_c3 = np.array([st * math.cos(ph), st * math.sin(ph), math.cos(th)], dtype=np.float64)
-    return TRIGONAL_C3_TO_CUBIC_MATRIX @ v_c3
+    return (TRIGONAL_C3_TO_CUBIC_MATRIX if frame is None else frame) @ v_c3
+
+
+def _c3_frame(shell: str) -> np.ndarray:
+    """Axes (columns) of the C3 frame: the Stevens parameters B43, B63 of a rare-earth ion describe a C3 axis along z; for d ions it is [111]."""
+    return np.eye(3) if str(shell).strip().lower() in _RARE_EARTH_ALIASES else TRIGONAL_C3_TO_CUBIC_MATRIX
 
 
 def field_c3_to_cubic(
     b_mag_T: float,
     theta_deg: float = 0.0,
     phi_deg: float = 0.0,
+    frame: np.ndarray | None = None,
 ) -> Tuple[float, float, float]:
     """
     Converts magnetic field magnitude `b_mag_T` [in `Tesla`] and polar/azimuthal angles
     `(theta_deg, phi_deg)` relative to the trigonal `C_3` (`c || [111]`) axis into cubic `(Bx, By, Bz)`.
     """
-    vec = float(b_mag_T) * direction_c3_to_cubic(theta_deg=theta_deg, phi_deg=phi_deg)
+    vec = float(b_mag_T) * direction_c3_to_cubic(theta_deg=theta_deg, phi_deg=phi_deg, frame=frame)
     return (float(vec[0]), float(vec[1]), float(vec[2]))
 
 
@@ -420,6 +426,7 @@ class OperatorDictionary:
     zfs_E_meV: float
     van_vleck_chi_ion_muB2_per_meV: np.ndarray  # 3x3 tensor in [mu_B^2 / meV]
     van_vleck_chi_emu_per_mol: np.ndarray  # 3x3 tensor in [emu / mol]
+    van_vleck_ion_by_state: np.ndarray | None = None
 
     def project_operator(self, op_micro: np.ndarray) -> np.ndarray:
         """Maps any microscopic operator `O_micro` (`D x D`) into the gauge-fixed effective space."""
@@ -2334,6 +2341,13 @@ class SingleIonResult:
                 float(np.real(np.trace(m_ops_eig[a] @ m_ops_eig[a]))) / float(self.dim)
                 for a in range(3)
             ]
+            if not isinstance(self.model, RareEarthJMultipletCEF):
+                # The full d^n space reaches several eV: its trace is not the Curie constant of the ion below ~1000 K.
+                # Take C = T chi_0(T) at room temperature.
+                beta_ref = 1.0 / (KB_MEV_PER_K * 300.0)
+                b_ref = np.exp(-beta_ref * e_vals)
+                k_ref = np.exp(-beta_ref * e_min_mat) / float(np.sum(b_ref)) * _expm1c(-beta_ref * abs_de_mat)
+                m2_trace = [float(np.sum(k_ref * s_ab[a, a])) for a in range(3)]
             lam_diag = np.array(
                 [
                     (mf_arr[a] / (CHI_ION_MEV_TO_EMU_PER_MOL * m2_trace[a] / KB_MEV_PER_K))
@@ -2377,7 +2391,7 @@ class SingleIonResult:
         if t_k <= 0.0:
             raise ValueError(f"temperature_K must be positive, got {t_k}")
         if direction_c3_deg is not None:
-            d_vec = direction_c3_to_cubic(float(direction_c3_deg[0]), float(direction_c3_deg[1]))
+            d_vec = direction_c3_to_cubic(float(direction_c3_deg[0]), float(direction_c3_deg[1]), _c3_frame(self.spec.shell))
         else:
             d_vec = np.asarray(direction, dtype=np.float64)
         d_norm = float(np.linalg.norm(d_vec))
@@ -2403,6 +2417,7 @@ class SingleIonResult:
                     float(self.spec.b_field_c3_spherical[0]),
                     float(self.spec.b_field_c3_spherical[1]),
                     float(self.spec.b_field_c3_spherical[2]),
+                    _c3_frame(self.spec.shell),
                 ),
                 dtype=np.float64,
             )
@@ -2461,6 +2476,7 @@ class SingleIonResult:
                 float(b_field_c3_spherical[0]),
                 float(b_field_c3_spherical[1]),
                 float(b_field_c3_spherical[2]),
+                _c3_frame(self.spec.shell),
             )
         else:
             bx, by, bz = float(b_field_T[0]), float(b_field_T[1]), float(b_field_T[2])
@@ -2471,6 +2487,7 @@ class SingleIonResult:
                     float(self.spec.b_field_c3_spherical[0]),
                     float(self.spec.b_field_c3_spherical[1]),
                     float(self.spec.b_field_c3_spherical[2]),
+                    _c3_frame(self.spec.shell),
                 ),
                 dtype=np.float64,
             )
@@ -2531,10 +2548,18 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
             ks = str(k).strip()
             if ks.startswith(("B2", "B4", "B6", "O2", "O4", "O6")) and ks not in ("B4", "B6"):
                 stevens_mev[ks] = energy_to_mev(float(v), unit)
+        unknown_4f = sorted(
+            str(k)
+            for k in cf
+            if str(k) not in ("stevens", "B4", "B6", "cubic_B4", "cubic_B6", "W", "llw_W", "x", "llw_x")
+            and not (str(k).startswith(("B2", "B4", "B6", "O2", "O4", "O6")))
+        )
+        if unknown_4f:
+            raise ValueError(f"Unknown 4f crystal_field key(s): {unknown_4f}. Use 'stevens' {{'B20': ...}}, 'B4', 'B6', or 'W' and 'x'.")
         b4 = energy_to_mev(float(cf.get("B4", cf.get("cubic_B4", 0.0))), unit)
         b6 = energy_to_mev(float(cf.get("B6", cf.get("cubic_B6", 0.0))), unit)
         llw_w = (
-            energy_to_mev(float(cf["W"]), unit)
+            energy_to_mev(float(cf.get("W", cf.get("llw_W"))), unit)
             if ("W" in cf or "llw_W" in cf) and cf.get("W", cf.get("llw_W")) is not None
             else None
         )
@@ -2672,7 +2697,7 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
             float(sp.b_field_c3_spherical[1]),
             float(sp.b_field_c3_spherical[2]),
         )
-        b_c3_vec = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
+        b_c3_vec = b_mag * direction_c3_to_cubic(th_deg, ph_deg, _c3_frame(sp.shell))
         b_cart_vec = np.asarray(sp.b_field_T, dtype=np.float64)
         if float(np.linalg.norm(b_c3_vec - b_cart_vec)) > 1.0e-12:
             raise ValueError(
@@ -2687,7 +2712,7 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
             float(sp.b_field_c3_spherical[1]),
             float(sp.b_field_c3_spherical[2]),
         )
-        b_vec_eff = b_mag * direction_c3_to_cubic(th_deg, ph_deg)
+        b_vec_eff = b_mag * direction_c3_to_cubic(th_deg, ph_deg, _c3_frame(sp.shell))
     elif sp.b_field_T is not None:
         b_vec_eff = np.asarray(sp.b_field_T, dtype=np.float64)
     if b_vec_eff is not None and float(np.linalg.norm(b_vec_eff)) > 0.0:
@@ -2736,7 +2761,9 @@ def _gauge_fix_kramers_doublet(
     # Verify Kramers orthogonality (<psi0 | Theta psi0> == 0 for Kramers ions); fallback to QR if non-Kramers doublet
     ov = complex(np.vdot(psi0, psi1))
     if abs(ov) < 1.0e-7:
-        psi1 = psi1 - ov * psi0
+        # A field splits the doublet, and Theta |0> then leaves the span of the two states: keep only its part inside
+        psi1 = v_raw @ (v_raw.conj().T @ psi1)
+        psi1 = psi1 - complex(np.vdot(psi0, psi1)) * psi0
         psi1 /= max(float(np.linalg.norm(psi1)), 1e-15)
         v_pair = np.column_stack([psi0, psi1])
     else:
@@ -2954,6 +2981,8 @@ class ProjectedMultipletResult:
             kern = p_min * beta * _expm1c(-beta * abs_de_mat)
             m0 = [float(np.sum(p * np.real(np.diag(m_ops_eig[a])))) for a in range(3)]
             chi_ion = np.einsum("nm,abnm->ab", kern, s_ab) - beta * np.outer(m0, m0)
+            if include_van_vleck and od.van_vleck_ion_by_state is not None:
+                vv_add = CHI_ION_MEV_TO_EMU_PER_MOL * np.einsum("n,nab->ab", p, od.van_vleck_ion_by_state)
             chi_tensors[idx] = (
                 CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (chi_ion + chi_ion.T) + vv_add
             )
@@ -3153,7 +3182,7 @@ def _extract_kramers_subdoublets(
     j_ops = (mod.Lx + mod.Sx, mod.Ly + mod.Sy, mod.Lz + mod.Sz)
     sm_half = spin_matrices(0.5)
     s_half_list = (sm_half["Sx"], sm_half["Sy"], sm_half["Sz"])
-    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX  # columns: X_C3, Y_C3, Z_C3 || [111]
+    r_c3 = _c3_frame(ion_result.spec.shell)  # columns: X_C3, Y_C3, Z_C3 || [111]
     z_c3 = r_c3[:, 2]
 
     out_kds: List[Dict[str, Any]] = []
@@ -3374,6 +3403,14 @@ def project_low_energy_multiplet(
                 vv_ion[a, b] = val
                 vv_ion[b, a] = val
     vv_molar = CHI_ION_MEV_TO_EMU_PER_MOL * vv_ion
+    # The same term for every kept state: the thermal average needs them all once excited kept levels are populated
+    vv_states = np.zeros((d_eff, 3, 3), dtype=np.float64)
+    if unkept_idx:
+        m_all = [v_raw.conj().T @ m_ops[a] @ v_high for a in range(3)]
+        inv_de = 1.0 / (e_high[None, :] - e_sel[:, None])
+        for a in range(3):
+            for b in range(3):
+                vv_states[:, a, b] = 2.0 * np.sum(np.real(m_all[a] * np.conj(m_all[b])) * inv_de, axis=1)
 
     eff_ops: Dict[str, np.ndarray] = {
         "H_eff_meV": h_eff,
@@ -3409,6 +3446,7 @@ def project_low_energy_multiplet(
         zfs_E_meV=zfs_e,
         van_vleck_chi_ion_muB2_per_meV=vv_ion,
         van_vleck_chi_emu_per_mol=vv_molar,
+        van_vleck_ion_by_state=vv_states[np.argsort(e_sel, kind="stable")],
     )
 
     is_exact_full = d_eff == ion_result.dim
@@ -3423,7 +3461,7 @@ def project_low_energy_multiplet(
         excitation_gap_meV=gap,
         excitation_gap_K=gap_k,
         spread_to_gap_ratio=ratio,
-        min_singular_value=1.0,
+        min_singular_value=float(np.min(np.linalg.svd(v_raw.conj().T @ v_fixed, compute_uv=False))),
         leakage_weight=0.0,
         valid_below_temperature_K=valid_t_k,
         passed_guardrail=passed,
@@ -3505,7 +3543,7 @@ def transition_table(
     my_eig = v.conj().T @ mod.My @ v
     mz_eig = v.conj().T @ mod.Mz @ v
 
-    r_c3 = TRIGONAL_C3_TO_CUBIC_MATRIX
+    r_c3 = _c3_frame(ion_result.spec.shell)
     mx_c3 = r_c3[0, 0] * mx_eig + r_c3[1, 0] * my_eig + r_c3[2, 0] * mz_eig
     my_c3 = r_c3[0, 1] * mx_eig + r_c3[1, 1] * my_eig + r_c3[2, 1] * mz_eig
     mz_c3 = r_c3[0, 2] * mx_eig + r_c3[1, 2] * my_eig + r_c3[2, 2] * mz_eig

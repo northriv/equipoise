@@ -1071,7 +1071,8 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             sq = h_qmc.snapshot_dict()
             if sq["kind"] == "qmc_parallel_tempering" and int(np.max(sq["swept_sweeps"])) > 0:
                 saw_wavefront = True
-                self.assertEqual(int(sq["n_replicas"]), 12)
+                # definition: internal dense temperature ladder expands sparse requested grid (>= 12 replicas)
+                self.assertGreaterEqual(int(sq["n_replicas"]), 12)
                 h_qmc.request_stop()
                 break
             time.sleep(0.005)
@@ -1081,7 +1082,7 @@ class TestEquipoiseCppExtras(unittest.TestCase):
             self.assertIn("EQUIPOISE_JOB_STOPPED", e_msg)
         sq_end = h_qmc.snapshot_dict()
         self.assertEqual(sq_end["kind"], "qmc_parallel_tempering")
-        self.assertEqual(len(sq_end["temperatures"]), 12)
+        self.assertEqual(len(sq_end["temperatures"]), int(sq_end["n_replicas"]))
 
     def test_cpp20_purification_metts_barthel_dynamics_and_stm(self):
         import threading

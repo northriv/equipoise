@@ -1313,6 +1313,10 @@ class RunNode(XNodeBase):
             obs = result.get("observables")
             if isinstance(obs, Mapping):
                 updates["final_scalars"] = _extract_scalar_observables(obs)
+                e_final = obs.get("energy_per_spin")
+                if isinstance(e_final, (int, float)) and "best_energy_per_spin" in self._py_payload:
+                    # Sweep energies of unfinished trials can belong to another particle number: keep the returned value
+                    updates["best_energy_per_spin"] = float(e_final)
             if isinstance(result.get("points"), list) and result["points"]:
                 pts = result["points"]
                 pscal: List[Mapping[str, Any]] = []
@@ -1379,6 +1383,19 @@ class RunNode(XNodeBase):
                         "error",
                     ):
                         continue
+                    if k in merged and merged[k] is not None:
+                        if v is None:
+                            continue
+                        try:
+                            v_arr = np.asarray(v, dtype=np.float64)
+                            m_arr = np.asarray(merged[k], dtype=np.float64)
+                            if (
+                                m_arr.shape == v_arr.shape
+                                and np.any(np.isfinite(m_arr) & ~np.isfinite(v_arr))
+                            ):
+                                continue
+                        except (TypeError, ValueError):
+                            pass
                     merged[k] = v
                 if py_pl.get("point_scalars"):
                     merged["point_scalars"] = py_pl["point_scalars"]

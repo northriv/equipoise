@@ -418,7 +418,8 @@ public:
         const double scale_p = std::max({std::abs(t_), std::abs(U_), std::abs(V_), 1.0});
         const double pen_w = std::max(u1_penalty_weight, 12.0 * scale_p);
         const FsaMpo mpo_phys = build_fsa_mpo_(0.0, 0, true);
-        const FsaMpo mpo_opt0 = build_fsa_mpo_(pen_w, n_bosons_, true);
+        // -mu N is a constant in the target sector: optimising without it keeps the penalty effective for any mu
+        const FsaMpo mpo_opt0 = build_fsa_mpo_(pen_w, n_bosons_, false);
 
         const auto seeds0 = build_seed_mps_list_(n_bosons_);
         const int n_cands0 = static_cast<int>(seeds0.size()) + std::max(1, n_trials);
@@ -2092,7 +2093,8 @@ private:
             if (want_y1) {
                 psi1.noalias() -= sol.psi0.dot(psi1) * sol.psi0;
                 const double n1 = psi1.norm();
-                if (n1 > 1e-10) {
+                // A small remainder is a ghost of the ground state (no reorthogonalisation), not an excited state
+                if (n1 > 0.5) {
                     psi1 /= n1;
                     Eigen::VectorXd h_psi1(dim);
                     matvec(psi1, h_psi1);
@@ -2104,6 +2106,65 @@ private:
                     Eigen::SelfAdjointEigenSolver<Eigen::Matrix2d> es2(sub2);
                     sol.has_intra_gap = true;
                     sol.intra_gap = std::max(0.0, es2.eigenvalues()(1) - es2.eigenvalues()(0));
+                } else if (dim >= 2) {
+                    // Dedicated second Lanczos pass orthogonalized against sol.psi0
+                    uint64_t rng2 = seed + 7919ULL;
+                    Eigen::VectorXd v1(dim);
+                    for (int i = 0; i < dim; ++i) v1(i) = normal_draw_(rng2);
+                    v1.noalias() -= sol.psi0.dot(v1) * sol.psi0;
+                    const double v1_nrm = v1.norm();
+                    if (v1_nrm > 1e-13) {
+                        v1 /= v1_nrm;
+                        const int m2 = std::min(180, dim - 1);
+                        std::vector<double> al2;
+                        std::vector<double> be2;
+                        al2.reserve(static_cast<size_t>(m2));
+                        be2.reserve(static_cast<size_t>(m2));
+                        Eigen::VectorXd vp2 = Eigen::VectorXd::Zero(dim);
+                        Eigen::VectorXd vc2 = v1;
+                        Eigen::VectorXd w2(dim);
+                        double prev_e1_orth = std::numeric_limits<double>::infinity();
+                        for (int it2 = 0; it2 < m2; ++it2) {
+                            matvec(vc2, w2);
+                            if (it2 > 0) w2.noalias() -= be2.back() * vp2;
+                            double a2 = vc2.dot(w2);
+                            w2.noalias() -= a2 * vc2;
+                            w2.noalias() -= sol.psi0.dot(w2) * sol.psi0;
+                            const double a2c = vc2.dot(w2);
+                            w2.noalias() -= a2c * vc2;
+                            a2 += a2c;
+                            w2.noalias() -= sol.psi0.dot(w2) * sol.psi0;
+                            al2.push_back(a2);
+                            const double b2 = w2.norm();
+                            if ((it2 >= 12 && it2 % 6 == 0) || b2 < 1e-13 || it2 == m2 - 1) {
+                                const int kd2 = static_cast<int>(al2.size());
+                                Eigen::MatrixXd t2 = Eigen::MatrixXd::Zero(kd2, kd2);
+                                for (int j = 0; j < kd2; ++j) t2(j, j) = al2[static_cast<size_t>(j)];
+                                for (int j = 0; j < kd2 - 1; ++j) {
+                                    t2(j, j + 1) = be2[static_cast<size_t>(j)];
+                                    t2(j + 1, j) = be2[static_cast<size_t>(j)];
+                                }
+                                Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_o(t2, Eigen::EigenvaluesOnly);
+                                const double c_e1 = es_o.eigenvalues()(0);
+                                if (std::abs(c_e1 - prev_e1_orth) < tol * 10.0) break;
+                                prev_e1_orth = c_e1;
+                            }
+                            if (b2 < 1e-13 || it2 == m2 - 1) break;
+                            be2.push_back(b2);
+                            vp2.swap(vc2);
+                            vc2 = w2 / b2;
+                        }
+                        const int kf2 = static_cast<int>(al2.size());
+                        Eigen::MatrixXd tf2 = Eigen::MatrixXd::Zero(kf2, kf2);
+                        for (int j = 0; j < kf2; ++j) tf2(j, j) = al2[static_cast<size_t>(j)];
+                        for (int j = 0; j < kf2 - 1; ++j) {
+                            tf2(j, j + 1) = be2[static_cast<size_t>(j)];
+                            tf2(j + 1, j) = be2[static_cast<size_t>(j)];
+                        }
+                        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es_of(tf2, Eigen::EigenvaluesOnly);
+                        sol.has_intra_gap = true;
+                        sol.intra_gap = std::max(0.0, es_of.eigenvalues()(0) - sol.e0);
+                    }
                 }
             }
         }
@@ -2290,6 +2351,9 @@ private:
         }
         if (std::abs(U_) < 1e-12 && std::abs(V_) < 1e-12 && n_max_ >= std::max(2, n_bosons_)) {
             return "ideal_bec_condensate";
+        }
+        if (n_max_ == 1 && 2 * n_bosons_ == n_sites_ && V_ > 2.0 * std::abs(t_) + 1.0e-9) {
+            return "cdw_insulator";
         }
         if (V_ > 1e-12 && obs.staggered_density_bulk > 0.075 &&
             ((n_max_ == 1 && V_ > 2.0 * std::abs(t_) + 1e-9) ||

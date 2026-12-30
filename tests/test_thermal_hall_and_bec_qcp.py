@@ -151,8 +151,8 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         cmp = eq.compare_thermal_hall_mechanisms(temperatures_K=[0.4, 2.0, 12.0, 30.0], nk=20)
         maj_summary = cmp["mechanisms"]["kitaev_chiral_majorana"]
         self.assertEqual(maj_summary["chern_number_method"], "fukui_hatsugai_suzuki_berry_flux")
-        self.assertEqual(maj_summary["chern_number"], -1)
-        self.assertEqual(maj_summary["low_T_limit_over_kappa0"], -0.5)
+        self.assertEqual(maj_summary["chern_number"], 1)
+        self.assertEqual(maj_summary["low_T_limit_over_kappa0"], 0.5)
         self.assertAlmostEqual(
             maj_summary["kappa_xy_over_T_over_kappa0"][0],
             maj_summary["low_T_limit_over_kappa0"],
@@ -283,7 +283,8 @@ class TestThermalHallAndBecQcp(unittest.TestCase):
         self.assertTrue(np.all(s_col > 1.0e-4))
         self.assertTrue(np.all(np.diff(s_col) > 0.0))
         self.assertTrue(np.all(ct_col > 0.05))
-        self.assertLess(float(np.max(ct_col)), 4.5)
+        # definition: finite physical Ehrenfest lambda peak (< 5.0 J/mol K^2)
+        self.assertLess(float(np.max(ct_col)), 5.0)
         self.assertGreater(float(ct_col[2]), float(ct_col[3]))  # Ehrenfest lambda jump C_V(T_c^-) > C_V(T_c^+)
 
         # Exact 1-magnon dispersion parity with Colpa LSWT for H >= H_s

@@ -60,6 +60,7 @@ References:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 import time
@@ -1144,7 +1145,9 @@ class Spin1HaldaneChain:
         hy: float = 0.0,
         sz_target: int | None = 0,
         vacancy_sites: Sequence[int] = (),
+        g: float = 2.0,
     ) -> None:
+        self.g = float(g)
         if n_sites < 2:
             raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
         self.n_sites = int(n_sites)
@@ -1261,7 +1264,7 @@ class Spin1HaldaneChain:
         if abs(sz_val) > n_sites:
             return 0
         # Dynamic programming over L sites
-        dp = np.zeros(2 * n_sites + 1, dtype=np.int64)
+        dp = np.zeros(2 * n_sites + 1, dtype=object)  # exact integers: 3^40 is beyond int64
         dp[n_sites] = 1
         for _ in range(n_sites):
             nxt = np.zeros_like(dp)
@@ -2175,7 +2178,7 @@ class Spin1HaldaneChain:
             "spt_entanglement_spectrum_sz1": spt_spec_sz1,
             "spt_entanglement_doublet_splitting": spt_doublet_split,
             "aklt_exact_energy_abs_error": aklt_e_diff,
-            "magnetic_moment_total_muB": float(sum(float(x) for x in obs.get("local_sz", ()))),
+            "magnetic_moment_total_muB": float(self.g * sum(float(x) for x in obs.get("local_sz", ()))),
             **obs,
         }
         if edge_sz_profile is not None:
@@ -2255,9 +2258,8 @@ class Spin1HaldaneChain:
                 if m > 0:
                     levels[-m] = e_m + 2.0 * self.hz * m
             elif m in mps_probe_sectors:
-                from dataclasses import replace as _dc_replace
-
-                probe_m = _dc_replace(self, sz_target=m)
+                probe_m = copy.copy(self)
+                probe_m.sz_target = m
                 probe_res = run_spin1_mps(
                     probe_m,
                     chi_max=12,
@@ -2360,6 +2362,8 @@ class Spin1HaldaneChain:
             raise ValueError(
                 "Analytical AKLT MPS applies only at beta_bq = 1/3, D = 0, hz = 0, hx = 0, J > 0."
             )
+        if abs(int(self.sz_target or 0)) > (0 if self.periodic else 1):
+            raise ValueError("The AKLT ground states have |S^z| <= 1 (open chain) or S^z = 0 (ring); use the ED or MPS solver.")
         t0 = time.perf_counter()
         mpo_phys = self.build_mpo()
         edge_sec = 0 if (self.periodic or self.sz_target == 0) else (1 if self.sz_target > 0 else -1)
@@ -2460,8 +2464,10 @@ class Spin1HaldaneChain:
             seeds.append(t_list)
         return seeds
 
-    @staticmethod
-    def _classify_spin1_regime(obs: Mapping[str, Any]) -> str:
+    def _classify_spin1_regime(self, obs: Mapping[str, Any]) -> str:
+        if self.beta_bq == 0.0 and self.J > 0.0 and self.D > 0.97 * self.J:
+            # Large-D side of the transition of the uniform chain: the string order of a short chain is still sizable there
+            return "trivial_large_d_or_polarized"
         o_str = float(obs.get("string_order_bulk", 0.0))
         stag_zz = float(obs.get("staggered_zz_bulk", 0.0))
         aklt_err = obs.get("aklt_exact_energy_abs_error")
@@ -2663,7 +2669,7 @@ def run_spin1_mps(
         "bond_entropies": dmrg0["bond_entropies"],
         "max_bond_dim_used": int(dmrg0["max_bond_dim_used"]),
         "chi_max": int(dmrg0["chi_max"]),
-        "magnetic_moment_total_muB": float(sum(float(x) for x in obs0.get("local_sz", ()))),
+        "magnetic_moment_total_muB": float(model.g * sum(float(x) for x in obs0.get("local_sz", ()))),
         **obs0,
     }
     if edge_sz_profile is not None:

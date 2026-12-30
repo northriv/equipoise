@@ -1437,12 +1437,13 @@ def _discover_symmetries_impl(
     if sp.is_spin1:
         s1 = sp.to_spin1_model()
         n_s = int(s1.n_sites)
+        h_perp = math.hypot(float(s1.hx), float(s1.hy))
         d_loc = 3
         d_tot = 3 ** n_s
-        cont = "SU(2)" if (abs(s1.hx) <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if abs(s1.hx) <= tol else "none")
+        cont = "SU(2)" if (h_perp <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if h_perp <= tol else "none")
         ax_u1 = (0.0, 0.0, 1.0) if cont in ("SU(2)", "U(1)") else None
-        tr_ok = abs(s1.hx) <= tol and abs(s1.hz) <= tol
-        tr_norm = float(e_scale * math.hypot(s1.hx, s1.hz) * math.sqrt(float(n_s)))
+        tr_ok = h_perp <= tol and abs(s1.hz) <= tol
+        tr_norm = float(e_scale * math.hypot(h_perp, s1.hz) * math.sqrt(float(n_s)))
         gens: List[SymmetryGenerator] = []
         t_periods: Tuple[int, ...] = ()
         pt_ord = 1
@@ -1485,7 +1486,7 @@ def _discover_symmetries_impl(
                     )
                 )
                 pt_ord *= 2
-        spin_flip_ok = abs(s1.hx) <= tol and abs(s1.hz) <= tol
+        spin_flip_ok = h_perp <= tol and abs(s1.hz) <= tol
         if spin_flip_ok:
             gens.append(
                 SymmetryGenerator(
@@ -1593,6 +1594,22 @@ def _discover_symmetries_impl(
             notes=notes,
         )
 
+    def _sx_total_commutator_norm(tab: Any) -> float:
+        """|| [H, S^x_total] || / sqrt(dim) for spin-orbitals (up, down) on the qubits (2 i, 2 i + 1): S^x = sum_i (XX + YY) / 4 * 2."""
+        xb, zb, wt = np.asarray(tab.x_bits, dtype=np.int64), np.asarray(tab.z_bits, dtype=np.int64), tab.signed_weights()
+        acc: Dict[Tuple[bytes, bytes], complex] = {}
+        for i in range(int(tab.num_qubits) // 2):
+            for with_z in (0, 1):  # XX, YY on the pair
+                x2 = np.zeros(int(tab.num_qubits), dtype=np.int64)
+                x2[2 * i : 2 * i + 2] = 1
+                z2 = with_z * x2
+                anti = ((xb @ z2 + zb @ x2) & 1) == 1
+                for k in np.flatnonzero(anti):
+                    c = wt[k] * (1j) ** int(xb[k] @ zb[k]) * (-1.0) ** with_z * (-1.0) ** int(zb[k] @ x2)
+                    key = ((xb[k] ^ x2).tobytes(), (zb[k] ^ z2).tobytes())
+                    acc[key] = acc.get(key, 0.0) + c
+        return float(np.sqrt(sum(abs(v) ** 2 for v in acc.values())))
+
     # Branch 3: Fermionic & Kondo / Impurity models
     if (
         sp.is_fermionic
@@ -1614,10 +1631,16 @@ def _discover_symmetries_impl(
             c_spin = "SU(2)" if abs(kl.hz) <= tol else "U(1)"
         else:
             p_sym = "U(1)_up_x_U(1)_dn"
-            hz_val = float(getattr(sp, "hz", 0.0) or 0.0)
-            c_spin = "SU(2)" if abs(hz_val) <= tol else "U(1)"
-        tr_ok_f = c_spin == "SU(2)" or sp.family == "tv_chain_1d"
-        t_per_f = (int(sp.resolved_n_sites()),) if (str(sp.bc_x) == "periodic" and sp.family in ("hubbard_1d", "tv_chain_1d", "kondo_lattice_1d", "periodic_anderson_1d") and int(sp.resolved_n_sites()) > 1) else ()
+            if sp.is_multilayer_hubbard:  # other qubit order; SU(2) is broken only by a field
+                c_spin = "SU(2)" if abs(float(getattr(sp, "hz", 0.0) or 0.0)) <= tol else "U(1)"
+            else:
+                c_spin = "SU(2)" if _sx_total_commutator_norm(h_tab_f) <= max(tol, 1.0e-12) else "U(1)"
+        # Real Hamiltonian in the occupation basis: no Pauli string with an odd number of Y
+        n_y = np.sum(np.asarray(h_tab_f.x_bits, dtype=np.int64) & np.asarray(h_tab_f.z_bits, dtype=np.int64), axis=1)
+        real_h = not np.any(np.abs(h_tab_f.signed_weights()[(n_y & 1) == 1]) > max(tol, 1.0e-12))
+        tr_ok_f = real_h and (c_spin == "SU(2)" or sp.family == "tv_chain_1d")
+        t_per_f = (int(sp.resolved_n_sites()),) if (str(sp.bc_x) == "periodic" and sp.family in ("hubbard_1d", "tv_chain_1d", "kondo_lattice_1d", "periodic_anderson_1d") and int(sp.resolved_n_sites()) > 1
+                   and not sp.vacancy_sites and not (sp.impurity_site is not None and abs(float(sp.V_imp)) > tol)) else ()
         return SymmetryDiscoveryReport(
             model_family=sp.family,
             hilbert_kind="fermion",
@@ -3208,6 +3231,8 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) -> 
             proj[iq] = (2.0 / 3.0) * np.eye(3, dtype=np.float64)
         else:
             qh = q3[iq] / qn
+            if dyn_result._lattice_to_spin_rotation is not None:
+                qh = dyn_result._lattice_to_spin_rotation @ qh
             proj[iq] = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
 
     if dyn_result.sqw_tensor is None:
@@ -4051,7 +4076,13 @@ class SymmetryReducedSolver:
 
         qs_eval = np.asarray(qs_eval_list, dtype=np.float64).reshape(len(qs_eval_list), pos_use.shape[1])
         n_q_eval = int(qs_eval.shape[0])
-        n_q_eff = n_q_eval + (n_s if need_local_t1 else 0)
+        n_loc_eff = len(auto_srcs) if (need_local_t1 and len(auto_srcs) > 0) else 0
+        eye_loc_srcs = (
+            np.eye(n_s, dtype=np.complex128)[list(auto_srcs)]
+            if n_loc_eff > 0
+            else np.empty((0, n_s), dtype=np.complex128)
+        )
+        n_q_eff = n_q_eval + n_loc_eff
         gw_ten_all = np.zeros((n_t, 3, 3, n_q_eff, n_steps + 1), dtype=np.complex128)
         evaluated_block_pairs = 0
         total_possible_pairs = n_q * len(dyn_dec.blocks) * len(dyn_dec.blocks)
@@ -4128,14 +4159,15 @@ class SymmetryReducedSolver:
                 g_al=np.ascontiguousarray(g_al, dtype=np.float64),
             )
             gw_ten_all[:, :, :, :n_q_eval, :] = gw_ten_qt_cpp
-            if need_local_t1:
-                ph_loc = np.eye(n_s, dtype=np.complex128)
-                km_loc = np.full((n_s, n_k_sec), -1, dtype=np.int32)
-                gw_loc_cpp, _ = cpp_mod.compute_symmetry_dynamical_gt_cpp(
+            eval_pairs_loc_i64 = 0
+            if need_local_t1 and n_loc_eff > 0:
+                ph_loc = eye_loc_srcs
+                km_loc = np.full((n_loc_eff, n_k_sec), -1, dtype=np.int32)
+                gw_loc_cpp, eval_pairs_loc_i64 = cpp_mod.compute_symmetry_dynamical_gt_cpp(
                     mode_id=mode_id,
                     num_sites=n_s,
                     n_t=n_t,
-                    n_q=n_s,
+                    n_q=n_loc_eff,
                     n_steps=n_steps,
                     dt_meV_inv=float(dt_meV_inv),
                     n_k_sectors=n_k_sec,
@@ -4153,7 +4185,7 @@ class SymmetryReducedSolver:
                     g_al=np.ascontiguousarray(g_al, dtype=np.float64),
                 )
                 gw_ten_all[:, :, :, n_q_eval:, :] = gw_loc_cpp
-            evaluated_block_pairs = int(eval_pairs_i64)
+            evaluated_block_pairs = int(eval_pairs_i64) + int(eval_pairs_loc_i64)
             used_cpp_dyn = True
 
         if not used_cpp_dyn and dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
@@ -4179,12 +4211,16 @@ class SymmetryReducedSolver:
                     sz_mat[j] = np.where(bit_j == 0, 0.5, -0.5)
                 sz_diag_by_nd[int(nd)] = sz_mat
 
-            for iq in range(n_q_eval):
+            for iq in range(n_q_eff):
                 stm_check_stopped()
-                q_vec = qs_eval[iq]
-                ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                if iq < n_q_eval:
+                    q_vec = qs_eval[iq]
+                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    dq_shift = _commensurate_q_shift(q_vec)
+                else:
+                    ph_pos = eye_loc_srcs[iq - n_q_eval]
+                    dq_shift = None
                 ph_neg = np.conj(ph_pos)  # phases for -q!
-                dq_shift = _commensurate_q_shift(q_vec)
 
                 # Accumulate bare longitudinal C_{zz}^{(S)}(q, t; T) across allowed (Delta S = 0, +1, -1; 0 -/> 0)!
                 czz_t = np.zeros((n_t, n_steps + 1), dtype=np.complex128)
@@ -4303,12 +4339,16 @@ class SymmetryReducedSolver:
 
             g_al_c = g_al.astype(np.complex128)
 
-            for iq in range(n_q_eval):
+            for iq in range(n_q_eff):
                 stm_check_stopped()
-                q_vec = qs_eval[iq]
-                ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                if iq < n_q_eval:
+                    q_vec = qs_eval[iq]
+                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    dq_shift = _commensurate_q_shift(q_vec)
+                else:
+                    ph_pos = eye_loc_srcs[iq - n_q_eval]
+                    dq_shift = None
                 ph_neg = np.conj(ph_pos)
-                dq_shift = _commensurate_q_shift(q_vec)
 
                 # Connected thermal mean <S_q^{z'}>_T subtraction for longitudinal channel
                 mean_sq_z = np.zeros(n_t, dtype=np.complex128)
@@ -4449,11 +4489,15 @@ class SymmetryReducedSolver:
                         out += sgn_y[:, None] * vecs[tgt, :]
                 return out
 
-            for iq in range(n_q_eval):
+            for iq in range(n_q_eff):
                 stm_check_stopped()
-                q_vec = qs_eval[iq]
-                ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
-                dq_shift = _commensurate_q_shift(q_vec)
+                if iq < n_q_eval:
+                    q_vec = qs_eval[iq]
+                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    dq_shift = _commensurate_q_shift(q_vec)
+                else:
+                    ph_pos = eye_loc_srcs[iq - n_q_eval]
+                    dq_shift = None
 
                 # Connected thermal expectations <S_q^a>_T
                 means_a = np.zeros((3, n_t), dtype=np.complex128)
@@ -4501,7 +4545,7 @@ class SymmetryReducedSolver:
 
         gw_ten_qt = gw_ten_all[:, :, :, :n_q, :]
         gw_ten_neg_qt = gw_ten_all[:, :, :, neg_q_eval_idx, :]
-        gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q_eval:, :], axis=3) if (need_local_t1 and used_cpp_dyn) else None
+        gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q_eval:, :], axis=3) if (need_local_t1 and n_loc_eff > 0) else None
 
         from .thermo_dynamics import (
             _get_cluster_period_vectors,
@@ -4689,9 +4733,12 @@ class SymmetryReducedSolver:
                 np.stack([gw_ten_st[:, :, :, si, :, auto_srcs[si]] for si in range(n_auto_srcs)], axis=0),
                 axis=0,
             )
-            gw_loc_sel = np.stack([gw_loc_ten_from_st[:, ax, ax] for ax in comp_idxs], axis=1)
             if gw_loc_ten is None:
                 gw_loc_ten = gw_loc_ten_from_st
+            gw_loc_sel = np.stack([gw_loc_ten[:, ax, ax] for ax in comp_idxs], axis=1)
+        elif gw_loc_ten is not None:
+            gw_st_sel = None
+            gw_loc_sel = np.stack([gw_loc_ten[:, ax, ax] for ax in comp_idxs], axis=1)
         else:
             gw_st_sel = None
             gw_loc_sel = np.mean(gw_qt_sel, axis=2)
@@ -4814,7 +4861,13 @@ class SymmetryReducedSolver:
                 dtype=np.float64,
             )
 
+        rot_ls = None
+        if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
+            from .jkgamma import CRYST_TO_CUBIC_MATRIX
+
+            rot_ls = CRYST_TO_CUBIC_MATRIX.copy()  # q in the (a, b, c*) axes of the layer, spins in the cubic axes
         res = FiniteTDynamicsResult(
+            _lattice_to_spin_rotation=rot_ls,
             method_used="symmetry_irrep_lehmann",
             backend_used="cpp20_irrep_selection_rules" if used_cpp_dyn else "python_irrep_selection_rules",
             observable=observable,

@@ -1692,6 +1692,7 @@ class FiniteTDynamicsResult:
     _site_positions: np.ndarray | None = None
     _period_vecs: Tuple[np.ndarray, ...] | None = None
     _is_ti_cluster: bool = False
+    _lattice_to_spin_rotation: np.ndarray | None = None  # from the axes of q to the spin axes (None: the same axes)
     _compact_source_sites: Tuple[int, ...] | None = None
 
     def compute_nmr_t1(

@@ -842,7 +842,12 @@ class SpinModelSpec:
                     "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_honeycomb'; "
                     "use family='custom_spin_lattice'."
                 )
-        elif self.family == "kitaev_heisenberg":
+        if abs(float(self.kappa)) > 1.0e-15 and self.family not in ("kitaev_honeycomb", "hyperhoneycomb_3d"):
+            raise ValueError(
+                f"The three-spin term kappa is implemented for 'kitaev_honeycomb' (and the free-Majorana 'hyperhoneycomb_3d'); "
+                f"{self.family!r} would ignore it."
+            )
+        if self.family == "kitaev_heisenberg":
             if has_gamma:
                 raise ValueError(
                     "Off-diagonal coupling Gamma is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
@@ -1736,6 +1741,7 @@ class SpinModelSpec:
             hy=float(eff_b[1]),
             sz_target=sz_t,
             vacancy_sites=self.vacancy_sites,
+            g=float(self.resolved_g_tensor()[2, 2]),
         )
 
     def resolved_n_sites(self) -> int:
@@ -5774,37 +5780,23 @@ def _run_experiment_impl(
             temps_arr = np.array([t_eff], dtype=np.float64)
         kx, ky, kz = spec.resolved_kitaev_couplings()
         k_scale = max(abs(kx), abs(ky), abs(kz), 1.0e-12)
-        t_anchor_hi = 8.0 * k_scale
+        j_scale = max(0.25 * k_scale, abs(float(spec.kappa)), 1.0e-12)
+        t_anchor_hi = 10.0 * j_scale
         req_indices: List[int] | None = None
         if temps_arr is not None:
             if np.any(temps_arr <= 0.0):
                 raise ValueError("majorana_qmc requires strictly positive temperatures (T > 0).")
             req_list = [float(tv) for tv in temps_arr]
-            t_min_req = min(req_list)
-            t_max_req = max(req_list)
-            need_high_t_tail = (t_max_req < 0.95 * t_anchor_hi) or (len(req_list) < 2)
-            if need_high_t_tail:
-                # Build an internal high-T grid up to ~8 * max(|K|) so entropy integration from
-                # T_max downward is accurate and parallel tempering replicas overlap smoothly.
-                t_top = max(t_anchor_hi, 1.5 * t_max_req)
-                n_bridge = max(16, int(math.ceil(math.log(t_top / max(t_min_req, 1.0e-12)) / math.log(1.25))) + 1)
-                n_bridge = min(n_bridge, 36)
-                bridge = list(np.geomspace(t_min_req, t_top, n_bridge))
-                merged = list(req_list)
-                for tb in bridge:
-                    if not any(abs(tb - tr) <= 1.0e-9 * max(1.0, abs(tr)) for tr in merged):
-                        merged.append(float(tb))
-                merged.sort()
-                t_grid = np.asarray(merged, dtype=np.float64)
-                req_indices = [
-                    int(np.argmin(np.abs(t_grid - tr)))
-                    for tr in req_list
-                ]
+            if len(req_list) < 2:
+                t0_req = req_list[0]
+                t_top = max(t_anchor_hi, 1.5 * t0_req)
+                t_grid = np.array([t0_req, t_top], dtype=np.float64)
+                req_indices = [0]
             else:
-                t_grid = temps_arr
+                t_grid = np.asarray(req_list, dtype=np.float64)
         else:
             t_grid = np.geomspace(
-                max(0.015 * k_scale, t_eff * 0.25 if t_eff > 0 else 0.02 * k_scale),
+                max(0.015 * j_scale, t_eff * 0.25 if t_eff > 0 else 0.02 * j_scale),
                 max(t_anchor_hi, t_eff * 4.0 if t_eff > 0 else t_anchor_hi),
                 16,
             )
@@ -5886,7 +5878,10 @@ def _run_experiment_impl(
                 cross_checks["luttinger_K_analytic"] = obs["luttinger_K_analytic"]
                 cross_checks["luttinger_K_abs_error"] = obs["luttinger_K_abs_error"]
             if abs(native.U) < 1e-12 and abs(native.V) < 1e-12 and native.n_max >= max(1, native.n_bosons):
-                eps0 = (-2.0 * abs(native.t) - native.mu) if native.periodic else (-2.0 * abs(native.t) * math.cos(math.pi / (native.n_sites + 1.0)) - native.mu)
+                if native.periodic:  # lowest of the allowed momenta; for t < 0 on an odd ring this is not k = pi
+                    eps0 = min(-2.0 * native.t * math.cos(2.0 * math.pi * k / native.n_sites) for k in range(native.n_sites)) - native.mu
+                else:
+                    eps0 = -2.0 * abs(native.t) * math.cos(math.pi / (native.n_sites + 1.0)) - native.mu
                 e_bec_ps = (native.n_bosons * eps0) / float(p)
                 cross_checks["ideal_bec_exact_energy_per_site"] = round(e_bec_ps, 12)
                 cross_checks["abs_diff_vs_ideal_bec_per_site"] = abs(float(obs["energy_per_spin"]) - e_bec_ps)

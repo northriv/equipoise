@@ -1224,50 +1224,78 @@ def run_anderson_impurity_camps(
     tot_trials = max(1, int(n_trials))
     adapter.n_trials = tot_trials
 
-    def build_parity_graded_seed_mps(tr_rng: np.random.Generator) -> List[np.ndarray]:
+    def build_parity_graded_seed_mps(
+        tr_rng: np.random.Generator,
+        imp_occ: Tuple[int, int] | None = None,
+    ) -> List[np.ndarray]:
         k_states = min(max(3, int(chi_max)), 8)
         bitstrings: List[np.ndarray] = []
 
-        # 1. Impurity singly occupied (up) + staggered bath spins
-        b1 = np.zeros(P, dtype=np.uint8)
-        u_sites = list(range(0, L, 2))[: model.n_up]
-        for x in range(L):
-            if len(u_sites) == model.n_up:
-                break
-            if x not in u_sites:
-                u_sites.append(x)
-        d_sites = list(range(1, L, 2))[: model.n_down]
-        for x in range(L - 1, -1, -1):
-            if len(d_sites) == model.n_down:
-                break
-            if x not in d_sites:
-                d_sites.append(x)
-        for x in u_sites:
-            b1[2 * x] = 1
-        for x in d_sites:
-            b1[2 * x + 1] = 1
-        bitstrings.append(b1)
-
-        # 2. Opposite-spin Kondo singlet partner (impurity down, bath neighbor up)
-        if model.n_up == model.n_down:
-            b2 = np.zeros(P, dtype=np.uint8)
+        if imp_occ is not None:
+            iu, idn = int(imp_occ[0]), int(imp_occ[1])
+            bath_sites = list(range(1, L))
+            rem_u = model.n_up - iu
+            rem_d = model.n_down - idn
+            b1 = np.zeros(P, dtype=np.uint8)
+            b1[0] = iu
+            b1[1] = idn
+            for x in bath_sites[:rem_u]:
+                b1[2 * x] = 1
+            for x in bath_sites[len(bath_sites) - rem_d :] if rem_d > 0 else []:
+                b1[2 * x + 1] = 1
+            bitstrings.append(b1)
+            while len(bitstrings) < k_states:
+                bk = np.zeros(P, dtype=np.uint8)
+                bk[0] = iu
+                bk[1] = idn
+                if rem_u > 0:
+                    for x in tr_rng.choice(bath_sites, size=rem_u, replace=False):
+                        bk[2 * int(x)] = 1
+                if rem_d > 0:
+                    for x in tr_rng.choice(bath_sites, size=rem_d, replace=False):
+                        bk[2 * int(x) + 1] = 1
+                bitstrings.append(bk)
+        else:
+            # 1. Impurity singly occupied (up) + staggered bath spins
+            b1 = np.zeros(P, dtype=np.uint8)
+            u_sites = list(range(0, L, 2))[: model.n_up]
             for x in range(L):
-                b2[2 * x] = b1[2 * x + 1]
-                b2[2 * x + 1] = b1[2 * x]
-            bitstrings.append(b2)
+                if len(u_sites) == model.n_up:
+                    break
+                if x not in u_sites:
+                    u_sites.append(x)
+            d_sites = list(range(1, L, 2))[: model.n_down]
+            for x in range(L - 1, -1, -1):
+                if len(d_sites) == model.n_down:
+                    break
+                if x not in d_sites:
+                    d_sites.append(x)
+            for x in u_sites:
+                b1[2 * x] = 1
+            for x in d_sites:
+                b1[2 * x + 1] = 1
+            bitstrings.append(b1)
 
-        while len(bitstrings) < k_states:
-            bk = np.zeros(P, dtype=np.uint8)
-            for x in tr_rng.choice(L, size=model.n_up, replace=False):
-                bk[2 * int(x)] = 1
-            for x in tr_rng.choice(L, size=model.n_down, replace=False):
-                bk[2 * int(x) + 1] = 1
-            bitstrings.append(bk)
+            # 2. Opposite-spin Kondo singlet partner (impurity down, bath neighbor up)
+            if model.n_up == model.n_down:
+                b2 = np.zeros(P, dtype=np.uint8)
+                for x in range(L):
+                    b2[2 * x] = b1[2 * x + 1]
+                    b2[2 * x + 1] = b1[2 * x]
+                bitstrings.append(b2)
+
+            while len(bitstrings) < k_states:
+                bk = np.zeros(P, dtype=np.uint8)
+                for x in tr_rng.choice(L, size=model.n_up, replace=False):
+                    bk[2 * int(x)] = 1
+                for x in tr_rng.choice(L, size=model.n_down, replace=False):
+                    bk[2 * int(x) + 1] = 1
+                bitstrings.append(bk)
 
         k_act = len(bitstrings)
         amps = tr_rng.normal(size=k_act) + 0.25j * tr_rng.normal(size=k_act)
         amps[0] = 1.4 + 0.0j
-        if k_act >= 2 and model.n_up == model.n_down:
+        if imp_occ is None and k_act >= 2 and model.n_up == model.n_down:
             amps[1] = 1.4 + 0.0j
         amps /= float(np.linalg.norm(amps))
 
@@ -1282,7 +1310,7 @@ def run_anderson_impurity_camps(
                 rl = 0 if q == 0 else k_i
                 rr = 0 if q == P - 1 else k_i
                 ten[rl, occ_b, rr] += amps[k_i] if q == 0 else 1.0
-                if dl > 1 and dr > 1:
+                if imp_occ is None and dl > 1 and dr > 1:
                     tp = int(cum_par[k_i, q])
                     partners = [kp for kp in range(dr) if kp != rr and int(cum_par[kp, q]) == tp]
                     if partners:
@@ -1290,36 +1318,54 @@ def run_anderson_impurity_camps(
                             tr_rng.normal() + 0.4j * tr_rng.normal()
                         )
             tensors.append(ten)
-        for q in range(P - 1):
+        # Right-canonicalize MPS (matching C++ impurity_eigen.hpp and Left->Right first sweep in CliffordAugmentedMPS.run)
+        for q in range(P - 1, 0, -1):
             dl, _, dr = tensors[q].shape
-            u_m, sv, vh = np.linalg.svd(tensors[q].reshape(dl * 2, dr), full_matrices=False)
+            u_m, sv, vh = np.linalg.svd(tensors[q].reshape(dl, 2 * dr), full_matrices=False)
             rk = max(1, min(int(chi_max), len(sv)))
-            tensors[q] = u_m[:, :rk].reshape(dl, 2, rk)
-            tensors[q + 1] = np.tensordot(np.diag(sv[:rk]) @ vh[:rk, :], tensors[q + 1], axes=([1], [0]))
+            tensors[q] = vh[:rk, :].reshape(rk, 2, dr)
+            tensors[q - 1] = np.tensordot(tensors[q - 1], u_m[:, :rk] @ np.diag(sv[:rk]), axes=([2], [0]))
+        nrm0 = float(np.linalg.norm(tensors[0]))
+        if nrm0 > 1.0e-15:
+            tensors[0] = tensors[0] / nrm0
         return tensors
+
+    # At V_hyb == 0 the impurity is disconnected from the bath, so 2-site sweeps cannot move electrons across the
+    # zero-hopping link: evaluate every valid (n_imp_up, n_imp_dn) partition and keep the lowest energy.
+    imp_partitions: List[Tuple[int, int] | None] = [None]
+    if abs(float(model.V_hyb)) <= 1.0e-12:
+        valid_parts = [
+            (iu, idn)
+            for iu in (0, 1)
+            for idn in (0, 1)
+            if 0 <= model.n_up - iu <= L - 1 and 0 <= model.n_down - idn <= L - 1
+        ]
+        if len(valid_parts) >= 2:
+            imp_partitions = list(valid_parts)
 
     best_solver: CliffordAugmentedMPS | None = None
     best_e_opt = float("inf")
     best_res_opt: Dict[str, Any] = {}
-    for tr_idx in range(tot_trials):
-        adapter.trial_idx = tr_idx
-        tr_seed = int(seed) + 1009 * tr_idx
-        init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed))
-        solver = CliffordAugmentedMPS(
-            adapter,
-            chi_max=int(chi_max),
-            mode=camps_mode,
-            use_flux_init=False,
-            seed=tr_seed,
-            init_tensors=init_mps,
-            cosets=cosets,
-        )
-        r_opt = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=2)
-        e_cand = float(r_opt["energy"]) + c0_opt
-        if e_cand < best_e_opt:
-            best_e_opt = e_cand
-            best_solver = solver
-            best_res_opt = r_opt
+    for p_idx, part in enumerate(imp_partitions):
+        for tr_idx in range(tot_trials):
+            adapter.trial_idx = tr_idx
+            tr_seed = int(seed) + 1009 * tr_idx + 7919 * p_idx
+            init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed), imp_occ=part)
+            solver = CliffordAugmentedMPS(
+                adapter,
+                chi_max=int(chi_max),
+                mode=camps_mode,
+                use_flux_init=False,
+                seed=tr_seed,
+                init_tensors=init_mps,
+                cosets=cosets,
+            )
+            r_opt = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=2)
+            e_cand = float(r_opt["energy"]) + c0_opt
+            if e_cand < best_e_opt:
+                best_e_opt = e_cand
+                best_solver = solver
+                best_res_opt = r_opt
 
     assert best_solver is not None
     e_phys = c0_phys + float(np.sum(best_solver.measure_pauli_table(tab_phys)))

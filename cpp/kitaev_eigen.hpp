@@ -367,14 +367,16 @@ public:
         const Eigen::Ref<const VectorXd>& u_vec,
         int num_positive_modes = 2,
         double sigma = 1e-3,
-        int n_iter = 8
+        int n_iter = 32
     ) const {
         if (u_vec.size() != static_cast<Eigen::Index>(bonds_.size())) {
             throw std::invalid_argument("u_vec length mismatch");
         }
-        const int block_cols = std::max(8, 2 * num_positive_modes + 4);
+        const int block_cols = std::min(P_, std::max(12, 2 * num_positive_modes + 8));
+        const int eff_iter = std::max(1, n_iter);
         SparseMat K = build_sparse_k(u_vec, kappa_);
-        SparseMat M = (K.transpose() * K).pruned(0.0);
+        SparseMat KTK = (K.transpose() * K).pruned(0.0);
+        SparseMat M = KTK;
         SparseMat I_sp(P_, P_);
         I_sp.setIdentity();
         M += (sigma * sigma) * I_sp;
@@ -385,6 +387,17 @@ public:
             throw std::runtime_error("Sparse SimplicialLDLT factorization failed");
         }
 
+        auto orthonormalize_tol = [](const MatrixXd& raw) -> MatrixXd {
+            Eigen::JacobiSVD<MatrixXd> svd(raw, Eigen::ComputeThinU);
+            const VectorXd& sv = svd.singularValues();
+            const double thresh = (sv.size() > 0) ? (1e-10 * sv(0)) : 0.0;
+            int keep_c = 0;
+            for (Eigen::Index i = 0; i < sv.size(); ++i) {
+                if (sv(i) > thresh) ++keep_c;
+            }
+            return svd.matrixU().leftCols(std::max(1, keep_c));
+        };
+
         std::mt19937_64 gen(2026);
         std::normal_distribution<double> ndist(0.0, 1.0);
         MatrixXd Q(P_, block_cols);
@@ -393,24 +406,49 @@ public:
         }
         orthonormalize_columns(Q);
 
-        for (int it = 0; it < n_iter; ++it) {
+        for (int it = 0; it < eff_iter; ++it) {
             Q = ldlt.solve(Q);
             orthonormalize_columns(Q);
         }
 
-        MatrixXd B_sub = Q.transpose() * (K * Q);
-        Eigen::MatrixXcd H_sub = std::complex<double>(0.0, 1.0) * B_sub.cast<std::complex<double>>();
-        Eigen::SelfAdjointEigenSolver<Eigen::MatrixXcd> eig(H_sub);
-        const int mid = block_cols / 2;
-        const int keep = std::min(num_positive_modes, mid);
-        VectorXd pos_evals = eig.eigenvalues().segment(mid, keep);
+        const int target_pairs = std::min(num_positive_modes, P_ / 2);
+        VectorXd pos_evals;
+        MatrixXd V_modes;
+        for (int retry = 0; retry < 3; ++retry) {
+            // Augment Q with K*Q so the Rayleigh-Ritz subspace is invariant under K and pairs (+eps, -eps) cleanly.
+            MatrixXd Q_raw(P_, 2 * Q.cols());
+            Q_raw.leftCols(Q.cols()) = Q;
+            Q_raw.rightCols(Q.cols()) = K * Q;
+            MatrixXd Q_aug = orthonormalize_tol(Q_raw);
 
-        Eigen::MatrixXcd U_c = eig.eigenvectors().middleCols(mid - keep, 2 * keep);
-        MatrixXd V_raw(P_, 4 * keep);
-        V_raw.leftCols(2 * keep) = Q * U_c.real();
-        V_raw.rightCols(2 * keep) = Q * U_c.imag();
-        Eigen::JacobiSVD<MatrixXd> svd(V_raw, Eigen::ComputeThinU);
-        MatrixXd V_modes = svd.matrixU().leftCols(2 * keep);
+            MatrixXd KQ = K * Q_aug;
+            MatrixXd G_sub = KQ.transpose() * KQ;
+            G_sub = 0.5 * (G_sub + G_sub.transpose());
+            Eigen::SelfAdjointEigenSolver<MatrixXd> eig(G_sub);
+            const int n_ev = static_cast<int>(eig.eigenvalues().size());
+            const int keep = std::min(target_pairs, n_ev / 2);
+            const int n_vec = std::min(2 * keep, n_ev);
+            V_modes = Q_aug * eig.eigenvectors().leftCols(n_vec);
+
+            double max_res = 0.0;
+            for (int m = 0; m < n_vec; ++m) {
+                const double lam = std::max(0.0, eig.eigenvalues()(m));
+                VectorXd r_vec = KTK * V_modes.col(m) - lam * V_modes.col(m);
+                const double scale = std::max(1.0, lam);
+                max_res = std::max(max_res, r_vec.norm() / scale);
+            }
+            pos_evals.resize(keep);
+            for (int m = 0; m < keep; ++m) {
+                const double lam_pair = 0.5 * (std::max(0.0, eig.eigenvalues()(2 * m)) +
+                                               std::max(0.0, eig.eigenvalues()(2 * m + 1)));
+                pos_evals(m) = std::sqrt(lam_pair);
+            }
+            if (max_res < 1e-4 || retry == 2) break;
+            for (int it = 0; it < 24; ++it) {
+                Q = ldlt.solve(Q);
+                orthonormalize_columns(Q);
+            }
+        }
         VectorXd density = V_modes.rowwise().squaredNorm();
         return {pos_evals, density};
     }
@@ -613,7 +651,8 @@ public:
         const double omega = std::max(1e-9, 2.0 * max_row_sum);
         const double sgn_t = (t >= 0.0) ? 1.0 : -1.0;
         const double abs_arg = omega * std::abs(t);
-        const int max_m = static_cast<int>(std::ceil(abs_arg)) + 36;
+        const int pad = std::max(48, static_cast<int>(std::ceil(10.0 * std::cbrt(std::max(1.0, abs_arg)) + 28.0)));
+        const int max_m = static_cast<int>(std::ceil(abs_arg)) + pad;
         const auto j_coeffs = bessel_j_table(abs_arg, max_m);
 
         const int32_t* const idx_ptr = ell_idx->data();
@@ -640,7 +679,7 @@ public:
 
         for (int m = 2; m <= max_m; ++m) {
             const double jm = 2.0 * j_coeffs[static_cast<size_t>(m)];
-            if (m > abs_arg + 12.0 && std::abs(jm) < 1e-16) {
+            if (m > abs_arg + 0.5 * static_cast<double>(pad) && std::abs(jm) < 1e-16) {
                 break;
             }
             apply_scaled_k(t_cur.data(), t_next.data(), four_over_omega);
@@ -676,6 +715,114 @@ public:
     //      + `kamepoolalloc` lock-free replica pooling + n_bins delete-1 Jackknife specific-heat error bars.
     std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t, int64_t>
     thermodynamics_qmc_parallel(
+        const Eigen::Ref<const VectorXd>& temps_in,
+        int n_therm = 120,
+        int n_sweeps = 300,
+        int swap_interval = 2,
+        uint64_t seed = 42,
+        int n_bins = 10,
+        bool use_hybrid_accel = true,
+        bool use_stm_wavefront = true
+    ) const {
+        const int n_req = static_cast<int>(temps_in.size());
+        if (n_req < 2) {
+            throw std::invalid_argument("temperatures must contain at least 2 positive values");
+        }
+        for (int k = 0; k < n_req; ++k) {
+            if (!(temps_in(k) > 0.0)) {
+                throw std::invalid_argument("all temperatures must be strictly positive");
+            }
+        }
+        const double max_j_sc = std::max({1.0e-6, std::abs(jx_), std::abs(jy_), std::abs(jz_), std::abs(kappa_)});
+        std::vector<double> knots;
+        knots.reserve(static_cast<size_t>(n_req) + 1);
+        for (int k = 0; k < n_req; ++k) knots.push_back(temps_in(k));
+        const double t_max_req = *std::max_element(knots.begin(), knots.end());
+        knots.push_back(std::max(t_max_req, 10.0 * max_j_sc));
+        std::sort(knots.begin(), knots.end());
+        std::vector<double> uniq;
+        for (double v : knots) {
+            if (uniq.empty() || std::abs(v - uniq.back()) > 1e-12 * std::max(1.0, std::abs(v))) {
+                uniq.push_back(v);
+            }
+        }
+        std::vector<double> ladder;
+        ladder.push_back(uniq[0]);
+        constexpr double kMaxRatio = 1.25;
+        const double log_max_r = std::log(kMaxRatio);
+        for (size_t i = 0; i + 1 < uniq.size(); ++i) {
+            const double lo = uniq[i];
+            const double hi = uniq[i + 1];
+            const int n_seg = std::max(1, static_cast<int>(std::ceil(std::log(hi / lo) / log_max_r)));
+            for (int s = 1; s <= n_seg; ++s) {
+                ladder.push_back(lo * std::pow(hi / lo, static_cast<double>(s) / static_cast<double>(n_seg)));
+            }
+        }
+        if (static_cast<int>(ladder.size()) == n_req) {
+            return thermodynamics_qmc_parallel_core_(
+                temps_in, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel, use_stm_wavefront
+            );
+        }
+        VectorXd t_all(static_cast<Eigen::Index>(ladder.size()));
+        for (size_t i = 0; i < ladder.size(); ++i) t_all(static_cast<Eigen::Index>(i)) = ladder[i];
+        auto full = thermodynamics_qmc_parallel_core_(
+            t_all, n_therm, n_sweeps, swap_interval, seed, n_bins, use_hybrid_accel, use_stm_wavefront
+        );
+        std::vector<int> pick(static_cast<size_t>(n_req), 0);
+        for (int i = 0; i < n_req; ++i) {
+            const double tgt = temps_in(i);
+            int best_j = 0;
+            double best_d = std::abs(ladder[0] - tgt);
+            for (size_t j = 1; j < ladder.size(); ++j) {
+                const double d = std::abs(ladder[j] - tgt);
+                if (d < best_d) {
+                    best_d = d;
+                    best_j = static_cast<int>(j);
+                }
+            }
+            pick[static_cast<size_t>(i)] = best_j;
+        }
+        auto gather = [&](const VectorXd& src) -> VectorXd {
+            VectorXd dst(n_req);
+            for (int i = 0; i < n_req; ++i) dst(i) = src(pick[static_cast<size_t>(i)]);
+            return dst;
+        };
+        const VectorXd& sw_full = std::get<11>(full);
+        std::vector<int> ord_req(static_cast<size_t>(n_req));
+        std::iota(ord_req.begin(), ord_req.end(), 0);
+        std::sort(ord_req.begin(), ord_req.end(), [&](int a, int b) { return temps_in(a) < temps_in(b); });
+        VectorXd sw_req(n_req - 1);
+        for (int k = 0; k < n_req - 1; ++k) {
+            const int j0 = pick[static_cast<size_t>(ord_req[static_cast<size_t>(k)])];
+            const int j1 = pick[static_cast<size_t>(ord_req[static_cast<size_t>(k + 1)])];
+            if (j1 <= j0) {
+                sw_req(k) = (j0 < sw_full.size()) ? sw_full(j0) : 1.0;
+            } else {
+                double mn = sw_full(j0);
+                for (int j = j0 + 1; j < j1 && j < sw_full.size(); ++j) mn = std::min(mn, sw_full(j));
+                sw_req(k) = mn;
+            }
+        }
+        return {
+            temps_in,
+            gather(std::get<1>(full)),
+            gather(std::get<2>(full)),
+            gather(std::get<3>(full)),
+            gather(std::get<4>(full)),
+            gather(std::get<5>(full)),
+            gather(std::get<6>(full)),
+            gather(std::get<7>(full)),
+            gather(std::get<8>(full)),
+            gather(std::get<9>(full)),
+            gather(std::get<10>(full)),
+            sw_req,
+            std::get<12>(full),
+            std::get<13>(full),
+        };
+    }
+
+    std::tuple<VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, VectorXd, int64_t, int64_t>
+    thermodynamics_qmc_parallel_core_(
         const Eigen::Ref<const VectorXd>& temps_in,
         int n_therm = 120,
         int n_sweeps = 300,
@@ -1786,13 +1933,20 @@ public:
             w_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (w_jk.array() - w_jk_mean).square().sum()));
         }
 
-        // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
-        VectorXd bf_sorted(n_t);
-        bf_sorted(n_t - 1) = -std::log(2.0) + 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
-        s_sorted(n_t - 1) = betas(n_t - 1) * e_sorted(n_t - 1) - bf_sorted(n_t - 1);
+        // Exact 1st-moment free-energy integration: ln Z(beta) = ln(2) - int_0^beta E(b) db with cubic Hermite steps
+        // (dE/d beta = -C_v / beta^2) so sparse grids or sharp low-T flux peaks do not distort S(T).
+        VectorXd log_z(n_t);
+        log_z(n_t - 1) = std::log(2.0) - 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
+        s_sorted(n_t - 1) = log_z(n_t - 1) + betas(n_t - 1) * e_sorted(n_t - 1);
         for (int k = n_t - 2; k >= 0; --k) {
-            bf_sorted(k) = bf_sorted(k + 1) + 0.5 * (e_sorted(k) + e_sorted(k + 1)) * (betas(k) - betas(k + 1));
-            s_sorted(k) = betas(k) * e_sorted(k) - bf_sorted(k);
+            const double b_lo = betas(k + 1);
+            const double b_hi = betas(k);
+            const double h = b_hi - b_lo;
+            const double de_lo = -cv_sorted(k + 1) / (b_lo * b_lo);
+            const double de_hi = -cv_sorted(k) / (b_hi * b_hi);
+            const double step = 0.5 * h * (e_sorted(k + 1) + e_sorted(k)) + (h * h / 12.0) * (de_lo - de_hi);
+            log_z(k) = log_z(k + 1) - step;
+            s_sorted(k) = log_z(k) + b_hi * e_sorted(k);
         }
 
         VectorXd swap_rates(n_t - 1);
@@ -3089,6 +3243,129 @@ public:
         bool use_hybrid_accel = true,
         bool use_stm_wavefront = true
     ) const {
+        const int n_req = static_cast<int>(temps_in.size());
+        if (n_req < 2) {
+            throw std::invalid_argument("temperatures must contain at least 2 positive values");
+        }
+        for (int k = 0; k < n_req; ++k) {
+            if (!(temps_in(k) > 0.0)) {
+                throw std::invalid_argument("all temperatures must be strictly positive");
+            }
+        }
+        const double max_j_sc = std::max({1.0e-6, std::abs(jx_), std::abs(jy_), std::abs(jz_)});
+        std::vector<double> knots;
+        knots.reserve(static_cast<size_t>(n_req) + 1);
+        for (int k = 0; k < n_req; ++k) knots.push_back(temps_in(k));
+        const double t_max_req = *std::max_element(knots.begin(), knots.end());
+        knots.push_back(std::max(t_max_req, 10.0 * max_j_sc));
+        std::sort(knots.begin(), knots.end());
+        std::vector<double> uniq;
+        for (double v : knots) {
+            if (uniq.empty() || std::abs(v - uniq.back()) > 1e-12 * std::max(1.0, std::abs(v))) {
+                uniq.push_back(v);
+            }
+        }
+        std::vector<double> ladder;
+        ladder.push_back(uniq[0]);
+        constexpr double kMaxRatio = 1.25;
+        const double log_max_r = std::log(kMaxRatio);
+        for (size_t i = 0; i + 1 < uniq.size(); ++i) {
+            const double lo = uniq[i];
+            const double hi = uniq[i + 1];
+            const int n_seg = std::max(1, static_cast<int>(std::ceil(std::log(hi / lo) / log_max_r)));
+            for (int s = 1; s <= n_seg; ++s) {
+                ladder.push_back(lo * std::pow(hi / lo, static_cast<double>(s) / static_cast<double>(n_seg)));
+            }
+        }
+        if (static_cast<int>(ladder.size()) == n_req) {
+            return thermodynamics_qmc_parallel_core_(
+                temps_in, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel, use_stm_wavefront
+            );
+        }
+        VectorXd t_all(static_cast<Eigen::Index>(ladder.size()));
+        for (size_t i = 0; i < ladder.size(); ++i) t_all(static_cast<Eigen::Index>(i)) = ladder[i];
+        auto full = thermodynamics_qmc_parallel_core_(
+            t_all, n_therm, n_sweeps, swap_interval, n_bins, seed, use_hybrid_accel, use_stm_wavefront
+        );
+        std::vector<int> pick(static_cast<size_t>(n_req), 0);
+        for (int i = 0; i < n_req; ++i) {
+            const double tgt = temps_in(i);
+            int best_j = 0;
+            double best_d = std::abs(ladder[0] - tgt);
+            for (size_t j = 1; j < ladder.size(); ++j) {
+                const double d = std::abs(ladder[j] - tgt);
+                if (d < best_d) {
+                    best_d = d;
+                    best_j = static_cast<int>(j);
+                }
+            }
+            pick[static_cast<size_t>(i)] = best_j;
+        }
+        auto gather = [&](const VectorXd& src) -> VectorXd {
+            VectorXd dst(n_req);
+            for (int i = 0; i < n_req; ++i) dst(i) = src(pick[static_cast<size_t>(i)]);
+            return dst;
+        };
+        const VectorXd& sw_full = std::get<11>(full);
+        std::vector<int> ord_req(static_cast<size_t>(n_req));
+        std::iota(ord_req.begin(), ord_req.end(), 0);
+        std::sort(ord_req.begin(), ord_req.end(), [&](int a, int b) { return temps_in(a) < temps_in(b); });
+        VectorXd sw_req(n_req - 1);
+        for (int k = 0; k < n_req - 1; ++k) {
+            const int j0 = pick[static_cast<size_t>(ord_req[static_cast<size_t>(k)])];
+            const int j1 = pick[static_cast<size_t>(ord_req[static_cast<size_t>(k + 1)])];
+            if (j1 <= j0) {
+                sw_req(k) = (j0 < sw_full.size()) ? sw_full(j0) : 1.0;
+            } else {
+                double mn = sw_full(j0);
+                for (int j = j0 + 1; j < j1 && j < sw_full.size(); ++j) mn = std::min(mn, sw_full(j));
+                sw_req(k) = mn;
+            }
+        }
+        return {
+            temps_in,
+            gather(std::get<1>(full)),
+            gather(std::get<2>(full)),
+            gather(std::get<3>(full)),
+            gather(std::get<4>(full)),
+            gather(std::get<5>(full)),
+            gather(std::get<6>(full)),
+            gather(std::get<7>(full)),
+            gather(std::get<8>(full)),
+            gather(std::get<9>(full)),
+            gather(std::get<10>(full)),
+            sw_req,
+            std::get<12>(full),
+            std::get<13>(full),
+        };
+    }
+
+    std::tuple<
+        VectorXd,  // temperatures
+        VectorXd,  // energy_per_spin
+        VectorXd,  // energy_err (10-bin Jackknife)
+        VectorXd,  // specific_heat_per_spin
+        VectorXd,  // specific_heat_err (10-bin Jackknife)
+        VectorXd,  // entropy_per_spin
+        VectorXd,  // itinerant_entropy_per_spin
+        VectorXd,  // mean_flux_10 (<W_10>)
+        VectorXd,  // mean_flux_err (10-bin Jackknife)
+        VectorXd,  // flux_susceptibility (chi_W)
+        VectorXd,  // acceptance_rate
+        VectorXd,  // swap_acceptance_rate
+        int64_t,   // total_eigen_evals
+        int64_t    // stm_commits
+    >
+    thermodynamics_qmc_parallel_core_(
+        const Eigen::Ref<const VectorXd>& temps_in,
+        int n_therm = 200,
+        int n_sweeps = 800,
+        int swap_interval = 2,
+        int n_bins = 10,
+        uint64_t seed = 2026,
+        bool use_hybrid_accel = true,
+        bool use_stm_wavefront = true
+    ) const {
         const int n_t = static_cast<int>(temps_in.size());
         if (n_t < 2) {
             throw std::invalid_argument("temperatures must contain at least 2 positive values");
@@ -3772,13 +4049,19 @@ public:
             w_err_sorted(k) = std::sqrt(std::max(0.0, jk_scale * (w_jk.array() - w_jk_mean).square().sum()));
         }
 
-        // Exact 1st-moment free-energy thermodynamic integration: beta*F(beta) = -ln(2) + int_0^beta E(b) db
-        VectorXd bf_sorted(n_t);
-        bf_sorted(n_t - 1) = -std::log(2.0) + 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
-        s_sorted(n_t - 1) = betas(n_t - 1) * e_sorted(n_t - 1) - bf_sorted(n_t - 1);
+        // Exact 1st-moment free-energy integration: ln Z(beta) = ln(2) - int_0^beta E(b) db with cubic Hermite steps
+        VectorXd log_z(n_t);
+        log_z(n_t - 1) = std::log(2.0) - 0.5 * betas(n_t - 1) * e_sorted(n_t - 1);
+        s_sorted(n_t - 1) = log_z(n_t - 1) + betas(n_t - 1) * e_sorted(n_t - 1);
         for (int k = n_t - 2; k >= 0; --k) {
-            bf_sorted(k) = bf_sorted(k + 1) + 0.5 * (e_sorted(k) + e_sorted(k + 1)) * (betas(k) - betas(k + 1));
-            s_sorted(k) = betas(k) * e_sorted(k) - bf_sorted(k);
+            const double b_lo = betas(k + 1);
+            const double b_hi = betas(k);
+            const double h = b_hi - b_lo;
+            const double de_lo = -cv_sorted(k + 1) / (b_lo * b_lo);
+            const double de_hi = -cv_sorted(k) / (b_hi * b_hi);
+            const double step = 0.5 * h * (e_sorted(k + 1) + e_sorted(k)) + (h * h / 12.0) * (de_lo - de_hi);
+            log_z(k) = log_z(k + 1) - step;
+            s_sorted(k) = log_z(k) + b_hi * e_sorted(k);
         }
 
         VectorXd swap_rates(n_t - 1);

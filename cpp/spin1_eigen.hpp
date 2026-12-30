@@ -50,6 +50,8 @@ struct Spin1ObservablesCpp {
     double energy_variance = 0.0;
     bool has_gap = false;
     double haldane_gap = 0.0;
+    bool has_lowest_gap = false;
+    double lowest_gap = 0.0;
     bool has_intra_gap = false;
     double intra_sector_gap = 0.0;
     bool has_edge_splitting = false;
@@ -270,6 +272,8 @@ public:
             obs.intra_sector_gap = std::max(0.0, sol0.e1 - sol0.energy);
             obs.has_gap = true;
             obs.haldane_gap = obs.intra_sector_gap;
+            obs.has_lowest_gap = true;
+            obs.lowest_gap = obs.intra_sector_gap;
         }
 
         if (compute_gap && u1_sz_conserved() && sz_target_ == 0 && std::abs(hz_) < 1e-14 && n_sites_ >= 2 &&
@@ -282,9 +286,15 @@ public:
                 if (obs.has_intra_gap) g = std::min(g, obs.intra_sector_gap);
                 obs.has_gap = true;
                 obs.haldane_gap = g;
+                obs.has_lowest_gap = true;
+                obs.lowest_gap = g;
             } else {
                 obs.has_edge_splitting = true;
                 obs.edge_triplet_splitting = std::abs(e_sz1 - sol0.energy);
+                obs.has_lowest_gap = true;
+                obs.lowest_gap = obs.has_intra_gap
+                                     ? std::min(obs.edge_triplet_splitting, obs.intra_sector_gap)
+                                     : obs.edge_triplet_splitting;
                 Spin1ObservablesCpp obs1;
                 evaluate_bipartite_sector_correlations_(sol1, std::optional<int>(1), obs1);
                 obs.has_edge_polarized = true;

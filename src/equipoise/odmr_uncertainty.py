@@ -212,7 +212,14 @@ def _evaluate_single_odmr_point(
     sensitivity_profile: str,
     cycle_builder: Callable[[Mapping[str, float]], OpticalCycleModel] | None = None,
 ) -> Dict[str, float | np.ndarray]:
-    cyc = cycle_builder(params) if cycle_builder is not None else apply_optical_cycle_parameter_overrides(base_cycle, params)
+    if cycle_builder is not None:
+        cyc = cycle_builder(params)
+    else:
+        # Only values that differ from the cycle's own ones are written into it: the flat parameters are averages over
+        # channels and |m_s| and defaults for missing keys, so writing all of them back changes a cycle that is no preset
+        own = extract_nominal_optical_cycle_parameters(base_cycle)
+        changed = {k: v for k, v in params.items() if k not in own or float(v) != own[k]}
+        cyc = apply_optical_cycle_parameter_overrides(base_cycle, changed)
     probe = ODMRProbe.from_optical_cycle(cyc)
     las = float(params.get("laser_rate_per_us", 1.5))
     rabi = float(params.get("mw_rabi_MHz", 2.0))
@@ -225,7 +232,7 @@ def _evaluate_single_odmr_point(
     if fwhm is None or not np.isfinite(float(fwhm)) or float(fwhm) <= 0.0:
         # Fallback Lorentzian linewidth estimate from pure dephasing + power broadening
         g_phi = float(cyc.relaxation_cfg.get("dephasing_rate_per_us", 1.2))
-        fwhm_val = max(0.2, g_phi / math.pi + 2.0 * rabi)
+        fwhm_val = max(0.2, g_phi / (2.0 * math.pi) + 2.0 * rabi)
     else:
         fwhm_val = float(fwhm)
 
@@ -238,7 +245,10 @@ def _evaluate_single_odmr_point(
         g_eff=g_iso,
         profile=sensitivity_profile,
     )
-    pol_0 = float(cw.get("steady_state_ms0_population", cw.get("off_resonant_ms0_population", 0.0)))
+    labels = [str(x) for x in cw["ground_ms_labels"]]
+    pops = np.asarray(cw["ground_ms_populations"], dtype=np.float64)
+    is_0 = [abs(float(x.split("=")[-1])) < 1.0e-9 for x in labels]
+    pol_0 = float(pops[is_0][0]) if any(is_0) else float("nan")  # half-integer spin: no m_s = 0
     return {
         "peak_contrast": c_peak,
         "fwhm_MHz": fwhm_val,
@@ -309,7 +319,13 @@ def evaluate_odmr_parameter_uncertainty(
     if freqs_MHz is None:
         d_ghz = float(nom_params.get("zfs_D_GHz", 2.870))
         c_mhz = abs(d_ghz) * 1.0e3
-        f_grid = np.linspace(c_mhz - 65.0, c_mhz + 65.0, 81, dtype=np.float64)
+        # the window must hold the lines at b_ext_T, with the same step
+        g_man = base_cycle.ground_manifold
+        e_g = np.linalg.eigvalsh(base_cycle._manifold_spin_nuclear_hamiltonian_MHz(g_man, np.asarray(b_ext_T, dtype=np.float64)))
+        e_0 = np.linalg.eigvalsh(base_cycle._manifold_spin_nuclear_hamiltonian_MHz(g_man, np.zeros(3)))
+        reach = 65.0 + float(np.max(np.abs(e_g - e_0))) + float(np.max(np.abs(e_g[::-1] - e_0[::-1])))
+        n_side = int(math.ceil(reach / 1.625))
+        f_grid = c_mhz + 1.625 * np.arange(-n_side, n_side + 1, dtype=np.float64)
     else:
         f_grid = np.asarray(freqs_MHz, dtype=np.float64).reshape(-1)
 

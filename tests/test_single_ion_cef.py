@@ -130,8 +130,10 @@ class TestSingleIonAndProjection(unittest.TestCase):
         proj_cub = project_low_energy_multiplet(ir_cub, keep="lowest_kramers_doublet")
         # TP sign P_{t2g} L P_{t2g} = -l_{t2g} yields g_signed = -2 I_3, |g| = +2 I_3
         self.assertEqual(proj_cub.operator_dictionary.g_chirality_sign, -1)
-        self.assertTrue(np.allclose(proj_cub.g_tensor_signed, -2.0 * np.eye(3), atol=1e-11))
-        self.assertTrue(np.allclose(proj_cub.g_tensor, +2.0 * np.eye(3), atol=1e-11))
+        # ref: cubic t2g^5 j_eff=1/2 Kramers doublet has g_signed = -2 I_3 (up to O(1e-8) in-plane gauge phase)
+        self.assertTrue(np.allclose(proj_cub.g_tensor_signed, -2.0 * np.eye(3), atol=1e-7))
+        self.assertTrue(np.allclose(proj_cub.g_tensor, +2.0 * np.eye(3), atol=1e-7))
+        self.assertTrue(np.allclose(proj_cub.g_tensor_signed.T @ proj_cub.g_tensor_signed, 4.0 * np.eye(3), atol=1e-11))
 
         # Exact Van Vleck tensor of t2g^5 j_eff = 1/2 -> j_eff = 3/2: chi_VV^ion = 8 / (3 * zeta) mu_B^2 / meV
         vv_expected = (8.0 / (3.0 * zeta)) * np.eye(3)

@@ -200,6 +200,7 @@ class LinearSpinWaveModel:
         single_ion_renormalization: SingleIonRenormMode = "coherent_state",
         label: str = "custom_lswt",
         energy_scale_meV: float = 1.0,
+        lattice_to_spin_rotation: np.ndarray | None = None,
     ) -> None:
         m_sub = int(num_sublattices)
         if m_sub < 1:
@@ -292,6 +293,13 @@ class LinearSpinWaveModel:
             else:
                 self.g_tensors = gt.reshape(m_sub, 3, 3).copy()
         self._periodic_vectors_unknown: bool = False
+        self._odd_exchange_on_tied_images: bool = False
+        # Rotation from the axes of positions / q to the axes of the spins (the INS dipole projector needs both)
+        self.lattice_to_spin_rotation = (
+            np.eye(3, dtype=np.float64)
+            if lattice_to_spin_rotation is None
+            else np.asarray(lattice_to_spin_rotation, dtype=np.float64).reshape(3, 3).copy()
+        )
 
     @classmethod
     def from_classical_lattice(
@@ -332,10 +340,13 @@ class LinearSpinWaveModel:
                     pvecs_3d.append(v3)
 
         c_bonds: List[CrystalBond] = []
+        odd_tied = False  # a Dzyaloshinskii-Moriya bond split over two equally near images loses its sign off the cluster mesh
         for u, v, j_mat in lattice.bonds:
             dp = pos[v] - pos[u]
             if pvecs_3d:
                 imgs = _minimum_image_displacements(dp, pvecs_3d)
+                if len(imgs) > 1 and float(np.max(np.abs(j_mat - np.asarray(j_mat).T))) > 1.0e-12:
+                    odd_tied = True
                 scale_img = 1.0 / float(len(imgs))
                 for dp_img in imgs:
                     c_bonds.append(CrystalBond(u=u, v=v, delta_pos=dp_img, j_meV=j_mat * scale_img))
@@ -356,6 +367,7 @@ class LinearSpinWaveModel:
             energy_scale_meV=lattice.energy_scale_meV,
         )
         inst._periodic_vectors_unknown = bool(periodic_vectors_unknown)
+        inst._odd_exchange_on_tied_images = odd_tied
         return inst
 
     @classmethod
@@ -488,12 +500,22 @@ class LinearSpinWaveModel:
                                     pvecs_unknown = True
                                     break
 
-        return cls.from_classical_lattice(
+        inst = cls.from_classical_lattice(
             cl,
             single_ion_renormalization=single_ion_renormalization,
             periodic_vectors=(pvecs if pvecs else None),
             periodic_vectors_unknown=pvecs_unknown,
         )
+        if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
+            from .jkgamma import CRYST_TO_CUBIC_MATRIX
+
+            inst.lattice_to_spin_rotation = CRYST_TO_CUBIC_MATRIX.copy()
+        if any(abs(float(d)) > 1.0e-15 for d in sp.Dm) and any(
+            int(n) == 2 and str(b).strip().lower() == "periodic" for n, b in ((sp.l1, sp.bc_x), (sp.l2, sp.bc_y))
+        ) and sp.is_frustrated_2d_spin and sp.family == "triangular_2d":
+            # The two bonds between a pair of sites (+a and -a) are merged and their Dzyaloshinskii-Moriya parts cancel
+            inst._odd_exchange_on_tied_images = True
+        return inst
 
     # ------------------------------------------------------------------
     # Coherent-State Reference Energy, Molecular Field & Ground-State Relaxation
@@ -1083,6 +1105,7 @@ class LinearSpinWaveModel:
         moment_weights_plus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
         moment_weights_minus = np.zeros((n_q, m_sub, 3, 3), dtype=np.complex128)
         ins_mode_weights = np.zeros((n_q, m_sub), dtype=np.float64)
+        ins_mode_weights_minus = np.zeros((n_q, m_sub), dtype=np.float64)
 
         delta_s_t0 = np.zeros(m_sub, dtype=np.float64)
         delta_s_thermal = np.zeros(m_sub, dtype=np.float64)
@@ -1144,7 +1167,7 @@ class LinearSpinWaveModel:
             # Transverse dipole projector P_perp(q) = I - q_hat q_hat^T
             qn = float(np.linalg.norm(qv))
             if qn > 1.0e-12:
-                qh = qv / qn
+                qh = self.lattice_to_spin_rotation @ (qv / qn)
                 p_perp = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
             else:
                 p_perp = np.eye(3, dtype=np.float64)
@@ -1178,6 +1201,7 @@ class LinearSpinWaveModel:
                 moment_weights_plus[iq, nu] = bose_create * w_mm_p
                 moment_weights_minus[iq, nu] = nb_minus[nu] * w_mm_m
                 ins_mode_weights[iq, nu] = float(np.real(np.sum(p_perp * (bose_create * w_mm_p))))
+                ins_mode_weights_minus[iq, nu] = float(np.real(np.sum(p_perp * (nb_minus[nu] * w_mm_m))))
 
         delta_s_t0 /= float(n_q)
         delta_s_thermal /= float(n_q)
@@ -1186,6 +1210,12 @@ class LinearSpinWaveModel:
         e_coh_cell = float(stat["coherent_energy_per_cell_meV"])
         if len(unstable_q_indices) == 0:
             zpe_cell = 0.5 * float(np.mean(np.sum(omegas, axis=1) - trace_a_arr))
+            if self.single_ion_renormalization == "classical_large_s":
+                # (S / 2) (Tr K - n.K.n): same order in 1/S as the magnon zero-point energy. In coherent_state mode the
+                # reference energy already contains it.
+                for u in range(m_sub):
+                    k_u = self.onsite_K_meV[u]
+                    zpe_cell += 0.5 * float(self.spin_lengths[u]) * float(np.trace(k_u) - n_dirs[u] @ k_u @ n_dirs[u])
         else:
             zpe_cell = float("nan")
         e_lswt_cell = e_coh_cell + zpe_cell
@@ -1203,6 +1233,11 @@ class LinearSpinWaveModel:
                     "off-mesh momenta may suffer from periodic-wrap bond displacement aliasing. "
                     "Construct via CrystalSpinGraph.from_unit_cell or supply metadata['periodic_vectors']."
                 )
+        if self._odd_exchange_on_tied_images and float(np.max(np.abs(q3_arr))) > 1.0e-12:
+            warnings.append(
+                "This torus is so small (L = 2) that a bond and its periodic image have the same length: the "
+                "Dzyaloshinskii-Moriya part of the exchange cancels at momenta off the cluster mesh. Use L >= 3."
+            )
         if len(unstable_q_indices) > 0:
             warnings.append(
                 f"Dynamical magnon instability detected at {len(unstable_q_indices)}/{n_q} q-points "
@@ -1247,6 +1282,7 @@ class LinearSpinWaveModel:
                     diff_m = w_grid[None, :] + omegas_minus[:, nu : nu + 1]
                     gauss_m = norm_g * np.exp(-0.5 * (diff_m / sigma_g) ** 2)
                     sqw_trace_map += tr_minus[:, nu : nu + 1] * gauss_m
+                    ins_map += ins_mode_weights_minus[:, nu : nu + 1] * gauss_m
 
         return {
             "label": self.label,
@@ -1533,6 +1569,8 @@ def build_triangular_3sublattice_crystal_lswt(
             st = "polarized"
         elif abs(h_val) <= 1.0e-12 and j_z <= j_xy + 1.0e-12:
             st = "120"
+        elif j_z < j_xy - 1.0e-12:
+            st = "umbrella"  # easy plane: lower than Y and V in any field
         elif h_val < h_uud_center:
             st = "Y"
         elif abs(h_val - h_uud_center) <= 1.0e-12 or j_z > j_xy:
@@ -1545,6 +1583,13 @@ def build_triangular_3sublattice_crystal_lswt(
         n_dirs = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=np.float64)
     elif st == "uud":
         n_dirs = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+    elif st == "umbrella":
+        # E / (3 S^2) = -(3/2) J sin^2 t + 3 J_z cos^2 t - h cos t / S
+        cos_u = min(1.0, h_val / (3.0 * s_val * (j_xy + 2.0 * j_z)))
+        sin_u = math.sqrt(max(0.0, 1.0 - cos_u * cos_u))
+        n_dirs = np.array(
+            [[sin_u * math.cos(x), sin_u * math.sin(x), cos_u] for x in (0.0, 2.0 * math.pi / 3.0, 4.0 * math.pi / 3.0)]
+        )
     elif st == "120":
         n_dirs = np.array(
             [
@@ -1571,10 +1616,52 @@ def build_triangular_3sublattice_crystal_lswt(
             dtype=np.float64,
         )
     elif st == "V":
-        # Coplanar V state: A = B = (sin a, 0, cos a), C = (-sin b, 0, cos b); relax deterministically from V seed!
-        v_seed = np.array([[0.5, 0.0, 0.8660254], [0.5, 0.0, 0.8660254], [-0.8660254, 0.0, 0.5]], dtype=np.float64)
-        res_v = mod.find_classical_ground_state(initial_guesses=[v_seed], n_restarts=4, seed=17)
-        n_dirs = res_v["spin_dirs"]
+        # Coplanar V state: A = B = (sin a, 0, cos a), C = (-sin b, 0, cos b). It belongs to a continuous family of
+        # classically degenerate states when J_z = J, so it is solved within the V family (two angles), not searched.
+        def _v_dirs(a: float, b: float) -> np.ndarray:
+            return np.array(
+                [[math.sin(a), 0.0, math.cos(a)], [math.sin(a), 0.0, math.cos(a)], [-math.sin(b), 0.0, math.cos(b)]]
+            )
+
+        h_red = h_val / (3.0 * s_val)
+
+        def _v_grad_hess(a: float, b: float) -> Tuple[np.ndarray, np.ndarray]:
+            # E / (3 S^2) = cos^2 a + 2 cos a cos b (times J_z) + sin^2 a - 2 sin a sin b (times J) - h_red (2 cos a + cos b)
+            sa, ca, sb, cb = math.sin(a), math.cos(a), math.sin(b), math.cos(b)
+            grad = np.array(
+                [
+                    2.0 * (j_xy - j_z) * sa * ca - 2.0 * j_z * sa * cb - 2.0 * j_xy * ca * sb + 2.0 * h_red * sa,
+                    -2.0 * j_z * ca * sb - 2.0 * j_xy * sa * cb + h_red * sb,
+                ]
+            )
+            off = 2.0 * j_z * sa * sb - 2.0 * j_xy * ca * cb
+            hess = np.array(
+                [
+                    [
+                        2.0 * (j_xy - j_z) * (ca * ca - sa * sa) - 2.0 * j_z * ca * cb + 2.0 * j_xy * sa * sb + 2.0 * h_red * ca,
+                        off,
+                    ],
+                    [off, -2.0 * j_z * ca * cb + 2.0 * j_xy * sa * sb + h_red * cb],
+                ]
+            )
+            return grad, hess
+
+        def _v_energy(a: float, b: float) -> float:
+            return (
+                j_z * (math.cos(a) ** 2 + 2.0 * math.cos(a) * math.cos(b))
+                + j_xy * (math.sin(a) ** 2 - 2.0 * math.sin(a) * math.sin(b))
+                - h_red * (2.0 * math.cos(a) + math.cos(b))
+            )
+
+        grid = np.linspace(0.0, math.pi, 61)
+        _, a_v, b_v = min((_v_energy(a, b), a, b) for a in grid[:31] for b in grid)
+        for _ in range(60):
+            grad_v, hess_v = _v_grad_hess(a_v, b_v)
+            step_v = np.linalg.lstsq(hess_v, grad_v, rcond=1.0e-12)[0]
+            a_v, b_v = a_v - float(step_v[0]), b_v - float(step_v[1])
+            if float(np.max(np.abs(step_v))) < 1.0e-15:
+                break
+        n_dirs = _v_dirs(a_v, b_v)
     else:
         raise ValueError(f"Unknown triangular state={state!r}")
     return mod, n_dirs
@@ -1722,7 +1809,7 @@ def build_kagome_3sublattice_crystal_lswt(
         label="kagome_3sublattice_crystal",
     )
 
-    h_sat = max(0.0, (2.0 * j_xy + 4.0 * j_z) * s_val)
+    h_sat = max(0.0, (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * abs(dz)) * s_val)
     st = state
     if st == "auto":
         if j_xy < 0.0 and j_z < 0.0 and h_val >= 0.0:
@@ -1735,7 +1822,7 @@ def build_kagome_3sublattice_crystal_lswt(
     elif st == "q0_120":
         # Choose positive-chirality 120-deg coplanar order in xy-plane stabilized by D_z >= 0,
         # canting out of plane under axial field h_z: cos(theta) = h_z / [(2 J_xy + 4 J_z + 2 sqrt(3) D_z) S]
-        denom = (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * max(0.0, dz)) * s_val
+        denom = (2.0 * j_xy + 4.0 * j_z + 2.0 * math.sqrt(3.0) * abs(dz)) * s_val
         cos_t = float(np.clip(h_val / max(1.0e-15, denom), -1.0, 1.0)) if abs(h_val) > 0.0 else 0.0
         sin_t = math.sqrt(max(0.0, 1.0 - cos_t * cos_t))
         # Check chirality of D_z (S_0 x S_1)_z < 0 when dz > 0:
@@ -1803,7 +1890,7 @@ def build_honeycomb_jkgamma_crystal_lswt(
       - `theta_deg = 90, phi_deg = 0`: in-plane field along `a || [11-2]` (planar thermal Hall active),
       - `theta_deg = 90, phi_deg = 90`: in-plane field along `b || [-110]` (`C_{2b}` Dirac transition line).
     """
-    from .jkgamma import field_cryst_to_cubic, uniaxial_g_tensor_cubic
+    from .jkgamma import CRYST_TO_CUBIC_MATRIX, field_cryst_to_cubic, uniaxial_g_tensor_cubic
 
     a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
     a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
@@ -1854,6 +1941,7 @@ def build_honeycomb_jkgamma_crystal_lswt(
         eff_field_meV=h_eff,
         g_tensors=g_cub,
         label="honeycomb_jkgamma_crystal",
+        lattice_to_spin_rotation=CRYST_TO_CUBIC_MATRIX,
     )
     init_guesses: List[np.ndarray] = []
     hn = float(np.linalg.norm(h_eff))
@@ -1925,28 +2013,53 @@ def run_lswt_experiment(
         temperature_K=temperature_K,
         broadening_fwhm_meV=broadening_fwhm_meV,
     )
+    # Energy, ordered moment and 1/S validity are Brillouin-zone averages: the path is for the dispersion only. A finite
+    # supercell without known periods has no Brillouin zone; its own normal modes (q = 0) are then the whole spectrum.
+    warnings = list(spec_res["warnings"])
+    if model.lattice_vectors is not None and model.lattice_vectors.shape[0] > 0:
+        # about 1200 (1D: 400) momenta of the chemical cell, whatever the supercell
+        dim_bz = int(model.lattice_vectors.shape[0])
+        n_mesh = 2 * max(3, math.ceil(0.5 * ((400.0 if dim_bz == 1 else 1200.0) / model.num_sublattices) ** (1.0 / dim_bz)))
+        coarse, avg = (
+            model.compute_brillouin_zone_ground_state(spin_dirs=n_dirs, n_grid=n_g) for n_g in (n_mesh // 2, n_mesh)
+        )
+    else:
+        avg = coarse = model.solve_spectrum(np.zeros((1, 3)), spin_dirs=n_dirs)
+    warnings = [w for w in warnings if not w.startswith("1/S quantum spin contraction")]
+    warnings += [w for w in avg["warnings"] if w not in warnings]
+    delta_s = None if avg["ordered_spin_length_t0"] is None else model.spin_lengths - np.asarray(avg["ordered_spin_length_t0"])
+    delta_c = None if coarse["ordered_spin_length_t0"] is None else model.spin_lengths - np.asarray(coarse["ordered_spin_length_t0"])
+    order_valid = bool(avg["one_over_s_order_valid"])
+    if delta_s is not None and delta_c is not None and avg["dynamically_stable"]:
+        # A contraction that keeps growing with the mesh diverges logarithmically (1D antiferromagnet)
+        growth = float(np.max(np.abs(delta_s - delta_c) / model.spin_lengths))
+        if growth > 0.05:
+            order_valid = False
+            warnings.append(
+                f"The 1/S spin contraction is not converged with the Brillouin-zone mesh (change {growth:.3f} S from "
+                f"{n_mesh // 2} to {n_mesh} points per direction): no long-range order in LSWT."
+            )
+    n_sub = float(model.num_sublattices)
     esr_res = model.solve_esr_afmr_modes(spin_dirs=n_dirs)
     omegas_arr = np.asarray(spec_res["omegas_meV"], dtype=np.float64)
     min_gap = float(np.min(omegas_arr)) if omegas_arr.size > 0 else 0.0
     max_bw = float(np.max(omegas_arr)) if omegas_arr.size > 0 else 0.0
 
     return {
-        "energy": spec_res["lswt_ground_energy_per_cell_meV"],
-        "energy_per_spin": spec_res["lswt_ground_energy_per_spin_meV"],
+        "energy": avg["lswt_ground_energy_per_spin_meV"] * n_sub,
+        "energy_per_spin": avg["lswt_ground_energy_per_spin_meV"],
         "classical_energy_per_spin": spec_res["classical_coherent_energy_per_spin_meV"],
-        "zero_point_energy_per_spin": spec_res["zero_point_energy_shift_per_spin_meV"],
+        "zero_point_energy_per_spin": avg["zero_point_energy_shift_per_spin_meV"],
         "gap": min_gap,
         "magnon_bandwidth_meV": max_bw,
         "dynamically_stable": spec_res["dynamically_stable"],
-        "one_over_s_order_valid": spec_res["one_over_s_order_valid"],
-        "mean_ordered_spin_length_t0": float(np.mean(spec_res["ordered_spin_length_t0"])),
-        "max_spin_contraction_ratio": float(
-            np.max(np.asarray(spec_res["spin_contraction_delta_S_t0"]) / model.spin_lengths)
-        ),
+        "one_over_s_order_valid": order_valid,
+        "mean_ordered_spin_length_t0": None if delta_s is None else float(np.mean(model.spin_lengths - delta_s)),
+        "max_spin_contraction_ratio": None if delta_s is None else float(np.max(delta_s / model.spin_lengths)),
         "max_torque_norm_meV": spec_res["stationarity_audit"]["max_torque_norm_meV"],
         "max_paraunitary_residual": spec_res["max_paraunitary_residual"],
         "esr_active_modes_GHz": [m["frequency_GHz"] for m in esr_res["active_modes"]],
         "esr_afmr": esr_res,
         "lswt_spectrum": spec_res,
-        "warnings": spec_res["warnings"],
+        "warnings": warnings,
     }
