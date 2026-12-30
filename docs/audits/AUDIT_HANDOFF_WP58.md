@@ -28,7 +28,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp58.py              # 全件�
 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp58.py V36-1        # 一部だけ
 ```
 
-- `fe08718` では、種 36、5、77 で 7 件とも FAIL です。
+- `fe08718` では、7 件とも FAIL です（C++ つきで種 36、5、77、純 Python で種 36）。
 - 直したら、少なくとも 3 つの種で、C++ 拡張のある環境とない環境の両方で通してください。
 - 値を合わせるために、コードや合格判定を調整しないでください。
 
@@ -46,7 +46,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp58.py V36-1        # 一部�
 
 - `source_sites="auto"`（既定）のときだけ起きます。`"all"` を渡せば正しい値になります。ただし、対称性を使う計算にはこの引数がありません。
 - `barthel_tfd` は、結果の `source_sites` に全サイトを書きます。1/T₁ だけが違うサイトの値なので、出力からは気づけません。
-- 空孔だけの例（6 サイトの環、サイト 2 が空孔、8 K）: `barthel_tfd` は 4615 s⁻¹、正しくは 6146 s⁻¹ です。対称性を使う計算も 14 % ずれます。
+- 空孔だけの例（6 サイトの環、サイト 2 が空孔、8 K）: `barthel_tfd` は 4615 s⁻¹、正しくは 6146 s⁻¹ です。対称性を使う計算も、広げ幅などの条件によって 14〜21 % ずれます。
 - S(q, ω) と熱力学量は、どちらも正しい値です。`compare_dynamical_solvers` と、対称性の計算の自己検査（`all_exact_within_rounding=False`）は、このずれを検出します。
 - 厳密なレーマン和と TPQ の 1/T₁ は、正しい値です。
 
@@ -112,6 +112,7 @@ WP57 の文書で「T = 0 のダイナミクスは磁場を正しく入れるか
 どれも `local_fields` つきで、自作の行列や厳密な式と比べました。
 
 - **合格判定**: WP57 の 9 項目は、C++ つきで種 35、5、77、純 Python で種 35 が全部通ります（純 Python の `V35-5` と `V35-6` は SKIP）。
+- **CI**: `fe08718` の Linux の C++ つきのテストは成功しました。`77b9234` で失敗していた 3 件（`V35-1`）も通っています。純 Python の 3.11 と 3.13 は、この文書を書いた時点で実行中です。
 - **基底状態**: `dmrg`、`mps`、`camps`、`auto`、`compare_solvers`、`run_framed_experiment`、`benchmark_frames`、`scan_field_magnetization`、`scan_parameter`（`J` と `hz` の掃引）。`free_majorana`、`clifford`、`stabilizer`、`qmc` は断ります。
 - **有限温度**: METTS と純粋化の比較（METTS は 2 標準誤差ほどの差）、対称性を使う熱力学（10⁻¹⁴）、有限温度の S(q, ω)、TPQ の 1/T₁（60 サンプルで 1 % ほどの差）。
 - **ラマン**: `exact_lanczos_ed` と `exact_lehmann` は、自作のローレンツ型のスペクトルと同じ値です。`camps_chebyshev` は、無作為な 8 例のすべてで基底状態を見つけました。円偏光の組み合わせは断ります。
@@ -134,4 +135,5 @@ git apply docs/audits/candidate_fixes_wp58.patch
 
 - 変えるファイルは、`src/equipoise/` の `cross_check.py`、`purification.py`、`mps_dynamics.py`、`thermo_dynamics.py`、`symmetry.py`、`rixs_raman.py`、`lab.py` です。`tests/test_wp58_audit_regressions.py` を足します。
 - 足したテスト 7 件は、`fe08718` ではすべて失敗し、試作ではすべて通ります。
-- 既存のテストの全件は、確認中です。
+- 合格判定は、C++ つきと純 Python の両方で、種 36、5、77 の 7 件とも PASS です。
+- C++ つきで、`tests/` の全 121 ファイル（足した 1 ファイルを含む）を試作で回し、すべて合格しました。`test_tj_model` の 1 件（`test_bilayer_spm_pairing_…`）は、メモリを 10.7 GB 使うので、単独で回しています。
