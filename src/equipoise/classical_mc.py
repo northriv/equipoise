@@ -375,9 +375,9 @@ class ClassicalSpinLattice:
                 },
             )
 
-        if sp.family == "kitaev_honeycomb" and abs(sp.kappa) > 1.0e-15:
+        if sp.family in ("kitaev_honeycomb", "hyperhoneycomb_3d") and abs(sp.kappa) > 1.0e-15:
             msg = (
-                f"Refusing classical O(3) spin simulation on kitaev_honeycomb with 3-spin chiral kappa={sp.kappa}: "
+                f"Refusing classical O(3) spin simulation on {sp.family} with 3-spin chiral kappa={sp.kappa}: "
                 "ClassicalSpinLattice requires 2-spin bilinear exchange."
             )
             raise SolverRefusalError(

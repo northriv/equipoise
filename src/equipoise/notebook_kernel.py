@@ -36,6 +36,7 @@ import threading
 import time
 import traceback
 import uuid
+import warnings
 from typing import Any, Callable, Dict, Iterator, List, Mapping, TextIO, Tuple
 
 import numpy as np
@@ -103,15 +104,53 @@ class AsyncKernelJob:
     run_history: List[str] = field(default_factory=list)
 
 
+def _collect_result_warnings(val: Any) -> List[str]:
+    """Extracts ground-state, Fock-cutoff, and unused-input warnings from an Equipoise result mapping."""
+    if not isinstance(val, Mapping):
+        return []
+    out: List[str] = []
+
+    def _add(msg: Any) -> None:
+        if isinstance(msg, str) and msg and msg not in out:
+            out.append(msg)
+
+    for gw in val.get("geometry_warnings") or ():
+        if isinstance(gw, str) and "are not used by family" in gw:
+            _add(gw)
+    obs = val.get("observables")
+    if isinstance(obs, Mapping):
+        _add(obs.get("ground_state_warning"))
+    cert = val.get("certificate")
+    if isinstance(cert, Mapping):
+        for gw in cert.get("geometry_warnings") or ():
+            if isinstance(gw, str) and "are not used by family" in gw:
+                _add(gw)
+        _add(cert.get("ground_state_warning"))
+        _add(cert.get("fock_cutoff_warning"))
+    runs = val.get("runs")
+    if isinstance(runs, Mapping):
+        for r in runs.values():
+            for w in _collect_result_warnings(r):
+                _add(w)
+    points = val.get("points")
+    if isinstance(points, list):
+        for pt in points:
+            if isinstance(pt, Mapping):
+                for w in _collect_result_warnings(pt):
+                    _add(w)
+    return out
+
+
 def _format_value_repr(val: Any, max_chars: int = 12000) -> str:
+    header = "".join(f"[WARNING] {w}\n" for w in _collect_result_warnings(val))
     if isinstance(val, RunSnapshot):
         text = f"{val!r}\n{json.dumps(val.summary(), indent=2, ensure_ascii=False)}"
     else:
         text = repr(val)
     if len(text) > max_chars:
         half = max_chars // 2 - 40
-        return f"{text[:half]}\n... [truncated {len(text) - max_chars} chars; slice or summarize in Python] ...\n{text[-half:]}"
-    return text
+        text = f"{text[:half]}\n... [truncated {len(text) - max_chars} chars; slice or summarize in Python] ...\n{text[-half:]}"
+    return f"{header}{text}" if header else text
 
 
 def _normalize_cell_source_lines(source: str | List[str]) -> List[str]:
@@ -405,17 +444,19 @@ class EmbeddedLabKernel:
             err_text: str | None = None
 
             with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
-                if self._stdio_redirected:
-                    try:
-                        val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
-                    except Exception:
-                        err_text = traceback.format_exc()
-                else:
-                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("always", UserWarning)
+                    if self._stdio_redirected:
                         try:
                             val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
                         except Exception:
                             err_text = traceback.format_exc()
+                    else:
+                        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                            try:
+                                val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
+                            except Exception:
+                                err_text = traceback.format_exc()
 
                 plots, drop_repr = self._capture_matplotlib_and_visuals(val)
 
@@ -466,8 +507,10 @@ class EmbeddedLabKernel:
             self._tls_job.job = job
             try:
                 with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
-                    with bind_async_job_context(_on_run_started, job.stop_event):
-                        val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("always", UserWarning)
+                        with bind_async_job_context(_on_run_started, job.stop_event):
+                            val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
                 with self._jobs_lock:
                     job.stdout = out_buf.getvalue()
                     job.stderr = err_buf.getvalue()

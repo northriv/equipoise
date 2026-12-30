@@ -234,19 +234,20 @@ the Fermi energy is     6.4250 ev
             g_tensors={0: g0, 1: g1},
         )
         b_t = np.array([6.5, -4.1, 5.2], dtype=np.float64)
-        supercell = (2, 2, 1)
-        bc = ("periodic", "periodic", "open")
-        n_mag = 2 * supercell[0] * supercell[1]
-        s_ops = _site_ops(n_mag)
 
-        def dense_energies(g_pair):
-            # Independent 2x2x1 Bravais supercell compilation: site index = 2*(rx*2 + ry) + sub.
+        def dense_energies(g_pair, nx, ny, t_k=6.0):
+            # Independent nx x ny x 1 Bravais supercell (periodic along an axis with more than one cell, else open):
+            # site index = 2*(rx*ny + ry) + sub.
+            n_mag = 2 * nx * ny
+            s_ops = _site_ops(n_mag)
             h_mat = np.zeros((2**n_mag, 2**n_mag), dtype=np.complex128)
-            for rx in range(2):
-                for ry in range(2):
-                    u = 2 * (2 * rx + ry) + 0
+            for rx in range(nx):
+                for ry in range(ny):
+                    u = 2 * (ny * rx + ry) + 0
                     for (dx, dy, _dz), jm in (((0, 0, 0), j_z), ((-1, 0, 0), j_x), ((0, -1, 0), j_y)):
-                        v = 2 * (2 * ((rx + dx) % 2) + ((ry + dy) % 2)) + 1
+                        if (dx and nx == 1) or (dy and ny == 1):
+                            continue
+                        v = 2 * (ny * ((rx + dx) % nx) + ((ry + dy) % ny)) + 1
                         for a in range(3):
                             for b in range(3):
                                 h_mat += jm[a, b] * (s_ops[u][a] @ s_ops[v][b])
@@ -255,36 +256,35 @@ the Fermi energy is     6.4250 ev
                         for a in range(3):
                             h_mat -= h_loc[a] * s_ops[site_i][a]
             w = np.linalg.eigvalsh(h_mat)
-            t_k = 6.0
             p = np.exp(-(w - w[0]) / (KB_MEV_PER_K * t_k))
             return float(w[0]), float((p @ w) / p.sum() / n_mag)
 
-        e0_exact, u_exact = dense_energies((g0, g1))
-        e0_swapped, _ = dense_energies((g1, g0))
-        e0_transposed, _ = dense_energies((g0.T, g1.T))
+        def spin_spec(nx, ny, opt_order):
+            bc = tuple("periodic" if n > 1 else "open" for n in (nx, ny)) + ("open",)
+            return mat.to_spin_spec(supercell=(nx, ny, 1), bc=bc, B_field_T=b_t, optimize_1d_ordering=opt_order)
 
+        wrong = (("sublattice g_i assignment", (g1, g0)), ("B^T g_i S_i vs B^T g_i^T S_i", (g0.T, g1.T)))
+        e0_exact, _ = dense_energies((g0, g1), 2, 2)
+        e0_wrong = [(what, dense_energies(g, 2, 2)[0]) for what, g in wrong]
         for opt_order in (False, True):
             with self.subTest(optimize_1d_ordering=opt_order):
-                sp = mat.to_spin_spec(supercell=supercell, bc=bc, B_field_T=b_t, optimize_1d_ordering=opt_order)
-                e0_ed = float(run_experiment(sp, solver="ed")["observables"]["energy"])
-                assert_falsifiable(
-                    lambda v: within(abs(v - e0_exact), 1.0e-10),
-                    e0_ed,
-                    e0_swapped,
-                    what="sublattice g_i assignment after supercell / RCM ordering",
-                )
-                assert_falsifiable(
-                    lambda v: within(abs(v - e0_exact), 1.0e-10),
-                    e0_ed,
-                    e0_transposed,
-                    what="Zeeman contraction B^T g_i S_i vs B^T g_i^T S_i",
-                )
-                u_pur = float(
-                    np.ravel(
-                        run_purification_thermodynamics(sp, [6.0], chi_max=64, compute_susceptibility=False).internal_energy_per_site_meV
-                    )[0]
-                )
-                self.assertTrue(within(abs(u_pur - u_exact), 1.0e-3 * abs(u_exact)))
+                e0_ed = float(run_experiment(spin_spec(2, 2, opt_order), solver="ed")["observables"]["energy"])
+                for what, bad in e0_wrong:
+                    assert_falsifiable(lambda v: within(abs(v - e0_exact), 1.0e-10), e0_ed, bad, what=what)
+                # Finite temperature on four sites, where chi = 16 = 4^2 holds the exact purification: the error left is the
+                # imaginary-time step. On eight sites chi = 64 needs more than two minutes per run and truncates.
+                for nx, ny in ((2, 1), (1, 2)):
+                    u_exact = dense_energies((g0, g1), nx, ny)[1]
+                    u_pur = float(
+                        np.ravel(
+                            run_purification_thermodynamics(
+                                spin_spec(nx, ny, opt_order), [6.0], chi_max=16, compute_susceptibility=False
+                            ).internal_energy_per_site_meV
+                        )[0]
+                    )
+                    for what, g in wrong:
+                        bad = dense_energies(g, nx, ny)[1]
+                        assert_falsifiable(lambda v: within(abs(v - u_exact), 1.0e-4 * abs(u_exact)), u_pur, bad, what=what)
 
 
 if __name__ == "__main__":

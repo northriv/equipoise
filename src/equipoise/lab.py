@@ -852,32 +852,38 @@ class SpinModelSpec:
             if has_dm:
                 raise ValueError(
                     "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_honeycomb'; "
-                    "use family='custom_spin_lattice'."
+                    "use family='custom_spin_lattice' and encode Dm in custom_bonds."
                 )
         if abs(float(self.kappa)) > 1.0e-15 and self.family not in ("kitaev_honeycomb", "hyperhoneycomb_3d"):
             raise ValueError(
                 f"The three-spin term kappa is implemented for 'kitaev_honeycomb' (and the free-Majorana 'hyperhoneycomb_3d'); "
                 f"{self.family!r} would ignore it."
             )
-        if self.family == "kitaev_heisenberg":
+        if self.family in ("kitaev_heisenberg", "hyperhoneycomb_3d"):
             if has_gamma:
-                raise ValueError(
-                    "Off-diagonal coupling Gamma is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
+                hint_g = (
+                    "use family='jkgamma_j3'."
+                    if self.family == "kitaev_heisenberg"
+                    else "use family='custom_spin_lattice' and encode Gamma in custom_bonds."
                 )
+                raise ValueError(f"Off-diagonal coupling Gamma is not supported on {self.family!r}; {hint_g}")
             if has_j3:
-                raise ValueError(
-                    "Third-neighbor coupling J3 is not supported on 'kitaev_heisenberg'; use family='jkgamma_j3'."
+                hint_j3 = (
+                    "use family='jkgamma_j3'."
+                    if self.family == "kitaev_heisenberg"
+                    else "use family='custom_spin_lattice' and encode J3 in custom_bonds."
                 )
-            if has_dm:
-                raise ValueError(
-                    "Dzyaloshinskii-Moriya interaction Dm is not supported on 'kitaev_heisenberg'; "
-                    "use family='custom_spin_lattice'."
-                )
-        elif self.family in ("jkgamma_j3", "hyperhoneycomb_3d"):
+                raise ValueError(f"Third-neighbor coupling J3 is not supported on {self.family!r}; {hint_j3}")
             if has_dm:
                 raise ValueError(
                     f"Dzyaloshinskii-Moriya interaction Dm is not supported on {self.family!r}; "
-                    "use family='custom_spin_lattice'."
+                    "use family='custom_spin_lattice' and encode Dm in custom_bonds."
+                )
+        elif self.family == "jkgamma_j3":
+            if has_dm:
+                raise ValueError(
+                    f"Dzyaloshinskii-Moriya interaction Dm is not supported on {self.family!r}; "
+                    "use family='custom_spin_lattice' and encode Dm in custom_bonds."
                 )
         elif self.family in (
             "triangular_2d",
@@ -889,12 +895,12 @@ class SpinModelSpec:
             if has_gamma:
                 raise ValueError(
                     f"Off-diagonal coupling Gamma is not supported on {self.family!r}; "
-                    "use family='jkgamma_j3' or 'custom_spin_lattice'."
+                    "use family='jkgamma_j3', or family='custom_spin_lattice' and encode Gamma in custom_bonds."
                 )
             if has_j3:
                 raise ValueError(
                     f"Third-neighbor coupling J3 is not supported on {self.family!r}; "
-                    "use family='custom_spin_lattice'."
+                    "use family='custom_spin_lattice' and encode J3 in custom_bonds."
                 )
         elif (
             self.is_fermionic
@@ -904,8 +910,9 @@ class SpinModelSpec:
             or self.is_multilayer_hubbard
             or self.is_custom_fermion_lattice
             or self.is_bosonic
+            or self.is_tj_lattice
         ):
-            if has_dm:
+            if has_dm and not self.is_tj_lattice:
                 raise ValueError(f"Dzyaloshinskii-Moriya interaction Dm is not supported on {self.family!r}.")
             if has_gamma:
                 raise ValueError(f"Off-diagonal coupling Gamma is not supported on {self.family!r}.")
@@ -915,7 +922,12 @@ class SpinModelSpec:
         # Warn on explicitly supplied non-zero couplings that are unused by the chosen family (V32-55)
         unused_params: List[str] = []
         if not self.is_frustrated_2d_spin:
-            if ({"J_prime", "J_inter"} & given) and self.J_prime is not None and abs(float(self.J_prime)) > 1.0e-15:
+            if (
+                not self.is_tj_lattice
+                and ({"J_prime", "J_inter"} & given)
+                and self.J_prime is not None
+                and abs(float(self.J_prime)) > 1.0e-15
+            ):
                 unused_params.append(f"J_prime={self.J_prime}")
             if ({"Jz_prime", "Jz_inter"} & given) and self.Jz_prime is not None and abs(float(self.Jz_prime)) > 1.0e-15:
                 unused_params.append(f"Jz_prime={self.Jz_prime}")
@@ -961,28 +973,61 @@ class SpinModelSpec:
             "anderson_impurity_1d": ("J", "J_dimer", "V"),
             "tj_lattice": ("eps_f", "V_hyb"),
             "toric_code_2d": ("J", "J_dimer"),
+            "kitaev_honeycomb": ("J", "J_dimer"),
+            "hyperhoneycomb_3d": ("J", "J_dimer"),
         }.get(self.family, ())
         for k_un in unused_by_family:
             if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
                 unused_params.append(f"{k_un}={getattr(self, k_un)}")
+        for k_only, fams_only in _INPUTS_OF_SOME_FAMILIES.items():
+            if (
+                k_only in given
+                and self.family not in fams_only
+                and getattr(self, k_only) is not None
+                and abs(float(getattr(self, k_only))) > 1.0e-15
+            ):
+                unused_params.append(f"{k_only}={getattr(self, k_only)}")
+        if "V_imp" in given and abs(float(self.V_imp)) > 1.0e-15 and (
+            self.impurity_site is None
+            or _family_takes_local_fields(self)
+            or self.is_spin1
+            or self.is_custom_spin_lattice
+            or self.is_custom_fermion_lattice
+        ):
+            unused_params.append(f"V_imp={self.V_imp}")
+        if self._tj_from_bond_list():
+            for k_uni in (
+                "t", "t_prime", "t_perp", "J", "J_prime", "J_inter", "J_perp", "V", "V_intra", "V_perp", "delta_eps_inner",
+            ):  # fmt: skip
+                if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
+                    unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
+        if self.is_custom_fermion_lattice or self.is_custom_spin_lattice:
+            for k_uni in ("t", "J", "J_dimer") if self.is_custom_fermion_lattice else ("J", "J_dimer", "Gamma", "J3"):
+                if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
+                    unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
         if self.family == "bose_hubbard_1d" and "B_cubic" in given and self.B_cubic is not None and any(
             abs(float(x)) > 1.0e-15 for x in self.B_cubic
         ):
             unused_params.append(f"B_cubic={self.B_cubic}")
-        if self.family == "toric_code_2d" and "Dm" in given and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ())):
+        if (
+            (self.family == "toric_code_2d" or self.is_custom_spin_lattice or self._tj_from_bond_list())
+            and "Dm" in given
+            and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ()))
+        ):
             unused_params.append(f"Dm={self.Dm}")
         if isinstance(self.metadata, Mapping) and self.metadata.get("local_fields") is not None and not (
             self.is_custom_spin_lattice or _family_takes_local_fields(self)
         ):
             unused_params.append("metadata['local_fields']")
+        # `analyze_model` repeats the text, so that results, saved pages and MCP answers carry it as well.
+        self._unused_input_notes: Tuple[str, ...] = ()
         if unused_params:
             import warnings as _warnings
 
-            _warnings.warn(
+            self._unused_input_notes = (
                 f"Parameter(s) {', '.join(unused_params)} are not used by family={self.family!r} and will be ignored.",
-                UserWarning,
-                stacklevel=2,
             )
+            _warnings.warn(self._unused_input_notes[0], UserWarning, stacklevel=2)
 
     def _effective_explicit_keys(self) -> set[str]:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
@@ -1999,6 +2044,91 @@ class SpinModelSpec:
         return (kx, ky, kz)
 
     def rendered_hamiltonian_formula(self) -> str:
+        """The Hamiltonian that the solvers use, with every non-zero term."""
+        head, sep, tail = self._rendered_family_formula().partition("   [")
+        vac = f"   [vacant sites: {', '.join(str(int(v)) for v in self.vacancy_sites)}]" if self.vacancy_sites else ""
+        return head + self._rendered_further_terms() + sep + tail + vac
+
+    def _tj_from_bond_list(self) -> bool:
+        """`True` when the user gives the bonds of the t-J model, so that `t`, `J` and the other uniform couplings do not enter."""
+        return self.is_tj_lattice and bool(
+            self.custom_hoppings is not None
+            or self.custom_bonds is not None
+            or self.metadata.get("custom_tj_mode", False)
+        )
+
+    def _tj_on_custom_graph(self) -> bool:
+        """`True` when the t-J model is solved as a list of bonds: bonds of the user, or a lattice with vacancies."""
+        return self._tj_from_bond_list() or (self.is_tj_lattice and bool(self.vacancy_sites))
+
+    def _rendered_further_terms(self) -> str:
+        """Terms of the Hamiltonian that `_rendered_family_formula` does not write."""
+        s = ""
+        if self.family in ("hubbard_1d", "hubbard_2d") and abs(self.V_prime) > 1e-15:
+            s += f" {self.V_prime:+.4f} sum_<<ij>> n_i n_j"
+        if self.family == "tv_chain_1d" and abs(self.t_prime) > 1e-15:
+            s += f" {-self.t_prime:+.4f} sum_<<ij>> (c_i^dag c_j + h.c.)"
+        if self.is_multilayer_hubbard:
+            mm = self.to_multilayer_hubbard_model()
+            if abs(mm.V_intra) > 1e-15:
+                s += f" {mm.V_intra:+.4f} sum_{{l,<r,r'>_xy}} n_{{r,l}} n_{{r',l}}"
+        if self.is_tj_lattice and not self._tj_on_custom_graph():
+            tm = self.to_tj_model()
+            ladder = (
+                tm.n_layers == 1 and tm.ly == 2 and (tm._explicit_t_perp or tm._explicit_J_perp or tm._explicit_V_perp)
+            )
+            if abs(tm.V_intra) > 1e-15:
+                s += f" {tm.V_intra:+.4f} sum_<ij> n_i n_j"
+            if abs(tm.t_prime) > 1e-15:
+                s += f" {-tm.t_prime:+.4f} sum_<<ij>>,s (tilde{{c}}_{{is}}^dag tilde{{c}}_{{js}} + h.c.)"
+            if abs(tm.J_prime) > 1e-15:
+                s += f" {tm.J_prime:+.4f} sum_<<ij>> (S_i.S_j - {0.25 * tm.alpha_nn:.4f} n_i n_j)"
+            if ladder:
+                t_r = tm.t_perp if tm._explicit_t_perp else tm.t
+                j_r = tm.J_perp if tm._explicit_J_perp else tm.J
+                v_r = tm.V_perp if tm._explicit_V_perp else tm.V_intra
+                s += f" (on the rungs along y: hopping {-t_r:+.4f}, exchange {j_r:+.4f}, density {v_r:+.4f})"
+            elif tm.n_layers >= 2 and abs(tm.V_perp) > 1e-15:
+                s += f" {tm.V_perp:+.4f} sum_{{l,r}} n_{{r,l}} n_{{r,l+1}}"
+        if self.is_tj_lattice and not self._tj_from_bond_list():
+            eps_l = self.layer_potentials
+            if eps_l is None and self.resolved_tj_dims()[2] == 3 and abs(self.delta_eps_inner) > 1e-15:
+                eps_l = (0.0, self.delta_eps_inner, 0.0)
+            if eps_l is not None and any(abs(float(x)) > 1e-15 for x in eps_l):
+                s += f" + sum_l eps_l N_l, eps = ({', '.join(f'{float(x):+.4f}' for x in eps_l)})"
+        if self.is_tj_lattice and abs(self.mu) > 1e-15:
+            s += f" {-self.mu:+.4f} sum_i n_i"
+        if self.is_multilayer_hubbard or (self.is_tj_lattice and not self._tj_from_bond_list()):
+            h_l = _metadata_floats(self, "layer_fields")
+            if any(abs(x) > 1e-15 for x in h_l):
+                s += f" - sum_l h_l S_l^z, h = ({', '.join(f'{x:+.4f}' for x in h_l)})"
+        if self.is_tj_lattice or self.is_custom_fermion_lattice:
+            eps_max = max((abs(x) for x in _metadata_floats(self, "onsite_potentials")), default=0.0)
+            if eps_max > 1e-15:
+                s += f" + sum_i eps_i n_i (metadata['onsite_potentials'], largest size {eps_max:.4f})"
+        if self.is_custom_fermion_lattice:
+            n_pair = len(getattr(self.to_fermion_graph(), "pair_hopping_bonds", ()) or ())
+            if n_pair:
+                s += f" + sum_<ij> P_ij (c_{{i,up}}^dag c_{{i,dn}}^dag c_{{j,dn}} c_{{j,up}} + h.c.) ({n_pair} pair-hopping bonds)"
+        if self.impurity_site is not None and abs(self.V_imp) > 1e-15 and (
+            self.is_fermionic or self.is_tj_lattice
+        ):
+            s += f" {self.V_imp:+.4f} n_{int(self.impurity_site)}"
+        if (self.is_frustrated_2d_spin or self.is_custom_spin_lattice) and abs(self.pinning_field) > 1e-15:
+            s += f" {-self.pinning_field:+.4f} sum_{{i in sublattice {int(self.pinning_sublattice)}}} S_i^z"
+        if self.family in ("toric_code_2d", "hyperhoneycomb_3d"):
+            if self.family == "hyperhoneycomb_3d" and abs(self.kappa) > 1e-15:
+                s += f" {-self.kappa:+.4f} sum_<<ijk>> sigma_i^a sigma_j^c sigma_k^b"
+            b_eff = float(self.mu_b) * (np.asarray(self.resolved_b_cubic(), dtype=np.float64) @ self.resolved_g_tensor())
+            if float(np.max(np.abs(b_eff))) > 1e-15:
+                s += f" - sum_i ({b_eff[0]:+.4f},{b_eff[1]:+.4f},{b_eff[2]:+.4f}).S_i with S = sigma/2"
+        if _family_takes_local_fields(self) and self.metadata.get("local_fields") is not None:
+            h_max = max((abs(x) for x in _metadata_floats(self, "local_fields")), default=0.0)
+            if h_max > 1e-15:
+                s += f" - sum_i h_i.S_i (site fields of metadata['local_fields'], largest component {h_max:.4f})"
+        return s
+
+    def _rendered_family_formula(self) -> str:
         """Returns an explicit human-readable Hamiltonian equation with resolved numerical coefficients and operator units."""
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
@@ -2020,11 +2150,20 @@ class SpinModelSpec:
             )
         if self.is_tj_lattice:
             tm = self.to_tj_model()
-            s = (
-                f"H = {-tm.t:+.4f} sum_<ij>,s (tilde{{c}}_{{is}}^dag tilde{{c}}_{{js}} + h.c.)"
-                f" {tm.J:+.4f} sum_<ij> (S_i.S_j - {0.25 * tm.alpha_nn:.4f} n_i n_j)"
-            )
-            if tm.n_layers >= 2 and (abs(tm.t_perp) > 1e-15 or abs(tm.J_perp) > 1e-15):
+            on_graph = self._tj_on_custom_graph()
+            if on_graph:
+                s = (
+                    f"H = -sum_<ij>,s t_ij (tilde{{c}}_{{is}}^dag tilde{{c}}_{{js}} + h.c.)"
+                    f" + sum_<ij> J_ij (S_i.S_j - {0.25 * tm.alpha_nn:.4f} n_i n_j) + sum_<ij> V_ij n_i n_j"
+                    f" (custom graph: {len(tm.hop_bonds)} hopping, {len(tm.exchange_bonds)} exchange,"
+                    f" {len(tm.density_bonds)} density bonds)"
+                )
+            else:
+                s = (
+                    f"H = {-tm.t:+.4f} sum_<ij>,s (tilde{{c}}_{{is}}^dag tilde{{c}}_{{js}} + h.c.)"
+                    f" {tm.J:+.4f} sum_<ij> (S_i.S_j - {0.25 * tm.alpha_nn:.4f} n_i n_j)"
+                )
+            if not on_graph and tm.n_layers >= 2 and (abs(tm.t_perp) > 1e-15 or abs(tm.J_perp) > 1e-15):
                 s += (
                     f" {-tm.t_perp:+.4f} sum_{{l,r,s}} (tilde{{c}}_{{r,l,s}}^dag tilde{{c}}_{{r,l+1,s}} + h.c.)"
                     f" {tm.J_perp:+.4f} sum_{{l,r}} (S_{{r,l}}.S_{{r,l+1}} - {0.25 * tm.alpha_nn:.4f} n_{{r,l}} n_{{r,l+1}})"
@@ -2165,7 +2304,11 @@ class SpinModelSpec:
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
             kx, ky, kz = self.resolved_kitaev_couplings()
             k_str = f"{kx:+.4f} S_i^gamma S_j^gamma" if (abs(kx - ky) < 1e-12 and abs(ky - kz) < 1e-12) else f"({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma"
-            parts = [f"sum_<ij>_gamma [ {self.J:+.4f} S_i.S_j {k_str}"]
+            parts = [
+                f"sum_<ij>_gamma [ {k_str}"
+                if self.family == "kitaev_honeycomb"
+                else f"sum_<ij>_gamma [ {self.J:+.4f} S_i.S_j {k_str}"
+            ]
             if abs(self.Gamma) > 1e-15:
                 parts[0] += f" {self.Gamma:+.4f} (S_i^a S_j^b + S_i^b S_j^a)"
             parts[0] += " ]"
@@ -2195,16 +2338,27 @@ class SpinModelSpec:
         if self.is_custom_fermion_lattice:
             fg = self.to_fermion_graph()
             hz_str = f" {-fg.hz:+.4f} sum_i S_i^z" if abs(fg.hz) > 1e-15 else ""
+            u_arr = np.asarray(fg.U_onsite, dtype=np.float64).ravel()
+            if u_arr.size > 0 and np.allclose(u_arr, u_arr[0], atol=1e-12):
+                u_str = f"{float(u_arr[0]):+.4f} sum_i n_{{i,up}} n_{{i,dn}}"
+            else:
+                u_str = f"+ sum_i U_i n_{{i,up}} n_{{i,dn}} (max |U_i|={float(np.max(np.abs(u_arr))) if u_arr.size else 0.0:.4f})"
             return (
-                f"H = -sum_<ij>,s t_ij (c_{{is}}^dag c_{{js}} + h.c.) + sum_i U_i n_{{i,up}} n_{{i,dn}} "
+                f"H = -sum_<ij>,s t_ij (c_{{is}}^dag c_{{js}} + h.c.) {u_str} "
                 f"+ sum_<ij> V_ij n_i n_j + sum_<ij> J_ij S_i.S_j{hz_str}   "
                 f"[{fg.label}: N_orb={fg.n_orbitals}, P={fg.P}, #hop={len(fg.hop_bonds)}, "
                 f"sector=({fg.n_up},{fg.n_down}) dim={fg.sector_dimension:,d}]"
             )
         if self.is_custom_spin_lattice:
             sg = self.to_spin_graph()
+            eff_h = np.asarray(sg.eff_field_uniform, dtype=np.float64)
+            z_str = (
+                f" - sum_i ({eff_h[0]:+.4f},{eff_h[1]:+.4f},{eff_h[2]:+.4f}).S_i"
+                if float(np.max(np.abs(eff_h))) > 1e-15
+                else " - mu_B sum_i B.(g S_i)"
+            )
             return (
-                f"H = sum_<uv> S_u^T J_uv S_v - mu_B sum_i B.(g S_i)   "
+                f"H = sum_<uv> S_u^T J_uv S_v{z_str}   "
                 f"[{sg.label}: P={sg.num_sites} spins, #bonds={len(sg.bonds)}, "
                 f"U(1)_Sz={sg.u1_sz_conserved}, S = sigma/2]"
             )
@@ -3471,6 +3625,66 @@ def _compact_pauli_table_vacancies(
     return h_comp, plaqs_comp, act_sites
 
 
+# Inputs that enter the Hamiltonian of the listed families only; on the others an explicit non-zero value gives a warning.
+_INPUTS_OF_SOME_FAMILIES: Dict[str, Tuple[str, ...]] = {
+    "t_perp": ("hubbard_2d", "multilayer_hubbard_2d", "tj_lattice"),
+    "t_prime": ("hubbard_1d", "hubbard_2d", "tv_chain_1d", "multilayer_hubbard_2d", "tj_lattice"),
+    "V_prime": ("hubbard_1d", "hubbard_2d", "tv_chain_1d", "custom_fermion_lattice"),
+    "J_perp": ("multilayer_hubbard_2d", "tj_lattice"),
+    "V_perp": ("multilayer_hubbard_2d", "tj_lattice"),
+    "V_intra": ("multilayer_hubbard_2d", "tj_lattice"),
+    "delta_eps_inner": ("multilayer_hubbard_2d", "tj_lattice"),
+    "U_bath": ("anderson_impurity_1d",),
+    "hz_imp": ("anderson_impurity_1d",),
+    "J_K": ("kondo_lattice_1d",),
+    "J_H": ("kondo_lattice_1d",),
+    "U_c": ("kondo_lattice_1d",),
+    "t_f": ("periodic_anderson_1d",),
+    "U_parent": ("tj_lattice",),
+}
+
+
+def _metadata_floats(spec: SpinModelSpec, key: str) -> List[float]:
+    """All numbers of the list or array `metadata[key]`; empty if it is not given."""
+    raw = spec.metadata.get(key)
+    return [] if raw is None else [float(x) for x in np.asarray(raw, dtype=np.float64).ravel()]
+
+
+def _default_sz_sector_warning(spec: SpinModelSpec) -> str | None:
+    """Warning for a fermion spec with a field along z of which only the default `S^z` sector is solved, else `None`."""
+    if spec.family not in (
+        "hubbard_1d",
+        "hubbard_2d",
+        "multilayer_hubbard_2d",
+        "anderson_impurity_1d",
+        "kondo_lattice_1d",
+        "periodic_anderson_1d",
+        "tj_lattice",
+        "custom_fermion_lattice",
+    ):
+        return None
+    if spec.two_sz is not None or ({"two_sz", "sz_target", "n_up", "n_down"} & spec._effective_explicit_keys()):
+        return None
+    fields = [float(spec.resolved_b_cubic()[2])]
+    if spec.is_impurity:
+        fields.append(float(spec.hz_imp))
+    if spec.is_multilayer_hubbard or spec.is_tj_lattice:
+        fields.extend(_metadata_floats(spec, "layer_fields"))
+    if not any(abs(x) > 1.0e-12 for x in fields):
+        return None
+    return (
+        "Only the default S^z sector was solved. In the longitudinal field a sector with another S^z can have a lower energy: "
+        "solve each two_sz and take the lowest energy to get the ground state."
+    )
+
+
+def _ground_state_certificate_entries(obs: Mapping[str, Any]) -> Dict[str, Any]:
+    """The ground-state warning of the observables, in the form in which every certificate repeats it."""
+    if obs.get("ground_state_missed"):
+        return {"ground_state_missed": True, "ground_state_warning": obs.get("ground_state_warning")}
+    return {"ground_state_warning": obs["ground_state_warning"]} if obs.get("ground_state_warning") else {}
+
+
 def _family_takes_local_fields(spec: SpinModelSpec) -> bool:
     """`metadata['local_fields']` enters the Hamiltonian of the spin-1/2 lattice families only."""
     return not (
@@ -3765,11 +3979,17 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
 
     if fam == "hyperhoneycomb_3d":
         kx, ky, kz = spec.resolved_kitaev_couplings()
-        hh = KitaevHyperhoneycomb3D(spec.l1, spec.l2, spec.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz)
+        hh = KitaevHyperhoneycomb3D(
+            spec.l1, spec.l2, spec.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz, kappa=spec.kappa
+        )
         terms = []
         for a, b, ch, j_pauli in hh.bonds:
             if abs(j_pauli) > 1e-15:
                 terms.append((-float(j_pauli), [(int(a), str(ch)), (int(b), str(ch))]))
+        if abs(spec.kappa) > 1e-15:
+            for j in range(hh.P):
+                for al, be, ga in [("x", "y", "z"), ("y", "z", "x"), ("z", "x", "y")]:
+                    terms.append((-float(spec.kappa), [(int(hh._adj[j][al]), al), (j, ga), (int(hh._adj[j][be]), be)]))
         b_vec = np.asarray(b_cub, dtype=np.float64)
         eff_b = float(spec.mu_b) * (b_vec @ g_ten)
         for q in range(hh.P):
@@ -4431,7 +4651,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "klein_duality": None,
                 "stabilizer_exact": False,
             },
-            "geometry_warnings": g_warns_b,
+            "geometry_warnings": [*spec._unused_input_notes, *g_warns_b],
             "solver_eligibility": solvers_b,
         }
 
@@ -4567,7 +4787,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "klein_duality": None,
                 "stabilizer_exact": False,
             },
-            "geometry_warnings": g_warns,
+            "geometry_warnings": [*spec._unused_input_notes, *g_warns],
             "solver_eligibility": solvers_s1,
         }
 
@@ -4723,7 +4943,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "klein_duality": None,
                 "stabilizer_exact": False,
             },
-            "geometry_warnings": g_warns_tj,
+            "geometry_warnings": [*spec._unused_input_notes, *g_warns_tj],
             "solver_eligibility": solvers_tj,
         }
 
@@ -5053,18 +5273,30 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             ),
         },
         "majorana_qmc": {
-            "eligible": bool(pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864),
+            "eligible": bool(
+                pure_kitaev_bilinear
+                and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
+                and p <= 864
+            ),
             "decision_basis": "registered_sign_free_model_and_flux_commutator",
             "reason": (
                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
-                if (pure_kitaev_bilinear and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or spec.family == "hyperhoneycomb_3d") and p <= 864)
+                if (
+                    pure_kitaev_bilinear
+                    and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
+                    and p <= 864
+                )
                 else (
-                    "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, multilayer Hubbard, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
-                    if (spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
+                    "Refused (3D hyperhoneycomb Majorana QMC currently requires kappa == 0; use 'free_majorana' for T = 0 Weyl nodes at kappa != 0)."
+                    if (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) > 1.0e-15 and pure_kitaev_bilinear)
                     else (
-                        f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
-                        if not pure_kitaev_bilinear
-                        else "Registered Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                        "Refused (registered 'majorana_qmc' is dedicated to static Z_2 gauge-flux Kitaev bilinear spin models [H, W_p] = 0; worldline / determinant / CT-QMC for correlated fermion, multilayer Hubbard, Kondo lattice, or Anderson models is not registered—use canonical sector 'ed' or symmetry-preserving 'camps')."
+                        if (spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson)
+                        else (
+                            f"Refused (outside registered sign-free QMC models; broken Z_2 gauge conservation max ||[H, W_p]||_HS = {max_wp_comm:.4e} > 0 or non-Kitaev J/Gamma/J3/B terms couple dynamic vison flips)."
+                            if not pure_kitaev_bilinear
+                            else "Registered Majorana QMC requires periodic torus boundary conditions and P <= 864."
+                        )
                     )
                 )
             ),
@@ -5219,7 +5451,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 or spec.is_kondo_lattice
                 or spec.is_periodic_anderson
                 or spec.family == "toric_code_2d"
-                or (spec.family == "kitaev_honeycomb" and abs(spec.kappa) > 1.0e-15)
+                or (spec.family in ("kitaev_honeycomb", "hyperhoneycomb_3d") and abs(spec.kappa) > 1.0e-15)
             ),
             "reason": (
                 f"Multi-sublattice Colpa para-unitary Linear Spin-Wave Theory (torque stationarity + dynamical stability + 1/S contraction guardrails, INS S(q,w) & q=0 ESR/AFMR) applies (P = {p})."
@@ -5231,7 +5463,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                     or spec.is_kondo_lattice
                     or spec.is_periodic_anderson
                     or spec.family == "toric_code_2d"
-                    or (spec.family == "kitaev_honeycomb" and abs(spec.kappa) > 1.0e-15)
+                    or (spec.family in ("kitaev_honeycomb", "hyperhoneycomb_3d") and abs(spec.kappa) > 1.0e-15)
                 )
                 else f"Refused: Bilinear Holstein-Primakoff LSWT does not apply to itinerant fermion, 4-spin Toric Code, or 3-spin chiral kappa={spec.kappa} Hamiltonians."
             ),
@@ -5305,7 +5537,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             "klein_duality": klein_dual,
             "stabilizer_exact": stabilizer_eligible,
         },
-        "geometry_warnings": geometry_warnings,
+        "geometry_warnings": [*spec._unused_input_notes, *geometry_warnings],
         "solver_eligibility": solvers,
     }
 
@@ -7223,27 +7455,9 @@ def _run_experiment_impl(
             )
         stat_err["sampling_warnings"] = sampling_warnings
 
-    if (
-        spec.family
-        in (
-            "hubbard_1d",
-            "hubbard_2d",
-            "multilayer_hubbard_2d",
-            "anderson_impurity_1d",
-            "kondo_lattice_1d",
-            "periodic_anderson_1d",
-            "tj_lattice",
-            "custom_fermion_lattice",
-        )
-        and abs(float(spec.resolved_b_cubic()[2])) > 1.0e-12
-        and spec.two_sz is None
-        and not ({"two_sz", "sz_target", "n_up", "n_down"} & spec._effective_explicit_keys())
-        and not obs.get("ground_state_warning")
-    ):
-        obs["ground_state_warning"] = (
-            "Only the default S^z sector was solved. In the longitudinal field a sector with another S^z can have a lower energy: "
-            "solve each two_sz and take the lowest energy to get the ground state."
-        )
+    sector_warning = _default_sz_sector_warning(spec)
+    if sector_warning and not obs.get("ground_state_warning"):
+        obs["ground_state_warning"] = sector_warning
 
     certificate: Dict[str, Any] = {
         "hermitian_verified": True,
@@ -7265,14 +7479,7 @@ def _run_experiment_impl(
         "eigenstate_quality": _classify_variational_eigenstate_quality(
             spec, chosen, obs, float(obs["energy_variance"]) if obs.get("energy_variance") is not None else None
         ),
-        **(
-            {
-                "ground_state_missed": True,
-                "ground_state_warning": obs.get("ground_state_warning"),
-            }
-            if obs.get("ground_state_missed")
-            else ({"ground_state_warning": obs["ground_state_warning"]} if obs.get("ground_state_warning") else {})
-        ),
+        **_ground_state_certificate_entries(obs),
         "cross_checks": cross_checks,
         "finite_size_constraints": {
             "num_spins": p,
@@ -8343,6 +8550,9 @@ def _scan_parameter_impl(
                         raw_stm_d["magnetic_moment_total_muB"] = float(sp.g_c) * float(
                             sum(float(x) for x in raw_stm_d["local_sz"])
                         )
+                sector_warning = _default_sz_sector_warning(sp)
+                if sector_warning and not raw_stm_d.get("ground_state_warning"):
+                    raw_stm_d["ground_state_warning"] = sector_warning
                 _remap_spin_half_site_observables(sp, raw_stm_d)
                 ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
@@ -8375,6 +8585,7 @@ def _scan_parameter_impl(
                     "stm_commits": int(stm_rec["stm_commits"]),
                     "coop_improvements": int(stm_rec["coop_improvements"]),
                     "geometry_warnings": ana["geometry_warnings"],
+                    **_ground_state_certificate_entries(ob),
                 }
                 if sp.is_bosonic and sp.n_max >= 2:
                     max_p_cut = ob.get("max_cutoff_occupancy_prob")
@@ -9033,11 +9244,36 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
         subEl.textContent = `family=${{sp.family}} · P=${{sp.P}} spins · bc=(${{sp.bc_x}}, ${{sp.bc_y}}) · J=${{sp.J}} · K=${{sp.K}} · Gamma=${{sp.Gamma}} · J3=${{sp.J3}}`;
       }}
       let html = "";
-      const warns = PAYLOAD.geometry_warnings || (PAYLOAD.certificate && PAYLOAD.certificate.geometry_warnings) || [];
-      warns.forEach(w => {{ html += `<div class="warn">⚠ ${{w}}</div>`; }});
-      if (PAYLOAD.certificate && PAYLOAD.certificate.fock_cutoff_warning) {{
-        html += `<div class="warn">⚠ ${{PAYLOAD.certificate.fock_cutoff_warning}}</div>`;
-      }}
+      const seenWarn = new Set();
+      const addWarn = (w) => {{
+        if (w && !seenWarn.has(w)) {{
+          seenWarn.add(w);
+          html += `<div class="warn">⚠ ${{w}}</div>`;
+        }}
+      }};
+      ((PAYLOAD.geometry_warnings && PAYLOAD.geometry_warnings.length ? PAYLOAD.geometry_warnings : null)
+        || (PAYLOAD.certificate && PAYLOAD.certificate.geometry_warnings) || []).forEach(addWarn);
+      if (PAYLOAD.certificate && PAYLOAD.certificate.fock_cutoff_warning) addWarn(PAYLOAD.certificate.fock_cutoff_warning);
+      if (PAYLOAD.runs) Object.values(PAYLOAD.runs).forEach(r => {{
+        ((r && r.certificate && r.certificate.geometry_warnings) || []).forEach(addWarn);
+        if (r && r.certificate && r.certificate.fock_cutoff_warning) addWarn(r.certificate.fock_cutoff_warning);
+      }});
+      if (PAYLOAD.points) PAYLOAD.points.forEach(p => Object.values(p.runs || {{}}).forEach(r => {{
+        ((r && r.certificate && r.certificate.geometry_warnings) || []).forEach(addWarn);
+        if (r && r.certificate && r.certificate.fock_cutoff_warning) addWarn(r.certificate.fock_cutoff_warning);
+      }}));
+      const gsWarn = {{}};
+      const addGsWarn = (label, run) => {{
+        const w = run && run.certificate && run.certificate.ground_state_warning;
+        if (w) (gsWarn[w] = gsWarn[w] || []).push(label);
+      }};
+      if (PAYLOAD.kind === "comparison") Object.entries(PAYLOAD.runs || {{}}).forEach(([k, r]) => addGsWarn(k, r));
+      else if (PAYLOAD.points) PAYLOAD.points.forEach(p => Object.entries(p.runs || {{}}).forEach(([k, r]) => addGsWarn(`${{PAYLOAD.param_name}} = ${{p.param_value}} (${{k}})`, r)));
+      else addGsWarn("", PAYLOAD);
+      Object.entries(gsWarn).forEach(([w, where]) => {{
+        const at = where.filter(x => x).join(", ");
+        html += `<div class="warn">⚠ ${{at ? at + ": " : ""}}${{w}}</div>`;
+      }});
       if (PAYLOAD.kind === "comparison") {{
         const cmp = PAYLOAD.comparison;
         const is2d = (sp.family === "hubbard_2d");

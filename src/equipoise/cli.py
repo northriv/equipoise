@@ -12,7 +12,7 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 from .cross_check import (
     compare_dynamical_solvers,
@@ -224,6 +224,16 @@ def _save_outputs(payload: Dict[str, Any], json_out: str | None, html_out: str |
         hp.write_text(render_experiment_html(payload), encoding="utf-8")
         if not quiet:
             print(f"Saved Interactive HTML: {hp}")
+
+
+def _print_ground_state_warnings(labelled_observables: Iterable[Tuple[str, Mapping[str, Any] | None]]) -> None:
+    """One line per ground-state warning, with the solvers or scan points that gave it."""
+    where: Dict[str, List[str]] = {}
+    for label, obs in labelled_observables:
+        if obs and obs.get("ground_state_warning"):
+            where.setdefault(str(obs["ground_state_warning"]), []).append(label)
+    for text, labels in where.items():
+        print(f"  WARNING [{', '.join(labels)}]: {text}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -850,6 +860,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"|d_mu1| = {ob.get('spectral_first_moment_error', 0.0):.2e}, "
                     f"w_Hubbard+ = {ob.get('hubbard_satellite_omega_pos')})"
                 )
+            for note in spec._unused_input_notes:
+                print(f"  WARNING         = {note}")
+            if cert.get("fock_cutoff_warning"):
+                print(f"  WARNING         = {cert['fock_cutoff_warning']}")
             if ob.get("ground_state_warning"):
                 print(f"  WARNING         = {ob['ground_state_warning']}")
             if ob.get("regime_diagnosis"):
@@ -901,6 +915,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                         f"Var = {sv.get('energy_variance') or 0.0:.2e} | S_EE = {sv.get('half_cut_entropy') or 0.0:.4f} | "
                         f"t = {sv.get('elapsed_s') or 0.0:.3f}s"
                     )
+            for note in spec._unused_input_notes:
+                print(f"  WARNING: {note}")
+            _print_ground_state_warnings((sk, r.get("observables")) for sk, r in res["runs"].items())
             if "camps_entanglement_reduction_pct" in cmp:
                 print(f"  CAMPS vs MPS S_EE reduction : {cmp['camps_entanglement_reduction_pct']}%")
         return 0
@@ -926,8 +943,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(f"1D Parameter Scan [{spec.family}, P={spec.P}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
             s0 = s_list[0]
+            for note in spec._unused_input_notes:
+                print(f"  WARNING: {note}")
+            _print_ground_state_warnings(
+                (
+                    f"{args.param} = {pt['param_value']:+.4f}"
+                    if len(s_list) == 1
+                    else f"{args.param} = {pt['param_value']:+.4f} ({sk})",
+                    pt["runs"][sk].get("observables"),
+                )
+                for pt in res["points"]
+                for sk in s_list
+            )
             for pt in res["points"]:
                 r0 = pt["runs"][s0]
+                if not r0.get("eligible"):
+                    print(f"  {args.param} = {pt['param_value']:+7.4f} | {s0} REFUSED ({r0.get('reason')})")
+                    continue
                 ob = r0.get("observables", {})
                 e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
                 w_str = f"{ob['mean_flux']:+.4f}" if isinstance(ob.get("mean_flux"), (int, float)) else "N/A"
