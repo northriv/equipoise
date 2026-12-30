@@ -1,0 +1,493 @@
+diff --git a/src/equipoise/abinitio.py b/src/equipoise/abinitio.py
+index 14ed0c2..554597a 100644
+--- a/src/equipoise/abinitio.py
++++ b/src/equipoise/abinitio.py
+@@ -1549,6 +1549,12 @@ def _quote_cif_token(token: str) -> str:
+     return f'"{t}"' if "'" in t else f"'{t}'"
+ 
+ 
++_NO_SYMMETRY_WARNING = (
++    "The {} names neither symmetry operations nor a space group; it was read as P 1, so symmetry-equivalent atoms are "
++    "missing unless it lists them all."
++)
++
++
+ def _symmetrized_cif_position(
+     tokens: Sequence[str],
+     symops: Sequence[Tuple[np.ndarray, np.ndarray]],
+@@ -1559,8 +1565,10 @@ def _symmetrized_cif_position(
+     Fractional position of one CIF row, moved onto its special position. CIF coordinates are rounded (0.3333 for 1/3,
+     or `y = 2 x` rounded on its own), so the images of a special position differ by up to three units of the last
+     digit per axis (scaled by an explicit parenthesized standard uncertainty `(su)` up to five units), which is more
+-    than `symprec_angstrom` in a large cell. The mean over all operations that map the position onto itself within
+-    that error is exactly invariant. Numbers with fewer than three decimals are exact.
++    than `symprec_angstrom` in a large cell. The mean over a set of operations is a special position only if every one
++    of them leaves it in place: near a fourfold axis two mirrors can lie within the error and the twofold rotation, their
++    product, outside. So the largest set of nearest operations with an invariant mean is taken; the identity alone
++    always qualifies. Numbers with fewer than three decimals are exact.
+     """
+     f0 = np.array([_parse_cif_float(t) for t in tokens], dtype=np.float64)
+     tol = 0.0
+@@ -1572,13 +1580,21 @@ def _symmetrized_cif_position(
+             su_mult = max(1.0, min(float(int(m_su.group(1))), 5.0)) if m_su is not None else 1.0
+             tol += 3.0 * su_mult * 10.0 ** (-len(m.group(1))) * float(np.linalg.norm(a_vec))
+     tol = max(tol, float(symprec_angstrom))
+-    shifts = []
++    near: List[Tuple[float, np.ndarray, np.ndarray]] = []  # distance to the image, W, t with the lattice translation
+     for w_m, t_v in symops:
+         df = w_m @ f0 + t_v - f0
+-        df -= np.round(df)
+-        if float(np.linalg.norm(df @ lat)) <= tol:
+-            shifts.append(df)
+-    return f0 + np.mean(shifts, axis=0) if shifts else f0
++        cell = np.round(df)
++        dist = float(np.linalg.norm((df - cell) @ lat))
++        if dist <= tol:
++            near.append((dist, w_m, t_v - cell))
++    near.sort(key=lambda q: q[0])
++    while near:
++        f1 = np.mean([w_m @ f0 + t_v for _, w_m, t_v in near], axis=0)
++        if all(float(np.linalg.norm((w_m @ f1 + t_v - f1) @ lat)) <= 1.0e-6 for _, w_m, t_v in near):
++            return f1
++        far = near[-1][0]
++        near = [q for q in near if q[0] < far - 1.0e-9]
++    return f0
+ 
+ 
+ def _close_contact_warnings(sites: Sequence["CrystalSite"], lat: np.ndarray) -> List[str]:
+@@ -1794,14 +1810,16 @@ def parse_cif_structure(
+     gamma_deg = _parse_cif_float(_scalar("_cell_angle_gamma", "_cell.angle_gamma", default="90"))
+     lat_conv = _cell_lengths_angles_to_vectors_angstrom(a_len, b_len, c_len, alpha_deg, beta_deg, gamma_deg)
+ 
+-    hm_symbol = (
++    hm_given = (
+         scalars.get("_space_group_name_h-m_alt")
+         or scalars.get("_space_group.name_h-m_alt")
+         or scalars.get("_symmetry_space_group_name_h-m")
++        or scalars.get("_symmetry.space_group_name_h-m")
+         or scalars.get("_space_group_name_h-m_full")
+         or scalars.get("_space_group.name_h-m_full")
+-        or "P 1"
++        or ""
+     ).strip()
++    hm_symbol = hm_given or "P 1"
+ 
+     # Extract symmetry operations & asymmetric atom sites from loops
+     symop_strings: List[str] = []
+@@ -1812,6 +1830,7 @@ def parse_cif_structure(
+             "_space_group_symop_operation_xyz",
+             "_space_group_symop.operation_xyz",
+             "_symmetry_equiv_pos_as_xyz",
++            "_symmetry_equiv.pos_as_xyz",
+         ):
+             if sym_tag in hdrs:
+                 c_idx = hdrs.index(sym_tag)
+@@ -1844,7 +1863,8 @@ def parse_cif_structure(
+             scalars.get("_space_group_it_number")
+             or scalars.get("_space_group.it_number")
+             or scalars.get("_symmetry_int_tables_number")
+-            or "1"
++            or scalars.get("_symmetry.int_tables_number")
++            or ("1" if hm_given else "?")
+         )
+         if hm_symbol.replace(" ", "")[1:] not in ("1", "") or it_number.strip() not in ("1", ".", "?"):
+             missing_symop_warnings.append(
+@@ -1852,6 +1872,8 @@ def parse_cif_structure(
+                 f"{len(symop_strings)} centering operation(s) were applied, so symmetry-equivalent atoms are missing unless the CIF "
+                 "lists them all."
+             )
++        elif not hm_given and it_number.strip() != "1":
++            missing_symop_warnings.append(_NO_SYMMETRY_WARNING.format("CIF"))
+ 
+     symops = [_parse_cif_symop_xyz(s) for s in symop_strings]
+ 
+@@ -6551,6 +6573,7 @@ def parse_mcif_magnetic_structure(
+             "_space_group_symop_operation_xyz",
+             "_space_group_symop.operation_xyz",
+             "_symmetry_equiv_pos_as_xyz",
++            "_symmetry_equiv.pos_as_xyz",
+         ):
+             if op_tag in hdrs:
+                 idx_c = hdrs.index(op_tag)
+@@ -6723,21 +6746,25 @@ def parse_mcif_magnetic_structure(
+     m_cryst_arr = np.asarray(moments_cryst_list, dtype=np.float64)
+     m_cart_arr = np.asarray(moments_cart_list, dtype=np.float64)
+     net_m_cart = np.sum(m_cart_arr, axis=0) if m_cart_arr.size > 0 else np.zeros(3, dtype=np.float64)
+-    msg_name = (
++    given_name = (
+         scalars.get("_space_group_magn.name_bns")
+         or scalars.get("_space_group_magn_name_bns")
+         or scalars.get("_space_group_name_h-m_alt")
+         or scalars.get("_space_group.name_h-m_alt")
+         or scalars.get("_symmetry_space_group_name_h-m")
+-        or "P1"
++        or scalars.get("_symmetry.space_group_name_h-m")
++        or ""
+     ).strip()
+-    msg_num = (
++    given_num = (
+         scalars.get("_space_group_magn.number_bns")
+         or scalars.get("_space_group_magn_number_bns")
+         or scalars.get("_space_group_it_number")
+         or scalars.get("_space_group.it_number")
+-        or "1"
++        or ""
+     ).strip()
++    named_group = bool(given_name or given_num not in ("", ".", "?"))
++    msg_name = given_name or "P1"
++    msg_num = given_num or "1"
+     if not had_explicit_ops and (
+         msg_name.replace(" ", "") not in ("P1", "P1.1", "")
+         or msg_num not in ("1", "1.1", ".", "?")
+@@ -6747,6 +6774,8 @@ def parse_mcif_magnetic_structure(
+             f"The mCIF lists no magnetic symmetry operations (magnetic space group {msg_name!r}, number {msg_num}); "
+             "only the identity operation was applied, so symmetry-equivalent atoms and moments are missing unless the mCIF lists them all.",
+         )
++    elif not had_explicit_ops and not named_group:
++        out_warnings.insert(0, _NO_SYMMETRY_WARNING.format("mCIF"))
+     struct = CrystalStructure(lat, expanded_sites, formula=msg_name)
+     out_warnings += _close_contact_warnings(expanded_sites, lat)
+ 
+@@ -7610,7 +7639,12 @@ def generate_wyckoff_jacobian_structures(
+     atom_rows: List[List[str]] = []
+     atom_loop_idx = -1
+     for l_idx, (hdrs, rws) in enumerate(loops):
+-        for op_tag in ("_space_group_symop_operation_xyz", "_space_group_symop.operation_xyz", "_symmetry_equiv_pos_as_xyz"):
++        for op_tag in (
++            "_space_group_symop_operation_xyz",
++            "_space_group_symop.operation_xyz",
++            "_symmetry_equiv_pos_as_xyz",
++            "_symmetry_equiv.pos_as_xyz",
++        ):
+             if op_tag in hdrs:
+                 ic = hdrs.index(op_tag)
+                 op_strings.extend(r[ic] for r in rws)
+diff --git a/src/equipoise/mps_dynamics.py b/src/equipoise/mps_dynamics.py
+index 1123123..6bd13ab 100644
+--- a/src/equipoise/mps_dynamics.py
++++ b/src/equipoise/mps_dynamics.py
+@@ -1613,7 +1613,23 @@ def run_zero_t_mps_dynamical_structure_factor(
+         win_norm = str(tdvp_window).strip().lower()
+         if win_norm not in ("gaussian", "lorentzian"):
+             raise ValueError(f"Unknown tdvp_window {tdvp_window!r}; expected 'gaussian' or 'lorentzian'.")
+-    if meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed"):
++    from .thermo_dynamics import _resolve_source_sites
++
++    is_ed = meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed")
++    # Like the finite-T functions: numbers count the sites of the full lattice, vacancies and numbers outside it are refused.
++    site_numbers = _resolve_source_sites(sp, p, "all", ())[1]
++    if isinstance(source_sites, str):
++        given_srcs: Tuple[int, ...] | None = None
++        uses_all = source_sites.strip().lower() in ("auto", "unit_cell", "all")
++    else:
++        given_srcs = _resolve_source_sites(sp, p, source_sites, (), warn_non_ti_subset=(meth == "tdvp2"))[0]
++        uses_all = set(given_srcs) == set(range(p))
++    if (is_ed or meth == "chebyshev_mps") and not uses_all:
++        raise ValueError(
++            f"source_sites={source_sites!r} is only used by method='tdvp2'; {method!r} computes S(q, omega) from the "
++            "operator of all sites."
++        )
++    if is_ed:
+         eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
+         return _exact_lanczos_zero_t_sqw(
+             h_tab_raw,
+@@ -1667,7 +1683,7 @@ def run_zero_t_mps_dynamical_structure_factor(
+         else:
+             raise ValueError(f"Unknown source_sites mode {source_sites!r}; expected 'auto', 'all', 'center', or site list.")
+     else:
+-        srcs = tuple(int(s) for s in source_sites)
++        srcs = given_srcs
+ 
+     can_cpp = bool(
+         use_cpp
+@@ -2040,7 +2056,7 @@ def run_zero_t_mps_dynamical_structure_factor(
+             "dt_meV_inv": float(dt_use),
+             "eta_broadening_meV": eta_val,
+             "tdvp_window": str(tdvp_window),
+-            "source_sites": list(srcs),
++            "source_sites": [site_numbers[s] for s in srcs],
+             "sum_rule_window_max_rel_error": sr_err,
+             "positivity_min_diagonal_value": float(np.min(sqw_comp)),
+         }
+diff --git a/tests/test_wp60_audit_regressions.py b/tests/test_wp60_audit_regressions.py
+index 7b29043..c7a452c 100644
+--- a/tests/test_wp60_audit_regressions.py
++++ b/tests/test_wp60_audit_regressions.py
+@@ -37,6 +37,37 @@ def _term_set(spec):
+     }
+ 
+ 
++def _kitaev_ground_energy(bonds, n):
++    """Lanczos ground energy of H = -sum J sigma^g sigma^g on 2^n states, straight from the Pauli matrices."""
++    idx = np.arange(1 << n)
++    terms = []
++    for a, b, j, axis in bonds:
++        flip = 0 if axis == "z" else (1 << a) | (1 << b)
++        same = 1.0 - 2.0 * (((idx >> a) ^ (idx >> b)) & 1)
++        terms.append((flip, -j * (same if axis == "z" else np.ones(idx.size) if axis == "x" else -same)))
++    diag = sum(c for f, c in terms if f == 0)
++    hops = [(idx ^ f, c) for f, c in terms if f]
++    v = np.random.default_rng(1).normal(size=idx.size)
++    v /= np.linalg.norm(v)
++    prev, beta, al, be, basis = np.zeros_like(v), 0.0, [], [], [v]
++    for _ in range(120):
++        w = diag * v - beta * prev
++        for perm, c in hops:
++            w += c * v[perm]
++        al.append(float(v @ w))
++        w -= al[-1] * v
++        for u in basis:
++            w -= (u @ w) * u
++        beta = float(np.linalg.norm(w))
++        if beta < 1.0e-9:
++            break
++        be.append(beta)
++        prev, v = v, w / beta
++        basis.append(v)
++    off = np.array(be[: len(al) - 1])
++    return float(np.linalg.eigvalsh(np.diag(al) + np.diag(off, 1) + np.diag(off, -1))[0])
++
++
+ class TestWP60AuditRegressions(unittest.TestCase):
+     def test_hyperhoneycomb_free_majorana_returns_the_ground_state_of_the_spins(self):
+         # ref: exact diagonalisation of the 32 spins in their flux sectors, docs/audits/audit_repro_wp60.py (V38-1)
+@@ -176,7 +207,7 @@ class TestWP60AuditRegressions(unittest.TestCase):
+         from equipoise.verification import batch_zscore
+ 
+         # 1. Exact 512-sector partition-function sum on 2x2x1 (16 spins, 24 bonds -> 9 independent cycles)
+-        #    across intermediate and high temperatures T = [0.25, 0.55, 1.10, 2.40].
++        #    across intermediate and high temperatures; T = 0.15 is where the fermion-parity projection matters most.
+         jx, jy, jz = 0.85, 1.15, 0.95
+         unit_bonds = [(0, 1, (0, 0, 0), jz), (2, 3, (0, 0, 0), jz), (0, 3, (0, 0, 0), jx), (0, 3, (1, 0, 0), jy), (2, 1, (0, 0, 1), jx), (2, 1, (0, 1, 1), jy)]
+         bonds = []
+@@ -203,61 +234,52 @@ class TestWP60AuditRegressions(unittest.TestCase):
+         bits = ((np.arange(1 << len(chords))[:, None] >> np.arange(len(chords))) & 1)
+         u_all = np.ones((1 << len(chords), n_bonds), dtype=np.float64)
+         u_all[:, chords] = 1.0 - 2.0 * bits
+-        # Base parity sign on 2x2x1: (-1)^(theta + N_unit_bonds), determined uniquely because at T -> 0 on isotropic J=1
+-        # physical e(T=0.10) = -0.8383238 (vs unprojected -0.8352477, V35-6).
+         eps_sec = np.empty((len(u_all), n_spins // 2), dtype=np.float64)
+         par_sec = np.empty(len(u_all), dtype=np.float64)
+-        # Compute base sign from the 3D Majorana rearrangement sign of the 16-spin lattice:
+-        # prod_{e=(a_even,b_odd)} (i b_a^gamma b_b^gamma) * prod_j (i b_j^x b_j^y b_j^z c_j) -> exact permutation parity.
+-        perm = []
+-        for a, b, _ in bonds:
+-            perm.extend([a, b])
+-        inversions = sum(perm[i] > perm[j] for i in range(len(perm)) for j in range(i + 1, len(perm)))
+-        # At each site j, three b_j^alpha appear in (x, y, z) order; ordering bonds groups (b_a, b_b), matching Kitaev3D._parity_base_sign:
+         for s_i, u in enumerate(u_all):
+             m_blk = np.zeros((8, 8), dtype=np.float64)
+             for (a, b, jv), uv in zip(bonds, u):
+                 m_blk[a // 2, b // 2] += jv * uv
+             eps_sec[s_i] = np.sort(np.linalg.svd(m_blk, compute_uv=False))
+             par_sec[s_i] = float(np.prod(u)) * float(np.linalg.slogdet(m_blk)[0])
+-        # Determine global +/-1 base sign by requiring positive ground-state degeneracy Z_phys > 0 at T -> 0:
+-        e0_min = float(np.min(-np.sum(eps_sec, axis=1)))
+-        low_mask = np.abs(-np.sum(eps_sec, axis=1) - e0_min) < 1.0e-9
+-        base_sgn = 1.0 if float(np.sum(par_sec[low_mask])) >= 0.0 else -1.0
+-        par_sec *= base_sgn
+-
+-        temps = [0.25, 0.55, 1.10, 2.40]
+-        u_exact_list = []
+-        for t_val in temps:
++        # The global sign of the parity: only one choice gives the ground energy of the spin Hamiltonian itself.
++        e0_spin = _kitaev_ground_energy([(a, b, jv, "zzxyxy"[k % 6]) for k, (a, b, jv) in enumerate(bonds)], n_spins)
++
++        def lowest(par):
++            return float(np.min(-np.sum(eps_sec, axis=1) + np.where(par > 0.0, 0.0, 2.0 * eps_sec[:, 0])))
++
++        signs = [sg for sg in (1.0, -1.0) if within(abs(lowest(sg * par_sec) - e0_spin), 1.0e-8)]
++        self.assertEqual(len(signs), 1)
++        par_sec *= signs[0]
++
++        def energies(par, t_val):
+             beta = 1.0 / t_val
+-            log_ch = np.sum(np.abs(beta * eps_sec) + np.log1p(np.exp(-2.0 * np.abs(beta * eps_sec))), axis=1)
+-            shift = float(np.max(log_ch))
+-            ch_q = 2.0 * np.cosh(beta * eps_sec)
+-            sh_q = 2.0 * np.sinh(beta * eps_sec)
+-            ch_prod = np.exp(log_ch - shift)
+-            sh_prod = np.prod(sh_q, axis=1) * np.exp(-shift)
+-            z_sec = 0.5 * (ch_prod + par_sec * sh_prod)
+-            d_ch = ch_prod * np.sum(eps_sec * np.tanh(beta * eps_sec), axis=1)
+-            d_sh = np.zeros(len(u_all), dtype=np.float64)
+-            for q in range(eps_sec.shape[1]):
+-                others = np.delete(sh_q, q, axis=1)
+-                d_sh += eps_sec[:, q] * ch_q[:, q] * np.prod(others, axis=1) * np.exp(-shift)
+-            dz_dbeta = 0.5 * (d_ch + par_sec * d_sh)
+-            u_exact_list.append(float(-np.sum(dz_dbeta) / np.sum(z_sec) / n_spins))
++            th = np.tanh(beta * eps_sec)
++            log_ch = np.sum(np.logaddexp(beta * eps_sec, -beta * eps_sec), axis=1)
++            q = par * np.prod(th, axis=1)
++            w = np.exp(log_ch - np.max(log_ch))
++            # -d ln Z / d beta with Z = sum_sectors (prod 2 cosh + par * prod 2 sinh) / 2
++            d_w = w * (np.sum(eps_sec * th, axis=1) + q * np.sum(eps_sec / th, axis=1))
++            return float(-np.sum(d_w) / np.sum(w * (1.0 + q)) / n_spins)
+ 
++        temps = [0.15, 0.55, 1.10, 2.40]
+         cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 1, jx, jy, jz)
+         batches = [
+-            np.asarray(cpp_hh.thermodynamics_qmc_parallel(temps, n_therm=120, n_sweeps=600, swap_interval=1, seed=100 + b)["energy_per_spin"], float)
+-            for b in range(6)
++            np.asarray(cpp_hh.thermodynamics_qmc_parallel(temps, n_therm=100, n_sweeps=1000, swap_interval=1, seed=100 + b)["energy_per_spin"], float)
++            for b in range(10)
+         ]
+-        for idx_t, (t_val, u_ref) in enumerate(zip(temps, u_exact_list)):
++        for idx_t, t_val in enumerate(temps):
+             vals = [float(b[idx_t]) for b in batches]
+-            assert_falsifiable(
+-                lambda ref_v, v_s=vals: within(batch_zscore(v_s, ref_v)["z_normal_equiv"], 3.5),
+-                u_ref,
+-                u_ref * 0.85,
+-                what=f"3D hyperhoneycomb QMC energy at intermediate/high T={t_val}",
+-            )
++            u_ref = energies(par_sec, t_val)
++            # The negative controls at T = 0.15 are the errors to look for: no parity projection, and the wrong sign.
++            wrong = [energies(0.0 * par_sec, t_val), energies(-par_sec, t_val)] if idx_t == 0 else [u_ref * 0.85]
++            for bad in wrong:
++                assert_falsifiable(
++                    lambda ref_v, v_s=vals: within(batch_zscore(v_s, ref_v)["z_normal_equiv"], 3.5),
++                    u_ref,
++                    bad,
++                    what=f"3D hyperhoneycomb QMC energy at T={t_val}",
++                )
+ 
+         # 2. High-temperature 2x2x2 (32-spin) run_experiment(..., solver='majorana_qmc') vs exact O(1/T) cumulant & ln(2) entropy:
+         sp_hi = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, Kx=1.2, Ky=0.8, Kz=1.6)
+diff --git a/tests/test_wp62_audit_regressions.py b/tests/test_wp62_audit_regressions.py
+new file mode 100644
+index 0000000..e505e62
+--- /dev/null
++++ b/tests/test_wp62_audit_regressions.py
+@@ -0,0 +1,131 @@
++"""Regression tests of the WP62 repairs (V40-1 to V40-5): positions near an axis, CIF symmetry tags, source_sites at T = 0."""
++
++import unittest
++import warnings
++
++import numpy as np
++
++import equipoise as eq
++from equipoise.abinitio import generate_wyckoff_jacobian_structures, parse_mcif_magnetic_structure
++from equipoise.verification import assert_falsifiable, within
++
++P4MM = ("x,y,z", "-y,x,z", "-x,-y,z", "y,-x,z", "x,-y,z", "-x,y,z", "y,x,z", "-y,-x,z")
++P6 = ("x,y,z", "x-y,x,z", "-y,x-y,z", "-x,-y,z", "-x+y,-x,z", "y,-x+y,z")
++P3 = ("x,y,z", "-y,x-y,z", "-x+y,-x,z")
++READERS = (eq.parse_cif_structure, parse_mcif_magnetic_structure)
++
++
++def _cif(rows, ops, cell, tag="_space_group_symop_operation_xyz", group=None):
++    keys = ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta", "angle_gamma")
++    s = "data_test\n" + "".join(f"_cell_{k} {v}\n" for k, v in zip(keys, cell))
++    if group:
++        s += f"_space_group_name_H-M_alt '{group}'\n"
++    if ops:
++        s += f"loop_\n{tag}\n" + "".join(f"'{o}'\n" for o in ops)
++    cols = ("label", "type_symbol", "fract_x", "fract_y", "fract_z", "occupancy")
++    return s + "loop_\n" + "".join(f"_atom_site_{c}\n" for c in cols) + "\n".join(rows) + "\n"
++
++
++class TestWP62PositionsNearAnAxis(unittest.TestCase):
++    def _radius(self, read, token, ops, gamma, a=20.0):
++        res = read(_cif([f"O1 O {token} 0 0.25 0.25"], ops, (a, a, 6, 90, 90, gamma), group="P 4 m m"))
++        sites = res["structure"].sites
++        f = (np.array(sites[0].frac_coords) + 0.5) % 1.0 - 0.5
++        return len(sites), float(np.linalg.norm((f * [1, 1, 0]) @ res["structure"].lattice_vectors_angstrom)), res["warnings"]
++
++    def test_position_stays_or_becomes_special(self):
++        # definition: the position listed at x a from the axis; near a fourfold axis two mirrors, or two of the four
++        # rotations, lie within the error while the twofold rotation lies outside
++        for read in READERS:
++            for ops, gamma, token, x, count in (
++                (P4MM, 90, "0.002", 0.002, 4),  # on a mirror
++                (P4MM, 90, "0.010(5)", 0.010, 4),
++                (P4MM[:4], 90, "0.004(2)", 0.004, 4),
++                (P6, 120, "0.002", 0.002, 6),
++            ):
++                n, r, notes = self._radius(read, token, ops, gamma)
++                with self.subTest(read=read.__name__, token=token, order=len(ops)):
++                    self.assertEqual(n, count)
++                    assert_falsifiable(lambda v: within(abs(v - 20.0 * x), 1.0e-9), r, 20.0 * x / 3.0, what="distance from the axis")
++                    self.assertFalse(any("moved" in t for t in notes))
++
++    def test_move_onto_the_axis_is_named(self):
++        # definition: warning above 0.01 Angstrom; 0.001 is 0.020 Angstrom in a cell of 20 Angstrom and 0.008 in one of 8
++        for read in READERS:
++            for a, told in ((20.0, True), (8.0, False)):
++                n, r, notes = self._radius(read, "0.001", P4MM, 90, a)
++                with self.subTest(read=read.__name__, a=a):
++                    self.assertEqual(n, 1)
++                    self.assertTrue(within(r, 1.0e-9))
++                    self.assertEqual(any("moved" in t for t in notes), told)
++
++
++class TestWP62SymmetryTags(unittest.TestCase):
++    ROWS = ("Fe1 Fe 0 0 0.1 1", "O1 O 0.12 0.31 0.36 1")
++    CELL = (8.4, 8.4, 7, 90, 90, 120)
++
++    def test_dotted_old_tag(self):
++        text = _cif(self.ROWS, P3, self.CELL, tag="_symmetry_equiv.pos_as_xyz")
++        for read in READERS:
++            self.assertEqual([s.element for s in read(text)["structure"].sites], ["Fe", "O", "O", "O"])
++        self.assertEqual(len(generate_wyckoff_jacobian_structures(text)["modes"]), 4)  # analytic: Fe z, O x y z
++
++    def test_neither_operations_nor_group(self):
++        for read in READERS:
++            self.assertTrue(any("neither symmetry operations nor a space group" in w for w in read(_cif(self.ROWS, (), self.CELL))["warnings"]))
++            self.assertEqual(read(_cif(self.ROWS, (), self.CELL, group="P 1"))["warnings"], [])
++
++
++class TestWP62SourceSites(unittest.TestCase):
++    FIELDS = (0.9, 0.1, 0.7, 0.2, 0.5, 0.3)
++
++    def _spec(self, vac=None):
++        meta = {"local_fields": [[0.0, 0.0, h] for h in self.FIELDS]}
++        return eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=6, J=1.0, vacancy_sites=vac, metadata=meta)
++
++    def _run(self, spec, src, method="tdvp2", use_cpp=True):
++        kw = dict(t_max_meV_inv=0.2, dt_meV_inv=0.1) if method == "tdvp2" else dict(n_cheb=24)
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore")
++            return eq.run_zero_t_mps_dynamical_structure_factor(
++                spec, q_vectors=[[0.7]], omegas_meV=np.linspace(-6.0, 6.0, 61), method=method, eta_broadening_meV=0.5,
++                source_sites=src, chi_gs=8, chi_dyn=8, use_cpp=use_cpp, **kw,
++            )
++
++    def test_number_counts_the_full_lattice(self):
++        # definition: own dense diagonalisation of the five spins left without site 1, connected correlation with one source
++        keep = [0, 2, 3, 4, 5]
++        ops = [np.array([[0, 1], [1, 0]], complex) / 2, np.array([[0, -1j], [1j, 0]]) / 2, np.diag([0.5, -0.5]).astype(complex)]
++        at = [[np.kron(np.kron(np.eye(2**i), s), np.eye(2 ** (4 - i))) for s in ops] for i in range(5)]
++        ham = sum(at[i][c] @ at[i + 1][c] for i in (1, 2, 3) for c in range(3)) - sum(self.FIELDS[k] * at[i][2] for i, k in enumerate(keep))
++        gs = np.linalg.eigh(ham)[1][:, 0]
++
++        def static(k):
++            return sum(
++                float((gs.conj() @ at[j][c] @ at[k][c] @ gs).real - (gs.conj() @ at[j][c] @ gs).real * (gs.conj() @ at[k][c] @ gs).real)
++                * np.cos(0.7 * (keep[j] - keep[k]))
++                for j in range(5) for c in range(3)
++            )
++
++        for use_cpp in (True, False):
++            res = self._run(self._spec((1,)), [2], use_cpp=use_cpp)
++            got = float(np.ravel(res.static_sq_total)[0])
++            assert_falsifiable(lambda ref: within(abs(got - ref), 1.0e-3), static(1), static(2), what="static S(q) of source site 2")
++
++    def test_numbers_outside_the_kept_sites_are_refused(self):
++        for use_cpp in (True, False):
++            for vac, src in ((None, [6]), (None, [46]), (None, [-1]), (None, []), ((1,), [1])):
++                with self.subTest(vac=vac, src=src, use_cpp=use_cpp), self.assertRaisesRegex(ValueError, "source_sites"):
++                    self._run(self._spec(vac), src, use_cpp=use_cpp)
++
++    def test_methods_without_sources_refuse_a_selection(self):
++        for method in ("chebyshev_mps", "exact_lanczos_ed"):
++            for src in ([2], "center"):
++                with self.subTest(method=method, src=src), self.assertRaisesRegex(ValueError, "tdvp2"):
++                    self._run(self._spec(), src, method=method)
++            every, auto = (np.asarray(self._run(self._spec(), s, method=method).static_sq_total) for s in (list(range(6)), "auto"))
++            self.assertTrue(within(float(np.abs(every - auto).max()), 1.0e-12))
++
++
++if __name__ == "__main__":
++    unittest.main()
