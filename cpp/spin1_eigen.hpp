@@ -12,6 +12,7 @@
 //      open-edge modes, and Pollmann-Berg-Turner-Oshikawa SPT entanglement spectrum,
 //   5. Lock-free `kamestm` + `kamepoolalloc` cooperative parameter scanner (`scan_parameter_stm`).
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/SVD>
@@ -555,7 +556,7 @@ public:
         for (uint64_t tk : tasks) task_q->push(tk);
 
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int n_workers = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
         auto run_h = current_thread_run_handle();
         const int total_coop_tasks = (n_pts >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_pts - 1)) : 0;

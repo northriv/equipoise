@@ -15,6 +15,7 @@
 //        orbital-resolved retarded spectral functions A_c(omega), A_f(omega).
 //      - 12-coset Z_2^F & 4-coset U(1)_N Fermionic CAMPS / DMRG + kamestm scans.
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <bit>
 #include <limits>
@@ -623,7 +624,7 @@ public:
 
         const int nt = std::max(1, n_trials);
         std::vector<KondoIncumbentState> trials(static_cast<size_t>(nt));
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(nt, static_cast<int>(std::min(hw, 16U)));
         std::atomic<int> nxt{0};
         auto worker = [&]() {
@@ -727,7 +728,7 @@ public:
                 task_q->push((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr));
             }
         }
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
         auto run_h = current_thread_run_handle();
@@ -2429,7 +2430,7 @@ public:
 
         const int nt = std::max(1, n_trials);
         std::vector<PamIncumbentState> trials(static_cast<size_t>(nt));
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(nt, static_cast<int>(std::min(hw, 16U)));
         std::atomic<int> nxt{0};
         auto worker = [&]() {
@@ -2537,7 +2538,7 @@ public:
             for (int tr = 0; tr < nt; ++tr)
                 task_q->push((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr));
 
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
         auto run_h = current_thread_run_handle();

@@ -478,7 +478,7 @@ inline ConfigurationalMcCppResult run_configurational_mc_cpp(
     int64_t stm_commits = 0;
     const int num_epochs = (total_sweeps + eff_chunk - 1) / eff_chunk;
 
-    const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+    const unsigned int hw = equipoise::effective_worker_threads();
     const int n_workers = (n_threads > 0)
                               ? std::min(n_t, n_threads)
                               : std::min(n_t, static_cast<int>(std::min(hw, 24U)));

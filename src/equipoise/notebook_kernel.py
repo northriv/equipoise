@@ -562,7 +562,11 @@ class EmbeddedLabKernel:
         p = pathlib.Path(p_str).expanduser()
         if not p.is_absolute():
             p = self.workspace_dir / p
-        return p.resolve()
+        resolved = p.resolve()
+        ws_root = self.workspace_dir.resolve()
+        if not resolved.is_relative_to(ws_root):
+            raise ValueError(f"Notebook path {resolved} is outside workspace directory {ws_root}.")
+        return resolved
 
     def _load_or_init_nb(self, nb_path: pathlib.Path) -> Dict[str, Any]:
         if not nb_path.exists():

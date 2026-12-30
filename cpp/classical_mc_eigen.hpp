@@ -586,7 +586,7 @@ inline ClassicalSpinMcResultCpp run_classical_spin_mc_cpp(
         }
 
         std::atomic<int> completed_replicas{0};
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const int n_workers = (n_threads > 0)
                                   ? std::min(n_t, n_threads)
                                   : std::min(n_t, static_cast<int>(std::min(hw, 24U)));

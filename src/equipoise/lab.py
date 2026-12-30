@@ -654,11 +654,23 @@ class SpinModelSpec:
         self.beta = float(self.beta_bq)
         if self.eta is not None and self.spectral_eta is None:
             self.spectral_eta = float(self.eta)
-        if (self.hx is not None or self.hz is not None) and self.B_cubic is None:
-            bx_init = float(self.hx or 0.0)
-            bz_init = float(self.hz or 0.0)
-            if abs(bx_init) > 0.0 or abs(bz_init) > 0.0:
-                self.B_cubic = (bx_init, 0.0, bz_init)
+        if self.hx is not None or self.hz is not None:
+            bx_init = float(self.hx) if self.hx is not None else 0.0
+            bz_init = float(self.hz) if self.hz is not None else 0.0
+            if self.B_cubic is None:
+                if abs(bx_init) > 0.0 or abs(bz_init) > 0.0:
+                    self.B_cubic = (bx_init, 0.0, bz_init)
+            else:
+                cur_b = [float(self.B_cubic[0]), float(self.B_cubic[1]), float(self.B_cubic[2])]
+                if self.hx is not None:
+                    if abs(cur_b[0]) > 1.0e-15 and abs(cur_b[0] - bx_init) > 1.0e-12:
+                        raise ValueError(f"Conflicting hx={bx_init!r} and B_cubic[0]={cur_b[0]!r}.")
+                    cur_b[0] = bx_init
+                if self.hz is not None:
+                    if abs(cur_b[2]) > 1.0e-15 and abs(cur_b[2] - bz_init) > 1.0e-12:
+                        raise ValueError(f"Conflicting hz={bz_init!r} and B_cubic[2]={cur_b[2]!r}.")
+                    cur_b[2] = bz_init
+                self.B_cubic = (cur_b[0], cur_b[1], cur_b[2])
         if self.boundary is not None:
             b = str(self.boundary).strip().lower()
             if b in ("torus", "periodic", "pbc", "ring"):

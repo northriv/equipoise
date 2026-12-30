@@ -596,7 +596,7 @@ public:
         });
 
         // Build balanced row chunks across all blocks for zero-contention parallel matvec
-        const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+        const size_t hw = static_cast<size_t>(equipoise::effective_worker_threads());
         const int64_t target_elems = std::max<int64_t>(8192, dim_ / static_cast<int64_t>(6 * hw));
         for (size_t bi = 0; bi < blocks_.size(); ++bi) {
             const auto& blk = blocks_[bi];
@@ -1132,7 +1132,7 @@ U1SzSectorResultCpp run_u1_sz_sector_typed(
 
     BipartiteU1SzOperator<Scalar> op(n_act, n_down, hz_act, bonds);
     const int64_t dim = op.dim();
-    const size_t hw = std::max<size_t>(1, static_cast<size_t>(std::thread::hardware_concurrency()));
+    const size_t hw = static_cast<size_t>(equipoise::effective_worker_threads());
     const size_t n_workers = (dim >= 8192) ? std::min<size_t>(hw, 24) : size_t{1};
     SectorThreadTeam team(n_workers);
 

@@ -225,7 +225,7 @@ inline SymmetryAmbientCooCpp build_spin_half_ambient_coo_cpp(
     };
 
     if (dim >= 2048 && (n_diag + n_xgrp) >= 4) {
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const size_t n_th = std::min<size_t>(std::min<size_t>(hw, 16), (dim + 511) / 512);
         if (n_th > 1) {
             std::vector<std::vector<int64_t>> t_rows(n_th), t_cols(n_th);
@@ -298,7 +298,7 @@ inline symmetry_detail::RowMatXcd apply_sparse_coo_to_isometry_cpp(
 
     if (r_cols >= 32 && nnz * static_cast<size_t>(r_cols) >= 131072ULL) {
         // Partition across column strips so threads never contend on output rows!
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const Eigen::Index n_th =
             std::min<Eigen::Index>(static_cast<Eigen::Index>(std::min(hw, 16U)), (r_cols + 15) / 16);
         if (n_th > 1) {
@@ -594,7 +594,7 @@ eigh_hermitian_blocks_parallel_cpp(const std::vector<symmetry_detail::RowMatXcd>
         out[b_idx] = {eig.eigenvalues(), RowMatXcd(eig.eigenvectors())};
     };
 
-    const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+    const unsigned int hw = equipoise::effective_worker_threads();
     const size_t n_th = (n_b >= 2 && total_cost >= 4096) ? std::min<size_t>(n_b, std::min<size_t>(hw, 16)) : 1;
 
     if (n_th <= 1) {

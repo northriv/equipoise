@@ -363,7 +363,14 @@ def _extract_lattice_geometry(
         n_full = int(spec.resolved_n_sites())
         vac = set(int(v) for v in spec.vacancy_sites)
         coords = [float(i) for i in range(n_full) if i not in vac]
-        pos = np.asarray(coords, dtype=np.float64).reshape(num_sites, 1)
+        if len(coords) == num_sites:
+            pos = np.asarray(coords, dtype=np.float64).reshape(num_sites, 1)
+        elif 2 * len(coords) == num_sites:
+            pos = np.asarray([c for c in coords for _ in (0, 1)], dtype=np.float64).reshape(num_sites, 1)
+        elif 2 * n_full == num_sites:
+            pos = np.asarray([float(i) for i in range(n_full) for _ in (0, 1)], dtype=np.float64).reshape(num_sites, 1)
+        else:
+            pos = np.arange(num_sites, dtype=np.float64).reshape(num_sites, 1)
     else:
         pos = np.arange(num_sites, dtype=np.float64).reshape(num_sites, 1)
 

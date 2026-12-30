@@ -1358,7 +1358,7 @@ public:
             field_nodes[static_cast<size_t>(i)].reset(CampsFieldStmNode::create<CampsFieldStmNode>());
         }
 
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         auto run_h = current_thread_run_handle();
         const int total_p1 = n_h * trials;
         const int total_p2 = (n_h >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_h - 1)) : 0;

@@ -76,8 +76,8 @@ _SENSITIVITY_PREFACTORS: Dict[str, Tuple[float, str]] = {
         "P_F = e: DC Ramsey at tau = T_2^* (fringe decay 1/e), C = peak-to-peak contrast, Delta_nu = 1 / (pi T_2^*)",
     ),
     "hahn_ac": (
-        math.pi / 4.0,
-        "Square-wave AC Hahn-echo / dynamical-decoupling phase-accumulation prefactor with Delta_nu = 1 / (pi T_2)",
+        0.5 * math.pi * math.e,
+        "Sinusoidal AC Hahn-echo / dynamical-decoupling sensitivity prefactor P_F = (pi / 2) e at tau = T_2 with Delta_nu = 1 / (pi T_2)",
     ),
     "unnormalized": (
         1.0,
@@ -241,6 +241,10 @@ def build_isolated_spin_cycle(
                 f"build_isolated_spin_cycle does not support a single scalar t2_us for spin={spin} > 1 "
                 "because Lindblad T1 + Sz dephasing produces different T2 values for different (m, m-1) "
                 "coherences; pass t2_us=None or configure explicit relaxation rates on OpticalCycleModel."
+            )
+        if t1_rate > 0.0 and float(t2_us) > 2.0 * float(t1_us) * (1.0 + 1.0e-12):
+            raise ValueError(
+                f"Unphysical relaxation times: t2_us={t2_us} exceeds the Lindblad bound 2 * t1_us={2.0 * float(t1_us)}."
             )
         # Total transverse decay rate Gamma_2 = 1 / T_2 = gamma_1 / 2 + gamma_phi / 2 => gamma_phi = 2/T_2 - gamma_1
         deph_rate = max(0.0, 2.0 / float(t2_us) - t1_rate)

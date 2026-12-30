@@ -981,6 +981,22 @@ def _simulate_enumerate(
     conc = float(concentration_ppm)
     if conc < 0.0:
         raise ValueError("concentration_ppm must be non-negative.")
+    ignored_enum: List[str] = []
+    if abs(float(radius_factor) - 10.0) > 1.0e-12:
+        ignored_enum.append(f"radius_factor={radius_factor}")
+    if abs(float(min_radius_nm) - 5.0) > 1.0e-12:
+        ignored_enum.append(f"min_radius_nm={min_radius_nm}")
+    if not bool(keep_shift_samples):
+        ignored_enum.append("keep_shift_samples=False")
+    if ignored_enum:
+        import warnings as _warnings
+
+        _warnings.warn(
+            "p1_bath method='enumerate' integrates the far-field continuum analytically and does not emit "
+            f"Monte Carlo shift samples; ignoring {', '.join(ignored_enum)}.",
+            UserWarning,
+            stacklevel=3,
+        )
     c_frac = conc * 1.0e-6
     fwhm = float(intrinsic_fwhm_MHz)
     if fwhm <= 0.0:

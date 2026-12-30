@@ -19,6 +19,7 @@
 //   - Lock-free kamestm (`CampsFieldStmNode` + `atomic_nonzero_pod_queue`) cooperative multi-trial
 //     and cross-parameter continuation scans across `t_perp, J_perp, U, V_perp, V_intra, delta_eps_inner, t, t_prime, hz`.
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <bit>
 #include <limits>
@@ -402,7 +403,7 @@ public:
 
         const int nt = std::max(1, n_trials);
         std::vector<MultilayerIncumbentState> trials(static_cast<size_t>(nt));
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(nt, static_cast<int>(std::min(hw, 16U)));
         std::atomic<int> nxt{0};
         auto worker = [&]() {
@@ -541,7 +542,7 @@ public:
             for (int tr = 0; tr < nt; ++tr)
                 task_q->push((uint64_t{1} << 32) | (static_cast<uint64_t>(i) << 16) | static_cast<uint64_t>(tr));
 
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int nw = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
         auto run_h = current_thread_run_handle();

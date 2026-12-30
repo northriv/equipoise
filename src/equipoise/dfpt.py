@@ -648,6 +648,16 @@ def field_induced_displacements(dyn: QEGammaDynamicalMatrix) -> np.ndarray:
         raise ValueError("the fildyn has no effective charges")
     phi, z = impose_gamma_acoustic_sum_rule(dyn.force_constants, dyn.zstar)
     assert z is not None
+    w_phi = np.linalg.eigvalsh(0.5 * (phi + phi.T))
+    if float(np.min(w_phi)) < -1.0e-6:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"Dynamical matrix has unstable (negative-curvature) modes (min eigenvalue {float(np.min(w_phi)):.2e} Ry/bohr^2); "
+            "static pseudoinverse displacements include unstable directions.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     nat = dyn.nat
     zmat = np.zeros((3 * nat, 3))
     for k in range(nat):

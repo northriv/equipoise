@@ -2751,8 +2751,9 @@ def _execute_observe_stage(
                 "temperature_K": t_mh,
                 "direction_cubic": [float(x) for x in u_dir],
                 "fields_T": fields_arr.tolist(),
-                "M_parallel_muB_per_site": mh_ion["M_muB_per_ion"].tolist(),
-                "M_parallel_emu_per_mol": mh_ion["M_emu_per_mol"].tolist(),
+                "M_parallel_muB_per_site": mh_ion["moment_parallel_muB"].tolist(),
+                "M_parallel_emu_per_mol": mh_ion["moment_parallel_emu_per_mol"].tolist(),
+                "M_vector_muB_per_site": mh_ion["moment_vector_muB"].tolist(),
             }
 
     # Resolve static site magnetic moment [mu_B] from Stage 4 (if any) for internal hyperfine / stray fields

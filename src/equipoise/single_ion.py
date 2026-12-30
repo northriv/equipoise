@@ -2541,6 +2541,22 @@ def solve_single_ion(spec: SingleIonSpec | Mapping[str, Any]) -> SingleIonResult
     cf = sp.crystal_field or {}
 
     if sh_low in _RARE_EARTH_ALIASES:
+        ignored_4f: List[str] = []
+        if abs(float(sp.g_spin) - 2.0) > 1.0e-12:
+            ignored_4f.append(f"g_spin={sp.g_spin}")
+        if abs(float(sp.orbital_reduction_k) - 1.0) > 1.0e-12:
+            ignored_4f.append(f"orbital_reduction_k={sp.orbital_reduction_k}")
+        if abs(float(sp.soc)) > 1.0e-12:
+            ignored_4f.append(f"soc={sp.soc}")
+        if ignored_4f:
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"Rare-earth 4f J-multiplet solver ({sp.shell}) uses fixed Russell-Saunders Lande g_J and ignores "
+                f"{', '.join(ignored_4f)}.",
+                UserWarning,
+                stacklevel=2,
+            )
         stevens_mev: Dict[str, float] = {}
         for k, v in (cf.get("stevens", {}) or {}).items():
             stevens_mev[str(k)] = energy_to_mev(float(v), unit)

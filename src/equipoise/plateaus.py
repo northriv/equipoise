@@ -19,7 +19,7 @@ variational magnetization-plateau diagnostics:
      Corner-sharing triangles (`3` sites and `1` hexagon per unit cell, `N = 3 * l1 * l2`),
      capturing `m / m_sat = 1/3, 5/9, 7/9` plateaus and the **exact Schulenburg-Richter-Honecker
      localized-magnon hexagon crystal** at `m / m_sat = 7/9` with macroscopic saturation jump
-     `Delta(m / m_sat) = 2/9` at `h_sat = (2 + Delta_xxz) J` (`= 3 J` at `Delta_xxz = 1`).
+     `Delta(m / m_sat) = 2/9` at `h_sat = (2 * Delta_xxz + 1) J` (`= 3 J` at `Delta_xxz = 1`).
    - `shastry_sutherland_2d` (aliases `shastry_sutherland`, `ss_2d`, `orthogonal_dimer`, `srcu2bo32`):
      Standard `SrCu_2(BO_3)_2` literature convention [Shastry & Sutherland (1981); Miyahara & Ueda (1999)]:
      orthogonal checkerboard diagonal dimers with **intradimer coupling `J` (`Jz`, alias `J_dimer`)**
@@ -1030,6 +1030,8 @@ class FrustratedSpin2DModel:
         """
         if self.family != "kagome_2d":
             raise ValueError("verify_kagome_localized_magnon_crystal applies only to kagome_2d.")
+        if self.vacancy_sites:
+            raise ValueError("verify_kagome_localized_magnon_crystal requires a vacancy-free kagome lattice.")
         if not ((self.bc_x == "periodic" and self.bc_y == "periodic") or (self.cluster_preset in KAGOME_36_PRESETS)):
             raise ValueError("Localized-magnon hexagon crystal audit requires periodic torus boundaries.")
 
@@ -2809,6 +2811,13 @@ def solve_magnetization_plateaus(
                         # d(m / m_sat) / dh (in units of 1 / [energy_unit]) = (2 / N) * beta_unit * Var(S^z)
                         beta_unit = beta_mev * e_scale_mev
                         chi_diff_out[ti, hi] = (2.0 / float(max(1, n_act))) * beta_unit * var_sz
+            else:
+                unit_skip_msg = (
+                    f"Finite-temperature M(H, T) skipped because energy_unit={energy_unit!r} is dimensionless "
+                    "(pass energy_unit='meV' or 'K', or provide j_coupling_value with j_coupling_unit)."
+                )
+                warnings_list.append(unit_skip_msg)
+                warnings.warn(unit_skip_msg, UserWarning, stacklevel=2)
 
         # Attach exact analytical certificates where applicable
         benchmarks: Dict[str, Any] = {}
@@ -2816,7 +2825,7 @@ def solve_magnetization_plateaus(
             benchmarks["shastry_sutherland_dimer_singlet"] = (
                 base_mod.verify_shastry_sutherland_dimer_singlet_eigenstate()
             )
-        elif base_mod.family == "kagome_2d" and (
+        elif base_mod.family == "kagome_2d" and not base_mod.vacancy_sites and (
             (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic")
             or (base_mod.cluster_preset in KAGOME_36_PRESETS)
         ):

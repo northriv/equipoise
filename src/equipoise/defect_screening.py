@@ -431,7 +431,7 @@ def _spin_representation_matrices(pg: PointGroupTable, spin_s: float) -> List[np
         u2 = _so3_to_su2_spin_half(r_ax)
         c_half = max(-1.0, min(1.0, float(np.real(0.5 * np.trace(u2)))))
         s_half_nx = float(np.imag(-0.5 * (u2[0, 1] + u2[1, 0])))
-        s_half_ny = float(np.real(-0.5 * (u2[1, 0] - u2[0, 1])))
+        s_half_ny = float(np.real(0.5 * (u2[1, 0] - u2[0, 1])))
         s_half_nz = float(np.imag(-0.5 * (u2[0, 0] - u2[1, 1])))
         sh_norm = math.sqrt(s_half_nx ** 2 + s_half_ny ** 2 + s_half_nz ** 2)
         if sh_norm <= 1.0e-12:
@@ -820,6 +820,16 @@ def screen_known_defect_preset(name: str) -> Dict[str, Any]:
                 {"label": "2E", "spin": 0.5, "irrep": "E", "role": "intermediate"},
             ],
         )
+    if key in ("diamond_siv_minus", "siv_minus"):
+        # SiV^- in diamond (D3d, split-vacancy, S=1/2): ^2Eg (ground), ^2Eu (excited)
+        return screen_defect_symmetry(
+            "D3d",
+            [
+                {"label": "2Eg", "spin": 0.5, "irrep": "Eg", "role": "ground"},
+                {"label": "2Eu", "spin": 0.5, "irrep": "Eu", "role": "excited"},
+            ],
+            vibronic_irreps=("Eg",),
+        )
     if key in ("td_unstrained_triplet", "cubic_td_triplet"):
         return screen_defect_symmetry(
             "Td",
@@ -830,5 +840,5 @@ def screen_known_defect_preset(name: str) -> Dict[str, Any]:
             ],
         )
     raise KeyError(
-        f"Unknown defect symmetry preset {name!r}; available: 'nv_minus', 'hbn_vb_minus', 'sic_vsi_minus', 'td_unstrained_triplet'."
+        f"Unknown defect symmetry preset {name!r}; available: 'nv_minus', 'hbn_vb_minus', 'sic_vsi_minus', 'diamond_siv_minus', 'td_unstrained_triplet'."
     )

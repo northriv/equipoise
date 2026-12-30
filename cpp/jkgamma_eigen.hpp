@@ -4,6 +4,7 @@
 // jkgamma_eigen.hpp — C++20 + Eigen + kamestm/kamepoolalloc engine for the Magnetic-Field
 // Extended Kitaev Honeycomb Model (J-K-Gamma-J3 + mu_B B . g . S, S^alpha = sigma^alpha / 2).
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/SVD>
@@ -779,7 +780,7 @@ public:
                 compute_variance, compute_gap, compute_magic, magic_samples, nullptr, cands[0].get()
             );
         } else {
-            const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+            const unsigned int hw = equipoise::effective_worker_threads();
             const int n_workers = std::min(trials, static_cast<int>(std::min(hw, 24U)));
             std::atomic<int> next_t{0};
             auto worker = [&]() {
@@ -871,7 +872,7 @@ public:
             field_nodes[static_cast<size_t>(i)].reset(CampsFieldStmNode::create<CampsFieldStmNode>());
         }
 
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         auto run_h = current_thread_run_handle();
         const int total_p1 = n_b * trials;
         const int total_p2 = (n_b >= 2 && coop_rounds > 0) ? (coop_rounds * 2 * (n_b - 1)) : 0;
@@ -1129,7 +1130,7 @@ public:
         out.half_cut_entropy.resize(n_tot);
 
         std::atomic<int> next_idx{0};
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const int n_workers = std::min(n_tot, static_cast<int>(std::min(hw, 24U)));
 
         auto worker = [&]() {

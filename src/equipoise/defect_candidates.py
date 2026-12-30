@@ -1362,6 +1362,13 @@ class IngestedDefectPackage:
                 source="assumed",
             ),
         ]
+        two_s_g = int(round(2.0 * float(self.ground_spin)))
+        ms_vals_g = [0.5 * (two_s_g - 2 * k) for k in range(two_s_g + 1)]
+        min_abs_ms = min(abs(m) for m in ms_vals_g)
+        rates_by_ms_isc = {
+            float(m): (k_isc_ms0 if abs(abs(m) - min_abs_ms) <= 1.0e-9 else k_isc_ms1)
+            for m in ms_vals_g
+        }
         transitions = [
             {"from": "ground", "to": "excited", "kind": "optical_pump", "spin_conserving": True},
             {
@@ -1376,7 +1383,7 @@ class IngestedDefectPackage:
                 "from": "excited",
                 "to": "shelving",
                 "kind": "isc",
-                "rates_by_ms": {0.0: k_isc_ms0, 1.0: k_isc_ms1, -1.0: k_isc_ms1},
+                "rates_by_ms": rates_by_ms_isc,
             },
             {
                 "from": "shelving",
@@ -1627,12 +1634,16 @@ def parse_gaussian_cube(text_or_path: str | Path) -> Dict[str, Any]:
         else:
             txt = s_in
 
-    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
-    if len(lines) < 7:
+    raw_lines = txt.splitlines()
+    if len(raw_lines) < 7:
         raise ValueError("Gaussian .cube file requires at least 2 comment lines, 4 header lines, and grid data.")
+    # Preserve the 2 mandatory comment lines (which may be blank) before stripping blank lines from header/data.
+    lines = [ln.strip() for ln in raw_lines[2:] if ln.strip()]
+    if len(lines) < 5:
+        raise ValueError("Gaussian .cube file requires 4 header lines and grid data after the 2 comment lines.")
 
-    # Line 2 (0-based): n_atoms origin_x origin_y origin_z (if n_atoms < 0, extra MO header line follows atoms!)
-    hdr_atoms = lines[2].split()
+    # Line 0 after comments: n_atoms origin_x origin_y origin_z (if n_atoms < 0, extra MO header line follows atoms!)
+    hdr_atoms = lines[0].split()
     n_atoms_raw = int(hdr_atoms[0])
     has_mo_header = n_atoms_raw < 0
     n_atoms = abs(n_atoms_raw)
@@ -1642,7 +1653,7 @@ def parse_gaussian_cube(text_or_path: str | Path) -> Dict[str, Any]:
     step_vecs = np.zeros((3, 3), dtype=np.float64)
     unit_scales = np.zeros(3, dtype=np.float64)
     for ax in range(3):
-        toks = lines[3 + ax].split()
+        toks = lines[1 + ax].split()
         n_raw = int(toks[0])
         nx_list.append(abs(n_raw))
         sc = _BOHR_TO_A if n_raw > 0 else 1.0
@@ -1653,7 +1664,9 @@ def parse_gaussian_cube(text_or_path: str | Path) -> Dict[str, Any]:
     lattice_A = step_vecs * np.array(nx_list, dtype=np.float64)[:, None]
 
     atoms: List[Dict[str, Any]] = []
-    ptr = 6
+    ptr = 4
+    if ptr + n_atoms > len(lines):
+        raise ValueError(f"Gaussian .cube header declares {n_atoms} atoms but file ends early.")
     for _ in range(n_atoms):
         at_toks = lines[ptr].split()
         z_num = int(at_toks[0])

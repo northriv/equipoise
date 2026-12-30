@@ -421,7 +421,26 @@ def fit_nv_stress_parameters(
     y = np.concatenate(rhs)
     sol, *_ = np.linalg.lstsq(a, y, rcond=None)
     resid = y - a @ sol
-    params = {nm: float(v) for nm, v in zip(names, sol[: len(names)])}
+    _, s_svd, vt_svd = np.linalg.svd(a, full_matrices=True)
+    tol_svd = max(a.shape) * np.finfo(float).eps * (float(s_svd[0]) if s_svd.size else 1.0)
+    rank = int(np.sum(s_svd > tol_svd))
+    undetermined: List[str] = []
+    params: Dict[str, float] = {}
+    for j, nm in enumerate(names):
+        if rank < a.shape[1] and float(np.linalg.norm(vt_svd[rank:, j])) > 1.0e-6:
+            params[nm] = float("nan")
+            undetermined.append(nm)
+        else:
+            params[nm] = float(sol[j])
+    if undetermined:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"fit_nv_stress_parameters design matrix is rank-deficient (rank {rank} < {a.shape[1]}); "
+            f"undetermined parameter(s) set to NaN: {undetermined}.",
+            UserWarning,
+            stacklevel=2,
+        )
     params.setdefault("d", 0.0)
     params.setdefault("e", 0.0)
     ic = sol[len(names):]
@@ -431,10 +450,11 @@ def fit_nv_stress_parameters(
     intercept[2, 2] = -intercept[0, 0] - intercept[1, 1]
     return {
         "parameters": params,
+        "undetermined_parameters": undetermined,
         "zero_stress_zfs_tensor_MHz": intercept,
         "zero_stress_D_MHz": 1.5 * intercept[2, 2],
         "rms_residual_MHz": float(np.sqrt(np.mean(resid**2))),
-        "rank": int(np.linalg.matrix_rank(a)),
+        "rank": rank,
         "n_unknowns": a.shape[1],
         "provenance": ParameterProvenance(
             source="fit", convention=_CONV + "; fitted to supplied ZFS tensors (NV frame)", unit="MHz/GPa",

@@ -3716,12 +3716,26 @@ PYBIND11_MODULE(equipoise_cpp, m) {
            bool compute_szz,
            bool compute_variance,
            int64_t full_reorth_max_dim) -> py::dict {
+            if (n_active <= 0 || n_active > 62) {
+                throw py::value_error("u1_sz_sector_lanczos: n_active must lie in [1, 62].");
+            }
+            if (n_down < 0 || n_down > n_active) {
+                throw py::value_error("u1_sz_sector_lanczos: n_down must lie in [0, n_active].");
+            }
+            if (!hz_act.empty() && static_cast<int>(hz_act.size()) != n_active) {
+                throw py::value_error("u1_sz_sector_lanczos: hz_act length must equal n_active.");
+            }
             std::vector<equipoise::U1SzBondInputCpp> bonds;
             bonds.reserve(bond_tuples.size());
             for (const auto& bt : bond_tuples) {
+                const int u = std::get<0>(bt);
+                const int v = std::get<1>(bt);
+                if (u < 0 || u >= n_active || v < 0 || v >= n_active) {
+                    throw py::value_error("u1_sz_sector_lanczos: bond site index out of range [0, n_active).");
+                }
                 bonds.push_back({
-                    std::get<0>(bt),
-                    std::get<1>(bt),
+                    u,
+                    v,
                     std::get<2>(bt),
                     std::get<3>(bt),
                     std::get<4>(bt),
@@ -5637,6 +5651,17 @@ PYBIND11_MODULE(equipoise_cpp, m) {
         [](const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states,
            int num_sites,
            const std::vector<int>& perm) {
+            if (num_sites < 0 || num_sites > 32) {
+                throw py::value_error("permute_bitstates_u32_cpp: num_sites must lie in [0, 32].");
+            }
+            if (static_cast<int>(perm.size()) != num_sites) {
+                throw py::value_error("permute_bitstates_u32_cpp: perm length must equal num_sites.");
+            }
+            for (int p : perm) {
+                if (p < 0 || p >= num_sites) {
+                    throw py::value_error("permute_bitstates_u32_cpp: permutation index out of range [0, num_sites).");
+                }
+            }
             const size_t n = static_cast<size_t>(states.size());
             std::vector<uint32_t> vec;
             {
@@ -5660,7 +5685,15 @@ PYBIND11_MODULE(equipoise_cpp, m) {
            const py::array_t<int32_t, py::array::c_style | py::array::forcecast>& y_counts,
            const py::array_t<double, py::array::c_style | py::array::forcecast>& weights_meV,
            const py::array_t<uint32_t, py::array::c_style | py::array::forcecast>& states) {
+            if (num_qubits <= 0 || num_qubits > 32) {
+                throw py::value_error("build_spin_half_ambient_coo_cpp: num_qubits must lie in [1, 32].");
+            }
             const size_t n_terms = static_cast<size_t>(weights_meV.size());
+            if (static_cast<size_t>(x_masks.size()) != n_terms
+                || static_cast<size_t>(z_masks.size()) != n_terms
+                || static_cast<size_t>(y_counts.size()) != n_terms) {
+                throw py::value_error("build_spin_half_ambient_coo_cpp: x_masks, z_masks, y_counts, and weights_meV must have equal length.");
+            }
             const size_t dim = static_cast<size_t>(states.size());
             equipoise::SymmetryAmbientCooCpp coo;
             {
@@ -5699,6 +5732,20 @@ PYBIND11_MODULE(equipoise_cpp, m) {
             const py::handle& v_iso_h) {
             equipoise::RowMatXcd v_iso = equipoise::py_arr_to_rowmat_cd(v_iso_h);
             const size_t nnz = static_cast<size_t>(row_idx.size());
+            if (static_cast<size_t>(col_idx.size()) != nnz || static_cast<size_t>(off_vals.size()) != nnz) {
+                throw py::value_error("apply_sparse_coo_to_isometry_cpp: row_idx, col_idx, and off_vals must have equal length.");
+            }
+            const int64_t dim_d = static_cast<int64_t>(diag.size());
+            if (static_cast<int64_t>(v_iso.rows()) != dim_d) {
+                throw py::value_error("apply_sparse_coo_to_isometry_cpp: v_iso row count must equal diag length.");
+            }
+            const int64_t* r_ptr = row_idx.data();
+            const int64_t* c_ptr = col_idx.data();
+            for (size_t k = 0; k < nnz; ++k) {
+                if (r_ptr[k] < 0 || r_ptr[k] >= dim_d || c_ptr[k] < 0 || c_ptr[k] >= dim_d) {
+                    throw py::value_error("apply_sparse_coo_to_isometry_cpp: sparse COO index out of range [0, dim).");
+                }
+            }
             equipoise::symmetry_detail::RowMatXcd hv;
             {
                 py::gil_scoped_release release;

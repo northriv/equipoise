@@ -783,21 +783,36 @@ def serve_stdio(
         if not stripped:
             continue
 
-        if stripped.lower().startswith(b"content-length:"):
-            use_content_length = True
-            length = int(stripped.split(b":", 1)[1].strip())
-            while True:
-                hline = inp.readline()
-                if not hline or hline in (b"\r\n", b"\n"):
+        try:
+            if stripped.lower().startswith(b"content-length:"):
+                use_content_length = True
+                length = int(stripped.split(b":", 1)[1].strip())
+                while True:
+                    hline = inp.readline()
+                    if not hline or hline in (b"\r\n", b"\n"):
+                        break
+                body = inp.read(length)
+                if not body:
                     break
-            body = inp.read(length)
-            if not body:
-                break
-            req = json.loads(body.decode("utf-8"))
-        else:
-            if use_content_length is None:
-                use_content_length = False
-            req = json.loads(stripped.decode("utf-8"))
+                req = json.loads(body.decode("utf-8"))
+            else:
+                if use_content_length is None:
+                    use_content_length = False
+                req = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            err_resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": f"Parse error: {exc}"},
+            }
+            raw = json.dumps(err_resp, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if use_content_length:
+                header = f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii")
+                out.write(header + raw)
+            else:
+                out.write(raw + b"\n")
+            out.flush()
+            continue
 
         resp = dispatcher.handle_jsonrpc(req)
         if resp is not None:

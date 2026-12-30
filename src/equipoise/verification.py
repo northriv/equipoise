@@ -123,9 +123,10 @@ def worst(*values: Any) -> Any:
 
 
 def within(value: Any, tol: float) -> bool:
-    """`True` only if `value` is finite and `<= tol` (a NaN or inf discrepancy never passes)."""
+    """`True` only if `value` and `tol` are finite and `0 <= value <= tol` (a NaN, inf, or negative discrepancy never passes)."""
     f = _as_float(value)
-    return bool(math.isfinite(f) and f <= float(tol))
+    t = float(tol)
+    return bool(math.isfinite(f) and math.isfinite(t) and 0.0 <= f <= t)
 
 
 @dataclass(frozen=True)

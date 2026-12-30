@@ -7,6 +7,7 @@
 // Okunishi & Kim, arXiv:2510.04164), and Wick-Subtracted Connected Superconducting
 // Pair Correlations P_alpha^{conn}(r).
 #pragma once
+#include "kame_concurrency.hpp"
 
 #include <Eigen/Dense>
 #include <Eigen/SVD>
@@ -938,7 +939,7 @@ public:
             );
         } else {
             // Lock-free work-stealing across trials via atomic_nonzero_pod_queue
-            const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+            const unsigned hw = equipoise::effective_worker_threads();
             const int n_workers = std::min(nt, static_cast<int>(std::min(hw, 16U)));
             std::atomic<int> next_tr{0};
             auto worker = [&]() {
@@ -1065,7 +1066,7 @@ public:
             }
         }
 
-        const unsigned hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned hw = equipoise::effective_worker_threads();
         const int n_workers = std::min(total_tasks, static_cast<int>(std::min(hw, 24U)));
         auto done_tasks = std::make_shared<std::atomic<int>>(0);
         auto run_h = current_thread_run_handle();

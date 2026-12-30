@@ -517,7 +517,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_cpp(
 
         std::atomic<int> completed_replicas{0};
         std::atomic<int64_t> atomic_commits{0};
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const int n_workers = std::min(n_t, static_cast<int>(std::min(hw, 24U)));
 
         auto worker_fn = [&]() {
@@ -1348,7 +1348,7 @@ inline SpinIceCmcResultCpp run_spin_ice_cmc_kernel_cpp(
 
         std::atomic<int> completed_replicas{0};
         std::atomic<int64_t> atomic_commits{0};
-        const unsigned int hw = std::max(1U, std::thread::hardware_concurrency());
+        const unsigned int hw = equipoise::effective_worker_threads();
         const int n_workers = std::min(n_t, static_cast<int>(std::min(hw, 24U)));
 
         auto worker_fn = [&]() {
