@@ -29,6 +29,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp62.py              # 全件
 PYTHONPATH=src:cpp python docs/audits/audit_repro_wp62.py V40-1        # 一部だけ
 ```
 
+- `2041f36` では 7 件とも FAIL です（種 40、5、77。純 Python は種 40 で、`V40-7` を除く 6 件）。
 - 1 分ほどかかります。大部分は `V40-7`（テストを 1 回走らせ、同じ乱数のまま値だけを 2 通りに動かします）です。
 - `V40-3` は、範囲の外を読む C++ のコードに備えて、1 例ずつ別のプロセスで走らせます。
 - `V40-7` は C++ 拡張が必要です。ない環境では not run になります。
@@ -153,4 +154,6 @@ git apply docs/audits/candidate_fixes_wp62.patch
 - 変えるファイルは、`src/equipoise/abinitio.py`、`src/equipoise/mps_dynamics.py`、`tests/test_wp60_audit_regressions.py` です。`tests/test_wp62_audit_regressions.py` を足します。
 - 足したテスト 7 件は、試作ではすべて通ります。`2041f36` では 6 件が失敗します。残る 1 件は `V40-1` の警告を見張るもので、警告を消した版では失敗します。
 - 特殊位置、変位構造、磁気 CIF の比較を試作でも行い、自作の計算と違いはありませんでした。
-- 【確認中】合格判定の残りの種、過去の合格判定（`V37-*`〜`V39-*`）、`tests/` の全ファイルを試作で回しています。
+- 合格判定は、CHANGELOG の重複を消した試作で、種 40、5、77 の全件が PASS です（C++ つきと純 Python。純 Python では `V40-7` は not run）。
+- 過去の合格判定 `V37-*`、`V38-*`、`V39-*` の 29 件も、試作で PASS のままです。
+- 【確認中】`tests/` の全ファイルを、`2041f36` と試作で回しています。
