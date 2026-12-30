@@ -66,7 +66,9 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp62.py V40-1        # 一部�
 
 無作為な 6 スピンの格子 24 例を自作の対角化と比べると、今の版では 11 例が誤り（値の違い 10 例、メモリのエラー 1 例）、試作ではすべて一致しました。
 
-**直し方。** 有限温度の関数と同じ `_resolve_source_sites` を通します。結果の記録（`certificate` の `source_sites`）も、元の番号で書きます。
+**直し方。** 有限温度の関数と同じ `_resolve_source_sites` を通します。結果の記録（`audit` の `source_sites`）も、元の番号で書きます。
+
+**既存のテストも直してください。** `tests/test_random_ed_spin_dynamics.py` の `check_zero_t`（`:948`）は、空孔のある模型でも詰めた番号を `source_sites` に渡しています。有限温度の側のテスト（`check_site_sources`）は、WP38 と WP39 で元の番号に直しましたが（`V16-88`、`V18-19`）、T = 0 の側が残っていました。このため、今の版ではテストが通り、番号を直すと 1 例（`zero_t:5`）が失敗します。試作のパッチに、テストの直しも入れました。直したテストは、今の版の誤りを見つけます。
 
 ### `V40-3` 範囲外の番号（重要度 2）
 
@@ -151,9 +153,10 @@ open(p, "w", encoding="utf-8").write(head+tail.replace(m.group(0)+"\n", "").repl
 git apply docs/audits/candidate_fixes_wp62.patch
 ```
 
-- 変えるファイルは、`src/equipoise/abinitio.py`、`src/equipoise/mps_dynamics.py`、`tests/test_wp60_audit_regressions.py` です。`tests/test_wp62_audit_regressions.py` を足します。
+- 変えるファイルは、`src/equipoise/abinitio.py`、`src/equipoise/mps_dynamics.py`、`tests/test_wp60_audit_regressions.py`、`tests/test_random_ed_spin_dynamics.py` です。`tests/test_wp62_audit_regressions.py` を足します。
 - 足したテスト 7 件は、試作ではすべて通ります。`2041f36` では 6 件が失敗します。残る 1 件は `V40-1` の警告を見張るもので、警告を消した版では失敗します。
 - 特殊位置、変位構造、磁気 CIF の比較を試作でも行い、自作の計算と違いはありませんでした。
 - 合格判定は、CHANGELOG の重複を消した試作で、種 40、5、77 の全件が PASS です（C++ つきと純 Python。純 Python では `V40-7` は not run）。
 - 過去の合格判定 `V37-*`、`V38-*`、`V39-*` の 29 件も、試作で PASS のままです。
+- T = 0 の無作為テスト（`zero_t` の 9 例）は、C++ つきの種 2 つと純 Python の種 1 つで、すべて通ります。
 - 【確認中】`tests/` の全ファイルを、`2041f36` と試作で回しています。
