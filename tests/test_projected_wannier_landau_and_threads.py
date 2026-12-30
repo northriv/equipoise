@@ -358,6 +358,61 @@ class TestProjectedWannierLandauAndThreads(unittest.TestCase):
             eq.parse_qe_atomic_proj_wannier(xml_txt, state_indices=[1, 2], kgrid=kgrid, band_selection="smooth_window",
                                             window_smearing_eV=(0.0, 0.2))
 
+    def test_weak_projection_warning_when_a_ligand_band_replaces_a_target_band(self) -> None:
+        """
+        Reference kind: analytic model. Target orbital 0 splits evenly into two bands (bonding and antibonding
+        with one ligand level); target orbital 1 is spread over three. Over a wide window the two bands of
+        largest weight are then both of orbital 0, and orbital 1 is hardly described. The eigenvalue error of the
+        selected bands stays at rounding level in this case too, so it cannot serve as the check.
+        """
+        kgrid = (4, 1, 1)
+
+        def h5(kx: float) -> np.ndarray:
+            c = math.cos(2.0 * math.pi * kx)
+            h = np.diag([-1.0, -1.0, -1.0 + 0.05 * c, -1.6, -0.4])
+            h[0, 2] = 1.4  # orbital 0 with its ligand level: bands near -2.4 and 0.4, about half the weight each
+            h[1, 3] = h[1, 4] = 0.40 + 0.15 * c  # orbital 1 over three bands; the middle one near -1
+            h[0, 1] = 0.03
+            return np.triu(h) + np.triu(h, 1).T
+
+        lines = [
+            "<PROJECTIONS>",
+            f'  <HEADER NUMBER_OF_BANDS="5" NUMBER_OF_K-POINTS="{kgrid[0]}" NUMBER_OF_SPIN_COMPONENTS="1" '
+            'NUMBER_OF_ATOMIC_WFC="2" FERMI_ENERGY="0.0"/>',
+            "  <EIGENSTATES>",
+        ]
+        eig = [np.linalg.eigh(h5(ix / kgrid[0])) for ix in range(kgrid[0])]
+        for evals, evecs in eig:
+            lines += ["    <E>" + " ".join(f"{e / RYDBERG_TO_EV:.15f}" for e in evals) + "</E>", "    <PROJS>"]
+            for orb in range(2):
+                pairs = " ".join(f"{v:.15f} 0.0" for v in evecs[orb])
+                lines.append(f'      <ATOMIC_WFC index="{orb + 1}" spin="1">{pairs}</ATOMIC_WFC>')
+            lines.append("    </PROJS>")
+        xml_txt = "\n".join(lines + ["  </EIGENSTATES>", "</PROJECTIONS>"]) + "\n"
+
+        def run(e_min: float) -> dict:
+            return eq.parse_qe_atomic_proj_wannier(
+                xml_txt, state_indices=[1, 2], kgrid=kgrid, energy_window_eV=(e_min, 4.5), energy_unit="eV"
+            )
+
+        wide, narrow = run(-3.5), run(-1.3)
+        assert_falsifiable(lambda e_min: not run(e_min)["warnings"], -1.3, -3.5, what="weak-projection warning")
+        for res in (wide, narrow):  # not a test of the selection: small for the wrong bands as well
+            self.assertLess(res["max_band_projection_eigenvalue_error_eV"], 1.0e-12)
+        self.assertEqual(narrow["weak_projection_k_indices"], [])
+
+        # The flagged k points are those where orbital 1 has less weight in every band than orbital 0 has in
+        # each of its two bands, read off the eigenvectors of the model.
+        expected = []
+        for ik, (_, evecs) in enumerate(eig):
+            top2 = np.argsort(np.sum(evecs[:2] ** 2, axis=0))[-2:]
+            if np.sum(evecs[1, top2] ** 2) < 0.01:
+                expected.append(ik)
+        self.assertEqual(wide["weak_projection_k_indices"], expected)
+        self.assertTrue(0 < len(expected) < kgrid[0])  # the model has both kinds of k point
+        self.assertIn(wide["min_svd_k_index"], expected)
+        self.assertIn(f"at {len(expected)} of {kgrid[0]} k points", wide["warnings"][0])
+
     def test_cpp_thread_control_api_and_multithread_flex_parity(self) -> None:
         with self.assertRaises(ValueError):
             eq.set_max_threads(-1)

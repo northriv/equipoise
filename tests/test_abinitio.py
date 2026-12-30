@@ -9,6 +9,7 @@ import unittest
 import numpy as np
 
 import equipoise as eq
+from equipoise.verification import assert_falsifiable
 
 
 def _build_honeycomb_t2g_material() -> eq.AbInitioMaterialModel:
@@ -476,6 +477,62 @@ class TestAbInitioMaterialBridge(unittest.TestCase):
             expected_nocr_mhz,
             atol=1.0e-11,
         )
+
+    def test_cif_importer_zero_and_mixed_occupancy(self) -> None:
+        """
+        Reference kind: analytic (atoms counted by hand). Refinement programs list both elements of an ordered
+        site, one of them with occupancy 0. The empty entry must not take the place of the atom, whatever the
+        order of the rows. Two elements that really share a position cannot be represented; that is reported.
+        """
+        head = """
+data_ordered_test_cell
+_cell_length_a 4.0
+_cell_length_b 4.0
+_cell_length_c 8.0
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_space_group_symop_operation_xyz
+  'x, y, z'
+  '-x, -y, -z'
+loop_
+_atom_site_label
+_atom_site_occupancy
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_type_symbol
+"""
+        def rows(occ_la_at_half: float) -> list[str]:
+            return [
+                "La1 1.0 0 0 0 La",
+                "Ba1 0.0000 0 0 0 Ba",
+                f"La2 {occ_la_at_half} 0 0 0.5 La",
+                f"Ba2 {1.0 - occ_la_at_half} 0 0 0.5 Ba",
+                "O1 1.0 0.5 0.5 0.25 O",
+            ]
+
+        def composition(atom_rows: list[str]) -> dict[str, int]:
+            sites = eq.parse_cif_structure(head + "\n".join(atom_rows) + "\n")["structure"].sites
+            return {el: sum(s.element == el for s in sites) for el in ("La", "Ba", "O")}
+
+        want = {"La": 1, "Ba": 1, "O": 2}
+        # negative control: a really mixed site, where keeping one atom does change the composition
+        assert_falsifiable(lambda occ: composition(rows(occ)) == want, 0.0, 0.5, what="CIF composition")
+        self.assertEqual(composition(rows(0.0)[::-1]), want)
+
+        ordered = eq.parse_cif_structure(head + "\n".join(rows(0.0)) + "\n")
+        self.assertEqual(ordered["skipped_zero_occupancy_sites"], ["Ba1", "La2"])
+        self.assertEqual(ordered["shared_position_conflicts"], [])
+        self.assertEqual([o["wyckoff_label"] for o in ordered["wyckoff_orbits"]], ["La1", "Ba2", "O1"])
+
+        mixed = eq.parse_cif_structure(head + "\n".join(rows(0.5)) + "\n")
+        self.assertEqual(
+            mixed["shared_position_conflicts"],
+            [{"kept": "La2", "kept_element": "La", "dropped": "Ba2", "dropped_element": "Ba"}],
+        )
+        self.assertTrue(any("Ba2" in w and "La2" in w for w in mixed["warnings"]))
 
     def test_cif_importer_centering_primitive_reduction_and_qe_pw_exporter(self) -> None:
         # 1. Polar orthorhombic A-centered (A m 2 m) synthetic bilayer oxide CIF (conventional Z=2 -> primitive Z=1)
