@@ -44,15 +44,19 @@ def _refused(e): return type(e).__name__ == "SolverRefusalError" or "local_field
 def _run_test(mod, cls, meth):
     r = unittest.TextTestRunner(stream=io.StringIO(), verbosity=0).run(getattr(importlib.import_module(mod), cls)(meth)); return r.wasSuccessful(), len(r.skipped) > 0
 
-@check("V35-1", "definition: a discrepancy is an absolute value. Both quantities agree with their closed form to 4e-16, and the tests have to accept that")
+@check("V35-1", "definition: a discrepancy is an absolute value (the first two quantities agree with their closed form to 4e-16), and an input that the model does not use is named in a warning (the third). The tests have to accept both")
 def _():
     sys.path[:0] = [p for p in (ROOT, ROOT+"/tests") if p not in sys.path]; out = []; ok = True
     for mod, cls, meth in (("test_projected_wannier_landau_and_threads", "TestProjectedWannierLandauAndThreads", "test_atomic_proj_wannier_reconstruction_and_nyquist_hermiticity"),
-                           ("test_wp38_audit_regressions", "TestWP38AuditRegressions", "test_pulsed_odmr_spin1_rabi_pi_pulse_and_zero_pump_steady_state")):
+                           ("test_wp38_audit_regressions", "TestWP38AuditRegressions", "test_pulsed_odmr_spin1_rabi_pi_pulse_and_zero_pump_steady_state"),
+                           ("test_wp49_audit_regressions", "TestWP49SpinModelSpec", "test_v26_2_every_family_without_sectors")):
         good, _sk = _run_test(mod, cls, meth); ok &= good; out.append(f"{mod}: {'passes' if good else 'fails'}")
     from equipoise.verification import within
-    neg = within(-1e-3, 1.); ok &= not neg   # the tests are to be repaired, not the guard
-    return ok, "; ".join(out)+f"; within(-1e-3, 1) = {neg}"
+    from equipoise import SpinModelSpec
+    neg = within(-1e-3, 1.)   # the tests are to be repaired, not the guard and not the warning
+    with warnings.catch_warnings(record=True) as w: warnings.simplefilter("always"); SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1., pinning_field=.4)
+    told = any("pinning_field" in str(x.message) for x in w); ok &= not neg and told
+    return ok, "; ".join(out)+f"; within(-1e-3, 1) = {neg}; unused pinning_field on a chain {'is named' if told else 'is not named'}"
 
 @check("V35-2", "own exact diagonalisation (quantum Monte Carlo), own energy of random classical spins, exact one-magnon energies of the polarised ferromagnet (spin waves)")
 def _():

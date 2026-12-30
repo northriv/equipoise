@@ -5,14 +5,14 @@
 ## 結果
 
 - **WP56 の 6 項目は、すべて直っています。** WP54（57 項目）と WP55（14 項目）の合格判定も、C++ つきで全部通ります。
-- **Linux の CI が、既存のテスト 2 件で失敗します（`V35-1`）。** `7ea5ca9` で厳しくなった `within` に、符号つきの値を渡しています。直すのはテストのほうです。計算は正しい値です。
+- **既存のテスト 3 件が失敗します（`V35-1`）。** 2 件は、`7ea5ca9` で厳しくなった `within` に、符号つきの値を渡しています（Linux の CI で失敗を確かめました）。1 件は、`2331564` で増えた「使わない引数」の警告を、エラーとして扱っています。直すのはテストのほうです。計算は正しい値です。
 - **新しい機能 `metadata["local_fields"]`（サイトごとの磁場）を、いくつかの計算が警告なしに無視します（`V35-2`、`V35-3`、`V35-5`）。** 基底状態、FTLM、METTS、純粋化は正しく扱います。
 - 3 次元キタエフ模型の C++ モンテカルロは、正しく直っています。ただし、そのテストは直す前のコードでも通ります（`V35-6`）。
 - 監査側は計算コードを変えていません。全項目を通す試作を `candidate_fixes_wp57.patch` に置きました。C++ の変更はありません。
 
 | 番号 | 重要度 | 内容 | 例（今の値 → 正しい値） |
 |---|---|---|---|
-| `V35-1` | 1 | 既存のテスト 2 件が、正しい計算を不合格にする。CI が失敗する | 差が −3×10⁻¹⁶ → 合格 |
+| `V35-1` | 1 | 既存のテスト 3 件が、正しい動きを不合格にする。CI が失敗する | 差が −3×10⁻¹⁶ で不合格 → 合格 |
 | `V35-2` | 1 | SSE モンテカルロ、古典スピン、スピン波が `local_fields` を無視する | 6 サイトの環、8 K の SSE: −0.254 → −0.392 meV |
 | `V35-3` | 1 | 有限温度のダイナミクスが、サイト 0 だけで全体を代表させる | 8 サイトの環、7 K の S(q=0): 0.147 → 0.073 |
 | `V35-4` | 2 | `batch_zscore` の Student-t の確率が、束の数が多いときに 1 になる | 32 束、t = 4: p = 1.0 → 3.7×10⁻⁴ |
@@ -37,14 +37,16 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp57.py V35-1        # 一部�
 
 ## 直すもの
 
-### `V35-1` CI を止めている 2 件のテスト（重要度 1。最初に）
+### `V35-1` 失敗する 3 件のテスト（重要度 1。最初に）
 
-`within(value, tol)` は、`7ea5ca9` から負の値を受けつけません（`verification.py:125`）。ずれの大きさを渡す関数なので、これは正しい動きです。次の 2 件は、符号つきの差や、丸めで −2×10⁻¹⁶ になる占有数を渡しています。
+`within(value, tol)` は、`7ea5ca9` から負の値を受けつけません（`verification.py:125`）。ずれの大きさを渡す関数なので、これは正しい動きです。次の 2 件のテストは、符号つきの差や、丸めで −2×10⁻¹⁶ になる占有数を渡しています。
 
 - `tests/test_projected_wannier_landau_and_threads.py:277`: `within(h_r(…).real - t_perp, 1.0e-10)` → `within(abs(h_r(…).real - t_perp), 1.0e-10)`
 - `tests/test_wp38_audit_regressions.py:89`: `lambda p: within(p, 2.0e-2)` → `lambda p: within(abs(p), 2.0e-2)`
 
-**`within` を元に戻さないでください。** WP56 のときに、`within` の変更の影響を検証マップの 223 件だけで確かめ、テストを見ていませんでした。これは監査側の見落としです。
+もう 1 件は、`tests/test_wp49_audit_regressions.py:144` です。1 次元鎖に `pinning_field=0.4` を渡し、警告が何も出ないことを求めています。`2331564` から、鎖では使わない引数として警告が出ます。鎖のエネルギーは `pinning_field` で変わらないので、警告は正しいです。このテストが見たいのは「`sz_target` を渡さなければ `sz_target` の警告が出ない」ことなので、`pinning_field` を使う模型（試作では `triangular_2d`、3×2）に替えてください。
+
+**`within` と警告を元に戻さないでください。** WP56 のときに、`within` の変更の影響を検証マップの 223 件だけで確かめ、テストを見ていませんでした。これは監査側の見落としです。
 
 ### `V35-2`、`V35-3`、`V35-5` 無視される `local_fields`（重要度 1）
 
@@ -148,7 +150,7 @@ PYTHONPATH=src:cpp python docs/audits/audit_repro_wp57.py V35-1        # 一部�
 git apply docs/audits/candidate_fixes_wp57.patch
 ```
 
-- 変えるファイルは、`src/equipoise/` の `sse_qmc.py`、`classical_mc.py`、`tpq.py`、`thermo_dynamics.py`、`lab.py`、`plateaus.py`、`verification.py` と、`tools/check_verification_rules.py`、テスト 3 件です。`tests/test_wp57_audit_regressions.py` を足します。
+- 変えるファイルは、`src/equipoise/` の `sse_qmc.py`、`classical_mc.py`、`tpq.py`、`thermo_dynamics.py`、`lab.py`、`plateaus.py`、`verification.py` と、`tools/check_verification_rules.py`、テスト 4 ファイルです。`tests/test_wp57_audit_regressions.py` を足します。
 - C++ つきで、種 35、5、77 の 9 件とも PASS です。
 - 足したテスト 6 件は、`77b9234` ではすべて失敗し、試作ではすべて通ります。
 - 試作で関連する既存テストを通した結果: 確認中。
