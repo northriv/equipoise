@@ -46,6 +46,7 @@ its SU(2)-broken spin-orbit-coupled (`SpinorTightBinding`) extension in pure Pyt
 from __future__ import annotations
 
 from dataclasses import dataclass
+import warnings
 import math
 from typing import Any, Dict, List, Literal, Sequence, Tuple
 
@@ -468,41 +469,186 @@ def _build_resummed_tail_prep(
     return {"r2": r2, "r0": r0, "w2": w2, "w4": w4, "w6": w6, "c1": c1}
 
 
+def _check_tail_onset(x0: np.ndarray, tail: np.ndarray, kt: float) -> None:
+    # Diagnostic only. For diagonal spin/density auto-correlations there is no 1/omega term.
+    ref = np.diagonal(tail, axis1=-2, axis2=-1).real
+    scale = float(np.max(np.abs(ref)))
+    if scale > 0.:
+        om = 2. * math.pi * (x0.shape[0] - 1) * kt
+        last = np.diagonal(x0[-1], axis1=-2, axis2=-1).real * om ** 2
+        mismatch = float(np.max(np.abs(last - ref))) / scale
+        if mismatch > 0.1:
+            warnings.warn(
+                f"Last bosonic sample differs from its leading moment by {mismatch:.1%} of the peak. "
+                "Repeat at larger n_freq before interpreting the vertices.",
+                RuntimeWarning, stacklevel=3,
+            )
+
+
+
+def _refuse_unsampled_kz(r_vectors: np.ndarray, nk_t: Tuple[int, ...], where: str) -> None:
+    """A model with `R_z != 0` hoppings on a mesh without `k_z` points would be solved at `k_z = 0` only."""
+    if bool(np.any(np.asarray(r_vectors)[:, 2] != 0)) and (len(nk_t) == 2 or nk_t[2] < 2):
+        raise FluctuationPairingRefusal(
+            f"{where}: the model has R_z != 0 hoppings, but nk={nk_t!r} samples only k_z = 0; pass nk=(n1, n2, n3) with n3 >= 2.",
+            {"reason": "kz_dispersion_not_sampled"},
+        )
+
+
+def _i0e(z: np.ndarray) -> np.ndarray:
+    """`exp(-z) I0(z)` for `z >= 0`."""
+    z = np.asarray(z, dtype=np.float64)
+    big = z > 500.0
+    zb = np.where(big, z, 1.0)
+    asym = (1.0 + 1.0 / (8.0 * zb) + 9.0 / (128.0 * zb * zb)) / np.sqrt(2.0 * math.pi * zb)
+    zs = np.where(big, 0.0, z)
+    return np.where(big, asym, np.exp(-zs) * np.i0(zs))
+
+
+def _lattice_green_origin(delta: float, b: Sequence[float]) -> float:
+    """Brillouin-zone average of `1 / (delta + sum_i b_i (1 - cos k_i))` as `int_0^inf ds exp(-delta s) prod_i exp(-b_i s) I0(b_i s)`."""
+    bv = [float(x) for x in b if float(x) > 0.0]
+    d = max(0.0, float(delta))
+    if d <= 0.0 and len(bv) < 3:
+        return float("inf")
+    if not bv:
+        return 1.0 / d
+    s_lo = 1.0e-3 / max(max(bv), d)
+    s_alg = 1.0e12 / min(bv)
+    s_hi = min(60.0 / d, s_alg) if d > 0.0 else s_alg
+    s_hi = max(s_hi, 10.0 * s_lo)
+    n_pan = max(8, int(math.ceil(4.0 * math.log10(s_hi / s_lo))))
+    edges = np.concatenate([[0.0], np.geomspace(s_lo, s_hi, n_pan + 1)])
+    x_gl, w_gl = _gauss_legendre(16)
+    half = 0.5 * np.diff(edges)
+    s = (0.5 * (edges[1:] + edges[:-1]))[:, None] + half[:, None] * x_gl[None, :]
+    val = np.exp(-d * s)
+    for x in bv:
+        val = val * _i0e(x * s)
+    out = float(np.sum(half[:, None] * w_gl[None, :] * val))
+    if d * s_hi < 1.0 and len(bv) == 3:
+        out += 2.0 / math.sqrt(s_hi) / math.sqrt((2.0 * math.pi) ** 3 * bv[0] * bv[1] * bv[2])
+    return out
+
+
+def _lattice_peak_weight(delta: float, b: Sequence[float], nk: Sequence[int]) -> float:
+    """
+    Weight of one mesh point that turns the mesh sum of `1 / (1 - lambda(q))` into its Brillouin-zone integral when
+    `1 - lambda(q) = delta + sum_i b_i (1 - cos q_i)` near the peak: `N * (integral - mesh sum without the peak point)`.
+    Axes with `b_i = 0` carry equal peaks at every mesh point and are left out.
+    """
+    ax = [(float(x), int(n)) for x, n in zip(b, nk) if float(x) > 0.0]
+    full = _lattice_green_origin(delta, [x for x, _ in ax])
+    if not math.isfinite(full):
+        return float("inf")
+    e = np.zeros((1,), dtype=np.float64)
+    for x, n in ax:
+        e = (e[:, None] + x * (1.0 - np.cos(2.0 * math.pi * np.arange(n) / float(n)))[None, :]).reshape(-1)
+    rest = float(np.sum(1.0 / (max(0.0, float(delta)) + e[1:]))) if e.size > 1 else 0.0
+    return full * float(e.size) - rest
+
+
 def _apply_3d_peak_cell_schwinger(
     lams_st: np.ndarray,
     inv_weights: np.ndarray,
     alpha: float,
 ) -> None:
     """
-    Replaces the discrete `1 / (1 - lambda_max)` weight at global 3D peak cell(s) with the exact
-    3D continuum Schwinger proper-time cell average `Phi(1 - lambda_max; c0, c1, c2)`.
+    Replaces `1 / (1 - lambda)` at the maximum of every eigenvalue branch by the weight that turns the mesh sum into the
+    Brillouin-zone integral (`_lattice_peak_weight`). Branches are treated alike, so symmetry-degenerate channels stay degenerate.
     """
     if alpha <= 0.0 or lams_st.ndim != 4 or lams_st.shape[2] < 2:
         return
-    n0, n1, n2 = int(lams_st.shape[0]), int(lams_st.shape[1]), int(lams_st.shape[2])
-    lam_top = lams_st[..., -1]
-    peak_mask = lam_top >= alpha * (1.0 - 1.0e-7)
-    peak_coords = np.argwhere(peak_mask)
-    c_fac = (
-        ((math.pi / float(n0)) / math.sin(math.pi / float(n0))) ** 2,
-        ((math.pi / float(n1)) / math.sin(math.pi / float(n1))) ** 2,
-        ((math.pi / float(n2)) / math.sin(math.pi / float(n2))) ** 2,
-    )
-    for idx in peak_coords:
-        i0, i1, i2 = int(idx[0]), int(idx[1]), int(idx[2])
-        lh = float(lam_top[i0, i1, i2])
-        if lh <= 0.0:
+    nk = tuple(int(v) for v in lams_st.shape[:3])
+    tie = 1.0e-11
+    for br in range(lams_st.shape[-1]):
+        lam = lams_st[..., br]
+        top = float(np.max(lam))
+        if top <= 0.0:
             continue
-        d0 = max(0.0, 1.0 - 0.5 * (float(lam_top[(i0 + 1) % n0, i1, i2]) + float(lam_top[(i0 - 1) % n0, i1, i2])) / lh)
-        d1 = max(0.0, 1.0 - 0.5 * (float(lam_top[i0, (i1 + 1) % n1, i2]) + float(lam_top[i0, (i1 - 1) % n1, i2])) / lh)
-        d2 = max(0.0, 1.0 - 0.5 * (float(lam_top[i0, i1, (i2 + 1) % n2]) + float(lam_top[i0, i1, (i2 - 1) % n2])) / lh)
-        delta = max(0.0, 1.0 - lh)
-        inv_weights[i0, i1, i2, -1] = _schwinger_3d_cell_integral(
-            delta,
-            lh * d0 * c_fac[0],
-            lh * d1 * c_fac[1],
-            lh * d2 * c_fac[2],
+        for idx in np.argwhere(lam >= top * (1.0 - tie)):
+            pt = tuple(int(v) for v in idx)
+            lh = float(lam[pt])
+            b: List[float] = []
+            for ax, n in enumerate(nk):
+                up, dn = list(pt), list(pt)
+                up[ax] = (pt[ax] + 1) % n
+                dn[ax] = (pt[ax] - 1) % n
+                drop = 1.0 - 0.5 * (float(lam[tuple(up)]) + float(lam[tuple(dn)])) / lh
+                b.append(lh * drop / (1.0 - math.cos(2.0 * math.pi / float(n))) if drop > tie else 0.0)
+            if min(b) > 0.0:
+                inv_weights[pt + (br,)] = _lattice_peak_weight(max(0.0, 1.0 - lh), b, nk)
+
+
+def _solve_charge_vertex(eval_fn: Any, u_start: float, tol: float) -> float:
+    """
+    First root of the charge sum rule: `eval_fn(u) -> (f, alpha)` with `f(0) >= 0`. The search stays below the
+    charge/orbital instability (`alpha < 1`) and refuses when the sum rule has no solution there.
+    """
+    f0, _ = eval_fn(0.0)
+    if f0 <= tol:
+        return 0.0
+    us, fs = [0.0], [f0]
+    u, capped = float(u_start), float("inf")
+    for _ in range(200):
+        f, a = eval_fn(u)
+        if not math.isfinite(f) or a >= 1.0:
+            capped = u
+            u = 0.5 * (us[-1] + u)
+            if capped - us[-1] <= 1.0e-6 * capped:
+                break
+            continue
+        us.append(u)
+        fs.append(f)
+        if f <= 0.0:
+            break
+        if len(fs) >= 3 and fs[-1] >= fs[-2]:
+            break
+        u = min(2.0 * u, 0.5 * (u + capped))
+        if u > 1.0e8 * max(1.0, float(u_start)):
+            break
+    if fs[-1] > 0.0 and len(fs) >= 3:
+        lo, hi = us[-3], us[-1]
+        gr = 0.5 * (math.sqrt(5.0) - 1.0)
+        c, d = hi - gr * (hi - lo), lo + gr * (hi - lo)
+        fc, fd = eval_fn(c)[0], eval_fn(d)[0]
+        for _ in range(60):
+            if min(fc, fd) <= 0.0 or hi - lo <= 1.0e-9 * max(1.0, hi):
+                break
+            if fc < fd:
+                hi, d, fd = d, c, fc
+                c = hi - gr * (hi - lo)
+                fc = eval_fn(c)[0]
+            else:
+                lo, c, fc = c, d, fd
+                d = lo + gr * (hi - lo)
+                fd = eval_fn(d)[0]
+        if min(fc, fd) <= 0.0:
+            us.append(c if fc <= 0.0 else d)
+            fs.append(min(fc, fd))
+            keep = [k for k in range(len(us) - 1) if us[k] < us[-1] and fs[k] > 0.0]
+            us, fs = [us[k] for k in keep] + [us[-1]], [fs[k] for k in keep] + [fs[-1]]
+    if fs[-1] > 0.0:
+        raise FluctuationPairingRefusal(
+            "The local charge sum rule has no solution U_ch below the charge/orbital instability of this model "
+            f"(smallest remaining <n_up n_dn> mismatch {min(fs):.3e}).",
+            {"reason": "charge_sum_rule_no_solution", "min_residual": float(min(fs))},
         )
+    lo, hi, f_lo, f_hi = us[-2], us[-1], fs[-2], fs[-1]
+    mid = hi
+    for it in range(120):
+        mid = 0.5 * (lo + hi)
+        if it % 3 != 2 and abs(f_hi - f_lo) > 1.0e-30:
+            cand = hi - f_hi * (hi - lo) / (f_hi - f_lo)
+            mid = cand if lo < cand < hi else mid
+        fm = eval_fn(mid)[0]
+        if abs(fm) <= tol or hi - lo <= 1.0e-14 * max(1.0, abs(mid)):
+            break
+        if fm > 0.0:
+            lo, f_lo = mid, fm
+        else:
+            hi, f_hi = mid, fm
+    return mid
 
 
 def _resummed_equal_time_local_generic(
@@ -715,6 +861,13 @@ def run_tpsc(
     `(U_sp, U_ch)` and optionally computing the one-loop pseudogap self-energy `Sigma^(1)(k, i w_n)`.
     For 3D meshes (`nk = (n1, n2, n3)` with `n3 >= 2`), detects finite-temperature 3D magnetic
     ordering (`ordered_3d_sdw = True`, `alpha_spin_tpsc == 1.0`) when `T <= T_SDW^TPSC(t_z)`.
+
+    Validity & convergence notes:
+    - TPSC is a weak-to-intermediate-coupling paramagnetic theory (`T > T_SDW`); below 3D `T_SDW`,
+      only the phase flag `ordered_3d_sdw=True` is returned (`converged=False`, `NaN` ordered
+      observables, and `compute_self_energy=True` raises `FluctuationPairingRefusal`).
+    - `converged` checks the Pauli and ansatz sum-rule residuals on correlated (`U > 0`) sites
+      only; uncorrelated (`U == 0`) sites have no local TPSC vertex to adjust.
     """
     if bool(getattr(wtb, "spinor", False)):
         raise FluctuationPairingRefusal(
@@ -759,16 +912,20 @@ def run_tpsc(
     j_ratio_sites = np.where(u_bare_sites > 0.0, j_bare_sites / np.maximum(u_bare_sites, 1.0e-300), 0.0)
     pairs = same_site_pairs(wtb.orbital_site_indices)
 
+    _refuse_unsampled_kz(wtb.r_vectors, nk_t, "run_tpsc")
     has_rz = bool(np.any(wtb.r_vectors[:, 2] != 0))
+    ev_w = np.linalg.eigvalsh(_bloch_on_mesh(wtb, nk_t, shift_fermi=True))
+    nb = max(nf + 1, int(math.ceil(3.0 * float(np.max(ev_w) - np.min(ev_w)) / (2.0 * math.pi * kt))) + 8)
     if len(nk_t) == 2 and not has_rz:
         ns = normal_state(wtb, nk=(nk_t[0], nk_t[1]), kT=kt, density=dens_val)
         mu0 = float(ns.mu)
-        dyn = matsubara_bare_susceptibility(ns, pairs, n_matsubara=nf, method="filon")
+        dyn = matsubara_bare_susceptibility(ns, pairs, n_matsubara=nb, method="filon")
     else:
         mu0, dyn = _matsubara_bare_susceptibility_nd(
-            wtb, nk_t, kT=kt, density=dens_val, pairs=pairs, n_matsubara=nf, filon_tol=1.0e-10
+            wtb, nk_t, kT=kt, density=dens_val, pairs=pairs, n_matsubara=nb, filon_tol=1.0e-10
         )
 
+    _check_tail_onset(dyn.x0, dyn.tail, kt)
     tail_prep = _build_resummed_tail_prep(
         dyn.x0, dyn.tail, dyn.chi_tau0, dyn.chi_tau_beta, n_matsubara=dyn.n_matsubara, kT=kt
     )
@@ -803,14 +960,7 @@ def run_tpsc(
         alpha_c_tpsc = 0.0
         converged = True
     else:
-        site_n_means = [float(np.mean(n_orb[site_orbs[idx]])) for idx in corr_sites]
-        is_uniform = all(
-            abs(u_bare_sites[idx] - u_bare_sites[corr_sites[0]]) <= 1.0e-12
-            and abs(j_ratio_sites[idx] - j_ratio_sites[corr_sites[0]]) <= 1.0e-12
-            and abs(site_n_means[k] - site_n_means[0]) <= 1.0e-9
-            for k, idx in enumerate(corr_sites)
-        )
-        reg_3d = periodic_dim == 3
+        reg_3d = periodic_dim == 3 and has_rz
 
         def _eval_spin_residual_vec(u_vec: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
             k_sp = _build_site_kanamori_kernel(wtb.orbital_site_indices, site_ids, u_vec, j_ratio_sites, pairs)
@@ -872,12 +1022,16 @@ def run_tpsc(
             ordered_3d_sdw = True
             for idx in corr_sites:
                 u_sp_sites[idx] = u_crit
-            res_crit_o, d_spin_fluct, chi_s_stat, _ = _eval_spin_residual_vec(u_sp_sites)
+            if compute_self_energy:
+                raise FluctuationPairingRefusal(
+                    f"kT={kt:g} lies below the 3D ordering temperature of TPSC. The one-loop self-energy (and U_ch, D, the "
+                    "ordered moment) of the paramagnetic theory are not defined there; use compute_self_energy=False to get the phase flag.",
+                    {"reason": "below_3d_ordering_temperature"},
+                )
+            _, _, chi_s_stat, _ = _eval_spin_residual_vec(u_sp_sites)
             alpha_s_tpsc = 1.0
-            u_sp_orb_c = np.array([u_sp_sites[site_to_idx[int(s)]] for s in wtb.orbital_site_indices], dtype=np.float64)
-            d_spin = _ansatz_double_occupancy_general(u_sp_orb_c, u_bare_orb, n_orb, d_uncorr)
-            excess_d = max(0.0, float(np.mean(d_spin_fluct[corr_orbs] - d_spin[corr_orbs])))
-            sdw_moment = math.sqrt(2.0 * excess_d)
+            d_spin = np.full(m, float("nan"))
+            sdw_moment = float("nan")
             res_sp_f = np.zeros_like(d_spin)
         else:
             lo_s = 0.0
@@ -915,7 +1069,7 @@ def run_tpsc(
             for idx in corr_sites:
                 u_sp_sites[idx] = u_sp_sol
 
-            if not is_uniform and len(corr_sites) > 1:
+            if len(corr_sites) > 1:
                 for _ in range(40):
                     res_o, _, _, _ = _eval_spin_residual_vec(u_sp_sites)
                     site_res = np.array([float(np.mean(res_o[site_orbs[idx]])) for idx in corr_sites], dtype=np.float64)
@@ -945,73 +1099,78 @@ def run_tpsc(
 
             res_sp_f, d_spin, chi_s_stat, alpha_s_tpsc = _eval_spin_residual_vec(u_sp_sites)
 
-        # Solve charge channel U_ch so D^charge(U_ch) == d_spin
-        def _f_ch_1d(u_val: float) -> float:
+        # Solve charge channel U_ch so D^charge(U_ch) == d_spin (paramagnetic phase only)
+        def _f_ch_1d(u_val: float) -> Tuple[float, float]:
             uv = np.zeros(n_sites, dtype=np.float64)
             for idx in corr_sites:
                 uv[idx] = u_val
-            res_o, _, _, _ = _eval_charge_residual_vec(uv, d_spin)
-            return float(np.mean(res_o[corr_orbs]))
+            res_o, _, _, a_c = _eval_charge_residual_vec(uv, d_spin)
+            return float(np.mean(res_o[corr_orbs])), a_c
 
-        lo_c = 0.0
-        f_lo_c = _f_ch_1d(lo_c)
-        hi_c = max(float(u_bare_sites[corr_sites[0]]), 1.0)
-        f_hi_c = _f_ch_1d(hi_c)
-        for _ in range(40):
-            if f_hi_c <= 0.0:
-                break
-            lo_c, f_lo_c = hi_c, f_hi_c
-            hi_c *= 2.0
-            f_hi_c = _f_ch_1d(hi_c)
-
-        u_ch_sol = 0.5 * (lo_c + hi_c)
-        for it in range(90):
-            if it % 3 != 2 and abs(f_hi_c - f_lo_c) > 1.0e-30:
-                cand = hi_c - f_hi_c * (hi_c - lo_c) / (f_hi_c - f_lo_c)
-                mid = cand if (lo_c < cand < hi_c) else 0.5 * (lo_c + hi_c)
-            else:
-                mid = 0.5 * (lo_c + hi_c)
-            fm = _f_ch_1d(mid)
-            u_ch_sol = mid
-            if abs(fm) <= tol or (hi_c - lo_c) <= 1.0e-14 * max(1.0, abs(mid)):
-                break
-            if fm > 0.0:
-                lo_c, f_lo_c = mid, fm
-            else:
-                hi_c, f_hi_c = mid, fm
+        u_ch_sol = float("nan")
+        if not ordered_3d_sdw:
+            u_ch_sol = _solve_charge_vertex(_f_ch_1d, float(u_bare_sites[corr_sites[0]]), tol)
 
         for idx in corr_sites:
             u_ch_sites[idx] = u_ch_sol
 
-        if not is_uniform and len(corr_sites) > 1:
-            for _ in range(40):
-                res_o, _, _, _ = _eval_charge_residual_vec(u_ch_sites, d_spin)
-                site_res = np.array([float(np.mean(res_o[site_orbs[idx]])) for idx in corr_sites], dtype=np.float64)
-                if float(np.max(np.abs(site_res))) <= tol:
+        if len(corr_sites) > 1 and not ordered_3d_sdw:
+            # Coupled Newton steps with the full Jacobian: the sites exchange charge, so one-site updates can cycle.
+            def _site_res(uv: np.ndarray) -> np.ndarray:
+                res_s = _eval_charge_residual_vec(uv, d_spin)[0]
+                return np.array([float(np.mean(res_s[site_orbs[idx]])) for idx in corr_sites], dtype=np.float64)
+
+            r_now = _site_res(u_ch_sites)
+            for _ in range(60):
+                if float(np.max(np.abs(r_now))) <= tol:
                     break
+                jac = np.empty((len(corr_sites), len(corr_sites)))
                 for k_i, sid_i in enumerate(corr_sites):
                     eps_u = max(1.0e-6, 1.0e-5 * max(1.0, u_ch_sites[sid_i]))
                     u_pert = u_ch_sites.copy()
                     u_pert[sid_i] += eps_u
-                    res_p, _, _, _ = _eval_charge_residual_vec(u_pert, d_spin)
-                    dr = (float(np.mean(res_p[site_orbs[sid_i]])) - site_res[k_i]) / eps_u
-                    if abs(dr) > 1.0e-12:
-                        u_ch_sites[sid_i] = max(0.0, u_ch_sites[sid_i] - 0.8 * site_res[k_i] / dr)
+                    jac[:, k_i] = (_site_res(u_pert) - r_now) / eps_u
+                step = np.zeros(n_sites)
+                step[corr_sites] = np.linalg.lstsq(jac, -r_now, rcond=None)[0]
+                for power in range(20):
+                    u_try = u_ch_sites + step * 2.0 ** (-power)
+                    if np.any(u_try < 0.0):
+                        continue
+                    r_try = _site_res(u_try)
+                    if float(np.linalg.norm(r_try)) < float(np.linalg.norm(r_now)):
+                        u_ch_sites, r_now = u_try, r_try
+                        break
+                else:
+                    break
 
-        _, d_charge, chi_c_stat, alpha_c_tpsc = _eval_charge_residual_vec(u_ch_sites, d_spin)
+        if ordered_3d_sdw:
+            d_charge, chi_c_stat, alpha_c_tpsc = d_spin, np.full_like(chi_s_stat, np.nan), float("nan")
+            u_ch_sites = np.where(u_bare_sites > 0.0, np.nan, 0.0)
+        else:
+            _, d_charge, chi_c_stat, alpha_c_tpsc = _eval_charge_residual_vec(u_ch_sites, d_spin)
         converged = bool(
-            (ordered_3d_sdw or alpha_s_tpsc < 1.0)
+            not ordered_3d_sdw
+            and alpha_s_tpsc < 1.0
             and float(np.max(np.abs(d_spin[corr_orbs] - d_charge[corr_orbs]))) <= 1.0e-8
             and float(np.max(np.abs(res_sp_f[corr_orbs]))) <= 1.0e-8
         )
 
     kern_spin = _build_site_kanamori_kernel(wtb.orbital_site_indices, site_ids, u_sp_sites, j_ratio_sites, pairs)
-    kern_charge = _build_site_kanamori_kernel(wtb.orbital_site_indices, site_ids, u_ch_sites, j_ratio_sites, pairs)
+    kern_charge = _build_site_kanamori_kernel(
+        wtb.orbital_site_indices, site_ids, np.where(np.isfinite(u_ch_sites), u_ch_sites, 0.0), j_ratio_sites, pairs
+    )
 
     pauli_res = float(np.max(np.abs(d_spin - d_charge)))
     u_sp_orb_f = np.array([u_sp_sites[site_to_idx[int(s)]] for s in wtb.orbital_site_indices], dtype=np.float64)
     ans_res = float(np.max(np.abs(d_spin - _ansatz_double_occupancy_general(u_sp_orb_f, u_bare_orb, n_orb, d_uncorr))))
     q_lead, xi_sp = _extract_spin_correlation_length(chi_s_stat, dens_idx)
+    if not ordered_3d_sdw and math.isfinite(xi_sp) and xi_sp > float(min(nk_t)):
+        warnings.warn(
+            f"Estimated spin correlation length xi = {xi_sp:.2f} cells exceeds mesh size min(nk) = {min(nk_t)}; "
+            "finite-size effects are strong (increase nk).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     e_pot_ansatz = float(np.sum(u_bare_orb * (d_spin - d_uncorr)))
 
     # Optional one-loop TPSC self-energy Sigma^(1)(k, i w_n) & Galitskii-Migdal consistency check
@@ -1039,6 +1198,14 @@ def run_tpsc(
         mu0_g, g0_w = _solve_mu(flex_state, None, float(mu0))
         g0_tau = _g_tau(flex_state, g0_w, mu0_g)
         _, x0_grid = dressed_bubble(flex_state, g0_tau)
+        # Same bare bubble as in the sum rules: the FLEX-grid bubble differs from it by O(n_freq^-2), which
+        # 1 / (1 - alpha) magnifies near the instability.
+        x0_grid = np.array(x0_grid, dtype=np.complex128, copy=True)
+        n_tau_g = int(x0_grid.shape[0])
+        for j_b in range(0, n_tau_g // 2 + 1):
+            x0_grid[j_b] = dyn.x0[j_b]
+            if 0 < j_b < n_tau_g - j_b:
+                x0_grid[n_tau_g - j_b] = np.conj(np.swapaxes(dyn.x0[j_b], -1, -2))
         x0_jump = _bubble_jump(flex_state, g0_tau)
 
         eye_p = np.eye(p, dtype=np.complex128)
@@ -1052,15 +1219,11 @@ def run_tpsc(
         u_sp_d = u_sp.reshape(b_dyn)
         u_ch_d = u_ch.reshape(b_dyn)
 
-        if ordered_3d_sdw:
-            chi_s_g = np.empty_like(x0_grid)
-            chi_s_g[0] = chi_s_stat
-            if x0_grid.shape[0] > 1:
-                chi_s_g[1:] = np.linalg.solve(eye_p - x0_grid[1:] @ u_sp_d, x0_grid[1:])
-        else:
-            chi_s_g = np.linalg.solve(eye_p - x0_grid @ u_sp_d, x0_grid)
-        chi_c_g = np.linalg.solve(eye_p + x0_grid @ u_ch_d, x0_grid)
-
+        chi_s_g = np.empty_like(x0_grid)
+        chi_c_g = np.empty_like(x0_grid)
+        chi_s_g[0], chi_c_g[0] = chi_s_stat, chi_c_stat
+        chi_s_g[1:] = np.linalg.solve(eye_p - x0_grid[1:] @ u_sp_d, x0_grid[1:])
+        chi_c_g[1:] = np.linalg.solve(eye_p + x0_grid[1:] @ u_ch_d, x0_grid[1:])
         v_tpsc = (
             0.375 * (u_sb_d @ chi_s_g @ u_sp_d + u_sp_d @ chi_s_g @ u_sb_d)
             + 0.125 * (u_cb_d @ chi_c_g @ u_ch_d + u_ch_d @ chi_c_g @ u_cb_d)
@@ -1098,10 +1261,17 @@ def run_tpsc(
         tr_mat = np.sum(sigma_tpsc * np.swapaxes(g0_w, -1, -2), axis=(-2, -1))
         tr_part = float(np.real(kt * np.mean(np.sum(tr_mat, axis=0))))
         e_pot_gm = tr_part + tail_gm
-        if abs(e_pot_ansatz) > 1.0e-12:
+        if any(len(o) > 1 for o in site_orbs):
+            gm_err = None  # U' and J contribute to Tr[Sigma G]; sum_a U (D_a - n_a^2/4) is not the potential energy
+        elif abs(e_pot_ansatz) > 1.0e-12:
             gm_err = abs(e_pot_gm - e_pot_ansatz) / abs(e_pot_ansatz)
         else:
             gm_err = abs(e_pot_gm - e_pot_ansatz)
+        if gm_err is not None and gm_err > 0.05:
+            warnings.warn(
+                f"Tr[Sigma G] and the potential energy differ by {gm_err:.1%}: the self-energy is not converged. Increase n_freq.",
+                RuntimeWarning, stacklevel=2,
+            )
 
     return TPSCResult(
         wtb=wtb,
@@ -1206,6 +1376,10 @@ def solve_tpsc_pairing_gap(
     Solves the full Matsubara + full-BZ linearized gap equation (in 2D or 3D) with the asymmetric
     TPSC pairing vertex `M_tpsc(q, i W_m) = U_bare + c_s/2 (U^s chi_sp U_sp + h.c.) + c_c/2 (U^c chi_ch U_ch + h.c.)`.
     """
+    if not tpsc.converged:
+        raise FluctuationPairingRefusal("TPSC sum rules have not converged.")
+    if int(n_eig) < 1:
+        raise ValueError("n_eig must be positive.")
     ch = str(channel).strip().lower()
     if ch not in ("singlet", "triplet"):
         raise ValueError("channel must be 'singlet' or 'triplet'.")
@@ -1244,14 +1418,12 @@ def solve_tpsc_pairing_gap(
     u_ch_d = u_ch.reshape(b_dyn)
     x0 = tpsc._x0_grid[:1] if vm == "static" else tpsc._x0_grid
 
-    if tpsc.ordered_3d_sdw:
-        chi_s = np.empty_like(x0)
-        chi_s[0] = tpsc.chi_spin_static
-        if x0.shape[0] > 1:
-            chi_s[1:] = np.linalg.solve(eye_p - x0[1:] @ u_sp_d, x0[1:])
-    else:
-        chi_s = np.linalg.solve(eye_p - x0 @ u_sp_d, x0)
-    chi_c = np.linalg.solve(eye_p + x0 @ u_ch_d, x0)
+    chi_s = np.empty_like(x0)
+    chi_c = np.empty_like(x0)
+    chi_s[0], chi_c[0] = tpsc.chi_spin_static, tpsc.chi_charge_static
+    if x0.shape[0] > 1:
+        chi_s[1:] = np.linalg.solve(eye_p - x0[1:] @ u_sp_d, x0[1:])
+        chi_c[1:] = np.linalg.solve(eye_p + x0[1:] @ u_ch_d, x0[1:])
     dyn_v = (
         0.5 * c_spin * (u_sb_d @ chi_s @ u_sp_d + u_sp_d @ chi_s @ u_sb_d)
         + 0.5 * c_charge * (u_cb_d @ chi_c @ u_ch_d + u_ch_d @ chi_c @ u_cb_d)
@@ -1283,6 +1455,8 @@ def solve_tpsc_pairing_gap(
         or (dyn_r is not None and float(np.max(np.abs(dyn_r[..., t[2], t[3]]))) > 0.0)
     ]
 
+    if not pair_terms:
+        raise FluctuationPairingRefusal("The TPSC pairing kernel vanishes. No gap mode is selected.")
     shape_inf = nk_t + (m, m)
     size_inf = int(np.prod(nk_t)) * m * m
     shape_dyn = green.shape
@@ -1326,10 +1500,50 @@ def solve_tpsc_pairing_gap(
     start = _pack(*_pauli_proj(s_inf, s_dyn))
     k_want = min(int(n_eig), int(start.size))
     k_max = min(int(start.size), max(int(max_iter), 4 * k_want + 10))
-    vals_c, vecs_c, _, _ = _arnoldi_largest(_matvec, start, k_want, max_iter=k_max, tol=float(tol))
+    if vm == "static" and size_inf <= 256:
+        # An odd/even exchange basis removes the forbidden nullspace. A single
+        # Arnoldi start can resolve only one vector in an exact degenerate pair.
+        idx = np.arange(size_inf)
+        swap = np.swapaxes(_minus_spatial(idx.reshape(shape_inf), nk_t, 0), -1, -2).reshape(-1)
+        keep = idx[idx <= swap] if sign > 0 else idx[idx < swap]
+        if not keep.size:
+            raise FluctuationPairingRefusal("The requested Pauli sector has zero dimension.")
+        basis = np.zeros((size_inf, keep.size), dtype=np.complex128)
+        cols = np.arange(keep.size)
+        basis[keep, cols] = 1.
+        basis[swap[keep], cols] += sign
+        basis /= np.linalg.norm(basis, axis=0, keepdims=True)
+        images = np.stack([_matvec(vec) for vec in basis.T], axis=1)
+        vals_c, reduced = np.linalg.eig(basis.conj().T @ images)
+        vecs_c = (basis @ reduced).T
+    else:
+        # One start vector resolves one vector per degenerate eigenspace; point-group irreps have dimension <= 3.
+        got_v: List[complex] = []
+        got_x: List[np.ndarray] = []
+        for i_start in range(2 if n_sp == 2 else 3):
+            if i_start > 0:
+                s_inf = rng.normal(size=shape_inf) + 1.0j * rng.normal(size=shape_inf)
+                s_dyn = None if dyn_r is None else (rng.normal(size=shape_dyn) + 1.0j * rng.normal(size=shape_dyn))
+                start = _pack(*_pauli_proj(s_inf, s_dyn))
+            v_i, x_i, residuals, _ = _arnoldi_largest(_matvec, start, k_want, max_iter=k_max, tol=float(tol))
+            if not np.all(np.isfinite(residuals)) or np.any(residuals > float(tol)):
+                warnings.warn("Arnoldi residuals exceed tol. Increase max_iter.", RuntimeWarning, stacklevel=2)
+            for val, x in zip(v_i, x_i):
+                x = x / max(float(np.linalg.norm(x)), 1.0e-300)
+                same = [y for w, y in zip(got_v, got_x) if abs(w - val) <= 1.0e-6 * max(abs(val), 1.0e-300)]
+                if same:
+                    basis_y = np.linalg.qr(np.array(same).T)[0]
+                    if float(np.linalg.norm(x - basis_y @ (basis_y.conj().T @ x))) < 1.0e-3:
+                        continue
+                got_v.append(complex(val))
+                got_x.append(x)
+        vals_c, vecs_c = np.array(got_v), np.array(got_x)
     order = np.argsort(np.real(vals_c))[::-1][:k_want]
     vals_c = vals_c[order]
     vecs_c = vecs_c[order]
+    k_want = int(vals_c.size)
+    if k_want == 0:
+        raise FluctuationPairingRefusal("No resolvable TPSC pairing modes.")
     max_imag = float(np.max(np.abs(np.imag(vals_c)))) if vals_c.size > 0 else 0.0
 
     d_inf_out = np.zeros((k_want,) + shape_inf, dtype=np.complex128)
@@ -1366,7 +1580,8 @@ def solve_tpsc_pairing_gap(
                         irrep_label = str(cls_rep[0].get("irrep", ""))
                     elif isinstance(cls_rep, dict) and cls_rep.get("levels"):
                         irrep_label = str(cls_rep["levels"][0].get("irrep", ""))
-        except Exception:
+        except (FluctuationPairingRefusal, ValueError) as exc:
+            warnings.warn(f"Fermi-surface irrep classification skipped: {exc}", RuntimeWarning, stacklevel=2)
             irrep_label = None
 
     return TPSCPairingResult(
@@ -1433,7 +1648,10 @@ def scan_tpsc_temperature(
         alpha_rpa[i] = res.alpha_spin_bare_rpa
         xi_arr[i] = res.spin_correlation_length_cells
         ord_arr[i] = bool(res.ordered_3d_sdw)
-        if solve_pairing:
+        if solve_pairing and res.converged and not np.any(res.u_bare_sites):
+            lam_arr[i] = 0.
+            irreps.append(None)
+        elif solve_pairing and res.converged:
             gap = solve_tpsc_pairing_gap(res, channel=channel, greens_mode=greens_mode, n_eig=2)
             lam_arr[i] = float(gap.eigenvalues[0])
             irreps.append(gap.static_fs_irrep)
@@ -1487,14 +1705,20 @@ def find_tpsc_3d_ordering_temperature(
     Locates the 3D magnetic (SDW / Neel) ordering temperature `kT_sdw_tpsc` of TPSC and compares
     it with the bare RPA ordering temperature `kT_sdw_rpa`, demonstrating fluctuation suppression
     `0 < kT_sdw_tpsc < kT_sdw_rpa` and the dimensional crossover `kT_sdw_tpsc(t_z -> 0) -> 0`.
+
+    Mesh-convergence note: near doped 3D magnetic phase boundaries (for example `n = 0.9`, where
+    `8^3` can order near `kT ~ 0.125` while `12^3` remains paramagnetic) and at small `|t_z / t|`,
+    verify convergence across at least two `nk` meshes and increase the in-plane mesh density.
     """
     nk_t = _normalize_nk_2d_or_3d(nk)
     if len(nk_t) != 3 or nk_t[2] < 2:
         raise ValueError(f"find_tpsc_3d_ordering_temperature requires a 3D mesh (n1, n2, n3) with n3 >= 2, got {nk!r}.")
     t_lo_init = float(kT_min)
     t_hi_init = float(kT_max)
-    if not (0.0 < t_lo_init < t_hi_init):
+    if not (math.isfinite(t_hi_init) and 0.0 < t_lo_init < t_hi_init):
         raise ValueError("Require 0 < kT_min < kT_max.")
+    if not (math.isfinite(float(tol_kT)) and float(tol_kT) > 0.):
+        raise ValueError("tol_kT must be finite and positive.")
 
     # 1. Locate bare RPA transition kT_sdw_rpa where alpha_spin_bare_rpa(kT) == 1.0
     def _eval_t(kt_v: float) -> TPSCResult:
@@ -1517,6 +1741,8 @@ def find_tpsc_3d_ordering_temperature(
             break
         t_hi_rpa *= 2.0
         res_hi = _eval_t(t_hi_rpa)
+    if not (res_hi.alpha_spin_bare_rpa < 1.0):
+        raise ValueError("Could not bracket the RPA transition.")
 
     if res_lo.alpha_spin_bare_rpa < 1.0:
         q3 = (float(res_lo.leading_q_spin_frac[0]), float(res_lo.leading_q_spin_frac[1]), float(res_lo.leading_q_spin_frac[2]))
@@ -1538,12 +1764,23 @@ def find_tpsc_3d_ordering_temperature(
             lo_r = mid_r
         else:
             hi_r = mid_r
-        if hi_r - lo_r <= float(tol_kT) * max(1.0, mid_r):
+        if hi_r - lo_r <= float(tol_kT) * mid_r:
             break
     kt_rpa = 0.5 * (lo_r + hi_r)
+    rpa_ok = (hi_r - lo_r <= 1.01 * float(tol_kT) * kt_rpa)
 
-    # 2. Locate TPSC 3D ordering boundary: ordered_3d_sdw == True below kT_sdw_tpsc, False above
-    if not res_lo.ordered_3d_sdw:
+    # 2. Highest TPSC ordering temperature: step down from the RPA value to the first ordered point, then bisect
+    hi_t = kt_rpa
+    lo_t = kt_rpa
+    res_at: TPSCResult | None = None
+    while lo_t > t_lo_init:
+        lo_t = max(t_lo_init, 0.85 * lo_t)
+        cand = _eval_t(lo_t)
+        if cand.ordered_3d_sdw:
+            res_at = cand
+            break
+        hi_t = lo_t
+    if res_at is None:
         q3 = (float(res_lo.leading_q_spin_frac[0]), float(res_lo.leading_q_spin_frac[1]), float(res_lo.leading_q_spin_frac[2]))
         return TPSC3DOrderingResult(
             kT_sdw_tpsc=0.0,
@@ -1555,9 +1792,6 @@ def find_tpsc_3d_ordering_temperature(
             bracket_converged=False,
         )
 
-    lo_t = t_lo_init
-    hi_t = kt_rpa
-    res_at = res_lo
     for _ in range(45):
         mid_t = 0.5 * (lo_t + hi_t)
         rm = _eval_t(mid_t)
@@ -1566,9 +1800,10 @@ def find_tpsc_3d_ordering_temperature(
             res_at = rm
         else:
             hi_t = mid_t
-        if hi_t - lo_t <= float(tol_kT) * max(1.0, mid_t):
+        if hi_t - lo_t <= float(tol_kT) * mid_t:
             break
     kt_tpsc = 0.5 * (lo_t + hi_t)
+    res_pm = _eval_t(hi_t)  # paramagnetic side: U_sp -> u_crit and D are continuous at the transition
     q3 = (float(res_at.leading_q_spin_frac[0]), float(res_at.leading_q_spin_frac[1]), float(res_at.leading_q_spin_frac[2]))
     return TPSC3DOrderingResult(
         kT_sdw_tpsc=kt_tpsc,
@@ -1576,8 +1811,8 @@ def find_tpsc_3d_ordering_temperature(
         suppression_ratio=(kt_tpsc / kt_rpa) if kt_rpa > 0.0 else 0.0,
         leading_q_spin_frac=q3,
         u_crit_at_transition=float(res_at.u_spin_sites[0]),
-        double_occupancy_at_transition=res_at.double_occupancy_orbitals,
-        bracket_converged=True,
+        double_occupancy_at_transition=res_pm.double_occupancy_orbitals,
+        bracket_converged=bool(rpa_ok and hi_t - lo_t <= 1.01 * float(tol_kT) * kt_tpsc),
     )
 
 
@@ -1768,7 +2003,7 @@ class SpinorTPSCResult:
     double_occupancy_uncorrelated_orbitals: np.ndarray
     double_occupancy_spin_check: np.ndarray
     double_occupancy_charge_check: np.ndarray
-    local_spin_sq_xyz: np.ndarray  # (M, 3): (<S_x^2>, <S_y^2>, <S_z^2>)
+    local_spin_sq_xyz: np.ndarray  # (M, 3): <S_x^2> = <S_y^2> = <S_z^2> = (n - 2 D) / 4
     local_charge_fluct_orbitals: np.ndarray  # (M,): <delta n_a^2>
     pauli_sum_rule_residual: float
     ansatz_residual: float
@@ -1785,6 +2020,7 @@ class SpinorTPSCResult:
     spin_anisotropy_zz_over_xx: float
     pairs: PairBasis
     converged: bool
+    local_spin_sq_channel_xyz: np.ndarray | None = None  # (M, 3): fluctuation estimate per channel; only its trace is constrained
     _xi: np.ndarray | None = None
     _evecs: np.ndarray | None = None
     _kernel_bare: InteractionKernel | None = None
@@ -1810,6 +2046,9 @@ def run_spinor_tpsc(
     sum rules:
       `D_a^spin = n_a / 2 - (2/3) ( <S_{a,x}^2> + <S_{a,y}^2> + <S_{a,z}^2> ) == D_a^ansatz`,
       `D_a^charge = ( <delta n_a^2> + n_a^2 - n_a ) / 2 == D_a^*`.
+
+    Validity & convergence notes: weak-to-intermediate-coupling paramagnetic theory (`T > T_SDW`);
+    `converged` checks the Pauli and ansatz sum-rule residuals on correlated (`U > 0`) sites only.
     """
     nk_t = _normalize_nk_2d_or_3d(nk)
     periodic_dim = 3 if (len(nk_t) == 3 and nk_t[2] >= 2) else 2
@@ -1819,6 +2058,8 @@ def run_spinor_tpsc(
     nf = int(n_freq)
     if nf < 8:
         raise ValueError(f"n_freq must be >= 8, got {nf}.")
+    ev_w = np.linalg.eigvalsh(_spinor_bloch_on_mesh(stb, nk_t))
+    nf = max(nf + 1, int(math.ceil(3.0 * float(np.max(ev_w) - np.min(ev_w)) / (2.0 * math.pi * kt))) + 8)
     m = int(stb.num_spatial_orbitals)
     dens_val = float(density)
     if not (math.isfinite(dens_val) and 0.0 < dens_val < 2.0 * float(m)):
@@ -1852,6 +2093,7 @@ def run_spinor_tpsc(
 
     j_ratio_sites = np.where(u_bare_sites > 0.0, j_bare_sites / np.maximum(u_bare_sites, 1.0e-300), 0.0)
     pairs = same_site_pairs(stb.spatial_site_indices)
+    _refuse_unsampled_kz(stb.wtb.r_vectors, nk_t, "run_spinor_tpsc")
     p = pairs.size
     dens_idx = pairs.density_indices()
     pauli_diag_indices = [4 * int(d) + mu for d in dens_idx for mu in (0, 1, 2, 3)]
@@ -1867,6 +2109,7 @@ def run_spinor_tpsc(
     s_pol_sq = np.sum(s_pol_0 * s_pol_0, axis=1)
     u_bare_orb = np.array([u_bare_sites[site_to_idx[int(s)]] for s in stb.spatial_site_indices], dtype=np.float64)
 
+    _check_tail_onset(x0, bare["tail"], kt)
     tail_prep = _build_resummed_tail_prep(
         x0, bare["tail"], chi_tau0, bare["chi_tau_beta"], n_matsubara=nf, kT=kt
     )
@@ -1884,7 +2127,7 @@ def run_spinor_tpsc(
     u_ch_sites = np.zeros(n_sites, dtype=np.float64)
     ordered_3d_sdw = False
     sdw_moment = 0.0
-    reg_3d = periodic_dim == 3
+    reg_3d = periodic_dim == 3 and bool(np.any(stb.wtb.r_vectors[:, 2] != 0))
 
     def _eval_pauli_state(u_sp_vec: np.ndarray, u_ch_vec: np.ndarray) -> Dict[str, Any]:
         k_sp = _build_site_kanamori_kernel(stb.spatial_site_indices, site_ids, u_sp_vec, j_ratio_sites, pairs)
@@ -1994,9 +2237,10 @@ def run_spinor_tpsc(
                 for idx in corr_sites:
                     u_sp_sites[idx] = u_crit
                 ev_c = _eval_pauli_state(u_sp_sites, u_ch_sites)
-                d_target = ev_c["d_ans"].copy()
-                excess_d = max(0.0, float(np.mean((ev_c["d_sp"] - d_target)[corr_orbs])))
-                sdw_moment = math.sqrt(2.0 * excess_d)
+                st_f = ev_c
+                d_target = np.full(m, float("nan"))
+                sdw_moment = float("nan")
+                break
             else:
                 ordered_3d_sdw = False
                 sdw_moment = 0.0
@@ -2081,15 +2325,69 @@ def run_spinor_tpsc(
             if du_max <= 1.0e-10 and float(np.max(np.abs((st_f["d_ch"] - d_target)[corr_orbs]))) <= 1.0e-9:
                 break
 
+        # Refine the uniform starting point when inequivalent sites require separate vertices.
+        if not ordered_3d_sdw and len(corr_sites) > 1:
+            nc = len(corr_sites)
+            def evaluate_sites(v: np.ndarray):
+                us, uc = np.zeros(n_sites), np.zeros(n_sites)
+                us[corr_sites], uc[corr_sites] = v[:nc], v[nc:]
+                ev = _eval_pauli_state(us, uc)
+                residual = np.concatenate([
+                    (ev["d_sp"] - ev["d_ans"])[corr_orbs],
+                    (ev["d_ch"] - ev["d_sp"])[corr_orbs],
+                ])
+                return residual, ev
+
+            vec = np.r_[u_sp_sites[corr_sites], u_ch_sites[corr_sites]]
+            residual, st_f = evaluate_sites(vec)
+            for _ in range(20):
+                err = float(np.linalg.norm(residual))
+                if not math.isfinite(err) or err <= tol:
+                    break
+                jac = np.empty((residual.size, vec.size))
+                for col in range(vec.size):
+                    h = 1.e-6 * max(1., abs(vec[col]))
+                    perturbed = vec.copy()
+                    # A backwards step in U_sp avoids crossing the spin pole.
+                    if col < nc and vec[col] > h:
+                        h = -h
+                    perturbed[col] += h
+                    jac[:, col] = (evaluate_sites(perturbed)[0] - residual) / h
+                if not np.all(np.isfinite(jac)):
+                    break
+                step = np.linalg.lstsq(jac, -residual, rcond=None)[0]
+                for power in range(14):
+                    trial = vec + step * 2.**(-power)
+                    if np.any(trial < 0.):
+                        continue
+                    res_try, st_try = evaluate_sites(trial)
+                    if st_try["alpha_max"] < 1. and float(np.linalg.norm(res_try)) < err:
+                        vec, residual, st_f = trial, res_try, st_try
+                        break
+                else:
+                    break
+            u_sp_sites[corr_sites], u_ch_sites[corr_sites] = vec[:nc], vec[nc:]
+
         d_spin = d_target if ordered_3d_sdw else st_f["d_sp"]
-        d_charge = st_f["d_ch"]
+        d_charge = d_target if ordered_3d_sdw else st_f["d_ch"]
         s_sq_xyz = st_f["s_sq_xyz"]
         dn2 = st_f["dn2"]
+        if not ordered_3d_sdw and any(len(o) > 1 for o in site_orbs) and (
+            not np.all(np.isfinite(d_charge))
+            or float(st_f["alpha_max"]) >= 1.0
+            or float(np.max(np.abs(u_ch_sites))) > 1.0e8 * float(np.max(u_bare_sites))
+            or float(np.max(np.abs(u_sp_sites))) < 1.0e-8 * float(np.max(u_bare_sites))
+        ):
+            raise FluctuationPairingRefusal(
+                "The local charge sum rule has no solution U_ch below the charge/orbital instability of this model.",
+                {"reason": "charge_sum_rule_no_solution"},
+            )
         chi_p_stat = st_f["chi_st"]
         alpha_max_tpsc = 1.0 if ordered_3d_sdw else float(st_f["alpha_max"])
         ans_check_err = 0.0 if ordered_3d_sdw else float(np.max(np.abs((st_f["d_sp"] - st_f["d_ans"])[corr_orbs])))
         converged = bool(
-            (ordered_3d_sdw or alpha_max_tpsc < 1.0)
+            not ordered_3d_sdw
+            and alpha_max_tpsc < 1.0
             and float(np.max(np.abs((d_spin - d_charge)[corr_orbs]))) <= 1.0e-8
             and ans_check_err <= 1.0e-8
         )
@@ -2129,10 +2427,12 @@ def run_spinor_tpsc(
     )
     aniso_zz_xx = float(chi_xyz_qmax[2] / chi_xyz_qmax[0]) if abs(float(chi_xyz_qmax[0])) > 1.0e-30 else float("nan")
 
+    # S_alpha^2 = (n - 2 n_up n_dn) / 4 for one orbital, whatever the axis: the exact local value follows from D.
+    s_sq_channel = s_sq_xyz
+    s_sq_xyz = np.repeat(((n_orb - 2.0 * d_spin) / 4.0)[:, None], 3, axis=1)
     pauli_res = float(np.max(np.abs(d_spin - d_charge)))
     u_sp_orb_f = np.array([u_sp_sites[site_to_idx[int(s)]] for s in stb.spatial_site_indices], dtype=np.float64)
     ans_res = float(np.max(np.abs(d_spin - _ansatz_double_occupancy_general(u_sp_orb_f, u_bare_orb, n_orb, d_uncorr))))
-
     return SpinorTPSCResult(
         stb=stb,
         nk=nk_t,
@@ -2148,12 +2448,13 @@ def run_spinor_tpsc(
         j_hund_bare_sites=j_bare_sites,
         spin_exchange_anisotropy=aniso,
         u_spin_sites=u_sp_sites,
-        u_charge_sites=u_ch_sites,
+        u_charge_sites=np.full_like(u_ch_sites, float("nan")) if ordered_3d_sdw else u_ch_sites,
         double_occupancy_orbitals=d_spin,
         double_occupancy_uncorrelated_orbitals=d_uncorr,
         double_occupancy_spin_check=d_spin,
         double_occupancy_charge_check=d_charge,
         local_spin_sq_xyz=s_sq_xyz,
+        local_spin_sq_channel_xyz=s_sq_channel,
         local_charge_fluct_orbitals=dn2,
         pauli_sum_rule_residual=pauli_res,
         ansatz_residual=ans_res,
@@ -2193,6 +2494,10 @@ def solve_spinor_tpsc_pairing_gap(
       - `vertex_symmetry="symmetric"`:
         `Phi_TPSC(q) = U_tpsc @ chi_pauli(q, 0) @ U_tpsc`.
     """
+    if not tpsc_sp.converged:
+        raise FluctuationPairingRefusal("Spinor TPSC sum rules have not converged.")
+    if int(n_eig) < 1:
+        raise ValueError("n_eig must be positive.")
     if len(tpsc_sp.nk) != 2:
         raise ValueError(f"solve_spinor_tpsc_pairing_gap currently supports 2D meshes, got nk={tpsc_sp.nk!r}.")
     if tpsc_sp._xi is None or tpsc_sp._evecs is None or tpsc_sp._kernel_bare is None or tpsc_sp._kernel_spin is None or tpsc_sp._kernel_charge is None:
@@ -2296,6 +2601,7 @@ def solve_spinor_tpsc_pairing_gap(
         return _p_asym(out).reshape(dim)
 
     k_want = min(int(n_eig), dim)
+    eig_tol = 64. * np.finfo(float).eps * d_pair * v_scale * float(np.max(pi_pp))
     if dim <= 512:
         mat = np.zeros((dim, dim), dtype=np.complex128)
         e_vec = np.zeros(dim, dtype=np.complex128)
@@ -2305,11 +2611,16 @@ def solve_spinor_tpsc_pairing_gap(
             e_vec[col] = 0.0
         mat = 0.5 * (mat + mat.conj().T)
         all_vals, all_vecs = np.linalg.eigh(mat)
-        order = np.argsort(all_vals)[::-1][:k_want]
+        order = np.argsort(all_vals)[::-1]
+        order = order[np.abs(all_vals[order]) > eig_tol][:k_want]
         vals = np.asarray(all_vals[order], dtype=np.float64)
         vecs = all_vecs[:, order]
     else:
-        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20))
+        vals, vecs = _hermitian_lanczos_top_k(_matvec, dim, k_want, max_steps=max(70, 5 * k_want + 20),
+                                               zero_tol=eig_tol)
+    k_want = int(vals.size)
+    if k_want == 0:
+        raise FluctuationPairingRefusal("No nonzero spinor TPSC pairing modes.")
 
     gaps_out = np.zeros((k_want, n1, n2, ns, ns), dtype=np.complex128)
     s_weights = np.zeros(k_want, dtype=np.float64)

@@ -4364,7 +4364,9 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
     )
     assert tpsc_08.galitskii_migdal_potential_energy is not None
     tpsc_gm_scale = abs(float(tpsc_08.ansatz_potential_energy))
-    tpsc_gm_err = abs(float(tpsc_08.galitskii_migdal_potential_energy) - float(tpsc_08.ansatz_potential_energy))
+    tpsc_near = tpsc_mod.run_tpsc(
+        wtb_tpsc, U=4.0, nk=16, kT=0.15, density=1.0, n_freq=32, compute_self_energy=True
+    )
 
     tpsc_wk = tpsc_mod.run_tpsc(wtb_tpsc, U=0.06, nk=6, kT=0.25, density=0.70, n_freq=48, compute_self_energy=True)
     flx_wk = ff_mod.run_flex(
@@ -4402,6 +4404,33 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
         else 1.0e9
     )
     tpsc_3d_err = abs(cube_green_sch - cube_green_exact) + tpsc_3d_pen
+    tpsc_3d_gm = tpsc_mod.run_tpsc(
+        wtb_3d_cc, U=4.0, nk=(6, 6, 6), kT=1.03 * ord_3d_cc.kT_sdw_tpsc, density=1.0, n_freq=32, compute_self_energy=True
+    )
+    assert (
+        tpsc_08.galitskii_migdal_consistency_error is not None
+        and tpsc_near.galitskii_migdal_consistency_error is not None
+        and tpsc_3d_gm.galitskii_migdal_consistency_error is not None
+    )
+    tpsc_gm_pen = (
+        0.0
+        if (
+            tpsc_08.converged
+            and tpsc_near.converged
+            and (1.0 - tpsc_near.alpha_spin_tpsc) < 0.05
+            and tpsc_3d_gm.converged
+            and not tpsc_3d_gm.ordered_3d_sdw
+        )
+        else 1.0e9
+    )
+    tpsc_gm_err = (
+        worst(
+            float(tpsc_08.galitskii_migdal_consistency_error),
+            float(tpsc_near.galitskii_migdal_consistency_error),
+            float(tpsc_3d_gm.galitskii_migdal_consistency_error),
+        )
+        + tpsc_gm_pen
+    ) * tpsc_gm_scale
 
     # Spinor Pauli-channel TPSC at zero SOC vs spinless TPSC parity
     from . import spin_orbit_pairing as sop_mod
@@ -4452,7 +4481,7 @@ def _suite_dynamic_fluctuations_flex_and_nmr(seed: int) -> CrossCheckItem:
                     reference="exact Pauli local-moment sum rule D_spin == D_charge, Mermin-Wagner alpha_S < 1, and bipartite PH symmetry n <-> 2 - n"),
         CheckRecord("tpsc_galitskii_migdal_potential_energy_identity", tpsc_gm_err, 1.5e-2 * tpsc_gm_scale,
                     "analytic", tpsc_gm_scale, subject=("tpsc_correlations",),
-                    reference="Vilk-Tremblay Galitskii-Migdal identity Tr[Sigma^(1) G^(0)] == U (D^* - n^2 / 4)"),
+                    reference="Vilk-Tremblay Galitskii-Migdal identity Tr[Sigma^(1) G^(0)] == U (D^* - n^2 / 4) across 2D near-critical (1 - U_sp chi_0 < 0.05) and 3D T > T_SDW"),
         CheckRecord("tpsc_weak_coupling_self_energy_vs_flex", tpsc_wk_err, 2.5e-2 * tpsc_wk_scale,
                     "independent_implementation", tpsc_wk_scale, subject=("tpsc_correlations",),
                     against=("fluctuation_flex",), reference="weak-coupling (U = 0.06 t) O(U^2) self-energy parity with fluctuation_flex.run_flex"),

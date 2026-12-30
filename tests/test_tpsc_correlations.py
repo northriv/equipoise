@@ -136,10 +136,10 @@ class TestTPSCCorrelations(unittest.TestCase):
         wtb_3d = quasi2d_periodic_wannier(t=1.0, t_prime=0.0, t_z=1.0)
         wtb_q2d = quasi2d_periodic_wannier(t=1.0, t_prime=0.0, t_z=0.35)
         ord_3d = find_tpsc_3d_ordering_temperature(
-            wtb_3d, U=4.0, density=1.0, nk=(6, 6, 6), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
+            wtb_3d, U=4.0, density=1.0, nk=(8, 8, 8), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
         )
         ord_q2d = find_tpsc_3d_ordering_temperature(
-            wtb_q2d, U=4.0, density=1.0, nk=(6, 6, 6), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
+            wtb_q2d, U=4.0, density=1.0, nk=(8, 8, 8), kT_min=0.05, kT_max=2.0, n_freq=24, tol_kT=2.0e-3
         )
         self.assertTrue(ord_3d.bracket_converged and ord_q2d.bracket_converged)
         self.assertGreater(ord_q2d.kT_sdw_tpsc, 0.0)
@@ -147,14 +147,20 @@ class TestTPSCCorrelations(unittest.TestCase):
         self.assertLess(ord_3d.kT_sdw_tpsc, ord_3d.kT_sdw_rpa)
         self.assertLess(ord_3d.suppression_ratio, 0.85)
 
-        # Below T_SDW^TPSC in 3D: ordered_3d_sdw == True, alpha_S == 1, finite SDW moment, Pauli exact
+        # ref: independent tau-FFT bubble + Watson-integral q sum, extrapolated mesh: T_SDW(t_z = 1, U = 4) = 0.2451, T_SDW(0.35) = 0.2365
+        self.assertLess(abs(ord_3d.kT_sdw_tpsc - 0.2451), 0.03 * 0.2451)
+        self.assertLess(abs(ord_q2d.kT_sdw_tpsc - 0.2365), 0.03 * 0.2365)  # ref: same independent calculation
+
+        # Below T_SDW^TPSC the paramagnetic theory gives the phase flag only
         r_ord = run_tpsc(
-            wtb_3d, U=4.0, nk=(6, 6, 6), kT=0.5 * ord_3d.kT_sdw_tpsc, density=1.0, n_freq=24, compute_self_energy=False
+            wtb_3d, U=4.0, nk=(8, 8, 8), kT=0.5 * ord_3d.kT_sdw_tpsc, density=1.0, n_freq=24, compute_self_energy=False
         )
         self.assertTrue(r_ord.ordered_3d_sdw)
         self.assertEqual(r_ord.alpha_spin_tpsc, 1.0)
-        self.assertGreater(r_ord.sdw_order_parameter_moment, 0.0)
-        self.assertLess(r_ord.pauli_sum_rule_residual, 1.0e-8)
+        self.assertFalse(r_ord.converged)
+        self.assertTrue(np.isnan(r_ord.sdw_order_parameter_moment) and np.all(np.isnan(r_ord.u_charge_sites)))
+        with self.assertRaises(FluctuationPairingRefusal):
+            run_tpsc(wtb_3d, U=4.0, nk=(8, 8, 8), kT=0.5 * ord_3d.kT_sdw_tpsc, density=1.0, n_freq=24)
 
         # 3D paramagnetic pairing gap solver works cleanly
         r_pm = run_tpsc(wtb_q2d, U=3.5, nk=(6, 6, 4), kT=0.30, density=0.85, n_freq=24, compute_self_energy=True)
@@ -204,7 +210,9 @@ class TestTPSCCorrelations(unittest.TestCase):
         self.assertLess(sp_soc.pauli_sum_rule_residual, 1.0e-10)
         self.assertLess(sp_soc.ansatz_residual, 1.0e-10)
         self.assertLess(sp_soc.alpha_max_tpsc, 1.0)
-        self.assertGreater(abs(float(sp_soc.local_spin_sq_xyz[0, 2]) - float(sp_soc.local_spin_sq_xyz[0, 0])), 1.0e-5)
+        # analytic: S_alpha^2 = (n - 2 n_up n_dn) / 4 in one orbital, for every axis and any spin-orbit coupling
+        s2_exact = 0.25 * (0.85 - 2.0 * float(sp_soc.double_occupancy_orbitals[0]))
+        self.assertLess(float(np.max(np.abs(sp_soc.local_spin_sq_xyz[0] - s2_exact))), 1.0e-9)
         self.assertGreater(abs(sp_soc.spin_anisotropy_zz_over_xx - 1.0), 5.0e-3)
 
         gap_soc = solve_spinor_tpsc_pairing_gap(sp_soc, n_eig=4, vertex_symmetry="asymmetric")
