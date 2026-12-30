@@ -52,7 +52,7 @@
 <circle cx="709.0" cy="484.4" r="6.5" class="vm-edge" stroke="#ea580c" stroke-width="1.4" stroke-dasharray="5 4" opacity="0.5"><title>spin_ice → spin_ice
 [spin_ice_cmc_and_ewald] cmc_chi_iso_vs_exact_partition_function vs exact 2^16-state partition function susceptibility: 1.8 / 5 — WEAK: z tolerance x error bar is 0.1 x the signal</title></circle>
 <path d="M 684.1 607.7 Q 523.0 523.0 607.7 684.1" class="vm-edge" stroke="#ea580c" stroke-width="3.0" stroke-dasharray="5 4" opacity="0.5"><title>analytic_continuation → dmft
-[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.78 / 1 — WEAK: tolerance is 1 x the signal
+[analytic_continuation_spectroscopy] nevanlinna_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] pade_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.23 / 1 — WEAK: tolerance is 1 x the signal
 [analytic_continuation_spectroscopy] maxent_l1_over_wrong_model_l1 vs exact multi-sector Lehmann A_f(w): 0.5 / 1 — WEAK: tolerance is 1 x the signal</title></path>
 <path d="M 520.8 247.2 Q 487.8 422.9 489.8 244.1" class="vm-edge" stroke="#ea580c" stroke-width="2.2" opacity="0.75"><title>kitaev → lab
@@ -186,11 +186,11 @@
 [abinitio_wannier_gipaw_covariance] efg_cartesian_vs_pas_hamiltonian vs principal-axis H_Q(nu_Q, eta) (separate code path): 0 / 1.0e-03</title></circle>
 <path d="M 704.7 398.2 Q 536.1 457.5 691.9 369.8" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → ftlm
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <path d="M 704.7 398.2 Q 536.9 483.8 698.8 580.2" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>symmetry → thermo_dynamics
 [automatic_symmetry_reduction] su2_wigner_eckart_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 4.3e-14 / 1.0e-11
-[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 3.0e-14 / 1.0e-11
+[automatic_symmetry_reduction] tilted_u1_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.8e-14 / 1.0e-11
 [automatic_symmetry_reduction] coupled_c3v_spin_space_irreps_vs_unreduced vs unreduced full-2^N spectrum, Gibbs and Lehmann: 2.4e-13 / 1.0e-11</title></path>
 <circle cx="593.4" cy="679.8" r="6.5" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>fluctuation_pairing → fluctuation_pairing
 [fluctuation_pairing_rpa] k_space_rpa_vs_real_space_rpa vs real-space cluster RPA on the same torus (separate code path): 6.7e-16 / 1.0e-09</title></circle>
@@ -325,10 +325,10 @@
 [dynamic_fluctuations_flex_and_nmr] impurity_siam_interacting_vs_fermion_graph_ed vs FermionGraphModel canonical sector ED: 6.2e-15 / 5.2e-08</title></path>
 <path d="M 412.9 709.8 Q 461.3 537.1 482.0 438.0" class="vm-edge" stroke="#059669" stroke-width="3.0" opacity="0.75"><title>tpsc_correlations → analytic
 [dynamic_fluctuations_flex_and_nmr] tpsc_pauli_sum_rule_and_particle_hole_symmetry vs exact Pauli local-moment sum rule D_spin == D_charge, Mermin-Wagner alpha_S &lt; 1, and bipartite PH symmetry n &lt;-&gt; 2 - n: 1.3e-12 / 2.0e-08
-[dynamic_fluctuations_flex_and_nmr] tpsc_galitskii_migdal_potential_energy_identity vs Vilk-Tremblay Galitskii-Migdal identity Tr[Sigma^(1) G^(0)] == U (D^* - n^2 / 4): 4.5e-04 / 4.7e-03
+[dynamic_fluctuations_flex_and_nmr] tpsc_galitskii_migdal_potential_energy_identity vs Vilk-Tremblay Galitskii-Migdal identity Tr[Sigma^(1) G^(0)] == U (D^* - n^2 / 4) across 2D near-critical (1 - U_sp chi_0 &lt; 0.05) and 3D T &gt; T_SDW: 1.6e-03 / 4.7e-03
 [dynamic_fluctuations_flex_and_nmr] tpsc_3d_critical_cell_green_integral_and_ordering vs exact 3D singular-cell integral 24 * int_0^{arsinh(1)} arctan(tanh t) dt and 3D TPSC ordering 0 &lt; T_SDW^TPSC(t_z) &lt; T_SDW^RPA: 3.6e-11 / 7.7e-10</title></path>
 <path d="M 412.9 709.8 Q 478.2 539.8 520.8 716.8" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>tpsc_correlations → fluctuation_flex
-[dynamic_fluctuations_flex_and_nmr] tpsc_weak_coupling_self_energy_vs_flex vs weak-coupling (U = 0.06 t) O(U^2) self-energy parity with fluctuation_flex.run_flex: 1.1e-06 / 2.7e-06</title></path>
+[dynamic_fluctuations_flex_and_nmr] tpsc_weak_coupling_self_energy_vs_flex vs weak-coupling (U = 0.06 t) O(U^2) self-energy parity with fluctuation_flex.run_flex: 1.3e-06 / 2.7e-06</title></path>
 <path d="M 412.9 709.8 Q 466.6 539.4 428.0 713.8" class="vm-edge" stroke="#2563eb" stroke-width="1.4" opacity="0.75"><title>tpsc_correlations → spin_orbit_pairing
 [dynamic_fluctuations_flex_and_nmr] tpsc_spinor_pauli_su2_parity_vs_spinless_tpsc vs 4P x 4P spinor Pauli-channel TPSC at zero SOC vs spinless run_tpsc: 1.9e-12 / 1.9e-09</title></path>
 <path d="M 369.8 272.1 Q 461.5 428.6 526.0 514.0" class="vm-edge" stroke="#ea580c" stroke-width="3.0" opacity="0.75"><title>cce → inline
@@ -594,5 +594,5 @@
 <text x="1017" y="570" font-size="12.5" fill="#1e293b">used only as a reference (0)</text>
 <circle cx="992" cy="587" r="6.5" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="2"/>
 <text x="1017" y="592" font-size="12.5" fill="#1e293b">no cross-check suite (unit tests only) (0)</text>
-<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-117-gd98379e · 2026-12-30T02:20:32Z</text>
+<text x="975" y="946" font-size="11" fill="#94a3b8">v0.11.0-119-g9975e1a · 2026-12-30T02:29:35Z</text>
 </svg>
