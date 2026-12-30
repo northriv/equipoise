@@ -1,0 +1,598 @@
+diff --git a/src/equipoise/cli.py b/src/equipoise/cli.py
+--- a/src/equipoise/cli.py
++++ b/src/equipoise/cli.py
+@@ -942,7 +942,6 @@
+             print(json.dumps(res, indent=2, ensure_ascii=False))
+         else:
+             print(f"1D Parameter Scan [{spec.family}, P={spec.P}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
+-            s0 = s_list[0]
+             for note in spec._unused_input_notes:
+                 print(f"  WARNING: {note}")
+             _print_ground_state_warnings(
+@@ -955,10 +954,11 @@
+                 for pt in res["points"]
+                 for sk in s_list
+             )
+-            for pt in res["points"]:
+-                r0 = pt["runs"][s0]
++            for pt, sk in ((pt, sk) for pt in res["points"] for sk in s_list):
++                r0 = pt["runs"][sk]
++                lead = f"{args.param} = {pt['param_value']:+7.4f}" + ("" if len(s_list) == 1 else f" | {sk}")
+                 if not r0.get("eligible"):
+-                    print(f"  {args.param} = {pt['param_value']:+7.4f} | {s0} REFUSED ({r0.get('reason')})")
++                    print(f"  {args.param} = {pt['param_value']:+7.4f} | {sk} REFUSED ({r0.get('reason')})")
+                     continue
+                 ob = r0.get("observables", {})
+                 e_str = f"{ob['energy_per_spin']:+.6f}" if "energy_per_spin" in ob else "N/A"
+@@ -969,7 +969,7 @@
+                     pba = ob.get("pair_interband_BA_conn")
+                     pxy = ob.get("pair_intralayer_perp_disjoint_mean")
+                     print(
+-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
++                        f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                         f"P_perp(1) = {pp if pp is not None else 0.0:+.5f} | P_BA = {pba if pba is not None else 0.0:+.5f} | "
+                         f"P_intra_xy = {pxy if pxy is not None else 0.0:+.5f} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                     )
+@@ -979,7 +979,7 @@
+                         prl_c = ob.get("pair_rung_leg_cross_conn_sum")
+                         sg_s = f"{ob['spin_gap']:.4f}" if isinstance(ob.get("spin_gap"), (int, float)) else "N/A"
+                         print(
+-                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
++                            f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                             f"P_rung = {pr_c if pr_c is not None else 0.0:+.5f} | P_rl = {prl_c if prl_c is not None else 0.0:+.5f} | "
+                             f"spin_gap = {sg_s} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                         )
+@@ -987,7 +987,7 @@
+                         p_conn = ob.get("pair_swave_conn_nonlocal_sum", ob.get("pair_triplet_pwave_conn_nonlocal_sum"))
+                         p_str = f"{p_conn:+.5f}" if isinstance(p_conn, (int, float)) else "N/A"
+                         print(
+-                            f"  {args.param} = {pt['param_value']:+7.4f} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
++                            f"  {lead} | E/site = {ob.get('energy_per_site', 0.0):+.6f} | "
+                             f"Sigma_r>=1 P_conn = {p_str} | gap = {g_str} | dom = {ob.get('dominant_pairing_candidate', 'N/A')}"
+                         )
+                 elif spec.is_spin1:
+@@ -995,7 +995,7 @@
+                     szb = ob.get("staggered_zz_bulk", 0.0)
+                     ds = ob.get("spt_entanglement_doublet_splitting", 0.0)
+                     print(
+-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
++                        f"  {lead} | E/L = {e_str} | "
+                         f"O_str^z = {oz:+.5f} | (-1)^r<SzSz> = {szb:+.5f} | |p0-p1| = {ds:.4f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
+                     )
+                 elif spec.is_bosonic:
+@@ -1003,7 +1003,7 @@
+                     kl = ob.get("luttinger_K_est", 0.0)
+                     vn = ob.get("onsite_number_variance", 0.0)
+                     print(
+-                        f"  {args.param} = {pt['param_value']:+7.4f} | E/L = {e_str} | "
++                        f"  {lead} | E/L = {e_str} | "
+                         f"f_cond = {fc:.5f} | K_LL = {kl:.5f} | Var(n) = {vn:.5f} | gap = {g_str} | {ob.get('phase_diagnosis', '')}"
+                     )
+                 else:
+diff --git a/src/equipoise/kitaev3d.py b/src/equipoise/kitaev3d.py
+--- a/src/equipoise/kitaev3d.py
++++ b/src/equipoise/kitaev3d.py
+@@ -10,7 +10,7 @@
+ import math
+ import warnings
+ from collections import deque
+-from typing import Dict, List, Sequence, Tuple
++from typing import Any, Dict, List, Sequence, Tuple
+ 
+ import numpy as np
+ 
+@@ -564,6 +564,56 @@
+             raise ValueError("No flux-free Majorana vacuum of this cluster is a state of the spins; pass `twist` explicitly.")
+         return best[1]
+ 
++    def _physical_energy(self, u_vec: np.ndarray) -> Tuple[float, np.ndarray]:
++        """Lowest energy of the spins in the flux sector of `u_vec`, and the Majorana energies `eps >= 0`."""
++        k_mat = self.majorana_matrix(u_vec)
++        eps = np.linalg.eigvalsh(1j * k_mat)[self.P // 2 :]
++        e_vac = -float(np.sum(eps))
++        if float(eps[0]) <= 1.0e-9 * float(eps[-1]):
++            return e_vac, eps  # with a zero mode both fermion parities have the vacuum energy
++        # With the sites interleaved A, B, A, B, ... Pf K = det M at kappa = 0
++        pf = KitaevHoneycombModel._pfaffian_sign(k_mat) if self.kappa != 0.0 else float(np.linalg.slogdet(k_mat[0::2, 1::2])[0])
++        allowed = self._parity_base_sign() * float(np.prod(u_vec)) * pf > 0.0
++        return (e_vac if allowed else e_vac + 2.0 * float(eps[0])), eps
++
++    def physical_ground_state(self, *, n_random: int = 24, seed: int = 0) -> Dict[str, Any]:
++        """
++        Lowest state of the spins (fermion parity as the projector demands) over the eight boundary twists of the
++        flux-free sector and, for `P <= 64`, over flux sectors reached by single-bond descent from random gauge fields.
++        On such small tori loops around the torus are shorter than the decagons, and a sector with fluxes can be lowest.
++        """
++        best_u: np.ndarray | None = None
++        best_e, best_eps = math.inf, np.zeros(0)
++        starts = [self.uniform_flux_bonds((a, b, c)) for a in (1, -1) for b in (1, -1) for c in (1, -1)]
++        cands = list(starts)
++        local = self.P <= 64
++        if local:
++            rng = np.random.default_rng(seed)
++            n_b = len(self.bonds)
++            starts += [rng.choice([-1.0, 1.0], size=n_b) for _ in range(int(n_random))]
++            for u in starts:
++                u, e_now = u.copy(), math.inf
++                while True:
++                    flips = u[None, :] * (1.0 - 2.0 * np.eye(n_b))
++                    e_flip = np.sum(np.abs(np.linalg.eigvalsh(1j * np.stack([self.majorana_matrix(v) for v in flips]))), axis=1) * -0.5
++                    j = int(np.argmin(e_flip))
++                    if e_flip[j] >= e_now - 1.0e-10:
++                        break
++                    e_now, u = float(e_flip[j]), flips[j]
++                cands.append(u)
++        for u in cands:
++            e, eps = self._physical_energy(u)
++            if e < best_e - 1.0e-10:
++                best_u, best_e, best_eps = u, e, eps
++        assert best_u is not None
++        return {
++            "energy": best_e,
++            "u_vec": best_u,
++            "min_positive_majorana_energy": float(best_eps[0]),
++            "mean_flux": float(np.mean(self.plaquette_10_fluxes(best_u))),
++            "sectors_searched": "flux_free_twists_and_local_flux_descent" if local else "flux_free_twists",
++        }
++
+     def dynamical_spin_correlations(
+         self,
+         times: Sequence[float] | np.ndarray,
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -831,15 +831,24 @@
+         has_gamma = abs(float(self.Gamma)) > 1.0e-15
+         has_j3 = abs(float(self.J3)) > 1.0e-15
+         has_j = abs(float(self.J)) > 1.0e-15
+-        if self.family == "kitaev_honeycomb":
++        if self.family == "hyperhoneycomb_3d":
+             if has_j:
+-                import warnings
++                raise ValueError(
++                    "Heisenberg coupling J is not supported on 'hyperhoneycomb_3d'; "
++                    "use family='custom_spin_lattice' and encode J in custom_bonds."
++                )
++            if self.bc_x != "periodic" or self.bc_y != "periodic":
++                if {"boundary", "bc_x", "bc_y"} & given:
++                    import warnings
+ 
+-                warnings.warn(
+-                    "Heisenberg coupling J is not supported on 'kitaev_honeycomb' and is ignored by quantum Kitaev solvers; "
+-                    "use family='kitaev_heisenberg' or 'jkgamma_j3'.",
+-                    UserWarning,
+-                    stacklevel=2,
++                    warnings.warn(
++                        "hyperhoneycomb_3d is always a 3-torus; the requested open boundary is not used.", UserWarning, stacklevel=2
++                    )
++                self.bc_x, self.bc_y = "periodic", "periodic"
++        if self.family == "kitaev_honeycomb":
++            if has_j:
++                raise ValueError(
++                    "Heisenberg coupling J is not supported on 'kitaev_honeycomb'; use family='kitaev_heisenberg' or 'jkgamma_j3'."
+                 )
+             if has_gamma:
+                 raise ValueError(
+@@ -973,8 +982,6 @@
+             "anderson_impurity_1d": ("J", "J_dimer", "V"),
+             "tj_lattice": ("eps_f", "V_hyb"),
+             "toric_code_2d": ("J", "J_dimer"),
+-            "kitaev_honeycomb": ("J", "J_dimer"),
+-            "hyperhoneycomb_3d": ("J", "J_dimer"),
+         }.get(self.family, ())
+         for k_un in unused_by_family:
+             if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
+@@ -3997,6 +4004,10 @@
+                 if abs(eff_b[ax_i]) > 1e-15:
+                     terms.append((-0.5 * float(eff_b[ax_i]), [(q, ch)]))
+         h_tab = deduplicate_pauli_terms(hh.P, terms)
++        if spec.vacancy_sites:
++            h_tab, _, _ = _compact_pauli_table_vacancies(h_tab, (), spec.vacancy_sites)
++            gen = GenericPauliSpinModel(h_tab.num_qubits, h_tab, (), l1=spec.l1, l2=spec.l2)
++            return _apply_spin_half_local_fields(spec, h_tab, PauliSumTable.from_terms(h_tab.num_qubits, []), gen)
+         empty_p = PauliSumTable.from_terms(hh.P, [])
+         return _apply_spin_half_local_fields(spec, h_tab, empty_p, hh)
+ 
+@@ -5275,7 +5286,7 @@
+         "majorana_qmc": {
+             "eligible": bool(
+                 pure_kitaev_bilinear
+-                and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
++                and (abs(spec.kappa) <= 1.0e-15 if spec.family == "hyperhoneycomb_3d" else (spec.bc_x == "periodic" and spec.bc_y == "periodic"))
+                 and p <= 864
+             ),
+             "decision_basis": "registered_sign_free_model_and_flux_commutator",
+@@ -5283,7 +5294,7 @@
+                 "Registered sign-problem-free Nasu-Udagawa-Motome Majorana QMC over static Z_2 gauge sectors applies (verified [H, W_p] = 0, real positive fermion weight Z_F(u, beta) >= 0, TV = 0 hybrid BKL/DA kernel)."
+                 if (
+                     pure_kitaev_bilinear
+-                    and ((spec.bc_x == "periodic" and spec.bc_y == "periodic") or (spec.family == "hyperhoneycomb_3d" and abs(spec.kappa) <= 1.0e-15))
++                    and (abs(spec.kappa) <= 1.0e-15 if spec.family == "hyperhoneycomb_3d" else (spec.bc_x == "periodic" and spec.bc_y == "periodic"))
+                     and p <= 864
+                 )
+                 else (
+@@ -5484,7 +5495,7 @@
+             "num_spins": p,
+             "hilbert_space_dim_log2": p,
+             "num_pauli_terms": h_tab.num_terms,
+-            "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (3 * spec.l1 * spec.l2 * spec.l3),
++            "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (4 * spec.l1 * spec.l2 * spec.l3),
+             "canonical_sector_dim": (
+                 spec.to_kondo_lattice_model().sector_dimension
+                 if spec.is_kondo_lattice
+@@ -6154,20 +6165,20 @@
+         kx, ky, kz = spec.resolved_kitaev_couplings()
+         if spec.family == "hyperhoneycomb_3d":
+             hh: KitaevHyperhoneycomb3D = native
+-            ev = np.linalg.eigvalsh(1j * hh.majorana_matrix())
+-            pos = ev[hh.P // 2 :]
+-            e0 = -float(np.sum(pos))
++            gs_hh = hh.physical_ground_state()
++            e0 = float(gs_hh["energy"])
+             obs = {
+                 "energy": e0,
+                 "energy_per_spin": e0 / p,
+                 "energy_variance": 0.0,
+-                "min_positive_majorana_energy": float(np.min(pos)),
+-                "mean_flux": 1.0,
+-                "sectors_searched": "flux_free_single_gauge",
+-                "parity_projected": False,
++                "min_positive_majorana_energy": gs_hh["min_positive_majorana_energy"],
++                "mean_flux": gs_hh["mean_flux"],
++                "sectors_searched": gs_hh["sectors_searched"],
++                "parity_projected": True,
+                 "free_majorana_caveat": (
+-                    "Flux-free gauge without fermion-parity projection; the physical ground state can lie higher by up to "
+-                    "2 * min_positive_majorana_energy (and has not been checked against ED on this lattice)."
++                    "Lowest state found by descent over the flux sectors of this small torus; the search is not exhaustive."
++                    if hh.P <= 64
++                    else "Only the flux-free sector (eight boundary twists) was searched; on a finite torus a sector with fluxes can be lower."
+                 ),
+                 "elapsed_s": time.perf_counter() - t0,
+             }
+diff --git a/src/equipoise/notebook_kernel.py b/src/equipoise/notebook_kernel.py
+--- a/src/equipoise/notebook_kernel.py
++++ b/src/equipoise/notebook_kernel.py
+@@ -104,6 +104,15 @@
+     run_history: List[str] = field(default_factory=list)
+ 
+ 
++def _show_repeated_warnings_again() -> None:
++    """
++    Lets a warning that an earlier cell has shown appear once more. Entering and leaving `catch_warnings` makes Python
++    forget what it has shown and keeps the filters, which belong to the user and to all running cells.
++    """
++    with warnings.catch_warnings():
++        pass
++
++
+ def _collect_result_warnings(val: Any) -> List[str]:
+     """Extracts ground-state, Fock-cutoff, and unused-input warnings from an Equipoise result mapping."""
+     if not isinstance(val, Mapping):
+@@ -444,19 +453,18 @@
+             err_text: str | None = None
+ 
+             with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
+-                with warnings.catch_warnings():
+-                    warnings.simplefilter("always", UserWarning)
+-                    if self._stdio_redirected:
++                _show_repeated_warnings_again()
++                if self._stdio_redirected:
++                    try:
++                        val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
++                    except Exception:
++                        err_text = traceback.format_exc()
++                else:
++                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                         try:
+                             val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
+                         except Exception:
+                             err_text = traceback.format_exc()
+-                    else:
+-                        with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+-                            try:
+-                                val = self._eval_ast_in_ns(src, f"<equipoise-cell-{exec_no}>")
+-                            except Exception:
+-                                err_text = traceback.format_exc()
+ 
+                 plots, drop_repr = self._capture_matplotlib_and_visuals(val)
+ 
+@@ -507,10 +515,9 @@
+             self._tls_job.job = job
+             try:
+                 with self._stdout_proxy.capture() as out_buf, self._stderr_proxy.capture() as err_buf:
+-                    with warnings.catch_warnings():
+-                        warnings.simplefilter("always", UserWarning)
+-                        with bind_async_job_context(_on_run_started, job.stop_event):
+-                            val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
++                    _show_repeated_warnings_again()
++                    with bind_async_job_context(_on_run_started, job.stop_event):
++                        val = self._eval_ast_in_ns(src, f"<equipoise-async-{job_id}>")
+                 with self._jobs_lock:
+                     job.stdout = out_buf.getvalue()
+                     job.stderr = err_buf.getvalue()
+diff --git a/src/equipoise/rixs_raman.py b/src/equipoise/rixs_raman.py
+--- a/src/equipoise/rixs_raman.py
++++ b/src/equipoise/rixs_raman.py
+@@ -417,9 +417,9 @@
+             msg,
+             {"solver": "rixs_raman", "eligible": False, "family": sp.family, "reason": msg},
+         )
+-    if sp.family == "kitaev_honeycomb" and abs(float(sp.kappa)) > 1.0e-15:
++    if sp.family in ("kitaev_honeycomb", "hyperhoneycomb_3d") and abs(float(sp.kappa)) > 1.0e-15:
+         msg = (
+-            f"Refusing 2-spin Loudon-Fleury bond extraction on kitaev_honeycomb with 3-spin chiral kappa={sp.kappa}: "
++            f"Refusing 2-spin Loudon-Fleury bond extraction on {sp.family} with 3-spin chiral kappa={sp.kappa}: "
+             "set kappa=0 for 2-spin superexchange Raman/RIXS."
+         )
+         raise SolverRefusalError(
+@@ -518,8 +518,12 @@
+         hh = KitaevHyperhoneycomb3D(
+             sp.l1, sp.l2, sp.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz
+         )
+-        p = int(hh.P)
+-        pos3 = np.asarray(hh.positions, dtype=np.float64).copy()
++        vac_hh = {int(v) for v in (sp.vacancy_sites or ())}
++        act_hh = [i for i in range(int(hh.P)) if i not in vac_hh]
++        map_hh = {orig: idx for idx, orig in enumerate(act_hh)}
++        p = len(act_hh)
++        pos_all = np.asarray(hh.positions, dtype=np.float64)
++        pos3 = pos_all[act_hh].copy()
+         s3 = math.sqrt(3.0)
+         sup_vecs_hh = [
+             float(sp.l1) * np.array([s3, 0.0, 0.0], dtype=np.float64),
+@@ -530,12 +534,13 @@
+         bonds_out = []
+         for u, v, ch, _ in hh.bonds:
+             kv = k_map[ch]
+-            if abs(kv) > 1.0e-15:
+-                dv = _minimum_image_displacement(pos3[int(v)] - pos3[int(u)], sup_vecs_hh)
++            if abs(kv) > 1.0e-15 and int(u) in map_hh and int(v) in map_hh:
++                dv = _minimum_image_displacement(pos_all[int(v)] - pos_all[int(u)], sup_vecs_hh)
++                u_c, v_c = map_hh[int(u)], map_hh[int(v)]
+                 dn = float(np.linalg.norm(dv))
+                 d_hat = dv / dn if dn > 1.0e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                 bonds_out.append(
+-                    _ExtractedBondTerm(int(u), int(v), d_hat, [(0.25 * e_scale * kv, [(int(u), ch), (int(v), ch)])])
++                    _ExtractedBondTerm(u_c, v_c, d_hat, [(0.25 * e_scale * kv, [(u_c, ch), (v_c, ch)])])
+                 )
+         return sp, p, e_scale, pos3, bonds_out
+ 
+diff --git a/src/equipoise/thermo_dynamics.py b/src/equipoise/thermo_dynamics.py
+--- a/src/equipoise/thermo_dynamics.py
++++ b/src/equipoise/thermo_dynamics.py
+@@ -228,7 +228,9 @@
+ 
+         hh = KitaevHyperhoneycomb3D(int(spec.l1), int(spec.l2), int(spec.l3))
+         if hasattr(hh, "positions") and hh.positions is not None:
+-            pos = np.asarray(hh.positions, dtype=np.float64).reshape(num_sites, 3)
++            vac_hh = {int(v) for v in (getattr(spec, "vacancy_sites", ()) or ())}
++            act_hh = [i for i in range(hh.P) if i not in vac_hh]
++            pos = np.asarray(hh.positions, dtype=np.float64)[act_hh].reshape(num_sites, 3)
+         else:
+             # Canonical 4-site (10,3)b orthorhombic unit-cell coordinates
+             l1_h, l2_h, l3_h = int(spec.l1), int(spec.l2), int(spec.l3)
+diff --git a/tests/test_readme_golden_15families.py b/tests/test_readme_golden_15families.py
+--- a/tests/test_readme_golden_15families.py
++++ b/tests/test_readme_golden_15families.py
+@@ -141,11 +141,13 @@
+         self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 1.0 / (2.0 * math.pi ** 2), delta=0.05 / (2.0 * math.pi ** 2))
+         self.assertAlmostEqual(ob_xx_vac["tll_cft_sz2_slope_fitted"], 0.05125, delta=3e-4)  # snapshot: L=16 fit
+ 
+-        # 6. hyperhoneycomb_3d: 3D (10,3)b Weyl spin liquid zero-flux Majorana ground state (2x2x2, P = 32, S = sigma/2)
++        # 6. hyperhoneycomb_3d: ground state of the 32 spins of the 2x2x2 torus (S = sigma/2). Loops around this small torus
++        #    are shorter than the decagons, and the lowest state has flux -1 in every decagon.
+         sp_hh = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, K=1.0)
+         ob_hh = run_experiment(sp_hh, solver="free_majorana", use_cpp=False)["observables"]
+-        self.assertAlmostEqual(ob_hh["mean_flux"], 1.0, places=12)
+-        self.assertAlmostEqual(ob_hh["energy_per_spin"], -0.1858269098, places=9)
++        self.assertAlmostEqual(ob_hh["mean_flux"], -1.0, places=12)
++        # ref: exact diagonalisation in flux sectors, docs/audits/audit_repro_wp60.py (V38-1): -7.766563146 at K = 1.2
++        self.assertAlmostEqual(ob_hh["energy_per_spin"], -7.766563146 / 1.2 / 32, places=9)
+ 
+     def test_fermionic_chains_and_ladders_7_to_9(self):
+         # 7. hubbard_1d: README L=6 open doped chain (N = 2 up + 2 dn) Wick zero, attractive U=-3, repulsive U=+4
+diff --git a/tests/test_wp59_audit_regressions.py b/tests/test_wp59_audit_regressions.py
+--- a/tests/test_wp59_audit_regressions.py
++++ b/tests/test_wp59_audit_regressions.py
+@@ -295,7 +295,6 @@
+                             self.assertEqual("are not used by family" in answer, expected)
+ 
+     def test_hyperhoneycomb_3d_kappa_fields_formula_and_unused_couplings(self):
+-        from equipoise.kitaev3d import KitaevHyperhoneycomb3D
+         from equipoise.lab import SolverRefusalError, analyze_model
+ 
+         base = dict(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, K=1.2)
+@@ -305,11 +304,9 @@
+         sp_kap, w_kap = _spec(**base, kappa=0.18)
+         self.assertEqual(w_kap, "")
+         e_kap = float(run_experiment(sp_kap, solver="free_majorana")["observables"]["energy"])
+-        hh_exact = KitaevHyperhoneycomb3D(2, 2, 2, jx=-0.3, jy=-0.3, jz=-0.3, kappa=0.18)
+-        ev = np.linalg.eigvalsh(1j * hh_exact.majorana_matrix())
+-        e_kap_exact = -float(np.sum(ev[hh_exact.P // 2 :]))
++        e_kap_exact = -10.7895922885  # ref: exact diagonalisation in flux sectors, docs/audits/audit_repro_wp60.py (V38-1)
+         assert_falsifiable(
+-            lambda v: within(abs(v - e_kap_exact), 1.0e-11),
++            lambda v: within(abs(v - e_kap_exact), 1.0e-8),
+             e_kap,
+             e0,
+             what="3D hyperhoneycomb free_majorana three-spin kappa coupling",
+@@ -319,10 +316,7 @@
+         self.assertFalse(analyze_model(sp_kap)["solver_eligibility"]["lswt"]["eligible"])
+         with self.assertRaises(SolverRefusalError):
+             run_experiment(sp_kap, solver="lswt")
+-        sp_j, w_j = _spec(**base, J=0.55)
+-        self.assertIn("J=0.55", w_j)
+-        self.assertNotIn("0.5500", sp_j.rendered_hamiltonian_formula())
+-        for bad_k in ("Gamma", "J3"):
++        for bad_k in ("Gamma", "J3", "J"):
+             with self.assertRaises(ValueError) as ctx:
+                 SpinModelSpec(**base, **{bad_k: 0.4})
+             self.assertIn("custom_bonds", str(ctx.exception))
+diff --git a/tests/test_wp60_audit_regressions.py b/tests/test_wp60_audit_regressions.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_wp60_audit_regressions.py
+@@ -0,0 +1,162 @@
++"""Regression tests for the WP60 audit findings (V38-1 to V38-9)."""
++
++import contextlib
++import io
++import itertools
++import tempfile
++import time
++import unittest
++import warnings
++
++import numpy as np
++
++from equipoise import SpinModelSpec, run_experiment
++from equipoise.cli import main as cli_main
++from equipoise.kitaev3d import KitaevHyperhoneycomb3D
++from equipoise.lab import SolverRefusalError, analyze_model, build_pauli_hamiltonian
++from equipoise.verification import assert_falsifiable, within
++
++HH = dict(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2)
++
++
++def _spec(**kw):
++    with warnings.catch_warnings(record=True) as rec:
++        warnings.simplefilter("always")
++        sp = SpinModelSpec(**kw)
++    return sp, " ".join(str(w.message) for w in rec)
++
++
++def _term_set(spec):
++    tab = build_pauli_hamiltonian(spec)[0]
++    return {
++        (
++            tuple((q, int(x[q]), int(z[q])) for q in range(tab.num_qubits) if x[q] or z[q]),
++            round(float(w) * (1 - 2 * int(s)), 12),
++        )
++        for w, x, z, s in zip(tab.weights, tab.x_bits, tab.z_bits, tab.signs)
++    }
++
++
++class TestWP60AuditRegressions(unittest.TestCase):
++    def test_hyperhoneycomb_free_majorana_returns_the_ground_state_of_the_spins(self):
++        # ref: exact diagonalisation of the 32 spins in their flux sectors, docs/audits/audit_repro_wp60.py (V38-1)
++        for kappa, e_ed in ((0.0, -7.766563146), (0.18, -10.7895922885)):
++            obs = run_experiment(_spec(**HH, K=1.2, kappa=kappa)[0], solver="free_majorana")["observables"]
++            hh = KitaevHyperhoneycomb3D(2, 2, 2, jx=-0.3, jy=-0.3, jz=-0.3, kappa=kappa)
++            one_gauge = -float(np.sum(np.linalg.eigvalsh(1j * hh.majorana_matrix())[hh.P // 2 :]))
++            assert_falsifiable(
++                lambda e, e_ref=e_ed: within(abs(e - e_ref), 1.0e-8 * abs(e_ref)),
++                float(obs["energy"]),
++                one_gauge,
++                what=f"ground energy of the 2x2x2 hyperhoneycomb torus at kappa = {kappa}",
++            )
++            self.assertTrue(obs["parity_projected"])
++        # Isolated dimers: every sector has the energy -|Kz|/4 per z bond
++        e_dimer = float(run_experiment(_spec(**HH, Kx=0.0, Ky=0.0, Kz=1.3)[0], solver="free_majorana")["observables"]["energy"])
++        self.assertTrue(within(abs(e_dimer + 16 * 1.3 / 4.0), 1.0e-10))  # analytic: 16 dimers
++
++    def test_hyperhoneycomb_flux_free_energy_is_the_lowest_allowed_boundary_twist(self):
++        hh = KitaevHyperhoneycomb3D(3, 3, 3, jx=-0.3, jy=-0.3, jz=-0.3, kappa=0.18)
++        e = float(run_experiment(_spec(**{**HH, "l1": 3, "l2": 3, "l3": 3}, K=1.2, kappa=0.18)[0], solver="free_majorana")["observables"]["energy"])
++        vacua = {}
++        for tw in itertools.product((1, -1), repeat=3):
++            vacua[tw] = -float(np.sum(np.linalg.eigvalsh(1j * hh.majorana_matrix(hh.uniform_flux_bonds(tw)))[hh.P // 2 :]))
++        self.assertTrue(within(abs(e - vacua[hh.lowest_physical_twist()]), 1.0e-9))
++        # The vacuum of the untwisted torus is lower, but its fermion parity is not that of a spin state.
++        self.assertLess(vacua[(1, 1, 1)], e - 0.05)
++
++    def test_hyperhoneycomb_vacancies_are_removed_from_the_hamiltonian_and_its_geometry(self):
++        from equipoise.mps_dynamics import run_zero_t_mps_dynamical_structure_factor
++        from equipoise.rixs_raman import _extract_spin_half_bonds_and_positions
++        from equipoise.thermo_dynamics import _extract_lattice_geometry
++
++        vac = (3, 17)
++        base = dict(**HH, Kx=0.7, Ky=1.1, Kz=-0.9, B_cubic=(0.1, 0.2, 0.3))
++        full, sp = _spec(**base)[0], _spec(**base, vacancy_sites=vac)[0]
++        new = {old: i for i, old in enumerate(q for q in range(32) if q not in vac)}
++        want = {(tuple((new[q], x, z) for q, x, z in ops), w) for ops, w in _term_set(full) if all(q in new for q, _, _ in ops)}
++        assert_falsifiable(lambda t: t == want, _term_set(sp), _term_set(full), what="Hamiltonian with two vacancies")
++        pos = KitaevHyperhoneycomb3D(2, 2, 2).positions[list(new)]
++        np.testing.assert_allclose(_extract_lattice_geometry(sp, 30)[0], pos, atol=1.0e-12)
++        no_field = _spec(**{**base, "B_cubic": (0.0, 0.0, 0.0)}, vacancy_sites=vac)[0]
++        _, p, _, pos_r, bonds = _extract_spin_half_bonds_and_positions(no_field)
++        self.assertEqual((p, len(bonds)), (30, 42))  # definition: 48 bonds, three at each vacant site
++        np.testing.assert_allclose(pos_r, pos, atol=1.0e-12)
++        dim = _spec(**HH, Kx=0.0, Ky=0.0, Kz=-1.2, vacancy_sites=vac)[0]
++        r = run_zero_t_mps_dynamical_structure_factor(
++            dim, q_vectors=[[0.0, 0.0, 0.0]], omegas_meV=[0.0, 1.0], method="tdvp2", t_max_meV_inv=0.2, dt_meV_inv=0.1,
++            eta_broadening_meV=20.0, source_sites=[0], chi_gs=4, chi_dyn=4, gs_sweeps=2, gs_trials=1,
++        )  # fmt: skip
++        self.assertTrue(within(abs(float(r.ground_energy_meV) + 14 * 0.3), 1.0e-6))  # analytic: 14 dimers are left
++
++    def test_notebook_keeps_the_warning_filters_of_the_user(self):
++        from equipoise.notebook_kernel import EmbeddedLabKernel
++
++        make = "SpinModelSpec(family='hubbard_1d', n_sites=4, J={})"
++        with tempfile.TemporaryDirectory() as tmp, warnings.catch_warnings():
++            warnings.simplefilter("default")
++            kernel = EmbeddedLabKernel(workspace_dir=tmp)
++            for _ in range(2):
++                out = kernel.execute_code("for i in range(20): " + make.format(0.41))
++                self.assertEqual(out["stderr"].count("J=0.41"), 1)
++            before = list(warnings.filters)
++            kernel.execute_code_async("import time\ntime.sleep(0.2)\n1")
++            kernel.execute_code("import time; time.sleep(0.6)")
++            time.sleep(0.2)
++            self.assertEqual(list(warnings.filters), before)
++            kernel.execute_code("import warnings; warnings.simplefilter('error', RuntimeWarning)")
++            self.assertFalse(kernel.execute_code("import numpy as np; np.float64(1.0) / np.float64(0.0)")["ok"])
++            kernel.execute_code("import warnings; warnings.filterwarnings('ignore')")
++            self.assertNotIn("J=0.43", kernel.execute_code(make.format(0.43))["stderr"])
++
++    def test_two_spin_scattering_is_refused_with_the_three_spin_term(self):
++        from equipoise.rixs_raman import compute_magnetic_raman, compute_rixs_spectrum
++
++        for fam in ({"family": "kitaev_honeycomb", "l1": 2, "l2": 2}, HH):
++            sp = _spec(**fam, K=1.2, kappa=0.1)[0]
++            with self.assertRaises(SolverRefusalError):
++                compute_magnetic_raman(sp)
++            with self.assertRaises(SolverRefusalError):
++                compute_rixs_spectrum(sp, q_vectors=[[0.3] * (3 if fam is HH else 2)])
++
++    def test_majorana_qmc_refuses_the_three_spin_term_on_the_hyperhoneycomb_lattice(self):
++        for bc in ({}, {"boundary": "periodic"}):
++            for kappa, eligible in ((0.0, True), (0.18, False)):
++                sp = _spec(**HH, K=1.2, kappa=kappa, **bc)[0]
++                self.assertEqual(analyze_model(sp)["solver_eligibility"]["majorana_qmc"]["eligible"], eligible)
++            with self.assertRaises(SolverRefusalError):
++                run_experiment(sp, solver="majorana_qmc", temperature=0.5)
++
++    def test_heisenberg_exchange_is_refused_and_open_boundaries_are_named(self):
++        for fam in ({"family": "kitaev_honeycomb", "l1": 2, "l2": 2}, HH):
++            for name in ("J", "J_dimer"):
++                with self.assertRaisesRegex(ValueError, "Heisenberg coupling J is not supported"):
++                    SpinModelSpec(**fam, K=1.2, **{name: 0.5})
++            self.assertEqual(_spec(**fam, K=1.2, J=0.0)[1], "")
++        for bc in ({"boundary": "open"}, {"boundary": "cylinder"}, {"bc_x": "open"}):
++            sp, said = _spec(**HH, K=1.2, **bc)
++            self.assertIn("open boundary is not used", said)
++            self.assertEqual((sp.bc_x, sp.bc_y), ("periodic", "periodic"))
++        self.assertEqual(_spec(**HH, K=1.2)[1], "")
++        with warnings.catch_warnings():
++            warnings.simplefilter("error")
++            back = SpinModelSpec.from_dict(_spec(**HH, K=1.2)[0].to_dict())
++        self.assertEqual(back.bc_x, "periodic")
++
++    def test_scan_command_prints_every_solver(self):
++        for model, solvers in (("hubbard_1d", ("ed", "mps")), ("spin1_haldane_chain", ("camps", "ed"))):
++            out = io.StringIO()
++            with contextlib.redirect_stdout(out):
++                cli_main(["scan", "--model", model, "--sites", "4", "--param", "hz", "--values", "0,3", "--solvers", ",".join(solvers)])
++            rows = [ln for ln in out.getvalue().splitlines() if ln.startswith("  hz = ")]
++            self.assertEqual([sum(f"| {s}" in ln for ln in rows) for s in solvers], [2, 2])
++            self.assertEqual(len(rows), 4)
++
++    def test_number_of_decagons(self):
++        hh = KitaevHyperhoneycomb3D(3, 2, 2)
++        n = analyze_model(_spec(**{**HH, "l1": 3}, K=1.0)[0])["hamiltonian_summary"]["num_elementary_plaquettes"]
++        self.assertEqual(n, hh.plaquette_10_fluxes().size)
++
++
++if __name__ == "__main__":
++    unittest.main()
