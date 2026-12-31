@@ -1,0 +1,662 @@
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+index fcf5a6e..1703622 100644
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -3596,6 +3596,43 @@ def check_time_reversal_invariance(h_tab: PauliSumTable, tol: float = 1e-14) ->
+     return odd_norm <= tol, odd_norm
+ 
+ 
++def check_fermion_time_reversal(h_tab: PauliSumTable, spinful: bool, tol: float = 1e-13) -> Tuple[bool, float]:
++    """
++    Time reversal for Jordan-Wigner orbitals. With the spin-orbitals (up, down) on the qubits (2 i, 2 i + 1),
++    `Theta = exp(i pi S^y) K` maps `c_up -> c_down` and `c_down -> -c_up`; without spin it is the complex conjugation `K`.
++    Returns whether `Theta H Theta^{-1} == H`, and half the normalized Hilbert-Schmidt norm of the difference.
++    The rule for spins (`check_time_reversal_invariance`) does not apply: a density `Z` has odd weight and is even.
++    """
++    pauli = (np.eye(2), np.array([[0.0, 1.0], [1.0, 0.0]]), np.diag([1.0, -1.0]), np.array([[0.0, -1j], [1j, 0.0]]))
++    # Images of the 16 two-qubit strings under the rotation of one orbital. The basis is |00>, |0 1_down>, |1_up 0>, |11>.
++    turn = np.eye(4)
++    turn[1:3, 1:3] = [[0.0, 1.0], [-1.0, 0.0]]
++    image: Dict[Tuple[int, int], Tuple[int, int, float]] = {}
++    for a in range(4):
++        for b in range(4):
++            moved = turn @ np.kron(pauli[a], pauli[b]).conj() @ turn.T
++            image[a, b] = next(
++                (c, d, float(np.sign(np.trace(np.kron(pauli[c], pauli[d]) @ moved).real)))
++                for c in range(4)
++                for d in range(4)
++                if abs(np.trace(np.kron(pauli[c], pauli[d]) @ moved)) > 1.0
++            )
++    diff: Dict[Tuple[int, ...], float] = {}
++    codes = np.asarray(h_tab.x_bits, dtype=np.int64) + 2 * np.asarray(h_tab.z_bits, dtype=np.int64)
++    for row, w in zip(codes.tolist(), h_tab.signed_weights().tolist()):
++        sign, new = 1.0, list(row)
++        if spinful:
++            for q in range(0, len(row), 2):
++                new[q], new[q + 1], s = image[row[q], row[q + 1]]
++                sign *= s
++        elif row.count(3) % 2:
++            sign = -1.0
++        diff[tuple(row)] = diff.get(tuple(row), 0.0) - w
++        diff[tuple(new)] = diff.get(tuple(new), 0.0) + sign * w
++    norm = 0.5 * math.sqrt(sum(v * v for v in diff.values()))
++    return norm <= tol, norm
++
++
+ def _compact_pauli_table_vacancies(
+     h_tab: PauliSumTable,
+     plaquettes: Sequence[Sequence[Tuple[int, str]]],
+@@ -4965,7 +5002,9 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
+ 
+     all_comm, anti_pairs = check_all_terms_commute(h_tab)
+     tr_inv, tr_odd_norm = check_time_reversal_invariance(h_tab)
+-    kramers_guaranteed = bool(tr_inv and (p % 2 == 1))
++    # Some builders keep a removed site as an idle qubit; only the spins that are left count.
++    n_spins_left = p - (len(spec.vacancy_sites or ()) if p == int(spec.P) else 0)
++    kramers_guaranteed = bool(tr_inv and (n_spins_left % 2 == 1))
+ 
+     # Plaquette flux conservation [H, W_p]
+     max_wp_comm = 0.0
+@@ -5092,6 +5131,25 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
+             if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
+                 fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+                 u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
++                fm_ana = (
++                    spec.to_impurity_model()
++                    if spec.is_impurity
++                    else (spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model())
++                )
++                spinful = bool(getattr(fm_ana, "spinful", True))
++                if spinful:
++                    # The total spin of the electrons, not of the Jordan-Wigner qubits
++                    pairs = [(2 * i, 2 * i + 1) for i in range(p // 2)]
++                    spin_terms: Dict[str, List[Tuple[float, Sequence[Tuple[int, str]]]]] = {"x": [], "y": [], "z": []}
++                    for qu, qd in pairs:
++                        spin_terms["x"].extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
++                        spin_terms["y"].extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
++                        spin_terms["z"].extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
++                    for ch, t_list in spin_terms.items():
++                        _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
++                        s_tot_norms[ch] = round(sn, 10)
++                tr_inv, tr_odd_norm = check_fermion_time_reversal(h_tab, spinful)
++                kramers_guaranteed = bool(tr_inv and spinful and int(fm_ana.n_elec) % 2 == 1)
+     else:
+         s_tot_norms = {"x": float("nan"), "y": float("nan"), "z": float("nan")}
+ 
+diff --git a/src/equipoise/mps_dynamics.py b/src/equipoise/mps_dynamics.py
+index 6bd13ab..80e6193 100644
+--- a/src/equipoise/mps_dynamics.py
++++ b/src/equipoise/mps_dynamics.py
+@@ -1631,7 +1631,7 @@ def run_zero_t_mps_dynamical_structure_factor(
+         )
+     if is_ed:
+         eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
+-        return _exact_lanczos_zero_t_sqw(
++        res_ed = _exact_lanczos_zero_t_sqw(
+             h_tab_raw,
+             e_scale,
+             pauli_coeffs,
+@@ -1642,6 +1642,9 @@ def run_zero_t_mps_dynamical_structure_factor(
+             eta_meV=eta_ed,
+             seed=seed,
+         )
++        # The site arrays in `audit` follow the order of the calculation: row k is the site `site_numbers[k]` of the full lattice.
++        res_ed.audit["site_numbers"] = list(site_numbers)
++        return res_ed
+     if meth not in ("chebyshev_mps", "tdvp2"):
+         raise ValueError(f"Unsupported zero-T MPS dynamics method {method!r}; expected 'chebyshev_mps', 'tdvp2', or 'exact_lanczos_ed'.")
+ 
+@@ -2057,6 +2060,7 @@ def run_zero_t_mps_dynamical_structure_factor(
+             "eta_broadening_meV": eta_val,
+             "tdvp_window": str(tdvp_window),
+             "source_sites": [site_numbers[s] for s in srcs],
++            "site_numbers": list(site_numbers),  # column k of `spacetime_correlator` is the site `site_numbers[k]`
+             "sum_rule_window_max_rel_error": sr_err,
+             "positivity_min_diagonal_value": float(np.min(sqw_comp)),
+         }
+diff --git a/src/equipoise/sectors.py b/src/equipoise/sectors.py
+index d6552e1..2b7e97a 100644
+--- a/src/equipoise/sectors.py
++++ b/src/equipoise/sectors.py
+@@ -46,6 +46,7 @@ sectors** `H = (+) _q H_q` satisfying `||[H, P_q]|| == 0`:
+ 
+ from __future__ import annotations
+ 
++import copy
+ from dataclasses import dataclass
+ import math
+ import time
+@@ -143,6 +144,42 @@ def _resolve_g_And_vv(
+ # ============================================================================
+ 
+ 
++def _honeycomb_positions(l1: int, l2: int) -> np.ndarray:
++    """Positions of all sites of the honeycomb cluster, in units of the cell vector."""
++    hc = KitaevHoneycombModel(l1, l2)
++    a1 = np.array([1.0, 0.0], dtype=np.float64)
++    a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
++    tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
++    pos = np.zeros((2 * l1 * l2, 2), dtype=np.float64)
++    for r1 in range(l1):
++        for r2 in range(l2):
++            pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
++            pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
++    return pos
++
++
++def _positions_of_kept_sites(pos: np.ndarray, sp: SpinModelSpec, n_kept: int) -> np.ndarray:
++    """Rows of `pos` without the vacancies. A site next to a vacancy keeps its own position."""
++    if pos.shape[0] != n_kept:
++        gone = set(int(v) for v in (sp.vacancy_sites or ()))
++        pos = pos[[i for i in range(pos.shape[0]) if i not in gone]]
++    if pos.shape[0] != n_kept:
++        raise ValueError(f"The model has {n_kept} spins, but positions of {pos.shape[0]} sites.")
++    return np.array(pos, dtype=np.float64)
++
++
++def _spec_in_user_site_order(sp: SpinModelSpec) -> SpinModelSpec:
++    """
++    A copy of `sp` without `optimize_1d_ordering`. The internal order only helps matrix-product states; a full
++    diagonalization needs no such order, and sites, positions and orbitals then keep the numbers of the user.
++    """
++    if not (sp.optimize_1d_ordering and sp.family in ("custom_spin_lattice", "custom_fermion_lattice")):
++        return sp
++    out = copy.copy(sp)
++    out.optimize_1d_ordering = False
++    return out
++
++
+ @dataclass
+ class ConservedSectorBlock:
+     """Single conserved symmetry sector `H_q` of dimension `dim`."""
+@@ -210,7 +247,7 @@ class SectorDecomposition:
+         for `d = 2` spin-1/2 or `d = 3` Spin-1 lattice models, deterministically refusing
+         via `SectorConservationError` whenever `[H, S_tot^z] != 0`.
+         """
+-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
++        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
+         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+         g_mat, vv_mat = _resolve_g_And_vv(
+             sp,
+@@ -262,18 +299,15 @@ class SectorDecomposition:
+             raise SectorConservationError(
+                 f"Spin-1/2 U(1)_Sz decomposition does not apply to model family {sp.family!r}."
+             )
++        from .ftlm import _compact_vacancy_pauli_table
++
+         h_tab, _, _ = build_pauli_hamiltonian(sp)
++        h_tab = _compact_vacancy_pauli_table(h_tab, sp)  # a removed site leaves no free spin behind
+         n_sites = int(h_tab.num_qubits)
+         if n_sites > 20:
+             raise ValueError(
+                 f"Full U(1)_Sz enumeration across all magnetization sectors requires P <= 20 (got P = {n_sites})."
+             )
+-        n_vac = len(set(sp.vacancy_sites or ()))
+-        if n_vac and n_sites > int(sp.resolved_n_sites()) - n_vac and not sp.is_custom_spin_lattice:
+-            raise ValueError(
+-                f"The sector decomposition of {sp.family!r} keeps a removed site as a free spin (R ln 2 of entropy per vacancy); "
+-                "use run_ftlm_thermodynamics, or a custom_spin_lattice without the site."
+-            )
+ 
+         # Condition A: Exact polynomial-time algebraic verification of ||[H, S_tot^z]||_HS == 0!
+         # In the Pauli representation, [P_m, sum_j Z_j] == 0 for every independent Pauli string iff wait:
+@@ -441,36 +475,20 @@ class SectorDecomposition:
+         # Lattice coordinates
+         has_explicit_positions = True
+         if sp.site_positions is not None:
+-            pos_raw = np.asarray(sp.site_positions, dtype=np.float64)
+-            if pos_raw.ndim == 1:
+-                pos_raw = pos_raw.reshape(-1, 1)
+-            vac = set(int(v) for v in (sp.vacancy_sites or ()))
+-            if vac and pos_raw.shape[0] == n_sites + len(vac):
+-                active = [i for i in range(pos_raw.shape[0]) if i not in vac]
+-                pos = pos_raw[active].copy()
+-            elif pos_raw.shape[0] == n_sites:
+-                pos = pos_raw.copy()
+-            else:
+-                raise ValueError(
+-                    f"site_positions has {pos_raw.shape[0]} rows, expected {n_sites} active sites."
+-                )
++            pos = np.asarray(sp.site_positions, dtype=np.float64)
++            if pos.ndim == 1:
++                pos = pos.reshape(-1, 1)
+         elif sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
+-            hc = KitaevHoneycombModel(sp.l1, sp.l2)
+-            a1 = np.array([1.0, 0.0], dtype=np.float64)
+-            a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+-            tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
+-            pos = np.zeros((n_sites, 2), dtype=np.float64)
+-            for r1 in range(sp.l1):
+-                for r2 in range(sp.l2):
+-                    pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
+-                    pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
++            pos = _honeycomb_positions(sp.l1, sp.l2)
+         elif sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+             pos = sp.to_frustrated_2d_model().site_positions.copy()
+         elif sp.family in ("custom_spin_lattice", "custom_graph"):
+             has_explicit_positions = False
+             pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+         else:
+-            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
++            n_full = int(sp.P)
++            pos = np.arange(n_full, dtype=np.float64).reshape(n_full, 1)
++        pos = _positions_of_kept_sites(pos, sp, n_sites)
+ 
+         return cls(
+             symmetry_kind="u1_sz",
+@@ -876,15 +894,7 @@ class SectorDecomposition:
+                 f"Kitaev flux sector block leakage {leak_metric:.4e} meV exceeded tolerance."
+             )
+ 
+-        hc = KitaevHoneycombModel(sp.l1, sp.l2)
+-        a1 = np.array([1.0, 0.0], dtype=np.float64)
+-        a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+-        tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
+-        pos = np.zeros((p_qubits, 2), dtype=np.float64)
+-        for r1 in range(sp.l1):
+-            for r2 in range(sp.l2):
+-                pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
+-                pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
++        pos = _positions_of_kept_sites(_honeycomb_positions(sp.l1, sp.l2), sp, p_qubits)
+ 
+         return cls(
+             symmetry_kind="kitaev_z2_flux",
+@@ -1276,7 +1286,7 @@ class SectorDecomposition:
+         """
+         from .jkgamma import deduplicate_pauli_terms
+ 
+-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
++        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
+         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+         g_mat, vv_mat = _resolve_g_And_vv(
+             sp,
+diff --git a/src/equipoise/symmetry.py b/src/equipoise/symmetry.py
+index 92b73ba..62e4049 100644
+--- a/src/equipoise/symmetry.py
++++ b/src/equipoise/symmetry.py
+@@ -70,7 +70,7 @@ from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb, deduplicate_paul
+ from .lab import SolverRefusalError, SpinModelSpec, build_pauli_hamiltonian
+ from .lattice_graph import CrystalSpinGraph, FermionGraphModel
+ from .resonance import nv_stray_field_t1_rate
+-from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv
++from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv, _spec_in_user_site_order
+ from .single_ion import spin_matrices
+ from .stm import scoped_solver_run, stm_check_stopped
+ from .thermo_dynamics import (
+@@ -1429,6 +1429,7 @@ def _discover_symmetries_impl(
+         sp = SpinModelSpec.from_dict(dict(model_or_spec))
+     else:
+         raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r} for discover_symmetries.")
++    sp = _spec_in_user_site_order(sp)
+ 
+     e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
+     notes: List[str] = []
+@@ -2640,6 +2641,7 @@ def build_irrep_decomposition(
+         sp = SpinModelSpec.from_dict(dict(model_or_spec))
+     else:
+         raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r}.")
++    sp = _spec_in_user_site_order(sp)
+ 
+     disc = discover_symmetries(sp, energy_unit=energy_unit, tol=tol)
+     if disc.total_hilbert_dim > int(max_hilbert_dim):
+@@ -4871,6 +4873,10 @@ class SymmetryReducedSolver:
+             from .jkgamma import CRYST_TO_CUBIC_MATRIX
+ 
+             rot_ls = CRYST_TO_CUBIC_MATRIX.copy()  # q in the (a, b, c*) axes of the layer, spins in the cubic axes
++        from .thermo_dynamics import _resolve_source_sites
++
++        # Like the other dynamics functions: the result counts the sites of the full lattice, vacancies included.
++        site_numbers = _resolve_source_sites(dyn_dec.original_spec, n_s, "all", ())[1]
+         res = FiniteTDynamicsResult(
+             _lattice_to_spin_rotation=rot_ls,
+             method_used="symmetry_irrep_lehmann",
+@@ -4885,7 +4891,7 @@ class SymmetryReducedSolver:
+             times_meV_inv=times,
+             omegas_meV=omegas,
+             q_vectors=qs,
+-            source_sites=auto_srcs,
++            source_sites=tuple(site_numbers[c] for c in auto_srcs),
+             components=comp_names,
+             eta_broadening_meV=eta_val,
+             wightman_qt=gw_qt_sel,
+@@ -4921,6 +4927,8 @@ class SymmetryReducedSolver:
+             _site_positions=pos_use.copy(),
+             _period_vecs=period_vecs_sym,
+             _is_ti_cluster=is_ti_sym,
++            _compact_source_sites=tuple(auto_srcs),
++            site_numbers=site_numbers,
+         )
+         res.symmetry_certificate = dyn_dec.certificate.to_dict()  # type: ignore[attr-defined]
+         res.selection_rule_stats = {  # type: ignore[attr-defined]
+diff --git a/src/equipoise/thermo_dynamics.py b/src/equipoise/thermo_dynamics.py
+index b4e58df..c9e9fdc 100644
+--- a/src/equipoise/thermo_dynamics.py
++++ b/src/equipoise/thermo_dynamics.py
+@@ -1707,6 +1707,9 @@ class FiniteTDynamicsResult:
+     _is_ti_cluster: bool = False
+     _lattice_to_spin_rotation: np.ndarray | None = None  # from the axes of q to the spin axes (None: the same axes)
+     _compact_source_sites: Tuple[int, ...] | None = None
++    # Column k on the last axis of `wightman_spacetime` and `wightman_tensor_spacetime` is the site `site_numbers[k]`
++    # of the full lattice (vacancies are left out; `optimize_1d_ordering` changes the order).
++    site_numbers: Tuple[int, ...] | None = None
+ 
+     def compute_nmr_t1(
+         self,
+@@ -1868,6 +1871,7 @@ class FiniteTDynamicsResult:
+             "omegas_meV": self.omegas_meV.tolist(),
+             "q_vectors": self.q_vectors.tolist(),
+             "source_sites": list(self.source_sites),
++            "site_numbers": None if self.site_numbers is None else list(self.site_numbers),
+             "components": list(self.components),
+             "eta_broadening_meV": self.eta_broadening_meV,
+             "sqw_total": self.sqw_total.tolist(),
+@@ -2698,6 +2702,7 @@ def exact_lehmann_dynamical_spin_correlations(
+         _period_vecs=period_vecs_ex,
+         _is_ti_cluster=is_ti_ex,
+         _compact_source_sites=srcs,
++        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
+     )
+ 
+ 
+@@ -3383,6 +3388,7 @@ def run_finite_t_spin_dynamics(
+         _period_vecs=period_vecs_tfd,
+         _is_ti_cluster=is_ti_tfd,
+         _compact_source_sites=srcs,
++        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
+     )
+ 
+ 
+diff --git a/src/equipoise/tpq.py b/src/equipoise/tpq.py
+index 42ccf6d..bb0d43c 100644
+--- a/src/equipoise/tpq.py
++++ b/src/equipoise/tpq.py
+@@ -2855,6 +2855,7 @@ def run_tpq_dynamical_correlations(
+         _period_vecs=period_vecs_tpq,
+         _is_ti_cluster=is_ti_tpq,
+         _compact_source_sites=srcs,
++        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
+     )
+ 
+ 
+diff --git a/tests/test_wp63_audit_regressions.py b/tests/test_wp63_audit_regressions.py
+new file mode 100644
+index 0000000..428b490
+--- /dev/null
++++ b/tests/test_wp63_audit_regressions.py
+@@ -0,0 +1,276 @@
++"""
++Regression tests of the WP63 repairs (V41-1 to V41-9): vacancies and `optimize_1d_ordering` in the sector and symmetry
++solvers, the symmetry report of `analyze_model`, and the site numbers of the dynamics results.
++
++The references come from `tests/exact_reference.py`, which imports nothing from the package.
++"""
++
++import sys
++import unittest
++import warnings
++from pathlib import Path
++
++import numpy as np
++
++import equipoise as eq
++from equipoise.sectors import InterSectorOperator, SectorDecomposition, SectorResolvedThermalSolver
++from equipoise.symmetry import SymmetryReducedSolver
++from equipoise.verification import assert_falsifiable, within
++
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++from exact_reference import (  # noqa: E402
++    CHI_EMU,
++    KB_MEV_PER_K,
++    R_GAS,
++    FockModel,
++    SpinCluster,
++    boltzmann,
++    chain_bonds,
++    hop,
++    kubo_susceptibility,
++    number,
++)
++
++TOL = 1.0e-6  # both sides are full diagonalisations in double precision; the wrong answers below differ by more than 1e-3
++
++
++def _beta(temperature):
++    return 1.0 / (KB_MEV_PER_K * temperature)
++
++
++def _mean(cluster, op, temperature):
++    e, u = cluster.eigh()
++    w = boltzmann(e, _beta(temperature))
++    return complex(np.einsum("n,an,ab,bn->", w, u.conj(), op, u))
++
++
++def _static(cluster, q, pos, temperature, axis=2, connected=False):
++    """`<O^dag O>` with `O = N^(-1/2) sum_j exp(-i q r_j) S_j`; `pos` has one row per spin that is left."""
++    op = sum(np.exp(-1j * np.dot(q, pos[k])) * cluster.spin(k, axis) for k in range(cluster.n)) / np.sqrt(cluster.n)
++    out = _mean(cluster, op.conj().T @ op, temperature).real
++    return out - (abs(_mean(cluster, op, temperature)) ** 2 if connected else 0.0)
++
++
++def _static_from_sectors(dec, q, temperature):
++    """The same number from the sectors, positions and momentum operator of the package."""
++    op = InterSectorOperator.u1_spin_z_q(dec, q)
++    eig = [np.linalg.eigh(s.build_dense_h_meV()) for s in dec.sectors]
++    e0 = min(e[0] for e, _ in eig)
++    w = [np.exp(-_beta(temperature) * (e - e0)) for e, _ in eig]
++    z = sum(x.sum() for x in w)
++    return sum(float((np.abs(b.build_dense_block() @ eig[b.src_index][1]) ** 2).sum(0) @ w[b.src_index]) for b in op.blocks) / z
++
++
++class _Graph:
++    """A connected graph of six spins with XXZ bonds and fields that `optimize_1d_ordering` reorders."""
++
++    def __init__(self, seed, n=6):
++        self.n, rng = n, np.random.default_rng([63, seed])
++        for _ in range(200):
++            path = rng.permutation(n)
++            bonds = {frozenset((int(path[i]), int(path[i + 1]))) for i in range(n - 1)}
++            while len(bonds) < n + 1:
++                bonds.add(frozenset(int(x) for x in rng.choice(n, 2, replace=False)))
++            self.bonds = [(*sorted(b), np.diag(rng.uniform(0.5, 1.6, 2)[[0, 0, 1]])) for b in sorted(bonds, key=sorted)]
++            self.pos = np.c_[np.arange(n), rng.uniform(0.0, 0.6, n)]
++            self.fields = np.c_[np.zeros((n, 2)), rng.uniform(-0.8, 0.8, n)]
++            self.order = [int(x) for x in self.spec(ordering=True).to_spin_graph().mps_to_orig]
++            if sum(o != i for i, o in enumerate(self.order)) >= n - 1:
++                return
++        raise RuntimeError("no graph was reordered")
++
++    def spec(self, vac=None, ordering=False, fields=True):
++        meta = {"metadata": {"local_fields": self.fields.tolist()}} if fields else {}
++        return eq.SpinModelSpec(
++            family="custom_spin_lattice", n_sites=self.n, site_positions=self.pos.tolist(), vacancy_sites=vac,
++            custom_bonds=[(i, j, a.tolist()) for i, j, a in self.bonds], optimize_1d_ordering=ordering, **meta,
++        )
++
++    def own(self, vac=()):
++        return SpinCluster(self.n, self.bonds, self.fields, vacancies=vac)
++
++
++class TestWP63SectorDecomposition(unittest.TestCase):
++    def test_vacancy_leaves_no_spin_behind(self):
++        for seed, vac in ((1, (2,)), (2, (0, 4))):
++            g = _Graph(seed)
++            own, t, q = g.own(vac), 6.0, np.array([1.1, 0.7])
++            dec = SectorDecomposition.from_spec(g.spec(vac))
++            res = SectorResolvedThermalSolver(dec).solve([t])
++            e, _ = own.eigh()
++            w = boltzmann(e, _beta(t))
++            entropy = -float(w @ np.log(w)) / own.n
++            chi = CHI_EMU * kubo_susceptibility(own.eigh(), own.moment(2) * 2.0, own.moment(2) * 2.0, _beta(t)) / own.n
++            # analytic: one idle spin per vacancy adds ln 2 to the entropy of the cluster, divided by the spins it then counts
++            idle = (entropy * own.n + len(vac) * np.log(2.0)) / g.n
++            with self.subTest(vac=vac):
++                self.assertEqual(sum(s.dim for s in dec.sectors), 2**own.n)
++                got = float(res.entropy_J_per_mol_K[0]) / R_GAS
++                assert_falsifiable(lambda ref: within(abs(got - ref), TOL), entropy, idle, what="entropy per spin")
++                self.assertTrue(within(abs(float(res.chi_kubo_tensor_emu_per_mol[0, 2, 2]) / chi - 1.0), TOL))
++                self.assertTrue(within(abs(_static_from_sectors(dec, q, t) - _static(own, q, g.pos[own.active], t)), TOL))
++
++    def test_internal_order_does_not_move_the_spins(self):
++        for seed in (3, 4):
++            g = _Graph(seed)
++            own, t, q = g.own(), 5.0, np.array([1.3, 0.4])
++            got = _static_from_sectors(SectorDecomposition.from_spec(g.spec(ordering=True)), q, t)
++            right, moved = _static(own, q, g.pos, t), _static(own, q, g.pos[np.argsort(g.order)], t)
++            with self.subTest(seed=seed):
++                assert_falsifiable(lambda ref: within(abs(got - ref), TOL), right, moved, what="S^z(q) of a reordered graph")
++
++    def test_ring_with_a_vacancy_keeps_its_positions(self):
++        n, t = 7, 9.0
++        for vac in ((2,), (1, 4)):
++            own = SpinCluster(n, [(i, j, np.eye(3)) for i, j in chain_bonds(n, True)], vacancies=vac)
++            spec = eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=n, J=1.0, bc_x="periodic", vacancy_sites=vac)
++            dec = SectorDecomposition.from_spec(spec)
++            q = np.array([4.0 * np.pi / n])
++            got = _static_from_sectors(dec, float(q[0]), t)
++            right, squeezed = (_static(own, q, np.reshape(p, (-1, 1)), t) for p in (own.active, range(own.n)))
++            with self.subTest(vac=vac):
++                assert_falsifiable(lambda ref: within(abs(got - ref), TOL), right, squeezed, what="S^z(q) of a diluted ring")
++
++    def test_orbital_numbers_of_a_reordered_graph(self):
++        # own Green's function G_kk(i w_0) for mu = 0 in the full Fock space of four orbitals
++        n, u, t = 4, 3.0, 12.0
++        hops = [(0, 2, 1.1), (2, 1, 0.7), (1, 3, 1.4)]
++        terms = [x for i, j, a in hops for s in (0, 1) for x in hop(2 * i + s, 2 * j + s, -a)]
++        terms += [(u, number(2 * k) + number(2 * k + 1)) for k in range(n)]
++        fock = FockModel(2 * n, terms)
++        e, v = np.linalg.eigh(fock.hamiltonian())
++        w = boltzmann(e, _beta(t))
++
++        def greens(k):
++            m = np.abs(v.conj().T @ fock.operator([(1.0, [(2 * k, False)])]) @ v) ** 2
++            return complex((m * (w[:, None] + w[None, :]) / (1j * np.pi / _beta(t) + e[:, None] - e[None, :])).sum())
++
++        spec = eq.SpinModelSpec(
++            family="custom_fermion_lattice", n_sites=n, custom_hoppings=hops, U=u, n_up=2, n_down=2, optimize_1d_ordering=True
++        )
++        order = [int(x) for x in spec.to_fermion_graph().mps_to_orig]
++        solver = SectorResolvedThermalSolver(SectorDecomposition.from_spec(spec))
++        moved = [k for k in range(n) if order[k] != k and abs(greens(k) - greens(order[k])) > 1.0e-3]
++        self.assertTrue(moved)
++        for k in moved:
++            got = complex(np.ravel(solver.solve_fermionic_greens([t], orbitals=[k], n_matsubara=1).greens_matsubara)[0])
++            assert_falsifiable(lambda ref: within(abs(got - ref), TOL), greens(k), greens(order[k]), what=f"G of orbital {k}")
++
++    def test_honeycomb_with_a_vacancy(self):
++        # own bonds: A(r) = 2 (2 r1 + r2), B = A + 1; z in the cell, x to r + a1, y to r + a2
++        def site(a, b):
++            return 2 * ((a % 2) * 2 + b % 2)
++
++        cells = [(a, b) for a in (0, 1) for b in (0, 1)]
++        t, vac = 5.0, (3,)
++        for family in ("kitaev_honeycomb", "jkgamma_j3", "kitaev_heisenberg"):
++            kitaev = family == "kitaev_honeycomb"
++            k = np.array([0.7, 1.1, 1.5]) if kitaev else np.zeros(3)
++            bonds = []
++            for a, b in cells:
++                for c, (x, y) in enumerate(((a + 1, b), (a, b + 1), (a, b))):
++                    bonds.append((site(a, b), site(x, y) + 1, np.diag((0.0 if kitaev else 0.9) + k * (np.arange(3) == c))))
++            own = SpinCluster(8, bonds, vacancies=vac)
++            kw = dict(Kx=k[0], Ky=k[1], Kz=k[2]) if kitaev else dict(K=0.0, J=0.9)
++            dec = SectorDecomposition.from_spec(eq.SpinModelSpec(family=family, l1=2, l2=2, bc_x="periodic", bc_y="periodic", vacancy_sites=vac, **kw))
++            res = SectorResolvedThermalSolver(dec).solve([t], compute_susceptibility=False)
++            w = boltzmann(own.eigh()[0], _beta(t))
++            entropy = -float(w @ np.log(w))
++            got = float(res.entropy_J_per_mol_K[0]) / R_GAS
++            with self.subTest(family=family):
++                assert_falsifiable(
++                    lambda ref: within(abs(got - ref), TOL), entropy / 7.0, (entropy + np.log(2.0)) / 8.0, what="entropy per spin"
++                )
++                self.assertEqual(dec.site_positions.shape, (7, 2))
++
++
++class TestWP63SymmetrySolver(unittest.TestCase):
++    GRID = dict(omegas_meV=np.linspace(-6.0, 6.0, 7), t_max_meV_inv=0.02, dt_meV_inv=0.02, observable="spin")
++
++    def test_internal_order_does_not_move_the_spins(self):
++        for seed in (5, 6):
++            g = _Graph(seed)
++            own, t, q = g.own(), 5.0, np.array([1.3, 0.4])
++            res = SymmetryReducedSolver(g.spec(ordering=True)).solve_dynamical_correlations([t], q_vectors=[q.tolist()], **self.GRID)
++            got = float(np.asarray(res.wightman_tensor_qt)[0, 2, 2, 0, 0].real)
++            right, moved = (_static(own, q, p, t, connected=True) for p in (g.pos, g.pos[np.argsort(g.order)]))
++            with self.subTest(seed=seed):
++                assert_falsifiable(lambda ref: within(abs(got - ref), TOL), right, moved, what="S^z(q) of a reordered graph")
++
++    def test_source_sites_count_the_full_lattice(self):
++        g, vac, t = _Graph(7), (1,), 5.0
++        own = g.own(vac)
++        res = SymmetryReducedSolver(g.spec(vac)).solve_dynamical_correlations([t], q_vectors=[[1.0, 0.0]], **self.GRID)
++        self.assertEqual(list(res.source_sites), own.active)
++        self.assertEqual(list(res.site_numbers), own.active)
++        rows = np.asarray(res.wightman_tensor_spacetime)[0, 2, 2, :, 0].real
++        mean = [_mean(own, own.spin(k, 2), t).real for k in range(own.n)]
++        for i, a in enumerate(res.source_sites):
++            k = own.active.index(a)
++            ref = [_mean(own, own.spin(j, 2) @ own.spin(k, 2), t).real - mean[j] * mean[k] for j in range(own.n)]
++            self.assertTrue(within(float(np.abs(rows[i] - ref).max()), TOL))
++
++
++class TestWP63SymmetryReport(unittest.TestCase):
++    def _report(self, **kw):
++        return eq.analyze_model(eq.SpinModelSpec(**kw))["symmetries"]
++
++    def test_kramers_counts_the_spins_that_are_left(self):
++        g = _Graph(8)
++        for vac in (None, (0,), (1, 4)):
++            left = 6 - len(vac or ())
++            # analytic: Kramers' theorem, an odd number of spins 1/2 and time reversal
++            self.assertEqual(eq.analyze_model(g.spec(vac, fields=False))["symmetries"]["kramers_degeneracy_guaranteed"], left % 2 == 1)
++            for family, size in (("triangular_2d", dict(l1=3, l2=2)), ("kagome_2d", dict(l1=2, l2=1))):
++                with self.subTest(family=family, vac=vac):
++                    s = self._report(family=family, J=1.0, bc_x="open", bc_y="open", vacancy_sites=vac, **size)
++                    self.assertTrue(s["time_reversal_invariant"])
++                    self.assertEqual(s["kramers_degeneracy_guaranteed"], left % 2 == 1)  # analytic: Kramers' theorem
++
++    def test_electrons(self):
++        # analytic: U and hopping conserve the total spin and time reversal, a Zeeman field breaks both; Kramers' theorem holds
++        # for an odd number of electrons with spin, never without spin
++        ring = dict(l1=2, l2=2, boundary="open")
++        for family, size in (("hubbard_1d", dict(n_sites=4)), ("hubbard_2d", ring), ("anderson_impurity_1d", dict(n_sites=4))):
++            for n_up, n_down in ((2, 1), (2, 2)):
++                s = self._report(family=family, t=1.0, U=4.0, n_up=n_up, n_down=n_down, **size)
++                with self.subTest(family=family, electrons=n_up + n_down):
++                    self.assertTrue(s["su2_spin_rotation_conserved"])
++                    self.assertTrue(s["time_reversal_invariant"])
++                    self.assertEqual(s["kramers_degeneracy_guaranteed"], (n_up + n_down) % 2 == 1)
++        s = self._report(family="hubbard_1d", n_sites=4, t=1.0, U=4.0, n_up=2, n_down=1, hz=0.4)
++        self.assertEqual([s["su2_spin_rotation_conserved"], s["time_reversal_invariant"], s["kramers_degeneracy_guaranteed"]], [False] * 3)
++        for n in (4, 5):
++            s = self._report(family="tv_chain_1d", n_sites=n, t=1.0, V=1.0, n_elec=2)
++            self.assertEqual([s["time_reversal_invariant"], s["kramers_degeneracy_guaranteed"]], [True, False])
++
++
++class TestWP63SiteNumbers(unittest.TestCase):
++    def test_arrays_per_site_name_their_sites(self):
++        g, t = _Graph(9), 5.0
++        own, spec = g.own(), g.spec(ordering=True)
++        grid = dict(q_vectors=[[0.9, 0.7]], omegas_meV=np.linspace(-8.0, 8.0, 9))
++        steps = dict(t_max_meV_inv=0.02, dt_meV_inv=0.02)
++        ground = own.eigh()[1][:, 0]
++        spin = np.array([(ground.conj() @ own.spin(k, 2) @ ground).real for k in range(own.n)])
++        with warnings.catch_warnings():
++            warnings.simplefilter("ignore")
++            cold = eq.run_zero_t_mps_dynamical_structure_factor(spec, method="exact_lanczos_ed", **grid)
++            moving = eq.run_zero_t_mps_dynamical_structure_factor(spec, method="tdvp2", **grid, **steps)
++            warm = eq.run_finite_t_spin_dynamics(spec, [t], method="exact_lehmann", observable="spin", source_sites=[2], **grid, **steps)
++            sampled = eq.run_tpq_dynamical_correlations(spec, [t], observable="spin", n_samples=2, **grid, **steps)
++        got = np.asarray(cold.audit["site_spin_expectation"])[:, 2]
++        numbers = list(cold.audit["site_numbers"])
++        assert_falsifiable(lambda o: within(float(np.abs(got - spin[o]).max()), 1.0e-5), numbers, list(range(own.n)), what="site_numbers at T = 0")
++        self.assertEqual(sorted(moving.audit["site_numbers"]), list(range(own.n)))
++        self.assertEqual(sorted(sampled.site_numbers), list(range(own.n)))
++        mean = [_mean(own, own.spin(k, 2), t).real for k in range(own.n)]
++        ref = np.array([_mean(own, own.spin(j, 2) @ own.spin(2, 2), t).real - mean[j] * mean[2] for j in range(own.n)])
++        row = np.asarray(warm.wightman_tensor_spacetime)[0, 2, 2, 0, 0].real
++        assert_falsifiable(
++            lambda o: within(float(np.abs(row - ref[o]).max()), 1.0e-5), list(warm.site_numbers), list(range(own.n)), what="site_numbers at T > 0"
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
