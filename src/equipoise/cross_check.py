@@ -430,24 +430,7 @@ class FiniteTComparisonReport:
 
 
 def _resolve_g_zz(sp: SpinModelSpec) -> float:
-    if (
-        isinstance(sp.metadata, Mapping)
-        and isinstance(sp.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in sp.metadata["operator_dictionary"]
-    ):
-        g_mat = np.asarray(sp.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-        return float(np.linalg.norm(g_mat[:, 2]))
-    exp_keys = set(sp.metadata.get("explicit_keys", [])) if isinstance(sp.metadata, Mapping) else set()
-    if (
-        abs(float(sp.g_ab) - 1.0) > 1.0e-15
-        or abs(float(sp.g_c) - 1.0) > 1.0e-15
-        or "g_ab" in exp_keys
-        or "g_c" in exp_keys
-    ):
-        g_raw = sp.resolved_g_tensor()
-        g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
-        return float(np.linalg.norm(g_mat[:, 2]))
-    return 2.0
+    return float(np.linalg.norm(sp.moment_g_tensor()[:, 2]))
 
 
 def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:

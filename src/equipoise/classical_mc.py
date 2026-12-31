@@ -417,10 +417,8 @@ class ClassicalSpinLattice:
 
         if g_tensor_override is not None:
             g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-        elif abs(sp.g_ab - 1.0) > 1.0e-15 or abs(sp.g_c - 1.0) > 1.0e-15:
-            g_phys = sp.resolved_g_tensor()
         else:
-            g_phys = 2.0 * np.eye(3, dtype=np.float64)
+            g_phys = sp.moment_g_tensor()
 
         # Effective Zeeman vector h_eff [meV] in `-h_eff . S_i`:
         #   - If physical `field_tesla` is supplied: h_eff = MUB_MEV_PER_T * (B_T @ g_phys)

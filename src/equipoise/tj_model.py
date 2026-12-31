@@ -894,8 +894,18 @@ class TJLatticeModel:
         meta: Dict[str, Any] = {}
         if self._raw_site_potentials is not None:
             meta["onsite_potentials"] = list(self._raw_site_potentials)
-        if any(abs(float(x)) > 0.0 for x in self.layer_fields):
-            meta["layer_fields"] = [float(x) for x in self.layer_fields]
+        layer_f = np.array([self.layer_fields[self.site_coords(k)[2]] for k in range(self.n_sites)], dtype=np.float64)
+        hz_out = self.hz
+        if np.array_equal(self.site_hz, self.hz + layer_f):
+            if np.any(layer_f):
+                meta["layer_fields"] = [float(x) for x in self.layer_fields]
+        elif float(np.ptp(self.site_hz)) <= 1.0e-13 * float(np.max(np.abs(self.site_hz))):
+            hz_out = float(self.site_hz[0])
+        else:  # e.g. layer fields after the removal of a vacancy: a specification has no field for each site of such a cluster
+            raise ValueError(
+                f"The fields along z differ from site to site ({[round(float(x), 6) for x in self.site_hz]}); a t-J specification "
+                "can only hold a uniform field and fields of whole layers."
+            )
         if self.custom_mode:
             custom_bonds_out: List[Any] = []
             if not self._derived_custom_exchange:
@@ -921,8 +931,8 @@ class TJLatticeModel:
             }
             if self.U_parent_input is not None:
                 spec_kw_c["U_parent"] = self.U_parent_input
-            if abs(self.hx) > 0.0 or abs(self.hz) > 0.0:
-                spec_kw_c["B_cubic"] = (self.hx, 0.0, self.hz)
+            if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
+                spec_kw_c["B_cubic"] = (self.hx, 0.0, hz_out)
             if self._has_explicit_positions:
                 spec_kw_c["site_positions"] = self.positions.tolist()
             meta["explicit_keys"] = sorted(spec_kw_c.keys())
@@ -960,8 +970,8 @@ class TJLatticeModel:
             spec_kw["U_parent"] = self.U_parent_input
         if self._explicit_layer_potentials:
             spec_kw["layer_potentials"] = list(self.layer_potentials)
-        if abs(self.hx) > 0.0 or abs(self.hz) > 0.0:
-            spec_kw["B_cubic"] = (self.hx, 0.0, self.hz)
+        if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
+            spec_kw["B_cubic"] = (self.hx, 0.0, hz_out)
         if self._has_explicit_positions:
             spec_kw["site_positions"] = self.positions.tolist()
         meta["explicit_keys"] = sorted(spec_kw.keys())
@@ -1339,9 +1349,15 @@ class TJLatticeModel:
         mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
         d_mpo_comp = mpo_mev.max_bond_dim
         e_typ = max(0.25, escale * max(abs(self.t), abs(self.t_perp), abs(self.J), abs(self.J_perp), 0.5))
-        has_hx = abs(self.hx) > 1.0e-15 or abs(db_vec[0]) > 1.0e-15 or abs(db_vec[1]) > 1.0e-15
-        iso_exch = abs(self.hz) <= 1.0e-15 and not any(abs(x) > 1.0e-15 for x in self.layer_fields) and not has_hx and abs(db_vec[2]) <= 1.0e-15
-        mag_comm = (bool(iso_exch), bool(iso_exch), bool(not has_hx))
+        # Hopping and exchange are isotropic, so M_a = g_a . S_tot commutes with H exactly when the row g_a of the g tensor is
+        # parallel to the field h_i (here in meV) on every site.
+        h_sites = escale * np.column_stack([np.full(n, self.hx), np.zeros(n), self.site_hz]) + MUB_MEV_PER_T * (db_vec @ g_mat)
+        tol_h = 1.0e-13 * e_typ
+        has_hx = bool(np.any(np.abs(h_sites[:, :2]) > tol_h))
+        mag_comm = tuple(
+            bool(np.max(np.abs(np.cross(g_mat[alpha], h_sites))) <= tol_h * float(np.linalg.norm(g_mat[alpha])))
+            for alpha in range(3)
+        )
         return _ExtractedPhysicalHamiltonian(
             num_sites=n,
             local_space=sp,
@@ -1352,7 +1368,7 @@ class TJLatticeModel:
             mpo_meV=mpo_mev,
             mag_site_ops_muB=mag_ops,  # type: ignore[arg-type]
             mag_mpos_muB=(None, None, None),
-            mag_commutes_with_h=mag_comm,
+            mag_commutes_with_h=mag_comm,  # type: ignore[arg-type]
             is_nearest_neighbor_1d=False,
             conserves_u1_sz=bool(not has_hx),
             energy_scale_typical_meV=e_typ,
@@ -2230,8 +2246,7 @@ class TJLatticeModel:
         spin_gap: float | None = None
         if (
             compute_spin_gap
-            and abs(self.hz) <= 1.0e-14
-            and not any(abs(x) > 1.0e-14 for x in self.layer_fields)
+            and not np.any(np.abs(self.site_hz) > 1.0e-14)
             and self.n_up == self.n_down
             and self.n_down >= 1
             and (self.n_elec <= self.n_sites)
@@ -3523,7 +3538,7 @@ def _run_tj_purification_thermodynamics_impl(
 
     # Check if S_tot^z commutes with H; if hx != 0, evaluate Kubo chi_zz via centered finite-field +-dB_z
     need_ff_kubo = not bool(ext0.mag_commutes_with_h[2])
-    has_z_bias = abs(base.hz) > 1.0e-15 or any(abs(x) > 1.0e-15 for x in base.layer_fields)
+    has_z_bias = bool(np.any(np.abs(base.site_hz) > 1.0e-15))
     kt_min = 1.0 / float(betas_asc[-1])
     db_T = (
         float(finite_field_delta_T)
@@ -3853,7 +3868,7 @@ def run_tj_thermodynamics(
     method: str = "auto",
     ensemble: str = "canonical_n",
     energy_scale_meV: float = 1.0,
-    g_z: float = 2.0,
+    g_z: float | None = None,
     n_samples: int = 8,
     n_deflate: int = 4,
     seed: int = 42,
@@ -3879,6 +3894,8 @@ def run_tj_thermodynamics(
         `method="ctpq"` ($O(D)$-memory Bessel-Chebyshev canonical TPQ with Jackknife 1-sigma errors),
         or `method="purification"` (sign-problem-free C++20 RCM + FSA-compressed imaginary-time TDVP
         thermofield-double MPS purification up to `N = 24--48` sites, also supporting `hx != 0`!).
+
+    `g_z` enters `chi_spin_zz`; by default it is the `g_c` of a specification that gives one, otherwise 2.
     """
     from .lab import SolverRefusalError
     from .tpq import _estimate_spectral_bounds_3term_py, _scaled_bessel_i_series_py
@@ -3891,6 +3908,8 @@ def run_tj_thermodynamics(
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
+    if g_z is None:
+        g_z = 2.0 if base is model_or_spec else float(model_or_spec.moment_g_tensor()[2, 2])
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)

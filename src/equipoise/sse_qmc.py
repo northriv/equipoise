@@ -545,16 +545,8 @@ def _extract_raw_uniform_field_bonds_and_geometry(
 
     if g_tensor_override is not None:
         g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(sp.metadata, Mapping)
-        and sp.metadata.get("g_tensor_override") is not None
-    ):
-        g_phys = np.asarray(sp.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
-    elif abs(sp.g_ab - 1.0) > 1.0e-15 or abs(sp.g_c - 1.0) > 1.0e-15:
-        g_raw = sp.resolved_g_tensor()
-        g_phys = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
     else:
-        g_phys = 2.0 * np.eye(3, dtype=np.float64)
+        g_phys = sp.moment_g_tensor()
 
     b_hat: np.ndarray | None = None
     if field_tesla is not None:

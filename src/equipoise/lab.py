@@ -1188,7 +1188,13 @@ class SpinModelSpec:
     def is_tj_lattice(self) -> bool:
         return self.family == "tj_lattice"
 
+    def _require_family(self, method: str, *families: str) -> None:
+        """A conversion to one kind of model must not read the fields of another kind as if they were its own."""
+        if self.family not in families:
+            raise ValueError(f"{method}() needs a specification of family {' or '.join(map(repr, families))}, not {self.family!r}.")
+
     def to_spin_graph(self) -> Any:
+        self._require_family("to_spin_graph", "custom_spin_lattice")
         from .lattice_graph import CrystalSpinGraph
 
         bonds_in = list(self.custom_bonds or ())
@@ -1225,6 +1231,7 @@ class SpinModelSpec:
         )
 
     def to_fermion_graph(self) -> Any:
+        self._require_family("to_fermion_graph", "custom_fermion_lattice")
         from .lattice_graph import FermionGraphModel
 
         hops_in = list(self.custom_hoppings or ())
@@ -1387,6 +1394,7 @@ class SpinModelSpec:
         return lx, ly, nl
 
     def to_multilayer_hubbard_model(self) -> MultilayerHubbardModel:
+        self._require_family("to_multilayer_hubbard_model", "multilayer_hubbard_2d")
         if self.vacancy_sites:
             raise ValueError("vacancy_sites is not supported on multilayer_hubbard_2d.")
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
@@ -1436,6 +1444,7 @@ class SpinModelSpec:
         return int(self.l1), 1 if chain else int(self.l2), nl
 
     def to_tj_model(self) -> TJLatticeModel:
+        self._require_family("to_tj_model", "tj_lattice")
         b_vec = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
         eff_b = float(self.mu_b) * (b_vec @ self.resolved_g_tensor())
         # t-J is U(1)_z spin-rotation invariant; rotating (Bx_eff, By_eff, Bz_eff) around z maps By into Bx_eff = hypot(Bx, By).
@@ -1741,6 +1750,7 @@ class SpinModelSpec:
         return bx_eff, by_eff, bz_eff
 
     def to_kondo_lattice_model(self) -> KondoLatticeChain:
+        self._require_family("to_kondo_lattice_model", "kondo_lattice_1d")
         if self.vacancy_sites:
             raise ValueError("vacancy_sites is not supported on kondo_lattice_1d.")
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
@@ -1775,6 +1785,7 @@ class SpinModelSpec:
         )
 
     def to_periodic_anderson_model(self) -> PeriodicAndersonChain:
+        self._require_family("to_periodic_anderson_model", "periodic_anderson_1d")
         if self.vacancy_sites:
             raise ValueError("vacancy_sites is not supported on periodic_anderson_1d.")
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
@@ -1797,6 +1808,7 @@ class SpinModelSpec:
         )
 
     def to_impurity_model(self) -> SingleImpurityAndersonChain:
+        self._require_family("to_impurity_model", "anderson_impurity_1d")
         if self.vacancy_sites:
             raise ValueError("vacancy_sites is not supported on anderson_impurity_1d.")
         if self.impurity_site is not None and abs(float(self.V_imp)) > 1.0e-15:
@@ -1831,6 +1843,7 @@ class SpinModelSpec:
         return float(self.U)
 
     def to_boson_model(self) -> BoseHubbardChain:
+        self._require_family("to_boson_model", "bose_hubbard_1d")
         if self.vacancy_sites or self.impurity_site is not None or abs(float(self.V_imp)) > 1.0e-15:
             raise ValueError(
                 "vacancy_sites, impurity_site, and V_imp are not supported on bose_hubbard_1d."
@@ -1854,6 +1867,7 @@ class SpinModelSpec:
         return 1.0
 
     def to_spin1_model(self) -> Spin1HaldaneChain:
+        self._require_family("to_spin1_model", "spin1_haldane_chain")
         if any(abs(float(d)) > 1.0e-15 for d in self.Dm):
             raise ValueError("Dzyaloshinskii-Moriya interaction Dm is not supported on spin1_haldane_chain.")
         eff_exp = self._effective_explicit_keys()
@@ -2066,6 +2080,21 @@ class SpinModelSpec:
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
             return uniaxial_g_tensor_cubic(g_ab=self.g_ab, g_c=self.g_c)
         return np.diag([float(self.g_ab), float(self.g_ab), float(self.g_c)])
+
+    def moment_g_tensor(self) -> np.ndarray:
+        """
+        The g tensor of magnetizations and susceptibilities: the tensor in the metadata, else `g_ab` and `g_c` when the
+        specification gives them (a value of 1 as well), else 2 as for a free electron spin.
+        """
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        dictionary = meta.get("operator_dictionary")
+        if meta.get("g_tensor_override") is None:
+            if isinstance(dictionary, Mapping) and "g_tensor" in dictionary:
+                return np.asarray(dictionary["g_tensor"], dtype=np.float64).reshape(3, 3)
+            given = bool({"g_ab", "g_c"} & self._effective_explicit_keys())
+            if not given and abs(self.g_ab - 1.0) <= 1.0e-15 and abs(self.g_c - 1.0) <= 1.0e-15:
+                return 2.0 * np.eye(3, dtype=np.float64)
+        return self.resolved_g_tensor()
 
     def resolved_kitaev_couplings(self) -> Tuple[float, float, float]:
         kx = float(self.K if self.Kx is None else self.Kx)
@@ -2620,13 +2649,14 @@ class SpinModelSpec:
             return items
         if self.is_fermionic:
             fm = self.to_fermionic_model()
+            gone = f", {len(fm.vacancy_sites)} of them removed" if fm.vacancy_sites else ""
             items.append(
                 {
                     "parameter": "Canonical particle number & doping sector",
                     "resolved_value": (
-                        f"(N_up, N_down) = ({fm.n_up}, {fm.n_down}), N_tot = {fm.n_elec} on L = {fm.n_sites} sites (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
+                        f"(N_up, N_down) = ({fm.n_up}, {fm.n_down}), N_tot = {fm.n_elec} on L = {fm.n_sites} sites{gone} (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
                         if fm.spinful
-                        else f"N_elec = {fm.n_elec} on L = {fm.n_sites} sites (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
+                        else f"N_elec = {fm.n_elec} on L = {fm.n_sites} sites{gone} (hole doping delta = {fm.hole_doping:+.4f}, parity = {fm.target_fermion_parity:+d})"
                     ),
                     "explicitly_specified": bool({"n_up", "n_down", "n_elec"} & exp),
                     "confirm_if_ambiguous": "Confirm target electron count / hole doping and spin polarization (N_up, N_down) before comparing pairing channels.",
@@ -3625,12 +3655,28 @@ def pauli_commutator_table(a_tab: PauliSumTable, b_tab: PauliSumTable, tol: floa
 
 def check_all_terms_commute(h_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[bool, int]:
     """Checks whether all non-zero Pauli strings in `h_tab` pairwise commute (stabilizer Hamiltonian)."""
-    nz = np.abs(h_tab.weights) > tol
-    if int(np.sum(nz)) <= 1:
+    nz = np.flatnonzero(np.abs(h_tab.weights) > tol)
+    if len(nz) <= 1:
         return True, 0
-    symp = _anticommutation_matrix(h_tab.x_bits[nz], h_tab.z_bits[nz], h_tab.x_bits[nz], h_tab.z_bits[nz])
-    anti_pairs = int(np.sum(np.triu(symp, k=1)))
-    return anti_pairs == 0, anti_pairs
+    x, z = h_tab.x_bits[nz], h_tab.z_bits[nz]
+    rows = max(1, (1 << 23) // len(nz))  # blocks of rows: the full matrix of 20,000 strings needs several GiB
+    ordered_pairs = sum(
+        int(np.count_nonzero(_anticommutation_matrix(x[i : i + rows], z[i : i + rows], x, z))) for i in range(0, len(nz), rows)
+    )
+    return ordered_pairs == 0, ordered_pairs // 2
+
+
+def _float_dimension(dim: int) -> float:
+    """A Hilbert-space dimension as a float. `float(dim)` overflows from `2^1024`; there `2^1000` stands for a larger number."""
+    return float(dim) if int(dim).bit_length() <= 1000 else 2.0**1000
+
+
+def _unit_table(h_tab: PauliSumTable) -> Tuple[PauliSumTable, float]:
+    """`H / scale` and `scale`, the largest coefficient of `H`: a tolerance on `H / scale` does not depend on the unit of energy."""
+    scale = float(np.max(np.abs(h_tab.weights))) if h_tab.num_terms > 0 else 0.0
+    if scale <= 0.0:
+        return h_tab, 1.0
+    return PauliSumTable(h_tab.num_qubits, h_tab.x_bits, h_tab.z_bits, h_tab.signs, h_tab.weights / scale), scale
 
 
 def _state_vector_gib_text(num_qubits: int) -> str:
@@ -3659,6 +3705,91 @@ def _single_pauli_commutator_norms(h_tab: PauliSumTable, x_rows: np.ndarray, z_r
     weights = np.bincount(np.ravel(inverse), weights=h_tab.signed_weights(), minlength=len(rows))
     n_q = int(h_tab.num_qubits)
     return 2.0 * np.sqrt(weights**2 @ _anticommutation_matrix(rows[:, :n_q], rows[:, n_q:], x_rows, z_rows))
+
+
+def _without_empty_modes(h_tab: PauliSumTable, modes: Sequence[int]) -> Tuple[PauliSumTable, float]:
+    """`H` in the subspace where the Jordan-Wigner modes `modes` hold no electron (`Z = +1`): the table of the other modes, and a constant."""
+    gone = sorted({int(q) for q in modes})
+    if not gone:
+        return h_tab, 0.0
+    if np.any(h_tab.x_bits[:, gone]):
+        raise ValueError("The Hamiltonian moves electrons into a mode that should stay empty.")
+    kept = np.setdiff1d(np.arange(h_tab.num_qubits), gone)
+    rows, inverse = np.unique(np.hstack([h_tab.x_bits[:, kept], h_tab.z_bits[:, kept]]), axis=0, return_inverse=True)
+    weights = np.bincount(np.ravel(inverse), weights=h_tab.signed_weights(), minlength=len(rows))
+    identity = ~rows.any(axis=1)
+    used = ~identity & (np.abs(weights) > 1.0e-15 * float(np.max(np.abs(h_tab.weights), initial=0.0)))
+    x_rows, z_rows = rows[used, : len(kept)], rows[used, len(kept) :]
+    signs = (weights[used] < 0.0).astype(h_tab.signs.dtype)
+    return PauliSumTable(len(kept), x_rows, z_rows, signs, np.abs(weights[used])), float(np.sum(weights[identity]))
+
+
+def _electron_model_modes(spec: "SpinModelSpec") -> Tuple[Any, List[Tuple[int, int]], List[int], List[int]]:
+    """
+    Model of an electron specification, the qubits (up, down) of its orbitals, the qubits of localized spins, and the qubits
+    of removed sites, which stay empty. Electrons without spin have no pair (up, down).
+    """
+    if spec.is_kondo_lattice:
+        kondo = spec.to_kondo_lattice_model()
+        return kondo, [(3 * i, 3 * i + 1) for i in range(kondo.n_sites)], [3 * i + 2 for i in range(kondo.n_sites)], []
+    if spec.is_multilayer_hubbard:  # the layers lie between the two modes of a site
+        layers = spec.to_multilayer_hubbard_model()
+        return layers, [(layers.mode_index(i, 0), layers.mode_index(i, 1)) for i in range(layers.n_sites)], [], []
+    if spec.is_impurity:
+        model: Any = spec.to_impurity_model()
+        n_orb = int(model.n_sites)
+    elif spec.is_periodic_anderson:
+        model = spec.to_periodic_anderson_model()
+        n_orb = 2 * int(model.n_sites)
+    elif spec.is_custom_fermion_lattice:
+        model = spec.to_fermion_graph()
+        n_orb = int(model.n_orbitals)
+    else:
+        model = spec.to_fermionic_model()
+        n_orb = int(model.n_sites)
+    gone = sorted(int(v) for v in getattr(model, "vacancy_sites", ()) or ())
+    if not getattr(model, "spinful", True):
+        return model, [], [], gone
+    return model, [(2 * i, 2 * i + 1) for i in range(n_orb) if i not in gone], [], [2 * i + k for i in gone for k in (0, 1)]
+
+
+def _electron_symmetry_norms(spec: "SpinModelSpec", h_tab: PauliSumTable) -> Dict[str, Any]:
+    """
+    Normalized Hilbert-Schmidt norms that decide the symmetries of an electron Hamiltonian, in units of its largest
+    coefficient `scale`: the commutators with the total spin (electrons and localized spins) and with the electron number,
+    and the part of `H` that is odd under time reversal. A removed site does not count.
+    """
+    model, orbitals, local_spins, empty = _electron_model_modes(spec)
+    h_unit, scale = _unit_table(_without_empty_modes(h_tab, empty)[0])
+    n_q = int(h_unit.num_qubits)
+    place = {int(q): k for k, q in enumerate(np.setdiff1d(np.arange(h_tab.num_qubits), empty))}
+    orbitals = [(place[up], place[dn]) for up, dn in orbitals]
+    electrons = [q for pair in orbitals for q in pair] if orbitals else list(range(n_q))
+
+    def commutator(terms: List[Tuple[float, List[Tuple[int, str]]]]) -> float:
+        return pauli_commutator_table(h_unit, PauliSumTable.from_terms(n_q, terms))[1]
+
+    spin: Dict[str, float] = {}
+    if orbitals:
+        for ch in ("x", "y", "z"):
+            terms = [term for up, dn in orbitals for term in _electron_spin_pauli_terms(up, dn)[ch]]
+            spin[ch] = commutator(terms + [(0.5, [(q, ch)]) for q in local_spins])
+    if local_spins or spec.is_multilayer_hubbard:
+        # Real hopping and isotropic exchange: only fields along z are odd, and |[S^x, sum h_i S_i^z]| = |sum h_i S_i^z|
+        odd = spin["x"]
+    else:
+        odd = check_fermion_time_reversal(h_unit, bool(orbitals))[1]
+    return {
+        "model": model,
+        "h_unit": h_unit,
+        "scale": scale,
+        "spin": spin,
+        "charge": commutator([(-0.5, [(q, "z")]) for q in electrons]),
+        "parity": commutator([(1.0, [(q, "z") for q in electrons])]),
+        "time_reversal_odd": odd,
+        # Spins 1/2 in the chosen sector: an odd number makes every level at least two-fold degenerate when time reversal holds
+        "spins_one_half": (int(model.n_elec) + len(local_spins)) if orbitals else 0,
+    }
 
 
 def _hyperhoneycomb_loop_bits(spec: "SpinModelSpec") -> Tuple[np.ndarray, np.ndarray]:
@@ -4608,6 +4739,23 @@ def _exact_pauli_thermal_grid_ed(
     }
 
 
+
+def _tj_dm_bonds(spec: "SpinModelSpec", native: Any) -> Tuple[set[Tuple[int, int]], bool]:
+    """
+    Pairs of sites of the t-J model `native` that carry `Dm`, and whether the model is a list of bonds: every
+    nearest-neighbour bond of a lattice, whatever its exchange, and every exchange bond of a list.
+    """
+    orig_sites = getattr(native, "_orig_site_indices", None)
+    if getattr(native, "custom_mode", False) and (orig_sites is None or getattr(native, "_was_custom_graph", False)):
+        listed = [(int(b[0]), int(b[1])) for b in (*native.exchange_bonds, *(getattr(native, "_custom_exch_in", None) or ()))]
+        return {(min(b), max(b)) for b in listed}, True
+    dims = getattr(native, "_orig_dims", None) or (native.lx, native.ly, native.n_layers)
+    lattice = TJLatticeModel(*(int(d) for d in dims), bc_x=spec.bc_x, bc_y=spec.bc_y, n_up=0, n_down=0)
+    new = {int(s): k for k, s in enumerate(range(int(native.n_sites)) if orig_sites is None else orig_sites)}
+    pairs = [b[:2] for b in (*lattice.intralayer_nn_bonds(), *lattice.interlayer_vertical_rungs())]
+    return {(min(new[a], new[b]), max(new[a], new[b])) for a, b in pairs if a in new and b in new}, False
+
+
 def _solve_tj_with_dm_exact_ed(
     spec: SpinModelSpec,
     native: TJLatticeModel,
@@ -4704,9 +4852,7 @@ def _solve_tj_with_dm_exact_ed(
         lx_v = int(getattr(native, "lx", n))
         ly_v = int(getattr(native, "ly", 1))
         nl_v = int(getattr(native, "n_layers", 1))
-    is_custom_graph_dm = bool(getattr(native, "custom_mode", False)) and (
-        orig_sites is None or bool(getattr(native, "_was_custom_graph", False))
-    )
+    dm_bonds, is_custom_graph_dm = _tj_dm_bonds(spec, native)
     custom_dir_map: Dict[Tuple[int, int], Tuple[int, int]] = {}
     if is_custom_graph_dm:
         for b_list in (getattr(native, "_custom_exch_in", None), getattr(native, "_custom_hop_in", None)):
@@ -4716,13 +4862,6 @@ def _solve_tj_with_dm_exact_ed(
                     key_b = (min(bu_i, bv_i), max(bu_i, bv_i))
                     if key_b not in custom_dir_map:
                         custom_dir_map[key_b] = (bu_i, bv_i)
-        dm_bonds = {(u, v) for u, v, _ in native.exchange_bonds}
-        dm_bonds |= {(min(int(b[0]), int(b[1])), max(int(b[0]), int(b[1]))) for b in getattr(native, "_custom_exch_in", None) or ()}
-    else:
-        lattice = TJLatticeModel(lx_v, ly_v, nl_v, bc_x=spec.bc_x, bc_y=spec.bc_y, n_up=0, n_down=0)
-        new = {int(s): k for k, s in enumerate(range(n) if orig_sites is None else orig_sites)}
-        pairs = [b[:2] for b in (*lattice.intralayer_nn_bonds(), *lattice.interlayer_vertical_rungs())]
-        dm_bonds = {(min(new[a], new[b]), max(new[a], new[b])) for a, b in pairs if a in new and b in new}
     alpha_nn = float(native.alpha_nn)
     for u, v, j_uv in native.exchange_bonds:
         if abs(j_uv) > 1.0e-15:
@@ -4992,18 +5131,18 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         n_s = s1.n_sites
         mpo_s1 = s1.build_mpo()
         hy_s1 = float(getattr(s1, "hy", 0.0))
-        so3_ok = bool(abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14)
-        u1_axes_s1: List[str] = []
-        if so3_ok:
-            u1_axes_s1 = ["x", "y", "z"]
-        else:
-            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(hy_s1) < 1e-14:
-                u1_axes_s1.append("x")
-            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14:
-                u1_axes_s1.append("y")
-            if abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14:
-                u1_axes_s1.append("z")
-        tr_ok = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14)
+        h_s1 = np.array([float(s1.hx), hy_s1, float(s1.hz)], dtype=np.float64)
+        tol_s1 = 1.0e-13 * max(abs(float(s1.J)), abs(float(s1.D)), float(np.max(np.abs(h_s1))))
+        no_field = [bool(abs(v) <= tol_s1) for v in h_s1]
+        no_aniso = bool(abs(float(s1.D)) <= tol_s1)
+        tr_ok = all(no_field)
+        so3_ok = bool(no_aniso and tr_ok)
+        u1_axes_s1 = [
+            name
+            for ax, name in enumerate("xyz")
+            if (ax == 2 or no_aniso) and all(no_field[k] for k in range(3) if k != ax)
+        ]
+        n_spins_s1 = n_s - len(set(getattr(s1, "vacancy_sites", ()) or ()))
         dihedral_d2 = tr_ok
         sec_dim = s1.sector_dimension
         ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)
@@ -5117,7 +5256,8 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "bond_inversion_symmetric": True,
                 "aklt_integrable_point": aklt_ok,
                 "time_reversal_invariant": tr_ok,
-                "time_reversal_odd_l2_norm": 0.0 if tr_ok else round(math.sqrt(s1.hz**2 + s1.hx**2 + hy_s1**2), 10),
+                # tr(S_a^2) / 3 = 2 / 3 on every spin
+                "time_reversal_odd_l2_norm": 0.0 if tr_ok else round(float(np.linalg.norm(h_s1)) * math.sqrt(2.0 * n_spins_s1 / 3.0), 10),
                 "kramers_degeneracy_guaranteed": False,
                 "klein_duality": None,
                 "stabilizer_exact": False,
@@ -5132,21 +5272,21 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         mpo_tj = tm.build_mpo(penalty_weight=0.0, real_dtype=True)
         has_dm_tj = any(abs(float(d)) > 1.0e-15 for d in spec.Dm)
         dm_breaks_sz_tj = abs(float(spec.Dm[0])) > 1.0e-15 or abs(float(spec.Dm[1])) > 1.0e-15
-        fields_zero_tj = bool(
-            abs(tm.hz) < 1.0e-14
-            and abs(tm.hx) < 1.0e-14
-            and not any(abs(v) > 1.0e-14 for v in tm.layer_fields)
-        )
-        su2_ok = bool(fields_zero_tj and not has_dm_tj)
-        # `tm.hx` is the length of the transverse field, so the direction must be read from the spec
+        # The field h_i on every site: `tm.hx` is only the length of the transverse part (the direction is in the spec), and after
+        # the removal of a vacancy only `tm.site_hz` still holds the z part of all fields.
         b_eff_tj = float(spec.mu_b) * (np.asarray(spec.resolved_b_cubic(), dtype=np.float64) @ spec.resolved_g_tensor())
-        u1_axes_tj = [
-            name
-            for ax, name in enumerate("xyz")
-            if all(abs(float(b_eff_tj[k])) < 1.0e-14 and abs(float(spec.Dm[k])) <= 1.0e-15 for k in range(3) if k != ax)
-            and (ax == 2 or not any(abs(v) > 1.0e-14 for v in tm.layer_fields))
-        ]
-        tr_ok_tj = fields_zero_tj
+        h_sites_tj = np.array([[b_eff_tj[0], b_eff_tj[1], float(hz_i)] for hz_i in tm.site_hz], dtype=np.float64)
+        dm_tj = np.asarray(spec.Dm, dtype=np.float64) if _tj_dm_bonds(spec, tm)[0] else np.zeros(3)
+        layer_f_tj = spec.metadata.get("layer_fields") if isinstance(spec.metadata, Mapping) else None
+        tol_tj = 1.0e-13 * max(
+            abs(float(v))
+            for v in (*b_eff_tj, *dm_tj, *(layer_f_tj or ()), *(b[2] for b in tm.hop_bonds), *(b[2] for b in tm.exchange_bonds))
+        )
+        no_field_tj = np.max(np.abs(h_sites_tj), axis=0) <= tol_tj
+        no_vector_tj = no_field_tj & (np.abs(dm_tj) <= tol_tj)
+        u1_axes_tj = [name for ax, name in enumerate("xyz") if all(no_vector_tj[k] for k in range(3) if k != ax)]
+        su2_ok = bool(np.all(no_vector_tj))
+        tr_ok_tj = bool(np.all(no_field_tj))
         kramers_tj = bool(tr_ok_tj and (tm.n_elec & 1) == 1)
         sec_dim_tj = tm.sector_dimension
         max_ed_tj = MAX_TJ_SECTOR_ED_DIM_CPP if (HAS_CPP and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
@@ -5281,7 +5421,8 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "u1_charge_number_conserved": True,
                 "no_double_occupancy_projected": True,
                 "time_reversal_invariant": tr_ok_tj,
-                "time_reversal_odd_l2_norm": 0.0 if tr_ok_tj else round(math.hypot(tm.hz, tm.hx), 10),
+                # tr(S_a^2) / 3 = 1 / 6 on every site
+                "time_reversal_odd_l2_norm": 0.0 if tr_ok_tj else round(float(np.linalg.norm(h_sites_tj)) / math.sqrt(6.0), 10),
                 "kramers_degeneracy_guaranteed": kramers_tj,
                 "klein_duality": None,
                 "stabilizer_exact": False,
@@ -5313,12 +5454,8 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             h_sym = h_tab
     p_sym = int(h_sym.num_qubits)
 
-    all_comm, anti_pairs = check_all_terms_commute(h_sym)
-    tr_inv, tr_odd_norm = check_time_reversal_invariance(h_sym)
-    # Some builders keep a removed site as an idle qubit; only the spins that are left count.
-    vac_in_range = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p}
-    n_spins_left = p_sym if h_sym is not h_tab else (p - (len(vac_in_range) if p == int(spec.P) else 0))
-    kramers_guaranteed = bool(tr_inv and (n_spins_left % 2 == 1))
+    # All decisions use H in units of its largest coefficient; the reported norms are in the units of H again.
+    h_unit, h_scale = _unit_table(h_sym)
 
     # Plaquette flux conservation [H, W_p]
     max_wp_comm = 0.0
@@ -5341,128 +5478,40 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                     f"{float(sw[ti]):+.4f}*i*{pauli_row_to_string(c_tab.x_bits[ti], c_tab.z_bits[ti])}"
                 )
 
-    flux_conserved = len(wp_x) > 0 and (max_wp_comm <= 1e-13)
+    flux_conserved = len(wp_x) > 0 and (max_wp_comm <= 1e-13 * h_scale)
 
-    # Global spin rotations [H, S_tot^alpha] and Z_2 Pauli parities prod_q sigma_q^alpha
-    s_tot_norms: Dict[str, float] = {}
+    # Global spin rotations [H, S_tot^alpha], time reversal, and Z_2 Pauli parities prod_q sigma_q^alpha
+    s_tot_unit: Dict[str, float] = {}
     z2_parities: Dict[str, bool] = {}
     fermion_parity_conserved_flag: bool | None = None
     u1_charge_conserved_flag: bool | None = None
-    if spec.is_kondo_lattice:
-        L_kl = spec.resolved_n_sites()
-        sx_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
-        sy_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
-        sz_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
-        nc_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
-        for i_c in range(L_kl):
-            qu, qd, qf = 3 * i_c, 3 * i_c + 1, 3 * i_c + 2
-            sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")]), (0.5, [(qf, "x")])])
-            sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")]), (0.5, [(qf, "y")])])
-            sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")]), (0.5, [(qf, "z")])])
-            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
-        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
-            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
-            s_tot_norms[ch] = round(sn, 10)
-        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
-        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
-        fpar_tab = PauliSumTable.from_terms(p, [(1.0, [(3 * i_c + s_c, "z") for i_c in range(L_kl) for s_c in (0, 1)])])
-        _, fp_comm = pauli_commutator_table(h_tab, fpar_tab)
-        fermion_parity_conserved_flag = bool(fp_comm <= 1e-13)
-        for ch in ("x", "y", "z"):
-            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
-            _, pn = pauli_commutator_table(h_tab, par_tab)
-            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
-        tr_inv = bool(abs(spec.to_kondo_lattice_model().hz) <= 1e-14)
-        tr_odd_norm = abs(spec.to_kondo_lattice_model().hz)
-        kramers_guaranteed = bool(tr_inv and ((spec.to_kondo_lattice_model().n_sites + spec.to_kondo_lattice_model().n_elec) % 2 == 1))
-    elif spec.is_multilayer_hubbard:
-        mm_sym = spec.to_multilayer_hubbard_model()
-        sx_terms = []
-        sy_terms = []
-        sz_terms = []
-        nc_terms = []
-        for s_i in range(mm_sym.n_sites):
-            qu, qd = mm_sym.mode_index(s_i, 0), mm_sym.mode_index(s_i, 1)
-            s_pauli = _electron_spin_pauli_terms(qu, qd)  # the layers lie between the two modes of a site
-            sx_terms.extend(s_pauli["x"])
-            sy_terms.extend(s_pauli["y"])
-            sz_terms.extend(s_pauli["z"])
-            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
-        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
-            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
-            s_tot_norms[ch] = round(sn, 10)
-        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
-        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
-        for ch in ("x", "y", "z"):
-            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
-            _, pn = pauli_commutator_table(h_tab, par_tab)
-            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
-        fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
-        layer_hz = [float(mm_sym.hz) + float(v) for v in mm_sym.layer_fields]  # the two fields can cancel
-        tr_odd_norm = max(abs(h) for h in layer_hz)
-        tr_inv = bool(tr_odd_norm <= 1e-14)
-        kramers_guaranteed = bool(tr_inv and (mm_sym.n_elec % 2 == 1))
-    elif spec.is_periodic_anderson:
-        norb_p = 2 * spec.resolved_n_sites()
-        sx_terms = []
-        sy_terms = []
-        sz_terms = []
-        nc_terms = []
-        for o_i in range(norb_p):
-            qu, qd = 2 * o_i, 2 * o_i + 1
-            sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
-            sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
-            sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
-            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
-        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
-            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
-            s_tot_norms[ch] = round(sn, 10)
-        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
-        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
-        for ch in ("x", "y", "z"):
-            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
-            _, pn = pauli_commutator_table(h_tab, par_tab)
-            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
-        fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
-        tr_inv = bool(abs(spec.to_periodic_anderson_model().hz) <= 1e-14)
-        tr_odd_norm = abs(spec.to_periodic_anderson_model().hz)
-        kramers_guaranteed = bool(tr_inv and (spec.to_periodic_anderson_model().n_elec % 2 == 1))
+    if is_ferm_like_ana:
+        el = _electron_symmetry_norms(spec, h_tab)
+        s_tot_unit, h_unit, h_scale = el["spin"], el["h_unit"], el["scale"]
+        u1_charge_conserved_flag = bool(el["charge"] <= 1e-13)
+        fermion_parity_conserved_flag = bool(el["parity"] <= 1e-13)
+        tr_odd_unit = el["time_reversal_odd"]
+        tr_inv = bool(tr_odd_unit <= 1e-13)
+        kramers_guaranteed = bool(tr_inv and el["spins_one_half"] % 2 == 1)
     else:
+        tr_inv, tr_odd_unit = check_time_reversal_invariance(h_unit)
+        # Some builders keep a removed site as an idle qubit; only the spins that are left count.
+        vac_in_range = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p}
+        n_spins_left = p_sym if h_sym is not h_tab else (p - (len(vac_in_range) if p == int(spec.P) else 0))
+        kramers_guaranteed = bool(tr_inv and (n_spins_left % 2 == 1))
         for ch in ("x", "y", "z"):
             s_tab = PauliSumTable.from_terms(p_sym, [(0.5, [(q, ch)]) for q in range(p_sym)])
-            _, sn = pauli_commutator_table(h_sym, s_tab)
-            s_tot_norms[ch] = round(sn, 10)
-            par_tab = PauliSumTable.from_terms(p_sym, [(1.0, [(q, ch) for q in range(p_sym)])])
-            _, pn = pauli_commutator_table(h_sym, par_tab)
-            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
-        if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
-            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
-            u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
-            fm_ana = (
-                spec.to_impurity_model()
-                if spec.is_impurity
-                else (spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model())
-            )
-            spinful = bool(getattr(fm_ana, "spinful", True))
-            if spinful:
-                # The total spin of the electrons, not of the Jordan-Wigner qubits
-                pairs = [(2 * i, 2 * i + 1) for i in range(p // 2)]
-                spin_terms: Dict[str, List[Tuple[float, Sequence[Tuple[int, str]]]]] = {"x": [], "y": [], "z": []}
-                for qu, qd in pairs:
-                    spin_terms["x"].extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
-                    spin_terms["y"].extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
-                    spin_terms["z"].extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
-                for ch, t_list in spin_terms.items():
-                    _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
-                    s_tot_norms[ch] = round(sn, 10)
-            else:
-                s_tot_norms = {}
-            tr_inv, tr_odd_norm = check_fermion_time_reversal(h_tab, spinful)
-            ne_ana = getattr(fm_ana, "n_elec", None)
-            kramers_guaranteed = bool(tr_inv and spinful and ne_ana is not None and int(ne_ana) % 2 == 1)
+            s_tot_unit[ch] = pauli_commutator_table(h_unit, s_tab)[1]
+    all_comm, anti_pairs = check_all_terms_commute(h_unit)
+    n_par = int(h_unit.num_qubits)
+    for ch in ("x", "y", "z"):
+        par_tab = PauliSumTable.from_terms(n_par, [(1.0, [(q, ch) for q in range(n_par)])])
+        z2_parities[f"prod_sigma_{ch}"] = bool(pauli_commutator_table(h_unit, par_tab)[1] <= 1e-13)
+    s_tot_norms = {ch: round(v * h_scale, 10) for ch, v in s_tot_unit.items()}
+    tr_odd_norm = tr_odd_unit * h_scale
 
-    su2_conserved = len(s_tot_norms) == 3 and all(v <= 1e-13 for v in s_tot_norms.values())
-    u1_axes = [ax for ax, v in s_tot_norms.items() if v <= 1e-13]
+    su2_conserved = len(s_tot_unit) == 3 and all(v <= 1e-13 for v in s_tot_unit.values())
+    u1_axes = [ax for ax, v in s_tot_unit.items() if v <= 1e-13]
 
     # 4-sublattice Klein duality on honeycomb (Gamma = J3 = B = kappa = 0)
     klein_dual: Dict[str, Any] | None = None
@@ -5994,56 +6043,56 @@ def estimate_resources(
         est_time_s = scale * n_temperatures * (n_sweeps / 100.0) * ((p / 64.0) ** 2.4)
     elif s_key == "aklt_exact":
         est_mem_mib = 0.05
+        est_time_s = 0.002 + 5e-5 * p
     elif s_key == "lswt":
         est_mem_mib = max(0.1, (4.0 * p * p * 16.0 * 4.0) / (1024.0 * 1024.0))
         est_time_s = 0.015 + 1.0e-6 * ((2 * p) ** 3)
-        est_time_s = 0.002 + 5e-5 * p
     elif s_key == "ed":
         if spec.is_bosonic:
-            s_dim = float(spec.to_boson_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_boson_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
             scale = 0.06 if HAS_CPP else 0.9
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
         elif spec.is_spin1:
-            s_dim = float(spec.to_spin1_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_spin1_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
             scale = 0.35 if HAS_CPP else 1.6
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
         elif spec.is_tj_lattice:
-            s_dim = float(spec.to_tj_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_tj_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
             scale = 0.12 if (HAS_CPP and HAS_TJ_CPP) else 1.1
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
         elif spec.is_kondo_lattice:
-            s_dim = float(spec.to_kondo_lattice_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_kondo_lattice_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             scale = 0.08 if HAS_CPP else 1.2
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_multilayer_hubbard:
-            s_dim = float(spec.to_multilayer_hubbard_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_multilayer_hubbard_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             scale = 0.08 if HAS_CPP else 0.45
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_periodic_anderson:
-            s_dim = float(spec.to_periodic_anderson_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_periodic_anderson_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 14.0) / (1024.0 * 1024.0))
             scale = 0.09 if HAS_CPP else 1.3
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_impurity:
-            s_dim = float(spec.to_impurity_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_impurity_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             scale = 0.08 if HAS_CPP else 1.1
             est_time_s = 0.015 + scale * (s_dim / 65536.0)
         elif spec.is_custom_fermion_lattice:
-            s_dim = float(spec.to_fermion_graph().sector_dimension)
+            s_dim = _float_dimension(spec.to_fermion_graph().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 12.0) / (1024.0 * 1024.0))
             est_time_s = 0.01 + 0.35 * (s_dim / 65536.0)
         elif spec.is_fermionic:
-            s_dim = float(spec.to_fermionic_model().sector_dimension)
+            s_dim = _float_dimension(spec.to_fermionic_model().sector_dimension)
             est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
             est_time_s = 0.015 + 1.8 * (s_dim / 65536.0)
         else:
-            dim_f = 2.0 ** min(p, 1000)  # a lower bound beyond 1000 qubits; `2.0 ** 1024` overflows
+            dim_f = _float_dimension(1 << p)
             est_mem_mib = (dim_f * 16.0 * 12.0) / (1024.0 * 1024.0)
             scale = 0.25 if HAS_CPP else 2.2
             est_time_s = scale * (dim_f / 65536.0)

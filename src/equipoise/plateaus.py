@@ -2157,6 +2157,9 @@ def solve_magnetization_plateaus(
 
         E_GS(h) = min_{S^z} [ E_0(S^z) - h * S^z ],   h == g_zz * mu_B * B_z.
 
+    `h` replaces a uniform field along z in the specification (`hz`, `B_cubic`); a field that differs from site
+    to site (`local_fields`, vacancies, pinning) belongs to `E_0`.
+
     Supports both full `[0, 1]` magnetization curves (`N <= 20..22`) and high-field partial windows
     (`min_m_over_msat > 0` or `max_n_down` on `N = 24..36` clusters, e.g. `N = 27` or `N = 36`
     Kagome `m >= 5/9` / `7/9` plateaus!).
@@ -2302,6 +2305,11 @@ def solve_magnetization_plateaus(
         warnings_list: List[str] = [
             f"Finite-cluster staircase (N_active = {n_act}): distinguish genuine thermodynamic plateaus from 1/N finite-size steps by checking OYA commensurability, width enhancement ratio, S^zz(Q) Bragg peaks, and multi-size scaling."
         ]
+        if abs(float(base_mod.eff_field[2])) > 1.0e-14:
+            warnings_list.append(
+                f"The uniform field of the model (g mu_B B_z = {float(base_mod.eff_field[2]):.6g}) is not used: "
+                "the scanned field h replaces it."
+            )
         if base_mod.has_periodic_wrap_multiedges:
             warnings_list.append(
                 f"Cluster {base_mod.geometry_tag} has short periodic wrap-around multi-edges; use periodic lengths >= 3 for quantitative critical fields."
@@ -2992,6 +3000,9 @@ def scan_field_magnetization(
     General `[H, S_tot^z] != 0`-compatible field scan (e.g. in-plane DM, tilted magnetic fields,
     or large cylinder `mps`/`camps` beyond exact sector ED limits), evaluating ground-state energy
     and longitudinal magnetization `M_parallel(h)` along `field_axis` at each field value.
+
+    `fields_h` are values of `B_cubic` along `field_axis`: the g factors and `mu_b` of the specification multiply
+    them, and they replace a uniform field in the specification (`hz`, `B_cubic`, `h111`, ...).
     """
     from .lab import SpinModelSpec, build_pauli_hamiltonian, run_experiment
 
@@ -3008,6 +3019,13 @@ def scan_field_magnetization(
     variances: List[float] = []
     chosen_solver = ""
     s_z_to_m = 1.0 if base_sp.is_spin1 else 2.0  # <S^z> per site over the spin length
+    b_spec = tuple(float(b) for b in base_sp.resolved_b_cubic())
+    if any(abs(b) > 1.0e-14 for b in b_spec):
+        warnings.warn(
+            f"The uniform field of the specification (B_cubic = {b_spec}) is not used: the scanned field replaces it.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     for idx_f, h_val in enumerate(f_arr):
         d_sp = base_sp.to_dict()

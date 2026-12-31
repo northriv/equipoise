@@ -3,8 +3,8 @@
 (verification of 2afa214, the repairs of WP63).
 
 Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro_wp64.py [ID ...]
-References: own operators of small spin and electron clusters (commutators with the total spin, time reversal), own 10-site loops
-of the hyperhoneycomb lattice, the exact energies of the toric code and of the flux-free Kitaev model.
+References: own operators of small spin and electron clusters (commutators with the total spin, time reversal, thermal mean values),
+own 10-site loops of the hyperhoneycomb lattice, the exact energies of the toric code and of the flux-free Kitaev model.
 AUDIT_SEED=<integer> (default 42) changes the inputs that are drawn at random; right code passes for every seed.
 A model that is too large for a statement may answer None ("not determined"); it must not answer True or False without a calculation.
 After a repair run the check with at least three seeds, with and without the C++ extension.
@@ -311,6 +311,81 @@ def v42_10():
                 warnings.simplefilter("always"); e = run_experiment(_spec(family="tj_lattice", bc_x="open", bc_y="open", Dm=D, **kw), solver="ed", compute_gap=False)["observables"]["energy"]
             if abs(e-want) > 1e-8: bad.append(f"{what}: energy with Dm {e:.6f}, exact {want:.6f}")
             elif any("Dm=" in str(w.message) and "not used" in str(w.message) for w in seen): bad.append(f"{what}: Dm acts, but is named as unused")
+    return _report(bad, n)
+
+KB, EMU = .08617333262, 6.02214076e23*9.2740100783e-21**2/1.602176634e-15   # meV/K, and emu/mol for a susceptibility of 1 mu_B^2/meV
+def _gibbs(H, ops, beta):
+    """thermal energy, mean values of ops, and their static susceptibilities d<A>/dh for H - h B"""
+    e, u = np.linalg.eigh(H); w = np.exp(-beta*(e-e[0])); w = w/w.sum(); A = [u.conj().T@a@u for a in ops]; m = [float((w*np.diag(a).real).sum()) for a in A]
+    d = e[:, None]-e[None]; near = np.abs(d)*beta < 1e-9; K = np.where(near, beta*(w[:, None]+w[None])/2, (w[None]-w[:, None])/np.where(near, 1., d))
+    return float((w*e).sum()), m, np.array([[float((K*a*b.T).sum().real)-beta*x*y for b, y in zip(A, m)] for a, x in zip(A, m)])
+
+@check("V42-11", "own operators: thermal energy, density and susceptibility without a removed site, magnetization along the field, g = 1 when it is given; definition: a value per site counts the sites that are left")
+def v42_11():
+    from equipoise import SymmetryReducedSolver, run_experiment
+    from equipoise.ftlm import run_ftlm_thermodynamics
+    from equipoise.plateaus import scan_field_magnetization
+    from equipoise.purification import run_purification_thermodynamics
+    from equipoise.sectors import SectorDecomposition, SectorResolvedThermalSolver
+    from equipoise.tpq import run_fermion_ftlm_thermodynamics, run_fermion_tpq_thermodynamics
+    rng = _rng(11); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b)); T = f(12., 25.); beta = 1/(KB*T)
+    def compare(what, got, want, tol):
+        nonlocal n; n += 1; got, want = np.asarray(got, float), np.asarray(want, float)
+        if got.shape != want.shape or not np.abs(got-want).max() < tol: bad.append(f"{what}: {np.round(got, 6).tolist()}, exact {np.round(want, 6).tolist()}")
+    # Hubbard chain of 4 sites without site r
+    r = int(rng.integers(4)); left = [i for i in range(4) if i != r]; t, t2, u, v, hz, level, gc = f(), f(), f(2, 5), f(), f(.1, .4), f(-.9, -.3), f(1.5, 3); dot = left[int(rng.integers(3))]; E = Electrons(3)
+    site = [E.N[2*i]+E.N[2*i+1] for i in range(3)]; near = {(a, b): left[b]-left[a] for a in range(3) for b in range(a+1, 3)}; Sz = E.total()[2]
+    H = sum(E.hop(a, b, -(t if d == 1 else t2)) for (a, b), d in near.items() if d < 3)+u*sum(E.N[2*i]@E.N[2*i+1] for i in range(3))+v*sum(site[a]@site[b] for (a, b), d in near.items() if d == 1)+level*site[left.index(dot)]
+    base = dict(family="hubbard_1d", n_sites=4, bc_x="open", t=t, t_prime=t2, U=u, V=v, vacancy_sites=(r,), impurity_site=dot, V_imp=level, n_up=2, n_down=1); spec = _spec(**base, hz=hz, g_ab=1.3, g_c=gc)
+    def part(H, up=None):   # three electrons, and a given number of them with spin up
+        N, M = np.diag(sum(site)).real, np.diag(Sz).real; k = (np.abs(N-3) < .1) & (True if up is None else np.abs(M-(up-1.5)) < .1); q = np.ix_(k, k); return H[q], [o[q] for o in (*site, Sz)]
+    full = lambda m: np.insert(m[:3], r, 0.)
+    h, ops = part(H-gc*hz*Sz); U, m, chi = _gibbs(h, ops, beta); o = run_fermion_ftlm_thermodynamics(spec, [T], ensemble="canonical_n")
+    compare("Hubbard chain with a removed site, FTLM, energy per orbital", o.internal_energy_per_orbital_meV[0], U/3, 1e-8); compare("the same, density", o.orbital_density[0], full(m), 1e-8); compare("the same, susceptibility", o.chi_spin_zz_emu_per_mol_orb[0], EMU*gc**2*chi[3, 3]/3, 1e-7)
+    h, ops = part(H-gc*hz*Sz, 2); U, m, _ = _gibbs(h, ops, beta); o = run_fermion_tpq_thermodynamics(spec, [T], method="exact_sector")
+    compare("Hubbard chain with a removed site, TPQ, energy per orbital", o.internal_energy_per_orbital_meV[0], U/3, 1e-8); compare("the same, density", o.orbital_density[0], full(m), 1e-8)
+    e0 = np.linalg.eigvalsh(part(H, 2)[0])[0]; o = run_experiment(_spec(**base), solver="ed", compute_gap=False)["observables"]; compare("the same, ground state per site and hole doping", [o["energy_per_site"], o["hole_doping"]], [e0/3, 0.], 1e-8)
+    H = sum(E.hop(a, b, -t) for (a, b), d in near.items() if d in (1, 3))+u*sum(E.N[2*i]@E.N[2*i+1] for i in range(3))   # ring
+    levels = np.sort(SymmetryReducedSolver(_spec(family="hubbard_1d", n_sites=4, bc_x="periodic", t=t, U=u, vacancy_sites=(r,), n_up=2, n_down=1)).full_spectrum_meV()); compare("Hubbard ring with a removed site, all levels", levels, np.linalg.eigvalsh(H), 1e-9)
+    # g = 1 that is given stays 1; without a g factor it is 2
+    one = lambda i, k: np.kron(np.kron(np.eye(2**i), S2[k]), np.eye(2**(2-i))); H = f()*sum(one(i, k)@one(i+1, k) for i in range(2) for k in range(3)); J = float(np.linalg.eigvalsh(H)[-1])*2
+    chi = _gibbs(H, [sum(one(i, 2) for i in range(3))], beta)[2][0, 0]/3*EMU
+    for given, g in ((dict(g_ab=1., g_c=1.), 1.), (dict(g_c=1.), 1.), ({}, 2.)):
+        spec = _spec(family="heisenberg_xyz_chain", n_sites=3, bc_x="open", J=J, **given)
+        compare(f"spin chain with {given or 'no g'}, FTLM, susceptibility", np.diag(run_ftlm_thermodynamics(spec, [T], method="exact_full").chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
+        compare(f"spin chain with {given or 'no g'}, S^z sectors, susceptibility", np.diag(SectorResolvedThermalSolver(SectorDecomposition.from_spec(spec)).solve([T]).chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
+    # two layers with one site each: t-J model with a field in any direction
+    E = Electrons(2); site = [E.N[2*i]+E.N[2*i+1] for i in range(2)]; keep = np.abs(np.diag(sum(E.N[2*i]@E.N[2*i+1] for i in range(2))).real) < .5; S = E.total()
+    for g in ({}, dict(g_ab=f(1.2, 1.8), g_c=f(2.2, 3.))):
+        t, j, mu = f(), f(), f(); B = [f(-.6, .6), f(.3, .6), f(-.3, .3)]; layers = [f(.1, .3), f(-.3, -.1)]; gH, gM = [np.array([g.get("g_ab", x)]*2+[g.get("g_c", x)]) for x in (1., 2.)]
+        H = E.hop(0, 1, -t)+j*(E.dot(0, 1)-site[0]@site[1]/4)-mu*sum(site)-sum(layers[i]*E.S[i][2] for i in range(2))-sum(B[k]*gH[k]*S[k] for k in range(3)); q = np.ix_(keep, keep); m = _gibbs(H[q], [s[q] for s in S], beta)[1]
+        o = run_purification_thermodynamics(_spec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=t, J_perp=j, mu=mu, B_cubic=B, metadata={"layer_fields": layers}, **g), [T], chi_max=9)
+        compare(f"t-J model with {g or 'no g'}, magnetization per site", o.magnetization_per_site_muB[0], gM*m/2, 1e-4)
+    spec = _spec(family="tj_lattice", l1=2, l2=1, n_layers=2, t_perp=t, J_perp=j, n_elec=3, metadata={"layer_fields": layers}); solve = lambda s: run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"]
+    compare("energy of a t-J model with layer fields after to_tj_model().to_spec()", solve(spec.to_tj_model().to_spec()), solve(spec), 1e-9); n += 1
+    with warnings.catch_warnings(record=True) as seen: warnings.simplefilter("always"); scan_field_magnetization(_spec(family="heisenberg_xyz_chain", n_sites=4, J=1., hz=hz), [0., 1.])
+    if not any("not used" in str(w.message) for w in seen): bad.append("scan_field_magnetization replaces the field of the specification and does not say so")
+    return _report(bad, n)
+
+@check("V42-12", "definition: a function for one kind of model refuses the specification of another kind; it must not calculate with the default values of the couplings that the other kind does not have")
+def v42_12():
+    from equipoise.tj_model import run_tj_thermodynamics
+    bad = []; n = 0
+    models = {"kitaev_honeycomb": {}, "kitaev_heisenberg": {}, "jkgamma_j3": {}, "hyperhoneycomb_3d": {}, "toric_code_2d": {}, "heisenberg_xyz_chain": {}, "triangular_2d": {}, "kagome_2d": {}, "custom_spin_lattice": dict(num_spins=2, custom_bonds=[(0, 1, 1.)]), "spin1_haldane_chain": {},
+              "bose_hubbard_1d": {}, "tv_chain_1d": {}, "hubbard_1d": {}, "hubbard_2d": {}, "multilayer_hubbard_2d": {}, "tj_lattice": {}, "kondo_lattice_1d": {}, "periodic_anderson_1d": {}, "anderson_impurity_1d": {}, "custom_fermion_lattice": dict(n_sites=2, custom_hoppings=[(0, 1, 1.)])}
+    own = {"to_spin_graph": "custom_spin_lattice", "to_fermion_graph": "custom_fermion_lattice", "to_multilayer_hubbard_model": "multilayer_hubbard_2d", "to_tj_model": "tj_lattice", "to_kondo_lattice_model": "kondo_lattice_1d",
+           "to_periodic_anderson_model": "periodic_anderson_1d", "to_impurity_model": "anderson_impurity_1d", "to_boson_model": "bose_hubbard_1d", "to_spin1_model": "spin1_haldane_chain"}
+    for fam, kw in models.items():
+        spec = _spec(family=fam, **{"l1": 2, "l2": 2, "n_layers": 2, **kw} if fam in ("tj_lattice", "multilayer_hubbard_2d") else kw)
+        for name, right in own.items():
+            n += 1
+            try: getattr(spec, name)(); refused = False
+            except (ValueError, TypeError): refused = True
+            if refused == (fam == right): bad.append(f"{fam}: {name}() {'refuses its own family' if refused else 'gives a model with default couplings'}")
+    for fam in ("kondo_lattice_1d", "hubbard_1d"):
+        n += 1
+        try: run_tj_thermodynamics(_spec(family=fam, n_sites=2, l1=2, l2=1), [20.]); bad.append(f"{fam}: run_tj_thermodynamics calculates a t-J model")
+        except (ValueError, TypeError): pass
     return _report(bad, n)
 
 def main():

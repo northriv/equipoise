@@ -98,30 +98,8 @@ def _resolve_g_And_vv(
 ) -> Tuple[np.ndarray, np.ndarray]:
     if g_tensor_override is not None:
         g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    elif isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
-        g_mat = np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in spec.metadata["operator_dictionary"]
-    ):
-        g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
     else:
-        exp_keys = (
-            set(spec.metadata.get("explicit_keys", []))
-            if isinstance(spec.metadata, Mapping)
-            else set()
-        )
-        if (
-            abs(spec.g_ab - 1.0) > 1.0e-15
-            or abs(spec.g_c - 1.0) > 1.0e-15
-            or "g_ab" in exp_keys
-            or "g_c" in exp_keys
-        ):
-            g_raw = spec.resolved_g_tensor()
-            g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
-        else:
-            g_mat = 2.0 * np.eye(3, dtype=np.float64)
+        g_mat = spec.moment_g_tensor()
 
     if van_vleck_override_emu_per_mol is not None:
         vv_mat = np.asarray(van_vleck_override_emu_per_mol, dtype=np.float64).reshape(3, 3)

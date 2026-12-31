@@ -1468,7 +1468,7 @@ class FermionTPQResult:
 def _resolve_fermion_model_and_perm(model: Any) -> Tuple[Any, np.ndarray | None]:
     """
     Resolves `SpinModelSpec` wrappers to concrete fermion model instances and extracts any non-identity
-    user-to-internal orbital permutation `orig_to_mps` (`internal_idx = orig_to_mps[user_idx]`).
+    user-to-internal orbital map `orig_to_mps` (`internal_idx = orig_to_mps[user_idx]`, `-1` for a removed site).
     """
     if isinstance(model, SpinModelSpec):
         if model.family in ("hubbard_1d", "hubbard_2d"):
@@ -1482,6 +1482,13 @@ def _resolve_fermion_model_and_perm(model: Any) -> Tuple[Any, np.ndarray | None]
     else:
         resolved = model
 
+    removed = sorted({int(v) for v in (getattr(resolved, "vacancy_sites", ()) or ())})
+    if removed:
+        o2m = np.full(int(resolved.n_sites), -1, dtype=np.int64)
+        kept = np.setdiff1d(np.arange(o2m.size), removed)
+        o2m[kept] = np.arange(kept.size)
+        return resolved, o2m
+
     o2m_raw = getattr(resolved, "orig_to_mps", None)
     n_orb_attr = getattr(resolved, "n_orbitals", getattr(resolved, "n_sites", None))
     if o2m_raw is not None and n_orb_attr is not None:
@@ -1490,6 +1497,27 @@ def _resolve_fermion_model_and_perm(model: Any) -> Tuple[Any, np.ndarray | None]
         if o2m.size == n_o and not np.array_equal(o2m, np.arange(n_o, dtype=np.int64)):
             return resolved, o2m
     return resolved, None
+
+
+def _check_probe_orbitals(name: str, probes: Sequence[Sequence[int]], n_orb: int, orig_to_mps: np.ndarray | None) -> None:
+    """Refuses a probe on an orbital that does not exist or that was removed (`vacancy_sites`)."""
+    n_user = int(n_orb) if orig_to_mps is None else int(orig_to_mps.size)
+    for probe in probes:
+        if not all(0 <= int(i) < n_user for i in probe):
+            raise ValueError(f"{name} entry {tuple(probe)} out of range for n_orbitals={n_user}.")
+        if orig_to_mps is not None and any(int(orig_to_mps[int(i)]) < 0 for i in probe):
+            raise ValueError(f"{name} entry {tuple(probe)} contains a removed site (vacancy_sites).")
+
+
+def _to_user_orbitals(values: np.ndarray, orig_to_mps: np.ndarray | None, n_axes: int = 1) -> np.ndarray:
+    """Reorders the last `n_axes` axes from the solver's orbitals to the user's; a removed site gets 0."""
+    out = np.asarray(values, dtype=np.float64)
+    if orig_to_mps is None:
+        return out
+    for axis in range(out.ndim - n_axes, out.ndim):
+        out = np.take(out, np.maximum(orig_to_mps, 0), axis=axis)
+        out[(slice(None),) * axis + (orig_to_mps < 0,)] = 0.0
+    return out
 
 
 def _extract_fermion_sector_inputs(
@@ -1524,39 +1552,47 @@ def _extract_fermion_sector_inputs(
     if isinstance(model, FermionicLatticeModel):
         if not model.spinful:
             raise ValueError("run_fermion_tpq_thermodynamics requires a spinful (N_up, N_down) model.")
-        n_orb = int(model.n_sites)
+        # A removed site holds no electron: its bonds and its orbital are left out and the others are renumbered.
+        # The probes and their labels keep the numbers of the model; the caller maps them.
+        removed = {int(v) for v in model.vacancy_sites}
+        new_index = {old: new for new, old in enumerate(i for i in range(int(model.n_sites)) if i not in removed)}
+
+        def remaining(bonds: Sequence[Tuple[int, int]]) -> List[Tuple[int, int]]:
+            return [(int(u), int(v)) for u, v in bonds if int(u) in new_index and int(v) in new_index]
+
+        n_orb = len(new_index)
         hops: List[Tuple[int, int, complex, complex]] = []
         v_bonds: List[Tuple[int, int, float]] = []
         if model.is_2d:
-            for u, v in model.leg_bonds():
-                hops.append((u, v, complex(scale * model.t), complex(scale * model.t)))
+            for u, v in remaining(model.leg_bonds()):
+                hops.append((new_index[u], new_index[v], complex(scale * model.t), complex(scale * model.t)))
                 if abs(model.V) > 1.0e-15:
-                    v_bonds.append((u, v, scale * model.V))
-            for u, v in model.rung_bonds():
-                hops.append((u, v, complex(scale * model.t_perp), complex(scale * model.t_perp)))
+                    v_bonds.append((new_index[u], new_index[v], scale * model.V))
+            for u, v in remaining(model.rung_bonds()):
+                hops.append((new_index[u], new_index[v], complex(scale * model.t_perp), complex(scale * model.t_perp)))
                 if abs(model.V) > 1.0e-15:
-                    v_bonds.append((u, v, scale * model.V))
+                    v_bonds.append((new_index[u], new_index[v], scale * model.V))
         else:
-            for u, v in model.nn_bonds():
-                hops.append((u, v, complex(scale * model.t), complex(scale * model.t)))
+            for u, v in remaining(model.nn_bonds()):
+                hops.append((new_index[u], new_index[v], complex(scale * model.t), complex(scale * model.t)))
                 if abs(model.V) > 1.0e-15:
-                    v_bonds.append((u, v, scale * model.V))
-        for u, v in model.nnn_bonds():
+                    v_bonds.append((new_index[u], new_index[v], scale * model.V))
+        for u, v in remaining(model.nnn_bonds()):
             if abs(model.t_prime) > 1.0e-15:
-                hops.append((u, v, complex(scale * model.t_prime), complex(scale * model.t_prime)))
+                hops.append((new_index[u], new_index[v], complex(scale * model.t_prime), complex(scale * model.t_prime)))
             if abs(model.V_prime) > 1.0e-15:
-                v_bonds.append((u, v, scale * model.V_prime))
+                v_bonds.append((new_index[u], new_index[v], scale * model.V_prime))
         u_vec = [scale * model.U] * n_orb
         eps_vec = [0.0] * n_orb
-        if model.impurity_site is not None:
-            eps_vec[int(model.impurity_site)] += scale * model.V_imp
+        if model.impurity_site is not None and int(model.impurity_site) in new_index:
+            eps_vec[new_index[int(model.impurity_site)]] += scale * model.V_imp
 
         spin_probes: List[Tuple[int, int]] = []
         pair_labels: List[str] = []
         pair_quads: List[Tuple[int, int, int, int]] = []
         if model.is_2d:
-            rungs = model.rung_bonds()
-            legs = model.leg_bonds()
+            rungs = remaining(model.rung_bonds())
+            legs = remaining(model.leg_bonds())
             spin_probes.extend(rungs[:4])
             spin_probes.extend(legs[:4])
             # Non-overlapping rung-rung and rung-leg singlet pair probes
@@ -1573,7 +1609,7 @@ def _extract_fermion_sector_inputs(
                         pair_labels.append(f"rung({a},{b})_leg({c},{d})")
                         pair_quads.append((a, b, c, d))
         else:
-            nns = model.nn_bonds()
+            nns = remaining(model.nn_bonds())
             spin_probes.extend(nns[:4])
             for i in range(len(nns)):
                 for j in range(i + 1, len(nns)):
@@ -2093,6 +2129,9 @@ def run_fermion_tpq_thermodynamics(
     spin correlations `<S_u . S_v>_T`, and ensemble-1RDM-Wick-subtracted connected superconducting
     pair correlations `P^{conn}(T)` via `cTPQ` / `mTPQ` (or exact sector diagonalization when
     `sector_dimension <= exact_dim_threshold` or `method="exact_sector"`).
+
+    Values per orbital count the orbitals that remain after `vacancy_sites`; `orbital_density` keeps the
+    numbering of the model, with 0 at a removed site.
     """
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -2143,11 +2182,7 @@ def run_fermion_tpq_thermodynamics(
         hz_site_vec = [0.0] * n_orb
 
     sp_bonds = [(int(u), int(v)) for u, v in (spin_probe_bonds if spin_probe_bonds is not None else def_sp)]
-    for u_p, v_p in sp_bonds:
-        if not (0 <= u_p < n_orb and 0 <= v_p < n_orb):
-            raise ValueError(
-                f"spin_probe_bonds entry ({u_p}, {v_p}) out of range for n_orbitals={n_orb}."
-            )
+    _check_probe_orbitals("spin_probe_bonds", sp_bonds, n_orb, orig_to_mps)
     if orbitals_per_site is not None:
         ops_eff = int(orbitals_per_site)
         if ops_eff < 1 or (n_orb % ops_eff) != 0:
@@ -2163,11 +2198,7 @@ def run_fermion_tpq_thermodynamics(
     site_scale = float(n_orb) / float(n_phys_sites)
     if pair_probe_quads is not None:
         p_quads = [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
-        for a_p, b_p, c_p, d_p in p_quads:
-            if not (0 <= a_p < n_orb and 0 <= b_p < n_orb and 0 <= c_p < n_orb and 0 <= d_p < n_orb):
-                raise ValueError(
-                    f"pair_probe_quads entry ({a_p}, {b_p}, {c_p}, {d_p}) out of range for n_orbitals={n_orb}."
-                )
+        _check_probe_orbitals("pair_probe_quads", p_quads, n_orb, orig_to_mps)
         p_lbls = (
             [str(x) for x in pair_probe_labels]
             if pair_probe_labels is not None
@@ -2223,11 +2254,8 @@ def run_fermion_tpq_thermodynamics(
             int(mtpq_max_steps),
             int(seed) & 0xFFFFFFFFFFFFFFFF,
         )
-        orb_dens_cpp = np.asarray(rc["orbital_density"], dtype=np.float64)
-        orb_dens_err_cpp = np.asarray(rc["orbital_density_err"], dtype=np.float64)
-        if orig_to_mps is not None:
-            orb_dens_cpp = orb_dens_cpp[:, orig_to_mps]
-            orb_dens_err_cpp = orb_dens_err_cpp[:, orig_to_mps]
+        orb_dens_cpp = _to_user_orbitals(rc["orbital_density"], orig_to_mps)
+        orb_dens_err_cpp = _to_user_orbitals(rc["orbital_density_err"], orig_to_mps)
         return FermionTPQResult(
             method_used=str(rc["method_used"]),
             backend_used="cpp20_kamestm",
@@ -2298,11 +2326,8 @@ def run_fermion_tpq_thermodynamics(
     est, err = rp["est"], rp["err"]
     n_sp = len(sp_bonds)
     n_pp = len(p_quads)
-    orb_dens_py = est[:, 5 : 5 + n_orb]
-    orb_dens_err_py = err[:, 5 : 5 + n_orb]
-    if orig_to_mps is not None:
-        orb_dens_py = orb_dens_py[:, orig_to_mps]
-        orb_dens_err_py = orb_dens_err_py[:, orig_to_mps]
+    orb_dens_py = _to_user_orbitals(est[:, 5 : 5 + n_orb], orig_to_mps)
+    orb_dens_err_py = _to_user_orbitals(err[:, 5 : 5 + n_orb], orig_to_mps)
     return FermionTPQResult(
         method_used=str(rp["method_used"]),
         backend_used="python",
@@ -3758,7 +3783,7 @@ def run_fermion_ftlm_thermodynamics(
     target_n_elec: float | None = None,
     n_elec_window: int | None = None,
     energy_unit: str = "meV",
-    g_z: float = 2.0,
+    g_z: float | None = None,
     orbitals_per_site: int | None = None,
     exact_dim_threshold: int = 512,
     n_samples: int = 16,
@@ -3780,8 +3805,14 @@ def run_fermion_ftlm_thermodynamics(
       - `ensemble="grand_canonical"`: multi-`N` grand-canonical ensemble solving `mu(T)` to match
         `target_n_elec` with exact fixed-mean-`N` specific heat variance correction
         `C_{V,<N>} = k_B beta^2 [Var(E) - Cov(E, N)^2 / Var(N)]`.
+
+    `g_z` is the g factor of `chi_spin_zz`. Without it, a `SpinModelSpec` gives its own (`moment_g_tensor()`),
+    and every other model gets 2. Values per orbital count the orbitals that remain after `vacancy_sites`; the
+    arrays over orbitals keep the numbering of the model, with 0 at a removed site.
     """
     t0 = time.perf_counter()
+    if g_z is None:
+        g_z = float(model.moment_g_tensor()[2, 2]) if isinstance(model, SpinModelSpec) else 2.0
     with scoped_solver_run(
         action="run_fermion_ftlm_thermodynamics",
         family="fermion_ftlm",
@@ -3892,18 +3923,10 @@ def _run_fermion_ftlm_thermodynamics_impl(
             n_phys_sites = n_orb
 
     sp_bonds = [(int(u), int(v)) for u, v in (spin_probe_bonds if spin_probe_bonds is not None else def_sp)]
-    for u_p, v_p in sp_bonds:
-        if not (0 <= u_p < n_orb and 0 <= v_p < n_orb):
-            raise ValueError(
-                f"spin_probe_bonds entry ({u_p}, {v_p}) out of range for n_orbitals={n_orb}."
-            )
+    _check_probe_orbitals("spin_probe_bonds", sp_bonds, n_orb, orig_to_mps)
     if pair_probe_quads is not None:
         p_quads = [(int(a), int(b), int(c), int(d)) for a, b, c, d in pair_probe_quads]
-        for a_p, b_p, c_p, d_p in p_quads:
-            if not (0 <= a_p < n_orb and 0 <= b_p < n_orb and 0 <= c_p < n_orb and 0 <= d_p < n_orb):
-                raise ValueError(
-                    f"pair_probe_quads entry ({a_p}, {b_p}, {c_p}, {d_p}) out of range for n_orbitals={n_orb}."
-                )
+        _check_probe_orbitals("pair_probe_quads", p_quads, n_orb, orig_to_mps)
         p_lbls = (
             [str(x) for x in pair_probe_labels]
             if pair_probe_labels is not None
@@ -4182,10 +4205,10 @@ def _run_fermion_ftlm_thermodynamics_impl(
     cv_site = site_scale * cv_orb_f
     s_site = site_scale * s_orb_f
     chi_site = site_scale * chi_orb_f
-    if compute_observables and orig_to_mps is not None:
-        orbn_f = orbn_f[:, orig_to_mps]
-        nn_raw_f = nn_raw_f[:, orig_to_mps][:, :, orig_to_mps]
-        nn_conn_f = nn_conn_f[:, orig_to_mps][:, :, orig_to_mps]
+    if compute_observables:
+        orbn_f = _to_user_orbitals(orbn_f, orig_to_mps)
+        nn_raw_f = _to_user_orbitals(nn_raw_f, orig_to_mps, n_axes=2)
+        nn_conn_f = _to_user_orbitals(nn_conn_f, orig_to_mps, n_axes=2)
 
     return FermionFTLMResult(
         method_used=method_used,

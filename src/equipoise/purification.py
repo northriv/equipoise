@@ -506,30 +506,8 @@ def _resolve_g_and_vv(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     if g_tensor_override is not None:
         g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    elif isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
-        g_mat = np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in spec.metadata["operator_dictionary"]
-    ):
-        g_mat = np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
     else:
-        exp_keys = (
-            set(spec.metadata.get("explicit_keys", []))
-            if isinstance(spec.metadata, Mapping)
-            else set()
-        )
-        if (
-            abs(spec.g_ab - 1.0) > 1.0e-15
-            or abs(spec.g_c - 1.0) > 1.0e-15
-            or "g_ab" in exp_keys
-            or "g_c" in exp_keys
-        ):
-            g_raw = spec.resolved_g_tensor()
-            g_mat = np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
-        else:
-            g_mat = 2.0 * np.eye(3, dtype=np.float64)
+        g_mat = spec.moment_g_tensor()
 
     vv_molar = np.zeros((3, 3), dtype=np.float64)
     b_vec_T = np.zeros(3, dtype=np.float64)
@@ -691,10 +669,16 @@ def _extract_purification_hamiltonian(
                     f"Non-zero Dzyaloshinskii-Moriya interaction Dm={tuple(float(x) for x in dm_arr)} "
                     "is not supported for t-J lattice models in purification/METTS thermodynamics."
                 )
-        return spec.to_tj_model().to_extracted_purification_hamiltonian(
+        # The t-J model keeps only the length of the transverse field and puts it along its x axis. The moments are the same
+        # operators in that frame: S = R S', with R the rotation about z that takes the x axis to the direction of the field.
+        b_eff = float(spec.mu_b) * (np.asarray(spec.resolved_b_cubic(), dtype=np.float64) @ spec.resolved_g_tensor())
+        b_perp = math.hypot(float(b_eff[0]), float(b_eff[1]))
+        cos_b, sin_b = (float(b_eff[0]) / b_perp, float(b_eff[1]) / b_perp) if b_perp > 0.0 else (1.0, 0.0)
+        frame = np.array([[cos_b, -sin_b, 0.0], [sin_b, cos_b, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        ext_tj = spec.to_tj_model().to_extracted_purification_hamiltonian(
             energy_scale_meV=energy_scale_meV,
-            g_tensor_override=g_tensor_override,
-            van_vleck_chi_override=van_vleck_chi_override,
+            g_tensor_override=g_mat @ frame,
+            van_vleck_chi_override=vv_molar,
             include_metadata_van_vleck=include_metadata_van_vleck,
             physical_frame=physical_frame,
             extra_field_cubic_T=extra_field_cubic_T,
@@ -702,6 +686,8 @@ def _extract_purification_hamiltonian(
             compress_mpo=compress_mpo,
             fixed_mps_to_orig=fixed_mps_to_orig,
         )
+        ext_tj.mu_vv_per_site_muB = mu_vv_site
+        return ext_tj
     elif (
         spec.is_bosonic
         or spec.is_fermionic
@@ -2736,7 +2722,7 @@ def _spec_is_time_reversal_symmetric(spec: Any, ext: _ExtractedPhysicalHamiltoni
         if "B_cubic_T" in meta_sp:
             if float(np.linalg.norm(np.asarray(meta_sp["B_cubic_T"], dtype=np.float64))) > 1.0e-15:
                 return False
-        for lf_key in ("local_fields", "site_fields", "local_hz"):
+        for lf_key in ("local_fields", "site_fields", "local_hz", "layer_fields"):
             if _has_nonzero_field_collection(meta_sp.get(lf_key)):
                 return False
 

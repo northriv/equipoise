@@ -73,20 +73,30 @@ def software_provenance() -> Dict[str, Any]:
 
 def _reduction_description(disc: Any, cert: Any, blocks: Sequence[Any]) -> Dict[str, Any]:
     axis = disc.conserved_u1_axis
+    max_degeneracy = max((int(b.degeneracy) for b in blocks), default=1)
+
+    def values(name: str) -> List[Any]:
+        return [b.quantum_numbers[name] for b in blocks if name in b.quantum_numbers]
+
+    # Only what the blocks are labelled with: a detected symmetry that the solver does not use is not listed
+    # (e.g. SU(2) of a spin-1 chain, whose blocks are S^z sectors, or any symmetry of an unreduced Hilbert space).
     labels: List[str] = []
-    if disc.continuous_spin_symmetry == "SU(2)":
+    if values("total_spin_two_s"):
         labels.append("SU(2) total spin")
-    elif disc.continuous_spin_symmetry == "U(1)" and not (len(blocks) == 1 and blocks[0].label == "Full"):
+    elif values("two_sz"):
         ax_txt = "(" + ", ".join(f"{float(x):+.4f}" for x in axis) + ")" if axis is not None else "?"
         labels.append(f"U(1) spin rotation about n = {ax_txt}")
-    if disc.translation_group_order > 1:
+    if len(set(values("ambient"))) > 1:
+        labels.append("Z_2 parities (products of sigma^z)")
+    if any(len(k) > 0 for k in values("k_indices")):
         periods = " x ".join(str(int(p)) for p in disc.translation_periods)
         labels.append(f"lattice translations ({periods}, order {int(disc.translation_group_order)})")
-    if disc.point_or_spin_space_group_order > 1:
+    if len(set(values("little_group_irrep"))) > 1:
         labels.append(f"point / spin-space group (order {int(disc.point_or_spin_space_group_order)})")
-    if disc.time_reversal_conserved:
-        labels.append("time reversal" + (" (Kramers, Theta^2 = -1)" if disc.kramers_sign == -1 else ""))
-    max_degeneracy = max((int(b.degeneracy) for b in blocks), default=1)
+    if max(values("k_pair_degeneracy"), default=1) > 1:
+        labels.append("equal levels at k and -k")
+    if max(values("sz_pair_degeneracy"), default=1) > 1 or (disc.hilbert_kind == "spin1" and max_degeneracy > 1):
+        labels.append("equal levels at S^z and -S^z")
     return {
         "symmetries_used": labels,
         "continuous_spin_symmetry": str(disc.continuous_spin_symmetry),

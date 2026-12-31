@@ -273,24 +273,7 @@ def _resolve_spin_g_tensor(
 ) -> np.ndarray:
     if g_tensor_override is not None:
         return np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    if isinstance(spec.metadata, Mapping) and spec.metadata.get("g_tensor_override") is not None:
-        return np.asarray(spec.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
-    if (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "g_tensor" in spec.metadata["operator_dictionary"]
-    ):
-        return np.asarray(spec.metadata["operator_dictionary"]["g_tensor"], dtype=np.float64).reshape(3, 3)
-    exp_keys = set(spec.metadata.get("explicit_keys", [])) if isinstance(spec.metadata, Mapping) else set()
-    if (
-        abs(spec.g_ab - 1.0) > 1.0e-15
-        or abs(spec.g_c - 1.0) > 1.0e-15
-        or "g_ab" in exp_keys
-        or "g_c" in exp_keys
-    ):
-        g_raw = spec.resolved_g_tensor()
-        return np.asarray(g_raw if g_raw.shape == (3, 3) else g_raw[0], dtype=np.float64)
-    return 2.0 * np.eye(3, dtype=np.float64)
+    return spec.moment_g_tensor()
 
 
 def _build_cpp_spin_spec_dict(

@@ -558,8 +558,13 @@ class FermionicLatticeModel:
         self._corr_cache: Dict[str, Any] | None = None
 
     @property
+    def n_remaining_sites(self) -> int:
+        """Sites that can hold an electron; energies, doping and double occupancy per site count only these."""
+        return self.n_sites - len(self.vacancy_sites)
+
+    @property
     def sector_dimension(self) -> int:
-        n_act = self.n_sites - len(self.vacancy_sites)
+        n_act = self.n_remaining_sites
         if self.spinful:
             return math.comb(n_act, self.n_up) * math.comb(n_act, self.n_down)
         return math.comb(n_act, self.n_elec)
@@ -568,8 +573,8 @@ class FermionicLatticeModel:
     def hole_doping(self) -> float:
         """Hole doping `delta` relative to half-filling (`1` fermion/site for Hubbard, `0.5` for spinless `t-V`)."""
         if self.spinful:
-            return 1.0 - (self.n_elec / float(self.n_sites))
-        return 0.5 - (self.n_elec / float(self.n_sites))
+            return 1.0 - (self.n_elec / float(self.n_remaining_sites))
+        return 0.5 - (self.n_elec / float(self.n_remaining_sites))
 
     @property
     def target_fermion_parity(self) -> int:
@@ -1128,7 +1133,7 @@ class FermionicLatticeModel:
                 for q2 in range(self.P):
                     n_tot_sq += n2_val(q1, q2)
             var_n = max(0.0, n_tot_sq - n_tot * n_tot)
-            double_occ = float(np.mean(dbl_sites))
+            double_occ = float(sum(dbl_sites)) / float(self.n_remaining_sites)
 
             # 1. On-site singlet s-wave pair correlations (raw & connected)
             sw_r = sorted(cat["swave_pairs"].keys())
@@ -1288,7 +1293,7 @@ class FermionicLatticeModel:
                     "n_down_expectation": n_dn_tot,
                     "n_elec_expectation": n_tot,
                     "particle_number_variance": var_n,
-                    "hole_doping": 1.0 - n_tot / float(L),
+                    "hole_doping": 1.0 - n_tot / float(self.n_remaining_sites),
                     "double_occupancy": double_occ,
                     "local_density": local_density,
                     "local_s2_profile": local_s2,
@@ -1418,7 +1423,7 @@ class FermionicLatticeModel:
                 "n_down_expectation": n_dn_tot,
                 "n_elec_expectation": n_tot,
                 "particle_number_variance": var_n,
-                "hole_doping": 1.0 - n_tot / float(L),
+                "hole_doping": 1.0 - n_tot / float(self.n_remaining_sites),
                 "double_occupancy": double_occ,
                 "local_density": local_density,
                 "local_s2_profile": local_s2,
@@ -1498,7 +1503,7 @@ class FermionicLatticeModel:
         return {
             "n_elec_expectation": n_tot,
             "particle_number_variance": var_n,
-            "hole_doping": 0.5 - n_tot / float(L),
+            "hole_doping": 0.5 - n_tot / float(self.n_remaining_sites),
             "pair_distances": pw_r,
             "bond_pair_distances": pw_r,
             "pair_triplet_pwave_raw": pw_raw,
@@ -1614,7 +1619,7 @@ class FermionicLatticeModel:
 
             # Triplet spin gap Delta_spin = E_0(N_up + 1, N_down - 1) - E_0(N_up, N_down) for S_z = 0 ladders/cylinders
             spin_gap: float | None = None
-            n_act = L - len(self.vacancy_sites)
+            n_act = self.n_remaining_sites
             if (
                 self.is_2d
                 and compute_gap
@@ -1688,8 +1693,8 @@ class FermionicLatticeModel:
 
             res: Dict[str, Any] = {
                 "energy": e0,
-                "energy_per_site": e0 / L,
-                "energy_per_spin": e0 / self.P,
+                "energy_per_site": e0 / self.n_remaining_sites,
+                "energy_per_spin": e0 / (2 * self.n_remaining_sites),
                 "energy_variance": float(var_h),
                 "converged": bool(conv_ed),
                 "lanczos_iterations": int(lanczos_mv),
@@ -1775,8 +1780,8 @@ class FermionicLatticeModel:
 
         res = {
             "energy": e0,
-            "energy_per_site": e0 / L,
-            "energy_per_spin": e0 / self.P,
+            "energy_per_site": e0 / self.n_remaining_sites,
+            "energy_per_spin": e0 / self.n_remaining_sites,
             "energy_variance": float(var_h),
             "converged": bool(conv_ed),
             "lanczos_iterations": int(lanczos_mv),
@@ -1817,7 +1822,7 @@ class FermionicLatticeModel:
         local_density_arr = np.asarray(n_up_sites, dtype=np.float64) + np.asarray(n_dn_sites, dtype=np.float64)
         local_s2_list = (0.75 * (local_density_arr - 2.0 * dbl_sites_arr)).tolist()
         local_density_list = local_density_arr.tolist()
-        double_occ = float(np.trace(ud_corr) / L)
+        double_occ = float(np.trace(ud_corr)) / float(self.n_remaining_sites)
 
         def site_pair_dens_sz(i: int, j: int) -> Tuple[float, float]:
             ni = n_up_sites[i] + n_dn_sites[i]
@@ -2806,8 +2811,8 @@ def run_fermionic_camps(
 
     res: Dict[str, Any] = {
         "energy": e_phys,
-        "energy_per_site": e_phys / model.n_sites,
-        "energy_per_spin": e_phys / model.P,
+        "energy_per_site": e_phys / model.n_remaining_sites,
+        "energy_per_spin": e_phys / ((2 if model.spinful else 1) * model.n_remaining_sites),
         "energy_variance": var_phys,
         "half_cut_entropy": float(best_run_info["mps_half_cut_entropy"]),
         "bond_entropies": [float(x) for x in best_solver.bond_entropies],
