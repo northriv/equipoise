@@ -231,11 +231,12 @@ SETTINGS = {
     "n_layers": 3, "layer_potentials": (0.5,), "cluster_preset": "kagome_12", "sublattice_labels": [1, 0] * 4,
     "site_positions": [[7.0 * k, 3.0 * k * k, 0.0] for k in range(8)], "include_three_site": True, "B_cryst": (0.0, 0.2, 0.3),
     "B_spherical_cryst": (0.4, 40.0, 70.0), "bc_x": "periodic", "B_cubic": (0.1, 0.2, 0.3), "Dm": (0.1, 0.2, 0.3), "two_sz": 2,
-    "vacancy_sites": (1,), "impurity_site": 1, "pinning_sublattice": 1,
+    "vacancy_sites": (1,), "impurity_site": 1, "pinning_sublattice": 1, "n_down": 3, "sz_target": 2, "boundary": "periodic",
+    "optimize_1d_ordering": True,
 }  # fmt: skip
 METADATA = {
     "layer_fields": [9.0, 5.0], "onsite_potentials": [9.0, 8.0, 7.0, 1.0], "U_onsite": [9.0, 8.0, 7.0, 6.0], "n_holes": 2,
-    "alpha_nn": 0.3, "include_three_site": True,
+    "alpha_nn": 0.3, "include_three_site": True, "three_site_scale": 0.5, "U_parent": 7.0, "three_color_labels": [0, 1, 2, 0, 1, 2, 0, 1],
     "local_fields": [[0.0, 0.0, 9.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
     "custom_exchange_bonds": [(0, 1, 9.0)], "custom_density_bonds": [(0, 1, -9.0)], "spinful": True,
 }  # fmt: skip
@@ -305,9 +306,12 @@ class TestNoInputIsDropped(unittest.TestCase):
             reference = solved(base)
             for name in (set(names) if variant in VARIANTS else NO_COUPLING) - set(base) - NOT_IN_THE_ENERGY:
                 more = {name: 0.77, **({"impurity_site": 0} if name == "V_imp" else {})}
-                known = ("dropped",) if name == "U_parent" and "custom_bonds" in base else ()  # the origin of the given J
                 with self.subTest(variant=variant, input=name):
-                    self.assertIn(outcome(base, more, reference), ("acts", "refused", "named", "displayed", *known))
+                    self.assertIn(outcome(base, more, reference), ("acts", "refused", "named", "displayed"))
+            for name in NOT_IN_THE_ENERGY:  # named, unless the model has it
+                has = variant in ("anderson_impurity_1d", "periodic_anderson_1d") if "eta" in name else variant not in ("tv_chain_1d", "bose_hubbard_1d", "spinless bonds")
+                with self.subTest(variant=variant, input=name):
+                    self.assertEqual(outcome(base, {name: 0.77}, reference), "dropped" if has else "named")
 
     def test_settings_and_metadata_of_all_models(self) -> None:
         models = {**{family: dict(family=family, **base) for family, base in SMALL.items()}, **VARIANTS}
@@ -317,6 +321,8 @@ class TestNoInputIsDropped(unittest.TestCase):
         keeps |= {("cluster_preset", v) for v in models if v.startswith("tj") or "bonds" in v}
         keeps |= {("bc_x", "tj vacancy"), ("bc_x", "toric_code_2d"), ("l3", "tj three layers")}  # the last: three, as `n_layers`
         keeps |= {("two_sz", "tj vacancy"), ("two_sz", "tj bonds, vacancy")}  # the electrons are polarized already
+        keeps |= {("boundary", "tj vacancy"), ("boundary", "toric_code_2d"), ("three_color_labels", "spin bonds")}
+        keeps |= {("optimize_1d_ordering", v) for v in VARIANTS if "bonds" in v}  # the order of the sites in a matrix product state
         # Factors of a term that is zero: the site of `V_imp`, the sublattice of `pinning_field`
         keeps |= {("impurity_site", m) for m in models if m in ("hubbard_1d", "hubbard_2d", "tv_chain_1d") or m.startswith("tj")}
         keeps |= {("pinning_sublattice", m) for m in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "spin bonds")}
@@ -344,6 +350,47 @@ class TestNoInputIsDropped(unittest.TestCase):
                 self.assertIn(found[key, model], ("acts", "refused") if key in ("n_up", "n_holes") else ("acts",))
         for key, model in (("n_holes", "hubbard_1d"), ("n_layers", "hubbard_2d"), ("onsite_potentials", "multilayer_hubbard_2d")):
             self.assertEqual(found[key, model], "named")
+
+    def test_every_input_is_named_where_it_has_no_meaning(self) -> None:
+        """Each input in a model that does not have it: named, with the same energy; and without a word in one that has it."""
+        dimers, tj = dict(family="shastry_sutherland_2d", l1=1, l2=1), dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1)
+        two, three, free = dict(tj, n_layers=2), dict(tj, n_layers=3), dict(family="tj_lattice", l1=2, l2=1, n_elec=2)
+        hubbard, spins, boson = dict(family="hubbard_1d", n_sites=4), dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), dict(family="bose_hubbard_1d", n_sites=3)
+        spin1, impurity = dict(family="spin1_haldane_chain", n_sites=3), dict(family="anderson_impurity_1d", n_sites=3)
+        triangle, plane = dict(family="triangular_2d", l1=2, l2=2), dict(family="hubbard_2d", l1=2, l2=2)
+        graph, spinless, spin_graph, tj_graph = (VARIANTS[k] for k in ("fermion bonds", "spinless bonds", "spin bonds", "tj bonds"))
+        fields = [[0.0, 0.0, 0.3], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        for name, value, without, with_it in (
+            ("n_up", 1, spins, hubbard), ("n_down", 1, spins, hubbard), ("n_down", 1, spinless, hubbard), ("n_elec", 2, spins, hubbard),
+            ("two_sz", 2, spinless, hubbard), ("sz_target", 1, spinless, spin1), ("sz_target", 1, dict(spin1, hx=0.4), spin1),
+            ("two_sz", 2, dict(free, Dm=(0.1, 0.2, 0.0)), free),
+            ("n_holes", 1, hubbard, dict(family="tj_lattice", l1=4, l2=1)), ("n_bosons", 2, hubbard, boson), ("n_max", 2, hubbard, boson),
+            ("include_three_site", True, hubbard, dict(tj, l1=3)), ("alpha_nn", 0.5, hubbard, tj), ("three_site_scale", 0.5, tj, dict(tj, l1=3, include_three_site=True)),
+            ("U_parent", 7.0, tj, tj_graph | {"custom_bonds": None}), ("U", 7.0, dict(tj, J=0.3), tj), ("U", -7.0, tj, hubbard), ("V", 0.3, dict(tj, V_intra=0.5), tj),
+            ("t_perp", 0.3, tj, two), ("J_perp", 0.3, tj, two), ("V_perp", 0.3, tj, two), ("delta_eps_inner", 0.3, two, three), ("delta_eps_inner", 0.3, dict(three, layer_potentials=(0.1, 0.2, 0.3)), three),
+            ("B_cubic", (0.0, 0.0, 0.3), boson, spins), ("B_cryst", (0.0, 0.0, 0.3), boson, spins), ("B_spherical_cryst", (0.3, 10.0, 20.0), boson, spins),
+            ("layer_potentials", (0.1, 0.4), plane, two), ("n_layers", 2, plane, tj), ("cluster_preset", "bernu_12", tj, dict(family="triangular_2d")),
+            ("site_positions", [[k, k * k] for k in range(4)], hubbard, graph), ("sublattice_labels", [0, 1, 0, 1], hubbard, spin_graph),
+            ("pinning_sublattice", 1, triangle, dict(triangle, pinning_field=0.3)), ("impurity_site", 1, hubbard, dict(hubbard, V_imp=0.3)),
+            ("optimize_1d_ordering", True, hubbard, graph), ("spectral_eta", 0.3, hubbard, impurity), ("eta", 0.3, hubbard, impurity),
+            ("g_ab", 1.5, boson, spins), ("g_c", 1.5, spinless, spins), ("mu_b", 1.5, boson, spins),
+            ("l1", 4, graph, tj), ("l1", 5, spins, triangle), ("l2", 2, hubbard, triangle), ("l2", 2, graph, triangle), ("l3", 3, triangle, tj),
+            ("bc_x", "periodic", graph, spins), ("bc_x", "periodic", impurity, spins), ("bc_y", "periodic", graph, triangle), ("boundary", "periodic", graph, spins), ("boundary", "periodic", impurity, spins),
+            ("V_imp", 0.3, hubbard, dict(hubbard, impurity_site=1)), ("V_imp", 0.3, spins, dict(tj, impurity_site=1)),
+            ("Dm", (0.1, 0.2, 0.3), tj_graph | {"custom_bonds": None}, tj),
+            ("metadata", {"local_fields": fields}, hubbard, spins), ("metadata", {"layer_fields": [0.3, 0.1]}, spins, two), ("metadata", {"onsite_potentials": [0.3, 0.1, 0.2, 0.4]}, hubbard, graph),
+            ("metadata", {"U_onsite": [1.0, 2.0, 3.0, 4.0]}, tj_graph, graph), ("metadata", {"spinful": False, "U_onsite": [1.0, 2.0, 3.0, 4.0]}, spinless, None), ("metadata", {"custom_exchange_bonds": [(0, 1, 0.3)]}, tj, tj_graph),
+            ("metadata", {"custom_density_bonds": [(0, 1, 0.3)]}, graph, tj_graph), ("metadata", {"three_color_labels": [0, 1, 0, 1]}, triangle, spin_graph),
+            ("metadata", {"g_tensor_override": np.diag([1.5, 1.5, 2.0]).tolist()}, boson, spins), ("metadata", {"spinful": False}, hubbard, graph | {"n_up": None, "n_down": None}),
+            ("metadata", {"n_holes": 1}, hubbard, dict(family="tj_lattice", l1=4, l2=1)), ("metadata", {"alpha_nn": 0.5}, spins, tj), ("metadata", {"include_three_site": True}, hubbard, dict(tj, l1=3)),
+            ("metadata", {"three_site_scale": 0.5}, tj, dict(tj, l1=3, include_three_site=True)), ("metadata", {"U_parent": 7.0}, tj, tj_graph | {"custom_bonds": None}),
+        ):  # fmt: skip
+            with self.subTest(input=name, value=value, without=without):
+                self.assertEqual(outcome(without, {name: value}, reference=solved(without)), "named")
+                if with_it is not None:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error", UserWarning)
+                        SpinModelSpec(**{**with_it, name: value})
 
     def test_number_of_sites_and_boundary(self) -> None:
         """Eight sites gave a Kitaev model with 18, and an open toric code was the torus."""
@@ -386,6 +433,9 @@ class TestNoInputIsDropped(unittest.TestCase):
             for bond in (dict(V=v), dict(J=j), dict(V=v, J=j), dict(V=v, J=j, kind="density"), dict(V=v, J=j, kind="exchange")):
                 energy = solved({**base, "custom_bonds": [dict(u=0, v=1, **bond)]})[0]
                 self.assertAlmostEqual(energy, exact(bond.get("V", 0.0), bond.get("J", 0.0)), delta=1.0e-10, msg=f"{family} {bond}")
+            if "U" in base:  # analytic: the pair hopping raises the even combination of the two doubly occupied sites
+                energy = solved({**base, "custom_bonds": [dict(u=0, v=1, V=v, J=j, J_pair=0.4)]})[0]
+                self.assertAlmostEqual(energy, (v - 0.75 * j + u + 0.4) / 2 - math.hypot((v - 0.75 * j - u - 0.4) / 2, 2.0), delta=1.0e-10)
             for bond in (dict(V=v, kind="exchange"), dict(J=j, kind="density")):
                 with self.assertRaisesRegex(ValueError, "has kind="):
                     solved({**base, "custom_bonds": [dict(u=0, v=1, **bond)]})

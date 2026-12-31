@@ -807,8 +807,8 @@ class CrystalSpinGraph:
         """
         if not self.u1_sz_conserved_zero_field:
             raise ValueError(
-                f"CrystalSpinGraph {self.label!r} contains anisotropic non-U(1)_Sz bond terms "
-                "(e.g. J_xx != J_yy, symmetric Gamma, or in-plane DM) and cannot be mapped to SpinBond2D."
+                f"CrystalSpinGraph {self.label!r} contains anisotropic non-U(1)_Sz terms "
+                "(J_xx != J_yy, symmetric Gamma, in-plane DM, or local_fields along x or y) and cannot be mapped to SpinBond2D."
             )
         sb_list: List[SpinBond2D] = []
         for u, v, jm, kd in self.bonds:

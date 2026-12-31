@@ -1,6 +1,8 @@
 """Regression tests for the WP64 findings of the independent review and of the search that followed it.
 
 - symmetry statements and norms of all model kinds against dense matrices (`V42-1`-`V42-8`, inputs that the first tests left out);
+- `V42-9`: files edited by hand, flags of the command line, copies and native objects against the constructor with all inputs;
+- `V42-10`: the antisymmetric exchange of the t-J model on more than two sites, and on lists of bonds;
 - `V42-11`: inputs that finite-temperature and other solvers lost (removed sites, g factors, the direction of a field);
 - `V42-12`: functions that ignored the family of the specification.
 
@@ -9,12 +11,15 @@ The references are `exact_reference` (no import from the package) and the closed
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import json
 import math
 import os
+import pathlib
 import pickle
 import sys
+import tempfile
 import tracemalloc
 import unittest
 import warnings
@@ -26,8 +31,9 @@ import exact_reference as ref  # noqa: E402
 from test_random_ed_tj import Model as ElectronsWithoutDoubleOccupancy  # noqa: E402
 from test_wp59_audit_regressions import SMALL  # noqa: E402
 
-from equipoise import SpinModelSpec, TJLatticeModel, analyze_model, run_experiment  # noqa: E402
-from equipoise.lab import PauliSumTable, check_all_terms_commute, estimate_resources  # noqa: E402
+from equipoise import CrystalSpinGraph, FrustratedSpin2DModel, SpinModelSpec, TJLatticeModel, analyze_model, cli, run_experiment  # noqa: E402
+from equipoise.lab import PauliSumTable, build_pauli_hamiltonian, check_all_terms_commute, estimate_resources  # noqa: E402
+from equipoise.mps_dynamics import _coerce_spin_half_spec  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver, discover_symmetries  # noqa: E402
 
 G_TENSOR = {"g_ab": 1.7, "g_c": 2.6}
@@ -69,6 +75,19 @@ def hubbard_chain(n, u, fields=None, periodic=False, eps=None):
         if eps is not None:
             terms += [(eps[i], ref.number(2 * i)), (eps[i], ref.number(2 * i + 1))]
     return terms + zeeman([(2 * i, 2 * i + 1) for i in range(n)], fields if fields is not None else [0.0] * n)
+
+
+def dense(table):
+    """The matrix of a sum of Pauli strings, made here from their bits."""
+    n = int(table.num_qubits)
+    out = np.zeros((2**n, 2**n), dtype=complex)
+    pauli = {(0, 0): np.eye(2), (1, 0): np.array([[0, 1], [1, 0]]), (1, 1): np.array([[0, -1j], [1j, 0]]), (0, 1): np.diag([1.0, -1.0])}
+    for x, z, w in zip(np.asarray(table.x_bits), np.asarray(table.z_bits), table.signed_weights()):
+        term = np.ones((1, 1))
+        for q in range(n):
+            term = np.kron(term, pauli[int(x[q]), int(z[q])])
+        out += w * term
+    return out
 
 
 def two_layers(cells, hop, exchange, field=(0.0, 0.0, 0.0), layers=(0.0, 0.0), gone=(), dm=None, mu=0.0, electrons=None):
@@ -748,6 +767,296 @@ class TestCopies(unittest.TestCase):
         yield "pickled", dataclasses.replace(pickle.loads(pickle.dumps(spec)), **change)
         yield "asdict", dataclasses.replace(SpinModelSpec(**fields), **change)
         yield "asdict, from_dict", dataclasses.replace(SpinModelSpec.from_dict(fields), **change)
+
+
+def saved(spec):
+    """The dictionary after a round through JSON with sorted keys: a second name is then before or after the first one."""
+    return json.loads(json.dumps(spec.to_dict(), sort_keys=True))
+
+
+def from_flags(data, *flags):
+    parser = argparse.ArgumentParser()
+    cli._add_model_args(parser)
+    with tempfile.TemporaryDirectory() as folder:
+        path = pathlib.Path(folder) / "model.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return cli._build_spec_from_args(parser.parse_args(["--spec", str(path), *flags]))
+
+
+class TestFilesAndFlags(unittest.TestCase):
+    """`V42-9`: a saved model that is edited by hand or by flags is the model with all these inputs given to the constructor."""
+
+    def compare(self, found, **given):
+        want = SpinModelSpec(**given)
+        self.assertEqual(found, want)  # all fields
+        values = [{k: v for k, v in s.to_dict().items() if k != "metadata"} for s in (found, want)]
+        self.assertEqual(*values)  # some of them depend on which inputs were given
+        np.testing.assert_array_equal(found.moment_g_tensor(), want.moment_g_tensor())
+        self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
+
+    def test_flags(self) -> None:
+        dimers = dict(family="shastry_sutherland_2d", l1=1, l2=1)
+        chain, spin1 = dict(family="heisenberg_xyz_chain", n_sites=4), dict(family="spin1_haldane_chain", n_sites=3)
+        impurity, layers = dict(family="anderson_impurity_1d", n_sites=3), dict(family="multilayer_hubbard_2d", l1=2, l2=1)
+        electrons = dict(family="hubbard_1d", n_sites=4)
+        for file, flags, changed in (
+            ({**dimers, "J_dimer": 1.0, "Jz_dimer": 0.8, "J_inter": 0.4, "Jz_inter": 0.3}, "--J 0.9 --Jz 0.5 --J-prime 0.7 --Jz-prime 0.6", dict(J=0.9, Jz=0.5, J_prime=0.7, Jz_prime=0.6)),
+            ({**spin1, "D": 0.3, "beta": 0.1}, "--D 0.5 --beta 0.2", dict(D_aniso=0.5, beta_bq=0.2)),
+            ({**impurity, "eta": 0.3}, "--eta 0.2", dict(spectral_eta=0.2)),
+            ({**layers, "layers": 3}, "--layers 2", dict(n_layers=2)),
+            ({**chain, "hz": 0.9}, "--B-cubic 0.1,0,2.5", dict(B_cubic=(0.1, 0.0, 2.5))),
+            ({**chain, "B_cubic": [0.1, 0.2, 0.3]}, "--hz 2.5", dict(B_cubic=(0.1, 0.2, 2.5))),
+            ({**chain, "B_cubic": [0.1, 0.2, 0.3]}, "--hx 0.4", dict(B_cubic=(0.4, 0.2, 0.3))),
+            ({**electrons, "sz_target": 1}, "--two-sz 0", dict(two_sz=0)),
+            ({**electrons, "two_sz": 2}, "--sz-target 0", dict(sz_target=0)),
+            ({**chain, "n_sites": 4}, "--spins 5", dict(n_sites=None, num_spins=5)),
+            ({"family": "heisenberg_xyz_chain", "num_spins": 4}, "--sites 5", dict(n_sites=5)),
+            ({**chain, "J": 1.0}, "--g-ab 1 --g-c 1", dict(g_ab=1.0, g_c=1.0)),  # the values are the defaults, but now they are given
+        ):  # fmt: skip
+            names = {"J_dimer": "J", "Jz_dimer": "Jz", "J_inter": "J_prime", "Jz_inter": "Jz_prime", "D": "D_aniso", "beta": "beta_bq", "eta": "spectral_eta", "layers": "n_layers"}
+            given = {names.get(k, k): v for k, v in file.items() if k not in ("hz", "sz_target", "two_sz", "num_spins")}
+            for kind, data in (("plain", file), ("saved", saved(SpinModelSpec.from_dict(file)))):
+                with self.subTest(file=file, kind=kind, flags=flags):
+                    self.compare(from_flags(data, *flags.split()), **{**given, **changed})
+        two = saved(SpinModelSpec(family="bilayer_tj", l1=2, l2=1))
+        self.compare(from_flags(two, "--model", "trilayer_tj"), family="trilayer_tj", l1=2, l2=1)
+
+    def test_edited_files(self) -> None:
+        dimers = dict(family="shastry_sutherland_2d", l1=1, l2=1, J=1.0, Jz=0.8, J_prime=0.4, Jz_prime=0.3)
+        spin1, impurity = dict(family="spin1_haldane_chain", n_sites=3, D_aniso=0.3, beta_bq=0.1), dict(family="anderson_impurity_1d", n_sites=3, spectral_eta=0.3)
+        chain, ladder = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), dict(family="tj_lattice", l1=2, l2=1)
+        graph = dict(family="custom_fermion_lattice", n_sites=3, custom_hoppings=[[0, 1, 1.0], [1, 2, 1.0]], n_up=1, n_down=1)
+        for given, edits, changed in (
+            (dimers, {"J_dimer": 0.9}, dict(J=0.9)), (dimers, {"Jz_dimer": 0.5}, dict(Jz=0.5)),
+            (dimers, {"J_inter": 0.7}, dict(J_prime=0.7)), (dimers, {"Jz_inter": 0.6}, dict(Jz_prime=0.6)),
+            (spin1, {"D": 0.5}, dict(D_aniso=0.5)), (spin1, {"beta": 0.2}, dict(beta_bq=0.2)), (impurity, {"eta": 0.2}, dict(spectral_eta=0.2)),
+            (dict(ladder, n_layers=2), {"layers": 3}, dict(n_layers=3)), (ladder, {"l3": 2}, dict(l3=2)), (dict(ladder, l3=2), {"l3": 3}, dict(l3=3)),
+            (dict(chain, B_cubic=(0.1, 0.2, 0.3)), {"hz": 0.7}, dict(B_cubic=(0.1, 0.2, 0.7))), (dict(chain, hz=0.3), {"hx": 0.4}, dict(hx=0.4)),
+            (dict(chain, hz=0.3), {"B_cubic": [0.0, 0.0, 0.8]}, dict(hz=None, B_cubic=(0.0, 0.0, 0.8))),
+            (dict(ladder, n_layers=2, U=8.0), {"J": 0.7}, dict(J=0.7)), (dict(ladder, n_layers=2, J=0.7), {"J": None}, dict(J=None)),
+            (graph, {"custom_hoppings": [[0, 1, 1.0], [0, 2, 0.5]]}, dict(custom_hoppings=[[0, 1, 1.0], [0, 2, 0.5]])),
+            (dict(graph, metadata={"onsite_potentials": [0.1, 0.2, 0.3]}), {"U": 3.0}, dict(U=3.0)),
+        ):  # fmt: skip
+            for order in ("sorted", "appended"):
+                data = {**saved(SpinModelSpec(**given)), **edits}
+                with self.subTest(given=given, edits=edits, order=order):
+                    self.compare(SpinModelSpec.from_dict(json.loads(json.dumps(data, sort_keys=order == "sorted"))), **{**given, **changed})
+                    if None in edits.values():  # an entry that is taken out is not given either
+                        self.compare(SpinModelSpec.from_dict({k: v for k, v in data.items() if k not in edits}), **{**given, **changed})
+
+    def test_entries_that_follow_from_others(self) -> None:
+        data = saved(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, hz=0.3))
+        for edit in ({"P": 6}, {"local_hilbert_dim": 3}, {"B_cubic_resolved": [0.0, 0.0, 0.7]}):
+            with self.assertWarnsRegex(UserWarning, rf"{next(iter(edit))}=.* is not used: it follows"):
+                self.compare(SpinModelSpec.from_dict({**data, **edit}), family="heisenberg_xyz_chain", n_sites=4, J=1.0, hz=0.3)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            SpinModelSpec.from_dict(data)
+        with self.assertRaisesRegex(ValueError, "Unknown key"):
+            SpinModelSpec.from_dict({**data, "Jq": 0.3})
+
+
+class TestObjectsAndSpecifications(unittest.TestCase):
+    """`V42-11`, `V42-9`: a native model gives what its specification gives, or it is refused."""
+
+    TRIANGLE = [(0, 1, 1.0), (1, 2, 1.0), (0, 2, 1.0)]
+
+    def test_g_factor_of_the_moments(self) -> None:
+        """chi of a lattice without a given g was 4 times too small, once a given g of 1 counted as given."""
+        from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.tpq import run_tpq_thermodynamics
+
+        temperature = 25.0
+        cluster = ref.SpinCluster(3, [(i, j, j_ * np.eye(3)) for i, j, j_ in self.TRIANGLE])
+        s_z = sum(cluster.spin(i, 2) for i in range(3))
+        unit = ref.CHI_EMU * ref.kubo_susceptibility(cluster.eigh(), s_z, s_z, 1.0 / (ref.KB_MEV_PER_K * temperature)) / 3  # for g = 1
+        first = None
+        for given, g in ((None, 2.0), (1.0, 1.0), (2.0, 2.0), (2.6, 2.6)):  # definition: 2 if none is given
+            factors = {} if given is None else dict(g_ab=given, g_c=given)
+            tensor = {} if given is None else dict(g_tensor=given * np.eye(3))
+            spec = SpinModelSpec(family="custom_spin_lattice", custom_bonds=self.TRIANGLE, **factors)
+            for name, model in (
+                ("specification", spec), ("graph from it", spec.to_spin_graph()), ("model from it", spec.to_frustrated_2d_model()),
+                ("graph", CrystalSpinGraph(3, self.TRIANGLE, **tensor)), ("model", FrustratedSpin2DModel.from_bonds(3, [(i, j, 1.0, 1.0) for i, j, _ in self.TRIANGLE], **tensor)),
+                ("model from a graph", CrystalSpinGraph(3, self.TRIANGLE, **tensor).to_frustrated_2d_model()),
+                ("kagome", SpinModelSpec(family="kagome_2d", l1=1, l2=1, J=1.0, bc_x="open", bc_y="open", **factors).to_frustrated_2d_model()),
+                ("kagome", FrustratedSpin2DModel("kagome_2d", l1=1, l2=1, J=1.0, bc_x="open", bc_y="open", **tensor)),
+            ):  # fmt: skip
+                with self.subTest(g=given, model=name):
+                    chi = run_ftlm_thermodynamics(model, [temperature], method="exact_full").chi_kubo_tensor_emu_per_mol[0]
+                    np.testing.assert_allclose(np.diag(chi) / (g**2 * unit), 1.0, rtol=1e-9)
+                    # The same random states for every model: only the g factor makes a difference
+                    tpq = run_tpq_thermodynamics(model, [temperature], n_samples=2, seed=5).chi_iso_emu_per_mol[0]
+                    first = first or tpq / g**2
+                    self.assertAlmostEqual(tpq / (g**2 * first), 1.0, delta=1e-9)
+                    np.testing.assert_allclose((spec if name == "specification" else _coerce_spin_half_spec(model)).moment_g_tensor(), g * np.eye(3), atol=1e-14)
+
+    def test_fields_of_single_sites_and_labels(self) -> None:
+        """The fields of the sites, along any axis, and the labels for the pinning field were lost on the way to the object or back."""
+        from equipoise.ftlm import run_ftlm_thermodynamics
+
+        b, g = np.array([0.2, -0.3, 0.4]), np.diag([1.7, 1.7, 2.6])
+        ring = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 0, 0.6)]
+        opened, beta = dict(bc_x="open", bc_y="open"), 1.0 / (ref.KB_MEV_PER_K * 8.0)
+        for axes in ("z", "xyz"):
+            fields = np.random.default_rng(64).uniform(-0.4, 0.4, (4, 3)) * [a in axes for a in "xyz"]
+            for name, k in (
+                ("triangular", dict(family="triangular_2d", l1=2, l2=2, J=1.0, **opened)),
+                ("Shastry-Sutherland", dict(family="shastry_sutherland_2d", l1=1, l2=1, J=1.0, J_prime=0.4, **opened)),
+                ("list", dict(family="custom_spin_lattice", custom_bonds=ring, metadata={"three_color_labels": [0, 2, 1, 2]})),
+            ):
+                k = {**k, "metadata": {**k.get("metadata", {}), "local_fields": fields.tolist()}}
+                spec = SpinModelSpec(**k, B_cubic=tuple(b), g_ab=1.7, g_c=2.6, pinning_field=0.3, pinning_sublattice=2)
+                if name == "list" and axes == "xyz":
+                    with self.assertRaisesRegex(ValueError, "local_fields along x or y"):
+                        spec.to_frustrated_2d_model()
+                objects = [("graph", spec.to_spin_graph())] if name == "list" else []
+                objects += [("model", spec.to_frustrated_2d_model())] if name != "list" or axes == "z" else []
+                model = objects[-1][1]
+                # The bonds are those of the model; its sublattices are the labels given above or its own colours
+                labels, bonds = np.asarray([0, 2, 1, 2]), [(i, j, j_ * np.eye(3)) for i, j, j_ in ring]
+                if name != "list":
+                    labels, bonds = model.three_color_labels, [(x.u, x.v, np.diag([x.j_xy, x.j_xy, x.j_z])) for x in model.bonds]
+                total = fields + b @ g + 0.3 * np.outer(labels == 2, [0.0, 0.0, 1.0])
+                cluster = ref.SpinCluster(4, bonds, total)
+                e = cluster.eigh()[0]
+                lost = cluster.hamiltonian() + sum(f[a] * cluster.spin(i, a) for i, f in enumerate(fields) for a in range(3))
+                self.assertGreater(np.max(np.abs(np.linalg.eigvalsh(lost) - e)), 0.05)  # without the fields of the sites
+                for kind, native in [("specification", spec), *objects]:
+                    with self.subTest(model=name, axes=axes, kind=kind):
+                        table = build_pauli_hamiltonian(spec if native is spec else _coerce_spin_half_spec(native))[0]
+                        np.testing.assert_allclose(np.linalg.eigvalsh(dense(table)), e, atol=1e-10)
+                        if hasattr(native, "hamiltonian_pauli_table"):
+                            np.testing.assert_allclose(np.linalg.eigvalsh(dense(native.hamiltonian_pauli_table())), e, atol=1e-10)
+                        u = run_ftlm_thermodynamics(native, [8.0], method="exact_full").internal_energy_per_site_meV[0]
+                        self.assertAlmostEqual(4 * u, ref.thermal_scalars(e, beta)["U"], delta=1e-9)
+
+    def test_tj_model_without_a_place_for_dm(self) -> None:
+        """`spec.to_tj_model()` lost `Dm` without a word: -2.1436 instead of -2.4134 for the square."""
+        from equipoise.tj_model import compute_tj_dynamical_response, compute_tj_pair_binding, run_tj_thermodynamics
+
+        q, w = [[0.4, 0.3], [1.1, 0.2]], np.linspace(0.1, 4.0, 5)
+        calls = [
+            lambda m: m.exact_sector_ed(), lambda m: m.run_dmrg(chi_max=8, n_sweeps=1), lambda m: m.to_spec(),
+            lambda m: m.to_extracted_purification_hamiltonian(), lambda m: compute_tj_pair_binding(m),
+            lambda m: run_tj_thermodynamics(m, [20.0]), lambda m: compute_tj_dynamical_response(m, q, w),
+        ]  # fmt: skip
+        square, hops = dict(family="tj_lattice", l1=2, l2=2, J=0.4), [(0, 1, 1.0), (1, 2, 0.8)]
+        for given in (dict(square, Dm=(0.1, 0.2, 0.5)), dict(square, vacancy_sites=(1,), Dm=(0.1, 0.2, 0.5)), dict(family="tj_lattice", n_sites=3, custom_hoppings=hops, U_parent=8.0, Dm=(0.1, 0.2, 0.5))):
+            model = SpinModelSpec(**given).to_tj_model()
+            for m in (model, model.permuted_sites([1, 0, *range(2, model.n_sites)])):
+                for k, call in enumerate(calls):
+                    with self.subTest(given=given, call=k), self.assertRaisesRegex(ValueError, r"Dm = \(0.1, 0.2, 0.5\) is not supported"):
+                        call(m)
+        # A zero vector, or hoppings without an exchange on which it could act
+        for given in (dict(square, Dm=(0.0, 0.0, 0.0)), dict(family="tj_lattice", n_sites=3, custom_hoppings=hops, Dm=(0.1, 0.2, 0.5))):
+            model = SpinModelSpec(**given).to_tj_model()
+            for call in calls[:1] + calls[2:4]:
+                call(model)
+
+    def test_ways_there_and_back(self) -> None:
+        """A model made from a specification gives a specification with the same energy and without inputs that nobody gave."""
+        hops, positions = [(0, 1, 1.0), (1, 2, 0.8), (0, 2, 0.6)], [[0.0, 0.0], [1.0, 0.0], [0.4, 0.9]]
+        lists = dict(n_sites=3, custom_hoppings=hops, site_positions=positions, n_up=1, n_down=1)
+        for given in (
+            dict(family="tj_lattice", **lists, U_parent=8.0), dict(family="tj_lattice", **lists, custom_bonds=[(0, 1, 0.3)], include_three_site=True, U_parent=8.0),
+            dict(family="tj_lattice", l1=2, l2=2, U=8.0, hz=0.3), dict(family="tj_lattice", l1=2, l2=2, J=0.4, vacancy_sites=(1,), impurity_site=0, V_imp=0.5),
+            dict(family="tj_lattice", l1=2, l2=1, n_layers=2, t_perp=0.6, V_perp=0.2, metadata={"layer_fields": [0.3, -0.2]}), dict(family="tj_lattice", l1=3, l2=2, J=0.3, V_intra=0.2, alpha_nn=0.5),
+            dict(family="custom_fermion_lattice", **lists, U=3.0), dict(family="custom_fermion_lattice", **lists, metadata={"U_onsite": [3.0, 2.0, 1.0], "onsite_potentials": [0.1, 0.2, -0.3]}),
+            dict(family="custom_fermion_lattice", n_sites=3, custom_hoppings=hops, n_elec=2, metadata={"spinful": False}, cluster_preset="my triangle"),
+            dict(family="triangular_2d", cluster_preset="bernu_12", J=1.0, J_prime=0.2), dict(family="custom_spin_lattice", custom_bonds=hops, site_positions=positions, hz=0.3, g_c=2.2),
+        ):  # fmt: skip
+            with self.subTest(given=given), warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                spec = SpinModelSpec(**given)
+                way = spec.to_tj_model if spec.is_tj_lattice else spec.to_fermion_graph if spec.is_custom_fermion_lattice else spec.to_frustrated_2d_model
+                back = way().to_spec()
+                np.testing.assert_allclose(TestCopies.numbers(back), TestCopies.numbers(spec), rtol=0, atol=1e-9)
+
+    def test_number_of_layers_and_sizes(self) -> None:
+        """`trilayer_hubbard` was the model with two layers, and `n_layers` beside such a name was not used."""
+        for name, layers in (("bilayer_tj", 2), ("trilayer_tj", 3), ("bilayer_hubbard", 2), ("trilayer_hubbard", 3), ("bilayer_hubbard_2d", 2), ("trilayer_hubbard_2d", 3)):
+            for given in ({}, {"n_layers": layers}):
+                self.assertEqual(SpinModelSpec(family=name, l1=2, l2=1, **given).resolved_n_sites(), 2 * layers)  # ref: the names
+            with self.assertRaisesRegex(ValueError, f"has {layers} layers, but n_layers={5 - layers} is given"):
+                SpinModelSpec(family=name, l1=2, l2=1, n_layers=5 - layers)
+        hops = [(0, 1, 1.0), (1, 2, 1.0)]
+        for given, lengths in (
+            (dict(family="heisenberg_xyz_chain", n_sites=4), [4]), (dict(family="custom_spin_lattice", custom_bonds=hops), [3]), (dict(family="custom_fermion_lattice", custom_hoppings=hops), [3]),
+            (dict(family="tj_lattice", custom_hoppings=hops), [3, 1, 1]), (dict(family="tj_lattice", l1=2, l2=1, l3=2), [2, 1, 2]), (dict(family="hubbard_2d", l1=2, l2=2), [2, 2]),
+            (dict(family="multilayer_hubbard_2d", l1=2, l2=1, n_elec=1), [2, 1, 2]), (dict(family="triangular_2d", cluster_preset="bernu_12"), [12]), (dict(family="shastry_sutherland_2d", l1=1, l2=2), [1, 2]),
+        ):  # fmt: skip
+            with self.subTest(given=given):  # it was l1 = l2 = 3, the defaults, for the lists and the tilted cluster
+                run = run_experiment(SpinModelSpec(**given), solver="ed", compute_gap=False)
+                self.assertEqual(run["certificate"]["finite_size_constraints"]["dimensions"], lengths)
+        text = [i["resolved_value"] for i in SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4).assumption_checklist() if "boundary" in i["parameter"]]
+        self.assertTrue(text[0].startswith("P = 4 spins, bc"), text)
+
+
+class TestAntisymmetricExchangeOfTheTJModel(unittest.TestCase):
+    """`V42-10`: `Dm.(S_i x S_j)` on more than two sites, where its sign follows the direction of each bond."""
+
+    D = np.array([0.7, -1.1, 0.4])
+    FIELD = np.array([0.5, 0.3, -0.4])  # -FIELD.S: without a field in a general direction the signs of the components of D cannot be seen
+
+    def energy(self, **k):
+        spec = SpinModelSpec(family="tj_lattice", Dm=tuple(self.D), B_cubic=tuple(self.FIELD), **k)
+        return run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"]
+
+    def reference(self, hops, exchange, bonds, electrons, d=None, layers=None):
+        """`bonds`: ordered pairs `(i, j)`; a pair that occurs twice counts twice."""
+        n = 1 + max(max(b) for b in hops)
+        dm = {b: bonds.count(b) * (self.D if d is None else np.asarray(d)) for b in bonds}
+        field = np.array([self.FIELD + [0.0, 0.0, 0.0 if layers is None else layers[i % 2]] for i in range(n)])
+        terms = ElectronsWithoutDoubleOccupancy(n, hops, exchange, {}, np.zeros(n), field, dm=dm).terms()
+        keep = lambda b: sum(b) == electrons and all(b[i] + b[i + 1] < 2 for i in range(0, len(b), 2))  # noqa: E731
+        return np.linalg.eigvalsh(ref.FockModel(2 * n, terms, keep).hamiltonian())[0]
+
+    def cases(self):
+        ring, square = [(0, 1), (1, 2), (2, 0)], [(0, 2), (1, 3), (0, 1), (2, 3)]
+        j3 = {(0, 1): 0.6, (1, 2): 0.6, (2, 0): 0.6}
+        same = lambda bonds, v: dict.fromkeys(bonds, v)  # noqa: E731
+        uneven = {(1, 0): 0.6, (1, 2): 0.5, (2, 0): 0.4}
+        listed = [dict(u=u, v=v, J=j) for (u, v), j in uneven.items()]
+        # name, input, hoppings, exchange, directed bonds of D, electrons
+        yield "closed along x", dict(l1=3, l2=1, bc_x="periodic", J=0.6), same(ring, 1.0), j3, ring, 3
+        yield "closed along y", dict(l1=1, l2=3, bc_x="open", bc_y="periodic", J=0.6), same(ring, 1.0), j3, ring, 3
+        yield "layers", dict(l1=2, l2=1, n_layers=2, bc_x="open", J=0.6, t_perp=0.7, J_perp=0.3), {**same(square[:2], 1.0), **same(square[2:], 0.7)}, {**same(square[:2], 0.6), **same(square[2:], 0.3)}, square, 3
+        # sites 0 ... 3 of the square without 0: 1 -> 3 along x and 2 -> 3 along y are 0 -> 2 and 1 -> 2
+        yield "vacancy", dict(l1=2, l2=2, bc_x="open", bc_y="open", J=0.6, vacancy_sites=(0,)), same([(0, 2), (1, 2)], 1.0), same([(0, 2), (1, 2)], 0.6), [(0, 2), (1, 2)], 3
+        yield "J' without D", dict(l1=3, l2=1, bc_x="open", J=0.6, J_prime=0.5), same(ring[:2], 1.0), {(0, 1): 0.6, (1, 2): 0.6, (0, 2): 0.5}, ring[:2], 3
+        # The entries of the exchange give the direction, not those of the hoppings
+        hops = dict(n_sites=3, custom_hoppings=[(*b, 1.0) for b in ring])
+        yield "list", dict(**hops, custom_bonds=listed), same(ring, 1.0), uneven, list(uneven), 3
+        yield "list, exchange of zero", dict(**hops, custom_bonds=[(0, 1, 0.0), (2, 1, 0.0), (2, 0, 0.0)]), same(ring, 1.0), {}, [(0, 1), (2, 1), (2, 0)], 3
+        yield "list, bonds twice", dict(**hops, custom_bonds=[(0, 1, 0.2), (0, 1, 0.3), (1, 2, 0.4), (2, 1, 0.1), (2, 0, 0.4)]), same(ring, 1.0), {(0, 1): 0.5, (1, 2): 0.5, (2, 0): 0.4}, [(0, 1), (0, 1), (2, 0)], 3
+        yield "list, U_parent", dict(n_sites=3, custom_hoppings=[(0, 1, 1.0), (2, 1, 0.8), (2, 0, 1.0)], U_parent=8.0), {(0, 1): 1.0, (1, 2): 0.8, (2, 0): 1.0}, {(0, 1): 0.5, (1, 2): 0.32, (2, 0): 0.5}, [(0, 1), (2, 1), (2, 0)], 3
+        # analytic: J = 4 t^2 / U_parent of the bonds that are left
+        yield "list, U_parent, vacancy", dict(n_sites=4, custom_hoppings=[(3, 1, 1.0), (1, 2, 0.8), (2, 3, 1.0), (0, 3, 1.0)], U_parent=8.0, vacancy_sites=(0,)), {(2, 0): 1.0, (0, 1): 0.8, (1, 2): 1.0}, {(2, 0): 0.5, (0, 1): 0.32, (1, 2): 0.5}, [(2, 0), (0, 1), (1, 2)], 3
+
+    def test_energies(self) -> None:
+        for name, given, hops, exchange, bonds, electrons in self.cases():
+            with self.subTest(model=name):
+                self.assertAlmostEqual(self.energy(n_elec=electrons, **given), self.reference(hops, exchange, bonds, electrons), delta=1e-10)
+
+    def test_what_the_energies_can_see(self) -> None:
+        """Negative control of the cases: another direction of one bond or another sign of one component is another energy."""
+        for name, _, hops, exchange, bonds, electrons in self.cases():
+            right = self.reference(hops, exchange, bonds, electrons)
+            turned = [self.reference(hops, exchange, [*bonds[:k], bonds[k][::-1], *bonds[k + 1 :]], electrons) for k in range(len(bonds))]
+            flipped = [self.reference(hops, exchange, bonds, electrons, d=self.D * s) for s in 1.0 - 2.0 * np.eye(3)]
+            with self.subTest(model=name):
+                self.assertGreater(max(abs(e - right) for e in turned), 0.03)
+                self.assertGreater(min(abs(e - right) for e in flipped), 1e-3)
+
+    def test_overall_sign(self) -> None:
+        """All bonds turned at once give the same energy, unless the two layers are in different fields."""
+        square, layers = [(0, 2), (1, 3), (0, 1), (2, 3)], (0.6, -0.9)
+        hops, exchange = ({**dict.fromkeys(square[:2], a), **dict.fromkeys(square[2:], b)} for a, b in ((1.0, 0.7), (0.6, 0.3)))
+        found = self.energy(l1=2, l2=1, n_layers=2, bc_x="open", J=0.6, t_perp=0.7, J_perp=0.3, n_elec=3, metadata={"layer_fields": list(layers)})
+        right, reversed_ = (self.reference(hops, exchange, square, 3, d=sign * self.D, layers=layers) for sign in (1.0, -1.0))
+        self.assertAlmostEqual(found, right, delta=1e-10)
+        self.assertGreater(abs(reversed_ - right), 0.1)
 
 
 if __name__ == "__main__":

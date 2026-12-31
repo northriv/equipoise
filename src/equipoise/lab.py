@@ -2918,7 +2918,7 @@ class SpinModelSpec:
         meta_out["_saved_values"] = {
             name: value
             for name, value in out.items()
-            if name not in ("family", "local_hilbert_dim", "B_cubic_resolved") and (value is None or name not in _LONG_LISTS)
+            if name != "family" and (value is None or name not in _LONG_LISTS)
         }
         return {**out, "metadata": meta_out}
 
@@ -3095,7 +3095,9 @@ class SpinModelSpec:
         derived = {"P": spec.P, "local_hilbert_dim": spec.local_hilbert_dim, "B_cubic_resolved": list(spec.resolved_b_cubic())}
         for name, value in derived.items():
             asked = data.get(name)
-            if asked is None or np.shape(asked) != np.shape(value) or np.allclose(asked, value, rtol=1.0e-12, atol=1.0e-12):
+            if asked is None or (type(asked) is type(value) and asked == value):
+                continue
+            if np.shape(asked) != np.shape(value) or np.allclose(asked, value, rtol=1.0e-12, atol=1.0e-12):
                 continue
             if "_saved_values" not in (data.get("metadata") or {}) or (name in saved_before and asked != saved_before[name]):
                 import warnings
@@ -4197,6 +4199,8 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "U_onsite": fermion_graph and not spinless_graph,
         "custom_exchange_bonds": tj_list,
         "custom_density_bonds": tj_list,
+        "three_color_labels": spec.is_custom_spin_lattice,
+        "g_tensor_override": not no_spin,
     }
     unused += [f"metadata['{key}']" for key, ok in used_meta.items() if not ok and not _selects_nothing(meta.get(key))]
     for key in ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent"):
