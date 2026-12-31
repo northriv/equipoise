@@ -2348,6 +2348,7 @@ LEAST_ED = {
     "kondo": 80,
     "periodic_anderson": 90,
     "graph": 42,
+    "removed": 440,
 }
 
 
@@ -2679,6 +2680,16 @@ class TestTolerancesRejectWrongModels(unittest.TestCase):
             tol = THERMAL_RTOL * float(np.abs(right[key]).max())
             self.assertTrue(h.rejects(tol, right[key], canonical[key]), key)  # the wrong ensemble
         self.assertTrue(h.rejects(THERMAL_RTOL * float(right[chi].max()), right[chi], thermal(p, g_z=2.0)[chi]))
+
+    def test_averages_with_removed_sites(self) -> None:
+        """Averages in which the pairs with a removed site count as zeros are rejected."""
+        p = dict(family="hubbard_1d", n_sites=5, bc_x="open", t=1.0, U=4.0, vacancy_sites=(1,))
+        g = Ground(exact_orbitals(p), 2, 1)
+        for name, f in (("spin_dot_corr", g.ss), ("spin_zz_corr", g.szsz)):
+            right = np.array(correlation_values(p, g.orb, g)[name]())
+            zeros = np.array([np.mean([f(i, i + r) for i in range(5 - r)]) for r in range(5)])  # f is 0 on the empty site
+            self.assertEqual(len(right), len(zeros))
+            assert_falsifiable(lambda got: not h.rejects(STATE_TOL, right, got), right, zeros, what=name)
 
     def test_sampled_results(self) -> None:
         """At the largest error bar that `check_sampled` accepts, a shift of 10 % beyond the noise is rejected."""

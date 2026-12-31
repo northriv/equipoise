@@ -528,6 +528,57 @@ def v42_12():
         except (ValueError, TypeError): pass
     return _report(bad, n)
 
+@check("V42-13", "own operators of spin-1, Hubbard and XXZ chains with removed sites: mean correlations over the pairs of sites that are left (a ring without a site is an open chain); definition: sizes count the sites that are left; a lattice without its last sites is the smaller lattice")
+def v42_13():
+    from equipoise import run_experiment, analyze_model
+    from equipoise.impurity import SpinHalfXXZChain
+    rng = _rng(13); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b)); run = lambda m: run_experiment(_spec(**m), solver="ed", compute_gap=False)
+    def compare(what, got, want, tol=1e-6):
+        nonlocal n; n += 1; got, want = np.asarray(got, float), np.asarray(want, float)
+        if got.shape != want.shape or not np.abs(got-want).max(initial=0) < tol: bad.append(f"{what}: {np.round(got, 5).tolist()}, right {np.round(want, 5).tolist()}")
+    def removed(L, k): return tuple(sorted(int(i) for i in rng.choice(L, size=k, replace=False)))
+    def means(pairs, value):   # {distance: pairs of sites that are left}
+        return [float(np.mean([value(i, j) for i, j in p])) for p in pairs.values()]
+    flip = np.diag([-1., 1., -1.]).astype(complex); many = lambda ops, N: __import__("functools").reduce(np.kron, [ops.get(i, np.eye(3)) for i in range(N)])
+    for periodic, k in ((True, 1), (True, 1), (True, 2), (False, 1), (False, 2)):   # spin 1, five sites, fields that leave one ground state
+        gone = removed(5, k); line = [(gone[0]+1+i) % 5 for i in range(5)] if periodic else list(range(5))
+        while line[0] in gone: line.pop(0)
+        while line[-1] in gone: line.pop()
+        place = [i for i, site in enumerate(line) if site not in gone]; N = len(place); at = {p: i for i, p in enumerate(place)}; J, D, h = f(), f(-.3, .3), [f(), 0., f()]
+        H = sum((J*sum(many({at[p]: a, at[p+1]: a}, N) for a in S3) for p in place if p+1 in at), sum(many({i: D*S3[2]@S3[2]-sum(h[a]*S3[a] for a in range(3))}, N) for i in range(N))); e, w = np.linalg.eigh(H); w = w[:, 0]
+        if e[1]-e[0] < .02*J: continue
+        mean = lambda ops: (w.conj()@many(ops, N)@w).real; pairs = {r: p for r in range(1, len(line)) if (p := [(a, a+r) for a in place if a+r in at])}
+        o = run(dict(family="spin1_haldane_chain", n_sites=5, bc_x="periodic" if periodic else "open", J=J, D_aniso=D, hx=h[0], hz=h[2], vacancy_sites=gone))["observables"]; what = f"spin-1 {'ring' if periodic else 'chain'} of 5 without {gone}"
+        compare(f"{what}, energy per spin", o["energy_per_spin"], e[0]/N, 1e-8); compare(f"{what}, distances", o["distances"], list(pairs))
+        compare(f"{what}, mean S.S", o["spin_dot_corr"], means(pairs, lambda a, b: sum(mean({at[a]: x, at[b]: x}) for x in S3)), 1e-5)
+        compare(f"{what}, mean string order", o["string_order_corr"], means(pairs, lambda a, b: -mean({at[a]: S3[2], at[b]: S3[2], **{at[p]: flip for p in place if a < p < b}})), 1e-5)
+    for periodic, k in ((True, 1), (False, 1), (False, 2)):   # Hubbard chain of five sites with three electrons
+        gone = removed(5, k); left = [i for i in range(5) if i not in gone]; at = {p: i for i, p in enumerate(left)}; E = Electrons(len(left)); t, u, v, hz = f(), f(2., 6.), f(.1, .5), f(); site = [E.N[2*i]+E.N[2*i+1] for i in range(E.n)]
+        bonds = [(at[i], at[(i+1) % 5]) for i in range(5 if periodic else 4) if i in at and (i+1) % 5 in at]; H = sum(E.hop(a, b, -t)+v*site[a]@site[b] for a, b in bonds)+u*sum(E.N[2*i]@E.N[2*i+1] for i in range(E.n))
+        q = (np.abs(np.diag(sum(site)).real-3) < .1) & (np.abs(np.diag(E.total()[2]).real-.5) < .1); e, w = np.linalg.eigh(H[np.ix_(q, q)]); what = f"Hubbard {'ring' if periodic else 'chain'} of 5 without {gone}"
+        if e[1]-e[0] < .01*t: continue
+        full = np.zeros(len(q), complex); full[q] = w[:, 0]; mean = lambda op: (full.conj()@op@full).real; far = (lambda i, j: min((i-j) % 5, (j-i) % 5)) if periodic else (lambda i, j: abs(i-j))
+        pairs = {r: p for r in range(5) if (p := [(at[i], at[j]) for i in left for j in left if i <= j and far(i, j) == r])}; pair = lambda i: E.c[2*i+1]@E.c[2*i]
+        model = dict(family="hubbard_1d", n_sites=5, bc_x="periodic" if periodic else "open", t=t, U=u, V=v, hz=hz, n_up=2, n_down=1, vacancy_sites=gone); o = run(model)["observables"]
+        compare(f"{what}, energy per site", o["energy_per_site"], (e[0]-hz/2)/E.n, 1e-8); compare(f"{what}, distances", o["density_distances"], list(pairs))
+        compare(f"{what}, mean density correlation", o["density_corr_conn"], means(pairs, lambda a, b: mean(site[a]@site[b])-mean(site[a])*mean(site[b])), 1e-5); compare(f"{what}, mean S.S", o["spin_dot_corr"], means(pairs, lambda a, b: mean(E.dot(a, b))), 1e-5)
+        swave = means(pairs, lambda a, b: mean(pair(a).conj().T@pair(b))-mean(E.d[2*a]@E.c[2*b])*mean(E.d[2*a+1]@E.c[2*b+1])); compare(f"{what}, mean on-site pair correlation", o["pair_swave_conn"], swave, 1e-5); compare(f"{what}, its sum over different sites", o["pair_swave_conn_nonlocal_sum"], sum(swave[1:]), 1e-5)
+        s = analyze_model(_spec(**model))["hamiltonian_summary"]; compare(f"{what}, modes and states", [s["num_spins"], s["canonical_sector_dim"]], [2*E.n, q.sum()])
+    gone = removed(6, 1); J, delta = f(), f(.2, 1.5); up = lambda i, a: np.kron(np.kron(np.eye(2**i), S2[a]), np.eye(2**(4-i))); H = sum(J*(up(i, 0)@up(i+1, 0)+up(i, 1)@up(i+1, 1)+delta*up(i, 2)@up(i+1, 2)) for i in range(4))
+    half = np.abs(np.diag(sum(up(i, 2) for i in range(5))).real-.5) < .1; compare(f"XXZ ring of 6 without {gone}, energy per spin", SpinHalfXXZChain(n_sites=6, bc="periodic", J=J, delta=delta, sz_twice_target=1, vacancy_sites=gone).exact_sector_ed()["energy_per_spin"], np.linalg.eigvalsh(H[np.ix_(half, half)])[0]/5, 1e-8)
+    hz = f(); two = dict(bc_x="open", bc_y="open", J=J, hz=hz)
+    for family, long, short, gone in (("triangular_2d", (3, 3), (2, 3), (6, 7, 8)), ("triangular_2d", (4, 2), (3, 2), (6, 7))):
+        a, b = (run(dict(family=family, l1=m[0], l2=m[1], vacancy_sites=g, **two)) for m, g in ((long, gone), (short, ())))
+        for key in ("szz_ordering_peak", "szz_secondary_peak"):
+            if b["observables"].get(key) is not None: compare(f"{family} {long} without the last sites, {key}", a["observables"].get(key), b["observables"][key])
+        compare(f"{family} {long} without the last sites, number of spins", a["certificate"]["finite_size_constraints"]["num_spins"], short[0]*short[1])
+    a, b = (analyze_model(_spec(family="hubbard_1d", n_sites=k, U=-5., n_up=1, n_down=1, vacancy_sites=g))["hamiltonian_summary"]["num_pauli_terms"] for k, g in ((5, (4,)), (4, ()))); compare("Hubbard chain without its last site, terms of the Hamiltonian", a, b)
+    gone = removed(6, 1); r = run(dict(family="spin1_haldane_chain", n_sites=6, bc_x="periodic", J=1., beta_bq=1/3, vacancy_sites=gone)); compare("AKLT ring of 6 without one site, stated difference to the exact energy", r["certificate"]["cross_checks"]["abs_diff_vs_aklt_exact_per_spin"], 0., 1e-7)
+    try: states = run(dict(family="spin1_haldane_chain", n_sites=20, J=1., vacancy_sites=tuple(range(15))))["observables"]["sector_dimension"]
+    except ValueError: states = np.nan   # refused as if all 20 spins were there
+    compare("spin-1 chain of 20 without 15, exact solution with this number of states", states, 51)
+    return _report(bad, n)
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("-")]; bad = skipped = 0; unknown = set(want)-{c[0] for c in CHECKS}
     if unknown: print(f"unknown ID: {', '.join(sorted(unknown))}"); return 2
