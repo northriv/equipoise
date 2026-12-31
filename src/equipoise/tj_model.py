@@ -3909,7 +3909,7 @@ def run_tj_thermodynamics(
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
     if g_z is None:
-        g_z = 2.0 if base is model_or_spec else float(model_or_spec.moment_g_tensor()[2, 2])
+        g_z = 2.0 if base is model_or_spec else float(np.linalg.norm(model_or_spec.moment_g_tensor()[2]))
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)

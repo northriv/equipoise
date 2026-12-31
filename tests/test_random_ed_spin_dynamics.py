@@ -1433,7 +1433,8 @@ class TestTolerances(unittest.TestCase):
             "B_cubic": lambda v: (v[0], v[1], 0.0),
             "g_ab": lambda v: 1.0,
             "g_c": lambda v: 1.0,
-            "g_tensor": lambda v: np.asarray(v).T,
+            # A drawn tensor can be nearly symmetric, so the wrong model has its axes in the wrong order instead of the transpose.
+            "g_tensor": lambda v: np.asarray(v)[::-1],
             "mu_b": lambda v: 1.0,
             "Dm": lambda v: (v[0], v[1], -v[2]),
             "Jz": lambda v: 1.05 * v,
@@ -1455,9 +1456,12 @@ class TestTolerances(unittest.TestCase):
                 return x.spacetime(range(x.n), 1.0 / d["scale"], times)  # k T equal to the coupling scale
 
             right = signal(d["model"])
+            in_field = any(d["model"].get("B_cubic", ()))
             for key, change in spoil.items():
                 if key not in d["model"]:
                     continue
+                if not in_field and (key == "mu_b" or key[:2] == "g_" and d.get("g_kwarg") is not None):
+                    continue  # nothing depends on this input
                 tried[key] += 1
                 diff = signal({**d["model"], key: change(d["model"][key])})
                 fine[key] += h.rejects(TDVP_RTOL * size(right), right, diff)
@@ -1471,6 +1475,15 @@ class TestTolerances(unittest.TestCase):
                 self.assertGreater(tried[key], 0)
                 self.assertGreater(fine[key], 0)
                 self.assertGreater(coarse[key], 0)
+
+    def test_transposed_g_tensor_is_rejected(self) -> None:
+        g = np.array([[2.0, 0.5, -0.4], [0.0, 1.5, 0.6], [0.3, -0.2, 2.5]])
+        model = dict(family="custom_spin_lattice", n=4, bonds=tuple((i + 1, i, np.eye(3)) for i in range(3)))
+        model.update(site_positions=np.zeros((4, 2)), B_cubic=(0.5, -0.3, 0.4), g_tensor=g)
+        right, wrong = (
+            exact_of(m, 1.0, g_matrix(m)).spacetime(range(4), 1.0, np.linspace(0.0, 1.5, 4)) for m in (model, {**model, "g_tensor": g.T})
+        )
+        self.assertGreater(size(right - wrong), 4.0 * TEBD_RTOL * size(right))
 
     def test_conventions_matter(self) -> None:
         """Transposed components, the sign of q, the unit and a 5 % wrong temperature change the spectrum."""

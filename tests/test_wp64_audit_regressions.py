@@ -1,4 +1,4 @@
-"""Regression tests for the WP64 findings (`V42-1`-`V42-5`, `V42-7`-`V42-10`): symmetry reports and unused inputs."""
+"""Regression tests for the WP64 findings `V42-1`-`V42-5` and `V42-7`-`V42-10`: symmetry reports and unused inputs."""
 
 from __future__ import annotations
 
@@ -143,15 +143,16 @@ class TestMissingAxes(unittest.TestCase):
             h_mat = sum(sum(op[i][k] @ op[i + 1][k] for k in range(3)) for i in range(n - 1))
             h_mat = h_mat + sum(d_aniso * op[i][2] @ op[i][2] - sum(field[k] * op[i][k] for k in range(3)) for i in range(n))
             comm = np.array([(1j * (h_mat @ s - s @ h_mat)).ravel() / 3 ** (n / 2) for s in total])
-            gram, vecs = np.linalg.eigh((comm.conj() @ comm.T).real)
+            _, singular, axes = np.linalg.svd(np.hstack([comm.real, comm.imag]).T, full_matrices=False)
+            singular = singular[::-1]
             spec = SpinModelSpec(family="spin1_haldane_chain", n_sites=n, J=1.0, D_aniso=d_aniso, B_cubic=field)
             found = discover_symmetries(spec)
             with self.subTest(D=d_aniso, field=field):
-                np.testing.assert_allclose(found.continuous_spin_commutator_singular_values_meV, np.sqrt(np.maximum(gram, 0.0)), atol=1e-7)
-                kind = "SU(2)" if gram[2] < 1e-14 else ("U(1)" if gram[0] < 1e-14 else "none")
+                np.testing.assert_allclose(found.continuous_spin_commutator_singular_values_meV, singular, atol=1e-12)
+                kind = "SU(2)" if singular[2] < 1e-12 else ("U(1)" if singular[0] < 1e-12 else "none")
                 self.assertEqual(found.continuous_spin_symmetry, kind)
                 if kind == "U(1)":
-                    self.assertAlmostEqual(abs(float(np.dot(found.conserved_u1_axis, vecs[:, 0]))), 1.0, places=10)
+                    self.assertAlmostEqual(abs(float(np.dot(found.conserved_u1_axis, axes[-1]))), 1.0, places=10)
                 # The S^z sectors must not be used for another axis
                 np.testing.assert_allclose(np.sort(SymmetryReducedSolver(spec).full_spectrum_meV()), np.linalg.eigvalsh(h_mat), atol=1e-9)
 

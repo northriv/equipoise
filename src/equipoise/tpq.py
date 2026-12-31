@@ -3812,7 +3812,7 @@ def run_fermion_ftlm_thermodynamics(
     """
     t0 = time.perf_counter()
     if g_z is None:
-        g_z = float(model.moment_g_tensor()[2, 2]) if isinstance(model, SpinModelSpec) else 2.0
+        g_z = float(np.linalg.norm(model.moment_g_tensor()[2])) if isinstance(model, SpinModelSpec) else 2.0
     with scoped_solver_run(
         action="run_fermion_ftlm_thermodynamics",
         family="fermion_ftlm",

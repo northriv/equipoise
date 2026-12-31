@@ -68,6 +68,23 @@ def hubbard_chain(n, u, fields=None, periodic=False, eps=None):
     return terms + zeeman([(2 * i, 2 * i + 1) for i in range(n)], fields if fields is not None else [0.0] * n)
 
 
+def two_layers(cells, hop, exchange, field=(0.0, 0.0, 0.0), layers=(0.0, 0.0), gone=(), dm=None, mu=0.0, electrons=None):
+    """
+    t-J model on an open chain of `cells` pairs of sites (site = 2 x + layer) without the sites `gone`. `hop` and `exchange`
+    are the couplings along the chain and between the layers; `field` contains the g factors, `layers` are fields along z.
+    """
+    left = [i for i in range(2 * cells) if i not in gone]
+    at = {old: new for new, old in enumerate(left)}
+    legs = [(at[i], at[i + 2]) for i in left if i + 2 in at]
+    rungs = [(at[i], at[i + 1]) for i in left if i % 2 == 0 and i + 1 in at]
+    model = ElectronsWithoutDoubleOccupancy(
+        len(left), {**dict.fromkeys(legs, hop[0]), **dict.fromkeys(rungs, hop[1])}, {**dict.fromkeys(legs, exchange[0]), **dict.fromkeys(rungs, exchange[1])}, {},
+        np.full(len(left), -mu), np.array([np.asarray(field, float) + [0.0, 0.0, layers[i % 2]] for i in left]), dm={b: np.array(dm) for b in legs + rungs} if dm else {},
+    )  # fmt: skip
+    fock = ref.FockModel(2 * len(left), model.terms(), lambda b: all(b[i] + b[i + 1] < 2 for i in range(0, len(b), 2)) and electrons in (None, sum(b)))
+    return fock, total_spin(fock, [(2 * i, 2 * i + 1) for i in range(len(left))])
+
+
 class TestStatementsAgainstDenseMatrices(unittest.TestCase):
     def check_dense(self, spec, h_mat, spins, n_half, unit=1.0):
         want, odd, singular = dense_symmetry(h_mat, spins, n_half)
@@ -101,18 +118,9 @@ class TestStatementsAgainstDenseMatrices(unittest.TestCase):
                 bc_x="open", B_cubic=field, vacancy_sites=gone, metadata=meta, Dm=dm or (0.0, 0.0, 0.0),
                 **{k: v for k, v in g.items() if k != "g_tensor_override"},
             )  # fmt: skip
-            left = [i for i in range(4) if i not in gone]  # site = 2 x + layer
-            at = {old: new for new, old in enumerate(left)}
-            legs = [(at[a], at[b]) for a, b in ((0, 2), (1, 3)) if a in at and b in at]
-            rungs = [(at[a], at[b]) for a, b in ((0, 1), (2, 3)) if a in at and b in at]
-            h_sites = np.array([np.array(field, float) @ tensor + [0.0, 0.0, layers[i % 2]] for i in left])
-            model = ElectronsWithoutDoubleOccupancy(
-                len(left), {**{b: 1.0 for b in legs}, **{b: 0.5 for b in rungs}}, {**{b: 0.4 for b in legs}, **{b: 0.3 for b in rungs}}, {},
-                np.zeros(len(left)), h_sites, dm={b: np.array(dm) for b in legs + rungs} if dm else {},
-            )  # fmt: skip
-            fock = ref.FockModel(2 * len(left), model.terms(), lambda b: all(b[i] + b[i + 1] < 2 for i in range(0, len(b), 2)))
+            fock, spins = two_layers(2, (1.0, 0.5), (0.4, 0.3), np.array(field, float) @ tensor, layers, gone, dm)
             with self.subTest(field=field, layers=layers, g=sorted(g), removed=gone, Dm=dm):
-                want, *_ = self.check_dense(spec, fock.hamiltonian(), total_spin(fock, [(2 * i, 2 * i + 1) for i in range(len(left))]), 3 if not gone else 2)
+                want, *_ = self.check_dense(spec, fock.hamiltonian(), spins, 3 if not gone else 2)
                 seen.add((want[0], len(want[1]), want[2]))
         self.assertGreaterEqual(len(seen), 4)  # the cases must cover different answers
 
@@ -122,21 +130,23 @@ class TestStatementsAgainstDenseMatrices(unittest.TestCase):
         ring = dict(family="hubbard_1d", n_sites=3, bc_x="periodic", t=1.0, U=3.0)
         impurity = dict(family="anderson_impurity_1d", n_sites=3, t=1.0, V_hyb=0.7, U=3.0, eps_f=-1.2)
         cells = dict(family="periodic_anderson_1d", n_sites=2, bc_x="open", t=1.0, V_hyb=0.7, U=3.0, eps_f=-1.2, t_f=0.0)
+        kondo = dict(family="kondo_lattice_1d", n_sites=2, bc_x="open", t=1.0, J_K=1.3, J_H=0.4)
         kelvin = ref.KB_MEV_PER_K
         for n_up, n_down in ((2, 1), (1, 1)):
             count = dict(n_up=n_up, n_down=n_down)
             for h in (0.0, 0.3):
                 cases = [
-                    ("ring", dict(**ring, hz=h), hubbard_chain(3, 3.0, [h] * 3, periodic=True), one, None),
-                    ("ring without a site", dict(family="hubbard_1d", n_sites=4, bc_x="periodic", U=3.0, vacancy_sites=(1,), hz=h), hubbard_chain(3, 3.0, [h] * 3), one, None),
-                    ("impurity", dict(**impurity, hz_imp=h), self.impurity_terms(h), one, None),
-                    ("cells", dict(**cells, hz=h), self.cell_terms(h), [(2 * i, 2 * i + 1) for i in range(4)], None),
+                    ("ring", dict(**ring, hz=h), hubbard_chain(3, 3.0, [h] * 3, periodic=True), one, 0),
+                    ("ring without a site", dict(family="hubbard_1d", n_sites=4, bc_x="periodic", U=3.0, vacancy_sites=(1,), hz=h), hubbard_chain(3, 3.0, [h] * 3), one, 0),
+                    ("impurity", dict(**impurity, hz_imp=h), self.impurity_terms(h), one, 0),
+                    ("cells", dict(**cells, hz=h), self.cell_terms(h), [(2 * i, 2 * i + 1) for i in range(4)], 0),
+                    ("Kondo", dict(**kondo, hz=h), self.kondo_terms(h), [(2 * i, 2 * i + 1) for i in range(4)], 2),
                 ]
-                for name, k, terms, orbitals, keep in cases:
-                    fock = ref.FockModel(2 * len(orbitals), terms, keep)
-                    spec = SpinModelSpec(**k, **count)
+                for name, k, terms, orbitals, localized in cases:  # a localized spin is an orbital with exactly one electron, the last ones here
+                    fock = ref.FockModel(2 * len(orbitals), terms, lambda b, m=localized: all(b[-2 * i - 1] + b[-2 * i - 2] == 1 for i in range(m)))
+                    spec = SpinModelSpec(**k, **(count if name != "Kondo" else {"n_elec": n_up + n_down}))
                     with self.subTest(model=name, field=h, **count):
-                        want, _, singular = self.check_dense(spec, fock.hamiltonian(), total_spin(fock, orbitals), n_up + n_down)
+                        want, _, singular = self.check_dense(spec, fock.hamiltonian(), total_spin(fock, orbitals), n_up + n_down + localized)
                         found = discover_symmetries(spec, energy_unit="K")
                         self.assertEqual(found.kramers_sign, -1 if want[3] else 1)
                         self.assertEqual(found.time_reversal_conserved, want[2])
@@ -149,6 +159,13 @@ class TestStatementsAgainstDenseMatrices(unittest.TestCase):
         terms = ref.hop(0, 2, -0.7) + ref.hop(1, 3, -0.7) + ref.hop(2, 4, -1.0) + ref.hop(3, 5, -1.0)
         terms += [(3.0, ref.number(0) + ref.number(1)), (-1.2, ref.number(0)), (-1.2, ref.number(1))]
         return terms + zeeman([(0, 1)], [h])
+
+    @staticmethod
+    def kondo_terms(h):
+        """Two conduction orbitals (modes 0-3), and a localized spin at each of them (modes 4-7)."""
+        terms = ref.hop(0, 2, -1.0) + ref.hop(1, 3, -1.0) + ref.exchange((4, 5), (6, 7), 0.4)
+        terms += ref.exchange((0, 1), (4, 5), 1.3) + ref.exchange((2, 3), (6, 7), 1.3)
+        return terms + zeeman([(0, 1), (2, 3), (4, 5), (6, 7)], [h] * 4)
 
     @staticmethod
     def cell_terms(h):
@@ -196,6 +213,25 @@ class TestStatementsAgainstDenseMatrices(unittest.TestCase):
                 np.testing.assert_allclose(found.continuous_spin_commutator_singular_values_meV, kelvin * singular, atol=1e-12)
                 self.assertAlmostEqual(found.time_reversal_breaking_norm_meV, kelvin * odd, delta=1e-12)
 
+    def test_products_of_four_spins_with_removed_sites(self) -> None:
+        """A star or plaquette of the toric code that contains a removed spin is no term of the Hamiltonian."""
+        from equipoise.lab import build_pauli_hamiltonian
+
+        full = build_pauli_hamiltonian(SpinModelSpec(family="toric_code_2d", l1=2, l2=2))[0]
+        axis = {(1, 0): 0, (1, 1): 1, (0, 1): 2}
+        letters = [{q: axis[int(x[q]), int(z[q])] for q in np.flatnonzero(x | z)} for x, z in zip(full.x_bits, full.z_bits)]
+        products = [(w * 2 ** len(ops), list(ops.items())) for w, ops in zip(full.signed_weights(), letters)]  # sigma = 2 S
+        for gone, field in (((), 0.0), ((3,), 0.3), ((6, 3, 0), 0.3), ((3, 4, 2), 0.0), ((3, 4, 2), 0.3)):
+            cluster = ref.SpinCluster(8, [], (0.0, 0.0, field), products=products, vacancies=gone)
+            spins = [sum(cluster.spin(i, k) for i in range(cluster.n)) for k in range(3)]
+            spec = SpinModelSpec(family="toric_code_2d", l1=2, l2=2, hz=field, vacancy_sites=gone)
+            with self.subTest(removed=gone, field=field):
+                want, *_ = self.check_dense(spec, cluster.hamiltonian(), spins, cluster.n)
+                left = [ops for ops in letters if not set(ops) & set(gone)] + ([{q: 2} for q in cluster.active] if field else [])
+                pairs = sum(sum(a[q] != b[q] for q in a if q in b) % 2 for i, a in enumerate(left) for b in left[:i])
+                self.assertEqual(analyze_model(spec)["symmetries"]["num_anticommuting_term_pairs"], pairs)
+                self.assertEqual(want[0], len(gone) == 3 and not left)  # no term is left without (3, 4, 2)
+
     def test_statements_do_not_depend_on_the_energy_unit(self) -> None:
         """Absolute tolerances called the rounding of large couplings a broken symmetry (1e6), and small fields no field (1e-9, 1e-12)."""
         kondo, hubbard = dict(family="kondo_lattice_1d", n_sites=3, n_elec=3), dict(family="hubbard_1d", n_sites=5, n_up=2, n_down=1)
@@ -209,7 +245,7 @@ class TestStatementsAgainstDenseMatrices(unittest.TestCase):
             ("two layers, no field left", dict(**layers, n_layers=2, bc_x="periodic"), dict(t=0.32440610837932615, t_perp=-1.056388260987529, U=0.0, J_perp=1.0382170328310907, V_perp=-1.0661207384263642, hz=0.8567130875690805)),
             ("three layers", dict(**layers, n_layers=3, bc_x="open", n_up=1, n_down=2), dict(t=0.4035800358172734, t_perp=0.0, U=1.4778715626754306, J_perp=-1.3506815988779173, V_perp=0.6785788448771228)),
             ("impurity, field", dict(family="anderson_impurity_1d", n_sites=4, n_up=2, n_down=2), dict(t=1.0, V_hyb=0.7, U=3.0, eps_f=-1.2, U_bath=0.3, hz_imp=0.2)),
-            ("t-J, field", dict(family="tj_lattice", l1=3, l2=1, n_elec=2), dict(t=1.0, J=0.4, hz=0.3)),
+            ("t-J, small field", dict(family="tj_lattice", l1=3, l2=1, n_elec=2), dict(t=1.0, J=0.4, hz=0.05)),
             ("spin 1, field", dict(family="spin1_haldane_chain", n_sites=4), dict(J=1.0, D_aniso=0.3, hz=0.2)),
             ("XXZ", dict(family="heisenberg_xyz_chain", n_sites=5), dict(Jx=1.0, Jy=1.0, Jz=0.6, hz=0.0)),
         ):  # fmt: skip
@@ -423,6 +459,7 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
         from equipoise.ftlm import run_ftlm_thermodynamics
         from equipoise.purification import run_purification_thermodynamics
         from equipoise.sectors import SectorDecomposition, SectorResolvedThermalSolver
+        from equipoise.sse_qmc import run_sse_thermodynamics
 
         temperature = 30.0
         beta = 1.0 / (ref.KB_MEV_PER_K * temperature)
@@ -443,11 +480,13 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 np.testing.assert_allclose(np.diag(np.asarray(chi)[0]), g**2 * unit, rtol=1e-9)
                 chi = run_purification_thermodynamics(spec, [temperature], chi_max=16).chi_kubo_tensor_emu_per_mol
                 np.testing.assert_allclose(np.diag(chi[0]), g**2 * unit, rtol=1e-4)  # Trotter steps of the imaginary time
-        ratio = []
-        for given in (dict(g_ab=1.0, g_c=1.0), {}):
-            r = run_classical_spin_mc(SpinModelSpec(**base, **given), [temperature], n_therm=50, n_sweeps=100, seed=3)
-            ratio.append(float(r.chi_iso_emu_per_mol[0]))
-        self.assertAlmostEqual(ratio[1] / ratio[0], 4.0, places=9)  # definition: chi ~ g^2, the same random numbers
+        one, two = SpinModelSpec(**base, g_ab=1.0, g_c=1.0), SpinModelSpec(**base)
+        for name, run in (
+            ("classical", lambda s: run_classical_spin_mc(s, [temperature], n_therm=50, n_sweeps=100, seed=3).chi_iso_emu_per_mol[0]),
+            ("sse", lambda s: run_sse_thermodynamics(s, [temperature], n_therm=50, n_sweeps=100, seed=3).chi_parallel_emu_per_mol[0]),
+        ):
+            with self.subTest(solver=name):
+                self.assertAlmostEqual(float(run(two) / run(one)), 4.0, places=9)  # definition: chi ~ g^2, the same random numbers
 
     def test_tj_magnetization_follows_the_field(self) -> None:
         """A field along y gave a moment along x, whatever the g factors; fields per layer and removed sites enter as well."""
@@ -465,20 +504,10 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 family="tj_lattice", **size, t=1.0, J=0.5, t_perp=0.4, J_perp=0.3, mu=0.4, bc_x="open", B_cubic=field, vacancy_sites=gone,
                 metadata={"layer_fields": layers} if any(layers) else {}, **g,
             )  # fmt: skip
-            left = [i for i in range(2 * size["l1"]) if i not in gone]
-            at = {old: new for new, old in enumerate(left)}
-            legs = [(at[a], at[b]) for a, b in ((0, 2), (1, 3)) if a in at and b in at]
-            rungs = [(at[a], at[b]) for a, b in ((0, 1), (2, 3)) if a in at and b in at]
             g_h = np.array([g.get("g_ab", 1.0)] * 2 + [g.get("g_c", 1.0)])  # the field term, mu_b g B
             g_m = np.array([g.get("g_ab", 2.0)] * 2 + [g.get("g_c", 2.0)])  # the moment, 2 without a g factor
-            h_sites = np.array([np.array(field) * g_h + [0.0, 0.0, layers[i % 2]] for i in left])
-            n = len(left)
-            model = ElectronsWithoutDoubleOccupancy(
-                n, {**{b: 1.0 for b in legs}, **{b: 0.4 for b in rungs}}, {**{b: 0.5 for b in legs}, **{b: 0.3 for b in rungs}}, {},
-                np.full(n, -0.4), h_sites,
-            )  # fmt: skip
-            fock = ref.FockModel(2 * n, model.terms(), lambda b: all(b[i] + b[i + 1] < 2 for i in range(0, len(b), 2)))
-            spins = total_spin(fock, [(2 * i, 2 * i + 1) for i in range(n)])
+            fock, spins = two_layers(size["l1"], (1.0, 0.4), (0.5, 0.3), np.array(field) * g_h, layers, gone, mu=0.4)
+            n = fock.n_modes // 2
             moment = [g_m[k] * ref.thermal_average(fock.eigh(), spins[k], beta) / n for k in range(3)]
             chi = [[g_m[a] * g_m[b] * ref.kubo_susceptibility(fock.eigh(), spins[a], spins[b], beta) / n for b in range(3)] for a in range(3)]
             with self.subTest(field=field, g=g, layers=layers, removed=gone), warnings.catch_warnings():
@@ -488,6 +517,36 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 np.testing.assert_allclose(r.magnetization_per_site_muB[0], moment, atol=2e-5)
                 np.testing.assert_allclose(np.asarray(r.chi_kubo_tensor_emu_per_mol)[0], ref.CHI_EMU * np.array(chi), atol=2e-4 * ref.CHI_EMU * np.max(chi))
                 self.assertGreater(abs(moment[1]), 0.05)  # the direction matters here
+
+
+    def test_tj_susceptibility(self) -> None:
+        """`run_tj_thermodynamics` used g = 2, and the comparison of solvers the column of the g tensor in place of its row."""
+        from equipoise.cross_check import compare_finite_t_solvers
+        from equipoise.tj_model import run_tj_thermodynamics
+
+        temperature = 12.0
+        beta = 1.0 / (ref.KB_MEV_PER_K * temperature)
+        turned = np.array([[2.0, 0.6, 0.3], [0.0, 1.8, -0.2], [0.5, -0.4, 2.2]])
+        for name, cells, k, g_z, field, layers in (
+            ("g factors", 2, dict(**G_TENSOR, hz=0.2), (0.0, 0.0, 2.6), (0.0, 0.0, 0.2 * 2.6), (0.0, 0.0)),
+            ("no g factor", 2, {}, (0.0, 0.0, 2.0), (0.0, 0.0, 0.0), (0.0, 0.0)),
+            ("g tensor", 1, dict(metadata={"g_tensor_override": turned}), turned[2], (0.0, 0.0, 0.0), (0.0, 0.0)),
+            ("transverse field", 1, dict(B_cubic=(0.4, 0.0, 0.0), metadata={"layer_fields": (0.9, 0.5)}), (0.0, 0.0, 2.0), (0.4, 0.0, 0.0), (0.9, 0.5)),
+        ):
+            electrons = 2 * cells - 1
+            base = dict(family="tj_lattice", l1=cells, l2=1, n_layers=2, t=1.0, J=0.5, t_perp=0.4, J_perp=0.3, n_elec=electrons, bc_x="open")
+            fock, spins = two_layers(cells, (1.0, 0.4), (0.5, 0.3), field, layers, electrons=electrons)
+            moment = sum(g * s for g, s in zip(g_z, spins))
+            want = ref.CHI_EMU * ref.kubo_susceptibility(fock.eigh(), moment, moment, beta) / (2 * cells)
+            with self.subTest(case=name), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                spec = SpinModelSpec(**base, **k)
+                accuracy = 1e-9 if name != "transverse field" else 2e-4  # purification with a difference of two fields
+                self.assertAlmostEqual(float(run_tj_thermodynamics(spec, [temperature], chi_max=81).chi_spin_zz_emu_per_mol[0]) / want, 1.0, delta=accuracy)
+                if name == "g tensor":
+                    found = compare_finite_t_solvers(spec, [temperature], solvers=("sector_exact", "purification"), chi_max=81).runs
+                    self.assertAlmostEqual(found["sector_exact"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=1e-9)
+                    self.assertAlmostEqual(found["purification"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=2e-4)
 
 
 class TestOneFamilyOnly(unittest.TestCase):

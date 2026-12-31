@@ -430,7 +430,8 @@ class FiniteTComparisonReport:
 
 
 def _resolve_g_zz(sp: SpinModelSpec) -> float:
-    return float(np.linalg.norm(sp.moment_g_tensor()[:, 2]))
+    """Length of the z row of the g tensor: `M_z = sum_b g_zb S_b`, and all `chi(S_b, S_b)` are equal without anisotropy and field."""
+    return float(np.linalg.norm(sp.moment_g_tensor()[2]))
 
 
 def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
