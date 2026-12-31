@@ -893,6 +893,9 @@ def run_disordered_spin_ensemble(
     """
     Solves `n_samples` seeded quenched bond-disorder and/or non-magnetic site-dilution realizations
     by exact full-spectrum `U(1)_{S^z}` diagonalization (`P_active <= 12`, max sector dim `<= 924`).
+
+    Energies per site and quantities per mol count all lattice sites, vacancies included: one mol of a diluted
+    compound. The solvers of a `SpinModelSpec` with `vacancy_sites` count only the spins that are left.
     """
     p_tot, ref_edges, fam_label = _build_disorder_reference_lattice(
         lattice,
