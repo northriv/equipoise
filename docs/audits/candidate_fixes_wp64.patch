@@ -1,0 +1,665 @@
+diff --git a/src/equipoise/lab.py b/src/equipoise/lab.py
+index 40f50ba..5b4efdd 100644
+--- a/src/equipoise/lab.py
++++ b/src/equipoise/lab.py
+@@ -3501,6 +3501,12 @@ def pauli_row_to_string(x_row: np.ndarray, z_row: np.ndarray) -> str:
+     return "*".join(parts) if parts else "I"
+ 
+ 
++def _anticommutation_matrix(xa: np.ndarray, za: np.ndarray, xb: np.ndarray, zb: np.ndarray) -> np.ndarray:
++    """1 where string `a` anticommutes with string `b`. The float32 (BLAS) products count at most `2 P < 2^24` coincidences: exact."""
++    xa, za, xb, zb = (np.asarray(m, dtype=np.float32) for m in (xa, za, xb, zb))
++    return np.rint(xa @ zb.T + za @ xb.T).astype(np.int32) & 1
++
++
+ def pauli_commutator_table(a_tab: PauliSumTable, b_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[PauliSumTable, float]:
+     r"""
+     Computes the exact Hermitian operator `C = (1 / i) [A, B]` as a deduplicated `PauliSumTable`
+@@ -3520,7 +3526,7 @@ def pauli_commutator_table(a_tab: PauliSumTable, b_tab: PauliSumTable, tol: floa
+     cb = b_tab.x_bits | (b_tab.z_bits << 1)
+ 
+     # Symplectic inner product matrix (M_A, M_B) mod 2
+-    anticomm = ((a_tab.x_bits.astype(np.uint16) @ b_tab.z_bits.T.astype(np.uint16)) + (a_tab.z_bits.astype(np.uint16) @ b_tab.x_bits.T.astype(np.uint16))) & 1
++    anticomm = _anticommutation_matrix(a_tab.x_bits, a_tab.z_bits, b_tab.x_bits, b_tab.z_bits)
+     ia_arr, ib_arr = np.nonzero(anticomm)
+     if len(ia_arr) == 0:
+         return PauliSumTable.from_terms(p, []), 0.0
+@@ -3573,13 +3579,61 @@ def check_all_terms_commute(h_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[b
+     nz = np.abs(h_tab.weights) > tol
+     if int(np.sum(nz)) <= 1:
+         return True, 0
+-    x = h_tab.x_bits[nz].astype(np.uint16)
+-    z = h_tab.z_bits[nz].astype(np.uint16)
+-    symp = ((x @ z.T) + (z @ x.T)) & 1
++    symp = _anticommutation_matrix(h_tab.x_bits[nz], h_tab.z_bits[nz], h_tab.x_bits[nz], h_tab.z_bits[nz])
+     anti_pairs = int(np.sum(np.triu(symp, k=1)))
+     return anti_pairs == 0, anti_pairs
+ 
+ 
++def _state_vector_gib_text(num_qubits: int) -> str:
++    """Memory of `2^P` complex128 amplitudes; `2.0 ** P` overflows from `P = 1024`."""
++    return f"{2.0 ** (num_qubits - 26):.2f} GiB" if num_qubits < 1000 else f"2^{num_qubits - 26} GiB"
++
++
++def _electron_spin_pauli_terms(up: int, dn: int) -> Dict[str, List[Tuple[float, List[Tuple[int, str]]]]]:
++    """
++    `S^alpha` of one orbital as Jordan-Wigner Pauli terms. The modes `up < dn` need not be adjacent: the string
++    `prod_{up < k < dn} Z_k` belongs to the spin-flip terms.
++    """
++    if not up < dn:
++        raise ValueError(f"The spin-up mode must come before the spin-down mode (got {up}, {dn}).")
++    string = [(k, "z") for k in range(up + 1, dn)]
++    return {
++        "x": [(0.25, [(up, "x"), *string, (dn, "x")]), (0.25, [(up, "y"), *string, (dn, "y")])],
++        "y": [(0.25, [(up, "x"), *string, (dn, "y")]), (-0.25, [(up, "y"), *string, (dn, "x")])],
++        "z": [(-0.25, [(up, "z")]), (0.25, [(dn, "z")])],
++    }
++
++
++def _single_pauli_commutator_norms(h_tab: PauliSumTable, x_rows: np.ndarray, z_rows: np.ndarray) -> np.ndarray:
++    """`||[H, W_p]||_HS` for many single Pauli strings `W_p` at once: `2 sqrt(sum w_m^2)` over the terms that anticommute."""
++    rows, inverse = np.unique(np.hstack([h_tab.x_bits, h_tab.z_bits]), axis=0, return_inverse=True)
++    weights = np.bincount(np.ravel(inverse), weights=h_tab.signed_weights(), minlength=len(rows))
++    n_q = int(h_tab.num_qubits)
++    return 2.0 * np.sqrt(weights**2 @ _anticommutation_matrix(rows[:, :n_q], rows[:, n_q:], x_rows, z_rows))
++
++
++def _hyperhoneycomb_loop_bits(spec: "SpinModelSpec") -> Tuple[np.ndarray, np.ndarray]:
++    """Symplectic bits of the `4 l1 l2 l3` ten-site loop operators (products of the bond terms around a loop)."""
++    from .kitaev3d import KitaevHyperhoneycomb3D
++
++    lat = KitaevHyperhoneycomb3D(int(spec.l1), int(spec.l2), int(spec.l3))
++    dims = (lat.l1, lat.l2, lat.l3)
++    x_rows, z_rows = [], []
++    for cell in np.ndindex(*dims):
++        for template in lat._DECAGON_TEMPLATES:
++            x_bits, z_bits = np.zeros(lat.P, dtype=np.uint8), np.zeros(lat.P, dtype=np.uint8)
++            for d1, d2, d3, slot in template:
++                c = [(cell[a] + d) % dims[a] for a, d in enumerate((d1, d2, d3))]
++                a, b, channel, _ = lat.bonds[6 * ((c[0] * dims[1] + c[1]) * dims[2] + c[2]) + slot]
++                x_bits[[a, b]] ^= channel in ("x", "y")
++                z_bits[[a, b]] ^= channel in ("z", "y")
++            x_rows.append(x_bits)
++            z_rows.append(z_bits)
++    gone = {int(v) for v in (spec.vacancy_sites or ())}  # the Hamiltonian of this lattice has no qubit for a removed site
++    kept = [q for q in range(lat.P) if q not in gone]
++    return np.array(x_rows)[:, kept], np.array(z_rows)[:, kept]
++
++
+ def check_time_reversal_invariance(h_tab: PauliSumTable, tol: float = 1e-14) -> Tuple[bool, float]:
+     """
+     Under spin-1/2 time reversal `Theta = (i sigma^y)^{otimes P} K`, every single-site Pauli
+@@ -4854,7 +4908,14 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
+             and not any(abs(v) > 1.0e-14 for v in tm.layer_fields)
+         )
+         su2_ok = bool(fields_zero_tj and not has_dm_tj)
+-        u1_axes_tj = ["x", "y", "z"] if su2_ok else (["z"] if (tm.u1_conserved and not dm_breaks_sz_tj) else [])
++        # `tm.hx` is the length of the transverse field, so the direction must be read from the spec
++        b_eff_tj = float(spec.mu_b) * (np.asarray(spec.resolved_b_cubic(), dtype=np.float64) @ spec.resolved_g_tensor())
++        u1_axes_tj = [
++            name
++            for ax, name in enumerate("xyz")
++            if all(abs(float(b_eff_tj[k])) < 1.0e-14 and abs(float(spec.Dm[k])) <= 1.0e-15 for k in range(3) if k != ax)
++            and (ax == 2 or not any(abs(v) > 1.0e-14 for v in tm.layer_fields))
++        ]
+         tr_ok_tj = fields_zero_tj
+         kramers_tj = bool(tr_ok_tj and (tm.n_elec & 1) == 1)
+         sec_dim_tj = tm.sector_dimension
+@@ -5033,155 +5094,145 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
+     max_wp_comm = 0.0
+     mean_wp_comm = 0.0
+     sample_breaking_terms: List[str] = []
+-    if p_tab.num_terms > 0 and p <= 512:
+-        wp_norms: List[float] = []
+-        for idx_p in range(p_tab.num_terms):
+-            wp_single = PauliSumTable(
+-                p,
+-                p_tab.x_bits[idx_p : idx_p + 1],
+-                p_tab.z_bits[idx_p : idx_p + 1],
+-                p_tab.signs[idx_p : idx_p + 1],
+-                np.ones(1, dtype=np.float64),
+-            )
+-            c_tab, c_norm = pauli_commutator_table(h_tab, wp_single)
+-            wp_norms.append(c_norm)
+-            if idx_p == 0 and c_tab.num_terms > 0:
+-                sw = c_tab.signed_weights()
+-                top_idx = np.argsort(-np.abs(sw))[:4]
+-                for ti in top_idx:
+-                    sample_breaking_terms.append(
+-                        f"{float(sw[ti]):+.4f}*i*{pauli_row_to_string(c_tab.x_bits[ti], c_tab.z_bits[ti])}"
+-                    )
+-        max_wp_comm = float(max(wp_norms)) if wp_norms else 0.0
+-        mean_wp_comm = float(np.mean(wp_norms)) if wp_norms else 0.0
+-    elif spec.family == "hyperhoneycomb_3d":
+-        max_wp_comm = 0.0 if b_norm <= 1e-14 else b_norm
+-        mean_wp_comm = max_wp_comm
++    if spec.family == "hyperhoneycomb_3d":
++        wp_x, wp_z = _hyperhoneycomb_loop_bits(spec)
++    else:
++        wp_x, wp_z = p_tab.x_bits, p_tab.z_bits
++    if len(wp_x) > 0:
++        wp_norms = _single_pauli_commutator_norms(h_tab, wp_x, wp_z)
++        max_wp_comm = float(np.max(wp_norms))
++        mean_wp_comm = float(np.mean(wp_norms))
++        sign_bit = p_tab.signs[:1] if p_tab.num_terms > 0 else np.zeros(1, dtype=p_tab.signs.dtype)
++        c_tab, _ = pauli_commutator_table(h_tab, PauliSumTable(p, wp_x[:1], wp_z[:1], sign_bit, np.ones(1, dtype=np.float64)))
++        if c_tab.num_terms > 0:
++            sw = c_tab.signed_weights()
++            for ti in np.argsort(-np.abs(sw))[:4]:
++                sample_breaking_terms.append(
++                    f"{float(sw[ti]):+.4f}*i*{pauli_row_to_string(c_tab.x_bits[ti], c_tab.z_bits[ti])}"
++                )
+ 
+-    flux_conserved = (p_tab.num_terms > 0 or spec.family == "hyperhoneycomb_3d") and (max_wp_comm <= 1e-13)
++    flux_conserved = len(wp_x) > 0 and (max_wp_comm <= 1e-13)
+ 
+     # Global spin rotations [H, S_tot^alpha] and Z_2 Pauli parities prod_q sigma_q^alpha
+     s_tot_norms: Dict[str, float] = {}
+     z2_parities: Dict[str, bool] = {}
+     fermion_parity_conserved_flag: bool | None = None
+     u1_charge_conserved_flag: bool | None = None
+-    if p <= 256:
+-        if spec.is_kondo_lattice:
+-            L_kl = spec.resolved_n_sites()
+-            sx_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+-            sy_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+-            sz_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+-            nc_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
+-            for i_c in range(L_kl):
+-                qu, qd, qf = 3 * i_c, 3 * i_c + 1, 3 * i_c + 2
+-                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")]), (0.5, [(qf, "x")])])
+-                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")]), (0.5, [(qf, "y")])])
+-                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")]), (0.5, [(qf, "z")])])
+-                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+-            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+-                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+-                s_tot_norms[ch] = round(sn, 10)
+-            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+-            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+-            fpar_tab = PauliSumTable.from_terms(p, [(1.0, [(3 * i_c + s_c, "z") for i_c in range(L_kl) for s_c in (0, 1)])])
+-            _, fp_comm = pauli_commutator_table(h_tab, fpar_tab)
+-            fermion_parity_conserved_flag = bool(fp_comm <= 1e-13)
+-            for ch in ("x", "y", "z"):
+-                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+-                _, pn = pauli_commutator_table(h_tab, par_tab)
+-                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+-            tr_inv = bool(abs(spec.to_kondo_lattice_model().hz) <= 1e-14)
+-            tr_odd_norm = abs(spec.to_kondo_lattice_model().hz)
+-            kramers_guaranteed = bool(tr_inv and ((spec.to_kondo_lattice_model().n_sites + spec.to_kondo_lattice_model().n_elec) % 2 == 1))
+-        elif spec.is_multilayer_hubbard:
+-            mm_sym = spec.to_multilayer_hubbard_model()
+-            sx_terms = []
+-            sy_terms = []
+-            sz_terms = []
+-            nc_terms = []
+-            for s_i in range(mm_sym.n_sites):
+-                qu, qd = mm_sym.mode_index(s_i, 0), mm_sym.mode_index(s_i, 1)
+-                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+-                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+-                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+-                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+-            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+-                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+-                s_tot_norms[ch] = round(sn, 10)
+-            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+-            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+-            for ch in ("x", "y", "z"):
+-                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+-                _, pn = pauli_commutator_table(h_tab, par_tab)
+-                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+-            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+-            layer_hz_norm = math.sqrt(sum(float(v) ** 2 for v in getattr(mm_sym, "layer_fields", ())))
+-            tr_inv = bool(abs(mm_sym.hz) <= 1e-14 and layer_hz_norm <= 1e-14)
+-            tr_odd_norm = math.hypot(mm_sym.hz, layer_hz_norm)
+-            kramers_guaranteed = bool(tr_inv and (mm_sym.n_elec % 2 == 1))
+-        elif spec.is_periodic_anderson:
+-            norb_p = 2 * spec.resolved_n_sites()
+-            sx_terms = []
+-            sy_terms = []
+-            sz_terms = []
+-            nc_terms = []
+-            for o_i in range(norb_p):
+-                qu, qd = 2 * o_i, 2 * o_i + 1
+-                sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+-                sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+-                sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+-                nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
+-            for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
+-                _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+-                s_tot_norms[ch] = round(sn, 10)
+-            _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
+-            u1_charge_conserved_flag = bool(n_comm <= 1e-13)
+-            for ch in ("x", "y", "z"):
+-                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
+-                _, pn = pauli_commutator_table(h_tab, par_tab)
+-                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+-            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+-            tr_inv = bool(abs(spec.to_periodic_anderson_model().hz) <= 1e-14)
+-            tr_odd_norm = abs(spec.to_periodic_anderson_model().hz)
+-            kramers_guaranteed = bool(tr_inv and (spec.to_periodic_anderson_model().n_elec % 2 == 1))
+-        else:
+-            for ch in ("x", "y", "z"):
+-                s_tab = PauliSumTable.from_terms(p_sym, [(0.5, [(q, ch)]) for q in range(p_sym)])
+-                _, sn = pauli_commutator_table(h_sym, s_tab)
+-                s_tot_norms[ch] = round(sn, 10)
+-                par_tab = PauliSumTable.from_terms(p_sym, [(1.0, [(q, ch) for q in range(p_sym)])])
+-                _, pn = pauli_commutator_table(h_sym, par_tab)
+-                z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
+-            if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
+-                fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
+-                u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
+-                fm_ana = (
+-                    spec.to_impurity_model()
+-                    if spec.is_impurity
+-                    else (spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model())
+-                )
+-                spinful = bool(getattr(fm_ana, "spinful", True))
+-                if spinful:
+-                    # The total spin of the electrons, not of the Jordan-Wigner qubits
+-                    pairs = [(2 * i, 2 * i + 1) for i in range(p // 2)]
+-                    spin_terms: Dict[str, List[Tuple[float, Sequence[Tuple[int, str]]]]] = {"x": [], "y": [], "z": []}
+-                    for qu, qd in pairs:
+-                        spin_terms["x"].extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+-                        spin_terms["y"].extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+-                        spin_terms["z"].extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+-                    for ch, t_list in spin_terms.items():
+-                        _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+-                        s_tot_norms[ch] = round(sn, 10)
+-                else:
+-                    s_tot_norms = {}
+-                tr_inv, tr_odd_norm = check_fermion_time_reversal(h_tab, spinful)
+-                ne_ana = getattr(fm_ana, "n_elec", None)
+-                kramers_guaranteed = bool(tr_inv and spinful and ne_ana is not None and int(ne_ana) % 2 == 1)
++    if spec.is_kondo_lattice:
++        L_kl = spec.resolved_n_sites()
++        sx_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
++        sy_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
++        sz_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
++        nc_terms: List[Tuple[float, Sequence[Tuple[int, str]]]] = []
++        for i_c in range(L_kl):
++            qu, qd, qf = 3 * i_c, 3 * i_c + 1, 3 * i_c + 2
++            sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")]), (0.5, [(qf, "x")])])
++            sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")]), (0.5, [(qf, "y")])])
++            sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")]), (0.5, [(qf, "z")])])
++            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
++        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
++            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
++            s_tot_norms[ch] = round(sn, 10)
++        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
++        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
++        fpar_tab = PauliSumTable.from_terms(p, [(1.0, [(3 * i_c + s_c, "z") for i_c in range(L_kl) for s_c in (0, 1)])])
++        _, fp_comm = pauli_commutator_table(h_tab, fpar_tab)
++        fermion_parity_conserved_flag = bool(fp_comm <= 1e-13)
++        for ch in ("x", "y", "z"):
++            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
++            _, pn = pauli_commutator_table(h_tab, par_tab)
++            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
++        tr_inv = bool(abs(spec.to_kondo_lattice_model().hz) <= 1e-14)
++        tr_odd_norm = abs(spec.to_kondo_lattice_model().hz)
++        kramers_guaranteed = bool(tr_inv and ((spec.to_kondo_lattice_model().n_sites + spec.to_kondo_lattice_model().n_elec) % 2 == 1))
++    elif spec.is_multilayer_hubbard:
++        mm_sym = spec.to_multilayer_hubbard_model()
++        sx_terms = []
++        sy_terms = []
++        sz_terms = []
++        nc_terms = []
++        for s_i in range(mm_sym.n_sites):
++            qu, qd = mm_sym.mode_index(s_i, 0), mm_sym.mode_index(s_i, 1)
++            s_pauli = _electron_spin_pauli_terms(qu, qd)  # the layers lie between the two modes of a site
++            sx_terms.extend(s_pauli["x"])
++            sy_terms.extend(s_pauli["y"])
++            sz_terms.extend(s_pauli["z"])
++            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
++        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
++            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
++            s_tot_norms[ch] = round(sn, 10)
++        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
++        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
++        for ch in ("x", "y", "z"):
++            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
++            _, pn = pauli_commutator_table(h_tab, par_tab)
++            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
++        fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
++        layer_hz_norm = math.sqrt(sum(float(v) ** 2 for v in getattr(mm_sym, "layer_fields", ())))
++        tr_inv = bool(abs(mm_sym.hz) <= 1e-14 and layer_hz_norm <= 1e-14)
++        tr_odd_norm = math.hypot(mm_sym.hz, layer_hz_norm)
++        kramers_guaranteed = bool(tr_inv and (mm_sym.n_elec % 2 == 1))
++    elif spec.is_periodic_anderson:
++        norb_p = 2 * spec.resolved_n_sites()
++        sx_terms = []
++        sy_terms = []
++        sz_terms = []
++        nc_terms = []
++        for o_i in range(norb_p):
++            qu, qd = 2 * o_i, 2 * o_i + 1
++            sx_terms.extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
++            sy_terms.extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
++            sz_terms.extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
++            nc_terms.extend([(-0.5, [(qu, "z")]), (-0.5, [(qd, "z")])])
++        for ch, t_list in (("x", sx_terms), ("y", sy_terms), ("z", sz_terms)):
++            _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
++            s_tot_norms[ch] = round(sn, 10)
++        _, n_comm = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, nc_terms))
++        u1_charge_conserved_flag = bool(n_comm <= 1e-13)
++        for ch in ("x", "y", "z"):
++            par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
++            _, pn = pauli_commutator_table(h_tab, par_tab)
++            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
++        fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
++        tr_inv = bool(abs(spec.to_periodic_anderson_model().hz) <= 1e-14)
++        tr_odd_norm = abs(spec.to_periodic_anderson_model().hz)
++        kramers_guaranteed = bool(tr_inv and (spec.to_periodic_anderson_model().n_elec % 2 == 1))
+     else:
+-        s_tot_norms = {"x": float("nan"), "y": float("nan"), "z": float("nan")}
++        for ch in ("x", "y", "z"):
++            s_tab = PauliSumTable.from_terms(p_sym, [(0.5, [(q, ch)]) for q in range(p_sym)])
++            _, sn = pauli_commutator_table(h_sym, s_tab)
++            s_tot_norms[ch] = round(sn, 10)
++            par_tab = PauliSumTable.from_terms(p_sym, [(1.0, [(q, ch) for q in range(p_sym)])])
++            _, pn = pauli_commutator_table(h_sym, par_tab)
++            z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
++        if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
++            fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
++            u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
++            fm_ana = (
++                spec.to_impurity_model()
++                if spec.is_impurity
++                else (spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model())
++            )
++            spinful = bool(getattr(fm_ana, "spinful", True))
++            if spinful:
++                # The total spin of the electrons, not of the Jordan-Wigner qubits
++                pairs = [(2 * i, 2 * i + 1) for i in range(p // 2)]
++                spin_terms: Dict[str, List[Tuple[float, Sequence[Tuple[int, str]]]]] = {"x": [], "y": [], "z": []}
++                for qu, qd in pairs:
++                    spin_terms["x"].extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
++                    spin_terms["y"].extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
++                    spin_terms["z"].extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
++                for ch, t_list in spin_terms.items():
++                    _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
++                    s_tot_norms[ch] = round(sn, 10)
++            else:
++                s_tot_norms = {}
++            tr_inv, tr_odd_norm = check_fermion_time_reversal(h_tab, spinful)
++            ne_ana = getattr(fm_ana, "n_elec", None)
++            kramers_guaranteed = bool(tr_inv and spinful and ne_ana is not None and int(ne_ana) % 2 == 1)
+ 
+-    su2_conserved = all(v <= 1e-13 for v in s_tot_norms.values() if not math.isnan(v)) and len(s_tot_norms) == 3
+-    u1_axes = [ax for ax, v in s_tot_norms.items() if not math.isnan(v) and v <= 1e-13]
++    su2_conserved = len(s_tot_norms) == 3 and all(v <= 1e-13 for v in s_tot_norms.values())
++    u1_axes = [ax for ax, v in s_tot_norms.items() if v <= 1e-13]
+ 
+     # 4-sublattice Klein duality on honeycomb (Gamma = J3 = B = kappa = 0)
+     klein_dual: Dict[str, Any] | None = None
+@@ -5497,7 +5548,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
+                                                 <= MAX_PLATEAU_SECTOR_ED_DIM
+                                             )
+                                         )
+-                                        else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({(2.0 ** p) * 16.0 / (1024.0 ** 3):.2f} GiB per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
++                                        else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({_state_vector_gib_text(p)} per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
+                                     )
+                                 )
+                             )
+@@ -5758,9 +5809,10 @@ def estimate_resources(
+             est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
+             est_time_s = 0.015 + 1.8 * (s_dim / 65536.0)
+         else:
+-            est_mem_mib = ((2.0 ** p) * 16.0 * 12.0) / (1024.0 * 1024.0)
++            dim_f = 2.0 ** min(p, 1000)  # a lower bound beyond 1000 qubits; `2.0 ** 1024` overflows
++            est_mem_mib = (dim_f * 16.0 * 12.0) / (1024.0 * 1024.0)
+             scale = 0.25 if HAS_CPP else 2.2
+-            est_time_s = scale * ((2.0 ** p) / 65536.0)
++            est_time_s = scale * (dim_f / 65536.0)
+     elif s_key in ("camps", "camps_id", "camps_u1", "mps"):
+         loc_d = spec.local_hilbert_dim
+         m_terms = analysis["hamiltonian_summary"].get("num_pauli_terms") or (
+diff --git a/src/equipoise/provenance.py b/src/equipoise/provenance.py
+index 29f4346..4d55a5e 100644
+--- a/src/equipoise/provenance.py
++++ b/src/equipoise/provenance.py
+@@ -76,7 +76,7 @@ def _reduction_description(disc: Any, cert: Any, blocks: Sequence[Any]) -> Dict[
+     labels: List[str] = []
+     if disc.continuous_spin_symmetry == "SU(2)":
+         labels.append("SU(2) total spin")
+-    elif disc.continuous_spin_symmetry == "U(1)":
++    elif disc.continuous_spin_symmetry == "U(1)" and not (len(blocks) == 1 and blocks[0].label == "Full"):
+         ax_txt = "(" + ", ".join(f"{float(x):+.4f}" for x in axis) + ")" if axis is not None else "?"
+         labels.append(f"U(1) spin rotation about n = {ax_txt}")
+     if disc.translation_group_order > 1:
+diff --git a/src/equipoise/symmetry.py b/src/equipoise/symmetry.py
+index c4b6beb..2455258 100644
+--- a/src/equipoise/symmetry.py
++++ b/src/equipoise/symmetry.py
+@@ -1441,8 +1441,29 @@ def _discover_symmetries_impl(
+         h_perp = math.hypot(float(s1.hx), float(s1.hy))
+         d_loc = 3
+         d_tot = 3 ** n_s
+-        cont = "SU(2)" if (h_perp <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if h_perp <= tol else "none")
+-        ax_u1 = (0.0, 0.0, 1.0) if cont in ("SU(2)", "U(1)") else None
++        # [H, n.S_tot] for H = (isotropic exchange) - h.S_tot + D sum_i (S_i^z)^2: the field gives (h x n).S_tot, the
++        # anisotropy D {S^y, S^z}, -D {S^x, S^z}; the two are orthogonal and tr(S_a^2) / 3 = tr({S_a, S_b}^2) / 3 = 2 / 3.
++        h_s1 = np.array([float(s1.hx), float(s1.hy), float(s1.hz)], dtype=np.float64)
++        n_act = n_s - len(set(s1.vacancy_sites))
++        gram_s1 = float(h_s1 @ h_s1) * np.eye(3) - np.outer(h_s1, h_s1) + float(s1.D) ** 2 * np.diag([1.0, 1.0, 0.0])
++        gram_w = np.linalg.eigvalsh(gram_s1)
++        svals_s1 = tuple(float(e_scale) * math.sqrt(2.0 * n_act / 3.0 * max(0.0, float(w))) for w in gram_w)
++        h_abs = float(np.linalg.norm(h_s1))
++        ax_u1: Tuple[float, float, float] | None = None
++        if abs(s1.D) <= tol and h_abs <= tol:
++            cont, ax_u1, svals_s1 = "SU(2)", (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
++        elif h_perp <= tol:
++            cont, ax_u1 = "U(1)", (0.0, 0.0, 1.0)
++        elif abs(s1.D) <= tol:
++            # Without single-ion anisotropy the total spin along the field is conserved for every field direction
++            n_h = h_s1 / h_abs * (1.0 if next(v for v in h_s1[[2, 0, 1]] if abs(v) > 1.0e-8 * h_abs) > 0.0 else -1.0)
++            cont, ax_u1 = "U(1)", (float(n_h[0]), float(n_h[1]), float(n_h[2]))
++            notes.append(
++                "Spin-1 chain in a tilted field: the spin component along the field is conserved, but the sector solver "
++                "uses S^z sectors only and works in the full Hilbert space."
++            )
++        else:
++            cont = "none"
+         tr_ok = h_perp <= tol and abs(s1.hz) <= tol
+         tr_norm = float(e_scale * math.hypot(h_perp, s1.hz) * math.sqrt(float(n_s)))
+         gens: List[SymmetryGenerator] = []
+@@ -1513,7 +1534,7 @@ def _discover_symmetries_impl(
+             continuous_spin_symmetry=cont,
+             conserved_u1_axis=ax_u1,
+             u1_alignment_rotation_SO3=np.eye(3, dtype=np.float64),
+-            continuous_spin_commutator_singular_values_meV=(0.0, 0.0, 0.0) if cont == "SU(2)" else ((0.0, abs(e_scale * s1.D), abs(e_scale * s1.D)) if cont == "U(1)" else (abs(e_scale * s1.hx), abs(e_scale * s1.hx), abs(e_scale * s1.D))),
++            continuous_spin_commutator_singular_values_meV=svals_s1,
+             particle_number_symmetry="none",
+             time_reversal_conserved=tr_ok,
+             time_reversal_breaking_norm_meV=tr_norm,
+@@ -2672,7 +2693,7 @@ def build_irrep_decomposition(
+         blocks_other: List[IrrepBlock] = []
+         amb_other: Dict[Any, np.ndarray] = {}
+         max_leak = 0.0
+-        if sp.is_spin1 and disc.continuous_spin_symmetry in ("SU(2)", "U(1)"):
++        if sp.is_spin1 and disc.conserved_u1_axis == (0.0, 0.0, 1.0):
+             s_dec = SectorDecomposition.from_u1_sz(sp, energy_unit=e_unit, g_tensor=g_base, van_vleck_chi_emu_per_mol=vv_mat, tol=max(tol, 1e-11))
+             max_leak = float(s_dec.commutator_leakage_norm)
+             for sec in s_dec.sectors:
+@@ -2705,7 +2726,7 @@ def build_irrep_decomposition(
+             blocks_other.append(
+                 IrrepBlock(0, "Full", d_f, 1, 1, {}, hm, "full", np.eye(d_f, dtype=np.complex128))
+             )
+-            fallback_notes.append("No conserved U(1) symmetry on Spin-1 model; using unreduced Hilbert space.")
++            fallback_notes.append("S^z is not conserved on this Spin-1 model; using unreduced Hilbert space.")
+         else:
+             # Fermion / Boson Pauli representation fallback
+             h_tf, _, nat_f = build_pauli_hamiltonian(sp)
+diff --git a/tests/test_random_ed_spin_dynamics.py b/tests/test_random_ed_spin_dynamics.py
+index 0a3f27b..b7b2b48 100644
+--- a/tests/test_random_ed_spin_dynamics.py
++++ b/tests/test_random_ed_spin_dynamics.py
+@@ -1080,9 +1080,8 @@ def check_sector_decomposition(led: h.Ledger, case: h.Case, p: Mapping[str, Any]
+         if th is None:
+             continue
+         led.compare(case, route, "entropy/R", th.entropy_J_per_mol_K / ref.R_GAS, np.array(ent_want), 1e-7)
+-        if "local" not in case.features:  # SectorDecomposition uses uniform g_tensor; site fields commute with S_tot^z
+-            led.compare(case, route, "chi_zz", th.chi_kubo_tensor_emu_per_mol[:, 2, 2], np.array(chi_zz_want),
+-                        1e-7 * max(1.0, size(np.array(chi_zz_want))))
++        led.compare(case, route, "chi_zz", th.chi_kubo_tensor_emu_per_mol[:, 2, 2], np.array(chi_zz_want),
++                    1e-7 * max(1.0, size(np.array(chi_zz_want))))
+         op_sec = InterSectorOperator.u1_spin_z_q(dec, float(q_vec[0]) if q_vec.size == 1 else q_vec)
+         eig_sec = [np.linalg.eigh(s.build_dense_h_meV()) for s in dec.sectors]
+         e0_s = min(float(ev[0]) for ev, _ in eig_sec)
+@@ -1438,7 +1437,8 @@ class TestTolerances(unittest.TestCase):
+             "mu_b": lambda v: 1.0,
+             "Dm": lambda v: (v[0], v[1], -v[2]),
+             "Jz": lambda v: 1.05 * v,
+-            "J_prime": lambda v: 1.05 * v,
++            # Four spins depend weakly on J' (5 % is not seen for one seed in seven), so the wrong model forgets the bonds.
++            "J_prime": lambda v: 0.0 * v,
+             "bonds": lambda v: ((v[0][0], v[0][1], 1.05 * v[0][2]), *v[1:]),
+             "vacancy_sites": lambda v: ((v[0] + 1) % 3,),
+             "pinning_field": lambda v: 0.0,
+diff --git a/tests/test_wp64_audit_regressions.py b/tests/test_wp64_audit_regressions.py
+new file mode 100644
+index 0000000..d4436ac
+--- /dev/null
++++ b/tests/test_wp64_audit_regressions.py
+@@ -0,0 +1,142 @@
++"""Regression tests for the WP64 findings (`V42-1`-`V42-5`): symmetry reports of `analyze_model` and `discover_symmetries`."""
++
++from __future__ import annotations
++
++import os
++import sys
++import unittest
++
++import numpy as np
++
++sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
++import exact_reference as ref  # noqa: E402
++
++from equipoise import SpinModelSpec, analyze_model, run_experiment  # noqa: E402
++from equipoise.lab import PauliSumTable, estimate_resources, pauli_commutator_table  # noqa: E402
++from equipoise.symmetry import SymmetryReducedSolver, discover_symmetries  # noqa: E402
++
++ALL_AXES = ["x", "y", "z"]
++G_ONE = {"mu_b": 1.0, "g_ab": 1.0, "g_c": 1.0}
++
++
++def symmetries(**kwargs):
++    return analyze_model(SpinModelSpec(**kwargs))["symmetries"]
++
++
++def statement(s):
++    return s["su2_spin_rotation_conserved"], s["u1_conserved_spin_axes"], s["time_reversal_invariant"]
++
++
++class TestLargeModels(unittest.TestCase):
++    def test_toric_code_beyond_1024_qubits(self) -> None:
++        """`2.0 ** P` overflowed while the text for exact diagonalization was written, whatever the solver."""
++        spec = SpinModelSpec(family="toric_code_2d", l1=16, l2=33)
++        obs = run_experiment(spec, solver="stabilizer")["observables"]
++        self.assertEqual(obs["energy"], -2.0 * 16 * 33)  # analytic: every star and plaquette operator equals +1
++        self.assertEqual(obs["topological_ground_state_degeneracy"], 4)
++        res = estimate_resources(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=1100, J=1.0), solver="ed")
++        self.assertFalse(res["eligible"])
++
++    def test_answers_do_not_depend_on_the_size(self) -> None:
++        for name, family, small, large, want in (
++            ("Kitaev", "kitaev_honeycomb", {"l1": 3, "l2": 3}, {"l1": 12, "l2": 12}, (False, [], True)),
++            ("Heisenberg", "kitaev_heisenberg", {"l1": 3, "l2": 3}, {"l1": 12, "l2": 12}, (True, ALL_AXES, True)),
++            ("XXZ", "heisenberg_xyz_chain", {"n_sites": 8}, {"n_sites": 270}, (False, ["z"], True)),
++            ("Kondo", "kondo_lattice_1d", {"n_sites": 4}, {"n_sites": 90}, (True, ALL_AXES, True)),
++        ):
++            coupling = {
++                "Kitaev": {"K": 1.0},
++                "Heisenberg": {"K": 0.0, "J": 1.0},
++                "XXZ": {"Jx": 1.0, "Jy": 1.0, "Jz": 0.6},
++                "Kondo": {"t": 1.0, "J_K": 1.2, "n_elec": 2},
++            }[name]
++            for size in (small, large):
++                with self.subTest(model=name, **size):
++                    self.assertEqual(statement(symmetries(family=family, **size, **coupling)), want)
++
++
++class TestFluxReport(unittest.TestCase):
++    def test_large_honeycomb(self) -> None:
++        for size in (4, 17):
++            base = {"family": "kitaev_honeycomb", "l1": size, "l2": size, "K": 1.0, "bc_x": "periodic", "bc_y": "periodic"}
++            with self.subTest(size=size):
++                self.assertTrue(symmetries(**base)["plaquette_flux_conserved"])
++                s = symmetries(**base, B_cubic=(0.0, 0.0, 0.3), **G_ONE)
++                self.assertFalse(s["plaquette_flux_conserved"])
++                # analytic: 4 of the 6 sites anticommute with h S^z, |[H, W]| = 2 (h / 2) sqrt(4)
++                self.assertAlmostEqual(s["max_flux_commutator_hs_norm"], 2 * 0.3, places=9)
++                self.assertEqual({t[1:7] for t in s["sample_flux_breaking_commutator_terms"]}, {"0.3000"})
++
++    def test_hyperhoneycomb_loops(self) -> None:
++        from equipoise.lab import _hyperhoneycomb_loop_bits
++
++        base = {"family": "hyperhoneycomb_3d", "l1": 3, "l2": 3, "l3": 3, "K": 1.0}
++        for extra in ({}, {"kappa": 0.2}, {"vacancy_sites": (3, 40)}):
++            with self.subTest(**extra):
++                self.assertTrue(symmetries(**base, **extra)["plaquette_flux_conserved"])
++        x_rows, z_rows = _hyperhoneycomb_loop_bits(SpinModelSpec(**base))
++        self.assertEqual(set((x_rows | z_rows).sum(axis=1).tolist()), {10})  # ten sites on every loop
++        fields = np.zeros((108, 3))
++        fields[17, 2] = 0.4
++        s = symmetries(**base, metadata={"local_fields": fields.tolist()})
++        self.assertFalse(s["plaquette_flux_conserved"])
++        self.assertAlmostEqual(s["max_flux_commutator_hs_norm"], 0.4, places=9)  # analytic: 2 (h / 2)
++
++    def test_norms_agree_with_the_commutator_table(self) -> None:
++        from equipoise.lab import _single_pauli_commutator_norms
++
++        rng = np.random.default_rng(64)
++        letters = rng.integers(0, 4, (12, 5)).astype(np.uint8)
++        h = PauliSumTable(5, letters & 1, letters >> 1, np.zeros(12, np.uint8), rng.normal(size=12))
++        h = PauliSumTable(5, np.vstack([h.x_bits, h.x_bits[:2]]), np.vstack([h.z_bits, h.z_bits[:2]]), np.zeros(14, np.uint8), np.append(h.weights, [0.7, -0.4]))
++        loops = rng.integers(0, 4, (9, 5)).astype(np.uint8)
++        want = [pauli_commutator_table(h, PauliSumTable(5, w[None] & 1, w[None] >> 1, np.zeros(1, np.uint8), np.ones(1)))[1] for w in loops]
++        self.assertGreater(max(want), 0.1)
++        np.testing.assert_allclose(_single_pauli_commutator_norms(h, loops & 1, loops >> 1), want, atol=1e-12)
++
++
++class TestMultilayerHubbard(unittest.TestCase):
++    def test_su2_of_all_geometries(self) -> None:
++        for l1, l2, n_layers in ((2, 1, 2), (2, 2, 2), (2, 1, 3)):
++            base = {"family": "multilayer_hubbard", "l1": l1, "l2": l2, "n_layers": n_layers, "t": 1.0, "U": 4.0, "n_up": 2, "n_down": 1}
++            with self.subTest(l1=l1, l2=l2, n_layers=n_layers):
++                self.assertEqual(statement(symmetries(**base)), (True, ALL_AXES, True))
++                self.assertEqual(statement(symmetries(**base, hz=0.3)), (False, ["z"], False))
++
++
++class TestMissingAxes(unittest.TestCase):
++    def test_tj_model(self) -> None:
++        base = {"family": "tj_lattice", "l1": 4, "l2": 1, "t": 1.0, "J": 0.4, "n_up": 1, "n_down": 1, **G_ONE}
++        for k, axis in enumerate("xyz"):
++            along = tuple(0.3 * (i == k) for i in range(3))
++            other = tuple(0.3 * (i == (k + 1) % 3) for i in range(3))
++            with self.subTest(axis=axis):
++                self.assertEqual(statement(symmetries(**base, B_cubic=along)), (False, [axis], False))
++                self.assertEqual(statement(symmetries(**base, Dm=along)), (False, [axis], True))
++                self.assertEqual(statement(symmetries(**base, Dm=along, B_cubic=along)), (False, [axis], False))
++                self.assertEqual(statement(symmetries(**base, Dm=along, B_cubic=other)), (False, [], False))
++
++    def test_spin1_chain(self) -> None:
++        s1 = ref.spin_matrices(2)
++        n = 4
++        op = [[np.kron(np.kron(np.eye(3**i), m), np.eye(3 ** (n - 1 - i))) for m in s1] for i in range(n)]
++        total = [sum(op[i][k] for i in range(n)) for k in range(3)]
++        for d_aniso, field in ((0.0, (0.3, 0, 0)), (0.0, (0.2, -0.4, 0.1)), (0.0, (0, 0, -0.3)), (0.4, (0, 0, 0.3)), (0.4, (0.3, 0, 0)), (0.0, (0, 0, 0))):
++            h_mat = sum(sum(op[i][k] @ op[i + 1][k] for k in range(3)) for i in range(n - 1))
++            h_mat = h_mat + sum(d_aniso * op[i][2] @ op[i][2] - sum(field[k] * op[i][k] for k in range(3)) for i in range(n))
++            comm = np.array([(1j * (h_mat @ s - s @ h_mat)).ravel() / 3 ** (n / 2) for s in total])
++            gram, vecs = np.linalg.eigh((comm.conj() @ comm.T).real)
++            spec = SpinModelSpec(family="spin1_haldane_chain", n_sites=n, J=1.0, D_aniso=d_aniso, B_cubic=field)
++            found = discover_symmetries(spec)
++            with self.subTest(D=d_aniso, field=field):
++                np.testing.assert_allclose(found.continuous_spin_commutator_singular_values_meV, np.sqrt(np.maximum(gram, 0.0)), atol=1e-7)
++                kind = "SU(2)" if gram[2] < 1e-14 else ("U(1)" if gram[0] < 1e-14 else "none")
++                self.assertEqual(found.continuous_spin_symmetry, kind)
++                if kind == "U(1)":
++                    self.assertAlmostEqual(abs(float(np.dot(found.conserved_u1_axis, vecs[:, 0]))), 1.0, places=10)
++                # The S^z sectors must not be used for another axis
++                np.testing.assert_allclose(np.sort(SymmetryReducedSolver(spec).full_spectrum_meV()), np.linalg.eigvalsh(h_mat), atol=1e-9)
++
++
++if __name__ == "__main__":
++    unittest.main()
