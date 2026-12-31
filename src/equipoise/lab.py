@@ -679,7 +679,7 @@ class SpinModelSpec:
                 self.B_cubic = (cur_b[0], cur_b[1], cur_b[2])
         if self.boundary is not None:
             for name, bc in _boundary_parts(self.boundary).items():
-                if name in given and getattr(self, name) != bc and not (name == "bc_y" and self.family in _CHAINS):
+                if name in given and getattr(self, name) != bc and not (name == "bc_y" and _is_chain(self.family, self.metadata)):
                     raise ValueError(f"boundary={self.boundary!r} and {name}={getattr(self, name)!r} contradict each other.")
                 setattr(self, name, bc)
         if self.bc_x not in ("periodic", "open") or self.bc_y not in ("periodic", "open"):
@@ -2967,7 +2967,7 @@ class SpinModelSpec:
             for name, bc in _boundary_parts(data["boundary"]).items():
                 old = saved_before.get(name)  # a saved dict holds bc_x and bc_y: only an edited one can contradict
                 edited = not saved_before or (old is not None and kw.get(name) != old)
-                if kw.get(name, bc) != bc and edited and not (name == "bc_y" and family_of(kw.get("family")) in _CHAINS):
+                if kw.get(name, bc) != bc and edited and not (name == "bc_y" and _is_chain(kw.get("family"), kw.get("metadata"))):
                     raise ValueError(f"boundary={data['boundary']!r} and {name}={kw[name]!r} contradict each other.")
                 kw[name] = bc
         meta = dict(kw.get("metadata") or {})
@@ -3876,6 +3876,12 @@ _CHAINS = (
 )  # fmt: skip
 
 
+def _is_chain(family: Any, metadata: Mapping[str, Any] | None) -> bool:
+    """`True` for the models along a line, which have no `bc_y`."""
+    name = str(family).strip().lower().replace("-", "_")
+    return name == "tj_1d" or MODEL_ALIASES.get(name) in _CHAINS or (metadata or {}).get("tj_dim_hint") == "1d"
+
+
 def _selects_nothing(value: Any) -> bool:
     """`None`, `False`, zero, or a list of zeros."""
     if value is None:
@@ -3907,12 +3913,13 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
     n_count = spec.n_sites if spec.n_sites is not None else spec.num_spins
     # A tilted cluster has its own cell vectors; `l1` and `l2` can only state its size
     tilted = spec._preset_sites() not in (None, spec.l1 * spec.l2 * (3 if fam == "kagome_2d" else 1))
-    tj_chain = tj and meta.get("tj_dim_hint") == "1d" and spec.n_layers in (None, 1)
     pots, three_site = spec.layer_potentials, spec.include_three_site
     if "include_three_site" not in given:
         three_site = bool(meta.get("include_three_site", three_site))
+    tj_chain = False
     if tj and not tj_list:
         _, l_y, n_l = spec.resolved_tj_dims()
+        tj_chain = meta.get("tj_dim_hint") == "1d" and n_l == 1
         rungs = n_l >= 2 or l_y == 2  # bonds between two layers, or the rungs of a two-leg ladder
         inner = n_l == 3 and (pots is None or tuple(map(float, pots)) == (0.0, spec.delta_eps_inner, 0.0))
     else:  # `_INPUTS_OF_SOME_FAMILIES` names these couplings for the other families

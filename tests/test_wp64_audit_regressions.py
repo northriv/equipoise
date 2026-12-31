@@ -370,6 +370,9 @@ class TestNoInputIsDropped(unittest.TestCase):
                 self.assertEqual(SpinModelSpec(family="tj_1d", l2=2, **size).resolved_tj_dims(), (sites, 1, 1))
         with self.assertRaisesRegex(ValueError, "conflicts"):
             SpinModelSpec(family="tj_1d", l1=3, l2=2, n_sites=6)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+            self.assertEqual(SpinModelSpec(family="tj_1d", l1=2, l2=2, l3=2).resolved_tj_dims(), (2, 2, 2))  # layers of planes
 
     def test_couplings_of_one_given_bond(self) -> None:
         """An entry with both `V` and `J` lost one of them, and `kind` could select a coupling that was not there."""
@@ -442,7 +445,8 @@ class TestNoInputIsDropped(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "contradict"):
                 make(**ring, boundary="open", bc_x="periodic")
             self.assertEqual(make(**ring, boundary="cylinder", bc_x="open").bc_y, "periodic")
-            self.assertEqual(make(**ring, boundary="periodic", bc_y="open").bc_x, "periodic")  # a chain has no y direction
+            for chain in (ring, dict(family="tj_1d", l1=4)):  # no y direction
+                self.assertEqual(make(**chain, boundary="periodic", bc_y="open").bc_x, "periodic")
             with self.assertRaisesRegex(ValueError, "contradict"):
                 make(family="hubbard_2d", l1=2, l2=2, boundary="cylinder", bc_y="open")
             for old, new, bc in (({"bc_x": "periodic"}, {"boundary": "open"}, "open"), ({"boundary": "open"}, {"bc_x": "periodic"}, "periodic")):
