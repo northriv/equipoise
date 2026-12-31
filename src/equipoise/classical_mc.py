@@ -60,7 +60,7 @@ from .jkgamma import JKGammaJ3Honeycomb
 from .kitaev3d import KitaevHyperhoneycomb3D
 from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
 from .plateaus import FrustratedSpin2DModel
-from .stm import scoped_solver_run, stm_check_stopped, stm_publish_qmc_sweep
+from .stm import note_temperatures, scoped_solver_run, stm_check_stopped, stm_publish_qmc_sweep
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
@@ -1202,6 +1202,7 @@ def run_classical_spin_mc(
             has_q = False
 
         with scoped_solver_run(action="run_classical_spin_mc", family=lat.family, solver="classical_pt_mc_cpp20"):
+            note_temperatures(temps)
             rc = cpp_mod.run_classical_spin_mc_cpp(
                 num_sites=n,
                 spin_length=float(s_len),

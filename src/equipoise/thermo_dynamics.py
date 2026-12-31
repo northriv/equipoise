@@ -61,7 +61,7 @@ import numpy as np
 
 from .ftlm import _build_spin1_operators, _build_spin_half_operators
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
-from .lab import SpinModelSpec, _spec_active_local_fields
+from .lab import SpinModelSpec, _DefaultFloat, _spec_active_local_fields
 from .spin1 import LocalOperatorMPO
 from .purification import (
     _ExtractedPhysicalHamiltonian,
@@ -977,6 +977,92 @@ def _check_eta_vs_kt_warning(eta_val: float, temps: np.ndarray, caller_name: str
         )
 
 
+@dataclass(frozen=True)
+class _EnergyScales:
+    """Energies [meV] that decide which times a real-time run has to resolve."""
+
+    coupling: float  # the largest coupling J between sites, for any bond that of the J S_i.S_j whose levels span as much
+    levels: float  # the largest distance between the levels of one site: crystal field, single-ion term, magnetic field
+    highest: float  # 99.9 % of the weight of a spin operator of one site lies below this frequency
+
+    @property
+    def factor(self) -> float:
+        """The time grids are made for couplings up to 1 meV; for larger ones all times are shorter by this factor."""
+        return max(1.0, self.coupling)
+
+    @classmethod
+    def of(cls, ext: Any) -> "_EnergyScales":
+        two_site, on_site, products = ext.two_site_ops_meV, ext.onsite_ops_meV, ext.multi_site_flights_meV
+        if not two_site and not on_site and not products:
+            # The t-J model states only its largest hopping or exchange t; 8 t is the bandwidth of the square lattice.
+            largest = float(ext.energy_scale_typical_meV)
+            return cls(coupling=largest, levels=0.0, highest=8.0 * largest)
+        at_site = [0.0] * int(ext.num_sites)
+        largest = 0.0
+        spans = [(pair, float(np.ptp(np.linalg.eigvalsh(op)))) for pair, op in two_site.items()]
+        spans += [(sites, 2.0 * math.prod(float(np.linalg.norm(op, ord=2)) for op in ops)) for sites, ops in products]
+        for sites, span in spans:
+            largest = max(largest, span)
+            for site in sites:
+                at_site[int(site)] += span
+        levels = 0.0
+        for site, op in on_site.items():
+            span = float(np.ptp(np.linalg.eigvalsh(op)))
+            levels = max(levels, span)
+            at_site[int(site)] += span
+        d = int(ext.local_space.dim)
+        # S_i.S_j spans s (2 s + 1) = d (d - 1) / 2. The factor 1.5 was measured on twelve small spin lattices (0.5 to 1.48).
+        return cls(coupling=largest / (0.5 * d * (d - 1)), levels=levels, highest=1.5 * max(at_site))
+
+    def time_grid(self, t_max: float, dt: float, eta: float | None) -> Tuple[float, float, float | None]:
+        """
+        Time window and step [meV^-1] and broadening [meV] of a run, `(t_max, dt, eta)`.
+
+        A given number is kept. The defaults of the signatures (`_DefaultFloat`) hold for couplings up to 1 meV. For a larger coupling J
+        the window and the step are shorter by the factor J / meV and the broadening larger by it, so that the spectrum in units of J stays
+        the same; with one fixed step the lines above pi / dt appear at wrong frequencies. If the broadening eta was given, the window stays
+        at 3 / eta or longer (but not longer than the default). The step also resolves the levels of a single site.
+        """
+        factor = self.factor
+        if isinstance(eta, _DefaultFloat):
+            eta = float(eta) * factor
+        elif eta is not None and isinstance(t_max, _DefaultFloat) and math.isfinite(float(eta)) and float(eta) > 0.0:
+            t_max = max(float(t_max) / factor, min(float(t_max), 3.0 / float(eta)))
+        if isinstance(t_max, _DefaultFloat):
+            t_max = float(t_max) / factor
+        if isinstance(dt, _DefaultFloat):
+            dt = float(dt) / factor
+            if self.levels > 0.0:
+                dt = min(dt, 0.6 / self.levels)
+        for name, value in (("t_max_meV_inv", t_max), ("dt_meV_inv", dt)):
+            if not math.isfinite(float(value)) or float(value) <= 0.0:
+                raise ValueError(f"{name} must be finite and strictly positive, got {value!r}.")
+        return float(t_max), float(dt), eta
+
+    def trotter_substeps(self, dt: float) -> int:
+        """Into how many parts a step of the TEBD evolution is divided, so that its splitting error stays near 1 % of the signal or below."""
+        return max(1, int(math.ceil(max(self.coupling * float(dt) / 0.16, self.levels * float(dt) / 0.6) - 1.0e-9)))
+
+
+def _warn_if_lines_are_folded(dt: float, highest: float, caller_name: str, *, weight: float | None = None, stacklevel: int = 3) -> None:
+    """
+    Warn that a time step `dt` cannot tell a frequency w from w - 2 pi / dt, where the spectrum reaches above pi / dt: up to about `highest`
+    (estimated from the couplings), or with the fraction `weight` of its weight (known in the exact solution).
+    """
+    limit = math.pi / float(dt)
+    if (highest <= limit) if weight is None else (weight <= 1.0e-3):
+        return
+    import warnings as _warnings
+
+    reach = f"the spectrum reaches up to about {highest:.3g} meV" if weight is None else f"{100.0 * weight:.2g} % of the spectral weight lies above"
+    _warnings.warn(
+        f"{caller_name}: with dt_meV_inv={float(dt):.3g} only frequencies up to pi / dt = {limit:.3g} meV are resolved, but {reach}; "
+        f"lines above that limit appear at wrong frequencies. Use dt_meV_inv <= {math.pi / max(highest, 1.0e-12):.2g}.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
 def _g_tensor_of_spin_observable(model: Any, g_tensor: np.ndarray | None, is_mag_obs: bool) -> np.ndarray | None:
     """The g tensor that turns spin correlations into those of the moments, for NMR and sensors; None if they are of the moments."""
     if is_mag_obs:
@@ -1274,6 +1360,7 @@ def _evolve_barthel_wightman_correlator_python(
     target_site_ops_a: Sequence[np.ndarray],
     dt_meV_inv: float,
     n_steps: int,
+    n_sub: int = 1,
     chi_max: int,
     evolver: str,
     on_step_cb: Any = None,
@@ -1282,6 +1369,7 @@ def _evolve_barthel_wightman_correlator_python(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """
     Pure-Python reference implementation of `evolve_barthel_wightman_correlator_cpp`.
+    The two-site gates of TEBD are applied `n_sub` times per step, with `dt_meV_inv / n_sub`.
     Returns `(wightman_spacetime[(n_steps + 1, N)], half_cut_entropies[(n_steps + 1,)],
     max_bond_dims[(n_steps + 1,)], wightman_spacetime_axes[(n_ax, n_steps + 1, N) | None])`.
     """
@@ -1330,9 +1418,9 @@ def _evolve_barthel_wightman_correlator_python(
     if use_tebd:
         for hb in bond_hs:
             ew, vecs = np.linalg.eigh(hb)
-            gp = (vecs * np.exp(-0.5j * dt_meV_inv * ew)[None, :]) @ vecs.conj().T
+            gp = (vecs * np.exp(-0.5j * dt_meV_inv / n_sub * ew)[None, :]) @ vecs.conj().T
             ew_a, vecs_a = np.linalg.eigh(hb.conj())
-            ga = (vecs_a * np.exp(+0.5j * dt_meV_inv * ew_a)[None, :]) @ vecs_a.conj().T
+            ga = (vecs_a * np.exp(+0.5j * dt_meV_inv / n_sub * ew_a)[None, :]) @ vecs_a.conj().T
             gates_phys.append(gp)
             gates_anc.append(ga)
 
@@ -1344,28 +1432,29 @@ def _evolve_barthel_wightman_correlator_python(
     for step in range(1, n_steps + 1):
         stm_check_stopped()
         if use_tebd:
-            for i in range(n - 1):
-                th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))  # (cl, pL, aL, pR, aR, cr)
-                cl, cr = th6.shape[0], th6.shape[5]
-                th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
-                th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
-                al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
-                    th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="right"
-                )
-                phi[i], phi[i + 1] = al, ar
-                log_phi_norm += math.log(nrm_s)
-                ents[i] = s_vn
-            for i in range(n - 2, -1, -1):
-                th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
-                cl, cr = th6.shape[0], th6.shape[5]
-                th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
-                th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
-                al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
-                    th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="left"
-                )
-                phi[i], phi[i + 1] = al, ar
-                log_phi_norm += math.log(nrm_s)
-                ents[i] = s_vn
+            for _ in range(n_sub):
+                for i in range(n - 1):
+                    th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))  # (cl, pL, aL, pR, aR, cr)
+                    cl, cr = th6.shape[0], th6.shape[5]
+                    th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
+                    th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
+                    al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
+                        th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="right"
+                    )
+                    phi[i], phi[i + 1] = al, ar
+                    log_phi_norm += math.log(nrm_s)
+                    ents[i] = s_vn
+                for i in range(n - 2, -1, -1):
+                    th6 = np.tensordot(phi[i], phi[i + 1], axes=([3], [0]))
+                    cl, cr = th6.shape[0], th6.shape[5]
+                    th_p = np.einsum("abcd,lcmdnr->lambnr", gates_phys[i].reshape(d, d, d, d), th6)
+                    th_pa = np.einsum("abcd,lpcqdr->lpaqbr", gates_anc[i].reshape(d, d, d, d), th_p)
+                    al, ar, nrm_s, s_vn, _ = _svd_split_super_two_site(
+                        th_pa.reshape(cl, d, d, d, d, cr), chi_max=chi_max, direction="left"
+                    )
+                    phi[i], phi[i + 1] = al, ar
+                    log_phi_norm += math.log(nrm_s)
+                    ents[i] = s_vn
         else:
             cur_chi = max((int(phi[k].shape[3]) for k in range(n - 1)), default=1)
             if cur_chi < min(chi_max, 4):
@@ -2268,13 +2357,22 @@ def _wightman_tensor_time_to_frequency_spectra(
 # ============================================================================
 
 
+def _sum_over_levels(weights: np.ndarray, levels_n: np.ndarray, levels_m: np.ndarray, times: np.ndarray) -> np.ndarray:
+    """
+    `sum_{n m} weights[..., n, m] exp(i (E_n - E_m) t)` for every time, shape `(..., n_times)`, without an array of times x levels x levels.
+    """
+    phases_n = np.exp(1j * np.outer(levels_n, times))
+    phases_m = np.exp(-1j * np.outer(levels_m, times))
+    return np.sum(phases_n * (weights @ phases_m), axis=-2)
+
+
 def exact_lehmann_dynamical_spin_correlations(
     spec: Any,
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     omegas_meV: Sequence[float] | np.ndarray | None = None,
-    t_max_meV_inv: float = 8.0,
-    dt_meV_inv: float = 0.08,
+    t_max_meV_inv: float = _DefaultFloat(8.0),
+    dt_meV_inv: float = _DefaultFloat(0.08),
     eta_broadening_meV: float | None = None,
     q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
     source_sites: Sequence[int] | str = "auto",
@@ -2294,6 +2392,7 @@ def exact_lehmann_dynamical_spin_correlations(
     Exact full-spectrum (`dim <= 4,096`) Lehmann finite-temperature dynamical spin/moment
     correlation engine evaluating exact connected 3x3 `C_{ab}(q, t; T)`, `S_{ab}(q, omega; T)`,
     `chi''_{ab}(q, omega; T)`, and SI-unit-converted tensorial Moriya NMR `1 / T_1(T)` [`s^-1`].
+    The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
     """
     t0 = time.perf_counter()
     observable = read_observable(observable)
@@ -2372,8 +2471,10 @@ def exact_lehmann_dynamical_spin_correlations(
     active_axes = (0, 1, 2) if need_all3 else comp_idxs
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
-    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
-    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    scales = _EnergyScales.of(ext)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
+    n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
+    times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
         eta_chk = float(eta_broadening_meV)
@@ -2392,9 +2493,9 @@ def exact_lehmann_dynamical_spin_correlations(
                 stacklevel=2,
             )
     else:
-        eta_val = 2.6 / max(t_tot, 0.5)
+        eta_val = 2.6 / max(t_tot, 0.5 / scales.factor)
     if omegas_meV is None:
-        w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -2415,9 +2516,6 @@ def exact_lehmann_dynamical_spin_correlations(
     n_t = int(temps.size)
     n_q = int(qs.shape[0])
     n_src = len(srcs)
-    de_mat = e_rel[:, None] - e_rel[None, :]  # E_n - E_m (dim x dim)
-    exp_it_de = np.exp(1j * times[:, None, None] * de_mat[None, :, :])  # (n_steps + 1, dim, dim)
-
     gw_spacetime_map: Dict[int, np.ndarray] = {
         ax: np.zeros((n_t, n_src, n_steps + 1, n_sites), dtype=np.complex128) for ax in active_axes
     }
@@ -2431,10 +2529,6 @@ def exact_lehmann_dynamical_spin_correlations(
         np.zeros((n_t, 3, 3, n_src, n_steps + 1, n_sites), dtype=np.complex128) if need_all3 else None
     )
     gw_ten_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128) if need_all3 else None
-
-    a_stacks: Dict[int, np.ndarray] = {
-        ax: np.stack([site_ops_eig[(ax, j)] for j in range(n_sites)], axis=0) for ax in active_axes
-    }
 
     phases_pos_arr = np.stack(
         [np.exp(-1j * (qs @ (pos - pos[r0][None, :]).T)) for r0 in srcs],
@@ -2467,9 +2561,11 @@ def exact_lehmann_dynamical_spin_correlations(
                     b_mat = site_ops_eig[(b_ax, r0)]
                     c_nm = p_mat * b_mat.T  # p_n * <m | B_{r0, b} | n>
                     for a_ax in (0, 1, 2):
-                        ac_prod = a_stacks[a_ax] * c_nm[None, :, :]  # (N, dim, dim)
                         disc_vec = exp_vals_ax[a_ax] * exp_vals_ax[b_ax][r0]
-                        vals_tj = np.einsum("jnm,tnm->tj", ac_prod, exp_it_de) - disc_vec[None, :]
+                        vals_tj = (
+                            np.stack([_sum_over_levels(site_ops_eig[(a_ax, j)] * c_nm, e_rel, e_rel, times) for j in range(n_sites)], axis=1)
+                            - disc_vec[None, :]
+                        )
                         gw_ten_st[ti, a_ax, b_ax, s_i] = vals_tj
                         if a_ax == b_ax:
                             gw_spacetime_map[a_ax][ti, s_i] = vals_tj
@@ -2482,13 +2578,14 @@ def exact_lehmann_dynamical_spin_correlations(
         else:
             for ax in active_axes:
                 exp_vals = exp_vals_ax[ax]
-                a_stack = a_stacks[ax]
                 for s_i, r0 in enumerate(srcs):
                     b_mat = site_ops_eig[(ax, r0)]
                     c_nm = p_mat * b_mat.T
-                    ac_prod = a_stack * c_nm[None, :, :]
                     disc_vec = exp_vals * exp_vals[r0]
-                    gw_spacetime_map[ax][ti, s_i] = np.einsum("jnm,tnm->tj", ac_prod, exp_it_de) - disc_vec[None, :]
+                    gw_spacetime_map[ax][ti, s_i] = (
+                        np.stack([_sum_over_levels(site_ops_eig[(ax, j)] * c_nm, e_rel, e_rel, times) for j in range(n_sites)], axis=1)
+                        - disc_vec[None, :]
+                    )
 
                 gw_qt_map[ax][ti] = np.einsum("sqj,stj->qt", phases_pos_arr, gw_spacetime_map[ax][ti]) / float(n_src)
                 gw_qt_neg_map[ax][ti] = np.einsum("sqj,stj->qt", phases_neg_arr, gw_spacetime_map[ax][ti]) / float(n_src)
@@ -2498,6 +2595,21 @@ def exact_lehmann_dynamical_spin_correlations(
                 np.stack([gw_spacetime_map[ax][ti, s_i, :, srcs[s_i]] for s_i in nmr_src_idxs_ex], axis=0),
                 axis=0,
             )
+
+    if spectral_span > math.pi / dt_meV_inv:
+        above = np.abs(e_rel[:, None] - e_rel[None, :]) > math.pi / dt_meV_inv
+        folded = 0.0
+        for t_k in temps:
+            boltz = np.exp(-e_rel / (KB_MEV_PER_K * float(t_k)))
+            p_n = boltz / float(np.sum(boltz))
+            for ax in active_axes:
+                for r0 in srcs:
+                    weights = p_n[:, None] * np.abs(site_ops_eig[(ax, r0)]) ** 2
+                    elastic = float(np.real(np.dot(p_n, np.diag(site_ops_eig[(ax, r0)])))) ** 2
+                    whole = float(np.sum(weights)) - elastic
+                    if whole > 1.0e-12:
+                        folded = max(folded, float(np.sum(weights[above])) / whole)
+        _warn_if_lines_are_folded(dt_meV_inv, spectral_span, "finite-T spin dynamics (exact_lehmann)", weight=folded)
 
     gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
     gw_qt_neg_sel = np.stack([gw_qt_neg_map[ax] for ax in comp_idxs], axis=1)
@@ -2617,7 +2729,7 @@ def exact_lehmann_dynamical_spin_correlations(
                         for b_ax in range(3):
                             ab_prod = p_mat * b_eig[a_ax] * b_eig[b_ax].T
                             hf_acc[ti, a_ax, b_ax] += (
-                                np.einsum("nm,tnm->t", ab_prod, exp_it_de) - b_means[a_ax] * b_means[b_ax]
+                                _sum_over_levels(ab_prod, e_rel, e_rel, times) - b_means[a_ax] * b_means[b_ax]
                             )
             gw_hf_field_ex = hf_acc / float(len(clusters_ex))
         elif not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_ex):
@@ -2732,8 +2844,8 @@ def run_finite_t_spin_dynamics(
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     omegas_meV: Sequence[float] | np.ndarray | None = None,
-    t_max_meV_inv: float = 8.0,
-    dt_meV_inv: float = 0.08,
+    t_max_meV_inv: float = _DefaultFloat(8.0),
+    dt_meV_inv: float = _DefaultFloat(0.08),
     eta_broadening_meV: float | None = None,
     chi_cool: int = 24,
     chi_dyn: int = 32,
@@ -2770,6 +2882,11 @@ def run_finite_t_spin_dynamics(
         C++20 `equipoise_cpp` when available and `use_cpp=True`), strictly capping bond dimensions
         at `chi_dyn`.
       * `"exact_lehmann"`: forces exact dense Lehmann diagonalization (`dim <= 4,096`).
+    - Time grid: `t_max_meV_inv` is the time window, `dt_meV_inv` the step and `eta_broadening_meV` the Gaussian broadening
+      (default 2.6 / window). The defaults hold for couplings J up to 1 meV. For a larger J the default window and step are divided
+      by J / meV, so that the spectrum in units of J stays the same; the default step is also at most 0.6 / (largest distance between the
+      levels of one site: crystal field, single-ion term, magnetic field). With a given broadening the window is at least 3 / eta, but not
+      longer than the default of the signature. Given numbers are used as they are; a warning says when the spectrum reaches above pi / dt.
     - Physical caveats:
       * On open/inhomogeneous clusters, `chi_kubo_sum_rule_emu_per_mol` reflects the `source_sites`-pinned
         susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)` (subject to finite-`t_max` / Gaussian `eta`
@@ -2866,8 +2983,13 @@ def run_finite_t_spin_dynamics(
     active_axes = (0, 1, 2) if need_all3 else comp_idxs
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
-    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
-    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    scales = _EnergyScales.of(ext)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
+    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "finite-T spin dynamics")
+    # A coarse step given for the output is divided for the evolution with two-site gates, whose splitting error grows as its square.
+    n_sub = scales.trotter_substeps(dt_meV_inv) if ev_used == "tebd" else 1
+    n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
+    times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
         eta_chk = float(eta_broadening_meV)
@@ -2886,13 +3008,13 @@ def run_finite_t_spin_dynamics(
                 stacklevel=2,
             )
     else:
-        eta_val = 2.6 / max(t_tot, 0.5)
+        eta_val = 2.6 / max(t_tot, 0.5 / scales.factor)
 
     # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
     spectral_span_est = float(min(n_sites, 8)) * 2.5 * float(ext.energy_scale_typical_meV)
     bandwidth_est = max(4.0, spectral_span_est)
     if omegas_meV is None:
-        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -2940,8 +3062,9 @@ def run_finite_t_spin_dynamics(
                 backend=backend_str,
             )
             if can_use_cpp and run_node._cpp_handle is not None:
+                times_of_steps = np.arange(n_steps * n_sub + 1, dtype=np.float64) * (dt_meV_inv / n_sub)
                 run_node._cpp_handle.init_finite_temperature_dynamics(
-                    temps_in.tolist(), times.tolist(), "cooling_canonical_choi_tfd", tot_stm_units
+                    temps_in.tolist(), times_of_steps.tolist(), "cooling_canonical_choi_tfd", tot_stm_units * n_sub
                 )
 
         ev_cool = "tebd" if ext.is_nearest_neighbor_1d else "hybrid_w1_tdvp2"
@@ -3026,16 +3149,16 @@ def run_finite_t_spin_dynamics(
                 saved_tfd_asc,
                 [ops_xyz[0], ops_xyz[1], ops_xyz[2]],
                 task_quads,
-                float(dt_meV_inv),
-                int(n_steps),
+                dt_meV_inv / n_sub,
+                int(n_steps * n_sub),
                 int(chi_dyn),
                 ev_used,
             )
             for (asc_i, orig_ti, ax, s_i), cpp_res in zip(task_meta, cpp_batch):
                 r0 = srcs[s_i]
-                gw_raw = np.asarray(cpp_res["wightman_spacetime"], dtype=np.complex128)
-                hs_tr = np.asarray(cpp_res["half_cut_entropies"], dtype=np.float64)
-                chi_tr = np.asarray(cpp_res["max_bond_dims"], dtype=np.int64)
+                gw_raw = np.asarray(cpp_res["wightman_spacetime"], dtype=np.complex128)[::n_sub]
+                hs_tr = np.asarray(cpp_res["half_cut_entropies"], dtype=np.float64)[::n_sub]
+                chi_tr = np.asarray(cpp_res["max_bond_dims"], dtype=np.int64)[::n_sub]
                 hs_max_arr[orig_ti] = max(hs_max_arr[orig_ti], float(np.max(hs_tr)))
                 chi_max_arr[orig_ti] = max(int(chi_max_arr[orig_ti]), int(np.max(chi_tr)))
                 disc = static_means_by_asc[asc_i][ax][None, :] * float(static_means_by_asc[asc_i][ax][r0])
@@ -3043,7 +3166,7 @@ def run_finite_t_spin_dynamics(
                 if need_all3 and gw_ten_st is not None and "wightman_spacetime_axes" in cpp_res:
                     axes_raw_list = cpp_res["wightman_spacetime_axes"]
                     for a_tgt in (0, 1, 2):
-                        g_ab_raw = np.asarray(axes_raw_list[a_tgt], dtype=np.complex128)
+                        g_ab_raw = np.asarray(axes_raw_list[a_tgt], dtype=np.complex128)[::n_sub]
                         disc_ab = static_means_by_asc[asc_i][a_tgt][None, :] * float(
                             static_means_by_asc[asc_i][ax][r0]
                         )
@@ -3100,8 +3223,9 @@ def run_finite_t_spin_dynamics(
                         source_site=int(r0),
                         source_op_b=ops_xyz[ax][r0],
                         target_site_ops_a=ops_xyz[ax],
-                        dt_meV_inv=float(dt_meV_inv),
+                        dt_meV_inv=dt_meV_inv,
                         n_steps=int(n_steps),
+                        n_sub=n_sub,
                         chi_max=int(chi_dyn),
                         evolver=ev_used,
                         on_step_cb=_py_step_cb,
@@ -3306,11 +3430,11 @@ def run_finite_t_spin_dynamics(
                     t1_val = float(nmr_t1[orig_ti]) if nmr_t1 is not None else float("nan")
                     run_node._cpp_handle.publish_finite_temperature_dynamics_step(
                         "completed",
-                        tot_stm_units,
-                        tot_stm_units,
+                        tot_stm_units * n_sub,
+                        tot_stm_units * n_sub,
                         int(orig_ti),
                         "done",
-                        int(n_steps + 1),
+                        int(n_steps * n_sub + 1),
                         float(np.real(gw_spacetime_map[ax_rep][orig_ti, 0, -1, r0_rep])),
                         t1_val,
                         float(hs_max_arr[orig_ti]),

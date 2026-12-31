@@ -63,6 +63,7 @@ from .downfolding import (
     build_octahedral_hopping_matrix,
 )
 from .frames import IdentityFrame
+from .lab import _DefaultFloat
 from .metts import run_metts_thermodynamics
 from .purification import (
     _ExtractedPhysicalHamiltonian,
@@ -1451,8 +1452,8 @@ class LocalMultipletExpansion:
         dynamics_method: str = "auto",
         chi_cool: int | None = None,
         chi_dyn: int = 32,
-        t_max_meV_inv: float = 6.0,
-        dt_meV_inv: float = 0.08,
+        t_max_meV_inv: float = _DefaultFloat(6.0),
+        dt_meV_inv: float = _DefaultFloat(0.08),
         source_sites: Sequence[int] | str = "auto",
         q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
         omegas_meV: Sequence[float] | np.ndarray | None = None,
@@ -2383,8 +2384,8 @@ class LocalMultipletExpansion:
             method=dyn_meth,
             chi_cool=int(chi_cool),
             chi_dyn=int(chi_dyn),
-            t_max_meV_inv=float(t_max_meV_inv),
-            dt_meV_inv=float(dt_meV_inv),
+            t_max_meV_inv=t_max_meV_inv,
+            dt_meV_inv=dt_meV_inv,
             source_sites=source_sites,
             q_vectors=q_vectors,
             omegas_meV=omegas_meV,

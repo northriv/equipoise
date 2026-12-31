@@ -53,7 +53,7 @@ from typing import Any, Dict, List, Literal, Mapping, Sequence, Tuple
 import numpy as np
 
 from .downfolding import BondExchangeResult, downfold_two_site_exchange
-from .lab import SolverRefusalError, SpinModelSpec
+from .lab import SolverRefusalError, SpinModelSpec, _DefaultFloat
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel, dm_vector_to_antisymmetric_matrix
 from .lswt import LinearSpinWaveModel
 from .resonance import (
@@ -5129,8 +5129,8 @@ class AbInitioMaterialModel:
         chi_max: int = 24,
         sigma_ref_ppm: float | None = None,
         compute_moriya_t1: bool = False,
-        t_max_meV_inv: float = 4.0,
-        eta_broadening_meV: float = 0.35,
+        t_max_meV_inv: float = _DefaultFloat(4.0),
+        eta_broadening_meV: float = _DefaultFloat(0.35),
         fwhm_MHz: float = 0.15,
         seed: int = 42,
     ) -> Dict[str, Any]:
@@ -5146,7 +5146,8 @@ class AbInitioMaterialModel:
         3. Optionally (`compute_moriya_t1=True`) checks that `hyperfine_couplings` on `nucleus_index` are
            `resolution == "bond_resolved"` (raising `SolverRefusalError` on `site_summed` single-config GIPAW!)
            and computes form-factor-filtered Moriya `1 / T_1(T)` [`s^-1`] from many-body dynamical spin
-           correlations `S_{\alpha\beta}(q, \omega; T)`.
+           correlations `S_{\alpha\beta}(q, \omega; T)`. The default time window and broadening hold for couplings J up to 1 meV and
+           follow a larger J (see `run_finite_t_spin_dynamics`).
         """
         from .ftlm import run_ftlm_thermodynamics
         from .metts import run_metts_thermodynamics

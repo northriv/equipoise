@@ -66,7 +66,7 @@ import numpy as np
 
 from .ftlm import FTLMResult, run_ftlm_thermodynamics
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, uniaxial_g_tensor_cubic
-from .lab import SpinModelSpec, run_experiment
+from .lab import SpinModelSpec, _DefaultFloat, run_experiment
 from .metts import METTSResult, run_metts_thermodynamics
 from .purification import PurificationResult, run_purification_thermodynamics
 from .thermo_dynamics import FiniteTDynamicsResult, run_finite_t_spin_dynamics
@@ -2619,8 +2619,8 @@ def _execute_observe_stage(
                 dynamics_method=str(dyn_cfg_lme.get("method", "auto")),
                 chi_cool=int(dyn_cfg_lme.get("chi_cool", chi_lme)),
                 chi_dyn=int(dyn_cfg_lme.get("chi_dyn", max(24, chi_lme))),
-                t_max_meV_inv=float(dyn_cfg_lme.get("t_max_meV_inv", 6.0)),
-                dt_meV_inv=float(dyn_cfg_lme.get("dt_meV_inv", 0.08)),
+                t_max_meV_inv=dyn_cfg_lme.get("t_max_meV_inv", _DefaultFloat(6.0)),
+                dt_meV_inv=dyn_cfg_lme.get("dt_meV_inv", _DefaultFloat(0.08)),
                 source_sites=dyn_cfg_lme.get("source_sites", "auto"),
                 q_vectors=dyn_cfg_lme.get("q_vectors", None),
                 omegas_meV=dyn_cfg_lme.get("omegas_meV", None),
@@ -3086,8 +3086,8 @@ def _execute_observe_stage(
             lat_spec,
             temps_dyn,
             omegas_meV=dyn_cfg.get("omegas_meV", None),
-            t_max_meV_inv=float(dyn_cfg.get("t_max_meV_inv", 6.0)),
-            dt_meV_inv=float(dyn_cfg.get("dt_meV_inv", 0.08)),
+            t_max_meV_inv=dyn_cfg.get("t_max_meV_inv", _DefaultFloat(6.0)),
+            dt_meV_inv=dyn_cfg.get("dt_meV_inv", _DefaultFloat(0.08)),
             eta_broadening_meV=dyn_cfg.get("eta_broadening_meV", None),
             chi_cool=int(dyn_cfg.get("chi_cool", obs_cfg.get("thermo_chi_max", 24))),
             chi_dyn=int(dyn_cfg.get("chi_dyn", max(24, int(obs_cfg.get("thermo_chi_max", 24))))),

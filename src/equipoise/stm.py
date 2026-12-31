@@ -459,6 +459,10 @@ class RunSnapshot:
 
     @property
     def running_energy_per_spin(self) -> np.ndarray:
+        """
+        Energy per spin (cluster expansion: per cell) of the configuration that each replica of a Monte Carlo run holds; in pure
+        Python the mean over the sweeps measured so far.
+        """
         return self._data.get("running_energy_per_spin", _freeze_array([]))
 
     # --- Krylov Lanczos ED CoW arrays ---
@@ -802,6 +806,7 @@ class RunNode(XNodeBase):
         self._py_revision = 1
         self._py_commits = 0
         self.spins = 0  # spins (or electron modes) of the model, by which energies "per spin" are divided; 0: the number that the solver gives
+        self.temperatures: Sequence[float] = ()  # temperatures of a Monte Carlo ladder as they were given; empty: 1 / beta of the solver
         self._cpp_handle = (
             _cpp.StmRunHandleCpp(rid, self.family, self.solver) if _cpp is not None else None
         )
@@ -1380,6 +1385,8 @@ class RunNode(XNodeBase):
                     for k in ("best_energy_per_spin", "current_energy_per_spin", "sweep_energies", "ritz_energy_per_spin", "ritz_energies"):
                         if k in cpp_snap:
                             cpp_snap[k] = cpp_snap[k] * (cpp_snap["energy_norm_divisor"] / self.spins)
+                if cpp_snap["kind"] == "qmc_parallel_tempering" and len(self.temperatures) == len(cpp_snap["temperatures"]):
+                    cpp_snap["temperatures"] = _freeze_array(self.temperatures)
                 if py_pl.get("status") == "done" and "best_energy_per_spin" in py_pl:
                     cpp_snap.pop("best_energy_per_spin", None)
                 for k, v in cpp_snap.items():
@@ -1648,6 +1655,13 @@ def note_spins(count: int) -> None:
     node = current_bound_run()
     if node is not None:
         node.spins = int(count)
+
+
+def note_temperatures(values: Sequence[float]) -> None:
+    """The temperatures of the Monte Carlo ladder that is run next, for the live view: the C++ solvers only know `1 / beta` in the unit of their energies."""
+    node = current_bound_run()
+    if node is not None:
+        node.temperatures = tuple(float(t) for t in values)
 
 
 def current_scan_point_index() -> int | None:

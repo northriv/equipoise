@@ -58,7 +58,7 @@ import numpy as np
 
 from .abinitio import CrystalSite, CrystalStructure, _strip_element_symbol
 from .phase_stability import KB_EV_PER_K
-from .stm import scoped_solver_run
+from .stm import note_temperatures, scoped_solver_run
 from .substitutional_lattice import _lattice_search_bounds, resolve_crystal_structure
 
 _GRID_RES: int = 24000
@@ -3537,6 +3537,7 @@ def _run_configurational_mc_cpp_backend(
         family="cluster_expansion",
         solver="config_pt_mc_cpp20_stm" if use_stm_wavefront else "config_pt_mc_cpp20_sync",
     ):
+        note_temperatures(temps)
         rc = cpp_mod.run_configurational_mc_cpp(
             n_sc=n_sc,
             n_cells=n_cells,

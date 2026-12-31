@@ -70,6 +70,7 @@ from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb, deduplicate_paul
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
+    _DefaultFloat,
     _electron_model_modes,
     _electron_symmetry_norms,
     _unit_table,
@@ -77,6 +78,7 @@ from .lab import (
     build_pauli_hamiltonian,
 )
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel
+from .purification import _extract_purification_hamiltonian
 from .resonance import nv_stray_field_t1_rate
 from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv, _spec_in_user_site_order
 from .single_ion import spin_matrices
@@ -84,9 +86,12 @@ from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _compute_si_moriya_nmr_t1,
+    _EnergyScales,
     _extract_lattice_geometry,
     _read_q_vectors,
     _resolve_component_indices,
+    _sum_over_levels,
+    _warn_if_lines_are_folded,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -3890,8 +3895,8 @@ class SymmetryReducedSolver:
         temperatures_K: Sequence[float] | np.ndarray,
         *,
         omegas_meV: Sequence[float] | np.ndarray | None = None,
-        t_max_meV_inv: float = 8.0,
-        dt_meV_inv: float = 0.08,
+        t_max_meV_inv: float = _DefaultFloat(8.0),
+        dt_meV_inv: float = _DefaultFloat(0.08),
         eta_broadening_meV: float | None = None,
         q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
         components: Sequence[str | int] = ("x", "y", "z"),
@@ -3919,6 +3924,8 @@ class SymmetryReducedSolver:
         - **`U(1)_{n_hat}` selection rules**: evaluates only longitudinal `Delta(2 S^{z'}) = 0` and
           single-channel transverse `Delta(2 S^{z'}) = +2` (`S_{\pm q}^+`) transitions, rotating back
           covariantly into global crystal coordinates!
+
+        The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
         """
         t_start = time.perf_counter()
         observable = read_observable(observable)
@@ -3974,12 +3981,17 @@ class SymmetryReducedSolver:
         spectral_span = max(0.0, float(all_evals_max - all_evals_min))
         bandwidth = max(1.0, spectral_span)
 
-        n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
-        times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+        scales = _EnergyScales.of(
+            _extract_purification_hamiltonian(dyn_dec.original_spec, energy_scale_meV=dyn_dec.energy_scale_meV, compress_mpo=False)
+        )
+        t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
+        _warn_if_lines_are_folded(dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations")
+        n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
+        times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
         t_tot = float(times[-1])
-        eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5))
+        eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / scales.factor))
         if omegas_meV is None:
-            w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / max(float(dt_meV_inv), 1.0e-3))
+            w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / dt_meV_inv)
             omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
         else:
             omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -4143,7 +4155,7 @@ class SymmetryReducedSolver:
                 n_t=n_t,
                 n_q=n_q_eval,
                 n_steps=n_steps,
-                dt_meV_inv=float(dt_meV_inv),
+                dt_meV_inv=dt_meV_inv,
                 n_k_sectors=n_k_sec,
                 ambient_states=amb_states_list,
                 nd_to_amb=nd_to_amb,
@@ -4169,7 +4181,7 @@ class SymmetryReducedSolver:
                     n_t=n_t,
                     n_q=n_loc_eff,
                     n_steps=n_steps,
-                    dt_meV_inv=float(dt_meV_inv),
+                    dt_meV_inv=dt_meV_inv,
                     n_k_sectors=n_k_sec,
                     ambient_states=amb_states_list,
                     nd_to_amb=nd_to_amb,
@@ -4246,7 +4258,6 @@ class SymmetryReducedSolver:
                             oq_diag = ph_pos @ sz_diag_by_nd[nd_s]  # (dim_ambient,)
                             for b_n in n_blocks:
                                 vn = v_eig_in_amb[b_n]
-                                e_n = dyn_eigs[b_n][0][:, None]
                                 for k_m in k_m_cands:
                                     for b_m in by_sk.get((two_s, k_m), []):
                                         vm = v_eig_in_amb[b_m]
@@ -4255,11 +4266,9 @@ class SymmetryReducedSolver:
                                         if float(np.max(mod2)) <= 1.0e-15:
                                             continue
                                         evaluated_block_pairs += 1
-                                        de = e_n - dyn_eigs[b_m][0][None, :]
-                                        osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                         for ti in range(n_t):
                                             w_nm = we_0 * (p_by_temp[ti][b_n][:, None] * mod2)
-                                            czz_t[ti] += np.einsum("nm,tnm->t", w_nm, osc)
+                                            czz_t[ti] += _sum_over_levels(w_nm, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                         # (2) Delta S = -1 on ket (n has spin S >= 1, final m has spin S - 1):
                         # <n, S, S | S_q^+ | m, S-1, S-1> maps m (n_down = nd_s + 1) -> n (n_down = nd_s)!
@@ -4273,18 +4282,15 @@ class SymmetryReducedSolver:
                                     sp_vm = _apply_s_plus_between_sz_sectors(
                                         st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos, use_cpp=use_cpp_dyn
                                     )
-                                    e_m = dyn_eigs[b_m][0][None, :]
                                     for b_n in n_blocks:
                                         mat = v_eig_in_amb[b_n].conj().T @ sp_vm  # <n, S, S | S_q^+ | m, S-1, S-1>
                                         mod2 = (mat.real ** 2) + (mat.imag ** 2)
                                         if float(np.max(mod2)) <= 1.0e-15:
                                             continue
                                         evaluated_block_pairs += 1
-                                        de = dyn_eigs[b_n][0][:, None] - e_m
-                                        osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                         for ti in range(n_t):
                                             w_nm = we_minus * (p_by_temp[ti][b_n][:, None] * mod2)
-                                            czz_t[ti] += np.einsum("nm,tnm->t", w_nm, osc)
+                                            czz_t[ti] += _sum_over_levels(w_nm, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                         # (3) Delta S = +1 on ket (initial n has spin S >= 0, final m has spin S + 1):
                         # Sum_{M, M'} |<S, M, n | S_q^z | S+1, M', m>|^2 = [(2S + 3) / 6] |<S+1, S+1, m | S_{-q}^+ | S, S, n>|^2!
@@ -4296,7 +4302,6 @@ class SymmetryReducedSolver:
                                 sp_vn = _apply_s_plus_between_sz_sectors(
                                     st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg, use_cpp=use_cpp_dyn
                                 )
-                                e_n = dyn_eigs[b_n][0][:, None]
                                 for k_m in k_m_cands:
                                     for b_m in by_sk.get((two_s + 2, k_m), []):
                                         # mat_mn = <m, S+1 | S_{-q}^+ | n, S> -> transpose mod2 to (n, m)!
@@ -4305,11 +4310,9 @@ class SymmetryReducedSolver:
                                         if float(np.max(mod2_nm)) <= 1.0e-15:
                                             continue
                                         evaluated_block_pairs += 1
-                                        de = e_n - dyn_eigs[b_m][0][None, :]
-                                        osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                         for ti in range(n_t):
                                             w_nm = we_plus * (p_by_temp[ti][b_n][:, None] * mod2_nm)
-                                            czz_t[ti] += np.einsum("nm,tnm->t", w_nm, osc)
+                                            czz_t[ti] += _sum_over_levels(w_nm, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                 # Under SU(2), C^{(mu)}_{ab}(q, t; T) = (g_al @ g_al^T)_{ab} * C_{zz}^{(S)}(q, t; T)!
                 gw_ten_all[:, :, :, iq, :] = ggt[None, :, :, None] * czz_t[:, None, None, :]
@@ -4380,22 +4383,19 @@ class SymmetryReducedSolver:
                         # 1) Longitudinal Delta(n_down) = 0:
                         for b_n in n_blocks:
                             vn = v_eig_in_amb[b_n]
-                            e_n = dyn_eigs[b_n][0][:, None]
                             for k_m in k_m_cands:
                                 for b_m in by_ndk.get((nd, k_m), []):
                                     mat = vn.conj().T @ (oq_d[:, None] * v_eig_in_amb[b_m])
                                     if float(np.max(np.abs(mat))) <= 1.0e-14 and b_n != b_m:
                                         continue
                                     evaluated_block_pairs += 1
-                                    de = e_n - dyn_eigs[b_m][0][None, :]
-                                    osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                     for ti in range(n_t):
                                         if b_n == b_m:
                                             mat_c = mat - np.diag(np.full(mat.shape[0], mean_sq_z[ti], dtype=np.complex128))
                                         else:
                                             mat_c = mat
                                         mod2 = (mat_c.real ** 2) + (mat_c.imag ** 2)
-                                        czz_t[ti] += np.einsum("nm,tnm->t", p_by_temp[ti][b_n][:, None] * mod2, osc)
+                                        czz_t[ti] += _sum_over_levels(p_by_temp[ti][b_n][:, None] * mod2, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                         # 2) G_+(q, t): <n, nd | S_q^+ | m, nd + 1>
                         if (nd + 1) in dyn_dec.ambient_bases:
@@ -4406,17 +4406,14 @@ class SymmetryReducedSolver:
                                     sp_vm = _apply_s_plus_between_sz_sectors(
                                         st_m, st_n, n_s, v_eig_in_amb[b_m], site_weights=ph_pos, use_cpp=use_cpp_dyn
                                     )
-                                    e_m = dyn_eigs[b_m][0][None, :]
                                     for b_n in n_blocks:
                                         mat = v_eig_in_amb[b_n].conj().T @ sp_vm
                                         mod2 = (mat.real ** 2) + (mat.imag ** 2)
                                         if float(np.max(mod2)) <= 1.0e-15:
                                             continue
                                         evaluated_block_pairs += 1
-                                        de = dyn_eigs[b_n][0][:, None] - e_m
-                                        osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                         for ti in range(n_t):
-                                            g_plus_t[ti] += np.einsum("nm,tnm->t", p_by_temp[ti][b_n][:, None] * mod2, osc)
+                                            g_plus_t[ti] += _sum_over_levels(p_by_temp[ti][b_n][:, None] * mod2, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                         # 3) G_-(q, t): <n, nd | S_q^- | m, nd - 1> == (<m, nd - 1 | S_{-q}^+ | n, nd>)^*
                         if (nd - 1) in dyn_dec.ambient_bases:
@@ -4426,7 +4423,6 @@ class SymmetryReducedSolver:
                                 sp_vn = _apply_s_plus_between_sz_sectors(
                                     st_n, st_m, n_s, v_eig_in_amb[b_n], site_weights=ph_neg, use_cpp=use_cpp_dyn
                                 )
-                                e_n = dyn_eigs[b_n][0][:, None]
                                 for k_m in k_m_cands:
                                     for b_m in by_ndk.get((nd - 1, k_m), []):
                                         mat_mn = v_eig_in_amb[b_m].conj().T @ sp_vn
@@ -4434,10 +4430,8 @@ class SymmetryReducedSolver:
                                         if float(np.max(mod2_nm)) <= 1.0e-15:
                                             continue
                                         evaluated_block_pairs += 1
-                                        de = e_n - dyn_eigs[b_m][0][None, :]
-                                        osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                         for ti in range(n_t):
-                                            g_minus_t[ti] += np.einsum("nm,tnm->t", p_by_temp[ti][b_n][:, None] * mod2_nm, osc)
+                                            g_minus_t[ti] += _sum_over_levels(p_by_temp[ti][b_n][:, None] * mod2_nm, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                 # Assemble aligned 3x3 spin correlator C^{(S')}(q, t; T) and rotate by g_al!
                 c_sp = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
@@ -4519,14 +4513,11 @@ class SymmetryReducedSolver:
                     for k_m in k_m_cands:
                         for b_m in by_k.get(k_m, []):
                             op_vm_3 = [_apply_sq_axis_full(ax, ph_pos, v_full_list[b_m]) for ax in range(3)]
-                            e_m = dyn_eigs[b_m][0][None, :]
                             for b_n in n_blocks:
                                 mats_3 = [v_full_list[b_n].conj().T @ op_vm_3[ax] for ax in range(3)]
                                 if b_n != b_m and max(float(np.max(np.abs(m))) for m in mats_3) <= 1.0e-14:
                                     continue
                                 evaluated_block_pairs += 1
-                                de = dyn_eigs[b_n][0][:, None] - e_m
-                                osc = np.exp(1.0j * times[:, None, None] * de[None, :, :])
                                 for ti in range(n_t):
                                     mc_3 = [
                                         (
@@ -4539,7 +4530,7 @@ class SymmetryReducedSolver:
                                     ]
                                     st_3 = np.stack(mc_3, axis=0)  # (3, dim_n, dim_m)
                                     cross = p_by_temp[ti][b_n][None, None, :, None] * (st_3[:, None, :, :] * np.conj(st_3[None, :, :, :]))
-                                    c_sp[ti] += np.einsum("abnm,tnm->abt", cross, osc)
+                                    c_sp[ti] += _sum_over_levels(cross, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times)
 
                 gw_ten_all[:, :, :, iq, :] = np.einsum("ai,tijs,bj->tabs", g_al_c, c_sp, g_al_c)
 
@@ -4603,16 +4594,14 @@ class SymmetryReducedSolver:
                         sz_amb = sz_d_st[nd_v]
                         for b_n in n_blks:
                             vn = v_eig_in_amb[b_n]
-                            e_n = dyn_eigs[b_n][0][:, None]
                             for b_m in n_blks:
                                 mat_j = np.einsum("an,ja,am->jnm", np.conj(vn), sz_amb, v_eig_in_amb[b_m])
                                 if float(np.max(np.abs(mat_j))) <= 1.0e-15:
                                     continue
                                 cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
-                                osc = np.exp(1.0j * times[:, None, None] * (e_n - dyn_eigs[b_m][0][None, :])[None, :, :])
                                 for ti in range(n_t):
                                     w_sj = we0 * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
-                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                                    czz_st[ti] += np.swapaxes(_sum_over_levels(w_sj, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times), 1, 2)
                     if two_s_v >= 2 and (two_s_v - 2) in by_two_s_st:
                         wem = float(two_s_v + 1) / 6.0
                         st_m_a = dyn_dec.ambient_bases[nd_v + 1]
@@ -4624,17 +4613,15 @@ class SymmetryReducedSolver:
                                 )
                                 for j in range(n_s)
                             ]
-                            e_m = dyn_eigs[b_m][0][None, :]
                             for b_n in n_blks:
                                 vn_c = v_eig_in_amb[b_n].conj().T
                                 mat_j = np.stack([vn_c @ sp_j_vm[j] for j in range(n_s)], axis=0)
                                 if float(np.max(np.abs(mat_j))) <= 1.0e-15:
                                     continue
                                 cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
-                                osc = np.exp(1.0j * times[:, None, None] * (dyn_eigs[b_n][0][:, None] - e_m)[None, :, :])
                                 for ti in range(n_t):
                                     w_sj = wem * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
-                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                                    czz_st[ti] += np.swapaxes(_sum_over_levels(w_sj, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times), 1, 2)
                     if (two_s_v + 2) in by_two_s_st:
                         wep = float(two_s_v + 3) / 6.0
                         st_n_a = dyn_dec.ambient_bases[nd_v]
@@ -4646,7 +4633,6 @@ class SymmetryReducedSolver:
                                 )
                                 for j in range(n_s)
                             ]
-                            e_n = dyn_eigs[b_n][0][:, None]
                             for b_m in by_two_s_st[two_s_v + 2]:
                                 vm_c = v_eig_in_amb[b_m].conj().T
                                 # <n, S | S_j^- | m, S+1> == conj(<m, S+1 | S_j^+ | n, S>)
@@ -4654,10 +4640,9 @@ class SymmetryReducedSolver:
                                 if float(np.max(np.abs(mat_j))) <= 1.0e-15:
                                     continue
                                 cross_sj = mat_j[None, :, :, :] * np.conj(mat_j[src_idx_arr, None, :, :])
-                                osc = np.exp(1.0j * times[:, None, None] * (e_n - dyn_eigs[b_m][0][None, :])[None, :, :])
                                 for ti in range(n_t):
                                     w_sj = wep * (p_by_temp[ti][b_n][None, None, :, None] * cross_sj)
-                                    czz_st[ti] += np.einsum("sjnm,tnm->stj", w_sj, osc)
+                                    czz_st[ti] += np.swapaxes(_sum_over_levels(w_sj, dyn_eigs[b_n][0], dyn_eigs[b_m][0], times), 1, 2)
                 ggt_st = (g_al @ g_al.T).astype(np.complex128)
                 gw_ten_st = ggt_st[None, :, :, None, None, None] * czz_st[:, None, None, :, :, :]
             else:
@@ -4702,7 +4687,6 @@ class SymmetryReducedSolver:
                             axis=0,
                         )
                     )
-                osc_st = np.exp(1.0j * times[:, None, None] * (e_all_st[:, None] - e_all_st[None, :])[None, :, :])
                 gw_ten_st = np.zeros((n_t, 3, 3, n_src_sym, n_steps + 1, n_s), dtype=np.complex128)
                 for ti in range(n_t):
                     pn_t = p_all_st[ti]
@@ -4718,11 +4702,11 @@ class SymmetryReducedSolver:
                         for s_i, r0 in enumerate(st_srcs):
                             c_nm = pm_t * o_stacks_st[b_ax][r0].T
                             for a_ax in range(3):
-                                ac_p = o_stacks_st[a_ax] * c_nm[None, :, :]
                                 disc_v = means_st[a_ax] * means_st[b_ax, r0]
-                                gw_ten_st[ti, a_ax, b_ax, s_i] = (
-                                    np.einsum("jnm,tnm->tj", ac_p, osc_st) - disc_v[None, :]
-                                )
+                                for j in range(n_s):
+                                    gw_ten_st[ti, a_ax, b_ax, s_i, :, j] = (
+                                        _sum_over_levels(o_stacks_st[a_ax][j] * c_nm, e_all_st, e_all_st, times) - disc_v[j]
+                                    )
 
         # Convert real-time greater correlation tensor C_{ab}(q, t; T) into S_{ab}(q, w; T), chi''_{ab}, and Moriya 1/T1!
         gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax, :, :] for ax in comp_idxs], axis=1)
@@ -4938,15 +4922,13 @@ class SymmetryReducedSolver:
 # ============================================================================
 
 
-def _unreduced_dynamics_reference_bytes(dim: int, n_sites: int, n_times: int) -> int:
+def _unreduced_dynamics_reference_bytes(dim: int, n_sites: int) -> int:
     """
-    Peak complex128 storage of `exact_lehmann_dynamical_spin_correlations` on the full 3x3 tensor path:
-    site operators in the eigenbasis held twice (dict + stacked, `2 * 3 * n_sites` matrices), the
-    `(n_times, dim, dim)` phase tensor, one `(n_sites, dim, dim)` product buffer, the `(3, 3, dim, dim)`
-    cross term and the Hamiltonian / eigenvector workspace (about 4 matrices).
+    Peak complex128 storage of `exact_lehmann_dynamical_spin_correlations` on the full 3x3 tensor path: the `3 * n_sites` site
+    operators in the eigenbasis and about 23 more matrices of the full dimension (measured for 9 and 10 sites), mostly for the
+    static susceptibility. The number of times does not matter.
     """
-    n_mats = 2 * 3 * int(n_sites) + int(n_times) + int(n_sites) + 9 + 4
-    return 16 * int(dim) * int(dim) * n_mats
+    return 16 * int(dim) * int(dim) * (3 * int(n_sites) + 23)
 
 
 def verify_symmetry_reduction_against_unreduced(
@@ -4957,9 +4939,9 @@ def verify_symmetry_reduction_against_unreduced(
     q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
     nmr_isotope: str = "63Cu",
     hyperfine_T_per_muB: float = 1.2,
-    t_max_meV_inv: float = 6.0,
-    dt_meV_inv: float = 0.1,
-    eta_broadening_meV: float = 0.45,
+    t_max_meV_inv: float = _DefaultFloat(6.0),
+    dt_meV_inv: float = _DefaultFloat(0.1),
+    eta_broadening_meV: float = _DefaultFloat(0.45),
     max_dynamics_reference_GiB: float = 4.0,
     use_cpp: bool = True,
 ) -> Dict[str, Any]:
@@ -4969,11 +4951,11 @@ def verify_symmetry_reduction_against_unreduced(
     separating rounding-precision algebraic residuals (`< 10^{-10}`) from measured wall-clock speedup
     `R_time = t_unreduced / t_reduced`!
 
-    The unreduced dynamics reference keeps every site operator and the full `(n_times, dim, dim)`
-    phase tensor in memory (about 2.3 GiB for 10 spin-1/2 sites, 9.4 GiB for 11, 40 GiB for 12 with the
-    default time grid). When that estimate exceeds `max_dynamics_reference_GiB` the dynamics comparison
+    The unreduced dynamics reference keeps every site operator in memory (about 0.8 GiB for 10 spin-1/2
+    sites, 3.5 GiB for 11, 15 GiB for 12). When that estimate exceeds `max_dynamics_reference_GiB` the dynamics comparison
     is skipped (`dynamics_comparison is None`, reason in `dynamics_skipped_reason`) and the spectral
-    and thermodynamic comparisons are still returned.
+    and thermodynamic comparisons are still returned. The time window, step and broadening are read as in
+    `run_finite_t_spin_dynamics`.
     """
     from .ftlm import run_ftlm_thermodynamics
     from .thermo_dynamics import exact_lehmann_dynamical_spin_correlations
@@ -5038,8 +5020,7 @@ def verify_symmetry_reduction_against_unreduced(
     elif dim_f > 4096:
         dyn_skipped_reason = f"unreduced dynamics reference limited to dim <= 4096 (got dim = {dim_f})"
     else:
-        n_times_ref = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv)))) + 1
-        ref_gib = _unreduced_dynamics_reference_bytes(dim_f, int(solver.discovery.num_sites), n_times_ref) / float(1 << 30)
+        ref_gib = _unreduced_dynamics_reference_bytes(dim_f, int(solver.discovery.num_sites)) / float(1 << 30)
         if ref_gib > float(max_dynamics_reference_GiB):
             dyn_skipped_reason = (
                 f"unreduced dynamics reference needs about {ref_gib:.1f} GiB "

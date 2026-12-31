@@ -54,6 +54,7 @@ from .kitaev3d import KitaevHyperhoneycomb3D
 from .lab import (
     SolverRefusalError,
     SpinModelSpec,
+    _DefaultFloat,
     _spec_active_local_fields,
     analyze_model,
     compare_solvers,
@@ -1043,9 +1044,9 @@ def compare_dynamical_solvers(
     spec: Any,
     temperatures_K: Sequence[float] = (8.0,),
     *,
-    t_max_meV_inv: float = 6.0,
-    dt_meV_inv: float = 0.08,
-    eta_broadening_meV: float = 0.28,
+    t_max_meV_inv: float = _DefaultFloat(6.0),
+    dt_meV_inv: float = _DefaultFloat(0.08),
+    eta_broadening_meV: float = _DefaultFloat(0.28),
     chi_cool: int = 24,
     chi_dyn: int = 32,
     nmr_isotope: str = "63Cu",
@@ -1058,12 +1059,14 @@ def compare_dynamical_solvers(
     Compares **Exact Full-Spectrum Lehmann `3x3` `S_{ab}(q, w; T)`** (`method="exact_lehmann"`)
     directly against **Barthel Ancilla-Backwards TFD Real-Time MPS Dynamics** (`method="barthel_tfd"`)
     and SI-calibrated tensorial Moriya NMR `1 / T_1(T)` under identical `(t_max, dt, eta)` windowing.
+    The default window and step are divided by J / meV and the default broadening is multiplied by it when the couplings J exceed 1 meV
+    (see `run_finite_t_spin_dynamics`).
     """
     t0 = time.perf_counter()
     common_kw = dict(
-        t_max_meV_inv=float(t_max_meV_inv),
-        dt_meV_inv=float(dt_meV_inv),
-        eta_broadening_meV=float(eta_broadening_meV),
+        t_max_meV_inv=t_max_meV_inv,
+        dt_meV_inv=dt_meV_inv,
+        eta_broadening_meV=eta_broadening_meV,
         chi_cool=int(chi_cool),
         chi_dyn=int(chi_dyn),
         nmr_isotope=str(nmr_isotope),

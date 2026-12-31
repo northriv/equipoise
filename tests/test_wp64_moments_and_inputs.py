@@ -219,6 +219,25 @@ class TestTjObjects(unittest.TestCase):
                 found = compute_tj_dynamical_response(m, q, np.linspace(0.1, 4.0, 5))
                 np.testing.assert_allclose(found["static_structure_factor"], want, atol=1e-9)
 
+    def test_field_handed_back_to_a_specification(self) -> None:
+        """An object has the field on its spins along x and z. A specification made from it has the given field, or a changed one on the given axes."""
+        spec = SpinModelSpec("tj_lattice", l1=3, l2=1, t=2.0, J=1.5, mu_b=MU_B, B_cubic=tuple(FIELD), metadata={"g_tensor_override": G.tolist()})
+        back = spec.to_tj_model().to_spec()
+        self.assertEqual((back.mu_b, back.B_cubic, back.metadata["g_tensor_override"]), (MU_B, tuple(FIELD), G.tolist()))
+        changed = spec.to_tj_model()
+        changed.hz, changed.site_hz = 3.0 * changed.hz, 3.0 * changed.site_hz
+        on_spins = MU_B * FIELD @ G * [1.0, 1.0, 3.0]
+        np.testing.assert_allclose(changed.to_spec().B_cubic, on_spins, atol=1e-12)  # definition: without `mu_b` and g, in the unit of the couplings
+        exact = tj.Model(3, dict.fromkeys(CHAIN, 2.0), dict.fromkeys(CHAIN, 1.5), {}, np.zeros(3), np.tile(on_spins, (3, 1)))
+        one_each = lambda occupied: all(occupied[2 * i] + occupied[2 * i + 1] <= 1 for i in range(3))  # noqa: E731
+        electrons = ref.FockModel(6, exact.terms(), one_each)
+        spins = [electrons.operator([term for i in range(3) for term in ref.fermion_spin(2 * i, 2 * i + 1, a)]) for a in range(3)]
+        want = G @ [ref.thermal_average(electrons.eigh(), s, 1.0 / (KB * 30.0)) for s in spins] / 3
+        for way, model in ("object", changed), ("specification", changed.to_spec()):
+            with self.subTest(way):
+                found = quiet(eq.run_purification_thermodynamics, model, [30.0], chi_max=9, compute_susceptibility=False)
+                np.testing.assert_allclose(found.magnetization_per_site_muB[0], want, atol=1e-4 * np.linalg.norm(want))
+
     def test_dm_on_hoppings_that_cancel(self) -> None:
         """The exchange follows from the total hopping `4 t^2 / U`: where this is zero, `D` does not act either."""
         hops = [(0, 1, 1.0), (1, 2, 0.7), (1, 2, -0.7), (2, 3, 0.6), (2, 3, 0.3)]

@@ -16,7 +16,6 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
-import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -25,10 +24,12 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
+import peak_memory  # noqa: E402
 import test_random_ed_tj as tj  # noqa: E402
 from test_random_ed_spin_ground_state import exact_cluster, planar_lattice  # noqa: E402
 from test_wp64_moments_and_inputs import quiet  # noqa: E402
 
+import equipoise as eq  # noqa: E402
 from equipoise import SolverRefusalError, SpinModelSpec, analyze_model, run_experiment, run_purification_thermodynamics  # noqa: E402
 from equipoise.fermion import FermionicLatticeModel  # noqa: E402
 from equipoise.impurity import SpinHalfXXZChain  # noqa: E402
@@ -436,23 +437,17 @@ class TestStatedSizes(unittest.TestCase):
         # analytic: without conserved S^z every state of the five spins counts.
         self.assertEqual(Spin1HaldaneChain(n_sites=6, hx=0.3, vacancy_sites=(1,)).sector_dimension, 3**5)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the peak memory from /proc")
+    @unittest.skipUnless(peak_memory.AVAILABLE, "the peak of the memory is read from /proc")
     def test_memory_of_the_exact_spin_one_solver(self) -> None:
         """The estimate knew only the states of the sector: 0.2 MiB for 100 MiB. The two halves and the other sectors need more."""
-        script = """
-import re, sys, warnings
-from equipoise import SpinModelSpec, estimate_resources, run_experiment
-warnings.simplefilter("ignore")
-used = lambda: int(re.search(r"VmHWM:\\s+(\\d+) kB", open("/proc/self/status").read())[1]) / 1024  # ru_maxrss starts at that of the parent
-chain = lambda n, m: SpinModelSpec("spin1_haldane_chain", n_sites=n, J=1.0, bc_x="open", sz_target=m)
-run_experiment(chain(4, 0), solver="ed", compute_gap=False)
-spec, before = chain(*map(int, sys.argv[1:])), used()
-run_experiment(spec, solver="ed", compute_gap=False)
-print(estimate_resources(spec, solver="ed")["estimated_memory_mib"], used() - before)
+        prepare = """
+from equipoise import SpinModelSpec, run_experiment
+solve = lambda n, m: run_experiment(SpinModelSpec("spin1_haldane_chain", n_sites=n, sz_target=m), solver="ed", compute_gap=False)
+solve(4, 0)
 """
         for n, m in ((22, 20), (14, 12)) if HAS_CPP else ((22, 20),):  # the halves of the first chain are larger, other sectors of the second
-            done = subprocess.run([sys.executable, "-c", script, str(n), str(m)], capture_output=True, text=True, check=True, timeout=300)
-            stated, used = map(float, done.stdout.split())
+            stated = estimate_resources(SpinModelSpec("spin1_haldane_chain", n_sites=n, sz_target=m), solver="ed")["estimated_memory_mib"]
+            used = peak_memory.peak_mib(prepare, f"solve({n}, {m})")
             with self.subTest(sites=n, two_halves=2 * 3 ** (n // 2)):
                 self.assertGreater(used, 8.0)
                 self.assertLess(abs(np.log(stated / used)), np.log(2.0))
@@ -776,6 +771,30 @@ class TestLiveView(unittest.TestCase):
                 if shot.kind == "krylov_ed":  # some solvers do not show their steps
                     with self.subTest(model=spec.family, use_cpp=use_cpp):
                         self.assertLess(min(abs(shot.ritz_energies - energy / spins)), 1e-6)
+
+    def test_temperatures_of_monte_carlo_runs(self) -> None:
+        """They are shown as given; the C++ solvers only know 1 / beta, in meV or eV."""
+        given = [5.0, 20.0, 60.0]
+        spins = SpinModelSpec("triangular_2d", l1=3, l2=3, J=1.0)
+        cell = eq.CrystalStructure(
+            lattice_vectors_angstrom=np.diag([3.0, 3.0, 10.0]), sites=[eq.CrystalSite(0, "X", "O", (0.0, 0.0, 0.0), (0.0, 0.0, 0.0))], formula="O"
+        )
+        clusters = eq.build_cluster_space(cell, {0: ("O", "F")}, pair_cutoff_angstrom=3.2)
+        alloy = eq.compile_supercell_hamiltonian(clusters, (2, 2, 1), eci_eV=np.array([0.0, 0.0, 0.035]), chemical_potentials_eV={"F": 0.02})
+        few = dict(n_equilibration_sweeps=10, n_production_sweeps=20, n_threads=2)  # one thread: not shown
+        for name, run in (
+            ("spins, C++" if HAS_CPP else "spins", lambda: eq.run_classical_spin_mc(spins, given, n_therm=20, n_sweeps=50)),
+            ("spins, Python", lambda: eq.run_classical_spin_mc(spins, given, n_therm=20, n_sweeps=50, use_cpp=False)),
+            ("alloy", lambda: eq.run_configurational_mc(alloy, ensemble="semi_grand_canonical", temperatures_K=given, **few)),
+        ):
+            with self.subTest(name):
+                quiet(run)
+                shot = Snapshot(Root()["active"])
+                if name == "alloy" and not HAS_CPP:
+                    continue  # the pure-Python run of an alloy is not shown
+                self.assertEqual(shot.kind, "qmc_parallel_tempering")
+                np.testing.assert_allclose(shot.temperatures, given, rtol=1e-12)
+                self.assertEqual([row["T"] for row in shot.table()], given)
 
     def test_runs_for_a_start_state(self) -> None:
         """They have an extra hopping, so that their energies are not shown."""

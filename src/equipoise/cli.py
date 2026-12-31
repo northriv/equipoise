@@ -24,6 +24,7 @@ from .lab import (
     _LAYERS_OF_NAME,
     SolverRefusalError,
     SpinModelSpec,
+    _DefaultFloat,
     analyze_model,
     compare_solvers,
     estimate_resources,
@@ -386,9 +387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[8.0],
         help="Comma-separated temperatures in K (default 8.0)",
     )
-    p_cdy.add_argument("--t-max", dest="t_max", type=float, default=6.0, help="Max real-time horizon in meV^-1")
-    p_cdy.add_argument("--dt", type=float, default=0.08, help="Real-time step in meV^-1")
-    p_cdy.add_argument("--broadening", type=float, default=None, help="Gaussian/Lorentzian broadening eta in meV (default 0.28)")
+    p_cdy.add_argument("--t-max", dest="t_max", type=float, default=_DefaultFloat(6.0), help="Max real-time horizon in meV^-1 (default 6 for couplings J up to 1 meV, 6 / J above)")
+    p_cdy.add_argument("--dt", type=float, default=_DefaultFloat(0.08), help="Real-time step in meV^-1 (default 0.08 for couplings J up to 1 meV, 0.08 / J above)")
+    p_cdy.add_argument("--broadening", type=float, default=None, help="Gaussian/Lorentzian broadening eta in meV (default 0.28 for couplings J up to 1 meV, 0.28 J above)")
     p_cdy.add_argument("--chi-cool", type=int, default=24, help="TFD imaginary-time cooling bond dimension")
     p_cdy.add_argument("--chi-dyn", type=int, default=32, help="Barthel real-time evolution bond dimension")
     p_cdy.add_argument("--isotope", type=str, default="63Cu", help="NMR nuclear isotope for Moriya 1/T1 check")
@@ -693,7 +694,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eta_dyn = (
             float(args.broadening)
             if args.broadening is not None
-            else (float(args.spectral_eta) if args.spectral_eta is not None else 0.28)
+            else (float(args.spectral_eta) if args.spectral_eta is not None else _DefaultFloat(0.28))
         )
         rep_dy = compare_dynamical_solvers(
             spec,

@@ -73,7 +73,7 @@ from .ftlm import (
     _resolve_spin_g_tensor,
     _site_g_tensors,
 )
-from .lab import SpinModelSpec, _spec_active_local_fields, analyze_model
+from .lab import SpinModelSpec, _DefaultFloat, _spec_active_local_fields, analyze_model
 from .multilayer_hubbard import MultilayerHubbardModel
 from .plateaus import FrustratedSpin2DModel
 from .single_ion import _expm1c
@@ -82,10 +82,12 @@ from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _build_local_observable_site_ops,
     _compute_si_moriya_nmr_t1,
+    _EnergyScales,
     _extract_lattice_geometry,
     _extract_purification_hamiltonian,
     _g_tensor_of_spin_observable,
     _resolve_component_indices,
+    _warn_if_lines_are_folded,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -2326,8 +2328,8 @@ def run_tpq_dynamical_correlations(
     temperatures_K: Sequence[float] | np.ndarray,
     *,
     omegas_meV: Sequence[float] | np.ndarray | None = None,
-    t_max_meV_inv: float = 6.0,
-    dt_meV_inv: float = 0.08,
+    t_max_meV_inv: float = _DefaultFloat(6.0),
+    dt_meV_inv: float = _DefaultFloat(0.08),
     eta_broadening_meV: float | None = None,
     q_vectors: Sequence[Sequence[float]] | np.ndarray | None = None,
     source_sites: Sequence[int] | str = "auto",
@@ -2358,6 +2360,7 @@ def run_tpq_dynamical_correlations(
     low `T`) plus the finite-window broadening.  `detailed_balance_max_rel_error` reports the measured
     residual of the broadened raw spectra; compare against `exact_lehmann_dynamical_spin_correlations`
     on the same time window to separate the two.
+    The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
     """
     t0 = time.perf_counter()
     observable = read_observable(observable)
@@ -2403,18 +2406,21 @@ def run_tpq_dynamical_correlations(
     comp_names, comp_idxs = _resolve_component_indices(components)
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
-    n_steps = max(1, int(round(float(t_max_meV_inv) / float(dt_meV_inv))))
-    times = np.arange(n_steps + 1, dtype=np.float64) * float(dt_meV_inv)
+    scales = _EnergyScales.of(ext)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
+    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations")
+    n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
+    times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     if eta_broadening_meV is not None:
         eta_chk = float(eta_broadening_meV)
         if not math.isfinite(eta_chk) or eta_chk <= 0.0:
             raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
         eta_val = eta_chk
     else:
-        eta_val = 2.6 / max(float(times[-1]), 0.5)
+        eta_val = 2.6 / max(float(times[-1]), 0.5 / scales.factor)
     bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
     if omegas_meV is None:
-        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / max(float(dt_meV_inv), 1.0e-3))
+        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
