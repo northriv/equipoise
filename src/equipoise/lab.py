@@ -649,6 +649,8 @@ class SpinModelSpec:
             self.n_layers = layers
         elif fam_key == "tj_1d":
             self.metadata.setdefault("tj_dim_hint", "1d")
+        elif fam_key == "hubbard_2leg" and 2 not in (int(self.l1), int(self.l2)):
+            raise ValueError(f"family={self.family!r} has two legs, but l1={self.l1} and l2={self.l2} are given.")
         self.family = MODEL_ALIASES[fam_key]
         self.l1 = int(self.l1)
         self.l2 = int(self.l2)
@@ -3095,9 +3097,14 @@ class SpinModelSpec:
         derived = {"P": spec.P, "local_hilbert_dim": spec.local_hilbert_dim, "B_cubic_resolved": list(spec.resolved_b_cubic())}
         for name, value in derived.items():
             asked = data.get(name)
+            asked = asked.tolist() if isinstance(asked, np.ndarray) else asked
             if asked is None or (type(asked) is type(value) and asked == value):
                 continue
-            if np.shape(asked) != np.shape(value) or np.allclose(asked, value, rtol=1.0e-12, atol=1.0e-12):
+            try:
+                same = np.shape(asked) == np.shape(value) and bool(np.allclose(asked, value, rtol=1.0e-12, atol=1.0e-12))
+            except (TypeError, ValueError):  # text, or a list of unequal lists
+                same = False
+            if same:
                 continue
             if "_saved_values" not in (data.get("metadata") or {}) or (name in saved_before and asked != saved_before[name]):
                 import warnings
@@ -3546,10 +3553,14 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         if record is not None:
             explicit = set(record.keys)
 
-    if _LAYERS_OF_NAME.get(str(args[0] if args else kwargs.get("family")).strip().lower().replace("-", "_")) is not None:
+    name_in = str(args[0] if args else kwargs.get("family")).strip().lower().replace("-", "_")
+    if name_in in _LAYERS_OF_NAME:
         if is_dc_replace and "n_layers" not in changed:
             kwargs["n_layers"] = None  # the new name decides
         explicit.add("n_layers")
+    elif name_in == "hubbard_2leg" and "l2" not in explicit:
+        kwargs["l2"] = 2
+        explicit.add("l2")
     if len(args) <= [f_info.name for f_info in _dc_fields(self)].index("metadata"):
         kwargs["metadata"] = meta_in
     _orig_spin_model_spec_init(self, *args, **kwargs, _given=_GivenInputs(tuple(sorted(explicit))))
@@ -4816,7 +4827,6 @@ def _exact_pauli_thermal_grid_ed(
         "entropy_per_spin": s_list,
         "elapsed_s": time.perf_counter() - t0,
     }
-
 
 
 def _tj_dm_bonds(spec: "SpinModelSpec", native: Any) -> List[Tuple[int, int]]:

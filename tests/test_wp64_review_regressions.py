@@ -820,6 +820,7 @@ class TestFilesAndFlags(unittest.TestCase):
                     self.compare(from_flags(data, *flags.split()), **{**given, **changed})
         two = saved(SpinModelSpec(family="bilayer_tj", l1=2, l2=1))
         self.compare(from_flags(two, "--model", "trilayer_tj"), family="trilayer_tj", l1=2, l2=1)
+        self.compare(from_flags(saved(SpinModelSpec(family="hubbard_2d", l1=4)), "--model", "hubbard_2leg"), family="hubbard_2leg", l1=4)
 
     def test_edited_files(self) -> None:
         dimers = dict(family="shastry_sutherland_2d", l1=1, l2=1, J=1.0, Jz=0.8, J_prime=0.4, Jz_prime=0.3)
@@ -846,7 +847,8 @@ class TestFilesAndFlags(unittest.TestCase):
 
     def test_entries_that_follow_from_others(self) -> None:
         data = saved(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, hz=0.3))
-        for edit in ({"P": 6}, {"local_hilbert_dim": 3}, {"B_cubic_resolved": [0.0, 0.0, 0.7]}):
+        lengths_and_words = ({"B_cubic_resolved": [0.0, 0.7]}, {"P": [4]}, {"P": "six"}, {"local_hilbert_dim": "qubit"})  # these were not named, or a TypeError
+        for edit in ({"P": 6}, {"local_hilbert_dim": 3}, {"B_cubic_resolved": [0.0, 0.0, 0.7]}, *lengths_and_words):
             with self.assertWarnsRegex(UserWarning, rf"{next(iter(edit))}=.* is not used: it follows"):
                 self.compare(SpinModelSpec.from_dict({**data, **edit}), family="heisenberg_xyz_chain", n_sites=4, J=1.0, hz=0.3)
         with warnings.catch_warnings():
@@ -980,6 +982,14 @@ class TestObjectsAndSpecifications(unittest.TestCase):
                 self.assertEqual(SpinModelSpec(family=name, l1=2, l2=1, **given).resolved_n_sites(), 2 * layers)  # ref: the names
             with self.assertRaisesRegex(ValueError, f"has {layers} layers, but n_layers={5 - layers} is given"):
                 SpinModelSpec(family=name, l1=2, l2=1, n_layers=5 - layers)
+        # `hubbard_2leg` was a ladder with three legs, the default of `l2`
+        for given, sizes in ({}, [3, 2]), ({"l1": 4}, [4, 2]), ({"l1": 4, "l2": None}, [4, 2]), ({"l1": 2, "l2": 4}, [2, 4]):
+            for made in (SpinModelSpec(family="hubbard_2leg", **given), SpinModelSpec.from_dict({"model": "hubbard_2leg", **given})):
+                self.assertEqual([[made.l1, made.l2]] + [[c.l1, c.l2] for c in (SpinModelSpec.from_dict(saved(made)), dataclasses.replace(made, U=3.0))], [sizes] * 3)
+        self.assertEqual(dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4), family="hubbard_2leg").l2, 2)
+        for call in (lambda: SpinModelSpec(family="hubbard_2leg", l1=4, l2=3), lambda: dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4, l2=3), family="hubbard_2leg")):
+            with self.assertRaisesRegex(ValueError, "has two legs, but l1=4 and l2=3 are given"):
+                call()
         hops = [(0, 1, 1.0), (1, 2, 1.0)]
         for given, lengths in (
             (dict(family="heisenberg_xyz_chain", n_sites=4), [4]), (dict(family="custom_spin_lattice", custom_bonds=hops), [3]), (dict(family="custom_fermion_lattice", custom_hoppings=hops), [3]),
@@ -1031,6 +1041,9 @@ class TestAntisymmetricExchangeOfTheTJModel(unittest.TestCase):
         yield "list, exchange of zero", dict(**hops, custom_bonds=[(0, 1, 0.0), (2, 1, 0.0), (2, 0, 0.0)]), same(ring, 1.0), {}, [(0, 1), (2, 1), (2, 0)], 3
         yield "list, bonds twice", dict(**hops, custom_bonds=[(0, 1, 0.2), (0, 1, 0.3), (1, 2, 0.4), (2, 1, 0.1), (2, 0, 0.4)]), same(ring, 1.0), {(0, 1): 0.5, (1, 2): 0.5, (2, 0): 0.4}, [(0, 1), (0, 1), (2, 0)], 3
         yield "list, U_parent", dict(n_sites=3, custom_hoppings=[(0, 1, 1.0), (2, 1, 0.8), (2, 0, 1.0)], U_parent=8.0), {(0, 1): 1.0, (1, 2): 0.8, (2, 0): 1.0}, {(0, 1): 0.5, (1, 2): 0.32, (2, 0): 0.5}, [(0, 1), (2, 1), (2, 0)], 3
+        # A hopping of zero gives no exchange (4 t^2 / U_parent), and so no D on that bond
+        idle = dict(n_sites=4, custom_hoppings=[(0, 1, 1.0), (2, 1, 0.8), (2, 0, 1.0), (2, 3, 0.0)], U_parent=8.0)
+        yield "list, U_parent, hopping of zero", idle, {(0, 1): 1.0, (1, 2): 0.8, (2, 0): 1.0, (2, 3): 0.0}, {(0, 1): 0.5, (1, 2): 0.32, (2, 0): 0.5}, [(0, 1), (2, 1), (2, 0)], 4
         # analytic: J = 4 t^2 / U_parent of the bonds that are left
         yield "list, U_parent, vacancy", dict(n_sites=4, custom_hoppings=[(3, 1, 1.0), (1, 2, 0.8), (2, 3, 1.0), (0, 3, 1.0)], U_parent=8.0, vacancy_sites=(0,)), {(2, 0): 1.0, (0, 1): 0.8, (1, 2): 1.0}, {(2, 0): 0.5, (0, 1): 0.32, (1, 2): 0.5}, [(2, 0), (0, 1), (1, 2)], 3
 
