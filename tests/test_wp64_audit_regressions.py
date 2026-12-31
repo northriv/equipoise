@@ -19,11 +19,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
 from test_wp59_audit_regressions import NO_COUPLING, SMALL  # noqa: E402
 
+import equipoise as eq  # noqa: E402
 from equipoise import FermionGraphModel, SpinModelSpec, TJLatticeModel, analyze_model, cli, run_experiment  # noqa: E402
 from equipoise.lab import PauliSumTable, estimate_resources, pauli_commutator_table  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver, discover_symmetries  # noqa: E402
-from equipoise.thermo_dynamics import run_finite_t_spin_dynamics  # noqa: E402
-from equipoise.tpq import run_tpq_dynamical_correlations  # noqa: E402
 from equipoise.units import KB_MEV_PER_K  # noqa: E402
 
 ALL_AXES = ["x", "y", "z"]
@@ -676,46 +675,69 @@ class TestNoInputIsDropped(unittest.TestCase):
 
 
 class TestWaveVectors(unittest.TestCase):
-    """The functions at finite temperature read a list of wave vectors in one way, whatever the number of components."""
+    """
+    Every function reads `q_vectors` in the same way: missing components are 0, components without a coordinate have
+    no effect, and a plain list of numbers is a list of wave vectors for a chain and one wave vector for a lattice.
+    """
 
     T_K = 20.0
-    GRID = dict(omegas_meV=np.linspace(-4.0, 4.0, 9), observable="spin")
+    W = np.linspace(0.0, 4.0, 9)
 
-    def routes(self, spec):
-        yield "sums over the states", lambda q: run_finite_t_spin_dynamics(
-            spec, [self.T_K], q_vectors=q, method="exact_lehmann", **self.GRID
+    def thermal(self, spec):
+        grid = dict(omegas_meV=self.W, observable="spin")
+        yield "sums over the states", lambda q: eq.run_finite_t_spin_dynamics(
+            spec, [self.T_K], q_vectors=q, method="exact_lehmann", **grid
         )
-        yield "purified states", lambda q: run_finite_t_spin_dynamics(
-            spec, [self.T_K], q_vectors=q, method="barthel_tfd", t_max_meV_inv=0.4, **self.GRID
+        yield "purified states", lambda q: eq.run_finite_t_spin_dynamics(
+            spec, [self.T_K], q_vectors=q, method="barthel_tfd", t_max_meV_inv=0.4, **grid
         )
-        yield "random states", lambda q: run_tpq_dynamical_correlations(
-            spec, [self.T_K], q_vectors=q, n_samples=1, t_max_meV_inv=0.4, seed=1, **self.GRID
-        )
-        yield "blocks", lambda q: SymmetryReducedSolver(spec).solve_dynamical_correlations(
-            [self.T_K], q_vectors=q, **self.GRID
-        )
+        yield "blocks", lambda q: SymmetryReducedSolver(spec).solve_dynamical_correlations([self.T_K], q_vectors=q, **grid)
 
-    def check(self, spec, given, same, other):
+    def spins(self, spec):
+        for name, run in self.thermal(spec):
+            yield name, run, "sqw_total"
+        yield "random states", lambda q: eq.run_tpq_dynamical_correlations(
+            spec, [self.T_K], q_vectors=q, omegas_meV=self.W, n_samples=1, t_max_meV_inv=0.4, seed=1
+        ), "sqw_total"
+        yield "ground state", lambda q: eq.run_zero_t_mps_dynamical_structure_factor(
+            spec, q_vectors=q, omegas_meV=self.W, method="exact_lanczos_ed"
+        ), "sqw_total"
+        yield "RIXS", lambda q: eq.compute_rixs_spectrum(
+            spec, q_vectors=q, omega_loss_meV=self.W, method="kramers_heisenberg"
+        ), "rixs_total_per_meV"
+        yield "Monte Carlo", lambda q: eq.run_sse_thermodynamics(
+            spec, [self.T_K], q_vectors=q, n_matsubara=1, n_therm=20, n_sweeps=60, n_bins=3, seed=1
+        ), "chi_zz_matsubara"
+
+    def electrons(self, spec):
+        yield "t-J model", lambda q: eq.compute_tj_dynamical_response(spec, q, self.W), "sqw"
+
+    def check(self, routes, given, same, other):
         """`given` has to act like `same`, and `other` must give another spectrum (the check can fail)."""
-        for name, run in self.routes(spec):
+        for name, run, field in routes:
             with self.subTest(route=name, given=given):
-                a, b, c = run(given), run(same), run(other)
-                np.testing.assert_array_equal(a.q_vectors, same)
-                np.testing.assert_allclose(a.sqw_total, b.sqw_total, rtol=1e-12, atol=0)
-                self.assertGreater(np.abs(c.sqw_total - b.sqw_total).max(), 0.01 * np.abs(b.sqw_total).max())
+                a, b, c = (r if isinstance(r, dict) else vars(r) for r in (run(given), run(same), run(other)))
+                np.testing.assert_array_equal(np.asarray(a["q_vectors"])[:, : len(same[0])], same)
+                np.testing.assert_allclose(a[field], b[field], rtol=1e-12, atol=0)
+                self.assertGreater(np.abs(c[field] - b[field]).max(), 0.01 * np.abs(b[field]).max())
 
-    def test_planar_lattice(self) -> None:
-        spec = SpinModelSpec(family="triangular_2d", l1=2, l2=2, bc_x="open", bc_y="open", J=1.0)
-        self.check(spec, [[0.7]], [[0.7, 0.0]], [[0.7, 0.9]])
-        self.check(spec, [[0.7, 0.9, 5.0]], [[0.7, 0.9]], [[0.9, 0.7 + math.pi]])
-        for name, run in self.routes(spec):
-            with self.subTest(route=name), self.assertRaisesRegex(ValueError, "ambiguous"):
-                run([0.7, 0.9])
+    def test_planar_lattices(self) -> None:
+        corners = [[0, 0], [1, 0], [1, 1], [0, 1]]
+        square = eq.CrystalSpinGraph(4, [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 0, 1.0)], site_positions=corners)
+        ladder = SpinModelSpec(family="tj_2d", l1=2, l2=2, J=0.4, bc_x="open", bc_y="open")
+        for routes in (lambda: self.spins(square.to_spec()), lambda: self.electrons(ladder)):
+            self.check(routes(), [[0.7]], [[0.7, 0.0]], [[0.7, 2.9]])
+            self.check(routes(), [[0.7, 0.9, 5.0]], [[0.7, 0.9]], [[0.7, 2.9]])
+            self.check(routes(), [0.7, 0.9], [[0.7, 0.9]], [[0.7, 2.9]])
+            for name, run, _ in routes():
+                with self.subTest(route=name), self.assertRaisesRegex(ValueError, "ambiguous"):
+                    run([0.1, 0.2, 0.3, 0.4])
 
-    def test_chain(self) -> None:
-        spec = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, bc_x="open")
-        self.check(spec, [0.7, 1.9], [[0.7], [1.9]], [[1.9], [0.7]])
-        self.check(spec, [[0.7, 1.9]], [[0.7]], [[1.9]])
+    def test_chains(self) -> None:
+        spins = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, bc_x="open")
+        for routes in (lambda: self.spins(spins), lambda: self.electrons(SpinModelSpec(family="tj_1d", n_sites=4, J=0.4))):
+            self.check(routes(), [0.7, 2.9], [[0.7], [2.9]], [[2.9], [0.7]])
+            self.check(routes(), [[0.7, 2.9]], [[0.7]], [[2.9]])
 
     def test_equal_time_correlations(self) -> None:
         """Against sums over the pairs of spins with a Hamiltonian built in the test: which wave vector was used?"""
@@ -729,9 +751,7 @@ class TestWaveVectors(unittest.TestCase):
         for q in ([0.7], [0.7, 0.9], [0.7, 0.9, 5.0]):
             phase = np.exp(1j * where[:, : len(q)] @ np.array(q[:2]))
             want = float((phase.conj() @ corr @ phase).real) / 4
-            for name, run in self.routes(spec):
-                if name == "random states":  # one random state has a statistical error of its own
-                    continue
+            for name, run in self.thermal(spec):
                 with self.subTest(route=name, q=q):
                     r = run([q])
                     got = r.wightman_qt[0, r.components.index("z"), 0, 0]

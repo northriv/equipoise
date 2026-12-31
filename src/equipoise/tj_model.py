@@ -4569,6 +4569,7 @@ def compute_tj_dynamical_response(
     """
     from .lab import SolverRefusalError
     from .multilayer_hubbard import _reorth_real_lanczos
+    from .thermo_dynamics import _read_q_vectors
 
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
@@ -4580,12 +4581,9 @@ def compute_tj_dynamical_response(
             {"reason": "broken_u1_sz", "hx": base.hx},
         )
 
-    q_arr_in = np.asarray(q_vectors, dtype=np.float64)
-    if q_arr_in.ndim == 1:
-        q_arr_in = q_arr_in.reshape(1, -1)
-    nq = q_arr_in.shape[0]
-    q_arr = np.zeros((nq, 3), dtype=np.float64)
-    q_arr[:, : min(3, q_arr_in.shape[1])] = q_arr_in[:, : min(3, q_arr_in.shape[1])]
+    is_chain = not np.ptp(base.positions[:, 1:], axis=0).any()
+    q_arr = _read_q_vectors(q_vectors, 1 if is_chain else 3, 3)
+    nq = q_arr.shape[0]
     w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     eta = max(1.0e-6, float(eta_meV if eta_meV is not None else eta_broadening_meV))
     ns = base.n_sites

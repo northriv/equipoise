@@ -76,7 +76,7 @@ from .mps_dynamics import (
 )
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
-from .thermo_dynamics import _extract_lattice_geometry
+from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
 from .units import KB_MEV_PER_K, coupling_unit, energy_to_mev
 
 
@@ -2348,19 +2348,8 @@ def compute_rixs_spectrum(
 
     pos_lat, q_def, _ = _extract_lattice_geometry(sp, p)
     d_lat = int(pos_lat.shape[1]) if pos_lat.ndim == 2 else 1
-    qs_raw = q_def[: min(3, q_def.shape[0])] if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
-    if qs_raw.ndim == 1:
-        if d_lat == 1:
-            qs_raw = qs_raw[:, None]
-        elif qs_raw.size == d_lat or qs_raw.size in (2, 3):
-            qs_raw = qs_raw[None, :]
-        else:
-            raise ValueError(
-                f"1D q_vectors of length {qs_raw.size} is ambiguous for a {d_lat}D lattice; "
-                f"pass a 2D array of shape (N_q, {d_lat})."
-            )
-    qs3 = np.zeros((qs_raw.shape[0], 3), dtype=np.float64)
-    qs3[:, : min(3, qs_raw.shape[1])] = qs_raw[:, : min(3, qs_raw.shape[1])]
+    qs_raw = _read_q_vectors(q_def[:3] if q_vectors is None else q_vectors, d_lat)
+    qs3 = _read_q_vectors(qs_raw, d_lat, 3)
     n_q = int(qs3.shape[0])
     q_exp_m = np.exp(-1j * (qs3 @ pos3.T)) / math.sqrt(float(p))  # (N_q, P)
 

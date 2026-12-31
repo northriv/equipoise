@@ -870,23 +870,27 @@ def _is_complete_reciprocal_mesh(
     return True
 
 
-def _q_vectors_like_positions(q_vectors: Any, q_default: np.ndarray, pos: np.ndarray) -> np.ndarray:
+def _read_q_vectors(q_vectors: Any, dim: int, columns: int | None = None) -> np.ndarray:
     """
-    `(N_q, D)` wave vectors with one component for each of the `D` coordinates of the sites. Missing components are 0,
-    and a component without a coordinate has no effect. A plain list of numbers is a list of wave vectors of a chain.
+    Wave vectors of a lattice with `dim` coordinates as an array `(N_q, columns)` (default: `dim` columns).
+
+    Missing components are 0, and components without a column have no effect. A plain list of numbers is a list of
+    wave vectors for a chain (`dim == 1`), and one wave vector of two or three numbers for any other lattice.
     """
-    dim = int(pos.shape[1])
-    qs = q_default if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
-    if qs.ndim == 1 and dim == 1:
-        qs = qs[:, None]
+    qs = np.asarray(q_vectors, dtype=np.float64)
+    if qs.ndim == 1:
+        if dim == 1:
+            qs = qs[:, None]
+        elif qs.size in (2, 3):
+            qs = qs[None, :]
     if qs.ndim != 2:
         raise ValueError(
             f"q_vectors of shape {qs.shape} is ambiguous for a {dim}D lattice; pass a 2D array of shape (N_q, {dim})."
         )
     if not np.all(np.isfinite(qs)):
         raise ValueError("q_vectors must contain only finite values.")
-    out = np.zeros((qs.shape[0], dim), dtype=np.float64)
-    shared = min(dim, qs.shape[1])
+    out = np.zeros((qs.shape[0], dim if columns is None else columns), dtype=np.float64)
+    shared = min(out.shape[1], qs.shape[1])
     out[:, :shared] = qs[:, :shared]
     return out
 
@@ -2340,7 +2344,7 @@ def exact_lehmann_dynamical_spin_correlations(
     bandwidth = max(1.0, spectral_span)
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
-    qs = _q_vectors_like_positions(q_vectors, q_def, pos)
+    qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
     has_nmr_req_pre = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
     explicit_src_ex = not isinstance(source_sites, str)
     srcs, reported_srcs_ex = _resolve_source_sites(
@@ -2837,7 +2841,7 @@ def run_finite_t_spin_dynamics(
         raise ValueError(f"Unsupported real-time evolver {evolver!r}; expected 'auto', 'tebd', or 'tdvp2'.")
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
-    qs = _q_vectors_like_positions(q_vectors, q_def, pos)
+    qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
     explicit_src_tfd = not isinstance(source_sites, str)
     srcs, reported_srcs_tfd = _resolve_source_sites(

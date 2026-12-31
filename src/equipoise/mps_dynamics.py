@@ -49,7 +49,7 @@ from .lab import GenericPauliSpinModel, SpinModelSpec, _spec_active_local_fields
 from .lattice_graph import CrystalSpinGraph
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
-from .thermo_dynamics import _extract_lattice_geometry
+from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
 from .units import coupling_unit, energy_to_mev
 
 
@@ -1497,24 +1497,7 @@ def run_zero_t_mps_dynamical_structure_factor(
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, p)
     if vac_set and pos.shape[0] > p:
         pos = np.asarray([pos[i] for i in range(pos.shape[0]) if i not in vac_set], dtype=np.float64).reshape(p, -1)
-    d_pos = int(pos.shape[1])
-    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
-    if qs.ndim == 1:
-        if d_pos == 1:
-            qs = qs[:, None]
-        elif qs.size == d_pos or qs.size in (2, 3):
-            qs = qs[None, :]
-        else:
-            raise ValueError(
-                f"1D q_vectors of length {qs.size} is ambiguous for a {d_pos}D lattice; "
-                f"pass a 2D array of shape (N_q, {d_pos})."
-            )
-    if qs.shape[1] != d_pos:
-        # Pad or slice reciprocal vectors to match `pos` spatial dimension
-        qs_fix = np.zeros((qs.shape[0], d_pos), dtype=np.float64)
-        d_min = min(int(qs.shape[1]), d_pos)
-        qs_fix[:, :d_min] = qs[:, :d_min]
-        qs = qs_fix
+    qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
 
     if eta_broadening_meV is not None:
         eta_chk = float(eta_broadening_meV)
@@ -1595,7 +1578,7 @@ def run_zero_t_mps_dynamical_structure_factor(
             is_3d_fam = sp.family == "hyperhoneycomb_3d"
             has_open_bc = (not bc_x_per) if is_1d_fam else ((not (bc_x_per and bc_y_per)) if not is_3d_fam else False)
             has_pinning = abs(float(getattr(sp, "pinning_field", 0.0))) > 1.0e-15
-            period_vecs_0t = _get_cluster_period_vectors(sp, p, d_pos)
+            period_vecs_0t = _get_cluster_period_vectors(sp, p, pos.shape[1])
             q_commensurate = _all_q_commensurate_with_periods(qs, period_vecs_0t)
             unverified_equiv = (
                 bool(getattr(sp, "is_custom_spin_lattice", False))

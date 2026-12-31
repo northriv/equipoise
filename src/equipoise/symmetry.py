@@ -85,7 +85,7 @@ from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _compute_si_moriya_nmr_t1,
     _extract_lattice_geometry,
-    _q_vectors_like_positions,
+    _read_q_vectors,
     _resolve_component_indices,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -3970,7 +3970,8 @@ class SymmetryReducedSolver:
             auto_srcs = tuple(range(n_s))
         if dyn_dec.site_positions.shape[0] == n_s:
             pos = dyn_dec.site_positions
-        qs = _q_vectors_like_positions(q_vectors, q_def, pos)
+        q_def = _read_q_vectors(q_def, pos.shape[1])
+        qs = q_def if q_vectors is None else _read_q_vectors(q_vectors, pos.shape[1])
 
         comp_names, comp_idxs = _resolve_component_indices(components)
         is_mag_obs = str(observable).strip().lower().startswith("mag")
@@ -4062,7 +4063,6 @@ class SymmetryReducedSolver:
                 neg_q_eval_idx[iq] = len(qs_eval_list)
                 qs_eval_list.append(q_neg)
 
-        q_def = _q_vectors_like_positions(None, q_def, pos)
         has_bravais_mesh = False
         bravais_eval_idx = np.empty(0, dtype=np.int64)
         if dyn_dec.discovery.translation_group_order == n_s and q_def.shape[0] == n_s:

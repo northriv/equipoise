@@ -2390,13 +2390,13 @@ def run_tpq_dynamical_correlations(
         _check_eta_vs_kt_warning,
         _get_cluster_period_vectors,
         _is_translation_invariant_cluster,
-        _q_vectors_like_positions,
+        _read_q_vectors,
         _resolve_hyperfine_site_clusters,
         _resolve_source_sites,
     )
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
-    qs = _q_vectors_like_positions(q_vectors, q_def, pos)
+    qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
     explicit_src_tpq = not isinstance(source_sites, str)
     srcs, reported_srcs_tpq = _resolve_source_sites(

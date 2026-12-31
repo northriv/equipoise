@@ -1917,11 +1917,9 @@ def run_sse_thermodynamics(
     q_3d: np.ndarray | None = None
     q_phases: np.ndarray | None = None
     if q_vectors is not None:
-        q_raw = np.asarray(q_vectors, dtype=np.float64)
-        if q_raw.ndim == 1:
-            q_raw = q_raw[:, None]
-        q_3d = np.zeros((q_raw.shape[0], 3), dtype=np.float64)
-        q_3d[:, : min(3, q_raw.shape[1])] = q_raw[:, : min(3, q_raw.shape[1])]
+        from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
+
+        q_3d = _read_q_vectors(q_vectors, _extract_lattice_geometry(sp, lat.num_sites)[0].shape[1], 3)
         q_phases = np.exp(-1j * (q_3d @ lat.site_positions.T))  # (N_q, N_sites)
     elif n_wm > 0:
         q_3d = np.zeros((1, 3), dtype=np.float64)

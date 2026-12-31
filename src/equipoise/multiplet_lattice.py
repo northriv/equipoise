@@ -1881,9 +1881,9 @@ class LocalMultipletExpansion:
                     else:
                         qs_out = np.zeros((1, self.site_positions.shape[1]), dtype=np.float64)
                 else:
-                    qs_out = np.asarray(q_vectors, dtype=np.float64)
-                    if qs_out.ndim == 1:
-                        qs_out = qs_out[:, None]
+                    from .thermo_dynamics import _read_q_vectors
+
+                    qs_out = _read_q_vectors(q_vectors, self.site_positions.shape[1])
                 n_q = int(qs_out.shape[0])
 
                 if omegas_meV is None:
