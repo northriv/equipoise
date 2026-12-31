@@ -3040,7 +3040,6 @@ class SpinModelSpec:
                     kw.pop("two_sz", None)
                     exp_m.discard("two_sz")
                 elif "two_sz" in changed_keys and "sz_target" not in changed_keys:
-                    kw["sz_target"] = 0
                     exp_m.discard("sz_target")
             else:
                 # Legacy v0.17.1 dict without _saved_values:
