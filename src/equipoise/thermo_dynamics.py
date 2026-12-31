@@ -311,6 +311,8 @@ def _extract_lattice_geometry(
         vac = set(int(v) for v in (getattr(spec, "vacancy_sites", None) or ()))
         if vac and pos_raw.shape[0] > num_sites:
             pos_raw = np.asarray([pos_raw[i] for i in range(pos_raw.shape[0]) if i not in vac], dtype=np.float64)
+        if num_sites == 2 * pos_raw.shape[0]:  # the two modes of each site of electrons with spin
+            pos_raw = np.repeat(pos_raw, 2, axis=0)
         pos_d = pos_raw.reshape(num_sites, -1)
         if fam == "custom_spin_lattice" and getattr(spec, "optimize_1d_ordering", False) and not vac:
             try:

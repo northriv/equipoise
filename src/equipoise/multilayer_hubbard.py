@@ -204,7 +204,7 @@ def _reorth_real_lanczos(
                         sector_dim=dim,
                         lanczos_iter=j + 1,
                         max_iter=m_max,
-                        ritz_energy_per_spin=cur_e,
+                        ritz_energy=cur_e,
                         residual_norm=res_est,
                     )
                 if bj < 1e-13 or (res_est < tol and abs(cur_e - prev_e) < tol) or j == m_max - 1:

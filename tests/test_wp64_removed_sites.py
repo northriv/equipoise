@@ -13,9 +13,13 @@ with sites removed anywhere against independent matrices.
 
 from __future__ import annotations
 
+import dataclasses
+import math
 import os
+import subprocess
 import sys
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -23,13 +27,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
 import test_random_ed_tj as tj  # noqa: E402
 from test_random_ed_spin_ground_state import exact_cluster, planar_lattice  # noqa: E402
+from test_wp64_moments_and_inputs import quiet  # noqa: E402
 
 from equipoise import SolverRefusalError, SpinModelSpec, analyze_model, run_experiment, run_purification_thermodynamics  # noqa: E402
 from equipoise.fermion import FermionicLatticeModel  # noqa: E402
 from equipoise.impurity import SpinHalfXXZChain  # noqa: E402
-from equipoise.lab import estimate_resources, select_solver  # noqa: E402
+from equipoise.lab import HAS_CPP, estimate_resources, select_solver  # noqa: E402
 from equipoise.plateaus import simulate_plateau_nmr_spectrum  # noqa: E402
 from equipoise.spin1 import Spin1HaldaneChain, run_spin1_mps  # noqa: E402
+from equipoise.stm import Root, RunNode, Snapshot  # noqa: E402
 from equipoise.verification import assert_falsifiable  # noqa: E402
 
 SEED = 64
@@ -430,6 +436,27 @@ class TestStatedSizes(unittest.TestCase):
         # analytic: without conserved S^z every state of the five spins counts.
         self.assertEqual(Spin1HaldaneChain(n_sites=6, hx=0.3, vacancy_sites=(1,)).sector_dimension, 3**5)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads the peak memory from /proc")
+    def test_memory_of_the_exact_spin_one_solver(self) -> None:
+        """The estimate knew only the states of the sector: 0.2 MiB for 100 MiB. The two halves and the other sectors need more."""
+        script = """
+import re, sys, warnings
+from equipoise import SpinModelSpec, estimate_resources, run_experiment
+warnings.simplefilter("ignore")
+used = lambda: int(re.search(r"VmHWM:\\s+(\\d+) kB", open("/proc/self/status").read())[1]) / 1024  # ru_maxrss starts at that of the parent
+chain = lambda n, m: SpinModelSpec("spin1_haldane_chain", n_sites=n, J=1.0, bc_x="open", sz_target=m)
+run_experiment(chain(4, 0), solver="ed", compute_gap=False)
+spec, before = chain(*map(int, sys.argv[1:])), used()
+run_experiment(spec, solver="ed", compute_gap=False)
+print(estimate_resources(spec, solver="ed")["estimated_memory_mib"], used() - before)
+"""
+        for n, m in ((22, 20), (14, 12)) if HAS_CPP else ((22, 20),):  # the halves of the first chain are larger, other sectors of the second
+            done = subprocess.run([sys.executable, "-c", script, str(n), str(m)], capture_output=True, text=True, check=True, timeout=300)
+            stated, used = map(float, done.stdout.split())
+            with self.subTest(sites=n, two_halves=2 * 3 ** (n // 2)):
+                self.assertGreater(used, 8.0)
+                self.assertLess(abs(np.log(stated / used)), np.log(2.0))
+
     def test_limits_count_the_remaining_spins(self) -> None:
         kitaev = dict(family="kitaev_honeycomb", l1=2, l2=5)  # 20 sites
         chain = dict(family="heisenberg_xyz_chain", J=1.0)
@@ -655,6 +682,108 @@ class TestDilutedTJLattices(unittest.TestCase):
             out = run_purification_thermodynamics(SpinModelSpec("tj_lattice", n_up=1, n_down=1, **given), kelvin, chi_max=32, compute_susceptibility=False)
             with self.subTest(given=[*given]):
                 self.assertAlmostEqual(out.internal_energy_per_site_meV[0], want, delta=2e-4 * abs(want))
+
+
+class TestFramedSolver(unittest.TestCase):
+    def test_honeycomb_lattice(self) -> None:
+        """The flux through the hexagon that is left and the moment of each spin that is left, along [111]."""
+        from equipoise.frames import run_framed_experiment
+
+        given = dict(family="kitaev_honeycomb", l1=2, l2=2, bc_x="periodic", bc_y="periodic", K=1.0, B_cubic=(0.2, 0.2, 0.2), vacancy_sites=(1,))
+        cluster = exact_cluster(given)
+        self.assertEqual(cluster.n, 7)
+        number = {old: new for new, old in enumerate(cluster.active)}
+        hexagon = [(0, 2), (5, 1), (4, 0), (7, 2), (2, 1), (3, 0)]  # that of the cell (0, 0), with the bonds that point outward; site 1 is on all others
+        flux = cluster.embed({number[i]: 2 * cluster.s[a] for i, a in hexagon})
+        e, v = cluster.eigh()
+        self.assertGreater(e[1] - e[0], 0.01)
+        mean = lambda op: np.vdot(v[:, 0], op @ v[:, 0]).real  # noqa: E731
+        moment = sum(mean(cluster.spin(i, a)) for i in range(7) for a in range(3)) / 7 / math.sqrt(3)
+        for frame in ("identity", "auto"):
+            with self.subTest(frame=frame):
+                found = quiet(run_framed_experiment, SpinModelSpec(**given), frame=None if frame == "auto" else frame, chi_max=16)["observables"]
+                self.assertAlmostEqual(found["energy"], e[0], places=7)
+                self.assertAlmostEqual(found["energy_per_spin"], e[0] / 7, places=7)
+                self.assertAlmostEqual(found["mean_flux"], mean(flux), places=5)
+                self.assertAlmostEqual(found["mag_111"], moment, places=5)
+        self.assertAlmostEqual(quiet(run_experiment, SpinModelSpec(**given), solver="ed", compute_gap=False)["observables"]["mean_flux"], mean(flux), places=8)
+        rough = quiet(run_framed_experiment, SpinModelSpec(**given), frame="identity", chi_max=2, n_sweeps=1, n_trials=1)
+        self.assertGreater(rough["observables"]["energy_variance"], 1e-4)
+        self.assertAlmostEqual(rough["certificate"]["energy_variance_per_spin2"] * 7**2 / rough["observables"]["energy_variance"], 1.0, places=9)
+
+    def test_hubbard_chain(self) -> None:
+        from equipoise.frames import run_framed_experiment
+
+        hops = [(0, 1), (1, 2)]  # sites 0, 1, 2 of four are left
+        terms = [t for i, j in hops for s in (0, 1) for t in ref.hop(2 * i + s, 2 * j + s, -1.0)] + [(3.0, ref.number(2 * i) + ref.number(2 * i + 1)) for i in range(3)]
+        energy = ref.FockModel(6, terms, keep=lambda n: (sum(n[0::2]), sum(n[1::2])) == (2, 1)).eigh()[0][0]
+        spec = SpinModelSpec("hubbard_1d", n_sites=4, t=1.0, U=3.0, bc_x="open", vacancy_sites=(3,), n_up=2, n_down=1)
+        found = quiet(run_framed_experiment, spec, chi_max=16)["observables"]
+        self.assertAlmostEqual(found["energy"], energy, places=7)
+        self.assertAlmostEqual(found["energy_per_site"], energy / 3, places=7)
+        self.assertAlmostEqual(found["energy_per_spin"], energy / 6, places=7)  # definition: per mode that is left
+
+    def test_solvers_that_know_only_the_complete_lattice(self) -> None:
+        """The comparison of the finite-temperature methods leaves out those for the complete Kitaev torus, and refuses them by name."""
+        from equipoise.cross_check import compare_finite_t_solvers
+
+        whole = SpinModelSpec("kitaev_honeycomb", l1=2, l2=2, K=1.0, bc_x="periodic", bc_y="periodic")
+        majorana = {"kitaev_majorana_exact", "majorana_qmc"}
+        options = dict(compute_susceptibility=False, qmc_therm_sweeps=2, qmc_meas_sweeps=4)
+        self.assertLessEqual(majorana, set(quiet(compare_finite_t_solvers, whole, [20.0], **options).runs))
+        left = dataclasses.replace(whole, vacancy_sites=(1,))
+        self.assertFalse(majorana & set(quiet(compare_finite_t_solvers, left, [20.0], **options).runs))
+        runs = quiet(compare_finite_t_solvers, left, [20.0], solvers=("sector_exact", *majorana), **options).runs
+        self.assertEqual({name: run["eligible"] for name, run in runs.items()}, {"sector_exact": True, "kitaev_majorana_exact": False, "majorana_qmc": False})
+
+
+class TestLiveView(unittest.TestCase):
+    """The energies "per spin" of `Snapshot(Root()["active"])`, which shows a calculation while it runs."""
+
+    def shown(self, spec, solver, use_cpp):
+        run = quiet(run_experiment, spec, solver=solver, chi_max=16, n_sweeps=5, n_trials=2, compute_gap=False, use_cpp=use_cpp)
+        return run["observables"]["energy"], Snapshot(Root()["active"])
+
+    def test_sweeps(self) -> None:
+        """Divided by the spins that are left, not by all, by none or by the bond dimension; without the penalty of the sector."""
+        orbitals = [(0, 1, 1.0), (1, 2, 1.0)]
+        for spins, spec in (
+            (8, SpinModelSpec("hubbard_1d", n_sites=5, U=4.0, vacancy_sites=(1,))),
+            (4, SpinModelSpec("spin1_haldane_chain", n_sites=5, J=1.0, vacancy_sites=(0,))),
+            (7, SpinModelSpec("heisenberg_xyz_chain", n_sites=8, J=1.0, vacancy_sites=(0,))),
+            (5, SpinModelSpec("tj_lattice", l1=5, l2=1)),
+            (4, SpinModelSpec("tj_lattice", l1=5, l2=1, vacancy_sites=(0,))),
+            (8, SpinModelSpec("bilayer_hubbard", l1=2, l2=1, U=4.0, t_perp=0.0)),
+            (6, SpinModelSpec("custom_fermion_lattice", n_sites=3, custom_hoppings=orbitals, U=2.0, n_up=1, n_down=1)),
+        ):
+            for use_cpp in {False, HAS_CPP}:
+                with self.subTest(model=spec.family, spins=spins, use_cpp=use_cpp):
+                    energy, shot = self.shown(spec, "mps", use_cpp)
+                    self.assertEqual(shot.kind, "variational_sweeps")
+                    self.assertAlmostEqual(shot.best_energy_per_spin, energy / spins, delta=1e-9)
+                    self.assertLess(min(abs(shot.sweep_energies - energy / spins)), 1e-3 * abs(energy / spins))
+                    self.assertLessEqual(shot.max_bond_dim_used, 16)
+
+    def test_lanczos_steps(self) -> None:
+        for spins, spec in (
+            (12, SpinModelSpec("hubbard_1d", n_sites=6, U=4.0)),
+            (8, SpinModelSpec("tj_lattice", l1=8, l2=1)),
+            (12, SpinModelSpec("kondo_lattice_1d", n_sites=4)),
+            (12, SpinModelSpec("custom_spin_lattice", n_sites=12, custom_bonds=[(i, i + 1, 1.0) for i in range(11)])),
+        ):
+            for use_cpp in {False, HAS_CPP}:
+                energy, shot = self.shown(spec, "ed", use_cpp)
+                if shot.kind == "krylov_ed":  # some solvers do not show their steps
+                    with self.subTest(model=spec.family, use_cpp=use_cpp):
+                        self.assertLess(min(abs(shot.ritz_energies - energy / spins)), 1e-6)
+
+    def test_runs_for_a_start_state(self) -> None:
+        """They have an extra hopping, so that their energies are not shown."""
+        spec, sweeps = SpinModelSpec("bilayer_hubbard", l1=2, l2=1, U=4.0, t_perp=0.0), 5
+        with mock.patch.object(RunNode, "publish_python_variational_sweep") as publish:
+            self.shown(spec, "mps", False)
+        self.assertGreater(publish.call_count, 3)
+        self.assertLessEqual(publish.call_count, 3 * sweeps)  # two trials and the run from the extra start state
 
 
 class TestTensorNetworks(unittest.TestCase):

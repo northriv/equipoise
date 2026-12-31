@@ -1402,6 +1402,7 @@ class _PenalizedFermionGraphAdapter:
         self.allow_lieb_warmup = False
         self.plaquettes: List[List[Tuple[int, str]]] = []
         self._c0, self._h_tab = model.build_pauli_hamiltonian(penalty_weight=penalty_weight)
+        self.phys_const, self.phys_table = model.physical_hamiltonian_pauli_table()
 
     @property
     def const_shift(self) -> float:

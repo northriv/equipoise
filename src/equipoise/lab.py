@@ -110,6 +110,7 @@ from .spin1 import (
 from .stm import (
     RunNode,
     bind_scan_point_index,
+    note_spins,
     scoped_solver_run,
 )
 from .units import coupling_unit, energy_to_mev, field_in_tesla, is_bohr_magneton, noted_g_tensors, single_g_tensor
@@ -4125,7 +4126,7 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         in_plane = in_plane or (spec._dm_acts() and any(abs(d) > 1.0e-15 for d in spec.Dm[:2]))
     keeps_sz = not (in_plane and (tj or spec.is_spin1))  # else the solvers take all S^z together
     empty_list = spec.is_custom_spin_lattice and not spec.custom_bonds and n_count is None  # then `l1` is the number of sites
-    no_ring = graph or spec.is_impurity  # the bath is no lattice, and a list of bonds contains those across the boundary
+    no_ring = graph or (spec.is_impurity and spec.P < 8)  # a list contains the bonds across the boundary; a bath needs three sites for a ring
     used = {
         "n_up": electrons and not spinless_graph,
         "n_down": electrons and not spinless_graph,
@@ -6117,7 +6118,7 @@ def estimate_resources(
             halves = float(sum(chain.half_dimensions))  # all states of each half of the numbering are listed
             others = [chain.trinomial_sector_dim(p, m) for m in range(p)] if p <= 20 else []  # solved to compare the energies
             others = [dim for dim in others if dim <= 220_000]
-            est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0 + halves * (125.0 if HAS_CPP else 250.0)) / (1024.0 * 1024.0))
+            est_mem_mib = max(0.2, (max([s_dim, *others]) * 8.0 * 10.0 + halves * (125.0 if HAS_CPP else 250.0)) / (1024.0 * 1024.0))
             per_state, per_sector = (9.0e-6, 0.005) if HAS_CPP else (1.3e-4, 0.45)
             est_time_s = 0.01 + per_state * (s_dim + sum(others)) + per_sector * (1 + len(others)) + 1.0e-6 * halves
         elif spec.is_tj_lattice:
@@ -6583,6 +6584,7 @@ def _run_experiment_impl(
     if not sel.get("eligible", True):
         return sel
 
+    note_spins(spec._remaining_modes())
     chosen = str(sel["selected_solver"])
     analysis = sel["analysis"]
     if spec.is_bosonic:

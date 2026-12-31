@@ -1410,7 +1410,7 @@ inline RealFsaDmrgCppOut run_real_fsa_dmrg_impl(
             }
             if (run_h) {
                 run_h->publish_variational_sweep(
-                    t_idx, nt, sw + 1, n_sw, e_sw, max_chi_now, static_cast<double>(ns)
+                    t_idx, nt, sw + 1, n_sw, e_sw, static_cast<double>(ns), max_chi_now
                 );
             }
         }

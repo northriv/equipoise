@@ -835,18 +835,19 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
         layers, s_layers = two_layers(2, (1.0, 0.4), (0.5, 0.3), (0.0, 0.0, 0.9), electrons=3)
         chain = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, Jx=1.0, Jy=1.0, Jz=0.0, bc_x="open", **noted)
         for name, spec, model, spins, silent in (
-            ("XX chain", chain, xx, [sum(xx.spin(i, a) for i in range(4)) for a in range(3)], "free_xx_exact"),
-            ("t-J", SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, bc_x="open", J=0.5, t_perp=0.4, J_perp=0.3, n_elec=3, hz=0.9, **noted), layers, s_layers, "sector_exact"),
+            ("XX chain", chain, xx, [sum(xx.spin(i, a) for i in range(4)) for a in range(3)], ("free_xx_exact",)),
+            ("t-J", SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, bc_x="open", J=0.5, t_perp=0.4, J_perp=0.3, n_elec=3, hz=0.9, **noted), layers, s_layers, ("sector_exact", "tpq")),
         ):  # fmt: skip
             unit = ref.CHI_EMU / 4
             moment = sum(x * op for x, op in zip(g[2], spins))
             want = unit * ref.kubo_susceptibility(model.eigh(), moment, moment, beta)
             length = unit * np.dot(g[2], g[2]) * ref.kubo_susceptibility(model.eigh(), spins[2], spins[2], beta)
             self.assertGreater(abs(length / want - 1.0), 5e-3)
-            runs = compare_finite_t_solvers(spec, [temperature], chi_max=81).runs
+            runs = compare_finite_t_solvers(spec, [temperature], chi_max=81, solvers=(*silent, "purification")).runs
             with self.subTest(model=name):
-                self.assertTrue(runs[silent]["eligible"], runs[silent])
-                self.assertIsNone(runs[silent]["chi_zz_emu_per_mol"])
+                for method in silent:
+                    self.assertTrue(runs[method]["eligible"], runs[method])
+                    self.assertIsNone(runs[method]["chi_zz_emu_per_mol"])
                 self.assertAlmostEqual(runs["purification"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=1e-4)  # Trotter steps of the imaginary time
         found = benchmark_purification_gauges(chain, [temperature], include_equal_time_standard=False)
         self.assertEqual(found["reference_kind"], "exact_full_ed")
@@ -902,7 +903,9 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 {"stage": "exchange", "U": 2500.0, "hund": 300.0, "bonds": {"z": {"angle": 90, "t2": 140.0, "t1": 25.0, "t3": -35.0}}},
                 {"stage": "lattice", "family": "jkgamma_j3", "l1": 2, "l2": 2, "boundary": "torus", "B_cubic_T": tuple(field), "solver": "ed", "compute_gap": False},
             ]
-            found = run_downfolding_pipeline({"pipeline": stages}).experimental_observables
+            out = run_downfolding_pipeline({"pipeline": stages})
+            self.assertEqual(out.lattice_spec._unused_input_notes, ())  # no second g tensor beside the one that acts
+            found = out.experimental_observables
             return found["energy_per_site_meV"], np.array(found["magnetic_moment_spin_muB"])
 
         field, along, step = np.array([9.0, 2.0, 5.0]), np.array([0.6, 0.0, -0.8]), 0.02
@@ -955,6 +958,31 @@ class TestImpurityAtFiniteTemperature(unittest.TestCase):
                 scale = np.array([1.0, 1.0, *[ref.CHI_EMU * g.get("g_c", 2.0) ** 2] * 2])
                 with self.subTest(sites=sites, unit=unit, g=g, hz=hz):
                     np.testing.assert_allclose([float(getattr(found, n)[0]) for n in names], scale * np.array(want), rtol=1e-8, atol=1e-10)
+
+    def test_uniform_field_and_free_bath(self) -> None:
+        """Up and down differ in a uniform field, also without a field on the impurity alone; a bath without `U` has a formula of its own."""
+        from equipoise.dmft import solve_finite_t_anderson_impurity
+
+        temperature, turned = 9.0, np.array([[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.6, 0.0, 1.9]])
+        for sites, closed, u, level in ((3, False, 2.0, -1.0), (3, False, 2.5, -0.7), (4, True, 2.5, -0.7)):  # the levels of a ring of three are not +-e
+            for hz in (0.0, 0.5):
+                given = dict(family="anderson_impurity_1d", n_sites=sites, bc_x="periodic" if closed else "open", U=u, eps_f=level, t=0.8, V_hyb=0.5, hz=hz)
+                want = np.array(self.reference(sites, closed, 1.0 / (ref.KB_MEV_PER_K * temperature), u, 0.0, level, 0.8, 0.5, 0.0, hz))
+                for options in ({}, dict(use_cpp=False), dict(spin="down"), dict(compute_susceptibility=False), dict(compute_susceptibility=False, spin="down", use_cpp=False)):
+                    found = solve_finite_t_anderson_impurity([temperature], spec=SpinModelSpec(**given), method="exact_sector_lehmann", n_matsubara=8, **options)
+                    with self.subTest(sites=sites, U=u, hz=hz, options=options):
+                        np.testing.assert_allclose([found.impurity_occupancy[0], found.impurity_double_occupancy[0]], want[:2], atol=1e-9)
+                        self.assertEqual(found.is_particle_hole_symmetric, level == -u / 2 and hz == 0.0)
+                        if options.get("compute_susceptibility", True):
+                            chi = [found.chi_f_local_kubo_emu_per_mol[0], found.chi_imp_incremental_emu_per_mol[0]]
+                            np.testing.assert_allclose(chi, 4.0 * ref.CHI_EMU * want[2:], rtol=1e-8)
+                spec = SpinModelSpec(**given, metadata={"moment_g_tensor": turned.tolist()})
+                run = lambda: solve_finite_t_anderson_impurity([temperature], spec=spec, method="exact_sector_lehmann", n_matsubara=8)  # noqa: E731
+                if hz:  # the response along x and that along z differ
+                    with self.assertRaisesRegex(ValueError, "in-plane entries"):
+                        run()
+                else:
+                    self.assertAlmostEqual(run().chi_f_local_kubo_emu_per_mol[0] / (turned[2] @ turned[2] * ref.CHI_EMU * want[2]), 1.0, delta=1e-8)
 
     def test_inputs_that_the_ensemble_does_not_use(self) -> None:
         """The solver takes all electron numbers together: a given filling is named."""
@@ -1039,6 +1067,26 @@ class TestFieldScans(unittest.TestCase):
         notes = solve_magnetization_plateaus(given, field_grid_h=[0.0, 1.5]).guardrail_warnings
         self.assertTrue(any("is not used" in note for note in notes))
         self.assertFalse(any("is not used" in note for note in solve_magnetization_plateaus(plain, field_grid_h=[0.0, 1.5]).guardrail_warnings))
+
+    def test_every_input_that_the_scan_replaces(self) -> None:
+        """All inputs of a uniform field go, not only `B_cubic`, and no warning names a spin sector or an electron number that the scan set itself."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        honeycomb = dict(family="kitaev_honeycomb", l1=2, l2=2, bc_x="open", bc_y="open", K=1.0)
+        want = scan_field_magnetization(SpinModelSpec(**honeycomb), [0.0, 1.1], solver="ed")["energies"]
+        for field in (dict(h111=0.9), dict(B_cryst=(0.3, 0.5, 0.7)), dict(B_spherical_cryst=(0.9, 0.4, 0.2)), dict(hx=0.6, h111=0.3)):
+            with self.subTest(field=field), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                spec = SpinModelSpec(**honeycomb, **field)
+                self.assertGreater(abs(run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"] - want[0]), 0.01)
+                np.testing.assert_allclose(scan_field_magnetization(spec, [0.0, 1.1], solver="ed")["energies"], want, atol=1e-9)
+        spin1, electrons = dict(family="spin1_haldane_chain", n_sites=3, J=1.0), dict(family="tj_lattice", l1=2, l2=1, J=0.5)
+        for given, axis in itertools.product(
+            (dict(spin1, two_sz=2), dict(spin1, sz_target=1), dict(electrons, n_up=1, n_down=0), dict(electrons, n_elec=2, sz_target=1.0)), ((0.0, 0.0, 1.0), (1.0, 0.0, 0.0))
+        ):  # fmt: skip
+            with self.subTest(given=given, axis=axis), warnings.catch_warnings():
+                warnings.simplefilter("error", UserWarning)
+                scan_field_magnetization(SpinModelSpec(**given), [0.0, 0.7], field_axis=axis, solver="mps" if axis[0] and "tj" in given["family"] else "ed")
 
     def test_spin_1_in_zero_field(self) -> None:
         """A chain with a total spin had the magnetization -1 (ferromagnet) or -1/3 (three sites) in zero field."""
@@ -1208,6 +1256,7 @@ class TestFieldScans(unittest.TestCase):
             ("anisotropic exchange", SpinModelSpec(**triangle, Jz=0.5, metadata=tilted)),
             ("fields of sites", SpinModelSpec(**triangle, metadata={**tilted, **site_fields})),
             ("fields of sites, -z", SpinModelSpec(**triangle, metadata={**along_minus_z, **site_fields})),
+            ("Dm on one bond", SpinModelSpec(**{**graph, "custom_bonds": [(0, 1, 1.0), {"u": 1, "v": 2, "J_xy": 1.0, "Jz": 1.0, "Dm": (0.0, 0.0, 0.5)}]}, metadata=tilted)),
         ):
             for solver in solve_magnetization_plateaus, simulate_plateau_nmr_spectrum:
                 with self.subTest(model=name, solver=solver.__name__), self.assertRaisesRegex(SectorConservationError, "z row of the g tensor"):
@@ -1594,6 +1643,10 @@ class TestFilesAndFlags(unittest.TestCase):
         content = json.loads(path.read_text(encoding="utf-8"))
         for version in ("0.17.1", "0.18.0", "8678f3b"):
             for given, data in zip(content["given"], content[version], strict=True):
+                if version == "0.17.1" and given.get("layer_potentials") and given.get("vacancy_sites"):  # it wrote [0.0] in their place
+                    with self.assertRaisesRegex(ValueError, "layer_potentials length 1 != n_layers 2"):
+                        SpinModelSpec.from_dict(data)
+                    continue
                 with self.subTest(version=version, given=given):
                     found, want = SpinModelSpec.from_dict(data), SpinModelSpec(**given)
                     self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())

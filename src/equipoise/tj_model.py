@@ -75,7 +75,7 @@ import numpy as np
 from .lattice_graph_components import EXTRA_HOPPING, connected_groups, links_between_groups
 from .spin1 import LocalHilbertSpace, LocalOperatorMPO, safe_svd
 from .stm import (
-    current_bound_run,
+    start_state_run,
     stm_check_stopped,
     stm_publish_krylov_step,
     stm_publish_variational_sweep,
@@ -534,6 +534,7 @@ class TJLatticeModel(SpecificationNotes):
         else:
             self.layer_fields = tuple(0.0 for _ in range(self.n_layers))
 
+        self._orig_site_indices = list(range(self.n_sites))
         eps_site = np.zeros(self.n_sites, dtype=np.float64)
         hz_site = np.full(self.n_sites, self.hz, dtype=np.float64)
         for s in range(self.n_sites):
@@ -604,7 +605,8 @@ class TJLatticeModel(SpecificationNotes):
             pos_arr = np.asarray(site_positions, dtype=np.float64)
             if pos_arr.shape[0] != self.n_sites:
                 raise ValueError(f"site_positions rows {pos_arr.shape[0]} != n_sites {self.n_sites}")
-            self.positions = pos_arr
+            pos_arr = pos_arr.reshape(self.n_sites, -1)
+            self.positions = np.pad(pos_arr, ((0, 0), (0, max(0, 3 - pos_arr.shape[1]))))  # x, y, z also for a planar cluster
         else:
             coords = np.zeros((self.n_sites, 3), dtype=np.float64)
             for s in range(self.n_sites):
@@ -1276,7 +1278,8 @@ class TJLatticeModel(SpecificationNotes):
         Returns an isomorphic `custom_mode` `TJLatticeModel` whose 1D site indices `0 .. N - 1`
         correspond to `[mps_to_orig[0], ..., mps_to_orig[N - 1]]` of `self` (e.g. from RCM ordering),
         preserving all 2-site hoppings, exchanges, densities, 3-site correlated-hopping wedges,
-        site potentials (with `mu` already included), and site-dependent `hz` fields.
+        site potentials (with `mu` already included), fields, and positions. The bonds of a lattice remain its
+        in-plane bonds and rungs.
         """
         n = self.n_sites
         m2o = [int(x) for x in mps_to_orig]
@@ -1305,7 +1308,7 @@ class TJLatticeModel(SpecificationNotes):
             three_site_scale=self.three_site_scale,
             site_potentials=p_pots,
             mu=0.0,
-            hz=0.0,
+            hz=self.hz,
             hx=self.hx,
             n_up=self.n_up,
             n_down=self.n_down,
@@ -1313,8 +1316,12 @@ class TJLatticeModel(SpecificationNotes):
             custom_exchange_bonds=p_exch,
             custom_density_bonds=p_dens,
             n_sites_override=n,
+            site_positions=self.positions[m2o],
             label=f"{self.label}_rcm",
         )
+        perm_mod._has_explicit_positions = self._has_explicit_positions or not self.custom_mode
+        perm_mod._complete_lattice = None if self.lattice.custom_mode else self.lattice
+        perm_mod._orig_site_indices = [self._orig_site_indices[old_i] for old_i in m2o]
         perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
         perm_mod.dm_left_out, perm_mod.spin_frame = self.dm_left_out, self.spin_frame
         perm_mod.spec_field, perm_mod.spec_metadata = self.spec_field, self.spec_metadata
@@ -2499,7 +2506,9 @@ class TJLatticeModel(SpecificationNotes):
             extra = [(i, j, x * scale) for i, j in links]
             model.hop_bonds, model.exchange_bonds = [*self.hop_bonds, *extra], [*self.exchange_bonds, *extra]
             mpo = model.build_mpo(penalty_weight=penalty_weight, real_dtype=True)
-            start = solve(mpo, mpo, [start], 3, False)[0]
+            stm_check_stopped()
+            with start_state_run():
+                start = solve(mpo, mpo, [start], 3, False)[0]
         return start
 
     def run_dmrg(
@@ -2831,9 +2840,8 @@ class TJLatticeModel(SpecificationNotes):
                     n_trials=len(init_mps_list),
                     sweep=sw + 1,
                     n_sweeps=n_sw,
-                    energy=e_sw,
-                    energy_per_spin=e_sw / float(ns),
-                    sweep_energies=sw_hist,
+                    energies=sw_hist,
+                    spins=ns,
                     bond_entropies=[],
                     max_bond_dim_used=max_chi_now,
                 )

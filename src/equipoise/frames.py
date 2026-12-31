@@ -84,6 +84,7 @@ from .multilayer_hubbard import (
     _measure_multilayer_observables_on_camps,
 )
 from .single_ion import StageKind
+from .stm import note_spins
 
 
 # ============================================================================
@@ -2105,6 +2106,7 @@ def run_framed_experiment(
     adapter = _PenalizedFermionPauliAdapter(
         num_qubits, h_pen_eff, phys_table=h_phys_eff, phys_const=c_phys_eff
     )
+    note_spins(sp._remaining_modes())
     tot_trials = max(1, int(n_trials))
     adapter.n_trials = tot_trials
 

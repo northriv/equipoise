@@ -34,7 +34,7 @@ from typing import Dict, List, Sequence, Tuple
 import numpy as np
 
 from .stm import (
-    current_bound_run,
+    current_shown_run,
     stm_check_stopped,
     stm_publish_krylov_step,
     stm_publish_variational_sweep,
@@ -840,7 +840,7 @@ class KitaevMagneticHoneycomb:
                         sector_dim=dim,
                         lanczos_iter=j + 1,
                         max_iter=m_steps,
-                        ritz_energy_per_spin=cur_e / max(1, self.P),
+                        ritz_energy=cur_e,
                         residual_norm=res_est,
                     )
                     if bj < 1e-13 or (res_est < tol and abs(cur_e - prev_e) < tol):
@@ -1411,7 +1411,7 @@ class CliffordAugmentedMPS:
             and (h_mag <= 0.55 * j_scale)
         )
         sweep_energies: List[float] = []
-        phys_sweep_ep: List[float] = []
+        phys_sweep_energies: List[float] = []
 
         for sw in range(total_sweeps):
             stm_check_stopped()
@@ -1508,7 +1508,7 @@ class CliffordAugmentedMPS:
                     r_envs[1] = self._contract_right_step(r_envs[2], b_k1, 1)
 
             sweep_energies.append(self.energy)
-            if current_bound_run() is not None:
+            if current_shown_run() is not None:
                 phys_tab = getattr(self.model, "phys_table", None)
                 if phys_tab is not None:
                     e_phys_now = float(getattr(self.model, "phys_const", 0.0)) + float(
@@ -1516,14 +1516,12 @@ class CliffordAugmentedMPS:
                     )
                 else:
                     e_phys_now = float(self.energy)
-                ep_now = e_phys_now / max(1, self.P)
-                phys_sweep_ep.append(ep_now)
+                phys_sweep_energies.append(e_phys_now)
                 stm_publish_variational_sweep(
                     sweep=sw + 1,
                     n_sweeps=total_sweeps,
-                    energy=e_phys_now,
-                    energy_per_spin=ep_now,
-                    sweep_energies=phys_sweep_ep,
+                    energies=phys_sweep_energies,
+                    spins=self.P,
                     bond_entropies=self.bond_entropies,
                     max_bond_dim_used=max(int(t.shape[2]) for t in self.tensors[:-1]),
                     disentangle_moves=self.disentangle_moves,

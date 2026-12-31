@@ -57,7 +57,7 @@ from .jkgamma import (
     stabilizer_renyi_entropy_mps_markov,
 )
 from .lattice_graph_components import EXTRA_HOPPING, connected_groups, links_between_groups, with_sites
-from .stm import stm_check_stopped, stm_publish_krylov_step
+from .stm import start_state_run, stm_check_stopped, stm_publish_krylov_step
 from .units import SpecificationNotes
 
 
@@ -247,7 +247,7 @@ def _lanczos_hermitian_sector(
                             sector_dim=dim,
                             lanczos_iter=total_mv,
                             max_iter=max_matvecs,
-                            ritz_energy_per_spin=cur_e,
+                            ritz_energy=cur_e,
                             residual_norm=res,
                         )
                     if bj < 1e-13 or (res < tol and abs(cur_e - prev_e) < max(tol, 1e-11)):
@@ -2584,7 +2584,8 @@ def start_state_between_groups(
             _PenalizedFermionPauliAdapter(p, deduplicate_pauli_terms(p, [*terms, *extra])),
             chi_max=min(int(chi_max), 16), mode="mps", use_flux_init=False, seed=int(seed), init_tensors=tensors,
         )
-        solver.run(n_sweeps=3, polish_sweeps=0)
+        with start_state_run():
+            solver.run(n_sweeps=3, polish_sweeps=0)
         tensors = solver.tensors
     return with_sites(tensors, empty)
 

@@ -62,6 +62,7 @@ from .spin1 import (
     mps_schmidt_spectrum_at_cut,
     run_local_dmrg_mps,
 )
+from .stm import start_state_run
 
 
 @dataclass
@@ -1170,10 +1171,11 @@ def _start_states(model: BoseHubbardChain, n_target: int, penalty: float, *, chi
         with_hopping, starts = copy.copy(model), seeds[:1]
         for x in EXTRA_HOPPING:
             with_hopping.t = x * max(abs(model.U), abs(model.V))
-            run = run_local_dmrg_mps(
-                with_hopping.build_mpo(u1_penalty_weight=penalty, n_target=n_target, include_mu=False),
-                chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed,
-            )
+            with start_state_run():
+                run = run_local_dmrg_mps(
+                    with_hopping.build_mpo(u1_penalty_weight=penalty, n_target=n_target, include_mu=False),
+                    chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed,
+                )
             starts = [run["mps_tensors"]]
         seeds += starts
     return seeds

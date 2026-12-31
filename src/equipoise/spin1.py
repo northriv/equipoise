@@ -70,7 +70,8 @@ import numpy as np
 
 from .lattice_graph_components import EXTRA_HOPPING, links_between_groups, with_sites
 from .stm import (
-    current_bound_run,
+    current_shown_run,
+    start_state_run,
     stm_check_stopped,
     stm_publish_variational_sweep,
 )
@@ -970,7 +971,7 @@ def run_local_dmrg_mps(
                 ov_r_envs[k] = push_ov_right(ov_r_envs[k + 1], ref_mps[k], mps[k])
 
         sweep_energies: List[float] = []
-        phys_sweep_ep: List[float] = []
+        phys_sweep_energies: List[float] = []
         bond_entropies = [0.0 for _ in range(n - 1)]
         prev_e = float("inf")
         tot_sw = max(1, int(n_sweeps))
@@ -1055,16 +1056,13 @@ def run_local_dmrg_mps(
                     ov_r_envs[i + 1] = push_ov_right(ov_r_envs[i + 2], ref_mps[i + 1], mps[i + 1])
 
             sweep_energies.append(float(e_last))
-            if current_bound_run() is not None:
-                e_phys_sw = float(phys.expectation(mps)) if mpo_phys is not None else float(e_last)
-                ep_sw = e_phys_sw / max(1, n)
-                phys_sweep_ep.append(ep_sw)
+            if current_shown_run() is not None:
+                phys_sweep_energies.append(float(phys.expectation(mps)) if mpo_phys is not None else float(e_last))
                 stm_publish_variational_sweep(
                     sweep=sw + 1,
                     n_sweeps=tot_sw,
-                    energy=e_phys_sw,
-                    energy_per_spin=ep_sw,
-                    sweep_energies=phys_sweep_ep,
+                    energies=phys_sweep_energies,
+                    spins=n,
                     bond_entropies=bond_entropies,
                     max_bond_dim_used=max(int(t.shape[2]) for t in mps[:-1]),
                     disentangle_moves=0,
@@ -2568,9 +2566,10 @@ class Spin1HaldaneChain:
             starts: List[List[np.ndarray]] = []  # first a random state
             for x in EXTRA_HOPPING:
                 mpo = self.build_mpo(u1_penalty_weight=penalty, sz_sector=sz_sec, links=[(i, j, x * largest) for i, j in links])
-                run = run_local_dmrg_mps(
-                    mpo, chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed
-                )
+                with start_state_run():
+                    run = run_local_dmrg_mps(
+                        mpo, chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed
+                    )
                 starts = [run["mps_tensors"]]
             seeds.append(with_sites(starts[0], self.vacancy_sites, state=1))  # the removed sites again, in the state m = 0
         return seeds

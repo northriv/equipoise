@@ -359,6 +359,7 @@ class TestNoInputIsDropped(unittest.TestCase):
         two, three, free = dict(tj, n_layers=2), dict(tj, n_layers=3), dict(family="tj_lattice", l1=2, l2=1, n_elec=2)
         hubbard, spins, boson = dict(family="hubbard_1d", n_sites=4), dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), dict(family="bose_hubbard_1d", n_sites=3)
         spin1, impurity = dict(family="spin1_haldane_chain", n_sites=3), dict(family="anderson_impurity_1d", n_sites=3)
+        ring = dict(impurity, n_sites=4)  # a bath of three sites can be closed to a ring
         triangle, plane = dict(family="triangular_2d", l1=2, l2=2), dict(family="hubbard_2d", l1=2, l2=2)
         graph, spinless, spin_graph, tj_graph = (VARIANTS[k] for k in ("fermion bonds", "spinless bonds", "spin bonds", "tj bonds"))
         fields = [[0.0, 0.0, 0.3], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
@@ -377,7 +378,7 @@ class TestNoInputIsDropped(unittest.TestCase):
             ("optimize_1d_ordering", True, hubbard, graph), ("spectral_eta", 0.3, hubbard, impurity), ("eta", 0.3, hubbard, impurity),
             ("g_ab", 1.5, boson, spins), ("g_c", 1.5, spinless, spins), ("mu_b", 1.5, boson, spins),
             ("l1", 4, graph, tj), ("l1", 5, spins, triangle), ("l2", 2, hubbard, triangle), ("l2", 2, graph, triangle), ("l3", 3, triangle, tj),
-            ("bc_x", "periodic", graph, spins), ("bc_x", "periodic", impurity, spins), ("bc_y", "periodic", graph, triangle), ("boundary", "periodic", graph, spins), ("boundary", "periodic", impurity, spins),
+            ("bc_x", "periodic", graph, spins), ("bc_x", "periodic", impurity, ring), ("bc_y", "periodic", graph, triangle), ("boundary", "periodic", graph, spins), ("boundary", "periodic", impurity, ring),
             ("V_imp", 0.3, hubbard, dict(hubbard, impurity_site=1)), ("V_imp", 0.3, spins, dict(tj, impurity_site=1)),
             ("Dm", (0.1, 0.2, 0.3), tj_graph | {"custom_bonds": None}, tj),
             ("metadata", {"local_fields": fields}, hubbard, spins), ("metadata", {"layer_fields": [0.3, 0.1]}, spins, two), ("metadata", {"onsite_potentials": [0.3, 0.1, 0.2, 0.4]}, hubbard, graph),

@@ -801,6 +801,7 @@ class RunNode(XNodeBase):
         self._stop_event = threading.Event()
         self._py_revision = 1
         self._py_commits = 0
+        self.spins = 0  # spins (or electron modes) of the model, by which energies "per spin" are divided; 0: the number that the solver gives
         self._cpp_handle = (
             _cpp.StmRunHandleCpp(rid, self.family, self.solver) if _cpp is not None else None
         )
@@ -924,9 +925,8 @@ class RunNode(XNodeBase):
         *,
         sweep: int,
         n_sweeps: int,
-        energy: float,
-        energy_per_spin: float,
-        sweep_energies: Sequence[float],
+        energies: Sequence[float],
+        spins: int,
         bond_entropies: Sequence[float],
         max_bond_dim_used: int,
         disentangle_moves: int = 0,
@@ -934,7 +934,10 @@ class RunNode(XNodeBase):
         n_trials: int = 1,
         point_index: int | None = None,
     ) -> None:
+        """`energies`: total energies after the sweeps of this run; `spins`: counted by the solver, with the modes of removed sites."""
         self.check_stopped()
+        sweep_energies = np.asarray(energies, dtype=np.float64) / max(1, self.spins or spins)
+        energy, energy_per_spin = float(energies[-1]), float(sweep_energies[-1])
         be_arr = np.asarray(bond_entropies, dtype=np.float64)
         half_s = float(be_arr[len(be_arr) // 2]) if len(be_arr) > 0 else 0.0
         max_s = float(np.max(be_arr)) if len(be_arr) > 0 else 0.0
@@ -951,9 +954,9 @@ class RunNode(XNodeBase):
                     bds = np.array(cur["max_bond_dims"], dtype=np.int32, copy=True)
                     sts = list(cur.get("states", ("pending",) * n))
 
-                    if math.isnan(float(ens[point_index])) or float(energy) <= float(ens[point_index]) or trial == 0:
-                        ens[point_index] = float(energy)
-                        eps[point_index] = float(energy_per_spin)
+                    if math.isnan(float(ens[point_index])) or energy <= float(ens[point_index]) or trial == 0:
+                        ens[point_index] = energy
+                        eps[point_index] = energy_per_spin
                         hs[point_index] = half_s
                         ms[point_index] = max_s
                     bds[point_index] = max(int(bds[point_index]), int(max_bond_dim_used))
@@ -971,11 +974,7 @@ class RunNode(XNodeBase):
                     cur["active_point_index"] = int(point_index)
             else:
                 prev_best = float(cur.get("best_energy_per_spin", float("nan")))
-                best_ep = (
-                    float(energy_per_spin)
-                    if math.isnan(prev_best)
-                    else min(prev_best, float(energy_per_spin))
-                )
+                best_ep = energy_per_spin if math.isnan(prev_best) else min(prev_best, energy_per_spin)
                 cur["kind"] = "variational_sweeps"
                 cur["status"] = "running"
                 cur["phase"] = f"trial_{trial + 1}/{max(1, n_trials)}_sweep_{sweep}/{max(1, n_sweeps)}"
@@ -1035,23 +1034,24 @@ class RunNode(XNodeBase):
         sector_dim: int,
         lanczos_iter: int,
         max_iter: int,
-        ritz_energy_per_spin: float,
+        ritz_energy: float,
         residual_norm: float,
         stage: str = "ground_state",
         point_index: int | None = None,
     ) -> None:
         self.check_stopped()
+        ritz_energy_per_spin = float(ritz_energy) / max(1, self.spins)
         with self._lock:
             cur = dict(self._py_payload)
             prev_ritz = list(cur.get("ritz_energies", ()))
-            prev_ritz.append(float(ritz_energy_per_spin))
+            prev_ritz.append(ritz_energy_per_spin)
             if cur.get("kind") == "parameter_scan" and point_index is not None:
                 n = len(cur.get("values", ()))
                 if 0 <= point_index < n:
                     eps = np.array(cur["energies_per_spin"], dtype=np.float64, copy=True)
                     gens = np.array(cur["generations"], dtype=np.int32, copy=True)
                     sts = list(cur.get("states", ("pending",) * n))
-                    eps[point_index] = float(ritz_energy_per_spin)
+                    eps[point_index] = ritz_energy_per_spin
                     gens[point_index] += 1
                     sts[point_index] = f"lanczos({lanczos_iter})"
                     cur["energies_per_spin"] = _freeze_array(eps)
@@ -1314,7 +1314,7 @@ class RunNode(XNodeBase):
             if isinstance(obs, Mapping):
                 updates["final_scalars"] = _extract_scalar_observables(obs)
                 e_final = obs.get("energy_per_spin")
-                if isinstance(e_final, (int, float)) and "best_energy_per_spin" in self._py_payload:
+                if isinstance(e_final, (int, float)) and self.take_snapshot().kind == "variational_sweeps":
                     # Sweep energies of unfinished trials can belong to another particle number: keep the returned value
                     updates["best_energy_per_spin"] = float(e_final)
             if isinstance(result.get("points"), list) and result["points"]:
@@ -1376,6 +1376,12 @@ class RunNode(XNodeBase):
             cpp_commits = int(cpp_snap.get("stm_commits", 0))
             if cpp_snap.get("kind", "idle") != "idle":
                 merged["backend"] = "cpp20_kamestm"
+                if self.spins and cpp_snap["kind"] in ("variational_sweeps", "krylov_ed"):
+                    for k in ("best_energy_per_spin", "current_energy_per_spin", "sweep_energies", "ritz_energy_per_spin", "ritz_energies"):
+                        if k in cpp_snap:
+                            cpp_snap[k] = cpp_snap[k] * (cpp_snap["energy_norm_divisor"] / self.spins)
+                if py_pl.get("status") == "done" and "best_energy_per_spin" in py_pl:
+                    cpp_snap.pop("best_energy_per_spin", None)
                 for k, v in cpp_snap.items():
                     if k in ("run_id", "family", "solver", "status", "provisional") and py_pl.get("status") in (
                         "done",
@@ -1617,6 +1623,33 @@ def current_bound_run() -> RunNode | None:
     return getattr(_TLS_RUN, "run_node", None)
 
 
+def current_shown_run() -> RunNode | None:
+    """The bound run, None within `start_state_run()`."""
+    return None if getattr(_TLS_RUN, "start_state_run", False) else current_bound_run()
+
+
+@contextlib.contextmanager
+def start_state_run() -> Iterator[None]:
+    """The runs inside prepare a start state, with a changed Hamiltonian: the live view does not show their energies."""
+    node, outer = current_bound_run(), getattr(_TLS_RUN, "start_state_run", False)
+    _TLS_RUN.start_state_run = True
+    if _cpp is not None:
+        _cpp.set_thread_run_handle(None)
+    try:
+        yield
+    finally:
+        _TLS_RUN.start_state_run = outer
+        if _cpp is not None and node is not None and not outer:
+            _cpp.set_thread_run_handle(node._cpp_handle)
+
+
+def note_spins(count: int) -> None:
+    """The number of spins (or electron modes) of the model that is solved next, by which the live view divides energies "per spin"."""
+    node = current_bound_run()
+    if node is not None:
+        node.spins = int(count)
+
+
 def current_scan_point_index() -> int | None:
     return getattr(_TLS_RUN, "scan_point_index", None)
 
@@ -1642,23 +1675,21 @@ def stm_publish_variational_sweep(
     *,
     sweep: int,
     n_sweeps: int,
-    energy: float,
-    energy_per_spin: float,
-    sweep_energies: Sequence[float],
+    energies: Sequence[float],
+    spins: int,
     bond_entropies: Sequence[float],
     max_bond_dim_used: int,
     disentangle_moves: int = 0,
     trial: int = 0,
     n_trials: int = 1,
 ) -> None:
-    node = current_bound_run()
+    node = current_shown_run()
     if node is not None:
         node.publish_python_variational_sweep(
             sweep=sweep,
             n_sweeps=n_sweeps,
-            energy=energy,
-            energy_per_spin=energy_per_spin,
-            sweep_energies=sweep_energies,
+            energies=energies,
+            spins=spins,
             bond_entropies=bond_entropies,
             max_bond_dim_used=max_bond_dim_used,
             disentangle_moves=disentangle_moves,
@@ -1696,7 +1727,7 @@ def stm_publish_krylov_step(
     sector_dim: int,
     lanczos_iter: int,
     max_iter: int,
-    ritz_energy_per_spin: float,
+    ritz_energy: float,
     residual_norm: float,
     stage: str = "ground_state",
 ) -> None:
@@ -1706,7 +1737,7 @@ def stm_publish_krylov_step(
             sector_dim=sector_dim,
             lanczos_iter=lanczos_iter,
             max_iter=max_iter,
-            ritz_energy_per_spin=ritz_energy_per_spin,
+            ritz_energy=ritz_energy,
             residual_norm=residual_norm,
             stage=stage,
             point_index=current_scan_point_index(),
