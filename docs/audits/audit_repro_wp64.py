@@ -293,8 +293,10 @@ def v42_9():
             warnings.simplefilter("always")
             try: e = run_experiment(_from(saved), solver="ed", compute_gap=False)["observables"]["energy"]
             except ValueError: e = np.nan
-        said = any("not used" in str(w.message) for w in seen)
+        text = [str(w.message) for w in seen if "not used" in str(w.message)]; shown = [m for m in text if "of the saved specification" in m]; said = len(text) > len(shown)
         if not abs(e-want) < 1e-9 or said != bool(said0): bad.append(f"saved {base['family']} with {more}: energy {e:.6f}, {'a' if said else 'no'} warning; the constructor gives {want:.6f}, {'a' if said0 else 'no'} warning")
+        made = _spec(**{**base, **({"n_layers": 3} if "layers" in more else more)}).to_dict(); false = [m for m in shown if made[m.split("=")[0]] == saved[m.split("=")[0]]]   # a value that the file only shows (n_layers=1 beside the new l3=2) is named when the model has another one
+        if false: bad.append(f"saved {base['family']} with {more}: {false}, but the model has this value")
     for base in (H4, dict(family="bilayer_hubbard", l1=2, l2=1), dict(family="kondo_lattice_1d", n_sites=2), dict(family="tj_1d", n_sites=4, n_elec=2)):   # a saved model without its spin sector is the model without one
         want = solve(base)[0]; d = {k: v for k, v in _spec(**base, two_sz=2).to_dict().items() if k != "two_sz"}; e = run_experiment(_from(d), solver="ed", compute_gap=False)["observables"]["energy"]; n += 1
         if not abs(e-want) < 1e-9: bad.append(f"saved {base['family']} without two_sz: energy {e:.6f}; the constructor without two_sz gives {want:.6f}")
