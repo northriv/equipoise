@@ -89,6 +89,7 @@ from .units import (
     coupling_unit,
     energy_to_mev,
     field_in_tesla,
+    is_bohr_magneton,
     van_vleck_part,
 )
 
@@ -678,6 +679,14 @@ class TJLatticeModel(SpecificationNotes):
     # of the object (a rotation about z); None stands for the same axes.
     spin_frame: np.ndarray | None = None
 
+    # The inputs of the specification for the field and the g tensors, and the field (hx, hz) on the spins that they give.
+    spec_field: Tuple[Dict[str, Any], Tuple[float, float]] | None = None
+
+    def _given_field(self) -> Dict[str, Any]:
+        """The inputs of the specification for the field, as long as this object has the field that they give; otherwise empty."""
+        inputs, on_spins = self.spec_field or ({"B_cubic": ()}, None)
+        return inputs if on_spins == (self.hx, self.hz) and any(inputs["B_cubic"]) else {}
+
     def _refuse_dm(self, function: str) -> None:
         if self.dm_left_out is not None:
             raise ValueError(
@@ -961,8 +970,8 @@ class TJLatticeModel(SpecificationNotes):
 
     def to_spec(self) -> Any:
         """
-        This model as a `SpinModelSpec`. The field is the effective one: `hx` and `hz` contain the g tensor and `mu_b`. A model that
-        comes from a specification gets its field back in the direction that it has there (`spin_frame`).
+        This model as a `SpinModelSpec`. A model that comes from a specification gets back the field, `mu_b` and the g tensor that are
+        given there. Otherwise the field is the effective one: `hx` and `hz` contain the g tensor and `mu_b`.
         """
         self._refuse_dm("TJLatticeModel.to_spec")
         from .lab import SpinModelSpec
@@ -983,7 +992,14 @@ class TJLatticeModel(SpecificationNotes):
                 "can only hold a uniform field and fields of whole layers."
             )
         frame = np.eye(3, dtype=np.float64) if self.spin_frame is None else np.asarray(self.spin_frame, dtype=np.float64)
-        field_out = tuple(float(x) for x in frame @ np.array([self.hx, 0.0, hz_out], dtype=np.float64))
+        field_out = dict(self._given_field()) if hz_out == self.hz else {}
+        if field_out:
+            meta = {**{key: value for key, value in meta.items() if key != "moment_g_tensor"}, **field_out.pop("metadata")}
+        elif abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
+            field_out = {"B_cubic": tuple(float(x) for x in frame @ np.array([self.hx, 0.0, hz_out], dtype=np.float64))}
+        numbers = {"n_up": self.n_up, "n_down": self.n_down, "n_elec": self.n_elec}
+        if self.hx != 0.0 and self.n_up - self.n_down in (0, 1):  # the usual numbers; in a field along x only their sum counts
+            numbers = {"n_elec": self.n_elec}
         if self.custom_mode:
             custom_bonds_out: List[Any] = []
             if not self._derived_custom_exchange:
@@ -999,20 +1015,16 @@ class TJLatticeModel(SpecificationNotes):
                 "alpha_nn": self.alpha_nn,
                 "include_three_site": self.include_three_site,
                 "three_site_scale": self.three_site_scale,
-                "n_up": self.n_up,
-                "n_down": self.n_down,
-                "n_elec": self.n_elec,
+                **numbers,
                 "custom_hoppings": [(int(u), int(v), float(tv)) for u, v, tv in self.hop_bonds],
                 "custom_bonds": custom_bonds_out,
                 "cluster_preset": self.label,
             }
             if self.U_parent_input is not None and (self.include_three_site or self._derived_custom_exchange):
                 spec_kw_c["U_parent"] = self.U_parent_input
-            if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
-                spec_kw_c["B_cubic"] = field_out
             if self._has_explicit_positions or not np.array_equal(self.positions[:, 0], np.arange(self.n_sites)):  # e.g. after a removed site
                 spec_kw_c["site_positions"] = self.positions.tolist()
-            return SpinModelSpec(**spec_kw_c, metadata=meta)
+            return SpinModelSpec(**spec_kw_c, **field_out, metadata=meta)
 
         spec_kw: Dict[str, Any] = {
             "family": "tj_lattice",
@@ -1030,9 +1042,7 @@ class TJLatticeModel(SpecificationNotes):
             "three_site_scale": self.three_site_scale,
             "delta_eps_inner": self.delta_eps_inner,
             "mu": self.mu,
-            "n_up": self.n_up,
-            "n_down": self.n_down,
-            "n_elec": self.n_elec,
+            **numbers,
         }
         if self._explicit_J:
             spec_kw["J"] = self.J
@@ -1046,11 +1056,9 @@ class TJLatticeModel(SpecificationNotes):
             spec_kw["U_parent"] = self.U_parent_input
         if self._explicit_layer_potentials:
             spec_kw["layer_potentials"] = list(self.layer_potentials)
-        if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
-            spec_kw["B_cubic"] = field_out
         if self._has_explicit_positions:
             spec_kw["site_positions"] = self.positions.tolist()
-        return SpinModelSpec(**spec_kw, metadata=meta)
+        return SpinModelSpec(**spec_kw, **field_out, metadata=meta)
 
     # ------------------------------------------------------------------
     # Graded Jordan-Wigner `d = 3` Finite-State-Automaton MPO Builder
@@ -1297,11 +1305,15 @@ class TJLatticeModel(SpecificationNotes):
             label=f"{self.label}_rcm",
         )
         perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
-        perm_mod.dm_left_out, perm_mod.spin_frame, perm_mod.spec_metadata = self.dm_left_out, self.spin_frame, self.spec_metadata
+        perm_mod.dm_left_out, perm_mod.spin_frame = self.dm_left_out, self.spin_frame
+        perm_mod.spec_field, perm_mod.spec_metadata = self.spec_field, self.spec_metadata
         return perm_mod
 
     def applied_field_tesla(self, energy_scale_meV: float, g_tensors: np.ndarray) -> np.ndarray:
-        """The uniform field in T on the axes of the magnetic moments, whose g tensor is given."""
+        """The uniform applied field in T on the axes of the magnetic moments, whose g tensor is given."""
+        given = self._given_field()
+        if given and is_bohr_magneton(float(energy_scale_meV) * float(given.get("mu_b", 1.0))):
+            return np.array(given["B_cubic"], dtype=np.float64)
         on_spins = float(energy_scale_meV) * np.array([self.hx, 0.0, self.hz])
         if self.spin_frame is not None:
             on_spins = np.asarray(self.spin_frame, dtype=np.float64) @ on_spins

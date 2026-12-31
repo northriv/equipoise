@@ -135,6 +135,11 @@ def single_g_tensor(tensors: np.ndarray) -> np.ndarray:
     return tensors[0].copy()
 
 
+def is_bohr_magneton(mu_b_meV: float) -> bool:
+    """Whether the `mu_b` of a field term, in meV per unit of the field, is the Bohr magneton in meV/T: the field is then in T."""
+    return abs(float(mu_b_meV) / MUB_MEV_PER_T - 1.0) < 1.0e-3
+
+
 def field_in_tesla(on_spins_meV: np.ndarray, g_tensors: np.ndarray, noted_T: Any = None) -> np.ndarray:
     """
     The field `B` in T that acts on the spins as `-(mu_B B g) . S = -on_spins . S`. `on_spins_meV` and `g_tensors` may be given for each

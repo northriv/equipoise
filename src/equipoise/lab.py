@@ -112,7 +112,7 @@ from .stm import (
     bind_scan_point_index,
     scoped_solver_run,
 )
-from .units import MUB_MEV_PER_T, coupling_unit, energy_to_mev, field_in_tesla, noted_g_tensors, single_g_tensor
+from .units import coupling_unit, energy_to_mev, field_in_tesla, is_bohr_magneton, noted_g_tensors, single_g_tensor
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -1512,10 +1512,15 @@ class SpinModelSpec:
     def to_tj_model(self) -> TJLatticeModel:
         """
         The t-J model object. It has no term for `Dm`: its solvers refuse a specification in which `Dm` acts. It has the
-        transverse field along x, and keeps the rotation to the axes of the specification in `spin_frame`.
+        transverse field along x, and keeps the rotation to the axes of the specification in `spin_frame` and the inputs of the
+        field in `spec_field`.
         """
         self._require_family("to_tj_model", "tj_lattice")
         model = self._tj_model_without_dm()
+        given, meta = self._effective_explicit_keys(), self.metadata if isinstance(self.metadata, Mapping) else {}
+        inputs = {key: getattr(self, key) for key in ("mu_b", "g_ab", "g_c") if key in given or getattr(self, key) != 1.0}
+        noted = {key: meta[key] for key in ("g_tensor_override", "moment_g_tensor") if meta.get(key) is not None}
+        model.spec_field = ({"B_cubic": self.resolved_b_cubic(), **inputs, "metadata": noted}, (model.hx, model.hz))
         model.dm_left_out = self.Dm if self._dm_acts() else None
         b_eff = float(self.mu_b) * (np.asarray(self.resolved_b_cubic(), dtype=np.float64) @ self.resolved_g_tensor())
         b_perp = math.hypot(float(b_eff[0]), float(b_eff[1]))
@@ -2170,7 +2175,7 @@ class SpinModelSpec:
         """
         field = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
         to_meV = float(energy_scale_meV) * float(self.mu_b)
-        if np.any(field) and abs(to_meV / MUB_MEV_PER_T - 1.0) < 1.0e-3:
+        if np.any(field) and is_bohr_magneton(to_meV):
             return field
         on_spins = to_meV * (field @ self.resolved_g_tensor())
         if g_tensors.ndim == 3 and self.is_custom_spin_lattice and not np.allclose(g_tensors, g_tensors[0], rtol=0.0, atol=1.0e-12):
