@@ -4,7 +4,8 @@
 - `V42-9`: files edited by hand, flags of the command line, copies and native objects against the constructor with all inputs;
 - `V42-10`: the antisymmetric exchange of the t-J model on more than two sites, and on lists of bonds;
 - `V42-11`: inputs that finite-temperature and other solvers lost (removed sites, g factors, the direction of a field);
-- `V42-12`: functions that ignored the family of the specification.
+- `V42-12`: functions that ignored the family of the specification;
+- entries of lists of bonds, and inputs that act on nothing; the finite-temperature impurity solver; rings of two sites.
 
 The references are `exact_reference` (no import from the package) and the closed forms named in the tests.
 """
@@ -541,7 +542,6 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 np.testing.assert_allclose(np.asarray(r.chi_kubo_tensor_emu_per_mol)[0], ref.CHI_EMU * np.array(chi), atol=2e-4 * ref.CHI_EMU * np.max(chi))
                 self.assertGreater(abs(moment[1]), 0.05)  # the direction matters here
 
-
     def test_tj_susceptibility(self) -> None:
         """`run_tj_thermodynamics` used g = 2, and the comparison of solvers the column of the g tensor in place of its row."""
         from equipoise.cross_check import compare_finite_t_solvers
@@ -580,7 +580,6 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                     found = compare_finite_t_solvers(spec, [temperature], solvers=("sector_exact", "purification"), chi_max=81).runs
                     self.assertAlmostEqual(found["sector_exact"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=1e-9)
                     self.assertAlmostEqual(found["purification"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=2e-4)
-
 
     def test_spin_components_of_the_tj_model(self) -> None:
         """The spins themselves had been given on axes turned with the transverse field; the moments were right."""
@@ -700,7 +699,6 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
             if e is not None:
                 self.assertAlmostEqual(float(want), ref.thermal_scalars(e, 1.0 / (ref.KB_MEV_PER_K * temperature))["U"] / spec.resolved_n_sites(), places=7)
 
-
     def test_comparisons_with_a_tilted_g_tensor(self) -> None:
         """
         A method that knows only S^z has no susceptibility along z if the z row of g has in-plane entries: the comparisons gave it
@@ -761,7 +759,6 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
         found = run_experiment(SpinModelSpec(**chain, hz=0.4, metadata={"g_tensor_override": tilted}), solver="ed", compute_gap=False)["observables"]
         self.assertIsNone(found["magnetic_moment_total_muB"])
 
-
     def test_moment_of_a_downfolded_honeycomb_model(self) -> None:
         """The field term of a model of distorted ions had the mean g factors about [111], the moment the whole g tensor: it was not -dE/dB."""
         from equipoise.downfolding import run_downfolding_pipeline
@@ -783,6 +780,73 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
                 slope = (solve(crystal_field, field + step * along)[0] - solve(crystal_field, field - step * along)[0]) / (2 * step)
                 self.assertGreater(abs(moment), 0.1)
                 self.assertAlmostEqual(-slope / ref.MU_B_MEV_PER_T, moment, delta=1e-4)  # analytic: Hellmann-Feynman
+
+
+class TestImpurityAtFiniteTemperature(unittest.TestCase):
+    """`V42-11`: `solve_finite_t_anderson_impurity` took the numbers of the specification as meV, g = 2, and half of a uniform field."""
+
+    @staticmethod
+    def reference(sites, closed, beta, u, u_bath, level, hop, hyb, h_imp, h):
+        """All states of all electron numbers. Site 0 is the impurity; `h` is the field on all sites, `h_imp` that on site 0 alone."""
+
+        def solve(first):
+            terms = []
+            for i in range(first, sites):
+                terms += [(level if i == 0 else 0.0, ref.number(m)) for m in (2 * i, 2 * i + 1)]
+                terms.append((u if i == 0 else u_bath, ref.number(2 * i) + ref.number(2 * i + 1)))
+            bonds = [(0, 1, hyb)][first:] + [(i, i + 1, hop) for i in range(1, sites - 1)] + ([(1, sites - 1, hop)] if closed else [])
+            terms += [t for i, j, a in bonds for s in (0, 1) for t in ref.hop(2 * i + s, 2 * j + s, -a)]
+            orbitals = [(2 * i, 2 * i + 1) for i in range(first, sites)]
+            fock = ref.FockModel(2 * sites, terms + zeeman(orbitals, [h + (h_imp if i == 0 else 0.0) for i in range(first, sites)]))
+            s_z = total_spin(fock, orbitals)[2]
+            return fock, ref.kubo_susceptibility(fock.eigh(), s_z, s_z, beta)
+
+        (fock, chi), (_, chi_bath) = solve(0), solve(1)  # without the impurity its levels are empty states that do not change chi
+        s_0 = total_spin(fock, [(0, 1)])[2]
+        mean = lambda ops: ref.thermal_average(fock.eigh(), fock.operator(ops), beta)  # noqa: E731
+        return mean([(1.0, ref.number(0)), (1.0, ref.number(1))]), mean([(1.0, ref.number(0) + ref.number(1))]), ref.kubo_susceptibility(fock.eigh(), s_0, s_0, beta), chi - chi_bath
+
+    def test_occupations_and_susceptibilities(self) -> None:
+        from equipoise.dmft import solve_finite_t_anderson_impurity
+
+        names = ("impurity_occupancy", "impurity_double_occupancy", "chi_f_local_kubo_emu_per_mol", "chi_imp_incremental_emu_per_mol")
+        couplings = dict(U=2.5, U_bath=0.6, eps_f=-1.1, t=0.8, V_hyb=0.5, hz_imp=0.3)
+        for sites, bc, unit, in_mev, g, temperature in (
+            (3, "open", "meV", 1.0, dict(g_ab=1.7, g_c=2.6), 9.0), (4, "periodic", "K", ref.KB_MEV_PER_K, {}, 2.0), (2, "open", "meV", 1.0, dict(g_ab=1.0, g_c=1.0), 30.0),
+        ):  # fmt: skip
+            for hz in (0.0, 0.4):
+                spec = SpinModelSpec(family="anderson_impurity_1d", n_sites=sites, bc_x=bc, hz=hz, **couplings, **g, metadata={"energy_unit": unit})
+                values = [in_mev * couplings[k] for k in ("U", "U_bath", "eps_f", "t", "V_hyb", "hz_imp")]
+                field = in_mev * hz * g.get("g_c", 1.0)  # definition: without a given g tensor `hz` multiplies the spin
+                want = self.reference(sites, bc == "periodic", 1.0 / (ref.KB_MEV_PER_K * temperature), *values, field)
+                found = solve_finite_t_anderson_impurity([temperature], spec=spec, method="exact_sector_lehmann", n_matsubara=8)
+                scale = np.array([1.0, 1.0, *[ref.CHI_EMU * g.get("g_c", 2.0) ** 2] * 2])
+                with self.subTest(sites=sites, unit=unit, g=g, hz=hz):
+                    np.testing.assert_allclose([float(getattr(found, n)[0]) for n in names], scale * np.array(want), rtol=1e-8, atol=1e-10)
+
+    def test_inputs_that_the_ensemble_does_not_use(self) -> None:
+        """The solver takes all electron numbers together: a given filling is named."""
+        from equipoise.dmft import solve_finite_t_anderson_impurity
+
+        spec = SpinModelSpec(family="anderson_impurity_1d", n_sites=2, U=4.0, n_elec=2)
+        with self.assertWarnsRegex(UserWarning, "n_elec"):
+            solve_finite_t_anderson_impurity([20.0], spec=spec, method="exact_sector_lehmann", n_matsubara=8)
+
+
+class TestRingsOfTwoSites(unittest.TestCase):
+    """Two sites have one bond, also with a periodic boundary (as in the spin-1/2 models); spin-1 and boson chains counted it twice."""
+
+    def test_energies(self) -> None:
+        # analytic: J (S(S + 1) - 4) / 2 of two spins 1, and (U - sqrt(U^2 + 16 t^2)) / 2 of two bosons
+        for given, want in (
+            (dict(family="spin1_haldane_chain", n_sites=2, J=1.0), -2.0), (dict(family="bose_hubbard_1d", n_sites=2, U=2.0, t=1.0, n_bosons=2, n_max=2), 1.0 - math.sqrt(5.0)),
+            (dict(family="heisenberg_xyz_chain", n_sites=2, J=1.0), -0.75), (dict(family="hubbard_1d", n_sites=2, U=2.0, n_elec=2), 1.0 - math.sqrt(5.0)),
+        ):  # fmt: skip
+            for bc in ("open", "periodic"):
+                for solver in ("ed", "mps"):
+                    with self.subTest(family=given["family"], bc=bc, solver=solver):
+                        energy = run_experiment(SpinModelSpec(**given, bc_x=bc), solver=solver, compute_gap=False)["observables"]["energy"]
+                        self.assertAlmostEqual(energy, want, places=8)
 
 
 class TestOneFamilyOnly(unittest.TestCase):
@@ -1061,6 +1125,15 @@ class TestCopies(unittest.TestCase):
             (dict(family="tj_1d", l1=3, bc_x="open", n_elec=2), [dict(J=0.7), dict(l1=4)]),
             (dict(family="hubbard_1d", n_sites=3, n_elec=3, two_sz=1, hz=0.4), [dict(U=2.0), dict(two_sz=3), dict(hz=None), dict(n_elec=2, two_sz=2)]),
             (dict(family="kondo_lattice_1d", n_sites=2, bc_x="open", n_elec=1, two_sz=3), [dict(J_K=1.0), dict(two_sz=1), dict(J_H=0.4)]),
+            # What follows from the name of a family (one chain, two or three layers, the boundary of the toric code) goes with that name
+            (dict(family="tj_1d", l1=4, J=0.4), [dict(family="tj_2d", l1=2, l2=2)]),
+            (dict(family="bilayer_tj", l1=2, l2=1, J=0.4), [dict(family="tj_2d")]),
+            (dict(family="trilayer_hubbard", l1=2, l2=1, U=4.0), [dict(family="multilayer_hubbard")]),
+            (dict(family="toric_code_2d", l1=2, l2=2), [dict(family="kitaev_honeycomb")]),
+            (dict(family="spin1_haldane_chain", n_sites=3), [dict(family="heisenberg_xyz_chain")]),
+            # The fields of different names add up
+            (dict(**chain, J=1.0, hz=2.0), [dict(h111=0.3), dict(B_cryst=(0.3, 0.2, 0.0))]),
+            (dict(**chain, J=1.0, h111=2.0), [dict(hz=0.3), dict(hx=0.4), dict(B_cubic=(0.3, 0.0, 0.4))]),
         ]  # fmt: skip
         for given, changes in cases:
             spec, meta = SpinModelSpec(**given), {"note": "copy"}
@@ -1120,14 +1193,11 @@ class TestCopies(unittest.TestCase):
                 if (name, value) != ("n_holes", None):  # one hole is the default
                     self.assertGreater(float(np.max(np.abs(self.numbers(spec) - want))), 1e-3, name)
                 copies = [dataclasses.replace(spec, **{name: value}), dataclasses.replace(loaded, **{name: value}), spec.with_param(name, value)]
+                copies.append(SpinModelSpec.from_dict({**saved(spec), name: value}))  # a file that shows the entry of `metadata` in its place
                 for copy_ in copies:
                     with self.subTest(name=name, value=value):
                         np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
                         self.assertEqual(copy_._unused_input_notes, plain._unused_input_notes)  # nothing about an entry that is gone
-                if value is not None:  # a file with both: the entry in `metadata` is named
-                    edited = SpinModelSpec.from_dict({**json.loads(json.dumps(spec.to_dict())), name: value})
-                    np.testing.assert_allclose(self.numbers(edited), want, rtol=0, atol=1e-9, err_msg=name)
-                    self.assertIn(f"metadata['{name}']", " ".join(edited._unused_input_notes))
             if name != "include_three_site":  # two new values that contradict each other
                 both = dataclasses.replace(spec, **{name: new}, metadata={name: 3})
                 self.assertIn(f"metadata['{name}']", " ".join(both._unused_input_notes))
@@ -1174,7 +1244,7 @@ class TestCopies(unittest.TestCase):
         fields = json.loads(json.dumps(dataclasses.asdict(spec)))
         yield "replace", dataclasses.replace(spec, **change)
         name, value = next(iter(change.items()), (None, None))
-        if len(change) == 1 and value is not None and name in ("J", "Jz", "U", "D", "hx", "hz", "t_perp", "J_perp", "J_K", "J_H", "two_sz", "sz_target", "n_elec", "g_c"):
+        if len(change) == 1 and value is not None and name in ("J", "Jz", "U", "D", "hx", "hz", "h111", "t_perp", "J_perp", "J_K", "J_H", "two_sz", "sz_target", "n_elec", "g_c"):
             yield "with_param", spec.with_param(name, value)
         yield "replace, new metadata", dataclasses.replace(spec, **change, metadata=metadata)
         yield "new metadata, then replace", dataclasses.replace(dataclasses.replace(spec, metadata=metadata), **change)
@@ -1204,9 +1274,9 @@ class TestFilesAndFlags(unittest.TestCase):
 
     def compare(self, found, **given):
         want = SpinModelSpec(**given)
-        self.assertEqual(found, want)  # all fields
         values = [{k: v for k, v in s.to_dict().items() if k != "metadata"} for s in (found, want)]
-        self.assertEqual(*values)  # some of them depend on which inputs were given
+        self.assertEqual(*values)  # all inputs, each under one name; some of them depend on which inputs were given
+        self.assertEqual(found.metadata, want.metadata)
         np.testing.assert_array_equal(found.moment_g_tensor(), want.moment_g_tensor())
         self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
 
@@ -1264,6 +1334,45 @@ class TestFilesAndFlags(unittest.TestCase):
                     if None in edits.values():  # an entry that is taken out is not given either
                         self.compare(SpinModelSpec.from_dict({k: v for k, v in data.items() if k not in edits}), **{**given, **changed})
 
+        for name, value in (("Dm", (0.0, 0.0, 0.5)), ("vacancy_sites", (1,)), ("B_cubic", (0.0, 0.0, 0.7))):  # arrays were a ValueError
+            given = dict(chain, B_cubic=(0.0, 0.0, 0.3))
+            self.compare(SpinModelSpec.from_dict({**SpinModelSpec(**given).to_dict(), name: np.array(value)}), **{**given, name: value})
+
+    def test_files_of_older_versions(self) -> None:
+        """The files were written by v0.17.1, v0.18.0 and `8678f3b`. The first recorded sizes and boundaries as given that were not."""
+        path = pathlib.Path(__file__).parent / "data" / "specifications_of_older_versions.json"
+        content = json.loads(path.read_text(encoding="utf-8"))
+        for version in ("0.17.1", "0.18.0", "8678f3b"):
+            for given, data in zip(content["given"], content[version], strict=True):
+                with self.subTest(version=version, given=given):
+                    found, want = SpinModelSpec.from_dict(data), SpinModelSpec(**given)
+                    self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
+                    self.assertEqual(found._unused_input_notes, want._unused_input_notes)
+                    np.testing.assert_array_equal(found.moment_g_tensor(), want.moment_g_tensor())
+                    energies = [run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"] for s in (found, want)]
+                    self.assertAlmostEqual(*energies, places=11)
+
+    def test_numbers_of_numpy(self) -> None:
+        """`json.dumps` refused the dictionary of a specification that was made with numbers of NumPy."""
+        plain = dict(family="hubbard_1d", n_sites=4, U=3.0, n_up=1, n_down=1, vacancy_sites=(2,), metadata={"onsite": [0, 1]})
+        numpy = dict(plain, n_sites=np.int64(4), U=np.float32(3.0), n_up=np.int32(1), vacancy_sites=np.array([2]), metadata={"onsite": np.arange(2)})
+        self.assertEqual(saved(SpinModelSpec(**numpy)), saved(SpinModelSpec(**plain)))
+
+    def test_fractions_for_whole_numbers(self) -> None:
+        """They were cut off: `n_holes=1.5` was one hole."""
+        chain, hubbard, bond = dict(family="tj_1d", l1=4), dict(family="hubbard_1d", n_sites=4), [(0, 1, 1.0)]
+        for given in (
+            dict(chain, n_holes=1.5), dict(family="tj_1d", l1=3.5), dict(chain, vacancy_sites=(0.5,)), dict(chain, impurity_site=1.5, V_imp=1.0),
+            dict(hubbard, n_up=1.5, n_down=1), dict(hubbard, two_sz=1.5), dict(hubbard, sz_target=0.3), dict(family="hubbard_1d", n_sites=3.5),
+            dict(family="spin1_haldane_chain", n_sites=3, sz_target=0.5), dict(family="kondo_lattice_1d", n_sites=2, n_elec=1, sz_target=0.3),
+            dict(family="bose_hubbard_1d", n_sites=3, n_max=2.5), dict(family="multilayer_hubbard", l1=2, l2=1, n_layers=2.5),
+            dict(family="custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1.5, 1.0)]), dict(family="tj_lattice", n_sites=2, custom_hoppings=[(0, 0.5, 1.0)]),
+            dict(family="custom_spin_lattice", n_sites=2, custom_bonds=bond, pinning_field=0.3, pinning_sublattice=0.5),
+        ):  # fmt: skip
+            with self.subTest(given=given), self.assertRaisesRegex(ValueError, "must be a whole number"):
+                SpinModelSpec(**given)
+        self.assertEqual((SpinModelSpec(**hubbard, sz_target=0.5, n_elec=3).sz_target, SpinModelSpec(family="tj_1d", l1=4.0).l1), (0.5, 4))
+
     def test_removed_spin_sector(self) -> None:
         """The file holds the sector under `two_sz` and `sz_target`; taking out `two_sz` did nothing."""
         hubbard = lambda keep: ref.FockModel(8, hubbard_chain(4, 4.0), keep).eigh()[0][0]  # noqa: E731
@@ -1294,6 +1403,135 @@ class TestFilesAndFlags(unittest.TestCase):
             SpinModelSpec.from_dict(data)
         with self.assertRaisesRegex(ValueError, "Unknown key"):
             SpinModelSpec.from_dict({**data, "Jq": 0.3})
+
+
+class TestInputsThatActOnNothing(unittest.TestCase):
+    """`V42-9`: every input acts, is refused, or is named as not used. These were dropped without a word, or named although they act."""
+
+    def solve(self, **given):
+        """Ground-state energy, and what the specification says about unused inputs."""
+        spec = SpinModelSpec(**given)
+        return run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"], " ".join(spec._unused_input_notes)
+
+    def test_entries_of_electron_lists(self) -> None:
+        pair, tj, tensor = [(0, 1, 1.0)], dict(family="tj_lattice", n_sites=2, n_elec=2), {"J_tensor": np.eye(3).tolist()}
+        electrons = dict(family="custom_fermion_lattice", n_sites=2, custom_hoppings=pair, n_elec=2, U=4.0)
+        hubbard = lambda terms: ref.FockModel(4, hubbard_chain(2, 4.0) + terms, lambda b: sum(b) == 2).eigh()[0][0]  # noqa: E731
+        with_j, with_v = hubbard(ref.exchange((0, 1), (2, 3), 0.4)), hubbard(ref.density_density((0, 1), (2, 3), 0.4))
+        self.assertGreater(abs(with_j - with_v), 0.1)
+        # analytic: two electrons on two sites of the t-J model have J (S.S - n n / 4) = -J in the singlet, or V; one electron has -t
+        for given, want, named in (
+            (dict(tj, custom_bonds=[(0, 1, 0.4)]), -0.4, None), (dict(tj, custom_bonds=[(0, 1, 0.4, "exchange")]), -0.4, None),
+            (dict(tj, custom_bonds=[(0, 1, 0.4, "density")]), 0.4, None), (dict(tj, custom_hoppings=pair, metadata={"custom_density_bonds": [(0, 1, 0.4)]}), 0.4, None),
+            (dict(tj, custom_hoppings=pair, metadata={"custom_exchange_bonds": [(0, 1, 0.4), (0, 1, 0.3, "density")]}), -0.1, None),
+            (dict(tj, metadata={"custom_exchange_bonds": [(0, 1, 0.7)]}), -0.4, "metadata['custom_exchange_bonds']"),  # beside a lattice
+            (dict(tj, custom_bonds=[{"u": 0, "v": 1, "J": 0.4, "kind": "nn"}]), -0.4, "custom_bonds[...]['kind']"),
+            (dict(tj, custom_bonds=[{"u": 0, "v": 1, "J": 0.4, **tensor}]), -0.4, "custom_bonds[...]['J_tensor']"),
+            (dict(tj, custom_bonds=[(0, 1, 0.4), (1, 1, 0.3)]), -0.4, "custom_bonds entry (1, 1)"),
+            (dict(electrons, custom_bonds=[(0, 1, 0.4)]), with_v, None), (dict(electrons, custom_bonds=[(0, 1, 0.4, "exchange")]), with_j, None),
+            (dict(electrons, custom_bonds=[{"u": 0, "v": 1, "J": 0.4, **tensor}]), with_j, "custom_bonds[...]['J_tensor']"),
+            (dict(electrons, custom_bonds=[(0, 1, 0.4), (0, 0, 0.7)]), with_v, "custom_bonds entry (0, 0)"),
+            (dict(tj, n_elec=1, custom_hoppings=[(0, 1, 0.6), (0, 0, 0.3)]), -0.6, "custom_hoppings entry (0, 0)"),
+            (dict(tj, n_elec=1, custom_hoppings=[(0, 1, 0.6, 0.6)]), -0.6, None),
+            (dict(tj, n_elec=1, custom_hoppings=[{"u": 0, "v": 1, "t_up": 0.6, "t_down": 0.6}]), -0.6, None),
+            (dict(tj, n_elec=1, custom_hoppings=[{"u": 0, "v": 1}], t=0.5), -0.5, None),  # the bond has the uniform t
+            (dict(tj, n_elec=1, custom_hoppings=[{"u": 0, "v": 1}]), -1.0, None),  # definition: its default
+            (dict(tj, n_elec=1, custom_hoppings=[(0, 1, 0.6)], t=0.5), -0.6, "t=0.5"),
+            (dict(family="custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 0.4), (1, 1, 0.3)]), -0.3, "custom_bonds entry (1, 1)"),
+        ):  # fmt: skip
+            with self.subTest(given=given):
+                energy, words = self.solve(**given)
+                self.assertAlmostEqual(energy, want, places=10)
+                self.assertEqual(words, f"Parameter(s) {named} are not used by family={given['family']!r} and will be ignored." if named else "")
+        no_spin = dict(family="custom_fermion_lattice", n_sites=2, custom_hoppings=pair, n_elec=1, metadata={"spinful": False})
+        for entry in ((0, 1, 0.4, "exchange"), {"u": 0, "v": 1, "J": 0.4}):
+            self.assertIn("custom_bonds[...]['J']", self.solve(**no_spin, custom_bonds=[entry])[1])
+        for given, words in (
+            (dict(tj, custom_bonds=[(0, 1, 0.4, "nn")]), "with a kind of"), (dict(electrons, custom_bonds=[(0, 1, 0.4, 0.3)]), "with a kind of"),
+            (dict(tj, custom_hoppings=[(0, 1, 1.0, 0.5)]), "one t for both"), (dict(tj, custom_hoppings=[(0, 1, 1.0, 1.0, 1.0)]), "is not"),
+            (dict(tj, custom_bonds=[(0, 1, 0.4, "pair_hopping")]), "no pair hopping"),
+            (dict(electrons, custom_hoppings=[{"u": 0, "v": 1}]), "no amplitude"), (dict(electrons, custom_hoppings=[(0, 1, 1.0, 1.0, 1.0)]), "is not"),
+            (dict(electrons, custom_hoppings=[*pair, (0, 0, 0.3, 0.4)]), "one value for both"),
+            (dict(electrons, custom_hoppings=[*pair, (0, 0, 0.3j)]), "must be real"), (dict(no_spin, custom_hoppings=[(0, 1, 1.0, 0.5)]), "have no spin"),
+        ):  # fmt: skip
+            with self.subTest(refused=given), self.assertRaisesRegex(ValueError, words):
+                self.solve(**given)
+
+    def test_dm_without_a_bond(self) -> None:
+        """With an in-plane `Dm` all S^z were solved together, also when no bond was left on which `Dm` acts."""
+        for given in (
+            dict(l1=3, l2=1, bc_x="open", vacancy_sites=(1,)), dict(l1=2, l2=1, bc_x="open", n_layers=2, vacancy_sites=(0, 3)), dict(n_sites=2, custom_hoppings=[], custom_bonds=[(0, 1, 0.3, "density")]),
+            dict(n_sites=3, custom_hoppings=[(0, 1, 1.0), (1, 2, 1.0)], U_parent=8.0, vacancy_sites=(1,)),
+        ):  # fmt: skip
+            with self.subTest(given=given):
+                plain, spec = (SpinModelSpec(family="tj_lattice", hz=1.4, **given, **dm) for dm in ({}, {"Dm": (0.5, 0.0, 0.0)}))
+                self.assertIn("Dm=(0.5, 0.0, 0.0)", " ".join(spec._unused_input_notes))
+                self.assertEqual(analyze_model(spec)["symmetries"], analyze_model(plain)["symmetries"])
+                self.assertNotIn("S_i x S_j", spec.rendered_hamiltonian_formula())
+                np.testing.assert_allclose(TestCopies.numbers(spec), TestCopies.numbers(plain), rtol=0, atol=1e-12)
+        # analytic: one electron up and one down on two separate sites have no energy in a field along z
+        self.assertAlmostEqual(self.solve(family="tj_lattice", l1=3, l2=1, bc_x="open", vacancy_sites=(1,), hz=1.4, Dm=(0.5, 0.0, 0.0))[0], 0.0, places=12)
+
+    def test_spin_split_without_conserved_spin(self) -> None:
+        """Where S^z is not conserved, only the number of electrons counts."""
+        base = dict(family="tj_lattice", l1=3, l2=1, bc_x="open", Dm=(0.5, 0.0, 0.0))
+        for given, named in (
+            (dict(n_up=2, n_down=0), "n_up - n_down=2"), (dict(n_up=0, n_elec=2), "n_up - n_down=-2"), (dict(n_down=0, n_elec=2), "n_up - n_down=2"),
+            (dict(n_up=1, n_down=1), ""), (dict(n_elec=2), ""),
+        ):  # fmt: skip
+            with self.subTest(given=given):
+                energy, words = self.solve(**base, **given)
+                self.assertAlmostEqual(energy, self.solve(**base, n_elec=2)[0], places=11)
+                self.assertEqual(words, f"Parameter(s) {named} are not used by family='tj_lattice' and will be ignored." if named else "")
+        self.assertEqual(self.solve(**{**base, "Dm": (0.0, 0.0, 0.5)}, n_up=2, n_down=0)[1], "")
+
+    def test_pinning_field_without_a_site(self) -> None:
+        labels = dict(family="custom_spin_lattice", n_sites=3, custom_bonds=[(0, 1, 1.0), (1, 2, 0.7)], sublattice_labels=[0, 0, 1])
+        for base, label, sites in (
+            (dict(family="triangular_2d", l1=3, l2=2), 7, 0), (dict(family="triangular_2d", l1=3, l2=2), 1, 2), (labels, 2, 0), (labels, 1, 1),
+            (dict(labels, vacancy_sites=(2,)), 1, 0), (dict(labels, sublattice_labels=None), 1, 0), (dict(labels, sublattice_labels=None), 0, 3),
+        ):  # fmt: skip
+            with self.subTest(base=base, label=label):
+                pinned = dict(pinning_field=3.0, pinning_sublattice=label)
+                (energy, words), (without, _) = self.solve(**base, **pinned), self.solve(**base)
+                shown = f"-3.0000 sum_{{i in sublattice {label}}} S_i^z" in SpinModelSpec(**base, **pinned).rendered_hamiltonian_formula()
+                self.assertEqual((abs(energy - without) > 1e-3, shown, f"pinning_field=3.0, pinning_sublattice={label}" not in words), (sites > 0,) * 3)
+
+    def test_what_sits_on_a_removed_site(self) -> None:
+        """Fields and potentials of a removed site were in the formula, and a transverse one kept TPQ from using the sectors of S^z."""
+        from equipoise.tpq import _try_extract_u1_sz_bonds
+
+        chain = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0, vacancy_sites=(1,))
+        fields = np.array([[0.0, 0.0, 0.2], [0.7, 0.0, 9.0], [0.0, 0.0, 0.0], [0.0, 0.0, -0.3]])
+        on_all, on_present = (SpinModelSpec(**chain, metadata={"local_fields": f.tolist()}) for f in (fields, fields * [[1], [0], [1], [1]]))
+        self.assertEqual(on_all.rendered_hamiltonian_formula(), on_present.rendered_hamiltonian_formula())
+        self.assertIn("largest component 0.3000", on_all.rendered_hamiltonian_formula())
+        self.assertEqual(_try_extract_u1_sz_bonds(on_all, 1.0), _try_extract_u1_sz_bonds(on_present, 1.0))
+        self.assertIsNotNone(_try_extract_u1_sz_bonds(on_all, 1.0))
+        tj = dict(family="tj_1d", l1=4, vacancy_sites=(1,), metadata={"onsite_potentials": [0.1, 5.0, 0.2, 0.0]})
+        self.assertIn("largest size 0.2000", SpinModelSpec(**tj).rendered_hamiltonian_formula())
+        self.assertIn("V_imp=2.0, impurity_site=1 are not used", " ".join(SpinModelSpec(**tj, impurity_site=1, V_imp=2.0)._unused_input_notes))
+        self.assertNotIn("n_1", SpinModelSpec(**tj, impurity_site=1, V_imp=2.0).rendered_hamiltonian_formula())
+
+    def test_direction_of_the_field_in_the_formula(self) -> None:
+        """The object of a t-J model has its transverse field along x; the formula showed that, beside a `Dm` on the axes of the specification."""
+        text = SpinModelSpec(family="tj_1d", l1=3, B_cubic=(0.1, -0.2, 0.3), Dm=(0.0, 0.0, 0.4)).rendered_hamiltonian_formula()
+        for term in ("-0.1000 sum_i S_i^x", "+0.2000 sum_i S_i^y", "-0.3000 sum_i S_i^z"):
+            self.assertIn(term, text)
+
+    def test_symmetries_that_a_geometry_or_site_fields_break(self) -> None:
+        for given, expected in (  # definition: an inversion about the centre of a bond maps the chain onto itself
+            (dict(n_sites=4), True), (dict(n_sites=5), False), (dict(n_sites=4, vacancy_sites=(0,)), False), (dict(n_sites=4, vacancy_sites=(0, 3)), True),
+            (dict(n_sites=5, bc_x="periodic"), True), (dict(n_sites=4, bc_x="periodic", vacancy_sites=(0,)), False),
+            (dict(n_sites=6, bc_x="periodic", vacancy_sites=(2, 3)), True), (dict(n_sites=7, bc_x="periodic", vacancy_sites=(0, 1, 3)), False),
+        ):  # fmt: skip
+            with self.subTest(given=given):
+                self.assertIs(analyze_model(SpinModelSpec(family="spin1_haldane_chain", **given))["symmetries"]["bond_inversion_symmetric"], expected)
+        honeycomb = dict(family="kitaev_heisenberg", l1=2, l2=2, K=-1.0, J=0.5)
+        klein = lambda **k: analyze_model(SpinModelSpec(**honeycomb, **k))["symmetries"]["klein_duality"]  # noqa: E731
+        self.assertIsNotNone(klein())
+        self.assertIsNone(klein(hz=0.5))
+        self.assertIsNone(klein(metadata={"local_fields": [[0.0, 0.0, 0.5]] * 8}))  # the same field, site by site
 
 
 class TestObjectsAndSpecifications(unittest.TestCase):

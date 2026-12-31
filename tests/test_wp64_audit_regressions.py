@@ -456,7 +456,7 @@ class TestNoInputIsDropped(unittest.TestCase):
             (fermions, "custom_hoppings", dict(t=1.0), ("t_dn", "phase")),
             (fermions, "custom_bonds", dict(V=1.0), ("Vnn", "Jz")),
             ({**fermions, "metadata": {"spinful": False}, "n_elec": 1}, "custom_bonds", dict(V=1.0), ("J", "J_pair")),
-            (electrons, "custom_hoppings", dict(t=1.0), ("t_up", "phase")),
+            (electrons, "custom_hoppings", dict(t=1.0), ("t_dn", "phase")),
             (electrons, "custom_bonds", dict(J=1.0), ("Jz", "J_pair")),
         ):
             given = {**base, name: [dict(u=0, v=1, **bond)]} if name == "custom_hoppings" or base is spins else {
@@ -618,8 +618,9 @@ class TestNoInputIsDropped(unittest.TestCase):
             self.assertAlmostEqual(solved({**bond, "custom_bonds": [(0, 1, j)]})[0], exact(j), delta=1.0e-10)
         self.assertAlmostEqual(solved({**bond, "U_parent": 8.0})[0], exact(0.5), delta=1.0e-10)  # analytic: J = 4 t^2 / U
         # Two electrons that are second neighbours: only `J_prime` couples them
-        apart = dict(two, l1=3, l2=1, vacancy_sites=(1,), J=0.0, J_prime=0.4)
+        apart = dict(family="tj_lattice", n_up=1, n_down=1, l1=3, l2=1, vacancy_sites=(1,), J=0.0, J_prime=0.4)
         self.assertAlmostEqual(solved(apart)[0], -0.4, delta=1.0e-10)  # analytic: singlet, -J'
+        self.assertEqual(outcome(apart, {"Dm": d}, solved(apart)), "named")  # no nearest neighbours are left
         # Without an exchange on the given bonds `Dm` has no place
         reference = solved({k: v for k, v in bond.items() if k != "Dm"})
         self.assertEqual(outcome({k: v for k, v in bond.items() if k != "Dm"}, {"Dm": d}, reference), "named")

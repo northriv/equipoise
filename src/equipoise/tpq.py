@@ -95,6 +95,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    spin_z_g_factor,
 )
 
 
@@ -3805,13 +3806,7 @@ def _run_fermion_ftlm_thermodynamics_impl(
         and abs(hz_meV) <= 1.0e-15
         and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops)
     )
-    # chi_zz = row chi_S row^T with the z row of the g tensor; only the length of the row enters where chi_S is isotropic.
-    g_z = float(np.linalg.norm(g_row))
-    if not spin_sym and bool(np.any(np.abs(g_row[:2]) > 1.0e-12 * g_z)):
-        raise ValueError(
-            f"The z row of the g tensor {[float(x) for x in g_row]} has in-plane entries, and the spin susceptibility of this model in a "
-            "field is not isotropic: chi_spin_zz would need its in-plane part as well. Give g_z for the part along z."
-        )
+    g_z = spin_z_g_factor(g_row, spin_sym)
 
     # Assemble sector list `(nu, nd, multiplicity)`
     sector_specs: List[Tuple[int, int, int]] = []

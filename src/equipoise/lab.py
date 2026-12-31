@@ -31,7 +31,7 @@ and variational backends without duplicating physics engines:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields as _spec_fields, replace
 import datetime
 import json
 import math
@@ -521,6 +521,29 @@ _LAYERS_OF_NAME: Dict[str, int] = {
 # The inputs that hold one entry for each bond or site
 _LONG_LISTS = ("custom_bonds", "custom_hoppings", "site_positions", "sublattice_labels")
 
+# Pairs of names of one input: a new value under one of them replaces the one that was given under the other. A saved specification
+# holds the first name of each pair, and both of the last one.
+_NAMES_OF_ONE_INPUT = (
+    ("J", "J_dimer"), ("Jz", "Jz_dimer"), ("J_prime", "J_inter"), ("Jz_prime", "Jz_inter"), ("D_aniso", "D"), ("beta_bq", "beta"),
+    ("spectral_eta", "eta"), ("sz_target", "two_sz"),
+)  # fmt: skip
+_SECOND_NAMES = {second: first for first, second in _NAMES_OF_ONE_INPUT[:-1]}
+
+# The inputs that are whole numbers
+_WHOLE_NUMBERS = (
+    "l1", "l2", "l3", "num_spins", "n_sites", "n_up", "n_down", "n_elec", "n_holes", "n_max", "n_bosons", "two_sz", "n_layers",
+    "impurity_site", "pinning_sublattice",
+)  # fmt: skip
+
+# The numbers that `SpinModelSpec.with_param` changes, besides single components of `B_cubic`, `B_cryst` and `Dm`
+_SCANNED_INPUTS = frozenset((
+    "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz", "Je", "Jm", "hx_toric", "hz_toric", "h111", "hx", "hz",
+    "g_ab", "g_c", "mu_b", "t", "t_perp", "t_prime", "U", "V", "V_prime", "beta_bq", "D_aniso", "mu", "beta", "D", "V_hyb", "eps_f",
+    "U_bath", "hz_imp", "V_imp", "J_K", "J_H", "U_c", "t_f", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "J_prime", "Jz_prime",
+    "J_dimer", "Jz_dimer", "J_inter", "Jz_inter", "pinning_field", "alpha_nn", "three_site_scale", "U_parent", "include_three_site",
+    "n_elec", "n_up", "n_down", "n_holes", "sz_target", "two_sz", "n_bosons", "n_max",
+))  # fmt: skip
+
 
 @dataclass
 class SpinModelSpec:
@@ -643,26 +666,28 @@ class SpinModelSpec:
         fam_key = str(self.family).strip().lower().replace("-", "_")
         if fam_key not in MODEL_ALIASES:
             raise ValueError(f"Unknown model family {self.family!r}. Supported: {sorted(set(MODEL_ALIASES.values()))}")
+        for name in _WHOLE_NUMBERS:
+            if getattr(self, name) is not None:
+                setattr(self, name, _whole_number(name, getattr(self, name)))
+        if self.sz_target is not None:
+            spin_1 = MODEL_ALIASES[fam_key] == "spin1_haldane_chain"
+            _whole_number("sz_target" if spin_1 else "2 * sz_target", float(self.sz_target) * (1.0 if spin_1 else 2.0))
         layers = _LAYERS_OF_NAME.get(fam_key)
         if layers is not None:
-            if self.n_layers is not None and int(self.n_layers) != layers:
+            if self.n_layers is not None and self.n_layers != layers:
                 raise ValueError(f"family={self.family!r} has {layers} layers, but n_layers={self.n_layers} is given.")
             self.n_layers = layers
         elif fam_key == "tj_1d":
             self.metadata.setdefault("tj_dim_hint", "1d")
-        elif fam_key == "hubbard_2leg" and 2 not in (int(self.l1), int(self.l2)):
+        elif fam_key == "hubbard_2leg" and 2 not in (self.l1, self.l2):
             raise ValueError(f"family={self.family!r} has two legs, but l1={self.l1} and l2={self.l2} are given.")
         self.family = MODEL_ALIASES[fam_key]
-        self.l1 = int(self.l1)
-        self.l2 = int(self.l2)
-        self.l3 = int(self.l3)
         for name in ("custom_bonds", "custom_hoppings"):
             entries = getattr(self, name)
             if any(isinstance(b, Mapping) and any(v is None for v in b.values()) for b in entries or ()):
                 from .lattice_graph import without_empty_keys
 
                 setattr(self, name, [without_empty_keys(b) for b in entries])
-        self.n_max = int(self.n_max)
         if self.n_max < 1 or self.n_max > 15:
             raise ValueError(f"n_max must satisfy 1 <= n_max <= 15 (got {self.n_max})")
         given = self._effective_explicit_keys()
@@ -711,15 +736,12 @@ class SpinModelSpec:
         self.eps_f = None if self.eps_f is None else float(self.eps_f)
         self.U_bath = float(self.U_bath)
         self.hz_imp = float(self.hz_imp)
-        self.vacancy_sites = tuple(sorted({int(v) for v in (self.vacancy_sites or ())}))
-        self.impurity_site = None if self.impurity_site is None else int(self.impurity_site)
+        self.vacancy_sites = tuple(sorted({_whole_number("vacancy_sites", v) for v in self.vacancy_sites}))
         self.V_imp = float(self.V_imp)
         self.J_K = float(self.J_K)
         self.J_H = float(self.J_H)
         self.U_c = float(self.U_c)
         self.t_f = float(self.t_f)
-        self.two_sz = None if self.two_sz is None else int(self.two_sz)
-        self.n_layers = None if self.n_layers is None else int(self.n_layers)
         self.J_perp = float(self.J_perp)
         self.V_perp = float(self.V_perp)
         self.V_intra = float(self.V_intra)
@@ -743,8 +765,6 @@ class SpinModelSpec:
         self.Jz_prime = None if self.Jz_prime is None else float(self.Jz_prime)
         self.cluster_preset = None if self.cluster_preset is None else str(self.cluster_preset).strip().lower()
         self.pinning_field = float(self.pinning_field)
-        self.pinning_sublattice = int(self.pinning_sublattice)
-        self.n_holes = None if self.n_holes is None else int(self.n_holes)
         self.alpha_nn = float(self.alpha_nn)
         self.include_three_site = bool(self.include_three_site)
         self.three_site_scale = float(self.three_site_scale)
@@ -992,9 +1012,8 @@ class SpinModelSpec:
             for k_tc in ("Je", "Jm", "hx_toric", "hz_toric"):
                 if k_tc in given and abs(float(getattr(self, k_tc))) > 1.0e-15:
                     unused_params.append(f"{k_tc}={getattr(self, k_tc)}")
-        if not (self.is_frustrated_2d_spin or self.is_custom_spin_lattice):
-            if "pinning_field" in given and abs(float(self.pinning_field)) > 1.0e-15:
-                unused_params.append(f"pinning_field={self.pinning_field}")
+        if "pinning_field" in given and abs(float(self.pinning_field)) > 1.0e-15 and not self._pinned_sites():
+            unused_params.append(f"pinning_field={self.pinning_field}")
         if self.family == "toric_code_2d":
             if "Gamma" in given and has_gamma:
                 unused_params.append(f"Gamma={self.Gamma}")
@@ -1031,6 +1050,7 @@ class SpinModelSpec:
                 unused_params.append(f"{k_only}={getattr(self, k_only)}")
         if "V_imp" in given and abs(float(self.V_imp)) > 1.0e-15 and (
             self.impurity_site is None
+            or int(self.impurity_site) in {int(v) for v in self.vacancy_sites or ()}
             or _family_takes_local_fields(self)
             or self.is_spin1
             or self.is_custom_spin_lattice
@@ -1042,6 +1062,8 @@ class SpinModelSpec:
                 "t", "t_prime", "t_perp", "J", "J_dimer", "J_prime", "J_inter", "J_perp", "U", "V", "V_intra", "V_perp",
                 "delta_eps_inner",
             ):  # fmt: skip
+                if k_uni == "t" and any(isinstance(h, Mapping) and not {"t", "t_up"} & {*h} for h in self.custom_hoppings or ()):
+                    continue  # the bonds without a hopping of their own have this one
                 if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
                     unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
         if self.is_custom_fermion_lattice or self.is_custom_spin_lattice:
@@ -1054,7 +1076,7 @@ class SpinModelSpec:
                 if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
                     unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
         if (
-            (self.family == "toric_code_2d" or self.is_custom_spin_lattice or (self._tj_from_bond_list() and not self._tj_list_has_exchange()))
+            (self.family == "toric_code_2d" or self.is_custom_spin_lattice or (self.is_tj_lattice and not self._dm_acts()))
             and "Dm" in given
             and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ()))
         ):
@@ -1071,7 +1093,7 @@ class SpinModelSpec:
 
     def _effective_explicit_keys(self) -> set[str]:
         """Names of the inputs that were given, by the constructor, by a saved specification or by a copy with changes."""
-        return set(self._given.keys) if self._given is not None else set()
+        return {*self._given.inputs, *self._given.by_name} if self._given is not None else set()
 
     def _resolve_spinful_filling(
         self,
@@ -1214,22 +1236,10 @@ class SpinModelSpec:
         self._require_family("to_spin_graph", "custom_spin_lattice")
         from .lattice_graph import CrystalSpinGraph
 
-        bonds_in = list(self.custom_bonds or ())
-        n_s = int(self.n_sites or self.num_spins or 0)
-        if n_s <= 0 and bonds_in:
-            max_idx = 0
-            for b in bonds_in:
-                if isinstance(b, Mapping):
-                    max_idx = max(max_idx, int(b["u"]), int(b["v"]))
-                else:
-                    max_idx = max(max_idx, int(b[0]), int(b[1]))
-            n_s = max_idx + 1
-        if n_s <= 0:
-            n_s = max(2, int(self.l1))
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         graph = CrystalSpinGraph(
-            n_s,
-            bonds_in,
+            self._number_of_custom_spins(),
+            list(self.custom_bonds or ()),
             site_positions=self.site_positions,
             sublattice_labels=self.sublattice_labels,
             three_color_labels=meta.get("three_color_labels"),
@@ -1257,9 +1267,8 @@ class SpinModelSpec:
         pair_in: List[Tuple[int, int, float]] = []
         lists = {"density": dens_in, "exchange": exch_in, "pair_hopping": pair_in}
         for b in raw_bonds:
-            u_b, v_b = (b["u"], b["v"]) if isinstance(b, Mapping) else (b[0], b[1])
             for kd, val in _electron_bond_couplings(b, "density"):
-                lists[kd].append((int(u_b), int(v_b), val))
+                lists[kd].append((*_ends(b), val))
         n_orb = int(self.n_sites or self.num_spins or 0)
         if n_orb <= 0:
             max_i = 1
@@ -1603,23 +1612,14 @@ class SpinModelSpec:
         if custom_tj:
             hops_t: List[Tuple[int, int, float]] = []
             for h in (self.custom_hoppings or ()):
-                if isinstance(h, Mapping):
-                    hops_t.append((int(h["u"]), int(h["v"]), float(h.get("t", 1.0))))
-                else:
-                    hops_t.append((int(h[0]), int(h[1]), float(h[2])))
+                hops_t.append(_tj_hopping(h, self.t))
             exchs_t: List[Tuple[int, int, float]] = []
             dens_t: List[Tuple[int, int, float]] = []
-            for b in (self.custom_bonds or ()):
-                u_b, v_b = (b["u"], b["v"]) if isinstance(b, Mapping) else (b[0], b[1])
-                for kd, val in _electron_bond_couplings(b, "exchange"):
-                    if kd == "pair_hopping" and "J_pair" not in b:
-                        raise ValueError("tj_lattice has no pair hopping (doubly occupied sites are excluded).")
-                    if kd != "pair_hopping":
-                        (dens_t if kd == "density" else exchs_t).append((int(u_b), int(v_b), val))
-            for b in (meta.get("custom_exchange_bonds") or ()):
-                exchs_t.append((int(b[0]), int(b[1]), float(b[2])))
-            for b in (meta.get("custom_density_bonds") or ()):
-                dens_t.append((int(b[0]), int(b[1]), float(b[2])))
+            for b, kd, val in self._tj_couplings():
+                if kd == "pair_hopping" and "J_pair" not in b:
+                    raise ValueError("tj_lattice has no pair hopping (doubly occupied sites are excluded).")
+                if kd != "pair_hopping":
+                    (dens_t if kd == "density" else exchs_t).append((*_ends(b), val))
             ns_c = int(self.n_sites or self.num_spins or meta.get("n_sites_override") or 0)
             if ns_c <= 0:
                 max_i = 1
@@ -2195,30 +2195,77 @@ class SpinModelSpec:
             or self.metadata.get("custom_tj_mode", False)
         )
 
-    def _tj_list_has_exchange(self) -> bool:
-        """`True` when one of the given bonds has an exchange (`Dm` acts on those), given itself or as 4 t^2 / U_parent."""
-        meta = self.metadata
-        if meta.get("custom_exchange_bonds") or any(
-            kind == "exchange" for b in self.custom_bonds or () for kind, _ in _electron_bond_couplings(b, "exchange")
-        ):
-            return True
-        u_parent = self.U_parent if self.U_parent is not None else meta.get("U_parent")
-        return bool(self.custom_hoppings) and not meta.get("custom_tj_mode", False) and u_parent is not None and float(u_parent) > 0.0
+    def _tj_couplings(self) -> List[Tuple[Any, str, float]]:
+        """Entry, kind and value of all couplings in the lists of bonds of a t-J model."""
+        lists = ((self.custom_bonds, "exchange"), (self.metadata.get("custom_exchange_bonds"), "exchange"),
+                 (self.metadata.get("custom_density_bonds"), "density"))  # fmt: skip
+        return [(b, kind, value) for entries, default in lists for b in entries or () for kind, value in _electron_bond_couplings(b, default)]
 
     def _tj_exchange_from_u_parent(self) -> bool:
         """`True` when the exchange of a list of bonds is 4 t^2 / U_parent, because none is given."""
-        return self._tj_from_bond_list() and self._tj_list_has_exchange() and not (
-            self.metadata.get("custom_exchange_bonds")
-            or any(kind == "exchange" for b in self.custom_bonds or () for kind, _ in _electron_bond_couplings(b, "exchange"))
-        )
+        meta = self.metadata
+        if not self._tj_from_bond_list() or not self.custom_hoppings or meta.get("custom_tj_mode", False):
+            return False
+        if any(kind == "exchange" for _, kind, _ in self._tj_couplings()):
+            return False
+        u_parent = self.U_parent if self.U_parent is not None else meta.get("U_parent")
+        return u_parent is not None and float(u_parent) > 0.0
+
+    def _tj_dm_pairs(self) -> List[Tuple[int, int]]:
+        """
+        The bonds `(i, j)` of a t-J model on which `Dm . (S_i x S_j)` acts. On a lattice these are all bonds between nearest
+        neighbours, toward larger x, y and layer, whatever their exchange. On a list of bonds they are its entries with an exchange,
+        from `u` to `v` (the entries of the hoppings, if the exchange follows from them and `U_parent`). Those of a removed site are gone.
+        """
+        if self._tj_exchange_from_u_parent():
+            hops = [_tj_hopping(h, self.t) for h in self.custom_hoppings or ()]
+            total: Dict[Tuple[int, int], float] = {}
+            for u, v, t in hops:
+                total[min(u, v), max(u, v)] = total.get((min(u, v), max(u, v)), 0.0) + t
+            pairs = [(u, v) for u, v, t in hops if min(abs(t), abs(total[min(u, v), max(u, v)])) > 1.0e-15]
+        elif self._tj_from_bond_list():
+            pairs = [_ends(b) for b, kind, _ in self._tj_couplings() if kind == "exchange"]
+        else:
+            lx, ly, nl = self.resolved_tj_dims()
+            lattice = TJLatticeModel(lx, ly, nl, bc_x=self.bc_x, bc_y=self.bc_y, n_up=0, n_down=0)
+            pairs = [(int(b[0]), int(b[1])) for b in lattice.interlayer_vertical_rungs()]
+            for a, b, _, direction in lattice.intralayer_nn_bonds():
+                step = (b - a) // (ly * nl if direction == "x" else nl)
+                pairs.append((int(a), int(b)) if step == 1 else (int(b), int(a)))  # the bond across the boundary leads back to 0
+        removed = {int(v) for v in self.vacancy_sites or ()}
+        return [(a, b) for a, b in pairs if a != b and not {a, b} & removed]
 
     def _dm_acts(self) -> bool:
-        """`True` when `Dm` enters the Hamiltonian: it is not zero, and a list of bonds has an exchange on which it acts."""
-        return any(abs(float(d)) > 1.0e-15 for d in self.Dm) and not (self._tj_from_bond_list() and not self._tj_list_has_exchange())
+        """`True` when `Dm` enters the Hamiltonian of a t-J model: it is not zero, and there is a bond on which it acts."""
+        return any(abs(float(d)) > 1.0e-15 for d in self.Dm) and bool(self._tj_dm_pairs())
 
     def _tj_on_custom_graph(self) -> bool:
         """`True` when the t-J model is solved as a list of bonds: bonds of the user, or a lattice with vacancies."""
         return self._tj_from_bond_list() or (self.is_tj_lattice and bool(self.vacancy_sites))
+
+    def _number_of_custom_spins(self) -> int:
+        """The sites of a `custom_spin_lattice`, removed ones included: as given, otherwise up to the last one in `custom_bonds`."""
+        given = int(self.n_sites or self.num_spins or 0)
+        if given > 0:
+            return given
+        ends = [site for bond in self.custom_bonds or () for site in _ends(bond)]
+        return max(ends) + 1 if ends else max(2, int(self.l1))
+
+    def _pinned_sites(self) -> List[int]:
+        """The sites on which `pinning_field` acts: those of the sublattice `pinning_sublattice` that are not removed."""
+        if self.is_custom_spin_lattice:
+            labels = self.metadata.get("three_color_labels")
+            labels = self.sublattice_labels if labels is None else labels
+            labels = [0] * self._number_of_custom_spins() if labels is None else labels
+        elif self.is_frustrated_2d_spin:
+            l1, l2 = self.resolved_frustrated_2d_dims()
+            labels = FrustratedSpin2DModel(
+                self.family, l1=l1, l2=l2, bc_x=self.bc_x, bc_y=self.bc_y, cluster_preset=self.cluster_preset
+            ).three_color_labels
+        else:
+            labels = ()
+        removed = {int(v) for v in self.vacancy_sites or ()}
+        return [i for i, label in enumerate(labels) if int(label) == self.pinning_sublattice and i not in removed]
 
     def _rendered_further_terms(self) -> str:
         """Terms of the Hamiltonian that `_rendered_family_formula` does not write."""
@@ -2262,7 +2309,8 @@ class SpinModelSpec:
             if any(abs(x) > 1e-15 for x in h_l):
                 s += f" - sum_l h_l S_l^z, h = ({', '.join(f'{x:+.4f}' for x in h_l)})"
         if self.is_tj_lattice or self.is_custom_fermion_lattice:
-            eps_max = max((abs(x) for x in _metadata_floats(self, "onsite_potentials")), default=0.0)
+            removed = {int(v) for v in self.vacancy_sites or ()}
+            eps_max = max((abs(x) for i, x in enumerate(_metadata_floats(self, "onsite_potentials")) if i not in removed), default=0.0)
             if eps_max > 1e-15:
                 s += f" + sum_i eps_i n_i (metadata['onsite_potentials'], largest size {eps_max:.4f})"
         if self.is_custom_fermion_lattice:
@@ -2271,9 +2319,9 @@ class SpinModelSpec:
                 s += f" + sum_<ij> P_ij (c_{{i,up}}^dag c_{{i,dn}}^dag c_{{j,dn}} c_{{j,up}} + h.c.) ({n_pair} pair-hopping bonds)"
         if self.impurity_site is not None and abs(self.V_imp) > 1e-15 and (
             self.is_fermionic or self.is_tj_lattice
-        ):
+        ) and int(self.impurity_site) not in {int(v) for v in self.vacancy_sites or ()}:
             s += f" {self.V_imp:+.4f} n_{int(self.impurity_site)}"
-        if (self.is_frustrated_2d_spin or self.is_custom_spin_lattice) and abs(self.pinning_field) > 1e-15:
+        if abs(self.pinning_field) > 1e-15 and self._pinned_sites():
             s += f" {-self.pinning_field:+.4f} sum_{{i in sublattice {int(self.pinning_sublattice)}}} S_i^z"
         if self.family in ("toric_code_2d", "hyperhoneycomb_3d"):
             if self.family == "hyperhoneycomb_3d" and abs(self.kappa) > 1e-15:
@@ -2281,10 +2329,9 @@ class SpinModelSpec:
             b_eff = float(self.mu_b) * (np.asarray(self.resolved_b_cubic(), dtype=np.float64) @ self.resolved_g_tensor())
             if float(np.max(np.abs(b_eff))) > 1e-15:
                 s += f" - sum_i ({b_eff[0]:+.4f},{b_eff[1]:+.4f},{b_eff[2]:+.4f}).S_i with S = sigma/2"
-        if _family_takes_local_fields(self) and self.metadata.get("local_fields") is not None:
-            h_max = max((abs(x) for x in _metadata_floats(self, "local_fields")), default=0.0)
-            if h_max > 1e-15:
-                s += f" - sum_i h_i.S_i (site fields of metadata['local_fields'], largest component {h_max:.4f})"
+        site_fields = _spec_active_local_fields(self)
+        if site_fields is not None:
+            s += f" - sum_i h_i.S_i (site fields of metadata['local_fields'], largest component {np.max(np.abs(site_fields)):.4f})"
         return s
 
     def _rendered_family_formula(self) -> str:
@@ -2333,7 +2380,7 @@ class SpinModelSpec:
                     f" {-tm.t_perp:+.4f} sum_{{l,r,s}} (tilde{{c}}_{{r,l,s}}^dag tilde{{c}}_{{r,l+1,s}} + h.c.)"
                     f" {tm.J_perp:+.4f} sum_{{l,r}} (S_{{r,l}}.S_{{r,l+1}} - {0.25 * tm.alpha_nn:.4f} n_{{r,l}} n_{{r,l+1}})"
                 )
-            if any(abs(float(d)) > 1e-15 for d in self.Dm):
+            if self._dm_acts():
                 s += f" + ({self.Dm[0]:+.4f},{self.Dm[1]:+.4f},{self.Dm[2]:+.4f}) . sum_<ij> (S_i x S_j)"
                 if self._tj_from_bond_list():
                     s += " (<ij>: the bonds given with an exchange)"
@@ -2341,10 +2388,9 @@ class SpinModelSpec:
                     s += " (<ij>: in the planes and between the layers)"
             if tm.include_three_site and tm.U_eff is not None:
                 s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}, wedges={len(tm.three_site_triples)})"
-            if abs(tm.hz) > 1e-15:
-                s += f" {-tm.hz:+.4f} sum_i S_i^z"
-            if abs(tm.hx) > 1e-15:
-                s += f" {-tm.hx:+.4f} sum_i S_i^x"
+            for axis, h_a in zip("zxy", np.roll(float(self.mu_b) * (np.asarray(self.resolved_b_cubic()) @ self.resolved_g_tensor()), 1)):
+                if abs(h_a) > 1e-15:  # on the axes of the specification; the object has its transverse field along x
+                    s += f" {-h_a:+.4f} sum_i S_i^{axis}"
             return (
                 f"{s}   [d=3 Gutzwiller t-J: {tm.lx}x{tm.ly}x{tm.n_layers} ({tm.n_sites} sites, n_i<=1), "
                 f"bc=({tm.bc_x},{tm.bc_y}), sector (N_up={tm.n_up}, N_dn={tm.n_down}, N_h={tm.n_holes}), "
@@ -2851,6 +2897,8 @@ class SpinModelSpec:
         return items
 
     def to_dict(self) -> Dict[str, Any]:
+        if any(not _same_spec_field_value(getattr(self, name), value) for name, value in self._given.values.items()):
+            return replace(self).to_dict()  # a field was set after the construction: another given input
         out = {
             "family": self.family,
             "P": self.P,
@@ -2946,217 +2994,130 @@ class SpinModelSpec:
             "U_parent": self.U_parent,
             "local_hilbert_dim": self.local_hilbert_dim,
         }
-        out = {name: _plain_number(value) for name, value in out.items()}
+        out = _plain_value(out)
+        given = self._effective_explicit_keys()
         if self.is_tj_lattice and not self._tj_from_bond_list() and out["n_layers"] == 1:  # the rungs of a ladder take J and V_intra
-            out.update({name: None for name in ("J_perp", "V_perp") if name not in self._effective_explicit_keys()})
-        meta_out = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
-        meta_out["explicit_keys"] = sorted(self._effective_explicit_keys() | {"family"} | ({"l3"} if self.family == "hyperhoneycomb_3d" else set()))
-        # `from_dict` finds a change by hand from these. The long lists are always given, if they are there at all.
+            out.update({name: None for name in ("J_perp", "V_perp") if name not in given})
+        meta_out = _plain_value(self.metadata)
+        meta_out["explicit_keys"] = sorted({"family", *self._given.inputs})
+        # `from_dict` finds a change by hand from these, and the family by the name it was given with, which can say more (`bilayer_tj`).
+        # The long lists are always given, if they are there at all.
         meta_out["_saved_values"] = {
-            name: value
-            for name, value in out.items()
-            if name != "family" and (value is None or name not in _LONG_LISTS)
+            **{name: value for name, value in out.items() if value is None or name not in _LONG_LISTS},
+            "family": str(self._given.inputs.get("family", self.family)),
         }
         return {**out, "metadata": meta_out}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SpinModelSpec":
-        allowed = {
-            "family", "l1", "l2", "l3", "num_spins", "bc_x", "bc_y",
-            "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa",
-            "Jx", "Jy", "Jz", "Dm", "Je", "Jm", "hx_toric", "hz_toric",
-            "h111", "B_cubic", "B_cryst", "B_spherical_cryst",
-            "g_ab", "g_c", "mu_b",
-            "n_sites", "t", "t_perp", "t_prime", "U", "V", "V_prime", "n_up", "n_down", "n_elec",
-            "beta_bq", "D_aniso", "sz_target",
-            "n_max", "n_bosons", "mu",
-            "V_hyb", "eps_f", "U_bath", "hz_imp", "vacancy_sites", "impurity_site", "V_imp",
-            "J_K", "J_H", "U_c", "t_f", "two_sz", "spectral_eta",
-            "n_layers", "J_perp", "V_perp", "V_intra", "delta_eps_inner", "layer_potentials",
-            "J_prime", "Jz_prime", "cluster_preset", "pinning_field", "pinning_sublattice",
-            "custom_bonds", "custom_hoppings", "site_positions", "sublattice_labels", "optimize_1d_ordering",
-            "n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent",
-            "metadata",
-        }
-        alias_key_map = {
-            "model": "family",
-            "D": "D_aniso",
-            "beta": "beta_bq",
-            "eta": "spectral_eta",
-            "layers": "n_layers",
-            "J_dimer": "J",
-            "Jz_dimer": "Jz",
-            "J_inter": "J_prime",
-            "Jz_inter": "Jz_prime",
-        }
-        record = data.get("_given")
-        if isinstance(record, Mapping):  # from `dataclasses.asdict`
-            meta_rec = {**(data.get("metadata") or {}), "explicit_keys": sorted(record["keys"]), "_saved_values": record["values"]}
-            data = {**{k: v for k, v in data.items() if k != "_given"}, "metadata": meta_rec}
-        kw: Dict[str, Any] = {}
-        unknown: List[str] = []
-        if ("family" in data and data["family"] is None) or (
-            "model" in data and data["model"] is None and "family" not in data
-        ):
+        """
+        The specification of a dictionary that was written by hand, by `to_dict` or by `dataclasses.asdict`. In a saved one, entries that were
+        changed, emptied or removed are changes of the given inputs, with the rules of `dataclasses.replace`.
+        """
+        data = dict(data)
+        if data.get("family", data.get("model", "")) is None:
             raise ValueError("Unknown model family None: family cannot be None.")
-        saved_before = (data.get("metadata") or {}).get("_saved_values") or {}
-        second_of = {k: v for k, v in alias_key_map.items() if k not in ("model", "layers")}
-
-        def family_of(name: Any) -> str:
-            return MODEL_ALIASES.get(str(name).strip().lower().replace("-", "_"), str(name))
-
-        for k, v in data.items():
-            key = alias_key_map.get(k, k)
-            if key in allowed and v is not None:
-                if key in kw and (family_of(kw[key]) != family_of(v) if key == "family" else _differ(kw[key], v)):
-                    # A saved model dict holds the canonical key: if either entry still matches _saved_values, keep the edited one.
-                    old = saved_before.get(key)
-                    if old is not None and not _differ(v, old):
-                        continue
-                    if not saved_before or (old is not None and _differ(kw[key], old)):
-                        raise ValueError(f"{key!r} and its second name are given with different values ({kw[key]!r}, {v!r}).")
-                kw[key] = v
-            elif key not in allowed and v is not None and k not in ("hx", "hz", "boundary", "P", "local_hilbert_dim", "B_cubic_resolved"):
-                unknown.append(str(k))
+        given, metadata = data.pop("_given", None), dict(data.pop("metadata", None) or {})
+        explicit, saved = metadata.pop("explicit_keys", None), metadata.pop("_saved_values", None) or {}
+        if isinstance(given, Mapping):  # from `dataclasses.asdict`
+            given = _GivenInputs(**given)
+            saved = given.values
+        asked = {name: _plain_value(data.pop(name, None)) for name in ("P", "local_hilbert_dim", "B_cubic_resolved")}
+        for second, name in (("model", "family"), ("layers", "n_layers")):  # names of the dictionaries only
+            value, present = data.pop(second, None), data.get(name)
+            if value is None:
+                continue
+            if name == "family" and present is not None and _canonical_family(present) == _canonical_family(value):
+                value = present if _family_key(value) == _canonical_family(value) else value  # `bilayer_tj` says more than `tj_lattice`
+            elif present is not None and _edited(present, value):  # in a saved dictionary, only a changed entry can contradict
+                before = saved.get(name) if name != "family" or saved.get(name) is None else _canonical_family(saved[name])
+                if not saved or (before is not None and _edited(present, before)):
+                    raise ValueError(f"{name!r} and its second name are given with different values ({present!r}, {value!r}).")
+            data[name] = value
+        names = [f.name for f in _spec_fields(cls) if f.name not in ("metadata", "_given")]
+        unknown = sorted(str(name) for name, value in data.items() if name not in names and value is not None)
         if unknown:
-            raise ValueError(f"Unknown key(s) in the model specification: {sorted(unknown)}.")
-        if "hx" in data or "hz" in data:
-            hx_v = data.get("hx")
-            hz_v = data.get("hz")
-            if hx_v is not None or hz_v is not None:
-                has_explicit_b = kw.get("B_cubic") is not None and not saved_before
-                cur_b = list(kw["B_cubic"]) if kw.get("B_cubic") is not None else [0.0, 0.0, 0.0]
-                if hx_v is not None:
-                    bx_f = float(hx_v)
-                    if has_explicit_b and abs(cur_b[0]) > 1.0e-15 and _differ(cur_b[0], bx_f):
-                        raise ValueError(f"Conflicting hx={bx_f!r} and B_cubic[0]={cur_b[0]!r}.")
-                    cur_b[0] = bx_f
-                if hz_v is not None:
-                    bz_f = float(hz_v)
-                    if has_explicit_b and abs(cur_b[2]) > 1.0e-15 and _differ(cur_b[2], bz_f):
-                        raise ValueError(f"Conflicting hz={bz_f!r} and B_cubic[2]={cur_b[2]!r}.")
-                    cur_b[2] = bz_f
-                if kw.get("B_cubic") is not None or any(abs(c) > 0.0 for c in cur_b):
-                    kw["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
-        if data.get("boundary") is not None:
-            for name, bc in _boundary_parts(data["boundary"]).items():
-                old = saved_before.get(name)  # a saved dict holds bc_x and bc_y: only an edited one can contradict
-                edited = not saved_before or (old is not None and kw.get(name) != old)
-                if kw.get(name, bc) != bc and edited and not (name == "bc_y" and _is_chain(kw.get("family"), kw.get("metadata"))):
-                    raise ValueError(f"boundary={data['boundary']!r} and {name}={kw[name]!r} contradict each other.")
-                kw[name] = bc
-        meta = dict(kw.get("metadata") or {})
-        saved_vals = meta.pop("_saved_values", None)
-        if "explicit_keys" not in meta:
-            meta["explicit_keys"] = sorted(str(k) for k, v in data.items() if v is not None)
+            raise ValueError(f"Unknown key(s) in the model specification: {unknown}.")
+        if given is None and explicit is None:  # written by hand
+            spec = cls(**{name: value for name, value in data.items() if name in names}, metadata=metadata)
         else:
-            exp_m = set(str(k) for k in meta.get("explicit_keys", ()))
-            if isinstance(saved_vals, Mapping):
-                def _val_changed(v_new: Any, v_old: Any) -> bool:
-                    if v_new is None and v_old is None:
-                        return False
-                    if (v_new is None) != (v_old is None):
-                        return True
-                    if isinstance(v_new, (int, float)) and isinstance(v_old, (int, float)):
-                        return abs(float(v_new) - float(v_old)) > 1.0e-12
-                    if isinstance(v_new, (list, tuple)) and isinstance(v_old, (list, tuple)):
-                        return list(v_new) != list(v_old)
-                    return v_new != v_old
-
-                changed_keys: set[str] = set()
-                second_in_file = {second_of[k]: k for k, v in data.items() if k in second_of and v is not None}
-                for sk, sv_old in saved_vals.items():
-                    value = data.get(sk) if sk == "B_cubic" else kw.get(sk)  # `hx` and `hz` are not a change of `B_cubic`
-                    if value is not None and sk in kw and _val_changed(value, sv_old):
-                        exp_m.add(second_in_file.get(sk, sk))
-                        changed_keys.add(sk)
-                # If sz_target was edited (including to 0) while two_sz was not edited, let sz_target win (V16-10).
-                if "sz_target" in changed_keys and "two_sz" not in changed_keys:
-                    kw.pop("two_sz", None)
-                    exp_m.discard("two_sz")
-                elif "two_sz" in changed_keys and "sz_target" not in changed_keys:
-                    exp_m.discard("sz_target")
-            else:
-                # Legacy v0.17.1 dict without _saved_values:
-                # Drop resolved layer_potentials if it equals the old delta_eps_inner pattern and was not explicit (V18-13).
-                if (
-                    kw.get("family") == "multilayer_hubbard_2d"
-                    and kw.get("layer_potentials") is not None
-                    and "layer_potentials" not in exp_m
-                    and abs(float(kw.get("delta_eps_inner", 0.0))) > 1.0e-15
-                ):
-                    lp_raw = [float(x) for x in kw["layer_potentials"]]
-                    nl_old = int(kw.get("n_layers") or len(lp_raw))
-                    d_old = float(kw["delta_eps_inner"])
-                    expected_old = [
-                        (d_old if (0 < ell < nl_old - 1) else 0.0) for ell in range(nl_old)
-                    ]
-                    if len(lp_raw) == nl_old and all(abs(a - b) < 1.0e-12 for a, b in zip(lp_raw, expected_old)):
-                        kw.pop("layer_potentials", None)
-                if "two_sz" in data and data["two_sz"] is not None:
-                    exp_m.add("two_sz")
-                if "sz_target" in data and data["sz_target"] is not None and abs(float(data["sz_target"])) > 1.0e-15:
-                    exp_m.add("sz_target")
-            if "hx" in data and data["hx"] is not None:
-                exp_m.add("hx")
-            if "hz" in data and data["hz"] is not None:
-                exp_m.add("hz")
-            if "boundary" in data and data["boundary"] is not None:
-                exp_m.add("boundary")
-            for name in [k for k in exp_m if second_of.get(k, k) in allowed and second_of.get(k, k) not in kw]:
-                if name not in ("family", "metadata"):  # the entry was removed or emptied: no longer given
-                    exp_m.discard(name)
-                    meta.pop(f"explicit_{name}", None)
-            if "sz_target" not in exp_m:
-                kw.pop("sz_target", None)  # `to_dict` writes two_sz / 2 there
-            for name in ("n_layers", "l3"):
-                if name not in exp_m and name in (saved_vals or {}):
-                    kw.pop(name, None)  # `to_dict` writes the number that follows from the other inputs
-            meta["explicit_keys"] = sorted(exp_m)
-        given = set(meta.pop("explicit_keys"))
-        # `to_dict` writes one name of each input. If the other one was given, the copy has it again.
-        for second, name in second_of.items():
-            if second not in ("D", "beta") and second in given and name not in given and name in kw:
-                kw[second] = kw[name]
-        for second, axis in (("hx", 0), ("hz", 2)):
-            if second in given and "B_cubic" not in given:
-                kw[second] = float(kw["B_cubic"][axis]) if kw.get("B_cubic") is not None else 0.0
-        if "boundary" in given and not {"bc_x", "bc_y"} & given:
-            parts = {"bc_x": kw.get("bc_x"), "bc_y": kw.get("bc_y")}
-            kw["boundary"] = next((b for b in ("periodic", "open", "cylinder") if _boundary_parts(b) == parts), None)
-            if kw["boundary"] is None:
-                given.discard("boundary")
-        kw["metadata"] = meta
-        spec = cls(**kw, _given=_GivenInputs(tuple(given)))
+            if data.get("family") is None:
+                raise ValueError("Unknown model family None: family cannot be None.")
+            given = given or cls._given_in_a_file(data, metadata, explicit, saved)
+            inputs = dict(given.values)
+            for name, before in given.values.items():
+                if name not in data:  # `to_dict` writes some inputs under one name only
+                    inputs[name] = None if name in saved else before
+                elif _edited(data[name], before):
+                    inputs[name] = data[name]
+            spec = cls(**inputs, metadata=metadata, _given=given)
         derived = {"P": spec.P, "local_hilbert_dim": spec.local_hilbert_dim, "B_cubic_resolved": list(spec.resolved_b_cubic())}
         for name, value in derived.items():
-            asked = data.get(name)
-            asked = asked.tolist() if isinstance(asked, np.ndarray) else asked
-            if asked is None or (type(asked) is type(value) and asked == value):
+            if asked[name] is None or (type(asked[name]) is type(value) and asked[name] == value):
                 continue
             try:
-                same = np.shape(asked) == np.shape(value) and bool(np.allclose(asked, value, rtol=1.0e-12, atol=1.0e-12))
+                same = np.shape(asked[name]) == np.shape(value) and bool(np.allclose(asked[name], value, rtol=1.0e-12, atol=1.0e-12))
             except (TypeError, ValueError):  # text, or a list of unequal lists
                 same = False
-            if same:
-                continue
-            if "_saved_values" not in (data.get("metadata") or {}) or (name in saved_before and asked != saved_before[name]):
+            if not same and (name not in saved or _edited(asked[name], saved[name])):
                 import warnings
 
-                note = f"{name}={asked!r} is not used: it follows from the other inputs and is {value!r}."
+                note = f"{name}={asked[name]!r} is not used: it follows from the other inputs and is {value!r}."
                 spec._unused_input_notes = (*spec._unused_input_notes, note)
                 warnings.warn(note, UserWarning, stacklevel=2)
         return spec
 
+    @classmethod
+    def _given_in_a_file(
+        cls, data: Mapping[str, Any], metadata: Mapping[str, Any], explicit: Sequence[str], saved: Mapping[str, Any]
+    ) -> "_GivenInputs":
+        """The record of the given inputs of a dictionary written by `to_dict`, as it was before any change by hand."""
+        defaults = {f.name: f.default for f in _spec_fields(cls) if f.name not in ("metadata", "_given")}
+        only_read = {*_SECOND_NAMES, "hx", "hz", "boundary"}  # `to_dict` writes them under another name
+        before = _plain_value({name: value for name, value in data.items() if name in defaults and name not in only_read})
+        before.update({name: value for name, value in saved.items() if name in defaults})  # older versions saved some of the values only
+        field = before.get("B_cubic") or (0.0, 0.0, 0.0)
+        parts = {name: before.get(name) for name in ("bc_x", "bc_y")}
+        other = {**{second: before.get(first) for second, first in _SECOND_NAMES.items()}, "hx": field[0], "hz": field[2]}
+        other["boundary"] = next((b for b in ("periodic", "open", "cylinder") if _boundary_parts(b) == parts), None)
+        names = {{"model": "family", "layers": "n_layers"}.get(name, name) for name in explicit} | {"family"}
+        if "boundary" in names and other["boundary"] is None:
+            names |= {*parts}
+        size = {"l1", "l2", *parts}
+        if not saved and size <= names:  # v0.17.1 recorded these also when they were not given
+            names -= {name for name in size if before.get(name) == defaults[name]}
+        inputs = {name: other.get(name, before.get(name)) for name in names if name in defaults}
+        inputs = {name: value for name, value in inputs.items() if value is not None}
+        name_in, markers = _family_key(before["family"]), {}
+        if "family" not in saved:  # an older version, which did not record everything that was given
+            import warnings
+
+            with warnings.catch_warnings():  # the finished specification repeats them
+                warnings.simplefilter("ignore")
+                spec = cls(**inputs, metadata=dict(metadata))
+            shown = spec.to_dict()
+            if spec.is_multilayer_hubbard and not saved:  # v0.17.1 wrote the potentials that follow from `delta_eps_inner`
+                inner = [spec.delta_eps_inner] * (spec.resolved_multilayer_dims()[2] - 2)
+                shown["layer_potentials"] = [0.0, *inner, 0.0]
+            for name, value in before.items():
+                if name == "layer_potentials" and not any(value or ()):  # v0.17.1 wrote [0.0] for a model without one of its sites
+                    continue
+                if name not in inputs and value is not None and _edited(value, shown.get(name)) and _edited(value, defaults[name]):
+                    inputs[name] = value
+        if name_in == "tj_1d" or ("family" not in saved and name_in != _canonical_family(name_in)):
+            markers["tj_dim_hint"] = "1d"
+        values = {name: before.get(name, inputs.get(name)) for name in defaults}
+        return _GivenInputs(inputs, values={**values, "family": _canonical_family(before["family"])}, markers=markers)
+
     def with_param(self, param_name: str, value: float | None) -> "SpinModelSpec":
-        """Returns a copy with `param_name` updated (for 1D parameter scans); `None` restores the parameter default."""
-        d = self.to_dict()
-        d.pop("P", None)
-        d.pop("local_hilbert_dim", None)
-        d.pop("B_cubic_resolved", None)
+        """
+        Returns a copy with `param_name` updated (for 1D parameter scans); `None` restores the parameter default.
+
+        Besides the numbers among the inputs, `Bx`, `By`, `Bz` are the components of `B_cubic`, `Ba`, `Bb`, `Bc` (or `Bc_star`) those of
+        `B_cryst`, and `Dx`, `Dy`, `Dz` those of `Dm`. All other inputs stay as they are, among them the other names of the magnetic field:
+        their fields add up.
+        """
         p = param_name.strip()
-        meta = dict(d.get("metadata") or {})
-        exp_set = set(str(k) for k in meta.get("explicit_keys", ()))
         if self.is_custom_spin_lattice and p in (
             "J", "Jx", "Jy", "Jz", "J_prime", "Jz_prime",
             "K", "Kx", "Ky", "Kz", "Gamma", "J3", "U", "V", "V_intra", "V_perp",
@@ -3198,185 +3159,65 @@ class SpinModelSpec:
                 f"Cannot scan or override scalar 'J' on {self.family!r} when explicit Jx/Jy are set; "
                 "scan Jx/Jy or construct the spec with J and Jz."
             )
+        vector, axis = {
+            "Bx": ("B_cubic", 0), "By": ("B_cubic", 1), "Bz": ("B_cubic", 2),
+            "Ba": ("B_cryst", 0), "Bb": ("B_cryst", 1), "Bc": ("B_cryst", 2), "Bc_star": ("B_cryst", 2),
+            "Dx": ("Dm", 0), "Dy": ("Dm", 1), "Dz": ("Dm", 2),
+        }.get(p, (None, 0))  # fmt: skip
         if value is None:
-            if p in ("Bx", "By", "Bz", "hx", "hz", "Ba", "Bb", "Bc", "Bc_star", "Dx", "Dy", "Dz"):
+            if vector is not None or p in ("hx", "hz"):
                 raise ValueError(
                     f"Cannot set vector component {p!r} to None in with_param; pass 0.0 instead."
                 )
-            scalar_and_int_keys = {
-                "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
-                "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c", "mu_b",
-                "t", "t_perp", "t_prime", "U", "V", "V_prime",
-                "beta_bq", "D_aniso", "mu", "beta", "D",
-                "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
-                "J_K", "J_H", "U_c", "t_f",
-                "J_perp", "V_perp", "V_intra", "delta_eps_inner",
-                "J_prime", "Jz_prime", "J_dimer", "Jz_dimer", "J_inter", "Jz_inter",
-                "pinning_field", "alpha_nn", "three_site_scale", "U_parent",
-                "include_three_site", "n_elec", "n_up", "n_down", "n_holes",
-                "sz_target", "two_sz", "n_bosons", "n_max",
-            }
-            if p not in scalar_and_int_keys:
+            if p not in _SCANNED_INPUTS:
                 raise ValueError(f"Unsupported scan parameter {param_name!r}")
-            alias_to_canon = {
-                "beta": "beta_bq",
-                "D": "D_aniso",
-                "J_dimer": "J",
-                "Jz_dimer": "Jz",
-                "J_inter": "J_prime",
-                "Jz_inter": "Jz_prime",
-            }
-            canon_to_alias = {v: k for k, v in alias_to_canon.items()}
-            mapped_p = alias_to_canon.get(p, p)
-            d[mapped_p] = None
-            if p != mapped_p:
-                d.pop(p, None)
-            paired = canon_to_alias.get(mapped_p)
-            exp_set.discard(p)
-            exp_set.discard(mapped_p)
-            if paired is not None:
-                d.pop(paired, None)
-                exp_set.discard(paired)
-            saved_v = meta.get("_saved_values")
-            if isinstance(saved_v, Mapping):
-                drop_sv = {p, mapped_p}
-                if paired is not None:
-                    drop_sv.add(paired)
-                if mapped_p in ("sz_target", "two_sz"):
-                    drop_sv.update(("sz_target", "two_sz"))
-                meta["_saved_values"] = {k: v for k, v in saved_v.items() if k not in drop_sv}
-            if mapped_p == "two_sz" and "sz_target" not in exp_set:
-                d["sz_target"] = None  # to_dict writes sz_target = two_sz / 2 although only two_sz was given
-            if mapped_p in _TJ_INPUTS_IN_METADATA:
-                meta.pop(mapped_p, None)
-            elif mapped_p == "J":
-                meta.pop("allow_zero_J", None)
-            elif mapped_p in ("t_perp", "J_perp", "V_perp"):
-                meta.pop(f"explicit_{mapped_p}", None)
-            meta["explicit_keys"] = sorted(exp_set)
-            d["metadata"] = meta
-            return SpinModelSpec.from_dict(d)
-        if p in (
-            "J", "K", "Kx", "Ky", "Kz", "Gamma", "J3", "kappa", "Jx", "Jy", "Jz",
-            "Je", "Jm", "hx_toric", "hz_toric", "h111", "g_ab", "g_c", "mu_b",
-            "t", "t_perp", "t_prime", "U", "V", "V_prime",
-            "beta_bq", "D_aniso", "mu",
-            "V_hyb", "eps_f", "U_bath", "hz_imp", "V_imp",
-            "J_K", "J_H", "U_c", "t_f",
-            "J_perp", "V_perp", "V_intra", "delta_eps_inner",
-            "J_prime", "Jz_prime", "pinning_field",
-            "alpha_nn", "three_site_scale", "U_parent",
-        ):
-            if p == "U" and (self.is_impurity or self.is_periodic_anderson) and "eps_f" not in exp_set:
-                d["eps_f"] = None
-            if p == "U" and self.is_custom_fermion_lattice:
-                u_site = meta.get("U_onsite")
-                if u_site is not None:
-                    u_arr = np.asarray(u_site, dtype=np.float64).reshape(-1)
-                    if u_arr.size > 1 and not np.allclose(u_arr, u_arr[0]):
-                        raise ValueError(
-                            "Cannot override site-dependent metadata['U_onsite'] with scalar 'U'; "
-                            "rebuild FermionGraphModel with site-resolved U."
-                        )
-                meta["U_onsite"] = None
-            if p == "h111":
-                d["B_cubic"] = None
-                d["B_cryst"] = None
-                d["B_spherical_cryst"] = None
-            if p in ("alpha_nn", "three_site_scale", "U_parent"):
-                meta.pop(p, None)
-            if p == "J":
-                meta.pop("allow_zero_J", None)
-            if p in ("t_perp", "J_perp", "V_perp"):
-                meta.pop(f"explicit_{p}", None)
-            if p == "delta_eps_inner" and self.is_tj_lattice:
-                d["layer_potentials"] = None
-                exp_set.discard("layer_potentials")
-            d[p] = float(value)
-            exp_set.add(p)
-        elif p == "include_three_site":
-            d["include_three_site"] = bool(value)
-            meta.pop("include_three_site", None)
-            exp_set.add("include_three_site")
-        elif p in ("beta",):
-            d["beta_bq"] = float(value)
-            exp_set.add("beta_bq")
-        elif p in ("D",):
-            d["D_aniso"] = float(value)
-            exp_set.add("D_aniso")
-        elif p in ("J_dimer", "Jz_dimer", "J_inter", "Jz_inter"):
-            mapped_p = {"J_dimer": "J", "Jz_dimer": "Jz", "J_inter": "J_prime", "Jz_inter": "Jz_prime"}[p]
-            d[mapped_p] = float(value)
-            exp_set.add(mapped_p)
-        elif p in ("n_elec", "n_up", "n_down", "n_holes", "sz_target", "two_sz", "n_bosons", "n_max"):
-            allows_half_sz = (
-                self.is_kondo_lattice
-                or self.is_fermionic
-                or self.is_tj_lattice
-                or self.is_impurity
-                or self.is_periodic_anderson
-                or self.is_multilayer_hubbard
-                or self.is_custom_fermion_lattice
-            )
-            if p == "sz_target" and allows_half_sz and abs(float(value) - round(float(value))) > 1e-9:
-                d[p] = float(value)
-            else:
-                d[p] = int(round(value))
-            if p == "n_holes" and self.is_tj_lattice:  # nothing else has it: there it changes nothing
-                d["n_up"] = None
-                d["n_down"] = None
-                d["n_elec"] = None
-                meta.pop("n_holes", None)
-            elif p in ("n_elec", "n_up", "n_down"):
-                d["n_holes"] = None
-                meta.pop("n_holes", None)
-            if allows_half_sz and (p == "sz_target" or (p == "n_elec" and "two_sz" not in exp_set)):
-                d["two_sz"] = None
-                exp_set.discard("two_sz")
-            if p == "two_sz":
-                d["sz_target"] = 0
-                exp_set.discard("sz_target")
-                saved_v = meta.get("_saved_values")
-                if isinstance(saved_v, Mapping):
-                    # This is not an edit of `sz_target` by the user: `from_dict` must not let it win over `two_sz`.
-                    meta["_saved_values"] = {
-                        k: v for k, v in saved_v.items() if k not in ("sz_target", "two_sz")
-                    }
-            exp_set.add(p)
-        elif p in ("Bx", "By", "Bz", "hx", "hz"):
-            p_ax = "Bx" if p == "hx" else ("Bz" if p == "hz" else p)
-            cur = list(self.resolved_b_cubic())
-            if self.h111 is not None:
-                d["h111"] = None
-            d["B_cryst"] = None
-            d["B_spherical_cryst"] = None
-            cur[{"Bx": 0, "By": 1, "Bz": 2}[p_ax]] = float(value)
-            d["B_cubic"] = cur
-            exp_set.add("B_cubic")
-        elif p in ("Ba", "Bb", "Bc", "Bc_star"):
-            cur_c = list(self.B_cryst) if self.B_cryst is not None else [0.0, 0.0, 0.0]
-            d["h111"] = None
-            d["B_cubic"] = None
-            d["B_spherical_cryst"] = None
-            cur_c[{"Ba": 0, "Bb": 1, "Bc": 2, "Bc_star": 2}[p]] = float(value)
-            d["B_cryst"] = cur_c
-            exp_set.add("B_cryst")
-        elif p in ("Dx", "Dy", "Dz"):
-            dm = list(self.Dm)
-            dm[{"Dx": 0, "Dy": 1, "Dz": 2}[p]] = float(value)
-            d["Dm"] = dm
-            exp_set.add("Dm")
-        else:
+            return replace(self, **dict.fromkeys(next((pair for pair in _NAMES_OF_ONE_INPUT if p in pair), (p,))))
+        if vector is not None:
+            components = list(getattr(self, vector) or (0.0, 0.0, 0.0))
+            components[axis] = float(value)
+            return replace(self, **{vector: tuple(components)})
+        if p not in _SCANNED_INPUTS:
             raise ValueError(f"Unsupported scan parameter {param_name!r}")
-        if "explicit_keys" in meta or exp_set:
-            meta["explicit_keys"] = sorted(exp_set)
-        d["metadata"] = meta
-        return SpinModelSpec.from_dict(d)
+        changes: Dict[str, Any] = {p: _whole_number(p, value) if p in _WHOLE_NUMBERS else float(value)}
+        if p == "include_three_site":
+            changes[p] = bool(value)
+        elif p == "sz_target" and float(value).is_integer():
+            changes[p] = int(value)
+        elif p == "U" and self.is_custom_fermion_lattice and self.metadata.get("U_onsite") is not None:
+            u_sites = np.asarray(self.metadata["U_onsite"], dtype=np.float64).reshape(-1)
+            if not np.allclose(u_sites, u_sites[:1]):
+                raise ValueError(
+                    "Cannot override site-dependent metadata['U_onsite'] with scalar 'U'; "
+                    "rebuild FermionGraphModel with site-resolved U."
+                )
+            changes["metadata"] = {k: v for k, v in self.metadata.items() if k != "U_onsite"}
+        elif p == "n_holes" and self.is_tj_lattice:  # the number of holes and that of the electrons are one input
+            changes.update(n_up=None, n_down=None, n_elec=None)
+        elif p in ("n_elec", "n_up", "n_down"):
+            changes["n_holes"] = None
+        return replace(self, **changes)
 
 
 def _differ(a: Any, b: Any) -> bool:
     """`True` unless two numbers that are given for one input agree up to rounding."""
     return not math.isclose(float(a), float(b), rel_tol=1.0e-12, abs_tol=1.0e-12)
+
+
+def _whole_number(name: str, value: Any) -> int:
+    """`value` as an integer. A fraction is refused, not cut off."""
+    number = float(value)
+    if not math.isfinite(number) or abs(number - round(number)) > 1.0e-9:
+        raise ValueError(f"{name}={value!r} must be a whole number.")
+    return round(number)
+
+
+def _family_key(name: Any) -> str:
+    return str(name).strip().lower().replace("-", "_")
+
+
+def _canonical_family(name: Any) -> str:
+    """The name under which a family is stored; an unknown name stays as it is."""
+    return MODEL_ALIASES.get(_family_key(name), str(name))
 
 
 class _DefaultFloat(float):
@@ -3387,15 +3228,34 @@ class _DefaultInt(int):
     """The same for integers."""
 
 
-def _plain_number(value: Any) -> Any:
+def _plain_value(value: Any) -> Any:
+    """`value` in the types that JSON knows: without NumPy arrays and numbers, and without the marks of numbers that were not given."""
+    if isinstance(value, Mapping):
+        return {name: _plain_value(entry) for name, entry in value.items()}
+    if isinstance(value, (list, tuple)):
+        entries = [_plain_value(entry) for entry in value]
+        return tuple(entries) if isinstance(value, tuple) else entries
+    if isinstance(value, (np.ndarray, np.generic)):
+        return _plain_value(value.tolist())
     return float(value) if isinstance(value, _DefaultFloat) else int(value) if isinstance(value, _DefaultInt) else value
+
+
+def _edited(new: Any, old: Any) -> bool:
+    """`True` if an entry of a dictionary is not the value `old`. Another program may write a list for an array, or 1 for 1.0."""
+    new, old = _plain_value(new), _plain_value(old)
+    if isinstance(new, (list, tuple)) and isinstance(old, (list, tuple)):
+        return len(new) != len(old) or any(map(_edited, new, old))
+    if isinstance(new, (int, float)) and isinstance(old, (int, float)):
+        return _differ(new, old)
+    return bool(new != old)
 
 
 @dataclass(frozen=True)
 class _GivenInputs:
-    """Names of the inputs that were given. A finished specification also records its values, to find changes in a copy."""
+    """The inputs that were given, with their values. A finished specification also records its fields, to find the changes in a copy."""
 
-    keys: Tuple[str, ...]
+    inputs: Mapping[str, Any]
+    by_name: Tuple[str, ...] = ()  # inputs that follow from the name of the family, as the layers of `bilayer_tj`
     values: Mapping[str, Any] | None = None
     markers: Mapping[str, Any] = field(default_factory=dict)  # what the constructor wrote into the metadata
 
@@ -3417,211 +3277,96 @@ def _same_spec_field_value(a: Any, b: Any) -> bool:
 
 
 _TJ_INPUTS_IN_METADATA = ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent")  # accepted there as well
+
+
+def _with_changes(given: _GivenInputs, changes: Mapping[str, Any], metadata: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    The inputs and the metadata of a copy. A copy is what the constructor makes of the given inputs and the changes, where `None` takes an
+    input back. A new value also replaces the one that was given under another name, by a preset or in `metadata`.
+    """
+    inputs = dict(given.inputs)
+    meta = {name: value for name, value in metadata.items() if name not in given.markers or value != given.markers[name]}
+    for pair in _NAMES_OF_ONE_INPUT:
+        new = [name for name in pair if name in changes]
+        # `J` shows what was given as `J_dimer`, so that emptying it takes back both; `sz_target` and `two_sz` do not show each other
+        if len(new) == 1 and (changes[new[0]] is not None or pair[1] in _SECOND_NAMES):
+            inputs = {name: value for name, value in inputs.items() if name not in pair}
+    if changes.get("boundary") is not None:
+        inputs = {name: value for name, value in inputs.items() if name not in ("bc_x", "bc_y")}
+    elif "boundary" in inputs and {"bc_x", "bc_y"} & {*changes}:
+        inputs.update(_boundary_parts(inputs.pop("boundary")))
+    if "B_cubic" in changes:
+        inputs = {name: value for name, value in inputs.items() if name not in ("hx", "hz")}
+    elif "B_cubic" in inputs:
+        new = [changes.get(name) for name in ("hx", "hy", "hz")]
+        inputs["B_cubic"] = tuple(old if value is None else float(value) for old, value in zip(inputs["B_cubic"], new))
+    inputs = {**{name: value for name, value in inputs.items() if name not in changes}, **changes}
+    inputs = {name: value for name, value in inputs.items() if value is not None or name == "family"}
+    if "family" not in changes:  # a new size replaces what the name said
+        name_in = _family_key(inputs.get("family"))
+        layers, size = _LAYERS_OF_NAME.get(name_in), (inputs.get("l1", SpinModelSpec.l1), inputs.get("l2", 2))
+        if inputs.get("n_layers", layers) != layers if layers else name_in == "hubbard_2leg" and 2 not in size:
+            inputs["family"] = MODEL_ALIASES[name_in]
+    for name, value in changes.items():
+        if name in ("J", "J_dimer"):
+            meta.pop("allow_zero_J", None)
+        elif name in ("t_perp", "J_perp", "V_perp"):
+            meta.pop(f"explicit_{name}", None)
+        else:
+            key = "n_holes" if name in ("n_elec", "n_up", "n_down") and value is not None else name
+            if key in _TJ_INPUTS_IN_METADATA and key in meta and meta[key] == given.values[key]:
+                del meta[key]  # another value is a new one: it is named as unused
+    return inputs, meta
+
+
 _orig_spin_model_spec_init = SpinModelSpec.__init__
 
 
 def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any) -> None:
-    from dataclasses import MISSING as _MISSING, fields as _dc_fields
-
-    non_none_defaults = {
-        f_info.name: f_info.default
-        for f_info in _dc_fields(self)
-        if f_info.default is not _MISSING and f_info.default is not None and f_info.name != "family"
-    }
-    record = kwargs.pop("_given", None)
+    """The constructor, which records the inputs that were given. `dataclasses.replace` calls it with all fields and the record."""
+    infos = _spec_fields(self)
+    names = [f_info.name for f_info in infos]
+    if len(args) > len(names) or {*names[: len(args)]} & {*kwargs} or {*kwargs} - {*names}:
+        _orig_spin_model_spec_init(self, *args, **kwargs)  # raises the TypeError of a wrong call
+    passed = {**dict(zip(names, args)), **kwargs}
+    record, metadata = passed.pop("_given", None), passed.pop("metadata", None)
     if isinstance(record, Mapping):  # from `dataclasses.asdict`
         record = _GivenInputs(**record)
-    raw_meta = kwargs.get("metadata")
-    meta_in = {k: v for k, v in raw_meta.items() if k != "explicit_keys"} if isinstance(raw_meta, Mapping) else {}
-    is_dc_replace = record is not None and record.values is not None
-    if is_dc_replace:
-        meta_in = {**record.markers, **meta_in}
-        prev_vals = record.values
-        prev_exp = set(record.keys)
-        changed = {
-            k
-            for k, v in kwargs.items()
-            if k != "metadata" and k in prev_vals and not _same_spec_field_value(v, prev_vals[k])
-        }
-        explicit = prev_exp | changed
-        cleared_to_default: set[str] = set()
-        if "sz_target" in changed and "two_sz" not in changed:
-            kwargs["two_sz"] = None
-            explicit.discard("two_sz")
-        if "two_sz" in changed and "sz_target" not in changed:
-            kwargs["sz_target"] = 0
-            explicit.discard("sz_target")
-        if "D_aniso" in changed and "D" not in changed:
-            kwargs["D"] = None
-        if "beta_bq" in changed and "beta" not in changed:
-            kwargs["beta"] = None
-        if "spectral_eta" in changed and "eta" not in changed:
-            kwargs["eta"] = None
-        for k_src, k_copy in (("D", "D_aniso"), ("beta", "beta_bq"), ("eta", "spectral_eta")):
-            if k_src in changed and k_copy not in changed and (kwargs[k_src] is not None or k_src == "eta"):
-                kwargs[k_copy] = kwargs[k_src]
-        if "boundary" in changed and kwargs["boundary"] is not None:  # the new preset replaces both parts
-            explicit -= {"bc_x", "bc_y"} - changed
-            cleared_to_default |= {"bc_x", "bc_y"} - changed
-        # __post_init__ copies D -> D_aniso, beta -> beta_bq, boundary -> bc_x/bc_y and hx/hz -> B_cubic:
-        # a name emptied by the user must take its copy along.
-        for k_src, k_copies in (("D", ("D_aniso",)), ("beta", ("beta_bq",)), ("boundary", ("bc_x", "bc_y"))):
-            if k_src in changed and kwargs[k_src] is None:
-                for k_copy in k_copies:
-                    if k_copy not in changed and (k_src != "boundary" or k_copy not in prev_exp):
-                        kwargs[k_copy] = non_none_defaults[k_copy]
-                        explicit.discard(k_copy)
-                        cleared_to_default.add(k_copy)
-                explicit.discard(k_src)
-                cleared_to_default.add(k_src)
-        if ("bc_x" in changed or "bc_y" in changed) and "boundary" not in changed:
-            kwargs["boundary"] = None
-        if ("hx" in changed or "hz" in changed) and "B_cubic" not in changed:
-            cur_b = list(kwargs["B_cubic"]) if kwargs.get("B_cubic") is not None else [0.0, 0.0, 0.0]
-            for k_h, i_h in (("hx", 0), ("hz", 2)):
-                if k_h in changed:
-                    if kwargs.get(k_h) is not None:
-                        cur_b[i_h] = float(kwargs[k_h])
-                    elif "B_cubic" not in prev_exp:
-                        cur_b[i_h] = 0.0
-            if (
-                "B_cubic" not in prev_exp
-                and kwargs.get("hx") is None
-                and kwargs.get("hz") is None
-                and all(abs(c) == 0.0 for c in cur_b)
-            ):
-                kwargs["B_cubic"] = None
-            else:
-                kwargs["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
-        if "B_cubic" in changed:
-            # The new field replaces the one that hx/hz stood for (e.g. a field sweep with dataclasses.replace)
-            for k_h in ("hx", "hz"):
-                if k_h not in changed:
-                    kwargs[k_h] = None
-                    explicit.discard(k_h)
-        if "J" in changed and "J_dimer" not in changed:
-            kwargs["J_dimer"] = None
-            if kwargs["J"] is None:
-                kwargs["J"] = type(self).J
-                explicit.discard("J")
-                explicit.discard("J_dimer")
-                cleared_to_default.update(("J", "J_dimer"))
-        if "J_dimer" in changed and "J" not in changed:
-            # None means "not given": restore the field default so __post_init__ applies the family default.
-            kwargs["J"] = float(kwargs["J_dimer"]) if kwargs["J_dimer"] is not None else type(self).J
-            explicit.discard("J")
-            if kwargs["J_dimer"] is None:
-                explicit.discard("J_dimer")
-                cleared_to_default.update(("J", "J_dimer"))
-        if "Jz" in changed and "Jz_dimer" not in changed:
-            kwargs["Jz_dimer"] = None
-            if kwargs["Jz"] is None:
-                explicit.discard("Jz")
-                explicit.discard("Jz_dimer")
-                cleared_to_default.update(("Jz", "Jz_dimer"))
-        if "Jz_dimer" in changed and "Jz" not in changed:
-            kwargs["Jz"] = kwargs["Jz_dimer"]
-            explicit.discard("Jz")
-            if kwargs["Jz_dimer"] is None:
-                explicit.discard("Jz_dimer")
-                cleared_to_default.update(("Jz", "Jz_dimer"))
-        if "J_prime" in changed and "J_inter" not in changed:
-            kwargs["J_inter"] = None
-            if kwargs["J_prime"] is None:
-                explicit.discard("J_prime")
-                explicit.discard("J_inter")
-                cleared_to_default.update(("J_prime", "J_inter"))
-        if "J_inter" in changed and "J_prime" not in changed:
-            kwargs["J_prime"] = kwargs["J_inter"]
-            explicit.discard("J_prime")
-            if kwargs["J_inter"] is None:
-                explicit.discard("J_inter")
-                cleared_to_default.update(("J_prime", "J_inter"))
-        if "Jz_prime" in changed and "Jz_inter" not in changed:
-            kwargs["Jz_inter"] = None
-            if kwargs["Jz_prime"] is None:
-                explicit.discard("Jz_prime")
-                explicit.discard("Jz_inter")
-                cleared_to_default.update(("Jz_prime", "Jz_inter"))
-        if "Jz_inter" in changed and "Jz_prime" not in changed:
-            kwargs["Jz_prime"] = kwargs["Jz_inter"]
-            explicit.discard("Jz_prime")
-            if kwargs["Jz_inter"] is None:
-                explicit.discard("Jz_inter")
-                cleared_to_default.update(("Jz_prime", "Jz_inter"))
-        for k_clr in list(changed):
-            if k_clr in non_none_defaults and kwargs.get(k_clr) is None:
-                kwargs[k_clr] = non_none_defaults[k_clr]
-                explicit.discard(k_clr)
-                cleared_to_default.add(k_clr)
-                if k_clr == "D_aniso":
-                    kwargs["D"] = None
-                    explicit.discard("D")
-                    cleared_to_default.add("D")
-                elif k_clr == "beta_bq":
-                    kwargs["beta"] = None
-                    explicit.discard("beta")
-                    cleared_to_default.add("beta")
-            elif k_clr in (
-                "D", "beta", "two_sz", "n_elec", "n_up", "n_down", "n_holes", "n_bosons",
-                "eps_f", "U_parent", "t_perp", "Jx", "Jy", "Kx", "Ky", "Kz", "h111", "spectral_eta", "eta",
-            ) and kwargs.get(k_clr) is None:
-                explicit.discard(k_clr)
-                cleared_to_default.add(k_clr)
-        if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
-            kwargs["n_bosons"] = None
+    meta = dict(metadata) if isinstance(metadata, Mapping) else {}
+    for name in ("explicit_keys", "_saved_values"):  # they describe a saved specification
+        meta.pop(name, None)
+    if record is not None:
+        changes = {name: value for name, value in passed.items() if not _same_spec_field_value(value, record.values.get(name))}
+        inputs, meta = _with_changes(record, changes, meta)
     else:
-        changed = set()
-        explicit = set(kwargs)
-        for k_dir in list(kwargs.keys()):
-            if kwargs[k_dir] is None:
-                explicit.discard(k_dir)
-                if k_dir in non_none_defaults:
-                    kwargs[k_dir] = non_none_defaults[k_dir]
-            elif k_dir in ("g_ab", "g_c") and isinstance(kwargs[k_dir], _DefaultFloat):
-                explicit.discard(k_dir)  # copied from a specification without a g factor, whose moments have g = 2
-        if args:
-            for f_info, _ in zip(_dc_fields(self), args):
-                explicit.add(f_info.name)
-        if record is not None:
-            explicit = set(record.keys)
+        inputs = {
+            name: value
+            for name, value in passed.items()
+            if (value is not None or name == "family")
+            # copied from a specification without a g factor, whose moments have g = 2
+            and not (name in ("g_ab", "g_c") and isinstance(value, _DefaultFloat))
+        }
+    inputs = {name: value if name in _LONG_LISTS else _plain_value(value) for name, value in inputs.items()}
+    inputs = {name: tuple(value) if isinstance(value, list) and name not in _LONG_LISTS else value for name, value in inputs.items()}
+    name_in, others = _family_key(inputs.get("family", type(self).family)), {}
+    by_name = ("n_layers",) if name_in in _LAYERS_OF_NAME else ()
+    if name_in == "hubbard_2leg" and "l2" not in inputs:
+        by_name, others["l2"] = ("l2",), 2
+    for name in _TJ_INPUTS_IN_METADATA:  # show the value that counts, also if it was given in `metadata`
+        if name not in inputs and meta.get(name) is not None:
+            others[name] = meta[name]
+    hinted = "tj_dim_hint" in meta
+    _orig_spin_model_spec_init(self, **others, **inputs, metadata=meta, _given=_GivenInputs(inputs, by_name))
 
-    name_in = str(args[0] if args else kwargs.get("family")).strip().lower().replace("-", "_")
-    if name_in in _LAYERS_OF_NAME:
-        if is_dc_replace and "n_layers" not in changed:
-            kwargs["n_layers"] = None  # the new name decides
-        explicit.add("n_layers")
-    elif name_in == "hubbard_2leg" and "l2" not in explicit:
-        kwargs["l2"] = 2
-        explicit.add("l2")
-    if is_dc_replace:  # an entry of `metadata` that the new value replaces
-        for name in changed:
-            if name == "J":
-                meta_in.pop("allow_zero_J", None)
-            elif name in ("t_perp", "J_perp", "V_perp"):
-                meta_in.pop(f"explicit_{name}", None)
-            else:
-                if name in ("n_elec", "n_up", "n_down") and kwargs[name] is not None:
-                    name = "n_holes"
-                if name in _TJ_INPUTS_IN_METADATA and name in meta_in and meta_in[name] == prev_vals[name]:
-                    del meta_in[name]  # another value is a new one: it is named as unused
-    for name in _TJ_INPUTS_IN_METADATA:
-        if name not in explicit:  # show the value that counts, also if it was given in `metadata`
-            kwargs[name] = non_none_defaults.get(name) if meta_in.get(name) is None else meta_in[name]
-    if len(args) <= [f_info.name for f_info in _dc_fields(self)].index("metadata"):
-        kwargs["metadata"] = meta_in
-    _orig_spin_model_spec_init(self, *args, **kwargs, _given=_GivenInputs(tuple(sorted(explicit))))
-
-    names = [f_info.name for f_info in _dc_fields(self) if f_info.name not in ("metadata", "_given")]
-    for name in names:
-        kind = {float: _DefaultFloat, int: _DefaultInt}.get(type(getattr(self, name)))
-        if kind is not None and name not in explicit:
-            setattr(self, name, kind(getattr(self, name)))
-    self._given = _GivenInputs(
-        tuple(sorted(explicit)),
-        {name: getattr(self, name) for name in names},
-        {"tj_dim_hint": self.metadata["tj_dim_hint"]} if "tj_dim_hint" in self.metadata else {},
-    )
+    values = {name: getattr(self, name) for name in names if name not in ("metadata", "_given")}
+    for name, value in values.items():
+        kind = {float: _DefaultFloat, int: _DefaultInt}.get(type(value))
+        if kind is not None and name not in inputs and name not in by_name:
+            values[name] = kind(value)
+            setattr(self, name, values[name])
+    inputs.update({name: values[name] for name in _LONG_LISTS if name in inputs})  # an entry that is changed in place counts in a copy
+    markers = {} if hinted or "tj_dim_hint" not in self.metadata else {"tj_dim_hint": self.metadata["tj_dim_hint"]}
+    self._given = _GivenInputs(inputs, by_name, values, markers)
 
 
 SpinModelSpec.__init__ = _tracked_spin_model_spec_init  # type: ignore[method-assign]
@@ -4087,16 +3832,29 @@ _BOND_KEYS: Dict[str, set[str]] = {
 }  # fmt: skip
 _HOPPING_KEYS: Dict[str, set[str]] = {
     "custom_fermion_lattice": {"u", "v", "t", "t_up", "t_down"},
-    "tj_lattice": {"u", "v", "t"},
+    "tj_lattice": {"u", "v", "t", "t_up", "t_down"},
 }
+_ELECTRON_COUPLINGS = {"density": ("V",), "exchange": ("J",), "pair_hopping": ("J_pair", "J")}  # the values of `kind`
+
+
+def _ends(entry: Any) -> Tuple[int, int]:
+    """The two sites of an entry of a list of bonds."""
+    u, v = (entry["u"], entry["v"]) if isinstance(entry, Mapping) else entry[:2]
+    return _whole_number("site of a bond", u), _whole_number("site of a bond", v)
 
 
 def _electron_bond_couplings(entry: Any, default: str) -> List[Tuple[str, float]]:
-    """All couplings of one entry of `custom_bonds`: `V` ("density"), `J` ("exchange"), `J_pair` ("pair_hopping")."""
+    """
+    All couplings of one entry of `custom_bonds`, which is `(u, v, value)`, `(u, v, value, kind)` or a mapping with `V` ("density"),
+    `J` ("exchange") and `J_pair` ("pair_hopping"). A value without a kind is one of `default`.
+    """
     if not isinstance(entry, Mapping):
-        return [(default, float(entry[2]))]
+        kind = default if len(entry) == 3 else str(entry[3]).lower() if len(entry) == 4 else ""
+        if kind not in _ELECTRON_COUPLINGS:
+            raise ValueError(f"The entry {entry!r} of custom_bonds is not (u, v, value) or (u, v, value, kind) with a kind of {[*_ELECTRON_COUPLINGS]}.")
+        return [(kind, float(entry[2]))]
     kind = str(entry.get("kind", "")).lower()
-    named = {"density": ("V",), "exchange": ("J",), "pair_hopping": ("J_pair", "J")}.get(kind, ())
+    named = _ELECTRON_COUPLINGS.get(kind, ())
     if named and not any(k in entry for k in named):
         raise ValueError(f"The entry {dict(entry)} of custom_bonds has kind={kind!r} but no {named[0]!r}.")
     out = [("density", float(entry["V"]))] if "V" in entry else []
@@ -4107,6 +3865,20 @@ def _electron_bond_couplings(entry: Any, default: str) -> List[Tuple[str, float]
     if "J_pair" in entry:
         out.append(("pair_hopping", float(entry["J_pair"])))
     return out or [(default, 0.0)]
+
+
+def _tj_hopping(entry: Any, uniform: float) -> Tuple[int, int, float]:
+    """An entry of the hoppings of a t-J model, `(u, v, t)` or a mapping. Without its own `t` a bond has the `uniform` one."""
+    if isinstance(entry, Mapping):
+        up = entry.get("t_up", entry.get("t", uniform))
+        down = entry.get("t_down", entry.get("t", up))
+    elif len(entry) in (3, 4):
+        up, down = entry[2], entry[-1]
+    else:
+        raise ValueError(f"The entry {entry!r} of custom_hoppings is not (u, v, t).")
+    if up != down:
+        raise ValueError(f"The entry {entry!r} of custom_hoppings differs for the two spins; the t-J model has one t for both.")
+    return (*_ends(entry), float(up))
 
 
 def _covered_keys(entry: Mapping[str, Any]) -> set[str]:
@@ -4210,8 +3982,9 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "cluster_preset": graph or fam in ("triangular_2d", "kagome_2d"),  # the name of a list of bonds in the formula
         "site_positions": graph or tj,
         "sublattice_labels": spec.is_custom_spin_lattice,
-        "pinning_sublattice": (spec.is_frustrated_2d_spin or spec.is_custom_spin_lattice) and "pinning_field" in given,
-        "impurity_site": (tj or fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d")) and "V_imp" in given,
+        "pinning_sublattice": "pinning_field" in given and bool(spec._pinned_sites()),
+        "impurity_site": (tj or fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d")) and "V_imp" in given
+        and spec.impurity_site not in (spec.vacancy_sites or ()),
         "optimize_1d_ordering": graph and not tj,
         "spectral_eta": fam in ("anderson_impurity_1d", "periodic_anderson_1d"),
         "eta": fam in ("anderson_impurity_1d", "periodic_anderson_1d"),
@@ -4257,18 +4030,40 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
             unused.append(f"metadata['{key}']")
     if "spinful" in meta and not fermion_graph and bool(meta["spinful"]) != (electrons and fam != "tv_chain_1d"):
         unused.append("metadata['spinful']")
-    for name, keys in (("custom_bonds", _BOND_KEYS), ("custom_hoppings", _HOPPING_KEYS)):
-        extra: set[str] = set()
-        for entry in getattr(spec, name) or () if fam in keys else ():
+    if tj and not keeps_sz and {"n_up", "n_down"} & given:  # there only the number of electrons counts
+        up, down = (spec.n_elec - n if m is None else m for m, n in ((spec.n_up, spec.n_down or 0), (spec.n_down, spec.n_up or 0)))
+        if up != down:
+            unused.append(f"n_up - n_down={up - down}")
+    lists = {
+        "custom_bonds": (spec.custom_bonds, _BOND_KEYS),
+        "custom_hoppings": (spec.custom_hoppings, _HOPPING_KEYS),
+        "metadata['custom_exchange_bonds']": (meta.get("custom_exchange_bonds") if tj else None, _BOND_KEYS),
+        "metadata['custom_density_bonds']": (meta.get("custom_density_bonds") if tj else None, _BOND_KEYS),
+    }
+    for name, (entries, keys) in lists.items():
+        extra: Dict[str, None] = {}
+        for entry in entries or () if fam in keys else ():
+            u, v = _ends(entry)
+            if u == v and not (fermion_graph and name == "custom_hoppings"):  # there it is the potential of an orbital
+                extra[f"{name} entry ({u}, {v})"] = None
             if not isinstance(entry, Mapping):
-                entry = entry[2] if len(entry) == 3 and isinstance(entry[2], Mapping) else {}
+                if len(entry) == 3 and isinstance(entry[2], Mapping):
+                    entry = entry[2]
+                elif len(entry) == 4 and str(entry[3]).lower() in _ELECTRON_COUPLINGS:  # (u, v, value, kind)
+                    entry = {_ELECTRON_COUPLINGS[str(entry[3]).lower()][0]: entry[2]}
+                else:
+                    entry = {}
             known = keys[fam] - ({"J", "J_pair"} if spinless_graph else set())
-            if entry.get("J_tensor") is not None:  # the whole coupling of two spins; only `Dm` is added to it
+            if fam != "custom_spin_lattice":
+                known = known - (_covered_keys(entry) & {"t"})
+                if entry.get("kind") is not None and str(entry["kind"]).lower() not in _ELECTRON_COUPLINGS:
+                    known = known - {"kind"}
+            elif entry.get("J_tensor") is not None:  # the whole coupling of two spins; only `Dm` is added to it
                 known = {"u", "v", "kind", "J_tensor", "Dm"}
-            elif fam in ("custom_spin_lattice", "custom_fermion_lattice"):
+            else:
                 known = known - _covered_keys(entry)
-            extra |= {str(k) for k in entry if k not in known}
-        unused += [f"{name}[...]['{key}']" for key in sorted(extra)]
+            extra.update({f"{name}[...]['{k}']": None for k in sorted(map(str, entry)) if k not in known})
+        unused += extra
     return unused
 
 
@@ -4288,18 +4083,15 @@ def _family_takes_local_fields(spec: SpinModelSpec) -> bool:
 
 
 def _spec_active_local_fields(spec: SpinModelSpec) -> np.ndarray | None:
-    """Returns `(P_full, 3)` `metadata['local_fields']` if present and non-zero on active sites, else `None`."""
+    """`metadata['local_fields']` as an array `(P_full, 3)` with zeros on the removed sites, or `None` if nothing is left of it."""
     if not isinstance(spec.metadata, Mapping) or spec.metadata.get("local_fields") is None:
         return None
     if not _family_takes_local_fields(spec):
         return None
     p_full = int(spec.P)
-    lf_arr = np.asarray(spec.metadata["local_fields"], dtype=np.float64).reshape(p_full, 3)
-    vac_set = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p_full}
-    act = [i for i in range(p_full) if i not in vac_set]
-    if not act or float(np.max(np.abs(lf_arr[act]))) <= 1.0e-15:
-        return None
-    return lf_arr
+    lf_arr = np.array(spec.metadata["local_fields"], dtype=np.float64).reshape(p_full, 3)
+    lf_arr[[int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p_full]] = 0.0
+    return lf_arr if np.any(np.abs(lf_arr) > 1.0e-15) else None
 
 
 def _add_pauli_terms_to_table(h_tab: PauliSumTable, extra_terms: Sequence[Tuple[float, List[Tuple[int, str]]]]) -> PauliSumTable:
@@ -4865,29 +4657,6 @@ def _exact_pauli_thermal_grid_ed(
     }
 
 
-def _tj_dm_bonds(spec: "SpinModelSpec", native: Any) -> List[Tuple[int, int]]:
-    """
-    The bonds `(i, j)` of the t-J model `native` on which `Dm . (S_i x S_j)` acts. On a lattice these are all bonds between
-    nearest neighbours, toward larger x, y and layer, whatever their exchange. On a list of bonds they are its entries with an
-    exchange, from `u` to `v` (the entries of the hoppings, if the exchange follows from them and `U_parent`).
-    """
-    orig_sites = getattr(native, "_orig_site_indices", None)
-    if getattr(native, "custom_mode", False) and (orig_sites is None or getattr(native, "_was_custom_graph", False)):
-        given = native._custom_exch_in
-        if given is None:
-            derived = {(u, v) for u, v, _ in native.exchange_bonds}
-            given = [b for b in native._custom_hop_in or () if (min(b[:2]), max(b[:2])) in derived]
-        return [(int(b[0]), int(b[1])) for b in given if int(b[0]) != int(b[1])]
-    lx, ly, nl = (int(d) for d in getattr(native, "_orig_dims", None) or (native.lx, native.ly, native.n_layers))
-    lattice = TJLatticeModel(lx, ly, nl, bc_x=spec.bc_x, bc_y=spec.bc_y, n_up=0, n_down=0)
-    new = {int(site): k for k, site in enumerate(range(int(native.n_sites)) if orig_sites is None else orig_sites)}
-    pairs = [(int(b[0]), int(b[1])) for b in lattice.interlayer_vertical_rungs()]
-    for a, b, _, direction in lattice.intralayer_nn_bonds():
-        step = (b - a) // (ly * nl if direction == "x" else nl)
-        pairs.append((int(a), int(b)) if step == 1 else (int(b), int(a)))  # the bond across the boundary leads back to 0
-    return [(new[a], new[b]) for a, b in pairs if a in new and b in new]
-
-
 def _solve_tj_with_dm_exact_ed(
     spec: SpinModelSpec,
     native: TJLatticeModel,
@@ -4988,7 +4757,8 @@ def _solve_tj_with_dm_exact_ed(
                 for su in (0, 1):
                     for sv in (0, 1):
                         monomials.append((c_nn, [(2 * u + su, True), (2 * u + su, False), (2 * v + sv, True), (2 * v + sv, False)]))
-    for i_dm, j_dm in _tj_dm_bonds(spec, native):
+    new_site = {int(old): k for k, old in enumerate(getattr(native, "_orig_site_indices", None) or range(n))}
+    for i_dm, j_dm in ((new_site[a], new_site[b]) for a, b in spec._tj_dm_pairs()):
         for comp, (a_ax, b_ax) in zip((dx, dy, dz), ((1, 2), (2, 0), (0, 1))):
             if abs(comp) <= 1.0e-15:
                 continue
@@ -5239,7 +5009,12 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             for ax, name in enumerate("xyz")
             if (ax == 2 or no_aniso) and all(no_field[k] for k in range(3) if k != ax)
         ]
-        n_spins_s1 = n_s - len(set(getattr(s1, "vacancy_sites", ()) or ()))
+        gone = {int(v) for v in getattr(s1, "vacancy_sites", ()) or ()}
+        n_spins_s1 = n_s - len(gone)
+        # The inversions i -> c - i about the centre of a bond that map the chain, and the set of its removed sites, onto itself
+        ring = s1.periodic and n_s > 2
+        centres = [c for c in (range(n_s) if ring else [n_s - 1]) if (c % 2 or (ring and n_s % 2))]
+        inversion = any({(c - v) % n_s for v in gone} == gone for c in centres)
         dihedral_d2 = tr_ok
         sec_dim = s1.sector_dimension
         ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)
@@ -5350,7 +5125,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "su2_spin_rotation_conserved": so3_ok,
                 "u1_conserved_spin_axes": u1_axes_s1,
                 "z2_dihedral_pi_rotation_spt_protected": dihedral_d2,
-                "bond_inversion_symmetric": True,
+                "bond_inversion_symmetric": inversion,
                 "aklt_integrable_point": aklt_ok,
                 "time_reversal_invariant": tr_ok,
                 # tr(S_a^2) / 3 = 2 / 3 on every spin
@@ -5621,6 +5396,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             and abs(spec.J3) < 1e-14
             and abs(spec.kappa) < 1e-14
             and b_norm < 1e-14
+            and _spec_active_local_fields(spec) is None
         ):
             j_dual = -spec.J
             k_dual = kx + 2.0 * spec.J
@@ -8602,16 +8378,18 @@ def _classify_variational_eigenstate_quality(
     return f"moderate (sigma_H^2 / E^2 = {rel_var:.2e}; increase chi_max / n_sweeps for tighter convergence)"
 
 
-def _factor_of_a_scanned_field(spec: SpinModelSpec, param_name: str) -> float | None:
+def _values_of_a_batched_scan(spec: SpinModelSpec, param_name: str, values: Sequence[float]) -> np.ndarray | None:
     """
-    `mu_b g` of the field component `param_name` in a scan; 1 for other parameters. None if this component of the field acts on
-    other components of the spins as well (off-diagonal entries of the g tensor), which the batched scans have no argument for.
+    `values`, or for a component of the magnetic field what acts on the spins, `mu_b (B g)`, together with the other field inputs. None if the
+    scan changes other components of it as well (off-diagonal entries of the g tensor), which the batched scans have no argument for.
     """
     axis = {"hx": 0, "Bx": 0, "hz": 2, "Bz": 2}.get(param_name)
     if axis is None:
-        return 1.0
-    row = float(spec.mu_b) * spec.resolved_g_tensor()[axis]
-    return None if np.any(np.delete(row, axis)) else float(row[axis])
+        return np.asarray(values, dtype=np.float64)
+    specs = (spec, *(spec.with_param(param_name, value) for value in values))
+    on_spins = np.array([float(s.mu_b) * (np.asarray(s.resolved_b_cubic()) @ s.resolved_g_tensor()) for s in specs])
+    others = np.delete(on_spins, axis, axis=1)
+    return None if np.any(np.ptp(others, axis=0) > 1.0e-14 * np.max(np.abs(on_spins))) else on_spins[1:, axis]
 
 
 def scan_parameter(
@@ -8689,8 +8467,8 @@ def _scan_parameter_impl(
 
     # Optional lock-free kamestm cooperative cross-parameter continuation for C++20 Fermionic CAMPS scans
     stm_batch_cache: Dict[str, Dict[str, Any]] = {}
-    field_factor = _factor_of_a_scanned_field(base_spec, param_name)
-    if field_factor is None:
+    batch_values = _values_of_a_batched_scan(base_spec, param_name, vals)
+    if batch_values is None:
         pass  # one run for each value
     elif (
         base_spec.is_fermionic
@@ -8703,7 +8481,6 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         fm_base = base_spec.to_fermionic_model()
-        cpp_vals_f = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -8715,7 +8492,7 @@ def _scan_parameter_impl(
                     t=fm_base.t,
                     t_prime=fm_base.t_prime,
                     param_name=param_name,
-                    values=cpp_vals_f,
+                    values=batch_values,
                     base_U=fm_base.U,
                     base_V=fm_base.V,
                     base_V_prime=fm_base.V_prime,
@@ -8754,7 +8531,6 @@ def _scan_parameter_impl(
                 if param_name in ("D", "D_aniso")
                 else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
             )
-            cpp_vals = np.asarray(vals, dtype=np.float64) * field_factor
             for s_name in solvers:
                 resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
                 if resolved_s == "mps":
@@ -8762,7 +8538,7 @@ def _scan_parameter_impl(
                         n_sites=s1_base.n_sites,
                         periodic=s1_base.periodic,
                         param_name=cpp_p_name,
-                        values=cpp_vals,
+                        values=batch_values,
                         base_J=s1_base.J,
                         base_beta_bq=s1_base.beta_bq,
                         base_D=s1_base.D,
@@ -8854,7 +8630,6 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         kl_base = base_spec.to_kondo_lattice_model()
-        cpp_vals_k = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "mps"):
@@ -8862,7 +8637,7 @@ def _scan_parameter_impl(
                     n_sites=kl_base.n_sites,
                     periodic=(kl_base.bc == "periodic"),
                     param_name=param_name,
-                    values=cpp_vals_k,
+                    values=batch_values,
                     base_t=kl_base.t,
                     base_J_K=kl_base.J_K,
                     base_J_H=kl_base.J_H,
@@ -8889,7 +8664,6 @@ def _scan_parameter_impl(
     ):
         mm_base = base_spec.to_multilayer_hubbard_model()
         if not mm_base.has_layer_fields:
-            cpp_vals_m = np.asarray(vals, dtype=np.float64) * field_factor
             for s_name in solvers:
                 resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
                 if resolved_s in ("camps", "camps_u1", "mps"):
@@ -8901,7 +8675,7 @@ def _scan_parameter_impl(
                         periodic_x=mm_base.periodic_x,
                         periodic_y=mm_base.periodic_y,
                         param_name=param_name,
-                        values=cpp_vals_m,
+                        values=batch_values,
                         base_t=mm_base.t,
                         base_t_prime=mm_base.t_prime,
                         base_t_perp=mm_base.t_perp,
@@ -8933,7 +8707,6 @@ def _scan_parameter_impl(
     ):
         pam_base = base_spec.to_periodic_anderson_model()
         sym_eps = "eps_f" not in base_spec._effective_explicit_keys()
-        cpp_vals_p = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -8942,7 +8715,7 @@ def _scan_parameter_impl(
                     n_sites=pam_base.n_sites,
                     periodic=(pam_base.bc == "periodic"),
                     param_name=param_name,
-                    values=cpp_vals_p,
+                    values=batch_values,
                     base_t=pam_base.t,
                     base_t_f=pam_base.t_f,
                     base_V_hyb=pam_base.V_hyb,

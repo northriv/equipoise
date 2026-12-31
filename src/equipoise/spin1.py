@@ -732,7 +732,7 @@ def aklt_exact_mps_tensors(
     - For `bc == "periodic"` (`PBC`):
       * `Tr(A^{(m_0)} ... A^{(m_{L-1})})` embedded as an open-boundary `chi = 4` MPS (`A^{(m)} (x) I_2`
         closed with Maximally Entangled Bell pairs at both ends), realizing the unique `S_tot = 0`
-        periodic-ring AKLT ground state (`E_0 = -2/3 * J * L` for all `L >= 2`).
+        periodic-ring AKLT ground state (`E_0 = -2/3 * J * L` for all `L >= 3`; two sites share one bond).
     """
     if n_sites < 2:
         raise ValueError("AKLT chain requires n_sites >= 2")
@@ -1151,7 +1151,7 @@ class Spin1HaldaneChain:
         if n_sites < 2:
             raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
         self.n_sites = int(n_sites)
-        self.periodic = bc.strip().lower() in ("periodic", "torus", "pbc", "ring")
+        self.periodic = bc.strip().lower() in ("periodic", "torus", "pbc", "ring") and self.n_sites > 2  # two sites share one bond
         self.bc = "periodic" if self.periodic else "open"
         self.J = float(J)
         self.beta_bq = float(beta_bq)
@@ -1210,12 +1210,8 @@ class Spin1HaldaneChain:
     def bonds(self) -> List[Tuple[int, int]]:
         vac_set = set(self.vacancy_sites)
         b = [(i, i + 1) for i in range(self.n_sites - 1) if i not in vac_set and (i + 1) not in vac_set]
-        if self.periodic and self.n_sites > 2:
-            if 0 not in vac_set and (self.n_sites - 1) not in vac_set:
-                b.append((0, self.n_sites - 1))
-        elif self.periodic and self.n_sites == 2:
-            if 0 not in vac_set and 1 not in vac_set:
-                b.append((0, 1))
+        if self.periodic and 0 not in vac_set and (self.n_sites - 1) not in vac_set:
+            b.append((0, self.n_sites - 1))
         return b
 
     def bond_operator_9x9(self) -> np.ndarray:
@@ -1247,12 +1243,7 @@ class Spin1HaldaneChain:
             elif float(np.linalg.norm(h1_mat)) > 0.0:
                 onsite[i] = h1_mat
         h2_mat = self.bond_operator_9x9()
-        # Merge duplicate bonds (such as L = 2 periodic)
-        bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
-        for i, j in self.bonds():
-            key = (min(i, j), max(i, j))
-            bond_acc[key] = bond_acc.get(key, np.zeros((9, 9), dtype=np.complex128)) + h2_mat
-        two_site = [(i, j, mat) for (i, j), mat in sorted(bond_acc.items()) if float(np.linalg.norm(mat)) > 0.0]
+        two_site = [(i, j, h2_mat) for i, j in sorted(self.bonds())] if float(np.linalg.norm(h2_mat)) > 0.0 else []
         q_targ = (self.sz_target if sz_sector is None else int(sz_sector)) if (u1_penalty_weight > 0.0 and self.u1_sz_conserved) else None
         return LocalOperatorMPO.build(
             self.spaces,
@@ -2394,8 +2385,7 @@ class Spin1HaldaneChain:
             if self.n_sites % 2 == 0:
                 doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
 
-        n_bonds = self.n_sites if self.periodic else (self.n_sites - 1)
-        e_exact = -(2.0 / 3.0) * self.J * float(n_bonds)
+        e_exact = -(2.0 / 3.0) * self.J * float(len(self.bonds()))
         n_act = max(1, self.n_sites - len(self.vacancy_sites))
         res: Dict[str, Any] = {
             "family": "spin1_haldane_chain",

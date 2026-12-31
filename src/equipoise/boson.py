@@ -176,7 +176,7 @@ class BoseHubbardChain:
         if n_max < 1:
             raise ValueError(f"BoseHubbardChain requires n_max >= 1, got {n_max}")
         self.n_sites = int(n_sites)
-        self.periodic = bc.strip().lower() in ("periodic", "torus", "pbc", "ring")
+        self.periodic = bc.strip().lower() in ("periodic", "torus", "pbc", "ring") and self.n_sites > 2  # two sites share one bond
         self.bc = "periodic" if self.periodic else "open"
         self.n_max = int(n_max)
         if n_bosons is None:
@@ -232,10 +232,8 @@ class BoseHubbardChain:
 
     def bonds(self) -> List[Tuple[int, int]]:
         b = [(i, i + 1) for i in range(self.n_sites - 1)]
-        if self.periodic and self.n_sites > 2:
+        if self.periodic:
             b.append((0, self.n_sites - 1))
-        elif self.periodic and self.n_sites == 2:
-            b.append((0, 1))
         return b
 
     def onsite_operator_dxd(self, *, include_mu: bool = True) -> np.ndarray:
@@ -293,12 +291,7 @@ class BoseHubbardChain:
         h1_mat = self.onsite_operator_dxd(include_mu=include_mu)
         onsite = {i: h1_mat for i in range(self.n_sites)} if float(np.linalg.norm(h1_mat)) > 0.0 else {}
         h2_mat = self.bond_operator_d2xd2()
-        d2 = self.local_dim * self.local_dim
-        bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
-        for i, j in self.bonds():
-            key = (min(i, j), max(i, j))
-            bond_acc[key] = bond_acc.get(key, np.zeros((d2, d2), dtype=np.complex128)) + h2_mat
-        two_site = [(i, j, mat) for (i, j), mat in sorted(bond_acc.items()) if float(np.linalg.norm(mat)) > 0.0]
+        two_site = [(i, j, h2_mat) for i, j in sorted(self.bonds())] if float(np.linalg.norm(h2_mat)) > 0.0 else []
         q_targ = (self.n_bosons if n_target is None else int(n_target)) if u1_penalty_weight > 0.0 else None
         return LocalOperatorMPO.build(
             self.spaces,

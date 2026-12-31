@@ -1533,18 +1533,29 @@ class FermionGraphModel(SpecificationNotes):
         hop_acc: Dict[Tuple[int, int], Tuple[float | complex, float | complex]] = {}
         for h_ent in map(without_empty_keys, hoppings):
             if isinstance(h_ent, Mapping):
+                if not {"t", "t_up", "t_down"} & {*h_ent}:
+                    raise ValueError(f"The hopping {dict(h_ent)} has no amplitude 't'.")
                 u_r, v_r = int(h_ent["u"]), int(h_ent["v"])
                 tu = _parse_hop_amp(h_ent.get("t_up", h_ent.get("t", 0.0)))
                 td = _parse_hop_amp(h_ent.get("t_down", h_ent.get("t", tu)))
             else:
                 seq = list(h_ent)
+                if len(seq) not in (3, 4):
+                    raise ValueError(f"The hopping {h_ent!r} is not (u, v, t) or (u, v, t_up, t_down).")
                 u_r, v_r = int(seq[0]), int(seq[1])
                 tu = _parse_hop_amp(seq[2])
                 td = _parse_hop_amp(seq[3]) if len(seq) >= 4 else tu
             if not (0 <= u_r < n_orb and 0 <= v_r < n_orb):
                 raise ValueError(f"Hopping ({u_r}, {v_r}) out of range [0, {n_orb})")
+            if tu != td and (u_r == v_r or not self.spinful):
+                raise ValueError(
+                    f"The entry {h_ent!r} of the hoppings differs for the two spins; "
+                    + ("the potential of an orbital has one value for both." if self.spinful else "these fermions have no spin.")
+                )
             if u_r == v_r:
-                eps_vec[u_r] -= float(np.real(tu))
+                if isinstance(tu, complex):
+                    raise ValueError(f"The entry {h_ent!r} of the hoppings is the potential of an orbital, which must be real.")
+                eps_vec[u_r] -= tu
                 continue
             if u_r < v_r:
                 key = (u_r, v_r)

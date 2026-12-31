@@ -54,6 +54,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
+import warnings
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -73,7 +74,7 @@ from .sectors import (
     SectorThermalResult,
 )
 from .stm import scoped_solver_run, stm_check_stopped
-from .units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K
+from .units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, coupling_unit, energy_to_mev, spin_z_g_factor
 
 _DMFT_CPP_MOD: Any = None
 _DMFT_CPP_CHECKED: bool = False
@@ -912,6 +913,10 @@ def solve_finite_t_anderson_impurity(
         (with ``eps_k`` measured relative to the Fermi level, as used inside ED-DMFT), and
       - ``bath_geometry="chain"`` (or ``spec=SpinModelSpec(family="anderson_impurity_1d", ...)``):
         1D open/periodic tight-binding or Hubbard conduction chain.
+
+    A ``spec`` replaces the model given by the other arguments except ``mu_meV``. Its couplings are in the ``energy_unit`` of its
+    metadata (meV without one), and the two susceptibilities have the z row of its g tensor (g = 2 without one, as without a
+    ``spec``). ``sector_greens`` holds the raw thermodynamics of the solver, always for g = 2.
     """
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -920,6 +925,7 @@ def solve_finite_t_anderson_impurity(
     if str(spin) not in ("up", "down"):
         raise ValueError(f"spin must be 'up' or 'down', got {spin!r}")
 
+    g_row = np.array([0.0, 0.0, 2.0])  # z row of the g tensor of the susceptibilities
     if spec is not None:
         sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
         if sp.family != "anderson_impurity_1d":
@@ -927,15 +933,25 @@ def solve_finite_t_anderson_impurity(
         im = sp.to_impurity_model()
         geom = "chain"
         nb = int(im.n_bath)
-        uf = float(im.U)
-        ef = float(im.eps_f)
-        hz = float(im.hz_imp)
-        hz_uniform = float(getattr(im, "hz", getattr(im, "_uniform_hz", 0.0)))
-        tb = float(im.t)
-        vh = float(im.V_hyb)
-        ub = float(im.U_bath)
-        mub = float(im.mu_bath)
+        unit = energy_to_mev(1.0, coupling_unit(sp))
+        uf = unit * float(im.U)
+        ef = unit * float(im.eps_f)
+        hz = unit * float(im.hz_imp)
+        hz_uniform = unit * float(getattr(im, "hz", getattr(im, "_uniform_hz", 0.0)))
+        tb = unit * float(im.t)
+        vh = unit * float(im.V_hyb)
+        ub = unit * float(im.U_bath)
+        mub = unit * float(im.mu_bath)
         per_b = bool(im.periodic_bath)
+        g_row = sp.moment_g_tensor()[2]
+        unused = [k for k in ("n_elec", "n_up", "n_down", "two_sz", "sz_target", "eta", "spectral_eta") if k in sp._effective_explicit_keys()]
+        if unused:
+            warnings.warn(
+                f"{', '.join(unused)} of the specification: not used here. All electron numbers enter, at the chemical potential `mu_meV`, "
+                "and `eta_broadening_meV` is the broadening.",
+                UserWarning,
+                stacklevel=2,
+            )
     else:
         geom = str(bath_geometry).strip().lower()
         uf = float(U_f_meV)
@@ -1121,7 +1137,7 @@ def solve_finite_t_anderson_impurity(
         )
         solver = SectorResolvedThermalSolver(decomp)
 
-        # Solve single-particle Green's function on orbital 0 (both spins if hz_imp != 0 to get <n_{f,up}>, <n_{f,dn}>)
+        # Solve single-particle Green's function on orbital 0 (both spins in a field to get <n_{f,up}>, <n_{f,dn}>)
         fg_res = solver.solve_fermionic_greens(
             temps,
             orbitals=(0,),
@@ -1141,7 +1157,7 @@ def solve_finite_t_anderson_impurity(
 
         n_sp = fg_res.occupancies[:, 0]  # <n_{0, spin}>_T
         d_occ = fg_res.double_occupancies[:, 0]  # <n_{0, up} n_{0, dn}>_T
-        if abs(hz) <= 1.0e-13:
+        if not has_spin_field:
             n_opp = n_sp.copy()
         else:
             opp_spin = "down" if spin == "up" else "up"
@@ -1218,10 +1234,10 @@ def solve_finite_t_anderson_impurity(
         chi_tot_zz = float(n_orb) * fg_res.thermodynamics.chi_spin_tensor_emu_per_mol[:, 2, 2]
         if abs(ub) <= 1.0e-14:
             betas = 1.0 / (KB_MEV_PER_K * temps)
-            ev_b_up = np.linalg.eigvalsh(h1p_up[1:, 1:])
-            half_be = np.clip(0.5 * betas[:, None] * ev_b_up[None, :], -300.0, +300.0)
+            ev_b = np.concatenate([np.linalg.eigvalsh(h1p[1:, 1:]) for h1p in (h1p_up, h1p_dn)])
+            half_be = np.clip(0.5 * betas[:, None] * ev_b[None, :], -300.0, +300.0)
             sech_sq = 1.0 / (np.cosh(half_be) ** 2)
-            chi_bath_0 = CHI_ION_MEV_TO_EMU_PER_MOL * betas * np.sum(0.5 * sech_sq, axis=1)
+            chi_bath_0 = CHI_ION_MEV_TO_EMU_PER_MOL * betas * np.sum(0.25 * sech_sq, axis=1)
             chi_imp_inc = chi_tot_zz - chi_bath_0
         else:
             # Solve the exact isolated interacting bath (n_bath orbitals, U_bath = ub) for continuous chi_imp = chi_tot - chi_bath
@@ -1257,6 +1273,8 @@ def solve_finite_t_anderson_impurity(
                 chi_b_ten = th_b.chi_kubo_tensor_emu_per_mol
             chi_bath_u = float(nb) * chi_b_ten[:, 2, 2]
             chi_imp_inc = chi_tot_zz - chi_bath_u
+        g_scale = (spin_z_g_factor(g_row, isotropic=not has_spin_field) / 2.0) ** 2  # everything above is for g = 2
+        chi_f_loc, chi_imp_inc = g_scale * chi_f_loc, g_scale * chi_imp_inc
 
     # Verification audits
     nonint_err: float | None = None
@@ -1268,7 +1286,7 @@ def solve_finite_t_anderson_impurity(
     causality_viol = float(max(0.0, float(np.max(np.imag(sigma_iw)))))
 
     # Particle-hole symmetry check:
-    # PH holds when h1p[0,0] == -U_f/2, hz == 0, U_bath == 0, and bath eigenvalues pair into +/- eps
+    # PH holds when h1p[0,0] == -U_f/2, there is no field, U_bath == 0, and bath eigenvalues pair into +/- eps
     ev_bath_sorted = np.sort(bath_e_out)
     v2_order = (bath_v_out[np.argsort(bath_e_out)]) ** 2
     bath_ph = (
@@ -1277,7 +1295,7 @@ def solve_finite_t_anderson_impurity(
     )
     is_ph = (
         abs((ef - mu_f) + 0.5 * uf) <= 1.0e-10
-        and abs(hz) <= 1.0e-12
+        and not has_spin_field
         and abs(ub) <= 1.0e-12
         and (bath_ph if geom == "star" else (not per_b and abs(mub + mu_f) <= 1.0e-12))
     )

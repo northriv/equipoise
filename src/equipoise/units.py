@@ -134,6 +134,20 @@ def single_g_tensor(tensors: np.ndarray) -> np.ndarray:
     return tensors[0].copy()
 
 
+def spin_z_g_factor(g_row: np.ndarray, isotropic: bool) -> float:
+    """
+    `g_z` in `chi_zz = g_z^2 chi(S^z, S^z)` for the z row of a g tensor. `chi_zz = row chi_S row^T`, so that the length of the row is
+    enough where the spins are isotropic. Anywhere else (e.g. in a field) in-plane entries of the row are refused.
+    """
+    g_z = float(np.linalg.norm(g_row))
+    if not isotropic and bool(np.any(np.abs(g_row[:2]) > 1.0e-12 * g_z)):
+        raise ValueError(
+            f"The z row of the g tensor {[float(x) for x in g_row]} has in-plane entries, and the spin susceptibility of this model in a "
+            "field is not isotropic: chi_zz would need its in-plane part as well. Give a g tensor without them, or g_z for the part along z."
+        )
+    return g_z
+
+
 class SpecificationNotes:
     """
     Base class of the model objects that a `SpinModelSpec` can be turned into. It keeps what the Hamiltonian of the object

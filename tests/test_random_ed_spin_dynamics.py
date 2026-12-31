@@ -1340,19 +1340,25 @@ def draw_scan(rng: np.random.Generator, index: int) -> Tuple[Dict[str, Any], Lis
 
 
 def check_scan(led: h.Ledger, case: h.Case) -> None:
-    """`scan_field_magnetization` for models without conserved S^z: energy and spin along a tilted field."""
+    """
+    `scan_field_magnetization` for models without conserved S^z: energy, and the moment along a tilted field `B = h u`.
+
+    `u . g <S>` is the largest for spins along `u . g`, so `M / M_sat` is the projection of the mean spin on that direction.
+    """
     d = case.params
     axis = np.asarray(d["axis"]) / np.linalg.norm(d["axis"])
     res = led.run(case, "scan", lambda: eq.scan_field_magnetization(
         spec_of(d["model"]), d["fields"], field_axis=d["axis"], solver="ed"))
     if res is None:
         return
+    along = axis @ g_matrix(d["model"])
+    along = along / np.linalg.norm(along)
     for k, h_val in enumerate(d["fields"]):
         c = cluster(dict(d["model"], B_cubic=tuple(h_val * axis)))
         e, v = c.eigh()
         led.compare(case, "scan", "energy", res["energies"][k], e[0], 1e-7 * size(e))
         if e[1] - e[0] > 1e-3:
-            spin = sum(axis[a] * np.vdot(v[:, 0], c.moment(a) @ v[:, 0]).real for a in range(3))
+            spin = sum(along[a] * np.vdot(v[:, 0], c.moment(a) @ v[:, 0]).real for a in range(3))
             led.compare(case, "scan", "m", res["magnetization_m_over_msat"][k], 2 * spin / c.n, 1e-5)
 
 
