@@ -35,7 +35,7 @@ without forcing artificial qubit encodings:
            + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x - hy sum_i S_i^y
    - Evaluates all 5 Symmetry-Protected Topological (SPT) Haldane / AKLT diagnostics:
      * Haldane bulk excitation gap `haldane_gap` (PBC: E_0(S^z=1) - E_0(S^z=0);
-       OBC: E_0(S^z=2) - E_0(S^z=1) above the 4-fold open-edge manifold),
+       OBC: E_0(S^z=2) - min(E_0(S^z=0), E_0(S^z=1)) above the 4-fold open-edge manifold),
      * Kennedy-Tasaki fractionalized Spin-1/2 open-edge singlet-triplet splitting
        `edge_triplet_splitting = |E_0(S^z=1) - E_0(S^z=0)|` and localized end-spin accumulation
        `edge_spin_left`, `edge_spin_right` (`-> +1/2` each in the S_tot^z = +1 edge state),

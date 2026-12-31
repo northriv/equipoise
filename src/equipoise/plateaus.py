@@ -3275,7 +3275,7 @@ def simulate_plateau_nmr_spectrum(
     1. Solves the canonical `U(1)_{S^z}` sector matching `target_m_over_msat` (`N_down = N * (1 - m)/2`).
     2. **Symmetry-breaking transparency**:
        - On a translationally invariant periodic torus with `pinning_field == 0`, exact `[H, T_a] = 0`
-         forces uniform `<S_i^z> == S_tot^z / N` (single unsplit NMR line!). When `pinning_field is None`,
+         forces uniform `<S_i^z> == S_tot^z / N` if the sector has one ground state (single unsplit NMR line!). When `pinning_field is None`,
          periodic tori default to a small symmetry-breaking sublattice pin `pinning_field = 0.01 * |J|`
          (selecting one of the quasi-degenerate crystal ground states, e.g. `uud` 2:1 on triangular `1/3`),
          while open/cylinder clusters default to `0.0` (natural boundary pinning) and explicitly record
@@ -3531,10 +3531,15 @@ def simulate_plateau_nmr_spectrum(
         )
     elif abs(pin_used) > 1.0e-15 or not is_full_torus:
         sym_note = f"Explicit pinning_field = {pin_used:.4g} used."
+    elif uniform and float(np.ptp(sz_sites)) <= 1.0e-6:
+        sym_note = (
+            "Unpinned periodic torus: exact translational symmetry [H, T_a] = 0 enforces uniform <S_i^z> = m in a ground state without "
+            "degeneracy; pass pinning_field > 0 (or open/cylinder boundaries) to resolve spontaneous superlattice NMR splitting."
+        )
     elif uniform:
         sym_note = (
-            "Unpinned periodic torus: exact translational symmetry [H, T_a] = 0 enforces uniform <S_i^z> = m; "
-            "pass pinning_field > 0 (or open/cylinder boundaries) to resolve spontaneous superlattice NMR splitting."
+            "Unpinned periodic torus with several ground states in this sector: <S_i^z> is that of one of them, and translations "
+            "give others; only the mean over the sites is m. Pass pinning_field > 0 to select a state."
         )
     else:
         cause = "Removed sites break" if mod_calc.vacancy_sites else "The fields of the single sites break"

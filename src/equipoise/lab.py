@@ -5201,7 +5201,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "Open Spin-1 Haldane chains (OBC) host two fractionalized Spin-1/2 Kennedy-Tasaki edge states, creating a 4-fold "
                 "quasi-degenerate ground manifold (S_tot = 0 singlet + S_tot = 1 triplet with edge splitting Delta_edge ~ exp(-L/xi), "
                 "identically 0 at AKLT beta_bq = 1/3): |E_0(S^z=1) - E_0(S^z=0)| measures edge splitting, whereas the bulk Haldane "
-                "magnon gap lies at E_0(S^z=2) - E_0(S^z=1) (or E_0(S^z=1) - E_0(S^z=0) on a periodic ring)."
+                "magnon gap lies at E_0(S^z=2) - min(E_0(S^z=0), E_0(S^z=1)) (or E_0(S^z=1) - E_0(S^z=0) on a periodic ring)."
             )
         if n_spins_s1 < 8:
             g_warns.append(

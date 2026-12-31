@@ -741,6 +741,17 @@ class TJLatticeModel(SpecificationNotes):
         """The complete lattice if sites were removed from it, otherwise the model itself."""
         return self._complete_lattice or self
 
+    def _stated_couplings(self) -> Dict[str, float | None]:
+        """The couplings of the (complete) lattice, those of the rungs of a ladder as they act. `None` for a list of bonds, which has them on each bond."""
+        of = self.lattice
+        out: Dict[str, float | None] = {
+            name: None if of.custom_mode else getattr(of, name) for name in ("t", "t_prime", "t_perp", "J", "J_prime", "J_perp", "V_intra", "V_perp")
+        }
+        if of.n_layers == 1 and of.ly == 2:
+            for rung, leg in (("t_perp", "t"), ("J_perp", "J"), ("V_perp", "V_intra")):
+                out[rung] = getattr(of, rung if getattr(of, f"_explicit_{rung}") else leg)
+        return out
+
     def _bonds_left(self, bonds: Sequence[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
         """Those `bonds` of the complete lattice that connect two of the sites that are left, with their numbers here."""
         number = {site: k for k, site in enumerate(self._orig_site_indices)}
@@ -1439,7 +1450,8 @@ class TJLatticeModel(SpecificationNotes):
         d_mpo_raw = mpo_raw.max_bond_dim
         mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
         d_mpo_comp = mpo_mev.max_bond_dim
-        e_typ = max(0.25, escale * max(abs(self.t), abs(self.t_perp), abs(self.J), abs(self.J_perp), 0.5))
+        # The largest hopping or exchange sets the steps in the inverse temperature.
+        e_typ = max(0.25, escale * max((abs(x) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for *_, x in bonds), default=0.0), 0.5 * escale)
         # Hopping and exchange are isotropic, so M_a = g_a . S_tot commutes with H exactly when the row g_a of the g tensor is
         # parallel to the field h_i (here in meV) on every site.
         h_sites = escale * np.column_stack([np.full(n, self.hx), np.zeros(n), self.site_hz]) + MUB_MEV_PER_T * (db_vec @ g_mat)
@@ -3151,14 +3163,7 @@ class TJLatticeModel(SpecificationNotes):
             "num_sites": self.n_sites,
             "bc_x": self.lattice.bc_x,
             "bc_y": self.lattice.bc_y,
-            "t": self.t,
-            "t_prime": self.t_prime,
-            "t_perp": self.t_perp,
-            "J": self.J,
-            "J_prime": self.J_prime,
-            "J_perp": self.J_perp,
-            "V_intra": self.V_intra,
-            "V_perp": self.V_perp,
+            **self._stated_couplings(),
             "alpha_nn": self.alpha_nn,
             "include_three_site": self.include_three_site,
             "three_site_scale": self.three_site_scale,
