@@ -1718,17 +1718,15 @@ class SpinHalfXXZChain:
                 block_s2.append(float(np.sum(ss_mat[np.ix_(idx_b, idx_b)])))
                 block_sz2.append(float(np.sum(zz_mat[np.ix_(idx_b, idx_b)])))
 
-        # Two-point <S_{start} . S_{start + r}>
-        max_r = (n_act // 2) if is_clean_ring else max(0, n_act - 1)
-        dists = list(range(1, max_r + 1))
-        spin_dot_r: List[float] = []
-        for r in dists:
-            if is_clean_ring:
-                spin_dot_r.append(float(np.mean([ss_mat[i, (i + r) % L] for i in range(L)])))
-            else:
-                s_ref = ordered_act[0]
-                s_dst = ordered_act[r]
-                spin_dot_r.append(float(ss_mat[s_ref, s_dst]))
+        # Two-point <S_a . S_{a + r}>: averaged over a clean ring, otherwise from the first site a of the chain that is
+        # left. On a ring that is the site behind the first removed one. Distances to removed sites do not appear.
+        if is_clean_ring:
+            dists = list(range(1, n_act // 2 + 1))
+            spin_dot_r = [float(np.mean([ss_mat[i, (i + r) % L] for i in range(L)])) for r in dists]
+        else:
+            s_ref = (ordered_act if self.periodic else active_sites)[0]
+            dists = sorted((s_dst - s_ref) % L for s_dst in active_sites if s_dst != s_ref)
+            spin_dot_r = [float(ss_mat[s_ref, (s_ref + r) % L]) for r in dists]
 
         delta_eff = self.delta if self.J >= 0.0 else -self.delta
         vac_ok = (
@@ -1771,7 +1769,7 @@ class SpinHalfXXZChain:
         out: Dict[str, Any] = {
             "energy": e0,
             "energy_per_site": e0 / float(max(1, n_act)),
-            "energy_per_spin": e0 / float(L),
+            "energy_per_spin": e0 / float(max(1, n_act)),
             "gap": gap,
             "sector_dimension": dim,
             "n_active_sites": n_act,

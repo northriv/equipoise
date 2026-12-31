@@ -1096,7 +1096,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
             "num_dimers": n_dimers,
             "complete_dimer_tiling": complete_tiling,
             "analytic_dimer_energy": e_analytic,
-            "analytic_dimer_energy_per_spin": e_analytic / float(self.n_sites),
+            "analytic_dimer_energy_per_spin": e_analytic / float(max(1, self.n_sites - len(set(self.vacancy_sites)))),
             "max_interdimer_triangle_imbalance": max_triangle_imb,
             "is_exact_zero_variance_eigenstate": exact_eigenstate,
             "numerical_eigenstate_residual_norm": residual_norm,
@@ -1536,13 +1536,14 @@ class FrustratedSpin2DModel(SpecificationNotes):
         local_sz: np.ndarray,
     ) -> Tuple[float | None, float | None]:
         conn_zz = szz_full - np.outer(local_sz, local_sz)
+        n_spins = float(max(1, self.n_sites - len(set(self.vacancy_sites))))  # per spin that is left
         if self.family in ("triangular_2d", "kagome_2d"):
             q_k = np.array([4.0 * math.pi / 3.0, 0.0], dtype=np.float64)
             ph_k = np.exp(-1j * (self.site_positions @ q_k))
-            szz_k_point = float(np.real(np.vdot(ph_k, szz_full @ ph_k)) / float(self.n_sites))
+            szz_k_point = float(np.real(np.vdot(ph_k, szz_full @ ph_k)) / n_spins)
             return szz_k_point, None
         s_ab = np.where(self.three_color_labels == 0, 1.0, -1.0)
-        szz_k_point = float((s_ab @ szz_full @ s_ab) / float(self.n_sites))
+        szz_k_point = float((s_ab @ szz_full @ s_ab) / n_spins)
         q_candidates = [
             np.array([0.5 * math.pi, 0.0]),
             np.array([0.0, 0.5 * math.pi]),
@@ -1557,7 +1558,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
                         conn_zz @ np.exp(-1j * (self.site_positions @ qc)),
                     )
                 )
-                / float(self.n_sites)
+                / n_spins
             )
             for qc in q_candidates
         )

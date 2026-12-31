@@ -116,6 +116,11 @@ def _single_fermion_pauli_dict(num_qubits: int, mode: int, is_creation: bool) ->
     }
 
 
+def _sum_from(distances: Sequence[int], values: Sequence[float], r_min: int) -> float:
+    """Sum of the averages at the distances `r >= r_min`."""
+    return float(sum(v for r, v in zip(distances, values) if r >= r_min))
+
+
 def fermion_monomial_hermitian_pauli_terms(
     num_qubits: int,
     ops: Sequence[Tuple[int, bool]],
@@ -701,16 +706,83 @@ class FermionicLatticeModel(SpecificationNotes):
             cross_pairs[r] = c_list
 
         return {
-            "site_pairs": site_pairs,
-            "rung_pairs": rung_pairs,
-            "leg_pairs": leg_pairs,
-            "cross_pairs": cross_pairs,
+            "site_pairs": self._without_removed(site_pairs),
+            "rung_pairs": self._without_removed(rung_pairs),
+            "leg_pairs": self._without_removed(leg_pairs),
+            "cross_pairs": self._without_removed(cross_pairs),
         }
+
+    def _chain_pair_geometry(self) -> Dict[str, Any]:
+        """Pairs of sites and pairs of nearest-neighbor bonds of a chain by their distance `r` along the numbering."""
+        L, ring = self.n_sites, self.bc == "periodic"
+        bonds = self.nn_bonds()
+        nb = len(bonds)
+        site_pairs = {
+            r: [(i, (i + r) % L) for i in range(L if ring else (L - r))] for r in range((L // 2) + 1 if ring else L)
+        }
+        bond_pairs = {
+            r: [(bonds[b], bonds[(b + r) % nb]) for b in range(nb if ring else (nb - r))]
+            for r in range((nb // 2) + 1 if (ring and nb >= 3) else nb)
+        }
+        return {"site_pairs": self._without_removed(site_pairs), "bond_pairs": self._without_removed(bond_pairs)}
+
+    def _without_removed(self, pairs: Dict[int, List[Any]]) -> Dict[int, List[Any]]:
+        """
+        Only the pairs of sites or bonds without a removed site: these make up the averages by distance. A distance
+        for which no such pair is left does not appear.
+        """
+        gone = set(self.vacancy_sites)
+        if not gone:
+            return pairs
+
+        def left(x: Any) -> bool:
+            return all(left(y) for y in x) if isinstance(x, tuple) else x not in gone
+
+        kept = {r: [p for p in ps if left(p)] for r, ps in pairs.items()}
+        return {r: ps for r, ps in kept.items() if ps or not pairs[r]}
+
+    def _block_spin_profiles(self, ss_mat: np.ndarray, zz_mat: np.ndarray) -> Dict[str, Any]:
+        """
+        `<S_R^2>` and `<(S_R^z)^2>` of blocks of `R` sites of a chain, averaged over the start on a ring without a
+        defect. Otherwise the blocks start behind the first removed site, or behind the impurity, and go on around the
+        chain. The curve of the field theory is given for a chain in one piece.
+        """
+        from .impurity import tll_cft_block_s2_reference
+
+        L, gone = self.n_sites, set(self.vacancy_sites)
+        defect = self.impurity_site if (self.impurity_site is not None and abs(self.V_imp) >= 1e-14) else None
+        defect = min(gone) if gone else defect
+        ring = self.bc == "periodic" and defect is None
+        start = 0 if defect is None else (int(defect) + 1) % L
+        order = [(start + k) % L for k in range(L) if (start + k) % L not in gone]
+        lengths = list(range(1, len(order) + 1))
+        s2: List[float] = []
+        sz2: List[float] = []
+        for r_len in lengths:
+            blocks = [[(s0 + k) % L for k in range(r_len)] for s0 in range(L)] if ring else [order[:r_len]]
+            s2.append(float(np.mean([np.sum(ss_mat[np.ix_(b, b)]) for b in blocks])))
+            sz2.append(float(np.mean([np.sum(zz_mat[np.ix_(b, b)]) for b in blocks])))
+        out: Dict[str, Any] = {"block_lengths": lengths, "block_s2_profile": s2, "block_sz2_profile": sz2}
+        ends = sum(1 for i in order if (i + 1) % L in gone or (self.bc != "periodic" and i == L - 1))
+        if ends <= 1:
+            out.update(
+                tll_cft_block_s2_reference(
+                    lengths,
+                    len(order),
+                    periodic=ring,
+                    numerical_s2=s2,
+                    numerical_sz2=sz2,
+                    delta_xxz=1.0,
+                    su2_invariant=(abs(self.hz) < 1e-12 and self.n_up == self.n_down),
+                )
+            )
+        return out
 
     def physical_hamiltonian_pauli_table(self) -> Tuple[float, PauliSumTable]:
         """
         Constructs `(const_shift, H_phys_offdiag)` such that `H_phys = const_shift * I + H_phys_offdiag`
-        under site-interleaved Jordan-Wigner mapping (`q = 2*i + sigma` for Hubbard, `q = i` for `t-V`).
+        under site-interleaved Jordan-Wigner mapping (`q = 2*i + sigma` for Hubbard, `q = i` for `t-V`). The modes of
+        removed sites carry no term.
         """
         if self._phys_cache is not None:
             return self._phys_cache[0], self._phys_cache[1].copy()
@@ -718,6 +790,7 @@ class FermionicLatticeModel(SpecificationNotes):
         c0 = 0.0
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
         vac_set = set(self.vacancy_sites)
+        left = [i for i in range(self.n_sites) if i not in vac_set]
 
         if self.spinful:
             hop_list: List[Tuple[int, int, float]] = []
@@ -746,6 +819,8 @@ class FermionicLatticeModel(SpecificationNotes):
 
             if abs(self.V) > 1e-15:
                 for i, j in self.nn_bonds():
+                    if i in vac_set or j in vac_set:
+                        continue
                     # V * (n_{i,up} + n_{i,dn}) * (n_{j,up} + n_{j,dn}), n_q = 0.5 * (I - Z_q)
                     for sa in (0, 1):
                         for sb in (0, 1):
@@ -768,6 +843,8 @@ class FermionicLatticeModel(SpecificationNotes):
 
             if abs(self.V_prime) > 1e-15:
                 for i, j in self.nnn_bonds():
+                    if i in vac_set or j in vac_set:
+                        continue
                     for sa in (0, 1):
                         for sb in (0, 1):
                             qa, qb = 2 * i + sa, 2 * j + sb
@@ -777,7 +854,7 @@ class FermionicLatticeModel(SpecificationNotes):
                             terms.append((+0.25 * self.V_prime, [(qa, "z"), (qb, "z")]))
 
             if abs(self.U) > 1e-15:
-                for i in range(self.n_sites):
+                for i in left:
                     qu, qd = 2 * i, 2 * i + 1
                     c0 += 0.25 * self.U
                     terms.append((-0.25 * self.U, [(qu, "z")]))
@@ -786,11 +863,11 @@ class FermionicLatticeModel(SpecificationNotes):
 
             if abs(self.hz) > 1e-15:
                 # -0.5 * hz * (n_{i,up} - n_{i,dn}) = +0.25 * hz * (Z_{2i} - Z_{2i+1})
-                for i in range(self.n_sites):
+                for i in left:
                     terms.append((+0.25 * self.hz, [(2 * i, "z")]))
                     terms.append((-0.25 * self.hz, [(2 * i + 1, "z")]))
 
-            if self.impurity_site is not None and abs(self.V_imp) > 1e-15:
+            if self.impurity_site in left and abs(self.V_imp) > 1e-15:
                 # V_imp * (n_{imp,up} + n_{imp,dn}) = V_imp * (1 - 0.5 Z_{2*imp} - 0.5 Z_{2*imp+1})
                 imp = int(self.impurity_site)
                 c0 += self.V_imp
@@ -818,7 +895,7 @@ class FermionicLatticeModel(SpecificationNotes):
                 if abs(self.V_prime) > 1e-15 and i not in vac_set and j not in vac_set:
                     terms.append((+0.25 * self.V_prime, [(i, "z"), (j, "z")]))
 
-            if self.impurity_site is not None and abs(self.V_imp) > 1e-15:
+            if self.impurity_site in left and abs(self.V_imp) > 1e-15:
                 imp = int(self.impurity_site)
                 c0 += 0.5 * self.V_imp
                 terms.append((-0.5 * self.V_imp, [(imp, "z")]))
@@ -983,32 +1060,29 @@ class FermionicLatticeModel(SpecificationNotes):
                     r: [reg_bond_singlet(bs, bd) for bs, bd in c_list] for r, c_list in geom["cross_pairs"].items()
                 }
             else:
+                geom_1d = self._chain_pair_geometry()
                 # 2. On-site singlet s-wave pair: Delta_{s,i} = c_{i,dn} c_{i,up}
-                swave_pairs: Dict[int, List[Tuple[int, int, int]]] = {}
-                max_r_site = (L // 2) + 1 if self.bc == "periodic" else L
-                for r in range(max_r_site):
-                    entries: List[Tuple[int, int, int]] = []
-                    i_max = L if self.bc == "periodic" else (L - r)
-                    for i in range(i_max):
-                        j = (i + r) % L
-                        idx = register_hermitian_monomial(
-                            [(2 * j, True), (2 * j + 1, True), (2 * i + 1, False), (2 * i, False)],
-                            coeff=1.0,
+                catalog["swave_pairs"] = {
+                    r: [
+                        (
+                            i,
+                            j,
+                            register_hermitian_monomial(
+                                [(2 * j, True), (2 * j + 1, True), (2 * i + 1, False), (2 * i, False)],
+                                coeff=1.0,
+                            ),
                         )
-                        entries.append((i, j, idx))
-                    swave_pairs[r] = entries
-                catalog["swave_pairs"] = swave_pairs
+                        for i, j in s_list
+                    ]
+                    for r, s_list in geom_1d["site_pairs"].items()
+                }
 
                 # 3. Nearest-neighbor bond singlet & triplet p-wave (m_s = 0 & up-up)
-                bonds = self.nn_bonds()
-                nb = len(bonds)
-                max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
                 bond_singlet: Dict[int, Any] = {}
                 bond_triplet: Dict[int, Any] = {}
-                for r in range(max_rb):
-                    b_max = nb if self.bc == "periodic" else (nb - r)
-                    bond_singlet[r] = [reg_bond_singlet(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
-                    bond_triplet[r] = [reg_bond_triplet(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
+                for r, b_list in geom_1d["bond_pairs"].items():
+                    bond_singlet[r] = [reg_bond_singlet(bs, bd) for bs, bd in b_list]
+                    bond_triplet[r] = [reg_bond_triplet(bs, bd) for bs, bd in b_list]
                 catalog["bond_singlet"] = bond_singlet
                 catalog["bond_triplet"] = bond_triplet
 
@@ -1036,20 +1110,19 @@ class FermionicLatticeModel(SpecificationNotes):
                     g_idx[(i, j)] = register_hermitian_monomial([(i, True), (j, False)], 1.0)
             catalog["g"] = g_idx
 
-            bonds = self.nn_bonds()
-            nb = len(bonds)
-            max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
-            pwave_pairs: Dict[int, List[Tuple[Tuple[int, int], Tuple[int, int], int]]] = {}
-            for r in range(max_rb):
-                pw_list = []
-                b_max = nb if self.bc == "periodic" else (nb - r)
-                for b0 in range(b_max):
-                    i0, i1 = bonds[b0]
-                    j0, j1 = bonds[(b0 + r) % nb]
-                    idx_pw = register_hermitian_monomial([(j0, True), (j1, True), (i1, False), (i0, False)], 1.0)
-                    pw_list.append(((i0, i1), (j0, j1), idx_pw))
-                pwave_pairs[r] = pw_list
-            catalog["pwave_pairs"] = pwave_pairs
+            geom_1d = self._chain_pair_geometry()
+            catalog["site_pairs"] = geom_1d["site_pairs"]
+            catalog["pwave_pairs"] = {
+                r: [
+                    (
+                        (i0, i1),
+                        (j0, j1),
+                        register_hermitian_monomial([(j0, True), (j1, True), (i1, False), (i0, False)], 1.0),
+                    )
+                    for (i0, i1), (j0, j1) in b_list
+                ]
+                for r, b_list in geom_1d["bond_pairs"].items()
+            }
 
             n1_idx = {i: register_hermitian_monomial([(i, True), (i, False)], 1.0) for i in range(L)}
             n2_idx: Dict[Tuple[int, int], int] = {}
@@ -1219,14 +1292,15 @@ class FermionicLatticeModel(SpecificationNotes):
 
                 leg_r, leg_raw, leg_conn = eval_singlet_map(cat["leg_singlet"])
                 cross_r, cross_raw, cross_conn = eval_singlet_map(cat["cross_singlet"])
-                rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in self.rung_bonds()]
+                rungs = [b for b in self.rung_bonds() if not set(b) & set(self.vacancy_sites)]
+                rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in rungs]
                 mean_rung_sz = float(np.mean(rung_sz_vals)) if rung_sz_vals else 0.0
 
-                s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
-                s_rung_nl = float(sum(bs_conn[1:])) if len(bs_conn) > 1 else 0.0
-                s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
-                s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
-                s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
+                s_sw_nl = _sum_from(sw_r, sw_conn, 1)
+                s_rung_nl = _sum_from(bs_r, bs_conn, 1)
+                s_leg_nl = _sum_from(leg_r, leg_conn, 2)
+                s_cross_nl = _sum_from(cross_r, cross_conn, 1)
+                s_tp_nl = _sum_from(bs_r, tp_conn, 1)
                 is_doped_2d = abs(self.hole_doping) > 1e-6
                 has_coupled_rungs = abs(self.t_perp) >= 0.35 * max(1e-9, abs(self.t))
                 d_wave_rev = bool(is_doped_2d and has_coupled_rungs and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
@@ -1332,9 +1406,7 @@ class FermionicLatticeModel(SpecificationNotes):
 
             for r in sw_r:
                 dc_a, sz_a = [], []
-                i_max = L if self.bc == "periodic" else (L - r)
-                for i in range(i_max):
-                    j = (i + r) % L
+                for i, j, _ in cat["swave_pairs"][r]:
                     d_ij, s_ij = site_pair_dens_sz(i, j)
                     dc_a.append(d_ij)
                     sz_a.append(s_ij)
@@ -1342,9 +1414,9 @@ class FermionicLatticeModel(SpecificationNotes):
                 spin_zz.append(float(np.mean(sz_a)))
 
             # Non-overlapping integrated connected pair susceptibility (r >= 1 for on-site, r >= 2 for bond)
-            s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
-            s_bs_nl = float(sum(bs_conn[2:])) if len(bs_conn) > 2 else 0.0
-            s_tp_nl = float(sum(tp_conn[2:])) if len(tp_conn) > 2 else 0.0
+            s_sw_nl = _sum_from(sw_r, sw_conn, 1)
+            s_bs_nl = _sum_from(bs_r, bs_conn, 2)
+            s_tp_nl = _sum_from(bs_r, tp_conn, 2)
             channels = {
                 "onsite_singlet_s_wave": s_sw_nl,
                 "bond_singlet_extended_s_d": s_bs_nl,
@@ -1384,40 +1456,7 @@ class FermionicLatticeModel(SpecificationNotes):
                     zz_mat[i, j] = zz_mat[j, i] = sz_ij
                     ss_mat[i, j] = ss_mat[j, i] = sz_ij + sxy_ij
 
-            is_clean_ring = (self.bc == "periodic") and (self.impurity_site is None or abs(self.V_imp) < 1e-14)
-            start_s = ((int(self.impurity_site) + 1) % L) if (self.impurity_site is not None and abs(self.V_imp) >= 1e-14) else 0
-            block_lengths = list(range(1, L + 1))
-            block_s2: List[float] = []
-            block_sz2: List[float] = []
-            for r_len in block_lengths:
-                if is_clean_ring:
-                    block_s2.append(
-                        float(np.mean([np.sum(ss_mat[np.ix_([(s0 + k) % L for k in range(r_len)], [(s0 + k) % L for k in range(r_len)])]) for s0 in range(L)]))
-                    )
-                    block_sz2.append(
-                        float(np.mean([np.sum(zz_mat[np.ix_([(s0 + k) % L for k in range(r_len)], [(s0 + k) % L for k in range(r_len)])]) for s0 in range(L)]))
-                    )
-                else:
-                    idx_b = [(start_s + k) % L for k in range(r_len)]
-                    block_s2.append(float(np.sum(ss_mat[np.ix_(idx_b, idx_b)])))
-                    block_sz2.append(float(np.sum(zz_mat[np.ix_(idx_b, idx_b)])))
-
-            spin_dot = []
-            for r in sw_r:
-                i_max = L if self.bc == "periodic" else (L - r)
-                spin_dot.append(float(np.mean([ss_mat[i, (i + r) % L] for i in range(i_max)])))
-
-            from .impurity import tll_cft_block_s2_reference
-
-            cft_ref = tll_cft_block_s2_reference(
-                block_lengths,
-                L,
-                periodic=is_clean_ring,
-                numerical_s2=block_s2,
-                numerical_sz2=block_sz2,
-                delta_xxz=1.0,
-                su2_invariant=(abs(self.hz) < 1e-12 and self.n_up == self.n_down),
-            )
+            spin_dot = [float(np.mean([ss_mat[i, j] for i, j, _ in cat["swave_pairs"][r]])) for r in sw_r]
 
             out_1d: Dict[str, Any] = {
                 "n_up_expectation": n_up_tot,
@@ -1440,16 +1479,13 @@ class FermionicLatticeModel(SpecificationNotes):
                 "density_corr_conn": dens_conn,
                 "spin_zz_corr": spin_zz,
                 "spin_dot_corr": spin_dot,
-                "block_lengths": block_lengths,
-                "block_s2_profile": block_s2,
-                "block_sz2_profile": block_sz2,
                 "pair_swave_conn_nonlocal_sum": s_sw_nl,
                 "pair_bond_singlet_conn_nonlocal_sum": s_bs_nl,
                 "pair_triplet_pwave_conn_nonlocal_sum": s_tp_nl,
                 "integrated_nonlocal_pair_conn": channels,
                 "dominant_pairing_candidate": dom_ch,
             }
-            out_1d.update(cft_ref)
+            out_1d.update(self._block_spin_profiles(ss_mat, zz_mat))
             return out_1d
 
         # Spinless 1D t-V model
@@ -1478,18 +1514,12 @@ class FermionicLatticeModel(SpecificationNotes):
             pw_raw.append(float(np.mean(ra)))
             pw_conn.append(float(np.mean(ca)))
 
-        max_r_site = (L // 2) + 1 if self.bc == "periodic" else L
-        site_r = list(range(max_r_site))
-        dens_conn = []
-        for r in site_r:
-            dc_a = []
-            i_max = L if self.bc == "periodic" else (L - r)
-            for i in range(i_max):
-                j = (i + r) % L
-                dc_a.append(n2_val(i, j) - n_sites_v[i] * n_sites_v[j])
-            dens_conn.append(float(np.mean(dc_a)))
+        site_r = sorted(cat["site_pairs"].keys())
+        dens_conn = [
+            float(np.mean([n2_val(i, j) - n_sites_v[i] * n_sites_v[j] for i, j in cat["site_pairs"][r]])) for r in site_r
+        ]
 
-        s_pw_nl = float(sum(pw_conn[2:])) if len(pw_conn) > 2 else 0.0
+        s_pw_nl = _sum_from(pw_r, pw_conn, 2)
         max_conn_sl = max([0.0] + [abs(x) for x in pw_conn])
         if abs(self.V) <= 1e-12 and abs(self.V_prime) <= 1e-12:
             if max_conn_sl <= 1e-6:
@@ -2008,14 +2038,15 @@ class FermionicLatticeModel(SpecificationNotes):
                 cross_raw.append(cra)
                 cross_conn.append(cca)
 
-            rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in self.rung_bonds()]
+            rungs = [b for b in self.rung_bonds() if not set(b) & set(self.vacancy_sites)]
+            rung_sz_vals = [site_pair_dens_sz(i, j)[1] for i, j in rungs]
             mean_rung_sz = float(np.mean(rung_sz_vals)) if rung_sz_vals else 0.0
 
-            s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
-            s_rung_nl = float(sum(bs_conn[1:])) if len(bs_conn) > 1 else 0.0
-            s_leg_nl = float(sum(leg_conn[2:])) if len(leg_conn) > 2 else 0.0
-            s_cross_nl = float(sum(cross_conn)) if len(cross_conn) > 0 else 0.0
-            s_tp_nl = float(sum(tp_conn[1:])) if len(tp_conn) > 1 else 0.0
+            s_sw_nl = _sum_from(sw_r, sw_conn, 1)
+            s_rung_nl = _sum_from(bs_r, bs_conn, 1)
+            s_leg_nl = _sum_from(leg_r, leg_conn, 2)
+            s_cross_nl = _sum_from(cross_r, cross_conn, 1)
+            s_tp_nl = _sum_from(bs_r, tp_conn, 1)
             is_doped_2d = abs(self.hole_doping) > 1e-6
             has_coupled_rungs = abs(self.t_perp) >= 0.35 * max(1e-9, abs(self.t))
             d_wave_rev = bool(is_doped_2d and has_coupled_rungs and s_rung_nl > 1e-2 and s_cross_nl < -1e-2)
@@ -2118,14 +2149,12 @@ class FermionicLatticeModel(SpecificationNotes):
             }
 
         # 1D Hubbard direct canonical-sector correlations
-        max_r = (L // 2) + 1 if self.bc == "periodic" else L
-        sw_r = list(range(max_r))
+        geom_1d = self._chain_pair_geometry()
+        sw_r = sorted(geom_1d["site_pairs"].keys())
         sw_raw, sw_conn, dens_conn, spin_zz = [], [], [], []
         for r in sw_r:
             ra, ca, dc_a, sz_a = [], [], [], []
-            i_max = L if self.bc == "periodic" else (L - r)
-            for i in range(i_max):
-                j = (i + r) % L
+            for i, j in geom_1d["site_pairs"][r]:
                 rv = eval_up_dn_prod(j, i, j, i)
                 disc = float(g_up_mat[j, i] * g_dn_mat[j, i])
                 ra.append(rv)
@@ -2138,14 +2167,10 @@ class FermionicLatticeModel(SpecificationNotes):
             dens_conn.append(float(np.mean(dc_a)))
             spin_zz.append(float(np.mean(sz_a)))
 
-        bonds = self.nn_bonds()
-        nb = len(bonds)
-        max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
-        bs_r = list(range(max_rb))
+        bs_r = sorted(geom_1d["bond_pairs"].keys())
         bs_raw, bs_conn, tp_raw, tp_conn = [], [], [], []
         for r in bs_r:
-            b_max = nb if self.bc == "periodic" else (nb - r)
-            plist = [(bonds[b0], bonds[(b0 + r) % nb]) for b0 in range(b_max)]
+            plist = geom_1d["bond_pairs"][r]
             bra, bca = eval_singlet_pair_list(plist)
             tra, tca = eval_triplet_pair_list(plist)
             bs_raw.append(bra)
@@ -2153,9 +2178,9 @@ class FermionicLatticeModel(SpecificationNotes):
             tp_raw.append(tra)
             tp_conn.append(tca)
 
-        s_sw_nl = float(sum(sw_conn[1:])) if len(sw_conn) > 1 else 0.0
-        s_bs_nl = float(sum(bs_conn[2:])) if len(bs_conn) > 2 else 0.0
-        s_tp_nl = float(sum(tp_conn[2:])) if len(tp_conn) > 2 else 0.0
+        s_sw_nl = _sum_from(sw_r, sw_conn, 1)
+        s_bs_nl = _sum_from(bs_r, bs_conn, 2)
+        s_tp_nl = _sum_from(bs_r, tp_conn, 2)
         channels = {
             "onsite_singlet_s_wave": s_sw_nl,
             "bond_singlet_extended_s_d": s_bs_nl,
@@ -2193,40 +2218,7 @@ class FermionicLatticeModel(SpecificationNotes):
                 sp_sm = -eval_up_dn_prod(i, j, j, i)
                 ss_mat[i, j] = ss_mat[j, i] = float(zz_mat[i, j]) + sp_sm
 
-        is_clean_ring = (self.bc == "periodic") and (self.impurity_site is None or abs(self.V_imp) < 1e-14)
-        start_s = ((int(self.impurity_site) + 1) % L) if (self.impurity_site is not None and abs(self.V_imp) >= 1e-14) else 0
-        block_lengths = list(range(1, L + 1))
-        block_s2_d: List[float] = []
-        block_sz2_d: List[float] = []
-        for r_len in block_lengths:
-            if is_clean_ring:
-                block_s2_d.append(
-                    float(np.mean([np.sum(ss_mat[np.ix_([(s0 + k) % L for k in range(r_len)], [(s0 + k) % L for k in range(r_len)])]) for s0 in range(L)]))
-                )
-                block_sz2_d.append(
-                    float(np.mean([np.sum(zz_mat[np.ix_([(s0 + k) % L for k in range(r_len)], [(s0 + k) % L for k in range(r_len)])]) for s0 in range(L)]))
-                )
-            else:
-                idx_b = [(start_s + k) % L for k in range(r_len)]
-                block_s2_d.append(float(np.sum(ss_mat[np.ix_(idx_b, idx_b)])))
-                block_sz2_d.append(float(np.sum(zz_mat[np.ix_(idx_b, idx_b)])))
-
-        spin_dot_d = []
-        for r in sw_r:
-            i_max = L if self.bc == "periodic" else (L - r)
-            spin_dot_d.append(float(np.mean([ss_mat[i, (i + r) % L] for i in range(i_max)])))
-
-        from .impurity import tll_cft_block_s2_reference
-
-        cft_ref_d = tll_cft_block_s2_reference(
-            block_lengths,
-            L,
-            periodic=is_clean_ring,
-            numerical_s2=block_s2_d,
-            numerical_sz2=block_sz2_d,
-            delta_xxz=1.0,
-            su2_invariant=(abs(self.hz) < 1e-12 and self.n_up == self.n_down),
-        )
+        spin_dot_d = [float(np.mean([ss_mat[i, j] for i, j in geom_1d["site_pairs"][r]])) for r in sw_r]
 
         out_dir: Dict[str, Any] = {
             "n_up_expectation": float(self.n_up),
@@ -2249,16 +2241,13 @@ class FermionicLatticeModel(SpecificationNotes):
             "density_corr_conn": dens_conn,
             "spin_zz_corr": spin_zz,
             "spin_dot_corr": spin_dot_d,
-            "block_lengths": block_lengths,
-            "block_s2_profile": block_s2_d,
-            "block_sz2_profile": block_sz2_d,
             "pair_swave_conn_nonlocal_sum": s_sw_nl,
             "pair_bond_singlet_conn_nonlocal_sum": s_bs_nl,
             "pair_triplet_pwave_conn_nonlocal_sum": s_tp_nl,
             "integrated_nonlocal_pair_conn": channels,
             "dominant_pairing_candidate": dom_ch,
         }
-        out_dir.update(cft_ref_d)
+        out_dir.update(self._block_spin_profiles(ss_mat, zz_mat))
         return out_dir
 
     def _evaluate_spinless_sector_correlations_direct(
@@ -2292,17 +2281,12 @@ class FermionicLatticeModel(SpecificationNotes):
             sgn = np.where((np.bitwise_count((sm & btw).astype(np.uint64)) & 1) == 1, -1.0, 1.0)
             return float(np.real(np.sum(sgn * np.conj(psi_sec[d_idx]) * psi_sec[val])))
 
-        bonds = self.nn_bonds()
-        nb = len(bonds)
-        max_rb = (nb // 2) + 1 if (self.bc == "periodic" and nb >= 3) else nb
-        pw_r = list(range(max_rb))
+        bond_pairs = self._chain_pair_geometry()["bond_pairs"]
+        pw_r = sorted(bond_pairs.keys())
         pw_raw, pw_conn = [], []
         for r in pw_r:
             ra, ca = [], []
-            b_max = nb if self.bc == "periodic" else (nb - r)
-            for b0 in range(b_max):
-                i0, i1 = bonds[b0]
-                j0, j1 = bonds[(b0 + r) % nb]
+            for (i0, i1), (j0, j1) in bond_pairs[r]:
                 # Apply c_{i0} then c_{i1}, then c_{j1}^dag then c_{j0}^dag on bitstrings
                 acc = 0.0
                 for idx_s, m0 in enumerate(masks):
@@ -2333,7 +2317,7 @@ class FermionicLatticeModel(SpecificationNotes):
             pw_raw.append(float(np.mean(ra)))
             pw_conn.append(float(np.mean(ca)))
 
-        s_pw_nl = float(sum(pw_conn[2:])) if len(pw_conn) > 2 else 0.0
+        s_pw_nl = _sum_from(pw_r, pw_conn, 2)
         max_conn_sl = max([0.0] + [abs(x) for x in pw_conn])
         return {
             "n_elec_expectation": float(self.n_elec),

@@ -101,6 +101,7 @@ from .kitaev import KitaevHoneycombModel, KitaevToricCode
 from .kitaev3d import KitaevHyperhoneycomb3D
 from .spin1 import (
     MAX_LOCAL_SECTOR_ED_DIM,
+    MAX_SPIN1_HALF_DIM,
     Spin1HaldaneChain,
     run_spin1_mps,
 )
@@ -2775,6 +2776,7 @@ class SpinModelSpec:
             return items
         if self.is_spin1:
             s1 = self.to_spin1_model()
+            gone = f", {len(s1.vacancy_sites)} of them removed" if s1.vacancy_sites else ""
             items.append(
                 {
                     "parameter": "Spin-1 local Hilbert space & biquadratic / single-ion regime",
@@ -2790,7 +2792,7 @@ class SpinModelSpec:
             items.append(
                 {
                     "parameter": "Chain length, boundary condition & Spin-1/2 edge manifold",
-                    "resolved_value": f"L = {s1.n_sites} sites (Hilbert dim 3^{s1.n_sites}), bc = {s1.bc}, target S_tot^z = {s1.sz_target if s1.u1_sz_conserved else 'unrestricted'}",
+                    "resolved_value": f"L = {s1.n_sites} sites{gone} (Hilbert dim 3^{s1.n_sites - len(s1.vacancy_sites)}), bc = {s1.bc}, target S_tot^z = {s1.sz_target if s1.u1_sz_conserved else 'unrestricted'}",
                     "explicitly_specified": bool({"n_sites", "num_spins", "l1", "boundary", "bc_x", "sz_target"} & exp),
                     "confirm_if_ambiguous": "Open Spin-1 Haldane chains host fractionalized Spin-1/2 edge states (4-fold quasi-degenerate ground manifold); use periodic bc ('torus') or S_tot^z = 2 vs 1 on open chains to separate the bulk Haldane gap from edge-mode splitting.",
                 }
@@ -2841,11 +2843,12 @@ class SpinModelSpec:
             return items
         if self.is_custom_spin_lattice:
             sg = self.to_spin_graph()
+            gone = f", {len(self.vacancy_sites)} of them removed" if self.vacancy_sites else ""
             items.append(
                 {
                     "parameter": "Custom spin crystal / graph bonds & U(1)_Sz symmetry",
                     "resolved_value": (
-                        f"{sg.label}: P = {sg.num_sites} spins, #bonds = {len(sg.bonds)}, "
+                        f"{sg.label}: P = {sg.num_sites} spins{gone}, #bonds = {len(sg.bonds)}, "
                         f"U(1)_Sz conserved = {sg.u1_sz_conserved}, 1D max span = {sg.bandwidth_stats['max_span_after']:.0f}"
                     ),
                     "explicitly_specified": True,
@@ -2855,11 +2858,12 @@ class SpinModelSpec:
             return items
         if self.is_frustrated_2d_spin:
             fm2 = self.to_frustrated_2d_model()
+            gone = f", {len(self.vacancy_sites)} of them removed" if self.vacancy_sites else ""
             items.append(
                 {
                     "parameter": "Frustrated 2D exchange couplings, U(1)_Sz conservation & plateau commensurability",
                     "resolved_value": (
-                        f"{fm2.geometry_tag} (P = {fm2.n_sites}, bc = ({fm2.bc_x}, {fm2.bc_y})), "
+                        f"{fm2.geometry_tag} (P = {fm2.n_sites}{gone}, bc = ({fm2.bc_x}, {fm2.bc_y})), "
                         + (
                             f"intradimer (J, Jz) = ({fm2.J:+.4f}, {fm2.Jz:+.4f}), interdimer (J', Jz') = ({fm2.J_prime:+.4f}, {fm2.Jz_prime:+.4f}), "
                             if self.family == "shastry_sutherland_2d"
@@ -2899,10 +2903,11 @@ class SpinModelSpec:
             )
         dims = self._resolved_dims()
         lengths = f" ({', '.join(f'l{i}={n}' for i, n in enumerate(dims, 1))})" if len(dims) > 1 else ""
+        gone = f", {len(self.vacancy_sites)} of them removed" if self.vacancy_sites else ""
         items.append(
             {
                 "parameter": "Lattice cluster size & boundary conditions",
-                "resolved_value": f"P = {self.P} spins{lengths}, bc = ({self.bc_x}, {self.bc_y})",
+                "resolved_value": f"P = {self.P} spins{lengths}{gone}, bc = ({self.bc_x}, {self.bc_y})",
                 "explicitly_specified": bool({"l1", "l2", "l3", "n_sites", "num_spins", "boundary", "bc_x", "bc_y"} & exp),
                 "confirm_if_ambiguous": "Confirm cluster size and boundary condition (cylinder=(open,periodic) vs torus=(periodic,periodic)) before interpreting gaps or edge susceptibility.",
             }
@@ -5068,21 +5073,22 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         inversion = any({(c - i) % n_s if ring else c - i for i in left} == left for c in centres)
         dihedral_d2 = tr_ok
         sec_dim = s1.sector_dimension
-        ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)
+        half_dim = max(s1.half_dimensions)
+        ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM and half_dim <= MAX_SPIN1_HALF_DIM)
         mps_ok = bool(n_s <= 64)
         aklt_ok = bool(s1.is_aklt_point)
 
         g_warns: List[str] = []
-        if not s1.periodic:
+        if s1.has_open_ends:
             g_warns.append(
                 "Open Spin-1 Haldane chains (OBC) host two fractionalized Spin-1/2 Kennedy-Tasaki edge states, creating a 4-fold "
                 "quasi-degenerate ground manifold (S_tot = 0 singlet + S_tot = 1 triplet with edge splitting Delta_edge ~ exp(-L/xi), "
                 "identically 0 at AKLT beta_bq = 1/3): |E_0(S^z=1) - E_0(S^z=0)| measures edge splitting, whereas the bulk Haldane "
                 "magnon gap lies at E_0(S^z=2) - E_0(S^z=1) (or E_0(S^z=1) - E_0(S^z=0) on a periodic ring)."
             )
-        if n_s < 8:
+        if n_spins_s1 < 8:
             g_warns.append(
-                f"Short Spin-1 chain (L = {n_s}): at the Heisenberg point (beta_bq = 0, correlation length xi ~ 6.03 sites), "
+                f"Short Spin-1 chain (L = {n_spins_s1}): at the Heisenberg point (beta_bq = 0, correlation length xi ~ 6.03 sites), "
                 "finite-size gap and string-order estimates deviate noticeably from the thermodynamic limit (Delta_Haldane / J ~ 0.4105, "
                 "O_str^z ~ 0.3743); compare against L = 12..32 via 'mps' / 'ed'."
             )
@@ -5104,9 +5110,13 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             "ed": {
                 "eligible": ed_ok,
                 "reason": (
-                    f"Bipartite U(1) S_tot^z sector-projected Spin-1 Lanczos ED applies (d = 3, L = {n_s} in 3^{n_s} = {3**n_s:,d} space, sector dim = {sec_dim:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
+                    f"Bipartite U(1) S_tot^z sector-projected Spin-1 Lanczos ED applies (d = 3, L = {n_spins_s1} in 3^{n_spins_s1} = {3**n_spins_s1:,d} space, sector dim = {sec_dim:,d} <= {MAX_LOCAL_SECTOR_ED_DIM:,d})."
                     if ed_ok
-                    else f"Refused (d = 3 Hilbert-space wall): sector dim = {sec_dim:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 'mps' (2-site FSA-MPO DMRG up to L = 64)."
+                    else (
+                        f"Refused (d = 3 Hilbert-space wall): sector dim = {sec_dim:,d} exceeds {MAX_LOCAL_SECTOR_ED_DIM:,d} limit; use 'mps' (2-site FSA-MPO DMRG up to L = 64)."
+                        if sec_dim > MAX_LOCAL_SECTOR_ED_DIM
+                        else f"Refused (d = 3 Hilbert-space wall): the exact solver enumerates all {half_dim:,d} states of one half of the numbering, more than {MAX_SPIN1_HALF_DIM:,d}; use 'mps' (2-site FSA-MPO DMRG up to L = 64)."
+                    )
                 ),
             },
             "camps": {
@@ -5155,9 +5165,9 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             },
             "hamiltonian_summary": {
                 "local_hilbert_dim": 3,
-                "num_spins": n_s,
-                "hilbert_space_dim": int(3 ** n_s) if n_s <= 30 else f"3^{n_s}",
-                "hilbert_space_dim_log2": round(n_s * math.log2(3.0), 6),
+                "num_spins": n_spins_s1,
+                "hilbert_space_dim": int(3 ** n_spins_s1) if n_spins_s1 <= 30 else f"3^{n_spins_s1}",
+                "hilbert_space_dim_log2": round(n_spins_s1 * math.log2(3.0), 6),
                 "mpo_max_bond_dim": mpo_s1.max_bond_dim,
                 "num_pauli_terms": None,
                 "num_elementary_plaquettes": 0,
@@ -5356,6 +5366,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
 
     h_tab, p_tab, _ = build_pauli_hamiltonian(spec)
     p = int(h_tab.num_qubits)
+    p_left = int(spec._remaining_modes())  # some tables keep the modes of removed sites
     b_cub = spec.resolved_b_cubic()
     b_norm = math.sqrt(b_cub[0] ** 2 + b_cub[1] ** 2 + b_cub[2] ** 2)
 
@@ -5525,7 +5536,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             if fm_ana.spinful
             else (0 < fm_ana.n_elec < fm_ana.n_sites and fm_ana.n_elec % 2 == 0)
         )
-        if not fm_ana.is_2d and fm_ana.bc == "periodic" and open_shell_pbc:
+        if not fm_ana.is_2d and fm_ana.bc == "periodic" and not fm_ana.vacancy_sites and open_shell_pbc:
             geometry_warnings.append(
                 "Even fermion count in an active spin channel on a 1D periodic ring can exhibit +-k_F momentum-shell open-shell degeneracy; compare against closed-shell odd particle counts or open boundary conditions."
             )
@@ -5674,7 +5685,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                             bool(spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM)
                             if spec.is_fermionic
                             else bool(
-                                p <= 18
+                                p_left <= 18
                                 or (
                                     (spec.is_frustrated_2d_spin or (spec.is_custom_spin_lattice and spec.to_spin_graph().u1_sz_conserved_zero_field))
                                     and spec.to_frustrated_2d_model().u1_sz_conserved
@@ -5686,7 +5697,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                                 )
                                 or (
                                     spec.family == "heisenberg_xyz_chain"
-                                    and p <= 20
+                                    and p_left <= 20
                                     and spec.Dm == (0.0, 0.0, 0.0)
                                     and abs((spec.J if spec.Jx is None else spec.Jx) - (spec.J if spec.Jy is None else spec.Jy)) < 1e-14
                                     and abs(b_cub[0]) < 1e-14
@@ -5735,16 +5746,16 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                                 if spec.is_custom_fermion_lattice
                                 else (
                                     (
-                                        f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites()}, P = {p} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
+                                        f"Canonical sector-projected Fermionic Lanczos ED applies (L = {spec.resolved_n_sites() - len(spec.vacancy_sites)}, P = {p_left} spin-orbitals, sector dim = {spec.to_fermionic_model().sector_dimension:,d} <= {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d})."
                                         if spec.to_fermionic_model().sector_dimension <= FermionicLatticeModel.MAX_SECTOR_ED_DIM
                                         else f"Refused (canonical sector Hilbert-space wall): sector dim = {spec.to_fermionic_model().sector_dimension:,d} exceeds {FermionicLatticeModel.MAX_SECTOR_ED_DIM:,d} limit; use 'fermionic_camps' / 'camps'."
                                     )
                                     if spec.is_fermionic
                                     else (
-                                        f"Matrix-free Lanczos exact diagonalization applies (P = {p})."
+                                        f"Matrix-free Lanczos exact diagonalization applies (P = {p_left})."
                                         if (
-                                            p <= 18
-                                            or (spec.family == "heisenberg_xyz_chain" and p <= 20)
+                                            p_left <= 18
+                                            or (spec.family == "heisenberg_xyz_chain" and p_left <= 20)
                                             or (
                                                 (spec.is_frustrated_2d_spin or (spec.is_custom_spin_lattice and spec.to_spin_graph().u1_sz_conserved_zero_field))
                                                 and spec.to_frustrated_2d_model().u1_sz_conserved
@@ -5755,7 +5766,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                                                 <= MAX_PLATEAU_SECTOR_ED_DIM
                                             )
                                         )
-                                        else f"Refused (exponential Hilbert-space wall): P = {p} requires 2^{p} complex128 amplitudes ({_state_vector_gib_text(p)} per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
+                                        else f"Refused (exponential Hilbert-space wall): P = {p_left} requires 2^{p_left} complex128 amplitudes ({_state_vector_gib_text(p_left)} per vector; limit is P <= 18, or U(1)_Sz max sector <= {MAX_PLATEAU_SECTOR_ED_DIM:,d} / high-field solve_magnetization_plateaus)."
                                     )
                                 )
                             )
@@ -5835,8 +5846,8 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             "energy_units": "Dimensionless units of the exchange couplings (J, K, Gamma, J3, Je, Jm)",
         },
         "hamiltonian_summary": {
-            "num_spins": p,
-            "hilbert_space_dim_log2": p,
+            "num_spins": p_left,
+            "hilbert_space_dim_log2": p_left,
             "num_pauli_terms": h_tab.num_terms,
             "num_elementary_plaquettes": p_tab.num_terms if spec.family != "hyperhoneycomb_3d" else (4 * spec.l1 * spec.l2 * spec.l3),
             "canonical_sector_dim": (
@@ -5945,7 +5956,7 @@ def estimate_resources(
                 "solver": "auto",
                 "eligible": False,
                 "reason": str(sel.get("reason", "No eligible solver")),
-                "num_spins": p,
+                "num_spins": spec._remaining_modes(),
                 "cpp_accelerated": HAS_CPP,
                 "estimated_memory_mib": 0.0,
                 "estimated_wall_time_s": 0.0,
@@ -6016,7 +6027,7 @@ def estimate_resources(
             est_mem_mib = (s_dim * 16.0 * 14.0) / (1024.0 * 1024.0)
             est_time_s = 0.015 + 1.8 * (s_dim / 65536.0)
         else:
-            dim_f = _float_dimension(1 << p)
+            dim_f = _float_dimension(1 << spec._remaining_modes())
             est_mem_mib = (dim_f * 16.0 * 12.0) / (1024.0 * 1024.0)
             scale = 0.25 if HAS_CPP else 2.2
             est_time_s = scale * (dim_f / 65536.0)
@@ -6033,7 +6044,7 @@ def estimate_resources(
         "solver": s_key,
         "eligible": bool(elig["eligible"]),
         "reason": elig["reason"],
-        "num_spins": p,
+        "num_spins": spec._remaining_modes(),
         "cpp_accelerated": HAS_CPP,
         "estimated_memory_mib": round(est_mem_mib, 3),
         "estimated_wall_time_s": round(est_time_s, 3),
@@ -6126,7 +6137,7 @@ def select_solver(
             chosen = "free_majorana"
         elif (
             elig_map["ed"]["eligible"]
-            and not (spec.is_spin1 and spec.P > 12)
+            and not (spec.is_spin1 and spec._remaining_modes() > 12)
             and not (spec.is_bosonic and spec.to_boson_model().sector_dimension > (250_000 if HAS_CPP else 60_000))
             and not (spec.is_tj_lattice and spec.to_tj_model().sector_dimension > (1_500_000 if (HAS_CPP and HAS_TJ_CPP) else 120_000))
         ):
@@ -6733,7 +6744,7 @@ def _run_experiment_impl(
                 backend_used = "python_spin1_sector_lanczos"
                 obs = _clean_json_scalars(native.exact_sector_ed(compute_gap=compute_gap, seed=seed))
             if native.is_aklt_coupling:
-                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
+                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(spec._remaining_modes())
                 cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
                 cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
         elif isinstance(native, KondoLatticeChain):
@@ -7189,7 +7200,7 @@ def _run_experiment_impl(
                     )
                 )
             if native.is_aklt_coupling:
-                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(p)
+                e_aklt_ps = -(2.0 / 3.0) * native.J * float(len(native.bonds())) / float(spec._remaining_modes())
                 cross_checks["aklt_exact_energy_per_spin"] = round(e_aklt_ps, 12)
                 cross_checks["abs_diff_vs_aklt_exact_per_spin"] = abs(float(obs["energy_per_spin"]) - e_aklt_ps)
         elif isinstance(native, KondoLatticeChain):
@@ -7837,7 +7848,7 @@ def _run_experiment_impl(
         **_ground_state_certificate_entries(obs),
         "cross_checks": cross_checks,
         "finite_size_constraints": {
-            "num_spins": p,
+            "num_spins": spec._remaining_modes(),
             "local_hilbert_dim": spec.local_hilbert_dim,
             "dimensions": spec._resolved_dims(),
             "bc_x": spec.bc_x,
@@ -9447,7 +9458,9 @@ def render_experiment_html(payload: Mapping[str, Any], *, title: str | None = No
                               ? "leg_pair_distances"
                               : ((curMetricKey === "string_order_corr" || curMetricKey === "staggered_zz_corr" || curMetricKey === "spin_dot_corr" || curMetricKey === "one_body_corr" || (PAYLOAD.spec?.family === "bose_hubbard_1d" && curMetricKey === "density_corr_conn"))
                                   ? "distances"
-                                  : "pair_distances")))))));
+                                  : (curMetricKey === "density_corr_conn"
+                                      ? "density_distances"
+                                      : (curMetricKey === "pair_swave_conn" ? "pair_distances" : "bond_pair_distances")))))))));
         let refOverlayAdded = false;
         Object.entries(runMap).forEach(([sName, rObj], si) => {{
           if (!rObj || rObj.eligible === false) return;

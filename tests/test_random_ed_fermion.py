@@ -363,6 +363,8 @@ def exact_orbitals(p: Mapping[str, Any], three_ring: Sequence[Tuple[int, int]] =
             (nnn, p.get("t_prime", 0.0), p.get("V_prime", 0.0)),
         ):
             for i, j in bonds:
+                if i in vacant or j in vacant:
+                    continue  # a site is removed together with its bonds: V (n_i - 1/2)(n_j - 1/2) as a whole
                 o.hop(i, j, t)
                 o.density(i, j, v)
                 if shift:  # V (n_i - 1/2)(n_j - 1/2)
@@ -589,6 +591,18 @@ def draw_tv_chain(rng: np.random.Generator, index: int) -> Draw:
     return p, tags
 
 
+def draw_removed_sites(rng: np.random.Generator, index: int) -> Draw:
+    """Chains and ladders without one or two sites, at the ends and inside."""
+    while True:
+        p, tags = (draw_hubbard_1d, draw_tv_chain, draw_hubbard_2d)[index % 3](rng, int(rng.integers(420)))
+        n = p["n_sites"] if "n_sites" in p else p["l1"] * p["l2"]
+        gone = tuple(sorted(int(i) for i in rng.choice(n, size=1 + index // 3 % 2, replace=False)))
+        electrons = [k for k in (p.get("n_up"), p.get("n_down"), p.get("n_elec")) if k is not None]
+        states = math.prod(math.comb(n - len(gone), k) for k in electrons)
+        if n > 3 and states > 1 and p.get("impurity_site") not in gone:
+            return {**p, "vacancy_sites": gone}, [*tags, "removed"]
+
+
 def draw_multilayer(rng: np.random.Generator, index: int) -> Draw:
     tags = pick(rng, index, ("J_perp", "V_perp", "V_intra", "t_prime", "layer_potentials", "delta_eps_inner", "field"))
     if "layer_potentials" in tags and "delta_eps_inner" in tags:
@@ -772,6 +786,7 @@ GENERATORS: Dict[str, Tuple[Callable[[np.random.Generator, int], Draw], int]] = 
     "kondo": (draw_kondo, 8),
     "periodic_anderson": (draw_periodic_anderson, 8),
     "graph": (draw_graph, 12),
+    "removed": (draw_removed_sites, 18),
 }
 
 
@@ -781,21 +796,30 @@ GENERATORS: Dict[str, Tuple[Callable[[np.random.Generator, int], Draw], int]] = 
 Values = Dict[str, Callable[[], Any]]
 
 
-def line_averages(n: int, periodic: bool, f: Callable[[int, int], float]) -> List[float]:
-    """Mean of `f(i, i + r)` for r = 0, 1, ...: every start site on a ring (r <= n / 2), all pairs on an open chain."""
+def on_line(items: Sequence[Any], periodic: bool, f: Callable[[Any, Any], float | None]) -> List[List[float | None]]:
+    """
+    `f(a, b)` for the sites or bonds `a`, `b` at the distances r = 0, 1, ... on a line: every start on a ring
+    (r <= n / 2), all pairs on an open chain.
+    """
+    n = len(items)
     ring = periodic and n > 2
     reach = n // 2 + 1 if ring else n
-    return [float(np.mean([f(i, (i + r) % n) for i in range(n if ring else n - r)])) for r in range(reach)]
+    return [[f(items[i], items[(i + r) % n]) for i in range(n if ring else n - r)] for r in range(reach)]
 
 
-def bond_pair_averages(bonds: Sequence[Tuple[int, int]], periodic: bool, f: Callable[[Any, Any], float]) -> List[float]:
-    """The same for pairs of bonds along the chain."""
-    n = len(bonds)
-    ring = periodic and n > 2
-    reach = n // 2 + 1 if ring else n
-    return [
-        float(np.mean([f(bonds[i], bonds[(i + r) % n]) for i in range(n if ring else n - r)])) for r in range(reach)
-    ]
+def by_distance(lines: Sequence[Sequence[Sequence[float | None]]], first: int = 0) -> Dict[int, float]:
+    """
+    Mean over all pairs with the distance `first`, `first + 1`, ... on these lines. A pair with a removed site is None
+    and does not count. A distance without any other pair does not appear.
+    """
+    found = {
+        first + k: [v for line in lines for v in line[k] if v is not None] for k in range(len(lines[0]) if lines else 0)
+    }
+    return {r: float(np.mean(v)) for r, v in found.items() if v}
+
+
+def sum_from(r_min: int, averages: Mapping[int, float]) -> float:
+    return float(sum(v for r, v in averages.items() if r >= r_min))
 
 
 def energy_gaps(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
@@ -824,7 +848,7 @@ def energy_gaps(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
             out["quasiparticle_gap"] = lambda: 0.5 * out["charge_gap"]()  # per added particle
     elif fam not in ("hubbard_1d", "tv_chain_1d") and o.spinful:
         zero_field = hz == 0.0 and p.get("hz_imp", 0.0) == 0.0
-        if zero_field and g.n_up == g.n_dn and 0 < g.n_dn and g.n_up < o.n:
+        if zero_field and g.n_up == g.n_dn and 0 < g.n_dn and g.n_up < o.n - len(o.empty):
             out["spin_gap"] = lambda: o.e0(g.n_up + 1, g.n_dn - 1) - g.energy
     return out
 
@@ -835,7 +859,7 @@ def local_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
     if fam in ("hubbard_1d", "hubbard_2d"):
         return {
             "local_density": lambda: g.profile(g.n),
-            "double_occupancy": lambda: float(np.mean(g.profile(g.docc))),
+            "double_occupancy": lambda: float(np.sum(g.profile(g.docc))) / (n - len(o.empty)),
             "local_s2_profile": lambda: g.profile(lambda i: g.ss(i, i)),
             "n_up_expectation": lambda: float(g.n_up),
             "n_down_expectation": lambda: float(g.n_dn),
@@ -880,7 +904,12 @@ def local_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
 def correlation_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
     fam, n = p["family"], o.n
     per_x = p.get("bc_x") == "periodic"
+    gone = set(o.empty)
     out: Values = {}
+
+    def there(f: Callable[[Any, Any], float]) -> Callable[[Any, Any], float | None]:
+        """`f` of two sites or of two bonds; None if one of these sites is removed."""
+        return lambda a, b: None if gone & {int(i) for i in np.ravel([a, b])} else f(a, b)
 
     def dens_conn(i: int, j: int) -> float:
         return g.nn(i, j) - g.n(i) * g.n(j) if i != j else on_site_nn(i) - g.n(i) ** 2
@@ -905,36 +934,49 @@ def correlation_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
     if fam in ("hubbard_1d", "tv_chain_1d"):
         links = ref.chain_bonds(n, per_x)
         links = links if len(links) == 1 else [(i, (i + 1) % n) for i in range(len(links))]
-        out["density_corr_conn"] = lambda: line_averages(n, per_x, dens_conn)
+
+        def sites(f: Callable[[int, int], float]) -> Dict[int, float]:
+            return by_distance([on_line(range(n), per_x, there(f))])
+
+        def bonds(f: Callable[[Any, Any], float]) -> Dict[int, float]:
+            return by_distance([on_line(links, per_x, there(f))])
+
+        out["density_distances"] = lambda: list(sites(dens_conn))
+        out["density_corr_conn"] = lambda: list(sites(dens_conn).values())
         for k, name in enumerate(("raw", "conn")):
-            out[f"pair_triplet_pwave_{name}"] = lambda k=k: bond_pair_averages(
-                links, per_x, lambda a, b: g.triplet_pair(a, b)[k]
-            )
+            out[f"pair_triplet_pwave_{name}"] = lambda k=k: list(bonds(lambda a, b: g.triplet_pair(a, b)[k]).values())
             if fam == "hubbard_1d":
-                out[f"pair_bond_singlet_{name}"] = lambda k=k: bond_pair_averages(
-                    links, per_x, lambda a, b: g.singlet_pair(a, b)[k]
+                out[f"pair_bond_singlet_{name}"] = lambda k=k: list(
+                    bonds(lambda a, b: g.singlet_pair(a, b)[k]).values()
                 )
+        # Sums over the pairs of bonds without a common site.
+        triplet, singlet = (lambda a, b: g.triplet_pair(a, b)[1]), (lambda a, b: g.singlet_pair(a, b)[1])
+        out["pair_triplet_pwave_conn_nonlocal_sum"] = lambda: sum_from(2, bonds(triplet))
         if fam == "hubbard_1d":
-            out["spin_zz_corr"] = lambda: line_averages(n, per_x, g.szsz)
-            out["spin_dot_corr"] = lambda: line_averages(n, per_x, g.ss)
-            out["pair_swave_raw"] = lambda: line_averages(n, per_x, lambda i, j: g.pair(i, j).real)
-            out["pair_swave_conn"] = lambda: line_averages(n, per_x, lambda i, j: g.pair_connected(i, j).real)
+            out["spin_zz_corr"] = lambda: list(sites(g.szsz).values())
+            out["spin_dot_corr"] = lambda: list(sites(g.ss).values())
+            out["pair_swave_raw"] = lambda: list(sites(lambda i, j: g.pair(i, j).real).values())
+            out["pair_swave_conn"] = lambda: list(sites(lambda i, j: g.pair_connected(i, j).real).values())
+            out["pair_swave_conn_nonlocal_sum"] = lambda: sum_from(1, sites(lambda i, j: g.pair_connected(i, j).real))
+            out["pair_bond_singlet_conn_nonlocal_sum"] = lambda: sum_from(2, bonds(singlet))
             # Convention from the code: a block starts behind the impurity and wraps around the chain, open or not.
             # In an open chain without an impurity it starts at site 0; on a clean ring it is averaged over all starts,
             # which matters only for the defect model TJ-15, whose single bond breaks the translation symmetry.
+            # A block behind a removed site (the first one) goes over the sites that are left.
             starts = [(p["impurity_site"] + 1) % n] if "impurity_site" in p else range(n) if per_x else [0]
+            starts = [(min(gone) + 1) % n] if gone else starts
+            orders = [[(s + k) % n for k in range(n) if (s + k) % n not in gone] for s in starts]
             for name, component in (("block_s2_profile", g.ss), ("block_sz2_profile", g.szsz)):
                 out[name] = lambda component=component: [
-                    float(np.mean([spin_square([(s + k) % n for k in range(r)], component) for s in starts]))
-                    for r in range(1, n + 1)
+                    float(np.mean([spin_square(order[:r], component) for order in orders]))
+                    for r in range(1, n - len(gone) + 1)
                 ]
     elif fam == "hubbard_2d":
         lx, ly = p["l1"], p["l2"]
 
-        def columns(f: Callable[[int, int], float]) -> List[float]:
+        def columns(f: Callable[[int, int], float]) -> Dict[int, float]:
             """Same y, averaged over all pairs of columns at distance r."""
-            by_row = [line_averages(lx, per_x, lambda i, j: f(i * ly + y, j * ly + y)) for y in range(ly)]
-            return list(np.mean(by_row, axis=0))
+            return by_distance([on_line([x * ly + y for x in range(lx)], per_x, there(f)) for y in range(ly)])
 
         per_y = p.get("bc_y") == "periodic"
         rungs = square_bonds(lx, ly, per_x, per_y)[1]
@@ -948,21 +990,20 @@ def correlation_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
         def leg(x: int, y: int) -> Tuple[int, int]:
             return (x % lx) * ly + y, (x + 1) % lx * ly + y
 
-        def rung_pairs(f: Callable[[Any, Any], float]) -> List[float]:
+        def rung_pairs(f: Callable[[Any, Any], float]) -> Dict[int, float]:
             """Rungs in the same row, averaged over all pairs of columns at distance r."""
-            rows = [line_averages(lx, per_x, lambda i, j: f(rung(i, y), rung(j, y))) for y in rung_rows]
-            return list(np.mean(rows, axis=0))
+            return by_distance([on_line([rung(x, y) for x in range(lx)], per_x, there(f)) for y in rung_rows])
 
-        def leg_pairs(f: Callable[[Any, Any], float]) -> List[float]:
-            rows = [bond_pair_averages([leg(x, y) for x in leg_columns], per_x, f) for y in range(ly)]
-            return list(np.mean(rows, axis=0))
+        def leg_pairs(f: Callable[[Any, Any], float]) -> Dict[int, float]:
+            return by_distance([on_line([leg(x, y) for x in leg_columns], per_x, there(f)) for y in range(ly)])
 
-        def cross_pairs(f: Callable[[Any, Any], float]) -> List[float]:
+        def cross_pairs(f: Callable[[Any, Any], float]) -> Dict[int, float]:
             """
             Rung and leg without a common site: the leg starts r columns behind the rung, or ends r columns before it,
             in either row of the rung.
             """
             out_r = []
+            f = there(f)
             for r in range(1, (min(lx - 2, lx // 2) if ring else lx - 2) + 1):
                 values = []
                 for x in range(lx if ring else lx - 1 - r):
@@ -970,19 +1011,33 @@ def correlation_values(p: Mapping[str, Any], o: Orbitals, g: Ground) -> Values:
                         for row in {y, (y + 1) % ly}:
                             values.append(f(rung(x, y), leg(x + r, row)))
                             values.append(f(leg(x, row), rung(x + 1 + r, y)))
-                out_r.append(float(np.mean(values)))
-            return out_r
+                out_r.append(values)
+            return by_distance([out_r], first=1)
+
+        def singlets(k: int) -> Callable[[Any, Any], float]:
+            return lambda a, b: g.singlet_pair(a, b)[k]
+
+        def triplets(k: int) -> Callable[[Any, Any], float]:
+            return lambda a, b: g.triplet_pair(a, b)[k]
 
         for k, kind in enumerate(("raw", "conn")):
-            out[f"pair_rung_singlet_{kind}"] = lambda k=k: rung_pairs(lambda a, b: g.singlet_pair(a, b)[k])
-            out[f"pair_triplet_pwave_{kind}"] = lambda k=k: rung_pairs(lambda a, b: g.triplet_pair(a, b)[k])
-            out[f"pair_leg_singlet_{kind}"] = lambda k=k: leg_pairs(lambda a, b: g.singlet_pair(a, b)[k])
-            out[f"pair_rung_leg_cross_{kind}"] = lambda k=k: cross_pairs(lambda a, b: g.singlet_pair(a, b)[k])
-        out["density_corr_conn"] = lambda: columns(dens_conn)
-        out["spin_zz_corr"] = lambda: columns(g.szsz)
-        out["pair_swave_raw"] = lambda: columns(lambda i, j: g.pair(i, j).real)
-        out["pair_swave_conn"] = lambda: columns(lambda i, j: g.pair_connected(i, j).real)
-        out["mean_rung_sz_corr"] = lambda: float(np.mean([g.szsz(i, j) for i, j in rungs]))
+            out[f"pair_rung_singlet_{kind}"] = lambda k=k: list(rung_pairs(singlets(k)).values())
+            out[f"pair_triplet_pwave_{kind}"] = lambda k=k: list(rung_pairs(triplets(k)).values())
+            out[f"pair_leg_singlet_{kind}"] = lambda k=k: list(leg_pairs(singlets(k)).values())
+            out[f"pair_rung_leg_cross_{kind}"] = lambda k=k: list(cross_pairs(singlets(k)).values())
+        out["density_distances"] = lambda: list(columns(dens_conn))
+        out["density_corr_conn"] = lambda: list(columns(dens_conn).values())
+        out["spin_zz_corr"] = lambda: list(columns(g.szsz).values())
+        out["pair_swave_raw"] = lambda: list(columns(lambda i, j: g.pair(i, j).real).values())
+        out["pair_swave_conn"] = lambda: list(columns(lambda i, j: g.pair_connected(i, j).real).values())
+        left = [(i, j) for i, j in rungs if not {i, j} & gone]
+        out["mean_rung_sz_corr"] = lambda: float(np.mean([g.szsz(i, j) for i, j in left])) if left else 0.0
+        # Sums over the pairs of sites or bonds without a common site.
+        out["pair_swave_conn_nonlocal_sum"] = lambda: sum_from(1, columns(lambda i, j: g.pair_connected(i, j).real))
+        out["pair_rung_singlet_conn_nonlocal_sum"] = lambda: sum_from(1, rung_pairs(singlets(1)))
+        out["pair_triplet_pwave_conn_nonlocal_sum"] = lambda: sum_from(1, rung_pairs(triplets(1)))
+        out["pair_leg_singlet_conn_nonlocal_sum"] = lambda: sum_from(2, leg_pairs(singlets(1)))
+        out["pair_rung_leg_cross_conn_sum"] = lambda: sum_from(1, cross_pairs(singlets(1)))
     elif fam == "multilayer_hubbard_2d":
         lz = p["n_layers"]
         out["total_spin_s2"] = lambda: g.total_spin_squared()
@@ -1361,7 +1416,8 @@ def check_pauli(led: h.Ledger, case: h.Case, o: Orbitals, spec: SpinModelSpec, r
         constant = [x for x in native.build_pauli_hamiltonian(penalty_weight=0.0) if isinstance(x, float)][0]
     else:
         constant = native.physical_hamiltonian_pauli_table()[0]
-    got, want = fock_spectrum(table), o.full().eigh()[0]
+    # The table keeps the modes of removed sites, without any term: they double every level.
+    got, want = fock_spectrum(table), np.repeat(o.full().eigh()[0], 1 << len(o.empty) * len(o.modes(0)))
     tol = 1e-10 * max(1.0, float(np.abs(want).max()))
     if reported is not None:
         wrong = reported.full().eigh()[0]

@@ -561,12 +561,14 @@ def excited_eigenstate(energy: float, variance: float | None, levels: np.ndarray
 
 def temple_slack(energy: float, variance: float | None, levels: np.ndarray, scale: float) -> float:
     """
-    Energy error that the reported variance admits: Temple's inequality `E - E0 <= var / (E1 - E)` for `E < E1`. It is
-    capped at 1e-3 of the spectrum, so a large reported variance cannot excuse a wrong energy.
+    Energy error that the reported variance admits: Temple's inequality `E - E0 <= var / (E1 - E)` for `E < E1`, with
+    the first level `E1` above a ground state that can be degenerate. It is capped at 1e-3 of the spectrum, so a large
+    reported variance cannot excuse a wrong energy.
     """
-    if variance is None or not variance > 0.0 or energy >= levels[1]:
+    above = levels[levels > levels[0] + 1e-9 * scale]
+    if variance is None or not variance > 0.0 or not len(above) or energy >= above[0]:
         return 0.0
-    return min(variance / (levels[1] - energy), 1e-3 * scale)
+    return min(variance / (above[0] - energy), 1e-3 * scale)
 
 
 def reported_mz(obs: Mapping[str, Any], exact: ref.SpinCluster) -> float | None:

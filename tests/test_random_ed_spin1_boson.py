@@ -148,26 +148,38 @@ def sector_state(c: ref.SpinCluster, sector: int | None) -> Tuple[np.ndarray, np
 def spin1_correlations(c: ref.SpinCluster, psi: np.ndarray, p: Mapping[str, Any]) -> Dict[str, np.ndarray]:
     """
     Site-resolved spin and the distance-resolved averages that the solvers report: pairs `(i, i + r)`, `i < n - r`
-    (also on a ring), without the two end sites on an open chain of six or more; a vacant site counts as zero.
+    (also on a ring), without the two end sites on an open chain of six or more. With vacant sites only pairs of
+    occupied sites count, on the chain that is left: a ring is cut at its vacancy, a vacant end is not part of the chain.
+    The string between two sites runs along that chain.
     """
     n, new = p["n_sites"], {old: k for k, old in enumerate(c.active)}
     diag = {i: np.real(np.diag(c.spin(k, 2))) for i, k in new.items()}
     weight = np.abs(psi) ** 2
     sz = np.array([weight @ diag[i] if i in new else 0.0 for i in range(n)])
-    zz, dot, string = np.zeros((n, n)), np.zeros((n, n)), np.zeros((n, n))
+    ring = p["periodic"] and len(new) == n
+    first = next(i for i in range(n) if i in new and (not p["periodic"] or ring or (i - 1) % n not in new))
+    place = {i: (i - first) % n for i in new}  # along the chain that is left
+    length = max(place.values()) + 1
+    pairs: Dict[int, List[Tuple[int, int]]] = {}
     for i in new:
         for j in new:
-            if i >= j:
-                continue
-            zz[i, j] = weight @ (diag[i] * diag[j])
-            parity = np.prod([1.0 - 2.0 * diag[k] ** 2 for k in range(i + 1, j) if k in new], axis=0)
-            string[i, j] = -(weight @ (diag[i] * parity * diag[j]))
-            dot[i, j] = sum(np.vdot(c.spin(new[i], a) @ psi, c.spin(new[j], a) @ psi).real for a in range(3))
-    rows: Dict[str, List[float]] = {"spin_zz_corr": [], "spin_dot_corr": [], "string_order_corr": []}
-    for r in range(1, (n // 2 if p["periodic"] else n - 1) + 1):
-        cut = 1 if not p["periodic"] and n >= 6 and n - r - 1 > 1 else 0
-        for key, m in zip(rows, (zz, dot, string)):
-            rows[key].append(float(np.mean([m[i, i + r] for i in range(cut, n - r - cut)])))
+            if place[j] > place[i]:
+                pairs.setdefault(place[j] - place[i], []).append((i, j))
+    rows: Dict[str, List[float]] = {"distances": [], "spin_zz_corr": [], "spin_dot_corr": [], "string_order_corr": []}
+    for r in sorted(pairs):
+        if ring and r > n // 2:
+            continue
+        inside = [(i, j) for i, j in pairs[r] if place[i] > 0 and place[j] < length - 1]
+        values = []
+        for i, j in inside if inside and not ring and length >= 6 else pairs[r]:
+            parity = np.prod([1.0 - 2.0 * diag[k] ** 2 for k in new if place[i] < place[k] < place[j]], axis=0)
+            values.append((
+                weight @ (diag[i] * diag[j]),
+                sum(np.vdot(c.spin(new[i], a) @ psi, c.spin(new[j], a) @ psi).real for a in range(3)),
+                -(weight @ (diag[i] * parity * diag[j])),
+            ))
+        for key, value in zip(rows, (r, *np.mean(values, axis=0))):
+            rows[key].append(float(value))
     out = {k: np.array(v) for k, v in rows.items()}
     out["local_sz"] = sz
     left = sum(1 for i in c.active if i < n // 2)
@@ -184,10 +196,10 @@ def schmidt_entropy(m: np.ndarray) -> float:
 def documented_gap(c: ref.SpinCluster, p: Mapping[str, Any], levels: np.ndarray) -> float:
     """
     `exact_sector_ed`: without field and in the sector 0, the lowest excitation of a ring, and on open chains the
-    distance of `S^z = 2` from the edge manifold `S^z = 0, 1`. Otherwise the gap inside the block.
+    distance of `S^z = 2` from the edge manifold `S^z = 0, 1`. Otherwise the lowest excitation.
     """
     if not conserves_sz(p) or p.get("sz_target", 0) != 0 or "B_cubic" in p:
-        return float(levels[1] - levels[0])
+        return lowest_gap(c, p, levels)
     first = c.sz_sector_energies()  # keyed by 2 S^z
     if p["periodic"] and "vacancy_sites" not in p:
         return float(min(levels[1], first[2][0]) - levels[0])
@@ -195,11 +207,16 @@ def documented_gap(c: ref.SpinCluster, p: Mapping[str, Any], levels: np.ndarray)
 
 
 def lowest_gap(c: ref.SpinCluster, p: Mapping[str, Any], levels: np.ndarray) -> float:
-    """Lowest excitation above the ground state of the sector 0 in any `S^z` sector; inside the block otherwise."""
-    if not conserves_sz(p) or p.get("sz_target", 0) != 0:
+    """
+    First level above the ground state in any `S^z` sector. (No gap is reported when the ground state lies outside the
+    requested sector.) Without conserved `S^z` the distance of the two lowest states.
+    """
+    if not conserves_sz(p):
         return float(levels[1] - levels[0])
-    everything = sorted(float(x) for v in c.sz_sector_energies().values() for x in v[:2])
-    return everything[1] - everything[0]
+    everything = np.array([float(x) for v in c.sz_sector_energies().values() for x in v[:3]])
+    lowest = everything.min()
+    # Convention from the code: the states of a degenerate ground state count as one level.
+    return float(everything[everything > lowest + 1e-6 * max(1.0, abs(lowest))].min() - lowest)
 
 
 def check_spin1(led: h.Ledger, case: h.Case) -> None:
@@ -259,7 +276,9 @@ def check_ground_state(
         g_tol = (1e-4 if name == "mps" else 1e-5) * scale + 2 * (tol - ENERGY_RTOL * scale)
         led.compare(case, route, "gap", obs["gap"], gap, g_tol)
         if bulk is not None and obs.get("haldane_gap") is not None:
-            led.compare(case, route, "haldane_gap", obs["haldane_gap"], bulk, g_tol)
+            # Convention from the code: in the large-D phase, without edge spins, it is the lowest excitation.
+            large_d = obs.get("phase_diagnosis") == "trivial_large_d_or_polarized"
+            led.compare(case, route, "haldane_gap", obs["haldane_gap"], gap if large_d else bulk, g_tol)
     if not unique:
         return  # observables of a (nearly) degenerate ground state are not defined
     for key, want in exact.items():

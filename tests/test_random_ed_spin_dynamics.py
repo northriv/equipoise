@@ -1323,8 +1323,13 @@ def check_xxz_chain(led: h.Ledger, case: h.Case) -> None:
     for name, mat in (("block_sz2_profile", zz), ("block_s2_profile", dot)):
         profile = [np.mean([mat[np.ix_(o[:r], o[:r])].sum() for o in starts]) for r in range(1, c.n + 1)]
         led.compare(case, "xxz", name, res[name], profile, 1e-5)
-    pairs = [np.mean([dot[o[0], o[r]] for o in starts]) for r in res["distances"]]
-    led.compare(case, "xxz", "S.S", res["spin_dot_corr"], pairs, 1e-5)
+    # From the first site of the chain that is left (on a ring the one behind the vacancy) to the others.
+    a = c.active[order[0]] if ring else c.active[0]
+    row = {(b - a) % n: dot[c.active.index(a), c.active.index(b)] for b in c.active if b != a}
+    if clean:
+        row = {r: np.mean([dot[o[0], o[r]] for o in starts]) for r in range(1, n // 2 + 1)}
+    led.compare(case, "xxz", "distances", res["distances"], sorted(row), 0.0)
+    led.compare(case, "xxz", "S.S", res["spin_dot_corr"], [row[r] for r in sorted(row)], 1e-5)
 
 
 SCAN_MIX = (

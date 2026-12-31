@@ -76,6 +76,8 @@ from .stm import (
 
 
 MAX_LOCAL_SECTOR_ED_DIM = 650_000
+#: The exact spin-1 solver enumerates all states of each half of the numbering, whatever the sector: at most 15 sites.
+MAX_SPIN1_HALF_DIM = 3 ** 15
 
 
 def _gram_qr_svd_tall(
@@ -1277,10 +1279,19 @@ class Spin1HaldaneChain:
         return int(dp[n_sites + sz_val])
 
     @property
+    def half_dimensions(self) -> Tuple[int, int]:
+        """Number of states of the remaining sites in the first and in the second half of the numbering."""
+        n_a = self.n_sites // 2
+        in_a = sum(1 for i in range(n_a) if i not in self.vacancy_sites)
+        return int(3 ** in_a), int(3 ** (self.n_sites - len(self.vacancy_sites) - in_a))
+
+    @property
     def sector_dimension(self) -> int:
+        """Number of states of the sites that are left, in the sector `S_tot^z = sz_target` if `S^z` is conserved."""
+        n_act = self.n_sites - len(self.vacancy_sites)
         if self.u1_sz_conserved:
-            return self.trinomial_sector_dim(self.n_sites, self.sz_target)
-        return int(3 ** self.n_sites)
+            return self.trinomial_sector_dim(n_act, self.sz_target)
+        return int(3 ** n_act)
 
     # ------------------------------------------------------------------
     # Observables on an arbitrary-chi MPS (shared by DMRG & exact AKLT)
@@ -1301,10 +1312,6 @@ class Spin1HaldaneChain:
         str_mid_op = self.local_space.op("exp_ipi_Sz")
 
         local_sz = [mps_expectation_product_ops(mps, {i: sz_op}) for i in range(n)]
-        sz_tot = float(sum(local_sz))
-        half = n // 2
-        edge_left = float(sum(local_sz[:half]))
-        edge_right = float(sum(local_sz[half:]))
 
         # Efficient O(L^2 * chi^3) sweep for all pairs (i < j) of:
         #   O_str^z(i, j) = -< S_i^z (prod_{k=i+1}^{j-1} exp(i*pi*S_k^z)) S_j^z >
@@ -1355,8 +1362,15 @@ class Spin1HaldaneChain:
                     env_xx = step_op(env_xx, mps[j], None)
                     env_yy = step_op(env_yy, mps[j], None)
 
-        vac_set = set(self.vacancy_sites)
-        for v in vac_set:
+        if self.periodic and self.vacancy_sites:
+            # A ring without one site is an open chain: the string between sites on both sides of the first removed one
+            # runs through the end of the numbering, not over the gap.
+            for i in range(self.vacancy_sites[0]):
+                for j in range(self.vacancy_sites[0] + 1, n):
+                    ops = {k: str_mid_op for k in range(n) if k < i or k > j}
+                    str_mat[i, j] = str_mat[j, i] = float(np.real(mps_expectation_product_ops(mps, {**ops, i: -sz_op, j: sz_op})))
+
+        for v in self.vacancy_sites:
             local_sz[v] = 0.0
             zz_mat[v, :] = 0.0
             zz_mat[:, v] = 0.0
@@ -1365,19 +1379,29 @@ class Spin1HaldaneChain:
             str_mat[v, :] = 0.0
             str_mat[:, v] = 0.0
         sz_tot = float(sum(local_sz))
-        edge_left = float(sum(local_sz[:half]))
-        edge_right = float(sum(local_sz[half:]))
         sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
         return self._package_correlation_summaries(
             local_sz=local_sz,
             sz_tot=sz_tot,
             sz_var=sz_var,
-            edge_left=edge_left,
-            edge_right=edge_right,
             str_mat=str_mat,
             zz_mat=zz_mat,
             ss_mat=ss_mat,
         )
+
+    def _chain_left(self) -> List[int]:
+        """
+        The sites in their order along the chain that is left: a ring is cut at its first removed site, and removed
+        sites at the ends do not belong to the chain. Removed sites inside keep their place.
+        """
+        n, gone = self.n_sites, set(self.vacancy_sites)
+        start = (self.vacancy_sites[0] + 1) % n if (self.periodic and gone) else 0
+        chain = [(start + k) % n for k in range(n)]
+        while chain and chain[0] in gone:
+            chain.pop(0)
+        while chain and chain[-1] in gone:
+            chain.pop()
+        return chain
 
     def _package_correlation_summaries(
         self,
@@ -1385,42 +1409,33 @@ class Spin1HaldaneChain:
         local_sz: List[float],
         sz_tot: float,
         sz_var: float,
-        edge_left: float,
-        edge_right: float,
         str_mat: np.ndarray,
         zz_mat: np.ndarray,
         ss_mat: np.ndarray,
     ) -> Dict[str, Any]:
         n = self.n_sites
-        max_r = (n // 2) if self.periodic else (n - 1)
-        distances = list(range(1, max_r + 1))
+        gone = set(self.vacancy_sites)
+        is_clean_ring = self.periodic and not gone
+        chain = self._chain_left()
+        m = len(chain)
+        edge_left, edge_right = (float(sum(local_sz[i] for i in part)) for part in (chain[: m // 2], chain[m // 2 :]))
+        distances: List[int] = []
         str_r: List[float] = []
         zz_r: List[float] = []
         stag_zz_r: List[float] = []
         ss_r: List[float] = []
 
-        # On open chains with L >= 6, prefer interior pairs away from the very first/last edge site when available
-        margin = 0 if (self.periodic or n < 6) else 1
-        for r in distances:
-            vals_str: List[float] = []
-            vals_zz: List[float] = []
-            vals_ss: List[float] = []
-            if self.periodic:
-                # Use the chord i -> i + r (for 0 <= i < n - r) so the string runs along the unambiguous open arc
-                for i in range(n - r):
-                    vals_str.append(float(str_mat[i, i + r]))
-                    vals_zz.append(float(zz_mat[i, i + r]))
-                    vals_ss.append(float(ss_mat[i, i + r]))
-            else:
-                i_lo = margin if (n - r - margin > margin) else 0
-                i_hi = (n - r - margin) if (n - r - margin > margin) else (n - r)
-                for i in range(i_lo, i_hi):
-                    vals_str.append(float(str_mat[i, i + r]))
-                    vals_zz.append(float(zz_mat[i, i + r]))
-                    vals_ss.append(float(ss_mat[i, i + r]))
-            m_str = float(np.mean(vals_str)) if vals_str else 0.0
-            m_zz = float(np.mean(vals_zz)) if vals_zz else 0.0
-            m_ss = float(np.mean(vals_ss)) if vals_ss else 0.0
+        # Averages over the pairs of sites that are left, `r` places apart along the chain. On a ring the pairs start
+        # at 0 .. n - 1 - r, so the string runs along the unambiguous open arc. On open chains with six or more sites
+        # the first and the last one are left out if there are other pairs.
+        margin = 0 if (is_clean_ring or m < 6) else 1
+        for r in range(1, ((n // 2) if is_clean_ring else (m - 1)) + 1):
+            pairs = [(k, k + r) for k in range(m - r) if chain[k] not in gone and chain[k + r] not in gone]
+            pairs = [(k, l) for k, l in pairs if k >= margin and l < m - margin] or pairs
+            if not pairs:
+                continue
+            distances.append(r)
+            m_str, m_zz, m_ss = (float(np.mean([mat[chain[k], chain[l]] for k, l in pairs])) for mat in (str_mat, zz_mat, ss_mat))
             str_r.append(m_str)
             zz_r.append(m_zz)
             stag_zz_r.append(((-1.0) ** r) * m_zz)
@@ -1429,14 +1444,12 @@ class Spin1HaldaneChain:
         # Bulk string order reference pair:
         #   - Periodic: antipodal separation (0, n // 2) averaged over all chord starts 0 .. n - 1 - n // 2
         #   - Open: interior bulk window (n // 4, n - 1 - n // 4) eliminating open Spin-1/2 edge modes
-        vac_set = set(self.vacancy_sites)
-        local_s2 = [0.0 if (i in vac_set) else 2.0 for i in range(n)]
+        local_s2 = [0.0 if (i in gone) else 2.0 for i in range(n)]
         start_site = ((self.vacancy_sites[0] + 1) % n) if self.vacancy_sites else 0
         ordered_active = [
-            (start_site + k) % n for k in range(n) if ((start_site + k) % n) not in vac_set
+            (start_site + k) % n for k in range(n) if ((start_site + k) % n) not in gone
         ]
         block_lengths = list(range(1, len(ordered_active) + 1))
-        is_clean_ring = self.periodic and not vac_set
         block_s2: List[float] = []
         block_sz2: List[float] = []
         for r_len in block_lengths:
@@ -1470,7 +1483,7 @@ class Spin1HaldaneChain:
             i_b = ordered_active[(m_act // 4) if m_act >= 6 else 0]
             j_b = ordered_active[(m_act - 1 - (m_act // 4)) if m_act >= 6 else (m_act - 1)]
             str_bulk = float(str_mat[i_b, j_b])
-            stag_zz_bulk = ((-1.0) ** abs(j_b - i_b)) * float(zz_mat[i_b, j_b])
+            stag_zz_bulk = ((-1.0) ** abs(chain.index(j_b) - chain.index(i_b))) * float(zz_mat[i_b, j_b])
         else:
             i_b, j_b, str_bulk, stag_zz_bulk = 0, 0, 0.0, 0.0
 
@@ -1512,27 +1525,45 @@ class Spin1HaldaneChain:
     ) -> Dict[str, Any]:
         """
         Solves the exact ground state (and optional 1st excited state) in canonical `S_tot^z = sz_sec`
-        (or full `3^L` space if `sz_sec is None`) via O(1)-indexed bipartite `(L_A, L_B)` Kronecker blocks.
+        (or full `3^L` space if `sz_sec is None`) via O(1)-indexed bipartite `(L_A, L_B)` Kronecker blocks. Only the
+        states of the `L` sites that are left are enumerated; a removed site stays in `m = 0`.
         """
         n = self.n_sites
         n_a = n // 2
         n_b = n - n_a
-        d_a = int(3 ** n_a)
-        d_b = int(3 ** n_b)
+        vac_set = set(self.vacancy_sites)
+        d_a, d_b = self.half_dimensions
+        n_act = n - len(vac_set)
+        size = int(3 ** n_act) if sz_sec is None else self.trinomial_sector_dim(n_act, int(sz_sec))
+        if size > MAX_LOCAL_SECTOR_ED_DIM:
+            raise ValueError(
+                f"Spin-1 sector dimension {size:,} exceeds MAX_LOCAL_SECTOR_ED_DIM = {MAX_LOCAL_SECTOR_ED_DIM:,}; use 2-site DMRG/MPS."
+            )
+        if max(d_a, d_b) > MAX_SPIN1_HALF_DIM:
+            raise ValueError(
+                f"The exact Spin-1 solver would enumerate {max(d_a, d_b):,} states of one half of the numbering, more "
+                f"than {MAX_SPIN1_HALF_DIM:,}; use 2-site DMRG/MPS."
+            )
 
-        def decode_digits_and_sz(n_sub: int, d_sub: int) -> Tuple[np.ndarray, np.ndarray]:
-            codes = np.arange(d_sub, dtype=np.int64)
-            digits = np.zeros((d_sub, n_sub), dtype=np.int8)
-            rem = codes.copy()
+        def decode_digits_and_sz(n_sub: int, d_sub: int, site_offset: int) -> Tuple[np.ndarray, np.ndarray, List[int]]:
+            digits = np.ones((d_sub, n_sub), dtype=np.int8)
+            sz_arr = np.zeros(d_sub, dtype=np.int64)
+            strides = [0] * n_sub
+            rem = np.arange(d_sub, dtype=np.int64)
+            stride = 1
             for pos in range(n_sub - 1, -1, -1):
+                if site_offset + pos in vac_set:
+                    continue
                 digits[:, pos] = (rem % 3).astype(np.int8)
+                # Spin-1 basis: digit 0 -> m = +1, digit 1 -> m = 0, digit 2 -> m = -1 (m = 1 - digit)
+                sz_arr += 1 - digits[:, pos]
                 rem //= 3
-            # Spin-1 basis: digit 0 -> m = +1, digit 1 -> m = 0, digit 2 -> m = -1 (m = 1 - digit)
-            sz_arr = np.sum(1 - digits.astype(np.int64), axis=1)
-            return digits, sz_arr
+                strides[pos] = stride
+                stride *= 3
+            return digits, sz_arr, strides
 
-        dig_a, q_a_all = decode_digits_and_sz(n_a, d_a)
-        dig_b, q_b_all = decode_digits_and_sz(n_b, d_b)
+        dig_a, q_a_all, strides_a = decode_digits_and_sz(n_a, d_a, 0)
+        dig_b, q_b_all, strides_b = decode_digits_and_sz(n_b, d_b, n_a)
 
         if sz_sec is not None:
             a_by_q: Dict[int, np.ndarray] = {}
@@ -1562,11 +1593,7 @@ class Spin1HaldaneChain:
             blocks = [(0, 0, ca_all, cb_all, 0, tot_dim)]
 
         if tot_dim == 0:
-            raise ValueError(f"Empty sector S_tot^z = {sz_sec} for L = {n}")
-        if tot_dim > MAX_LOCAL_SECTOR_ED_DIM:
-            raise ValueError(
-                f"Spin-1 sector dimension {tot_dim:,} exceeds MAX_LOCAL_SECTOR_ED_DIM = {MAX_LOCAL_SECTOR_ED_DIM:,}; use 2-site DMRG/MPS."
-            )
+            raise ValueError(f"Empty sector S_tot^z = {sz_sec} for L = {n_act}")
 
         rank_a = -np.ones(d_a, dtype=np.int32)
         rank_b = -np.ones(d_b, dtype=np.int32)
@@ -1578,16 +1605,11 @@ class Spin1HaldaneChain:
 
         # Build half-chain operators H_A (on sites 0 .. n_a - 1), H_B (on sites n_a .. n - 1), and cross-cut bonds
         h1_mat = self.onsite_operator_3x3()
-        vac_set = set(self.vacancy_sites)
-        vac_mat = self._vacancy_onsite_3x3()
         h2_mat = self.bond_operator_9x9()
         bond_acc: Dict[Tuple[int, int], np.ndarray] = {}
         for i, j in self.bonds():
             key = (min(i, j), max(i, j))
             bond_acc[key] = bond_acc.get(key, np.zeros((9, 9), dtype=np.complex128)) + h2_mat
-
-        strides_a = [int(3 ** (n_a - 1 - p)) for p in range(n_a)]
-        strides_b = [int(3 ** (n_b - 1 - p)) for p in range(n_b)]
 
         def build_sub_sparse(
             n_sub: int,
@@ -1600,17 +1622,17 @@ class Spin1HaldaneChain:
             off_trans: List[Tuple[np.ndarray, np.ndarray, complex]] = []
             # 1-site terms
             for loc_p in range(n_sub):
-                g_site = site_offset + loc_p
-                cur_h1 = vac_mat if (g_site in vac_set) else h1_mat
+                if site_offset + loc_p in vac_set:
+                    continue
                 s_cur = dig_sub[:, loc_p]
                 for s_val in range(3):
                     mask = s_cur == s_val
                     if np.any(mask):
-                        diag_sub[mask] += float(np.real(cur_h1[s_val, s_val]))
+                        diag_sub[mask] += float(np.real(h1_mat[s_val, s_val]))
                     for s_dst in range(3):
                         if s_dst == s_val:
                             continue
-                        amp = complex(cur_h1[s_dst, s_val])
+                        amp = complex(h1_mat[s_dst, s_val])
                         if abs(amp) > 1e-15:
                             src = np.nonzero(mask)[0]
                             if len(src) > 0:
@@ -1943,9 +1965,6 @@ class Spin1HaldaneChain:
             local_sz[p] = float(sum(np.dot(sz_dig_a[ca, p], rw) for (_, _, ca, _, _, _), rw in zip(blocks, row_w)))
         for p in range(n_b):
             local_sz[n_a + p] = float(sum(np.dot(sz_dig_b[cb, p], cw) for (_, _, _, cb, _, _), cw in zip(blocks, col_w)))
-        sz_tot = float(sum(local_sz))
-        edge_left = float(sum(local_sz[: n // 2]))
-        edge_right = float(sum(local_sz[n // 2 :]))
 
         str_mat = np.zeros((n, n), dtype=np.float64)
         zz_mat = np.zeros((n, n), dtype=np.float64)
@@ -1958,26 +1977,37 @@ class Spin1HaldaneChain:
                 p = i - n_a
                 zz_mat[i, i] = float(sum(np.dot(sz_dig_b[cb, p] ** 2, cw) for (_, _, _, cb, _, _), cw in zip(blocks, col_w)))
 
+        # A ring without one site is an open chain: the string between sites on both sides of the first removed one runs
+        # through the end of the numbering, not over the gap. It is the string over the gap times the parity of all sites.
+        gap_at = self.vacancy_sites[0] if (self.periodic and self.vacancy_sites) else n
+        prob_par = [
+            pb * np.outer(np.prod(par_dig_a[ca], axis=1), np.prod(par_dig_b[cb], axis=1)) if gap_at < n else pb
+            for (_, _, ca, cb, _, _), pb in zip(blocks, prob_blocks)
+        ]
+        row_par = [np.sum(pb, axis=1) for pb in prob_par]
+        col_par = [np.sum(pb, axis=0) for pb in prob_par]
+
         # All diagonal pair correlators <S_i^z S_j^z> and string order O_str^z(i, j)
         for i in range(n):
             for j in range(i + 1, n):
+                over_gap = i < gap_at < j
                 if j < n_a:
                     val_zz = 0.0
                     val_str = 0.0
-                    for (_, _, ca, _, _, _), rw in zip(blocks, row_w):
+                    for (_, _, ca, _, _, _), rw, rs in zip(blocks, row_w, row_par if over_gap else row_w):
                         zz_f = sz_dig_a[ca, i] * sz_dig_a[ca, j]
                         val_zz += float(np.dot(zz_f, rw))
                         mid = np.prod(par_dig_a[ca, i + 1 : j], axis=1) if (j > i + 1) else 1.0
-                        val_str += float(np.dot(-zz_f * mid, rw))
+                        val_str += float(np.dot(-zz_f * mid, rs))
                 elif i >= n_a:
                     pi, pj = i - n_a, j - n_a
                     val_zz = 0.0
                     val_str = 0.0
-                    for (_, _, _, cb, _, _), cw in zip(blocks, col_w):
+                    for (_, _, _, cb, _, _), cw, cs in zip(blocks, col_w, col_par if over_gap else col_w):
                         zz_f = sz_dig_b[cb, pi] * sz_dig_b[cb, pj]
                         val_zz += float(np.dot(zz_f, cw))
                         mid = np.prod(par_dig_b[cb, pi + 1 : pj], axis=1) if (pj > pi + 1) else 1.0
-                        val_str += float(np.dot(-zz_f * mid, cw))
+                        val_str += float(np.dot(-zz_f * mid, cs))
                 else:
                     pi, pj = i, j - n_a
                     val_zz = 0.0
@@ -1985,13 +2015,14 @@ class Spin1HaldaneChain:
                     for (
                         (_, _, ca, cb, _, _),
                         pb,
-                    ) in zip(blocks, prob_blocks):
+                        ps,
+                    ) in zip(blocks, prob_blocks, prob_par if over_gap else prob_blocks):
                         fa_zz = sz_dig_a[ca, pi]
                         fb_zz = sz_dig_b[cb, pj]
                         val_zz += float(fa_zz @ (pb @ fb_zz))
                         mid_a = np.prod(par_dig_a[ca, pi + 1 : n_a], axis=1) if (n_a > pi + 1) else 1.0
                         mid_b = np.prod(par_dig_b[cb, 0:pj], axis=1) if (pj > 0) else 1.0
-                        val_str += float((-fa_zz * mid_a) @ (pb @ (fb_zz * mid_b)))
+                        val_str += float((-fa_zz * mid_a) @ (ps @ (fb_zz * mid_b)))
                 zz_mat[i, j] = zz_mat[j, i] = val_zz
                 str_mat[i, j] = str_mat[j, i] = val_str
 
@@ -2002,6 +2033,8 @@ class Spin1HaldaneChain:
         # Therefore <S_i^x S_j^x + S_i^y S_j^y> = 0.5 * (<S_i^+ S_j^-> + <S_i^- S_j^+>) = Re(<S_i^+ S_j^->)!
         for i in range(n):
             for j in range(i + 1, n):
+                if i in self.vacancy_sites or j in self.vacancy_sites:
+                    continue
                 acc_sp_sm = 0.0j
                 if j < n_a:
                     for b_i, (_, _, ca, cb, lo, hi) in enumerate(blocks):
@@ -2062,16 +2095,12 @@ class Spin1HaldaneChain:
             str_mat[v, :] = 0.0
             str_mat[:, v] = 0.0
         sz_tot = float(sum(local_sz))
-        edge_left = float(sum(local_sz[: n // 2]))
-        edge_right = float(sum(local_sz[n // 2 :]))
         sz_var = max(0.0, float(np.sum(zz_mat)) - sz_tot * sz_tot)
 
         return self._package_correlation_summaries(
             local_sz=local_sz,
             sz_tot=sz_tot,
             sz_var=sz_var,
-            edge_left=edge_left,
-            edge_right=edge_right,
             str_mat=str_mat,
             zz_mat=zz_mat,
             ss_mat=ss_mat,
@@ -2124,7 +2153,7 @@ class Spin1HaldaneChain:
             and self.sz_target == 0
             and abs(self.hz) < 1e-14
             and (self.n_sites - len(self.vacancy_sites)) >= 2
-            and self.trinomial_sector_dim(self.n_sites, 1) <= 220_000
+            and self.trinomial_sector_dim(self.n_sites - len(self.vacancy_sites), 1) <= 220_000
         ):
             sol1 = self._solve_bipartite_sector_lanczos(1, compute_intra_gap=False, seed=seed + 101)
             e_sz1 = float(sol1["energy"])
@@ -2142,7 +2171,7 @@ class Spin1HaldaneChain:
                 spt_spec_sz1 = sol1["entanglement_spectrum"]
                 if (self.n_sites - len(self.vacancy_sites)) % 2 == 0:
                     spt_doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
-                if (self.n_sites - len(self.vacancy_sites)) >= 2 and self.trinomial_sector_dim(self.n_sites, 2) <= 220_000:
+                if self.trinomial_sector_dim(self.n_sites - len(self.vacancy_sites), 2) <= 220_000:
                     sol2 = self._solve_bipartite_sector_lanczos(2, compute_intra_gap=False, seed=seed + 203)
                     haldane_gap = float(sol2["energy"]) - min(e0, e_sz1)
                 else:
