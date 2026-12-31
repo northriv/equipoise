@@ -469,9 +469,8 @@ class CrystalSpinGraph:
                 or abs(float(jm[2, 1])) > tol
             ):
                 return False
-        if float(np.max(np.abs(self.local_fields[:, :2]))) > tol:
-            return False
-        return True
+        fields = np.delete(self.local_fields, self.vacancy_sites, axis=0)  # on a removed site a field acts on nothing
+        return not np.any(np.abs(fields[:, :2]) > tol)
 
     @property
     def u1_sz_conserved(self) -> bool:

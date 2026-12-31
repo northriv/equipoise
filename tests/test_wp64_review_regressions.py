@@ -735,6 +735,14 @@ class TestCopies(unittest.TestCase):
                     with self.subTest(given=given, change=change, copy=name):
                         np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
 
+        # A field given as a vector replaces the one given by its components, and a new U moves the level -U/2 of an impurity
+        chain = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0)
+        self.assertEqual(dataclasses.replace(SpinModelSpec(**chain, hx=0.1, hz=0.3), B_cubic=(0.0, 0.2, 0.5)), SpinModelSpec(**chain, B_cubic=(0.0, 0.2, 0.5)))
+        for family in ("anderson_impurity_1d", "periodic_anderson_1d"):
+            for level in ({}, {"eps_f": -1.0}):
+                spec, want = (SpinModelSpec(family=family, n_sites=2, U=u, **level) for u in (4.0, 6.0))
+                for copy_ in (spec.with_param("U", 6.0), dataclasses.replace(spec, U=6.0)):
+                    np.testing.assert_allclose(self.numbers(copy_), self.numbers(want), rtol=0, atol=1e-9, err_msg=family)
         # One component of the vector D: the other two stay
         ring = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=3, J=1.0, Dm=(0.1, 0.2, 0.3))
         for name, want in (("Dx", (0.7, 0.2, 0.3)), ("Dy", (0.1, 0.7, 0.3)), ("Dz", (0.1, 0.2, 0.7))):
@@ -750,6 +758,12 @@ class TestCopies(unittest.TestCase):
         for copy_ in (dataclasses.replace(zero, J=None), zero.with_param("J", None)):
             np.testing.assert_allclose(self.numbers(copy_), self.numbers(SpinModelSpec(**pair)), rtol=0, atol=1e-9)
         self.assertAlmostEqual(self.numbers(zero)[-1] - self.numbers(SpinModelSpec(**pair, J=0.0))[-1], 0.0, places=9)
+
+    def test_couplings_of_the_rungs_in_a_file(self) -> None:
+        """The rungs of a ladder take `J` and `V_intra`: a file showed a default of `J_perp` that is not used."""
+        ladder = SpinModelSpec(family="tj_lattice", l1=3, l2=2, J=0.3).to_dict()
+        self.assertEqual((ladder["J_perp"], ladder["V_perp"]), (None, None))
+        self.assertEqual(SpinModelSpec(family="tj_lattice", l1=3, l2=2, J=0.3, J_perp=0.2).to_dict()["J_perp"], 0.2)
 
     def test_inputs_of_the_tj_model_given_in_the_metadata(self) -> None:
         """definition: the new value counts, not the one in `metadata`. With `metadata={"include_three_site": True}`,
@@ -969,6 +983,8 @@ class TestObjectsAndSpecifications(unittest.TestCase):
     def test_fields_of_single_sites_and_labels(self) -> None:
         """The fields of the sites, along any axis, and the labels for the pinning field were lost on the way to the object or back."""
         from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.plateaus import solve_magnetization_plateaus
+        from equipoise.sectors import SectorConservationError
 
         b, g = np.array([0.2, -0.3, 0.4]), np.diag([1.7, 1.7, 2.6])
         ring = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 0, 0.6)]
@@ -1005,6 +1021,17 @@ class TestObjectsAndSpecifications(unittest.TestCase):
                             np.testing.assert_allclose(np.linalg.eigvalsh(dense(native.hamiltonian_pauli_table())), e, atol=1e-10)
                         u = run_ftlm_thermodynamics(native, [8.0], method="exact_full").internal_energy_per_site_meV[0]
                         self.assertAlmostEqual(4 * u, ref.thermal_scalars(e, beta)["U"], delta=1e-9)
+
+        # A field on a removed site acts on nothing: along x it does not break the conservation of S^z
+        gone = {"local_fields": [[0.5 * (i == 1), 0.0, 0.3 * (i == 1)] for i in range(4)]}
+        for k in (dict(family="triangular_2d", l1=2, l2=2, J=1.0, **opened), dict(family="custom_spin_lattice", custom_bonds=ring)):
+            spec, want = SpinModelSpec(**k, vacancy_sites=(1,), metadata=gone), SpinModelSpec(**k, vacancy_sites=(1,))
+            for native in (spec, spec.to_frustrated_2d_model()):
+                with self.subTest(family=k["family"], kind=type(native).__name__):
+                    self.assertAlmostEqual(solve_magnetization_plateaus(native).saturation_field_tesla, solve_magnetization_plateaus(want).saturation_field_tesla, places=9)
+            for way in (lambda x: x, lambda x: x.to_frustrated_2d_model()):  # on a site that is there it does
+                with self.assertRaisesRegex((ValueError, SectorConservationError), "local_fields"):
+                    solve_magnetization_plateaus(way(SpinModelSpec(**k, metadata=gone)))
 
     def test_tj_model_without_a_place_for_dm(self) -> None:
         """`spec.to_tj_model()` lost `Dm` without a word: -2.1436 instead of -2.4134 for the square."""
@@ -1070,6 +1097,9 @@ class TestObjectsAndSpecifications(unittest.TestCase):
                 self.assertEqual([[made.l1, made.l2]] + [[c.l1, c.l2] for c in (SpinModelSpec.from_dict(saved(made)), dataclasses.replace(made, U=3.0))], [sizes] * 3)
                 self.assertIn("l2", made._effective_explicit_keys())  # the name gives it
         self.assertEqual(dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4), family="hubbard_2leg").l2, 2)
+        for lattice in ("tj", "hubbard"):
+            two, three = (SpinModelSpec(family=f"{name}_{lattice}", l1=2, l2=1) for name in ("bilayer", "trilayer"))
+            self.assertEqual((dataclasses.replace(two, family=f"trilayer_{lattice}"), dataclasses.replace(three, family=f"bilayer_{lattice}")), (three, two))
         for call in (lambda: SpinModelSpec(family="hubbard_2leg", l1=4, l2=3), lambda: dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4, l2=3), family="hubbard_2leg")):
             with self.assertRaisesRegex(ValueError, "has two legs, but l1=4 and l2=3 are given"):
                 call()
@@ -1082,6 +1112,7 @@ class TestObjectsAndSpecifications(unittest.TestCase):
             with self.subTest(given=given):  # it was l1 = l2 = 3, the defaults, for the lists and the tilted cluster
                 run = run_experiment(SpinModelSpec(**given), solver="ed", compute_gap=False)
                 self.assertEqual(run["certificate"]["finite_size_constraints"]["dimensions"], lengths)
+        self.assertEqual(SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=3)._resolved_dims(), [2, 2, 3])
         text = [i["resolved_value"] for i in SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4).assumption_checklist() if "boundary" in i["parameter"]]
         self.assertTrue(text[0].startswith("P = 4 spins, bc"), text)
 
