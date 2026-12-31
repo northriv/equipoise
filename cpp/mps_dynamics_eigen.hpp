@@ -1527,6 +1527,12 @@ inline ChebyshevDynamicsCppOut run_camps_chebyshev_moments_impl(
     const int p = h_phys.num_qubits;
     const int n_q = static_cast<int>(q_phases.rows());
     const int n_mom = std::max(4, n_cheb);
+    if (pauli_site_coeffs.rows() != 3 * p || pauli_site_coeffs.cols() != 3) {
+        throw std::invalid_argument("pauli_site_coeffs must have shape (3 * num_qubits, 3).");
+    }
+    if (q_phases.cols() != p) {
+        throw std::invalid_argument("q_phases must have num_qubits columns.");
+    }
 
     PreparedCampsGroundStateCpp prep = prepare_camps_ground_state(
         h_phys, stab_phys, chi_gs, gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, seed
@@ -1761,6 +1767,20 @@ inline Tdvp2SpacetimeDynamicsCppOut run_camps_tdvp2_spacetime_impl(
     const int p = h_phys.num_qubits;
     const int n_src = static_cast<int>(source_sites.size());
     const int steps = std::max(1, n_steps);
+    if (n_src <= 0) {
+        throw std::invalid_argument("source_sites must not be empty.");
+    }
+    for (int si = 0; si < n_src; ++si) {
+        const int r0 = source_sites[static_cast<size_t>(si)];
+        if (r0 < 0 || r0 >= p) {
+            throw std::invalid_argument(
+                "source_sites index " + std::to_string(r0) + " out of range [0, " + std::to_string(p) + ")."
+            );
+        }
+    }
+    if (pauli_site_coeffs.rows() != 3 * p || pauli_site_coeffs.cols() != 3) {
+        throw std::invalid_argument("pauli_site_coeffs must have shape (3 * num_qubits, 3).");
+    }
 
     PreparedCampsGroundStateCpp prep = prepare_camps_ground_state(
         h_phys, stab_phys, chi_gs, gs_sweeps, gs_polish_sweeps, gs_trials, gs_mode, seed

@@ -505,6 +505,8 @@ def _resolve_source_sites(
             )
         elif fam_s in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
             n_orig = 2 * int(spec.l1) * int(spec.l2)
+        elif fam_s == "hyperhoneycomb_3d":
+            n_orig = 4 * int(spec.l1) * int(spec.l2) * int(spec.l3)
         elif hasattr(spec, "resolved_n_sites"):
             n_orig = int(spec.resolved_n_sites())
         else:

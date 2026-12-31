@@ -37,6 +37,37 @@ def _term_set(spec):
     }
 
 
+def _kitaev_ground_energy(bonds, n):
+    """Lanczos ground energy of H = -sum J sigma^g sigma^g on 2^n states, straight from the Pauli matrices."""
+    idx = np.arange(1 << n)
+    terms = []
+    for a, b, j, axis in bonds:
+        flip = 0 if axis == "z" else (1 << a) | (1 << b)
+        same = 1.0 - 2.0 * (((idx >> a) ^ (idx >> b)) & 1)
+        terms.append((flip, -j * (same if axis == "z" else np.ones(idx.size) if axis == "x" else -same)))
+    diag = sum(c for f, c in terms if f == 0)
+    hops = [(idx ^ f, c) for f, c in terms if f]
+    v = np.random.default_rng(1).normal(size=idx.size)
+    v /= np.linalg.norm(v)
+    prev, beta, al, be, basis = np.zeros_like(v), 0.0, [], [], [v]
+    for _ in range(120):
+        w = diag * v - beta * prev
+        for perm, c in hops:
+            w += c * v[perm]
+        al.append(float(v @ w))
+        w -= al[-1] * v
+        for u in basis:
+            w -= (u @ w) * u
+        beta = float(np.linalg.norm(w))
+        if beta < 1.0e-9:
+            break
+        be.append(beta)
+        prev, v = v, w / beta
+        basis.append(v)
+    off = np.array(be[: len(al) - 1])
+    return float(np.linalg.eigvalsh(np.diag(al) + np.diag(off, 1) + np.diag(off, -1))[0])
+
+
 class TestWP60AuditRegressions(unittest.TestCase):
     def test_hyperhoneycomb_free_majorana_returns_the_ground_state_of_the_spins(self):
         # ref: exact diagonalisation of the 32 spins in their flux sectors, docs/audits/audit_repro_wp60.py (V38-1)
@@ -176,7 +207,7 @@ class TestWP60AuditRegressions(unittest.TestCase):
         from equipoise.verification import batch_zscore
 
         # 1. Exact 512-sector partition-function sum on 2x2x1 (16 spins, 24 bonds -> 9 independent cycles)
-        #    across intermediate and high temperatures T = [0.25, 0.55, 1.10, 2.40].
+        #    across intermediate and high temperatures; T = 0.15 is where the fermion-parity projection matters most.
         jx, jy, jz = 0.85, 1.15, 0.95
         unit_bonds = [(0, 1, (0, 0, 0), jz), (2, 3, (0, 0, 0), jz), (0, 3, (0, 0, 0), jx), (0, 3, (1, 0, 0), jy), (2, 1, (0, 0, 1), jx), (2, 1, (0, 1, 1), jy)]
         bonds = []
@@ -203,75 +234,80 @@ class TestWP60AuditRegressions(unittest.TestCase):
         bits = ((np.arange(1 << len(chords))[:, None] >> np.arange(len(chords))) & 1)
         u_all = np.ones((1 << len(chords), n_bonds), dtype=np.float64)
         u_all[:, chords] = 1.0 - 2.0 * bits
-        # Base parity sign on 2x2x1: (-1)^(theta + N_unit_bonds), determined uniquely because at T -> 0 on isotropic J=1
-        # physical e(T=0.10) = -0.8383238 (vs unprojected -0.8352477, V35-6).
         eps_sec = np.empty((len(u_all), n_spins // 2), dtype=np.float64)
         par_sec = np.empty(len(u_all), dtype=np.float64)
-        # Compute base sign from the 3D Majorana rearrangement sign of the 16-spin lattice:
-        # prod_{e=(a_even,b_odd)} (i b_a^gamma b_b^gamma) * prod_j (i b_j^x b_j^y b_j^z c_j) -> exact permutation parity.
-        perm = []
-        for a, b, _ in bonds:
-            perm.extend([a, b])
-        inversions = sum(perm[i] > perm[j] for i in range(len(perm)) for j in range(i + 1, len(perm)))
-        # At each site j, three b_j^alpha appear in (x, y, z) order; ordering bonds groups (b_a, b_b), matching Kitaev3D._parity_base_sign:
         for s_i, u in enumerate(u_all):
             m_blk = np.zeros((8, 8), dtype=np.float64)
             for (a, b, jv), uv in zip(bonds, u):
                 m_blk[a // 2, b // 2] += jv * uv
             eps_sec[s_i] = np.sort(np.linalg.svd(m_blk, compute_uv=False))
             par_sec[s_i] = float(np.prod(u)) * float(np.linalg.slogdet(m_blk)[0])
-        # Determine global +/-1 base sign by requiring positive ground-state degeneracy Z_phys > 0 at T -> 0:
-        e0_min = float(np.min(-np.sum(eps_sec, axis=1)))
-        low_mask = np.abs(-np.sum(eps_sec, axis=1) - e0_min) < 1.0e-9
-        base_sgn = 1.0 if float(np.sum(par_sec[low_mask])) >= 0.0 else -1.0
-        par_sec *= base_sgn
+        # The global sign of the parity: only one choice gives the ground energy of the spin Hamiltonian itself.
+        e0_spin = _kitaev_ground_energy([(a, b, jv, "zzxyxy"[k % 6]) for k, (a, b, jv) in enumerate(bonds)], n_spins)
 
-        temps = [0.25, 0.55, 1.10, 2.40]
-        u_exact_list = []
-        for t_val in temps:
+        def lowest(par):
+            return float(np.min(-np.sum(eps_sec, axis=1) + np.where(par > 0.0, 0.0, 2.0 * eps_sec[:, 0])))
+
+        signs = [sg for sg in (1.0, -1.0) if within(abs(lowest(sg * par_sec) - e0_spin), 1.0e-8)]
+        self.assertEqual(len(signs), 1)
+        par_sec *= signs[0]
+
+        def energies(par, t_val):
             beta = 1.0 / t_val
-            log_ch = np.sum(np.abs(beta * eps_sec) + np.log1p(np.exp(-2.0 * np.abs(beta * eps_sec))), axis=1)
-            shift = float(np.max(log_ch))
-            ch_q = 2.0 * np.cosh(beta * eps_sec)
-            sh_q = 2.0 * np.sinh(beta * eps_sec)
-            ch_prod = np.exp(log_ch - shift)
-            sh_prod = np.prod(sh_q, axis=1) * np.exp(-shift)
-            z_sec = 0.5 * (ch_prod + par_sec * sh_prod)
-            d_ch = ch_prod * np.sum(eps_sec * np.tanh(beta * eps_sec), axis=1)
-            d_sh = np.zeros(len(u_all), dtype=np.float64)
-            for q in range(eps_sec.shape[1]):
-                others = np.delete(sh_q, q, axis=1)
-                d_sh += eps_sec[:, q] * ch_q[:, q] * np.prod(others, axis=1) * np.exp(-shift)
-            dz_dbeta = 0.5 * (d_ch + par_sec * d_sh)
-            u_exact_list.append(float(-np.sum(dz_dbeta) / np.sum(z_sec) / n_spins))
+            th = np.tanh(beta * eps_sec)
+            log_ch = np.sum(np.logaddexp(beta * eps_sec, -beta * eps_sec), axis=1)
+            q = par * np.prod(th, axis=1)
+            w = np.exp(log_ch - np.max(log_ch))
+            # -d ln Z / d beta with Z = sum_sectors (prod 2 cosh + par * prod 2 sinh) / 2
+            d_w = w * (np.sum(eps_sec * th, axis=1) + q * np.sum(eps_sec / th, axis=1))
+            return float(-np.sum(d_w) / np.sum(w * (1.0 + q)) / n_spins)
 
+        temps = [0.15, 0.55, 1.10, 2.40]
         cpp_hh = equipoise_cpp.KitaevHyperhoneycomb3DCpp(2, 2, 1, jx, jy, jz)
         batches = [
-            np.asarray(cpp_hh.thermodynamics_qmc_parallel(temps, n_therm=120, n_sweeps=600, swap_interval=1, seed=100 + b)["energy_per_spin"], float)
-            for b in range(6)
+            np.asarray(cpp_hh.thermodynamics_qmc_parallel(temps, n_therm=100, n_sweeps=1000, swap_interval=1, seed=100 + b)["energy_per_spin"], float)
+            for b in range(10)
         ]
-        for idx_t, (t_val, u_ref) in enumerate(zip(temps, u_exact_list)):
+        for idx_t, t_val in enumerate(temps):
             vals = [float(b[idx_t]) for b in batches]
-            assert_falsifiable(
-                lambda ref_v, v_s=vals: within(batch_zscore(v_s, ref_v)["z_normal_equiv"], 3.5),
-                u_ref,
-                u_ref * 0.85,
-                what=f"3D hyperhoneycomb QMC energy at intermediate/high T={t_val}",
-            )
+            u_ref = energies(par_sec, t_val)
+            # The negative controls at T = 0.15 are the errors to look for: no parity projection, and the wrong sign.
+            wrong = [energies(0.0 * par_sec, t_val), energies(-par_sec, t_val)] if idx_t == 0 else [u_ref * 0.85]
+            for bad in wrong:
+                assert_falsifiable(
+                    lambda ref_v, v_s=vals: within(batch_zscore(v_s, ref_v)["z_normal_equiv"], 3.5),
+                    u_ref,
+                    bad,
+                    what=f"3D hyperhoneycomb QMC energy at T={t_val}",
+                )
 
-        # 2. High-temperature 2x2x2 (32-spin) run_experiment(..., solver='majorana_qmc') vs exact O(1/T) cumulant & ln(2) entropy:
+        # 2. High-temperature 2x2x2 (32-spin) run_experiment(..., solver='majorana_qmc') vs exact 4th-order cumulant & entropy:
         sp_hi = SpinModelSpec(family="hyperhoneycomb_3d", l1=2, l2=2, l3=2, Kx=1.2, Ky=0.8, Kz=1.6)
         t_hi = 4.0
-        u_hi_series = -(1.2**2 + 0.8**2 + 1.6**2) / (32.0 * t_hi)  # exact to O(T^-3) since Tr(H) = Tr(H^3) = 0
-        s_hi_series = np.log(2.0) - (1.2**2 + 0.8**2 + 1.6**2) / (64.0 * t_hi**2)
+        # analytic: exact trivalent spin-1/2 Kitaev cumulants kappa_2/N and kappa_4/N (no 4-bond identity loops exist)
+        k2_n = (1.2**2 + 0.8**2 + 1.6**2) / 32.0
+        k4_n = -(1.2**4 + 0.8**4 + 1.6**4) / 256.0 - (1.2**2 * 0.8**2 + 0.8**2 * 1.6**2 + 1.6**2 * 1.2**2) / 64.0
+        u_hi_2nd = -k2_n / t_hi
+        u_hi_4th = u_hi_2nd - k4_n / (6.0 * t_hi**3)
+        s_hi_4th = float(np.log(2.0)) - k2_n / (2.0 * t_hi**2) - k4_n / (8.0 * t_hi**4)
         hi_runs = [
             run_experiment(sp_hi, solver="majorana_qmc", temperatures=[2.0, t_hi], n_sweeps=400, seed=200 + b)["observables"]
             for b in range(6)
         ]
-        u_hi_vals = [float(r["energy_per_spin"][1]) for r in hi_runs]
-        s_hi_vals = [float(r["entropy_per_spin"][1]) for r in hi_runs]
-        self.assertTrue(within(abs(float(np.mean(u_hi_vals)) - u_hi_series), 2.0e-3))
-        self.assertTrue(within(abs(float(np.mean(s_hi_vals)) - s_hi_series), 2.0e-3))
+        u_hi_mean = float(np.mean([float(r["energy_per_spin"][1]) for r in hi_runs]))
+        s_hi_mean = float(np.mean([float(r["entropy_per_spin"][1]) for r in hi_runs]))
+        assert_falsifiable(
+            lambda ref_u: within(abs(u_hi_mean - ref_u), 5.0e-5),  # analytic: O(T^-5) 6th-cumulant remainder bound at T = 4
+            u_hi_4th,
+            u_hi_2nd,
+            what="3D hyperhoneycomb high-T 4th-cumulant energy",
+        )
+        assert_falsifiable(
+            lambda ref_s: within(abs(s_hi_mean - ref_s), 2.0e-4),  # analytic: high-T ladder Hermite quadrature bound at T = 4
+            s_hi_4th,
+            float(np.log(2.0)),
+            what="3D hyperhoneycomb high-T cumulant entropy",
+        )
 
 
 if __name__ == "__main__":

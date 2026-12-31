@@ -1613,7 +1613,23 @@ def run_zero_t_mps_dynamical_structure_factor(
         win_norm = str(tdvp_window).strip().lower()
         if win_norm not in ("gaussian", "lorentzian"):
             raise ValueError(f"Unknown tdvp_window {tdvp_window!r}; expected 'gaussian' or 'lorentzian'.")
-    if meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed"):
+    from .thermo_dynamics import _resolve_source_sites
+
+    is_ed = meth in ("exact", "ed", "exact_ed", "exact_lanczos_ed", "lanczos_ed")
+    # Like the finite-T functions: numbers count the sites of the full lattice, vacancies and numbers outside it are refused.
+    site_numbers = _resolve_source_sites(sp, p, "all", ())[1]
+    if isinstance(source_sites, str):
+        given_srcs: Tuple[int, ...] | None = None
+        uses_all = source_sites.strip().lower() in ("auto", "unit_cell", "all")
+    else:
+        given_srcs = _resolve_source_sites(sp, p, source_sites, (), warn_non_ti_subset=(meth == "tdvp2"))[0]
+        uses_all = set(given_srcs) == set(range(p))
+    if (is_ed or meth == "chebyshev_mps") and not uses_all:
+        raise ValueError(
+            f"source_sites={source_sites!r} is only used by method='tdvp2'; {method!r} computes S(q, omega) from the "
+            "operator of all sites."
+        )
+    if is_ed:
         eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
         return _exact_lanczos_zero_t_sqw(
             h_tab_raw,
@@ -1667,7 +1683,7 @@ def run_zero_t_mps_dynamical_structure_factor(
         else:
             raise ValueError(f"Unknown source_sites mode {source_sites!r}; expected 'auto', 'all', 'center', or site list.")
     else:
-        srcs = tuple(int(s) for s in source_sites)
+        srcs = given_srcs
 
     can_cpp = bool(
         use_cpp
@@ -2040,7 +2056,7 @@ def run_zero_t_mps_dynamical_structure_factor(
             "dt_meV_inv": float(dt_use),
             "eta_broadening_meV": eta_val,
             "tdvp_window": str(tdvp_window),
-            "source_sites": list(srcs),
+            "source_sites": [site_numbers[s] for s in srcs],
             "sum_rule_window_max_rel_error": sr_err,
             "positivity_min_diagonal_value": float(np.min(sqw_comp)),
         }

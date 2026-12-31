@@ -1549,6 +1549,12 @@ def _quote_cif_token(token: str) -> str:
     return f'"{t}"' if "'" in t else f"'{t}'"
 
 
+_NO_SYMMETRY_WARNING = (
+    "The {} names neither symmetry operations nor a space group; it was read as P 1, so symmetry-equivalent atoms are "
+    "missing unless it lists them all."
+)
+
+
 def _symmetrized_cif_position(
     tokens: Sequence[str],
     symops: Sequence[Tuple[np.ndarray, np.ndarray]],
@@ -1559,8 +1565,10 @@ def _symmetrized_cif_position(
     Fractional position of one CIF row, moved onto its special position. CIF coordinates are rounded (0.3333 for 1/3,
     or `y = 2 x` rounded on its own), so the images of a special position differ by up to three units of the last
     digit per axis (scaled by an explicit parenthesized standard uncertainty `(su)` up to five units), which is more
-    than `symprec_angstrom` in a large cell. The mean over all operations that map the position onto itself within
-    that error is exactly invariant. Numbers with fewer than three decimals are exact.
+    than `symprec_angstrom` in a large cell. The mean over a set of operations is a special position only if every one
+    of them leaves it in place: near a fourfold axis two mirrors can lie within the error and the twofold rotation, their
+    product, outside. So the largest set of nearest operations with an invariant mean is taken; the identity alone
+    always qualifies. Numbers with fewer than three decimals are exact.
     """
     f0 = np.array([_parse_cif_float(t) for t in tokens], dtype=np.float64)
     tol = 0.0
@@ -1572,13 +1580,21 @@ def _symmetrized_cif_position(
             su_mult = max(1.0, min(float(int(m_su.group(1))), 5.0)) if m_su is not None else 1.0
             tol += 3.0 * su_mult * 10.0 ** (-len(m.group(1))) * float(np.linalg.norm(a_vec))
     tol = max(tol, float(symprec_angstrom))
-    shifts = []
+    near: List[Tuple[float, np.ndarray, np.ndarray]] = []  # distance to the image, W, t with the lattice translation
     for w_m, t_v in symops:
         df = w_m @ f0 + t_v - f0
-        df -= np.round(df)
-        if float(np.linalg.norm(df @ lat)) <= tol:
-            shifts.append(df)
-    return f0 + np.mean(shifts, axis=0) if shifts else f0
+        cell = np.round(df)
+        dist = float(np.linalg.norm((df - cell) @ lat))
+        if dist <= tol:
+            near.append((dist, w_m, t_v - cell))
+    near.sort(key=lambda q: q[0])
+    while near:
+        f1 = np.mean([w_m @ f0 + t_v for _, w_m, t_v in near], axis=0)
+        if all(float(np.linalg.norm((w_m @ f1 + t_v - f1) @ lat)) <= 1.0e-6 for _, w_m, t_v in near):
+            return f1
+        far = near[-1][0]
+        near = [q for q in near if q[0] < far - 1.0e-9]
+    return f0
 
 
 def _close_contact_warnings(sites: Sequence["CrystalSite"], lat: np.ndarray) -> List[str]:
@@ -1794,14 +1810,16 @@ def parse_cif_structure(
     gamma_deg = _parse_cif_float(_scalar("_cell_angle_gamma", "_cell.angle_gamma", default="90"))
     lat_conv = _cell_lengths_angles_to_vectors_angstrom(a_len, b_len, c_len, alpha_deg, beta_deg, gamma_deg)
 
-    hm_symbol = (
+    hm_given = (
         scalars.get("_space_group_name_h-m_alt")
         or scalars.get("_space_group.name_h-m_alt")
         or scalars.get("_symmetry_space_group_name_h-m")
+        or scalars.get("_symmetry.space_group_name_h-m")
         or scalars.get("_space_group_name_h-m_full")
         or scalars.get("_space_group.name_h-m_full")
-        or "P 1"
+        or ""
     ).strip()
+    hm_symbol = hm_given or "P 1"
 
     # Extract symmetry operations & asymmetric atom sites from loops
     symop_strings: List[str] = []
@@ -1812,6 +1830,7 @@ def parse_cif_structure(
             "_space_group_symop_operation_xyz",
             "_space_group_symop.operation_xyz",
             "_symmetry_equiv_pos_as_xyz",
+            "_symmetry_equiv.pos_as_xyz",
         ):
             if sym_tag in hdrs:
                 c_idx = hdrs.index(sym_tag)
@@ -1844,7 +1863,8 @@ def parse_cif_structure(
             scalars.get("_space_group_it_number")
             or scalars.get("_space_group.it_number")
             or scalars.get("_symmetry_int_tables_number")
-            or "1"
+            or scalars.get("_symmetry.int_tables_number")
+            or ("1" if hm_given else "?")
         )
         if hm_symbol.replace(" ", "")[1:] not in ("1", "") or it_number.strip() not in ("1", ".", "?"):
             missing_symop_warnings.append(
@@ -1852,6 +1872,8 @@ def parse_cif_structure(
                 f"{len(symop_strings)} centering operation(s) were applied, so symmetry-equivalent atoms are missing unless the CIF "
                 "lists them all."
             )
+        elif not hm_given and it_number.strip() != "1":
+            missing_symop_warnings.append(_NO_SYMMETRY_WARNING.format("CIF"))
 
     symops = [_parse_cif_symop_xyz(s) for s in symop_strings]
 
@@ -6551,6 +6573,7 @@ def parse_mcif_magnetic_structure(
             "_space_group_symop_operation_xyz",
             "_space_group_symop.operation_xyz",
             "_symmetry_equiv_pos_as_xyz",
+            "_symmetry_equiv.pos_as_xyz",
         ):
             if op_tag in hdrs:
                 idx_c = hdrs.index(op_tag)
@@ -6723,21 +6746,25 @@ def parse_mcif_magnetic_structure(
     m_cryst_arr = np.asarray(moments_cryst_list, dtype=np.float64)
     m_cart_arr = np.asarray(moments_cart_list, dtype=np.float64)
     net_m_cart = np.sum(m_cart_arr, axis=0) if m_cart_arr.size > 0 else np.zeros(3, dtype=np.float64)
-    msg_name = (
+    given_name = (
         scalars.get("_space_group_magn.name_bns")
         or scalars.get("_space_group_magn_name_bns")
         or scalars.get("_space_group_name_h-m_alt")
         or scalars.get("_space_group.name_h-m_alt")
         or scalars.get("_symmetry_space_group_name_h-m")
-        or "P1"
+        or scalars.get("_symmetry.space_group_name_h-m")
+        or ""
     ).strip()
-    msg_num = (
+    given_num = (
         scalars.get("_space_group_magn.number_bns")
         or scalars.get("_space_group_magn_number_bns")
         or scalars.get("_space_group_it_number")
         or scalars.get("_space_group.it_number")
-        or "1"
+        or ""
     ).strip()
+    named_group = bool(given_name or given_num not in ("", ".", "?"))
+    msg_name = given_name or "P1"
+    msg_num = given_num or "1"
     if not had_explicit_ops and (
         msg_name.replace(" ", "") not in ("P1", "P1.1", "")
         or msg_num not in ("1", "1.1", ".", "?")
@@ -6747,6 +6774,8 @@ def parse_mcif_magnetic_structure(
             f"The mCIF lists no magnetic symmetry operations (magnetic space group {msg_name!r}, number {msg_num}); "
             "only the identity operation was applied, so symmetry-equivalent atoms and moments are missing unless the mCIF lists them all.",
         )
+    elif not had_explicit_ops and not named_group:
+        out_warnings.insert(0, _NO_SYMMETRY_WARNING.format("mCIF"))
     struct = CrystalStructure(lat, expanded_sites, formula=msg_name)
     out_warnings += _close_contact_warnings(expanded_sites, lat)
 
@@ -7610,7 +7639,12 @@ def generate_wyckoff_jacobian_structures(
     atom_rows: List[List[str]] = []
     atom_loop_idx = -1
     for l_idx, (hdrs, rws) in enumerate(loops):
-        for op_tag in ("_space_group_symop_operation_xyz", "_space_group_symop.operation_xyz", "_symmetry_equiv_pos_as_xyz"):
+        for op_tag in (
+            "_space_group_symop_operation_xyz",
+            "_space_group_symop.operation_xyz",
+            "_symmetry_equiv_pos_as_xyz",
+            "_symmetry_equiv.pos_as_xyz",
+        ):
             if op_tag in hdrs:
                 ic = hdrs.index(op_tag)
                 op_strings.extend(r[ic] for r in rws)

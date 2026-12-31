@@ -945,7 +945,8 @@ def check_zero_t(led: h.Ledger, case: h.Case) -> None:
         for chi, note in ((rank, ""), (4 * rank, " with a larger chi")) if cpp else ((rank, ""),):
             res = led.run(case, route, lambda: run_zero_t_mps_dynamical_structure_factor(
                 spec, method="tdvp2", t_max_meV_inv=1.5 / s, dt_meV_inv=0.075 / s, eta_broadening_meV=2.0 * s,
-                source_sites=list(d["sources"]), tdvp_window=d["window"], **dict(mps, chi_dyn=chi)))
+                source_sites=[int(cluster(d["model"]).active[v]) for v in d["sources"]],  # numbers of the specification
+                tdvp_window=d["window"], **dict(mps, chi_dyn=chi)))
             if res is None:
                 continue
             led.compare(case, route, "E0", res.ground_energy_meV, x.e[0], 1e-7 * size(x.e))
