@@ -302,6 +302,27 @@ class TestTimesOfTheDynamics(unittest.TestCase):
             np.testing.assert_allclose([u[:2] for u in used], [expected] * len(used), rtol=1.0e-9)
             self.assertGreaterEqual(len(used), 1)
 
+    def test_pipeline_with_several_levels(self):
+        """Two doublets of Yb3+ are kept, 54 meV apart: the default step follows this distance, a given one stays."""
+        for given in ({}, {"t_max_meV_inv": 0.5, "dt_meV_inv": 0.01}):
+            stages = [
+                {"stage": "single_ion", "shell": "Yb3+", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}},
+                {"stage": "project", "keep": "ground_plus_first_excited"},
+                {"stage": "lattice", "family": "multilevel_cef", "n_sites": 2, "boundary": "open", "J_exchange_meV": 0.12},
+                {"stage": "observe", "temperatures_K": [300.0], "thermo_method": "ftlm", "dynamics": {"nmr_isotope": "63Cu", **given}},
+            ]  # the default method has no time grid
+            with self.subTest(given=given), recorded_grids() as used:
+                pipeline = eq.run_downfolding_pipeline(stages, strict=False)
+            levels = pipeline.single_ion.energies_meV
+            self.assertGreater(levels[2], 50.0)
+            window, step = np.array([u[:2] for u in used]).T
+            if given:
+                np.testing.assert_allclose(np.stack([window, step], axis=1), [(0.5, 0.01)] * len(used))
+            else:
+                np.testing.assert_allclose(window, 6.0)  # the exchange is below 1 meV
+                np.testing.assert_allclose(step, 0.6 / levels[3], rtol=0.02)  # definition: 0.6 / largest level distance of one site
+            self.assertGreaterEqual(len(used), 1)
+
     def test_material_model(self):
         """1/T1 of a chlorine between two ruthenium ions: the default times and broadening follow the exchange of 20 meV."""
         ions = [eq.CrystalSite(i, f"Ru{i}", "Ru", (0.4 * i, 0.0, 0.0), (2.0 * i, 0.0, 0.0), is_magnetic=True) for i in range(2)]
