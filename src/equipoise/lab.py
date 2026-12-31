@@ -3213,14 +3213,12 @@ class SpinModelSpec:
                 meta["_saved_values"] = {k: v for k, v in saved_v.items() if k not in drop_sv}
             if mapped_p == "two_sz" and "sz_target" not in exp_set:
                 d["sz_target"] = None  # to_dict writes sz_target = two_sz / 2 although only two_sz was given
-            if mapped_p in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
+            if mapped_p in _TJ_INPUTS_IN_METADATA:
                 meta.pop(mapped_p, None)
             elif mapped_p == "J":
                 meta.pop("allow_zero_J", None)
             elif mapped_p in ("t_perp", "J_perp", "V_perp"):
                 meta.pop(f"explicit_{mapped_p}", None)
-            elif mapped_p in ("n_elec", "n_up", "n_down", "n_holes"):
-                meta.pop("n_holes", None)
             meta["explicit_keys"] = sorted(exp_set)
             d["metadata"] = meta
             return SpinModelSpec.from_dict(d)
@@ -3569,7 +3567,8 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             elif name in ("t_perp", "J_perp", "V_perp"):
                 meta_in.pop(f"explicit_{name}", None)
             else:
-                name = "n_holes" if name in ("n_elec", "n_up", "n_down") else name
+                if name in ("n_elec", "n_up", "n_down") and kwargs[name] is not None:
+                    name = "n_holes"
                 if name in _TJ_INPUTS_IN_METADATA and name in meta_in and meta_in[name] == prev_vals[name]:
                     del meta_in[name]  # another value is a new one: it is named as unused
     for name in _TJ_INPUTS_IN_METADATA:
