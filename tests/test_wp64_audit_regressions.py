@@ -400,10 +400,15 @@ class TestNoInputIsDropped(unittest.TestCase):
             self.assertEqual(SpinModelSpec(**size, n_sites=sites).P, sites)
             with self.assertRaises(ValueError):
                 SpinModelSpec(**size, n_sites=sites + 2).to_frustrated_2d_model()
-        for torus in (dict(family="toric_code_2d", l1=2, l2=2), dict(family="triangular_2d", cluster_preset="bernu_12")):
-            with self.assertWarnsRegex(UserWarning, "always a torus"):
-                spec = SpinModelSpec(**torus, bc_x="open")
-            self.assertEqual((spec.bc_x, spec.bc_y), ("periodic", "periodic"))
+        for torus in (dict(family="toric_code_2d", l1=2, l2=2), dict(family="hyperhoneycomb_3d", l1=2, l2=1, l3=1, K=1.0), dict(family="triangular_2d", cluster_preset="bernu_12")):
+            for asked in ({"bc_x": "open"}, {"bc_y": "open"}, {"boundary": "open"}, {"boundary": "cylinder"}):
+                with self.subTest(model=torus, asked=asked), self.assertWarnsRegex(UserWarning, "torus; the requested open boundary is not used"):
+                    spec = SpinModelSpec(**torus, **asked)
+                self.assertEqual((spec.bc_x, spec.bc_y), ("periodic", "periodic"))
+            for asked in ({}, {"bc_x": "periodic"}, {"bc_y": "periodic"}, {"boundary": "periodic"}):  # nobody asks for an open one
+                with self.subTest(model=torus, asked=asked), warnings.catch_warnings():
+                    warnings.simplefilter("error", UserWarning)
+                    self.assertEqual(SpinModelSpec(**torus, **asked).bc_x, "periodic")
 
     def test_size_of_the_tilted_clusters(self) -> None:
         """`cluster_preset` fixes the cluster: `l1`, `l2` and `n_sites` were accepted and had no effect."""
@@ -463,6 +468,25 @@ class TestNoInputIsDropped(unittest.TestCase):
             for key in keys:
                 with self.subTest(family=base["family"], key=key), self.assertWarnsRegex(UserWarning, rf"{name}\[\.\.\.\]\['{key}'\]"):
                     SpinModelSpec(**{**given, name: [{**given[name][0], key: 0.3}]})
+
+    def test_a_key_of_a_bond_beside_all_of_its_parts(self) -> None:
+        """`J` of a bond gives the components without a key of their own. Beside all of them it has no effect, and it is named."""
+        spins, fermions = dict(family="custom_spin_lattice", num_spins=2), dict(family="custom_fermion_lattice", n_sites=2, n_up=1, n_down=1, U=2.0)
+        exchange = dict(Jx=1.0, Jy=0.6, Jz=0.5)
+        for base, name, bond, key, acts in (
+            (spins, "custom_bonds", exchange, "J", False), (spins, "custom_bonds", exchange, "J_xy", False),
+            (spins, "custom_bonds", dict(J_xy=1.0, Jz=0.5), "J", False), (spins, "custom_bonds", dict(Jx=1.0, Jz=0.5), "J", True),
+            (spins, "custom_bonds", dict(Jx=1.0, Jz=0.5), "J_xy", True), (spins, "custom_bonds", dict(J_xy=1.0), "J", True),
+            (fermions, "custom_hoppings", dict(t_up=1.0, t_down=0.8), "t", False), (fermions, "custom_hoppings", dict(t_up=1.0), "t", True),
+        ):  # fmt: skip
+            with self.subTest(family=base["family"], bond=bond, key=key):
+                with warnings.catch_warnings(record=True) as words:
+                    warnings.simplefilter("always")
+                    spec = SpinModelSpec(**{**base, name: [dict(u=0, v=1, **{**bond, key: 0.3})]})
+                    found = run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"]
+                without = solved({**base, name: [dict(u=0, v=1, **bond)]})[0]
+                self.assertEqual(abs(found - without) > 1e-3, acts)
+                self.assertEqual(any(f"{name}[...]['{key}']" in str(w.message) for w in words), not acts)
 
     def test_two_names_of_one_input(self) -> None:
         """`D=0.3, D_aniso=0.5` was the model with 0.3 or the one with 0.5, depending on how it was made."""

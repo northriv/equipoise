@@ -860,7 +860,7 @@ class SpinModelSpec:
             "toric_code_2d": "toric_code_2d is always a torus",
         }.get(self.family, "" if self._preset_sites() is None else f"cluster_preset={self.cluster_preset!r} is always a torus")
         if always_torus and (self.bc_x != "periodic" or self.bc_y != "periodic"):
-            if {"boundary", "bc_x", "bc_y"} & given:
+            if any(bc != "periodic" and {name, "boundary"} & given for name, bc in (("bc_x", self.bc_x), ("bc_y", self.bc_y))):
                 import warnings
 
                 bc_note = f"{always_torus}; the requested open boundary is not used."
