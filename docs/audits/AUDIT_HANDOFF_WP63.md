@@ -147,5 +147,5 @@ git apply docs/audits/candidate_fixes_wp63.patch
 
 - 変えるのは `sectors.py`、`symmetry.py`、`lab.py`、`mps_dynamics.py`、`thermo_dynamics.py`、`tpq.py` の 6 つと、新しいテスト 1 つです。
 - `V41-*` は、種 41、5、77（純 Python）と種 41、123（C++ つき）で 9 件とも PASS です。`V39-*` 10 件、`V40-*` 7 件、`V32-43` も PASS のままです。
-- 試作を当てた全テスト: 確認中です。
+- C++ つきで、`tests/` の全 126 ファイル（足した 1 ファイルを含む、1,065 件）を試作で回し、すべて合格しました（うち 8 件は skip）。
 - 試作は、値が正しいことを確かめるためのものです。同じ結果になれば、別の書き方でかまいません。
