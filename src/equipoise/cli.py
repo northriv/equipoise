@@ -21,6 +21,7 @@ from .cross_check import (
     verify_cross_methods,
 )
 from .lab import (
+    _LAYERS_OF_NAME,
     SolverRefusalError,
     SpinModelSpec,
     analyze_model,
@@ -205,16 +206,23 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "hz": args.hz,
         "hx": args.hx,
     }
+    flags = {k: v for k, v in overrides.items() if v is not None}
     second_names = {  # a flag replaces what the file says under another name
         "family": ("model",), "J": ("J_dimer",), "Jz": ("Jz_dimer",), "J_prime": ("J_inter",), "Jz_prime": ("Jz_inter",),
         "D_aniso": ("D",), "beta_bq": ("beta",), "spectral_eta": ("eta",), "n_layers": ("layers",),
-        "boundary": ("bc_x", "bc_y"),
+        "boundary": ("bc_x", "bc_y"), "B_cubic": ("hx", "hz"),
+        "two_sz": ("sz_target",), "sz_target": ("two_sz",), "n_sites": ("num_spins",), "num_spins": ("n_sites",),
     }  # fmt: skip
-    for k, v in overrides.items():
-        if v is not None:
-            base[k] = v
-            for other in second_names.get(k, ()):
-                base.pop(other, None)
+    if _LAYERS_OF_NAME.get(str(args.model).strip().lower().replace("-", "_")) is not None:
+        second_names["family"] = ("model", "n_layers", "layers")
+    for other in {name for k in flags for name in second_names.get(k, ())} - set(flags):
+        base.pop(other, None)
+    if base.get("B_cubic") is not None:  # `hx` and `hz` are names of two of its components
+        base["B_cubic"] = [flags.get(name, b) for name, b in zip(("hx", None, "hz"), base["B_cubic"])]
+    base.update(flags)
+    meta = base.get("metadata")
+    if isinstance(meta, Mapping) and "explicit_keys" in meta:  # a saved file: the flags are given, also where they change nothing
+        base["metadata"] = {**meta, "explicit_keys": sorted({*meta["explicit_keys"], *flags})}
     return SpinModelSpec.from_dict(base)
 
 

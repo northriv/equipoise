@@ -116,6 +116,13 @@ class SpinBond2D:
     kind: str = "nn"  # "nn", "dimer", "interdimer", "nnn"
 
 
+def moment_g_tensor(g_tensor: np.ndarray, given: bool) -> np.ndarray:
+    """The g tensor of magnetic moments: `g_tensor` if it is given (the unit matrix as well), else 2 as for a free electron spin."""
+    if given or float(np.max(np.abs(g_tensor - np.eye(3)))) > 1.0e-15:
+        return np.array(g_tensor, dtype=np.float64)
+    return 2.0 * np.eye(3, dtype=np.float64)
+
+
 class FrustratedSpin2DModel:
     r"""
     Frustrated 2D Spin-1/2 lattice model covering `triangular_2d`, `kagome_2d`, and
@@ -191,6 +198,7 @@ class FrustratedSpin2DModel:
             if g_tensor is None
             else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
         )
+        self.g_tensor_given = g_tensor is not None
         self.mu_b = float(mu_b)
         self.eff_field = self.mu_b * (np.asarray(self.B_field, dtype=np.float64) @ self.g_tensor)
         self.pinning_field = float(pinning_field)
@@ -219,6 +227,7 @@ class FrustratedSpin2DModel:
 
         self.P = self.n_sites
         self.local_hz = np.zeros(self.n_sites, dtype=np.float64)
+        self.local_hxy = np.zeros((self.n_sites, 2), dtype=np.float64)  # breaks the conservation of S_tot^z
         self.plaquettes: Tuple[List[Tuple[int, str]], ...] = ()
 
     @classmethod
@@ -262,6 +271,7 @@ class FrustratedSpin2DModel:
             if g_tensor is None
             else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3).copy()
         )
+        obj.g_tensor_given = g_tensor is not None
         obj.mu_b = float(mu_b)
         obj.eff_field = obj.mu_b * (np.asarray(obj.B_field, dtype=np.float64) @ obj.g_tensor)
         obj.pinning_field = float(pinning_field)
@@ -296,6 +306,7 @@ class FrustratedSpin2DModel:
             if local_hz is None
             else np.asarray(local_hz, dtype=np.float64).reshape(n).copy()
         )
+        obj.local_hxy = np.zeros((n, 2), dtype=np.float64)
 
         vac_tup = tuple(sorted({int(v) for v in vacancy_sites}))
         vac_set = set(vac_tup)
@@ -358,9 +369,10 @@ class FrustratedSpin2DModel:
 
     @property
     def u1_sz_conserved_zero_field(self) -> bool:
-        """Checks whether the field-free exchange + DM Hamiltonian conserves `S_tot^z`."""
+        """Checks whether the Hamiltonian without the uniform field (exchange, DM, site fields) conserves `S_tot^z`."""
         return (
-            abs(self.Dm[0]) <= 1.0e-14
+            not np.any(np.abs(self.local_hxy) > 1.0e-13)
+            and abs(self.Dm[0]) <= 1.0e-14
             and abs(self.Dm[1]) <= 1.0e-14
             and all(abs(b.dm_vec[0]) <= 1.0e-14 and abs(b.dm_vec[1]) <= 1.0e-14 for b in self.bonds)
         )
@@ -372,6 +384,59 @@ class FrustratedSpin2DModel:
             self.u1_sz_conserved_zero_field
             and abs(float(self.eff_field[0])) <= 1.0e-14
             and abs(float(self.eff_field[1])) <= 1.0e-14
+        )
+
+    def moment_g_tensor(self) -> np.ndarray:
+        """The g tensor of magnetizations and susceptibilities: the given one, else 2 as for a free electron spin."""
+        return moment_g_tensor(self.g_tensor, self.g_tensor_given)
+
+    def to_spec(self) -> Any:
+        """This model as a `SpinModelSpec`, with its site-dependent fields and its labels."""
+        from .lab import SpinModelSpec
+        from .lattice_graph import CrystalSpinGraph
+
+        site_fields = np.column_stack([self.local_hxy, self.local_hz])
+        g_given = self.g_tensor.tolist() if self.g_tensor_given else None
+        if self.family not in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+            return CrystalSpinGraph(
+                self.n_sites,
+                [{"u": b.u, "v": b.v, "J_xy": b.j_xy, "Jz": b.j_z, "Dm": b.dm_vec, "kind": b.kind} for b in self.bonds],
+                site_positions=self.site_positions,
+                sublattice_labels=self.sublattice_labels,
+                three_color_labels=self.three_color_labels,
+                B_field=self.B_field,
+                g_tensor=g_given,
+                mu_b=self.mu_b,
+                local_fields=site_fields,
+                vacancy_sites=self.vacancy_sites,
+                pinning_field=self.pinning_field,
+                pinning_sublattice=self.pinning_sublattice,
+                has_periodic_wrap_multiedges=self.has_periodic_wrap_multiedges,
+                label=self.geometry_tag,
+            ).to_spec()
+        meta: Dict[str, Any] = {}
+        if g_given is not None:
+            meta["g_tensor_override"] = g_given
+        if np.any(site_fields):
+            meta["local_fields"] = site_fields.tolist()
+        tilted = self.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS
+        return SpinModelSpec(
+            family=self.family,
+            bc_x=self.bc_x,
+            bc_y=self.bc_y,
+            cluster_preset=self.cluster_preset,
+            J=self.J,
+            Jz=self.Jz,
+            J_prime=self.J_prime,
+            Jz_prime=self.Jz_prime,
+            Dm=self.Dm,
+            B_cubic=self.B_field,
+            mu_b=self.mu_b,
+            vacancy_sites=self.vacancy_sites,
+            pinning_field=self.pinning_field,
+            pinning_sublattice=self.pinning_sublattice,
+            metadata=meta,
+            **({} if tilted else {"l1": self.l1, "l2": self.l2}),
         )
 
     @property
@@ -945,7 +1010,9 @@ class FrustratedSpin2DModel:
                 continue
             for ax_i, ch in enumerate(("x", "y", "z")):
                 hv = float(self.eff_field[ax_i])
-                if ax_i == 2:
+                if ax_i < 2:
+                    hv += float(self.local_hxy[q, ax_i])
+                else:
                     hv += float(self.local_hz[q])
                     if abs(self.pinning_field) > 1.0e-15 and int(self.three_color_labels[q]) == int(self.pinning_sublattice):
                         hv += self.pinning_field
@@ -2220,15 +2287,9 @@ def solve_magnetization_plateaus(
             lf_arr = np.asarray(sp.metadata["local_fields"], dtype=np.float64).reshape(base_mod.n_sites, 3)
             vac_chk = set(base_mod.vacancy_sites)
             act_chk = [s for s in range(base_mod.n_sites) if s not in vac_chk]
-            if act_chk and float(np.max(np.abs(lf_arr[act_chk, :2]))) > 1.0e-13:
-                from .sectors import SectorConservationError
-
-                raise SectorConservationError(
-                    f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: "
-                    "transverse local_fields (x or y) break [H_0, S_tot^z] = 0."
-                )
             if not (sp.is_custom_spin_lattice or sp.is_frustrated_2d_spin):
                 base_mod.local_hz = base_mod.local_hz.copy() + lf_arr[:, 2]
+                base_mod.local_hxy[act_chk] += lf_arr[act_chk, :2]
 
     if energy_unit is None:
         if (
@@ -2245,17 +2306,15 @@ def solve_magnetization_plateaus(
             from .ftlm import _resolve_spin_g_tensor
 
             g_zz = float(_resolve_spin_g_tensor(sp_resolved, None, is_spin1=False)[2, 2])
-        elif np.allclose(base_mod.g_tensor, np.eye(3, dtype=np.float64), atol=1.0e-15):
-            g_zz = 2.0
         else:
-            g_zz = float(base_mod.g_tensor[2, 2])
+            g_zz = float(base_mod.moment_g_tensor()[2, 2])
 
     if not base_mod.u1_sz_conserved_zero_field:
         from .sectors import SectorConservationError
 
+        cause = "transverse local_fields (x or y) break" if np.any(base_mod.local_hxy) else f"in-plane Dzyaloshinskii-Moriya Dm = {base_mod.Dm} breaks"
         raise SectorConservationError(
-            f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: "
-            f"in-plane Dzyaloshinskii-Moriya Dm = {base_mod.Dm} breaks [H_0, S_tot^z] = 0. "
+            f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: {cause} [H_0, S_tot^z] = 0. "
             "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
         )
     if abs(float(base_mod.eff_field[0])) > 1.0e-14 or abs(float(base_mod.eff_field[1])) > 1.0e-14:
@@ -3226,10 +3285,8 @@ def simulate_plateau_nmr_spectrum(
             from .thermo_dynamics import _resolve_spin_g_tensor
 
             g_tensor = _resolve_spin_g_tensor(sp, None, is_spin1=False)
-        elif np.allclose(base_mod.g_tensor, np.eye(3, dtype=np.float64), atol=1.0e-15):
-            g_tensor = 2.0
         else:
-            g_tensor = np.asarray(base_mod.g_tensor, dtype=np.float64)
+            g_tensor = base_mod.moment_g_tensor()
     if pinning_sublattice is None:
         pinning_sublattice = int(base_mod.pinning_sublattice)
     if pinning_field is None and abs(float(base_mod.pinning_field)) > 1.0e-15:
@@ -3284,6 +3341,7 @@ def simulate_plateau_nmr_spectrum(
             pinning_sublattice=pinning_sublattice,
         )
         mod_calc.local_hz = np.asarray(base_mod.local_hz, dtype=np.float64).copy()
+        mod_calc.local_hxy = base_mod.local_hxy.copy()
     sec_res = mod_calc.exact_u1_sector_ed(
         n_down=nd_target,
         include_zeeman=True,

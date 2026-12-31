@@ -55,7 +55,7 @@ from .camps import (
 from .classical_mc import ClassicalSpinLattice
 from .fermion import fermion_monomial_hermitian_pauli_terms
 from .jkgamma import deduplicate_pauli_terms
-from .plateaus import FrustratedSpin2DModel, SpinBond2D
+from .plateaus import FrustratedSpin2DModel, SpinBond2D, moment_g_tensor
 from .stm import scoped_solver_run
 
 
@@ -235,6 +235,11 @@ def dm_vector_to_antisymmetric_matrix(dm_vec: Sequence[float]) -> np.ndarray:
     )
 
 
+def without_empty_keys(entry: Any) -> Any:
+    """An entry of a list of bonds without the keys that hold `None` (`null` in JSON): they are not given."""
+    return {k: v for k, v in entry.items() if v is not None} if isinstance(entry, Mapping) else entry
+
+
 def parse_spin_bond_entry(entry: Any) -> Tuple[int, int, np.ndarray, str]:
     """
     Normalizes a user/JSON bond specification into `(u, v, J_3x3, kind)`.
@@ -247,6 +252,7 @@ def parse_spin_bond_entry(entry: Any) -> Tuple[int, int, np.ndarray, str]:
       - `{"u": u, "v": v, "J_tensor": [[...], [...], [...]], "kind": "nn"}`
     """
     if isinstance(entry, Mapping):
+        entry = without_empty_keys(entry)
         u = int(entry["u"])
         v = int(entry["v"])
         kind = str(entry.get("kind", "nn"))
@@ -343,6 +349,7 @@ class CrystalSpinGraph:
             if g_tensor is None
             else np.asarray(g_tensor, dtype=np.float64).reshape(3, 3).copy()
         )
+        self.g_tensor_given = g_tensor is not None
         self.pinning_field = float(pinning_field)
         self.pinning_sublattice = int(pinning_sublattice)
         self.vacancy_sites = tuple(sorted({int(v) for v in vacancy_sites}))
@@ -474,6 +481,10 @@ class CrystalSpinGraph:
             and abs(float(ef[0])) <= 1.0e-13
             and abs(float(ef[1])) <= 1.0e-13
         )
+
+    def moment_g_tensor(self) -> np.ndarray:
+        """The g tensor of magnetizations and susceptibilities: the given one, else 2 as for a free electron spin."""
+        return moment_g_tensor(self.g_tensor, self.g_tensor_given)
 
     def _site_total_fields(self) -> np.ndarray:
         """Returns `(num_sites, 3)` total effective magnetic field on each site (zero on vacancies)."""
@@ -815,7 +826,7 @@ class CrystalSpinGraph:
             sublattice_labels=self.sublattice_labels,
             three_color_labels=self.three_color_labels,
             B_field=self.B_field,
-            g_tensor=self.g_tensor,
+            g_tensor=self.g_tensor if self.g_tensor_given else None,
             mu_b=self.mu_b,
             local_hz=self.local_fields[:, 2],
             vacancy_sites=self.vacancy_sites,
@@ -859,10 +870,8 @@ class CrystalSpinGraph:
                         dtype=np.float64,
                     )
                     g_phys = np.mean(g_sites_act, axis=0)
-                elif float(np.max(np.abs(self.g_tensor - np.eye(3)))) > 1.0e-15:
-                    g_phys = self.g_tensor.copy()
                 else:
-                    g_phys = 2.0 * np.eye(3, dtype=np.float64)
+                    g_phys = self.moment_g_tensor()
 
         if field_tesla is not None:
             b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
@@ -933,7 +942,7 @@ class CrystalSpinGraph:
                 "three_color_labels": self.three_color_labels.tolist(),
                 "local_fields": self.local_fields.tolist() if float(np.max(np.abs(self.local_fields))) > 0.0 else None,
                 "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
-                "g_tensor_override": self.g_tensor.tolist() if float(np.max(np.abs(self.g_tensor - np.eye(3)))) > 1e-15 else None,
+                "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
                 "unit_cell_info": getattr(self, "unit_cell_info", None),
             },
         }
@@ -1514,7 +1523,7 @@ class FermionGraphModel:
             return float(z.real) if abs(z.imag) <= 1.0e-15 else z
 
         hop_acc: Dict[Tuple[int, int], Tuple[float | complex, float | complex]] = {}
-        for h_ent in hoppings:
+        for h_ent in map(without_empty_keys, hoppings):
             if isinstance(h_ent, Mapping):
                 u_r, v_r = int(h_ent["u"]), int(h_ent["v"])
                 tu = _parse_hop_amp(h_ent.get("t_up", h_ent.get("t", 0.0)))
@@ -1540,7 +1549,7 @@ class FermionGraphModel:
             hop_acc[key] = (_parse_hop_amp(otu + tu_c), _parse_hop_amp(otd + td_c))
 
         v_acc: Dict[Tuple[int, int], float] = {}
-        for v_ent in density_bonds:
+        for v_ent in map(without_empty_keys, density_bonds):
             if isinstance(v_ent, Mapping):
                 u_r, v_r, vv = int(v_ent["u"]), int(v_ent["v"]), float(v_ent.get("V", 0.0))
             else:
@@ -1553,7 +1562,7 @@ class FermionGraphModel:
         j_acc: Dict[Tuple[int, int], float] = {}
         p_acc: Dict[Tuple[int, int], float] = {}
         if self.spinful:
-            for j_ent in exchange_bonds:
+            for j_ent in map(without_empty_keys, exchange_bonds):
                 if isinstance(j_ent, Mapping):
                     u_r, v_r, jv = int(j_ent["u"]), int(j_ent["v"]), float(j_ent.get("J", 0.0))
                 else:
@@ -1562,7 +1571,7 @@ class FermionGraphModel:
                     continue
                 key = (min(u_r, v_r), max(u_r, v_r))
                 j_acc[key] = j_acc.get(key, 0.0) + jv
-            for p_ent in pair_hopping_bonds:
+            for p_ent in map(without_empty_keys, pair_hopping_bonds):
                 if isinstance(p_ent, Mapping):
                     u_r, v_r = int(p_ent["u"]), int(p_ent["v"])
                     pv = float(p_ent.get("J_pair", p_ent.get("J", 0.0)))

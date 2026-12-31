@@ -4760,7 +4760,7 @@ class AbInitioMaterialModel:
             shape=supercell,
             bc=bc,
             B_field=(tuple(float(x) for x in b_t) if (uniform_g and has_b) else (0.0, 0.0, 0.0)),
-            g_tensor=(g_sub[0] if uniform_g else np.eye(3, dtype=np.float64)),
+            g_tensor=(g_sub[0] if uniform_g else None),
             mu_b=(MUB_MEV_PER_T if uniform_g else 1.0),
             optimize_1d_ordering=optimize_1d_ordering,
             label=f"{self.name}_{supercell[0]}x{supercell[1]}x{supercell[2]}",

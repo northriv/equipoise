@@ -365,11 +365,7 @@ def _try_extract_u1_sz_bonds(
             if b.u in site_to_act and b.v in site_to_act
         ]
         if frustrated_model is not None:
-            g_mat = (
-                fmod.g_tensor.copy()
-                if float(np.max(np.abs(fmod.g_tensor - np.eye(3)))) > 1.0e-15
-                else 2.0 * np.eye(3, dtype=np.float64)
-            )
+            g_mat = fmod.moment_g_tensor()
         else:
             g_mat = _resolve_spin_g_tensor(sp, None, is_spin1=False)
         return n_act, hz_act, btups, g_mat
@@ -523,74 +519,7 @@ def run_tpq_thermodynamics(
     fmod_orig: FrustratedSpin2DModel | None = None
     if isinstance(spec, FrustratedSpin2DModel):
         fmod_orig = spec
-        g_diag_f = np.diag(spec.g_tensor)
-        is_uniaxial_diag_f = (
-            np.allclose(spec.g_tensor, np.diag(g_diag_f), atol=1.0e-12)
-            and abs(float(g_diag_f[0] - g_diag_f[1])) <= 1.0e-12
-        )
-        has_local_hz_f = bool(np.any(np.abs(spec.local_hz) > 1.0e-15))
-        if spec.family == "custom_spin_lattice" or has_local_hz_f or not is_uniaxial_diag_f:
-            from .lattice_graph import CrystalSpinGraph
-
-            def _dm_mat(dv: Tuple[float, float, float]) -> np.ndarray:
-                return np.array([[0.0, dv[2], -dv[1]], [-dv[2], 0.0, dv[0]], [dv[1], -dv[0], 0.0]], dtype=np.float64)
-
-            g_bonds = [
-                (b.u, b.v, np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_mat(b.dm_vec))
-                for b in spec.bonds
-            ]
-            loc_f = np.zeros((spec.n_sites, 3), dtype=np.float64)
-            loc_f[:, 2] = spec.local_hz
-            sp = CrystalSpinGraph(
-                spec.n_sites,
-                g_bonds,
-                site_positions=spec.site_positions,
-                sublattice_labels=spec.sublattice_labels,
-                three_color_labels=spec.three_color_labels,
-                B_field=spec.B_field,
-                g_tensor=spec.g_tensor,
-                mu_b=spec.mu_b,
-                local_fields=loc_f,
-                vacancy_sites=spec.vacancy_sites,
-                pinning_field=spec.pinning_field,
-                pinning_sublattice=spec.pinning_sublattice,
-                label=spec.geometry_tag,
-            ).to_spec()
-            if g_tensor is None and float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
-                g_tensor = spec.g_tensor.copy()
-        else:
-            meta_f: Dict[str, Any] = {}
-            if float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
-                meta_f["g_tensor_override"] = spec.g_tensor.tolist()
-                meta_f["operator_dictionary"] = {"g_tensor": spec.g_tensor.tolist()}
-            g_diag = np.diag(spec.g_tensor)
-            is_uniaxial_diag = (
-                np.allclose(spec.g_tensor, np.diag(g_diag), atol=1.0e-12)
-                and abs(float(g_diag[0] - g_diag[1])) <= 1.0e-12
-            )
-            sp = SpinModelSpec(
-                family=spec.family,
-                l1=spec.l1,
-                l2=spec.l2,
-                bc_x=spec.bc_x,
-                bc_y=spec.bc_y,
-                cluster_preset=spec.cluster_preset,
-                J=spec.J,
-                Jz=spec.Jz,
-                J_prime=spec.J_prime,
-                Jz_prime=spec.Jz_prime,
-                Dm=tuple(float(x) for x in spec.Dm),
-                B_cubic=(float(spec.B_field[0]), float(spec.B_field[1]), float(spec.B_field[2])),
-                g_ab=float(g_diag[0]) if is_uniaxial_diag else 1.0,
-                g_c=float(g_diag[2]) if is_uniaxial_diag else 1.0,
-                mu_b=float(spec.mu_b),
-                vacancy_sites=tuple(spec.vacancy_sites),
-                pinning_field=float(spec.pinning_field),
-                pinning_sublattice=int(spec.pinning_sublattice),
-                metadata=meta_f,
-            )
-            if g_tensor is None and float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
-                g_tensor = spec.g_tensor.copy()
+        sp = spec.to_spec()
     elif isinstance(spec, SpinModelSpec):
         sp = spec
     elif hasattr(spec, "to_spec") and callable(getattr(spec, "to_spec")):
@@ -2447,70 +2376,7 @@ def run_tpq_dynamical_correlations(
     on the same time window to separate the two.
     """
     t0 = time.perf_counter()
-    if isinstance(spec, FrustratedSpin2DModel):
-        g_diag_f = np.diag(spec.g_tensor)
-        is_uniaxial_diag_f = (
-            np.allclose(spec.g_tensor, np.diag(g_diag_f), atol=1.0e-12)
-            and abs(float(g_diag_f[0] - g_diag_f[1])) <= 1.0e-12
-        )
-        has_local_hz_f = bool(np.any(np.abs(spec.local_hz) > 1.0e-15))
-        if spec.family == "custom_spin_lattice" or has_local_hz_f or not is_uniaxial_diag_f:
-            from .lattice_graph import CrystalSpinGraph
-
-            def _dm_mat_dyn(dv: Tuple[float, float, float]) -> np.ndarray:
-                return np.array([[0.0, dv[2], -dv[1]], [-dv[2], 0.0, dv[0]], [dv[1], -dv[0], 0.0]], dtype=np.float64)
-
-            g_bonds_dyn = [
-                (b.u, b.v, np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_mat_dyn(b.dm_vec))
-                for b in spec.bonds
-            ]
-            loc_f_dyn = np.zeros((spec.n_sites, 3), dtype=np.float64)
-            loc_f_dyn[:, 2] = spec.local_hz
-            sp = CrystalSpinGraph(
-                spec.n_sites,
-                g_bonds_dyn,
-                site_positions=spec.site_positions,
-                sublattice_labels=spec.sublattice_labels,
-                three_color_labels=spec.three_color_labels,
-                B_field=spec.B_field,
-                g_tensor=spec.g_tensor,
-                mu_b=spec.mu_b,
-                local_fields=loc_f_dyn,
-                vacancy_sites=spec.vacancy_sites,
-                pinning_field=spec.pinning_field,
-                pinning_sublattice=spec.pinning_sublattice,
-                optimize_1d_ordering=False,
-                label=spec.geometry_tag,
-            ).to_spec()
-        else:
-            meta_f_dyn: Dict[str, Any] = {}
-            if float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
-                meta_f_dyn["g_tensor_override"] = spec.g_tensor.tolist()
-                meta_f_dyn["operator_dictionary"] = {"g_tensor": spec.g_tensor.tolist()}
-            sp = SpinModelSpec(
-                family=spec.family,
-                l1=spec.l1,
-                l2=spec.l2,
-                bc_x=spec.bc_x,
-                bc_y=spec.bc_y,
-                cluster_preset=spec.cluster_preset,
-                J=spec.J,
-                Jz=spec.Jz,
-                J_prime=spec.J_prime,
-                Jz_prime=spec.Jz_prime,
-                Dm=tuple(float(x) for x in spec.Dm),
-                B_cubic=(float(spec.B_field[0]), float(spec.B_field[1]), float(spec.B_field[2])),
-                g_ab=float(g_diag_f[0]),
-                g_c=float(g_diag_f[2]),
-                mu_b=float(spec.mu_b),
-                vacancy_sites=tuple(spec.vacancy_sites),
-                pinning_field=float(spec.pinning_field),
-                pinning_sublattice=int(spec.pinning_sublattice),
-                metadata=meta_f_dyn,
-            )
-        if g_tensor is None and float(np.max(np.abs(spec.g_tensor - np.eye(3)))) > 1.0e-15:
-            g_tensor = spec.g_tensor.copy()
-    elif isinstance(spec, SpinModelSpec):
+    if isinstance(spec, SpinModelSpec):
         sp = spec
     elif hasattr(spec, "to_spec") and callable(getattr(spec, "to_spec")):
         sp = spec.to_spec()

@@ -279,81 +279,17 @@ def _compact_pauli_table_vacancies_local(tab: PauliSumTable, vac_set: set[int]) 
 def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
     if isinstance(model, SpinModelSpec):
         return _normalize_frustrated_jx_jy(model)
-    if isinstance(model, CrystalSpinGraph):
+    if isinstance(model, (CrystalSpinGraph, FrustratedSpin2DModel)):
         return model.to_spec()
-    if isinstance(model, FrustratedSpin2DModel):
-        if model.family not in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d") or getattr(
-            model, "cluster_preset", None
-        ) == "custom_bonds":
-            # Custom graph constructed via FrustratedSpin2DModel.from_bonds(...): preserve exact bonds & positions!
-            bonds_cg = []
-            for b in model.bonds:
-                dx, dy, dz = (float(b.dm_vec[0]), float(b.dm_vec[1]), float(b.dm_vec[2]))
-                dm_m = np.array([[0.0, dz, -dy], [-dz, 0.0, dx], [dy, -dx, 0.0]], dtype=np.float64)
-                jm = np.diag([float(b.j_xy), float(b.j_xy), float(b.j_z)]) + dm_m
-                bonds_cg.append((int(b.u), int(b.v), jm))
-            cg = CrystalSpinGraph(
-                num_sites=int(model.n_sites),
-                bonds=bonds_cg,
-                site_positions=model.site_positions.tolist(),
-                B_field=tuple(float(x) for x in model.B_field),
-                g_tensor=getattr(model, "g_tensor", None),
-                mu_b=float(getattr(model, "mu_b", 1.0)),
-                vacancy_sites=tuple(int(v) for v in (model.vacancy_sites or ())),
-                pinning_field=float(model.pinning_field),
-                pinning_sublattice=int(model.pinning_sublattice),
-                label=str(getattr(model, "geometry_tag", "custom_bonds")),
-            )
-            return cg.to_spec()
-        gt_f = getattr(model, "g_tensor", None)
-        mu_b_f = float(getattr(model, "mu_b", 1.0))
-        b_raw_f = np.asarray(model.B_field, dtype=np.float64).reshape(3)
-        if gt_f is not None:
-            g_arr_f = np.asarray(gt_f, dtype=np.float64).reshape(3, 3)
-            b_eff_f = tuple(float(x) for x in b_raw_f)
-            mu_b_spec_f = mu_b_f
-            meta_f: Dict[str, Any] = {"g_tensor_override": g_arr_f.tolist()}
-        else:
-            b_eff_f = tuple(float(x) for x in b_raw_f)
-            mu_b_spec_f = mu_b_f
-            meta_f = {}
-        return SpinModelSpec(
-            family=model.family,
-            l1=model.l1,
-            l2=model.l2,
-            bc_x=model.bc_x,
-            bc_y=model.bc_y,
-            cluster_preset=model.cluster_preset,
-            J=model.J,
-            Jz=model.Jz,
-            J_prime=model.J_prime,
-            Jz_prime=model.Jz_prime,
-            Dm=model.Dm,
-            B_cubic=b_eff_f,
-            mu_b=mu_b_spec_f,
-            vacancy_sites=model.vacancy_sites,
-            pinning_field=model.pinning_field,
-            pinning_sublattice=model.pinning_sublattice,
-            metadata=meta_f,
-        )
     if isinstance(model, JKGammaJ3Honeycomb):
-        mu_b_h = float(getattr(model, "mu_b", 1.0))
-        gt_all = getattr(model, "g_tensors", None)
-        h_eff_sites = getattr(model, "h_eff_sites", None)
         meta_h: Dict[str, Any] = {}
-        if gt_all is not None and len(gt_all) > 0:
-            g0 = np.asarray(gt_all[0], dtype=np.float64).reshape(3, 3)
-            if not np.allclose(gt_all, g0[None, :, :], atol=1.0e-12):
+        if model.g_tensor_given:
+            if not np.allclose(model.g_tensors, model.g_tensors[0][None, :, :], atol=1.0e-12):
                 raise ValueError(
                     "Site-dependent g_tensors on JKGammaJ3Honeycomb cannot be represented as a uniform SpinModelSpec; "
                     "pass a CrystalSpinGraph with explicit local_fields instead."
                 )
-            b_eff_h = tuple(float(x) for x in model.B_field)
-            mu_b_spec_h = mu_b_h
-            meta_h = {"g_tensor_override": g0.tolist()}
-        else:
-            b_eff_h = tuple(float(x) for x in model.B_field)
-            mu_b_spec_h = mu_b_h
+            meta_h["g_tensor_override"] = model.g_tensors[0].tolist()
         return SpinModelSpec(
             family="jkgamma_j3",
             l1=model.l1,
@@ -367,8 +303,8 @@ def _coerce_spin_half_spec(model: Any) -> SpinModelSpec:
             Kz=float(getattr(model, "Kz", model.K)),
             Gamma=model.Gamma,
             J3=model.J3,
-            B_cubic=b_eff_h,
-            mu_b=mu_b_spec_h,
+            B_cubic=tuple(float(x) for x in model.B_field),
+            mu_b=float(model.mu_b),
             metadata=meta_h,
         )
     if isinstance(model, Mapping):

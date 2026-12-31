@@ -658,6 +658,16 @@ class TJLatticeModel:
     def P(self) -> int:
         return self.n_sites
 
+    # The Dm of the specification that this object was made from: the object itself has no such term.
+    dm_left_out: Tuple[float, float, float] | None = None
+
+    def _refuse_dm(self, function: str) -> None:
+        if self.dm_left_out is not None:
+            raise ValueError(
+                f"Dzyaloshinskii-Moriya interaction Dm = {self.dm_left_out} is not supported by {function}; "
+                "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
+            )
+
     @property
     def local_dim(self) -> int:
         return 3
@@ -889,6 +899,7 @@ class TJLatticeModel:
         return triples
 
     def to_spec(self) -> Any:
+        self._refuse_dm("TJLatticeModel.to_spec")
         from .lab import SpinModelSpec
 
         meta: Dict[str, Any] = {}
@@ -914,7 +925,6 @@ class TJLatticeModel:
             custom_bonds_out.extend(
                 {"kind": "density", "u": int(u), "v": int(v), "V": float(d)} for u, v, d in self.density_bonds
             )
-            meta["n_sites_override"] = int(self.n_sites)
             spec_kw_c: Dict[str, Any] = {
                 "family": "tj_lattice",
                 "n_sites": self.n_sites,
@@ -929,7 +939,7 @@ class TJLatticeModel:
                 "custom_bonds": custom_bonds_out,
                 "cluster_preset": self.label,
             }
-            if self.U_parent_input is not None:
+            if self.U_parent_input is not None and (self.include_three_site or self._derived_custom_exchange):
                 spec_kw_c["U_parent"] = self.U_parent_input
             if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
                 spec_kw_c["B_cubic"] = (self.hx, 0.0, hz_out)
@@ -965,7 +975,7 @@ class TJLatticeModel:
             spec_kw["J_perp"] = self.J_perp
         if self.n_layers >= 2 or self._explicit_V_perp:
             spec_kw["V_perp"] = self.V_perp
-        if self.U_parent_input is not None:
+        if self.U_parent_input is not None and self.include_three_site:
             spec_kw["U_parent"] = self.U_parent_input
         if self._explicit_layer_potentials:
             spec_kw["layer_potentials"] = list(self.layer_potentials)
@@ -1220,6 +1230,7 @@ class TJLatticeModel:
             label=f"{self.label}_rcm",
         )
         perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
+        perm_mod.dm_left_out = self.dm_left_out
         return perm_mod
 
     def to_extracted_purification_hamiltonian(
@@ -1240,6 +1251,7 @@ class TJLatticeModel:
         `run_metts_thermodynamics`, and `run_finite_t_spin_dynamics` (grand-canonical `mu` ensemble),
         with optional Reverse Cuthill-McKee (`optimize_1d_ordering`) and FSA internal MPO compression.
         """
+        self._refuse_dm("TJLatticeModel.to_extracted_purification_hamiltonian")
         from .frames import IdentityFrame
         from .purification import _ExtractedPhysicalHamiltonian
 
@@ -2100,6 +2112,7 @@ class TJLatticeModel:
         Solves the canonical `(n_up, n_down)` no-double-occupancy sector via combinadic-factored
         `(D_occ, D_spin)` real-symmetric Lanczos ED.
         """
+        self._refuse_dm("TJLatticeModel.exact_sector_ed")
         from .lab import SolverRefusalError
         from .multilayer_hubbard import _reorth_real_lanczos
 
@@ -2403,6 +2416,7 @@ class TJLatticeModel:
         White density-matrix subspace mixing, and certifying `<H_phys^2> - <H_phys>^2` on the
         unpenalized physical MPO.
         """
+        self._refuse_dm("TJLatticeModel.run_dmrg")
         t0 = time.perf_counter()
         max_hop = max((abs(v) for _, _, v in self.hop_bonds), default=0.0)
         max_exch = max((abs(v) for _, _, v in self.exchange_bonds), default=0.0)
@@ -3125,14 +3139,10 @@ def compute_tj_pair_binding(
     `Delta_pair < 0` signals a bound hole pair (attractive pairing glue, e.g. 2-leg/bilayer
     `J_perp` rung singlets or 2D `t-J` plaquettes), whereas `Delta_pair > 0` indicates hole repulsion.
     """
-    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
-        raise ValueError(
-            "Dzyaloshinskii-Moriya interaction Dm is not supported by compute_tj_pair_binding; "
-            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
-        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
+    base._refuse_dm("compute_tj_pair_binding")
     ns = base.n_sites
     if ns < 2:
         raise ValueError("compute_tj_pair_binding requires n_sites >= 2")
@@ -3898,14 +3908,10 @@ def run_tj_thermodynamics(
     from .lab import SolverRefusalError
     from .tpq import _estimate_spectral_bounds_3term_py, _scaled_bessel_i_series_py
 
-    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
-        raise ValueError(
-            "Dzyaloshinskii-Moriya interaction Dm is not supported by run_tj_thermodynamics; "
-            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
-        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
+    base._refuse_dm("run_tj_thermodynamics")
     if g_z is None:
         g_z = 2.0 if base is model_or_spec else float(np.linalg.norm(model_or_spec.moment_g_tensor()[2]))
 
@@ -4526,14 +4532,10 @@ def compute_tj_dynamical_response(
     from .lab import SolverRefusalError
     from .multilayer_hubbard import _reorth_real_lanczos
 
-    if hasattr(model_or_spec, "Dm") and any(abs(float(d)) > 1.0e-15 for d in model_or_spec.Dm):
-        raise ValueError(
-            "Dzyaloshinskii-Moriya interaction Dm is not supported by compute_tj_dynamical_response; "
-            "use run_experiment(spec, solver='ed') for exact t-J + Dm ground-state ED."
-        )
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
+    base._refuse_dm("compute_tj_dynamical_response")
     if not base.u1_conserved:
         raise SolverRefusalError(
             "compute_tj_dynamical_response requires U(1) conservation (hx == 0).",

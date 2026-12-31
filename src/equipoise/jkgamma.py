@@ -373,6 +373,7 @@ class JKGammaJ3Honeycomb:
         self.bc_x = bc_x
         self.bc_y = bc_y
 
+        self.g_tensor_given = g_tensor is not None  # else magnetic moments use 2 as for a free electron spin
         if g_tensor is None:
             self.g_tensors = np.broadcast_to(np.eye(3, dtype=np.float64), (self.P, 3, 3)).copy()
         else:
