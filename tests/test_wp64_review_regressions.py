@@ -952,6 +952,25 @@ class TestFieldScans(unittest.TestCase):
         self.assertTrue(math.isnan(tilted["magnetization_m_over_msat"][1]))
         self.assertLess({0.0, 1.0}, spins)  # the cases must cover zero, full and partial magnetization
 
+    def test_the_spin_sector_of_the_specification_does_not_matter(self) -> None:
+        """The scan compares all sectors, whichever the specification names. That one was left out where it was named by `two_sz` (spin 1)."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        fields, bonds = [0.0, 0.3, -0.7, 2.5], [(i, j, np.eye(3)) for i, j in ref.chain_bonds(3, False)]
+        spin1 = ref.SpinCluster(3, bonds, two_s=2, onsite=[(i, np.diag([-0.8, 0.0, -0.8])) for i in range(3)]).hamiltonian()
+        z1 = np.diag([sum(m) for m in itertools.product((1, 0, -1), repeat=3)]).astype(float)
+        fock = ref.FockModel(6, hubbard_chain(3, 4.0), lambda b: sum(b) == 3)
+        z2 = total_spin(fock, [(2 * i, 2 * i + 1) for i in range(3)])[2]
+        for model, h, s_z, given in (
+            (dict(family="spin1_haldane_chain", n_sites=3, J=1.0, D=-0.8), spin1, z1, [{}, *({"two_sz": 2 * m} for m in range(-3, 4)), *({"sz_target": m} for m in (-1, 1, 2)), {"two_sz": 2, "sz_target": 1}]),
+            (dict(family="hubbard_1d", n_sites=3, U=4.0, n_elec=3), fock.hamiltonian(), z2, [{}, *({"two_sz": m} for m in (-3, -1, 1, 3)), {"sz_target": 1.5}, {"sz_target": -0.5}, {"n_up": 0}, {"n_up": 3, "n_down": 0}]),
+        ):  # fmt: skip
+            want = [np.linalg.eigvalsh(h - b * s_z)[0] for b in fields]
+            for sector in given:
+                with self.subTest(model=model["family"], sector=sector):
+                    found = scan_field_magnetization(SpinModelSpec(**model, **sector), fields, solver="ed")
+                    np.testing.assert_allclose(found["energies"], want, rtol=0, atol=1e-9)
+
     def test_in_plane_dm_of_the_tj_model(self) -> None:
         """An in-plane `Dm` breaks the conservation of S^z: the energies were those of single S^z sectors, without its effect."""
         from equipoise.plateaus import scan_field_magnetization
@@ -1229,6 +1248,13 @@ class TestCopies(unittest.TestCase):
                 both = dataclasses.replace(spec, **{name: new}, metadata={name: 3})
                 self.assertIn(f"metadata['{name}']", " ".join(both._unused_input_notes))
             self.assertEqual(getattr(dataclasses.replace(spec, metadata={}), name), getattr(SpinModelSpec(**chain, **rest), name))
+        for name, first, second, rest in (("U_parent", 8.0, 6.0, pair), ("alpha_nn", 0.0, 0.5, dict(pair, U_parent=8.0)), ("three_site_scale", 0.2, 0.5, dict(pair, U_parent=8.0))):
+            spec, plain = SpinModelSpec(**chain, **rest, **{name: first}, metadata={name: second, "note": 1}), SpinModelSpec(**chain, **rest, metadata={"note": 1})
+            for copy_ in (spec.with_param(name, None), SpinModelSpec.from_dict(json.loads(json.dumps(spec.to_dict()))).with_param(name, None)):
+                with self.subTest(emptied=name):  # `None` is the default value, not the one of the second place
+                    self.assertEqual((copy_.metadata, copy_._unused_input_notes), (plain.metadata, plain._unused_input_notes))
+                    np.testing.assert_allclose(self.numbers(copy_), self.numbers(plain), rtol=0, atol=1e-9)
+        self.assertEqual(SpinModelSpec(**chain, n_holes=1, metadata={"n_holes": 2}).with_param("n_elec", 3).to_tj_model().n_holes, 0)
         # The holes stay when a number of electrons that was not given is emptied, and a new number of electrons replaces them
         holes = SpinModelSpec(**chain, metadata={"n_holes": 2})
         both = SpinModelSpec(**chain, n_elec=1, metadata={"n_holes": 2})
@@ -1400,8 +1426,9 @@ class TestFilesAndFlags(unittest.TestCase):
             (dict(family="toric_code_2d", l1=2, l2=2), dict(family="kitaev_honeycomb"), ["bc_x='periodic'"]), (dict(triangle), dict(family="kagome_2d"), []),
             (dict(family="hubbard_2leg", l1=2), dict(family="hubbard_1d", n_sites=4), []), (dict(family="hubbard_2leg", l1=2), triangle, ["J=0.0", "l2=2"]),
             (dict(family="bilayer_tj", l1=2, l2=1), dict(family="tj_2d"), ["n_layers=2"]), (dict(family="bilayer_tj", l1=2, l2=1), dict(J=0.7), []),
-            (dict(chain, two_sz=2), dict(two_sz=4), ["sz_target=1.0"]), (dict(chain, two_sz=2), dict(two_sz=None), ["sz_target=1.0"]),
-            (dict(chain, two_sz=2), dict(two_sz=4, sz_target=2), []), (dict(chain, sz_target=1), dict(two_sz=4), []),
+            (dict(chain, two_sz=2), dict(two_sz=None), ["sz_target=1.0"]), (dict(chain, two_sz=2), dict(two_sz=4), []),
+            (dict(family="tj_2d", l1=2, l2=2), dict(J_dimer=0.7, boundary="open"), []),  # another name of the same input
+            (dict(family="tj_2d", l1=2, l2=2), dict(U=8.0), ["J=0.4"]), (dict(family="tj_2d", l1=2, l2=2, J=0.4), dict(U=8.0), []),  # `U` gives `J`
         ):  # fmt: skip
             with self.subTest(given=given, edits=edits):
                 if "l2" in edits and "l2=2" in unused:
@@ -1593,6 +1620,51 @@ class TestInputsThatActOnNothing(unittest.TestCase):
         text = SpinModelSpec(family="tj_1d", l1=3, B_cubic=(0.1, -0.2, 0.3), Dm=(0.0, 0.0, 0.4)).rendered_hamiltonian_formula()
         for term in ("-0.1000 sum_i S_i^x", "+0.2000 sum_i S_i^y", "-0.3000 sum_i S_i^z"):
             self.assertIn(term, text)
+
+    def test_field_in_the_formula(self) -> None:
+        """
+        analytic: without couplings the energy is `-n S |h|`, and `h = mu_b B.g` stands in the formula. The chain showed `B`, the spin-1
+        chain no y component, and the lattices the uniaxial g also where `g_tensor_override` was used, or no g at all.
+        """
+        b, tensor = np.array([0.3, -0.5, 0.4]), np.array([[1.4, 0.2, 0.0], [0.1, 1.7, -0.3], [0.0, 0.2, 2.3]])
+        shown_g = {False: "[g_ab=1.700, g_c=2.600]", True: "[g=((1.400, 0.200, 0.000), (0.100, 1.700, -0.300), (0.000, 0.200, 2.300))]"}
+        zero = {name: 0.0 for name in ("J", "K")}
+        for given, spins, axis in (
+            (dict(family="heisenberg_xyz_chain", n_sites=3, J=0.0), 3, 0), (dict(family="custom_spin_lattice", n_sites=3, custom_bonds=[(0, 1, 0.0)]), 3, 0),
+            (dict(family="spin1_haldane_chain", n_sites=3, J=0.0), 6, 0), (dict(family="tj_1d", l1=2, J=0.0, t=0.0, n_elec=2), 2, 0),
+            (dict(family="triangular_2d", l1=2, l2=2, J=0.0), 4, 0), (dict(family="kagome_2d", l1=1, l2=1, J=0.0), 3, 0), (dict(family="shastry_sutherland_2d", l1=1, l2=1, J=0.0, J_prime=0.0), 4, 0),
+            (dict(family="kitaev_honeycomb", l1=2, l2=2, K=0.0), 8, 1), (dict(family="kitaev_heisenberg", l1=2, l2=2, **zero), 8, 1), (dict(family="jkgamma_j3", l1=2, l2=2, **zero), 8, 1),
+        ):  # fmt: skip
+            for whole in (False, True):
+                g = tensor if whole else ref.uniaxial_g(1.7, 2.6, (1.0, 1.0, 1.0) if axis else (0.0, 0.0, 1.0))
+                h = 0.6 * b @ g
+                spec = SpinModelSpec(**given, B_cubic=tuple(b), mu_b=0.6, **({"metadata": {"g_tensor_override": tensor.tolist()}} if whole else G_TENSOR))
+                text = spec.rendered_hamiltonian_formula()
+                with self.subTest(given=given, whole_tensor=whole):
+                    energy = run_experiment(spec, solver="mps" if spec.is_tj_lattice else "ed", chi_max=16, compute_gap=False)["observables"]["energy"]
+                    self.assertAlmostEqual(energy, -0.5 * spins * np.linalg.norm(h), places=7)
+                    if "g S_i" in text:
+                        self.assertIn(shown_g[whole], text)
+                        self.assertIn("0.6000 sum_i (+0.3000,-0.5000,+0.4000)", text.replace(", +", ",+").replace(", -", ",-"))
+                    elif "sum_i S_i^y" in text:
+                        for x, name in zip(h, "xyz"):
+                            self.assertIn(f"{-x:+.4f} sum_i S_i^{name}", text)
+                    else:
+                        self.assertIn(f"- sum_i ({h[0]:+.4f},{h[1]:+.4f},{h[2]:+.4f}).S_i", text)
+                    checklist = [i["resolved_value"] for i in spec.assumption_checklist() if "g-tensor" in i["parameter"]]
+                    self.assertTrue(all(shown_g[whole].strip("[]").replace("=", " = ") in item for item in checklist), checklist)
+        three_site = lambda **k: SpinModelSpec(family="tj_1d", l1=4, include_three_site=True, U_parent=8.0, **k).rendered_hamiltonian_formula()  # noqa: E731
+        self.assertIn("scale=0.3000", three_site(three_site_scale=0.3))
+
+    def test_a_whole_g_tensor_beside_its_components(self) -> None:
+        """`metadata["g_tensor_override"]` replaces `g_ab` and `g_c`; nothing said so."""
+        for family in ("triangular_2d", "kitaev_honeycomb", "tj_2d"):
+            whole = dict(family=family, l1=2, l2=2, hz=0.3, metadata={"g_tensor_override": np.diag([1.0, 1.0, 2.0]).tolist()})
+            both = SpinModelSpec(**whole, g_ab=1.7, g_c=2.6)
+            self.assertIn("g_ab=1.7, g_c=2.6 are not used", " ".join(both._unused_input_notes))
+            self.assertEqual(SpinModelSpec(**whole)._unused_input_notes, ())
+            np.testing.assert_array_equal(both.moment_g_tensor(), np.diag([1.0, 1.0, 2.0]))
+            np.testing.assert_array_equal(both.resolved_g_tensor(), np.diag([1.0, 1.0, 2.0]))
 
     def test_symmetries_that_a_geometry_or_site_fields_break(self) -> None:
         for given, expected in (  # definition: an inversion about the centre of a bond maps the chain onto itself

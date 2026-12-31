@@ -360,7 +360,7 @@ def list_supported_models() -> List[Dict[str, Any]]:
             "family": "spin1_haldane_chain",
             "aliases": ["spin1", "spin1_chain", "spin1_haldane", "haldane", "haldane_chain", "aklt", "aklt_chain"],
             "geometry": "1D Spin-1 (d = 3 qutrit LocalHilbertSpace) open chain or periodic ring (L sites, Hilbert space dim = 3^L)",
-            "hamiltonian": "H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ] + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x",
+            "hamiltonian": "H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ] + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x - hy sum_i S_i^y",
             "spin_convention": "Genuine d = 3 Spin-1 operators S^x, S^y, S^z in C^{3x3} (S(S+1) = 2); beta_bq = 1/3 is the integrable AKLT Valence-Bond-Solid point",
             "native_solvers": [
                 "spin1_ed / ed (bipartite U(1) S_tot^z sector Lanczos + Haldane/edge gaps, dim <= 650,000, up to L=14 in 3^14 space)",
@@ -2139,6 +2139,12 @@ class SpinModelSpec:
             return uniaxial_g_tensor_cubic(g_ab=self.g_ab, g_c=self.g_c)
         return np.diag([float(self.g_ab), float(self.g_ab), float(self.g_c)])
 
+    def _g_text(self) -> str:
+        """The g tensor of the field term in words."""
+        if not isinstance(self.metadata, Mapping) or self.metadata.get("g_tensor_override") is None:
+            return f"g_ab={self.g_ab:.3f}, g_c={self.g_c:.3f}"
+        return "g=(" + ", ".join("(" + ", ".join(f"{x:.3f}" for x in row) + ")" for row in self.resolved_g_tensor()) + ")"
+
     def _g_tensor_given(self) -> bool:
         """Whether the specification says something about the g tensor of the field term (a value of 1 as well)."""
         if isinstance(self.metadata, Mapping) and self.metadata.get("g_tensor_override") is not None:
@@ -2387,7 +2393,8 @@ class SpinModelSpec:
                 elif self.resolved_tj_dims()[2] >= 2:
                     s += " (<ij>: in the planes and between the layers)"
             if tm.include_three_site and tm.U_eff is not None:
-                s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}, wedges={len(tm.three_site_triples)})"
+                scale = f", scale={tm.three_site_scale:.4f}" if tm.three_site_scale != 1.0 else ""
+                s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}{scale}, wedges={len(tm.three_site_triples)})"
             for axis, h_a in zip("zxy", np.roll(float(self.mu_b) * (np.asarray(self.resolved_b_cubic()) @ self.resolved_g_tensor()), 1)):
                 if abs(h_a) > 1e-15:  # on the axes of the specification; the object has its transverse field along x
                     s += f" {-h_a:+.4f} sum_i S_i^{axis}"
@@ -2479,6 +2486,8 @@ class SpinModelSpec:
                 s += f" {-s1.hz:+.4f} sum_i S_i^z"
             if abs(s1.hx) > 1e-15:
                 s += f" {-s1.hx:+.4f} sum_i S_i^x"
+            if abs(s1.hy) > 1e-15:
+                s += f" {-s1.hy:+.4f} sum_i S_i^y"
             sec_str = f"sector S_tot^z={s1.sz_target}" if s1.u1_sz_conserved else "full 3^L (hx != 0 breaks U(1)_Sz)"
             ak_tag = ", integrable AKLT VBS point (beta=1/3)" if s1.is_aklt_point else ""
             return f"{s}   [d=3 Spin-1 qutrit, L={s1.n_sites} sites, bc={s1.bc}, {sec_str}{ak_tag}]"
@@ -2532,7 +2541,7 @@ class SpinModelSpec:
             if abs(self.kappa) > 1e-15:
                 parts.append(f"{-self.kappa:+.4f} sum_<<ijk>> sigma_i^a sigma_j^c sigma_k^b")
             if b_mag > 1e-15:
-                parts.append(f"- {self.mu_b:.4f} sum_i ({bx:+.4f}, {by:+.4f}, {bz:+.4f})_cubic . (g S_i) [g_ab={self.g_ab:.3f}, g_c={self.g_c:.3f}]")
+                parts.append(f"- {self.mu_b:.4f} sum_i ({bx:+.4f}, {by:+.4f}, {bz:+.4f})_cubic . (g S_i) [{self._g_text()}]")
             return f"H = {' + '.join(parts)}   [S = sigma/2; K>0 AFM, K<0 FM]"
         if self.family == "toric_code_2d":
             s = f"H = {-self.Je:+.4f} sum_v A_v {-self.Jm:+.4f} sum_p B_p"
@@ -2548,7 +2557,8 @@ class SpinModelSpec:
                 s += f" + ({self.Dm[0]:+.4f},{self.Dm[1]:+.4f},{self.Dm[2]:+.4f}).(S_i x S_j)"
             s += " ]"
             if b_mag > 1e-15:
-                s += f" - sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).S_i"
+                hx, hy, hz = float(self.mu_b) * (np.asarray((bx, by, bz)) @ self.resolved_g_tensor())
+                s += f" - sum_i ({hx:+.4f},{hy:+.4f},{hz:+.4f}).S_i"
             return s + "   [S = sigma/2]"
         if self.is_custom_fermion_lattice:
             fg = self.to_fermion_graph()
@@ -2591,7 +2601,7 @@ class SpinModelSpec:
             if any(abs(d) > 1e-15 for d in fm2.Dm):
                 s += f" + sum_<ij> ({fm2.Dm[0]:+.4f},{fm2.Dm[1]:+.4f},{fm2.Dm[2]:+.4f}).(S_i x S_j)"
             if b_mag > 1e-15:
-                s += f" - {fm2.mu_b:.4f} sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).(g S_i)"
+                s += f" - {fm2.mu_b:.4f} sum_i ({bx:+.4f},{by:+.4f},{bz:+.4f}).(g S_i) [{self._g_text()}]"
             return f"{s}   [{fm2.geometry_tag}, P={fm2.n_sites}, bc=({fm2.bc_x},{fm2.bc_y}), S = sigma/2]"
         kx, ky, kz = self.resolved_kitaev_couplings()
         return f"H = sum_<ij>_gamma ({kx:+.4f},{ky:+.4f},{kz:+.4f})_gamma S_i^gamma S_j^gamma   [3D (10,3)b hyperhoneycomb, S = sigma/2]"
@@ -2879,7 +2889,7 @@ class SpinModelSpec:
             items.append(
                 {
                     "parameter": "Magnetic field direction & g-tensor",
-                    "resolved_value": f"B_cubic = ({bx:+.5f}, {by:+.5f}, {bz:+.5f}), |B| = {b_mag:.5f}, g_ab = {self.g_ab:.3f}, g_c = {self.g_c:.3f}, mu_B = {self.mu_b:.3f}",
+                    "resolved_value": f"B_cubic = ({bx:+.5f}, {by:+.5f}, {bz:+.5f}), |B| = {b_mag:.5f}, {self._g_text().replace('=', ' = ')}, mu_B = {self.mu_b:.3f}",
                     "explicitly_specified": bool({"h111", "B_cubic", "B_cryst", "B_spherical_cryst"} & exp),
                     "confirm_if_ambiguous": "Confirm field axis (out-of-plane [111] || c* vs in-plane a=[1,1,-2]/sqrt(6) or b=[-1,1,0]/sqrt(2)) and whether g-tensor anisotropy (g_ab, g_c) is intended.",
                 }
@@ -3054,9 +3064,12 @@ class SpinModelSpec:
                     inputs[name] = data[name]
             spec = cls(**inputs, metadata=metadata, _given=given)
             shown = spec.to_dict()
+            others = {"J": "J_dimer", "bc_x": "boundary", "bc_y": "boundary", "sz_target": "two_sz"}
             for name in ("J", "l2", "n_layers", "bc_x", "bc_y", "sz_target"):  # in the file also if not given; a change can make them wrong
                 old, new = data.get(name), shown[name]
-                if name in given.inputs or old is None or new is None or _edited(old, given.values[name]) or not _edited(old, new):
+                if name in given.inputs or others.get(name) in spec._given.inputs or old is None or new is None:
+                    continue
+                if _edited(old, given.values[name]) or not _edited(old, new):
                     continue
                 try:
                     with warnings.catch_warnings():
@@ -3066,7 +3079,8 @@ class SpinModelSpec:
                 except ValueError:
                     continue
                 if matters and not _edited(old, unchanged[name]):
-                    note = f"{name}={old!r} of the saved specification is not used: it was not given, and with the changed entries it is {new!r}."
+                    now = "follows from U" if name == "J" and spec.is_tj_lattice and "U" in spec._given.inputs else f"is {new!r}"
+                    note = f"{name}={old!r} of the saved specification is not used: it was not given, and with the changed entries it {now}."
                     spec._unused_input_notes = (*spec._unused_input_notes, note)
                     warnings.warn(note, UserWarning, stacklevel=2)
         derived = {"P": spec.P, "local_hilbert_dim": spec.local_hilbert_dim, "B_cubic_resolved": list(spec.resolved_b_cubic())}
@@ -3125,6 +3139,12 @@ class SpinModelSpec:
         # nothing for the names that `to_dict` does not write: where they are in a file, they were added to it
         values = {name: before.get(name, None if name in only_read else inputs.get(name)) for name in defaults}
         return _GivenInputs(inputs, values={**values, "family": _canonical_family(before["family"])}, markers=markers)
+
+    def _metadata_without(self, name: str) -> Dict[str, Any]:
+        """The change that takes an input of the t-J model out of the metadata as well, if it was given there."""
+        if not self.is_tj_lattice or name not in _TJ_INPUTS_IN_METADATA or name not in self.metadata:
+            return {}
+        return {"metadata": {key: value for key, value in self.metadata.items() if key != name}}
 
     def with_param(self, param_name: str, value: float | None) -> "SpinModelSpec":
         """
@@ -3188,14 +3208,15 @@ class SpinModelSpec:
                 )
             if p not in _SCANNED_INPUTS:
                 raise ValueError(f"Unsupported scan parameter {param_name!r}")
-            return replace(self, **dict.fromkeys(next((pair for pair in _NAMES_OF_ONE_INPUT if p in pair), (p,))))
+            changes: Dict[str, Any] = dict.fromkeys(next((pair for pair in _NAMES_OF_ONE_INPUT if p in pair), (p,)))
+            return replace(self, **changes, **self._metadata_without(p))
         if vector is not None:
             components = list(getattr(self, vector) or (0.0, 0.0, 0.0))
             components[axis] = float(value)
             return replace(self, **{vector: tuple(components)})
         if p not in _SCANNED_INPUTS:
             raise ValueError(f"Unsupported scan parameter {param_name!r}")
-        changes: Dict[str, Any] = {p: _whole_number(p, value) if p in _WHOLE_NUMBERS else float(value)}
+        changes = {p: _whole_number(p, value) if p in _WHOLE_NUMBERS else float(value)}
         if p == "include_three_site":
             changes[p] = bool(value)
         elif p == "sz_target" and float(value).is_integer():
@@ -3211,7 +3232,7 @@ class SpinModelSpec:
         elif p == "n_holes" and self.is_tj_lattice:  # the number of holes and that of the electrons are one input
             changes.update(n_up=None, n_down=None, n_elec=None)
         elif p in ("n_elec", "n_up", "n_down"):
-            changes["n_holes"] = None
+            changes.update(n_holes=None, **self._metadata_without("n_holes"))
         elif p == "delta_eps_inner" and self.is_tj_lattice and not self._tj_from_bond_list() and self.resolved_tj_dims()[2] == 3:
             changes["layer_potentials"] = None  # beside them the potential of the inner layer would have no effect
         return replace(self, **changes)
@@ -4014,8 +4035,8 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "optimize_1d_ordering": graph and not tj,
         "spectral_eta": fam in ("anderson_impurity_1d", "periodic_anderson_1d"),
         "eta": fam in ("anderson_impurity_1d", "periodic_anderson_1d"),
-        "g_ab": not no_spin,
-        "g_c": not no_spin,
+        "g_ab": not no_spin and meta.get("g_tensor_override") is None,
+        "g_c": not no_spin and meta.get("g_tensor_override") is None,
         "mu_b": not no_spin,
         "num_spins": spec.num_spins == (spec.l1 * spec.l2 if fam == "hubbard_2d" else n_count),
         "l1": (not graph or empty_list) and not tilted and not (chain and n_count is not None and int(n_count) != spec.l1),
@@ -5124,7 +5145,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             "assumption_checklist": spec.assumption_checklist(),
             "conventions": {
                 "spin_operator": "Spin-1 S^alpha in C^{3x3} (d = 3 qutrit basis |+1>, |0>, |-1>; S(S+1) = 2)",
-                "zeeman_term": "+D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x",
+                "zeeman_term": "+D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x - hy sum_i S_i^y",
                 "crystallographic_axes": "1D chain spin axes (x, y, z)",
                 "energy_units": "Dimensionless units of the Spin-1 exchange J (AKLT VBS point: beta_bq = 1/3)",
             },

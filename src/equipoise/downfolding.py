@@ -2081,6 +2081,7 @@ def build_lattice_spec_from_downfolding(
         if np.max(np.abs(uniaxial_g_tensor_cubic(float(g_ab), float(g_c)) - od.g_tensor)) > 1.0e-6 * np.max(np.abs(od.g_tensor)):
             # `g_ab`, `g_c` hold only the part that is uniaxial about [111]: the field term needs the whole tensor, as the moments do.
             provenance_meta["g_tensor_override"] = [[float(x) for x in g_row] for g_row in od.g_tensor]
+            del spec_kwargs["g_ab"], spec_kwargs["g_c"]
         # Support bond-directional Kx, Ky, Kz if x, y, z bonds were individually downfolded on kitaev_honeycomb
         if fam_raw in ("kitaev_honeycomb", "kitaev", "kitaev_2d") and all(
             ax in nn_bonds for ax in ("x", "y", "z")

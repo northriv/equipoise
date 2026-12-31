@@ -32,7 +32,7 @@ without forcing artificial qubit encodings:
 3. `Spin1HaldaneChain` & Analytical AKLT Cross-Validation (`aklt_exact_mps_tensors`):
    - Solves the Spin-1 bilinear-biquadratic chain with single-ion anisotropy and fields:
        H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ]
-           + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x
+           + D sum_i (S_i^z)^2 - hz sum_i S_i^z - hx sum_i S_i^x - hy sum_i S_i^y
    - Evaluates all 5 Symmetry-Protected Topological (SPT) Haldane / AKLT diagnostics:
      * Haldane bulk excitation gap `haldane_gap` (PBC: E_0(S^z=1) - E_0(S^z=0);
        OBC: E_0(S^z=2) - E_0(S^z=1) above the 4-fold open-edge manifold),
@@ -1119,7 +1119,7 @@ class Spin1HaldaneChain:
     """
     Spin-1 (`d = 3`, qutrit) Bilinear-Biquadratic Chain with Single-Ion Anisotropy and Magnetic Fields:
       H = sum_{<ij>} J [ S_i . S_j + beta_bq (S_i . S_j)^2 ]
-          + D sum_{i=0}^{L-1} (S_i^z)^2 - hz sum_{i=0}^{L-1} S_i^z - hx sum_{i=0}^{L-1} S_i^x
+          + D sum_{i=0}^{L-1} (S_i^z)^2 - hz sum_{i=0}^{L-1} S_i^z - hx sum_{i=0}^{L-1} S_i^x - hy sum_{i=0}^{L-1} S_i^y
 
     Special Physical Regimes:
       - `beta_bq = 0.0, D = 0.0`: Spin-1 antiferromagnetic Heisenberg Haldane chain

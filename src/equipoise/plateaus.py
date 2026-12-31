@@ -53,7 +53,7 @@ variational magnetization-plateau diagnostics:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from itertools import combinations
 import math
@@ -3164,19 +3164,16 @@ def scan_field_magnetization(
     s_along_z = float(np.hypot(s_ax[0], s_ax[1])) <= 1.0e-12
     solved: List[Tuple[float, float, str]] = []  # energy, variance and solver of every S^z of a model of electrons
 
+    other_fields: Dict[str, Any] = dict.fromkeys(("h111", "B_cryst", "B_spherical_cryst"))
     for idx_f, h_val in enumerate(f_arr):
         transverse = not s_along_z and h_val != 0.0
         if sectors is not None and not transverse and not in_plane_d:
             # A field along z only shifts the energies of the sectors, so one solution of each is enough.
             n_elec, all_two_sz = sectors
             for two_sz in all_two_sz[len(solved) :]:
-                d_sp = {**base_sp.to_dict(), **dict.fromkeys(("n_up", "n_down", "hx", "hz", "h111", "B_cryst", "B_spherical_cryst"))}
-                for key in ("P", "B_cubic_resolved", "local_hilbert_dim", "sz_target"):
-                    d_sp.pop(key, None)
-                d_sp.update(B_cubic=(0.0, 0.0, 0.0), n_elec=n_elec, two_sz=two_sz)
-                one = run_experiment(
-                    SpinModelSpec.from_dict(d_sp), solver=solver, chi_max=chi_max, n_sweeps=n_sweeps, compute_gap=False, seed=seed
-                )
+                changes = {**other_fields, "B_cubic": (0.0, 0.0, 0.0), "n_up": None, "n_down": None, "sz_target": None}
+                sector_sp = replace(base_sp, **changes, n_elec=n_elec, two_sz=two_sz)
+                one = run_experiment(sector_sp, solver=solver, chi_max=chi_max, n_sweeps=n_sweeps, compute_gap=False, seed=seed)
                 obs = one["observables"]
                 solved.append((float(obs["energy"]), float(obs.get("energy_variance", 0.0) or 0.0), str(one["solver"])))
             s_z = 0.5 * np.asarray(all_two_sz, dtype=np.float64)
@@ -3187,29 +3184,22 @@ def scan_field_magnetization(
             m_over_msat.append(float(s_ax[2] * np.mean(s_z[lowest]) / s_z[-1]) if s_z[-1] > 0.0 else float("nan"))
             chosen_solver = solved[lowest[0]][2]
             continue
-        d_sp = base_sp.to_dict()
-        d_sp.pop("P", None)
-        d_sp.pop("B_cubic_resolved", None)
-        d_sp.pop("local_hilbert_dim", None)
-        d_sp["h111"] = None
-        d_sp["B_cryst"] = None
-        d_sp["B_spherical_cryst"] = None
-        d_sp["B_cubic"] = (float(h_val * u_ax[0]), float(h_val * u_ax[1]), float(h_val * u_ax[2]))
+        changes = {**other_fields, "B_cubic": (float(h_val * u_ax[0]), float(h_val * u_ax[1]), float(h_val * u_ax[2]))}
         if sectors is not None:  # S_tot^z is not conserved: only the electron number is kept
-            d_sp.update(n_up=None, n_down=None, two_sz=None, sz_target=None, n_elec=sectors[0])
+            changes.update(n_up=None, n_down=None, two_sz=None, sz_target=None, n_elec=sectors[0])
         # Spin-1 chains solve one S^z sector at a time: compare all of them for a field along z, none otherwise
         if base_sp.is_spin1:
             n_s1 = int(base_sp.resolved_n_sites()) - len(base_sp.vacancy_sites or ())
-            d_sp["two_sz"] = None
+            changes["two_sz"] = None
             sector_list: List[Any] = [None] if transverse else sorted(range(-n_s1, n_s1 + 1), key=abs)
         else:
             sector_list = ["as given"]
         res = None
         for sec in sector_list:
             if sec != "as given":
-                d_sp["sz_target"] = sec
+                changes["sz_target"] = sec
             cand = run_experiment(
-                SpinModelSpec.from_dict(d_sp),
+                replace(base_sp, **changes),
                 solver=solver,
                 chi_max=chi_max,
                 n_sweeps=n_sweeps,
