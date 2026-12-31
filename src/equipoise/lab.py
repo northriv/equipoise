@@ -3014,6 +3014,8 @@ class SpinModelSpec:
         The specification of a dictionary that was written by hand, by `to_dict` or by `dataclasses.asdict`. In a saved one, entries that were
         changed, emptied or removed are changes of the given inputs, with the rules of `dataclasses.replace`.
         """
+        import warnings
+
         data = dict(data)
         if data.get("family", data.get("model", "")) is None:
             raise ValueError("Unknown model family None: family cannot be None.")
@@ -3051,6 +3053,22 @@ class SpinModelSpec:
                 elif _edited(data[name], before):
                     inputs[name] = data[name]
             spec = cls(**inputs, metadata=metadata, _given=given)
+            shown = spec.to_dict()
+            for name in ("J", "l2", "n_layers", "bc_x", "bc_y", "sz_target"):  # in the file also if not given; a change can make them wrong
+                old, new = data.get(name), shown[name]
+                if name in given.inputs or old is None or new is None or _edited(old, given.values[name]) or not _edited(old, new):
+                    continue
+                try:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore")
+                        unchanged = cls(**given.values, metadata=metadata, _given=given).to_dict()  # files of older versions show other defaults
+                        matters = f"{name}=" not in " ".join(replace(spec, **{name: old})._unused_input_notes)
+                except ValueError:
+                    continue
+                if matters and not _edited(old, unchanged[name]):
+                    note = f"{name}={old!r} of the saved specification is not used: it was not given, and with the changed entries it is {new!r}."
+                    spec._unused_input_notes = (*spec._unused_input_notes, note)
+                    warnings.warn(note, UserWarning, stacklevel=2)
         derived = {"P": spec.P, "local_hilbert_dim": spec.local_hilbert_dim, "B_cubic_resolved": list(spec.resolved_b_cubic())}
         for name, value in derived.items():
             if asked[name] is None or (type(asked[name]) is type(value) and asked[name] == value):
@@ -3060,8 +3078,6 @@ class SpinModelSpec:
             except (TypeError, ValueError):  # text, or a list of unequal lists
                 same = False
             if not same and (name not in saved or _edited(asked[name], saved[name])):
-                import warnings
-
                 note = f"{name}={asked[name]!r} is not used: it follows from the other inputs and is {value!r}."
                 spec._unused_input_notes = (*spec._unused_input_notes, note)
                 warnings.warn(note, UserWarning, stacklevel=2)
@@ -3106,7 +3122,8 @@ class SpinModelSpec:
                     inputs[name] = value
         if name_in == "tj_1d" or ("family" not in saved and name_in != _canonical_family(name_in)):
             markers["tj_dim_hint"] = "1d"
-        values = {name: before.get(name, inputs.get(name)) for name in defaults}
+        # nothing for the names that `to_dict` does not write: where they are in a file, they were added to it
+        values = {name: before.get(name, None if name in only_read else inputs.get(name)) for name in defaults}
         return _GivenInputs(inputs, values={**values, "family": _canonical_family(before["family"])}, markers=markers)
 
     def with_param(self, param_name: str, value: float | None) -> "SpinModelSpec":
@@ -3195,6 +3212,8 @@ class SpinModelSpec:
             changes.update(n_up=None, n_down=None, n_elec=None)
         elif p in ("n_elec", "n_up", "n_down"):
             changes["n_holes"] = None
+        elif p == "delta_eps_inner" and self.is_tj_lattice and not self._tj_from_bond_list() and self.resolved_tj_dims()[2] == 3:
+            changes["layer_potentials"] = None  # beside them the potential of the inner layer would have no effect
         return replace(self, **changes)
 
 
@@ -3228,6 +3247,10 @@ class _DefaultInt(int):
     """The same for integers."""
 
 
+class _DefaultStr(str):
+    """The same for text, also where the model shows another value than the given one: the boundary of `toric_code_2d` is always periodic."""
+
+
 def _plain_value(value: Any) -> Any:
     """`value` in the types that JSON knows: without NumPy arrays and numbers, and without the marks of numbers that were not given."""
     if isinstance(value, Mapping):
@@ -3237,7 +3260,10 @@ def _plain_value(value: Any) -> Any:
         return tuple(entries) if isinstance(value, tuple) else entries
     if isinstance(value, (np.ndarray, np.generic)):
         return _plain_value(value.tolist())
-    return float(value) if isinstance(value, _DefaultFloat) else int(value) if isinstance(value, _DefaultInt) else value
+    for kind, plain in ((_DefaultFloat, float), (_DefaultInt, int), (_DefaultStr, str)):
+        if isinstance(value, kind):
+            return plain(value)
+    return value
 
 
 def _edited(new: Any, old: Any) -> bool:
@@ -3360,8 +3386,8 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
 
     values = {name: getattr(self, name) for name in names if name not in ("metadata", "_given")}
     for name, value in values.items():
-        kind = {float: _DefaultFloat, int: _DefaultInt}.get(type(value))
-        if kind is not None and name not in inputs and name not in by_name:
+        kind = {float: _DefaultFloat, int: _DefaultInt, str: _DefaultStr}.get(type(value))
+        if kind is not None and name != "family" and (name not in inputs or (kind is _DefaultStr and inputs[name] != value)):
             values[name] = kind(value)
             setattr(self, name, values[name])
     inputs.update({name: values[name] for name in _LONG_LISTS if name in inputs})  # an entry that is changed in place counts in a copy

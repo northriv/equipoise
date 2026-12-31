@@ -301,6 +301,39 @@ def v42_9():
     for base, name in ((pair, "J"), (pair, "J_dimer"), (one, "J_dimer")):   # no coupling, no energy
         e = solve({**base, name: 0.})[0]; n += 1
         if e is None or abs(e) > 1e-9: bad.append(f"{base['family']}: {name} = 0 gives {e}, exact 0")
+    # entries of a list of bonds between two electrons: (site, site, value, kind), a hopping without a value of its own, a spin tensor, a bond from a site to itself
+    singlet = {"tj_lattice": lambda v, j: v-j, "custom_fermion_lattice": lambda v, j: (v-.75*j+u)/2-np.hypot((v-.75*j-u)/2, 2.)}
+    for fam, exact in singlet.items():
+        base = dict(family=fam, **two, **({} if fam == "tj_lattice" else {"U": u})); tensor = dict(u=0, v=1, J=j, J_tensor=(f()*np.eye(3)).tolist())
+        for entries, want, key in (([(0, 1, v, "density")], exact(v, 0.), ""), ([(0, 1, j, "exchange")], exact(0., j), ""), ([(0, 1, v, "density"), (0, 1, j, "exchange")], exact(v, j), ""), ([tensor], exact(0., j), "J_tensor"), ([dict(u=0, v=1, J=j), (1, 1, f())], exact(0., j), "(1, 1)")):
+            e, said = solve({**base, "custom_bonds": entries}); n += 1
+            if e is not None and (abs(e-want) > 1e-9 or key not in said): bad.append(f"{fam} with the bonds {entries}: energy {e:.6f}, exact {want:.6f}, {'nothing is said' if not said else said}")
+    t = f(); single = dict(family="tj_lattice", n_sites=2, n_elec=1)
+    for more, want, key in ((dict(t=t, custom_hoppings=[dict(u=0, v=1)]), t, ""), (dict(custom_hoppings=[(0, 1, t, 2*t)]), None, ""), (dict(custom_hoppings=[(0, 1, t, t)]), t, ""), (dict(custom_hoppings=[(0, 1, t), (1, 1, f())]), t, "(1, 1)")):
+        e, said = solve({**single, **more}); n += 1
+        if (e is not None and want is None) or (e is not None and (abs(e+want) > 1e-9 or key not in said)): bad.append(f"one electron with {more}: energy {e:.6f}, exact {'none, the t-J model has one t for both spins' if want is None else round(-want, 6)}, {'nothing is said' if not said else said}")
+    # a term that acts on nothing: D without a bond (in the plane all S^z are solved together; one electron up and one down have no energy in a field along z), the pinning field of a label that no site has
+    b, h = f(), f(1., 2.); alone = dict(family="tj_lattice", l1=3, l2=1, bc_x="open", vacancy_sites=(1,), hz=h); e, said = solve({**alone, "Dm": (b, 0., 0.)}); n += 1
+    if e is None or abs(e) > 1e-9 or "Dm" not in said: bad.append(f"t-J model without a pair of neighbours, Dm in the plane and a field along z: energy {e}, exact 0, {'nothing is said' if not said else said}")
+    e0 = solve(G["spin"])[0]
+    for label in (0, 7):
+        e, said = solve({**G["spin"], "pinning_field": h, "pinning_sublattice": label}); n += 1
+        if (abs(e-e0) < 1e-9) != ("pinning_field" in said): bad.append(f"pinning field on the sites with the label {label}: energy {e:.6f}, {e0:.6f} without it, {'nothing is said' if not said else said}")
+    # a copy with changes, and a saved model that was edited, are the model with these inputs
+    chain = dict(family="heisenberg_xyz_chain", n_sites=3, J=1., bc_x="open"); hole = dict(family="tj_lattice", l1=3, l2=1, bc_x="open"); hz, hx = f(1., 2.), f()
+    for base, change in ((dict(family="tj_1d", l1=4, J=j), dict(family="tj_2d", l1=2, l2=2)), (dict(family="bilayer_tj", l1=2, l2=1, J=j), dict(family="tj_2d")), (dict(family="spin1_haldane_chain", n_sites=3), dict(family="heisenberg_xyz_chain")),
+                         ({**chain, "hz": hz}, dict(h111=hx)), ({**chain, "h111": hz}, dict(hz=hx)), ({**chain, "hz": hz}, dict(B_cryst=(0., hx, 0.))), ({**hole, "metadata": {"n_holes": 2}}, dict(n_holes=None)), ({**hole, "metadata": {"n_holes": 2}}, dict(n_holes=1))):
+        new = {**base, **change}; new = {**new, "metadata": {}} if "n_holes" in change else new; want = solve({k: x for k, x in new.items() if x is not None})[0]; spec = _spec(**base)
+        ways = {"replace": lambda: dataclasses.replace(spec, **change), "an edited file": lambda: _from({**spec.to_dict(), **change})}
+        if len(change) == 1 and isinstance(next(iter(change.values())), float): ways["with_param"] = lambda: spec.with_param(*next(iter(change.items())))
+        for way, copy in ways.items():
+            n += 1
+            try: e = run_experiment(copy(), solver="ed", compute_gap=False)["observables"]["energy"]
+            except ValueError: e = np.nan
+            if not abs(e-want) < 1e-9: bad.append(f"{base} with {change}, {way}: energy {e:.6f}, the constructor gives {want:.6f}")
+    for given in (dict(family="tj_1d", l1=4, n_holes=1.5), dict(family="hubbard_1d", n_sites=4, n_up=1.5, n_down=1), dict(family="spin1_haldane_chain", n_sites=3, sz_target=.5)):   # half an electron
+        e = solve(given)[0]; n += 1
+        if e is not None: bad.append(f"{given} is accepted (energy {e:.6f})")
     return _report(bad, n)
 
 @check("V42-10", "own operators of the t-J model (electrons without double occupancy): D.(S_i x S_j) acts on the nearest neighbours in the planes and between the layers, whatever J, J_prime and J_perp are; on given bonds on those with an exchange")
@@ -452,6 +485,19 @@ def v42_11():
         try: got = run_ftlm_thermodynamics(s, [T], method="exact_full").internal_energy_per_site_meV[0]
         except TypeError: got = np.nan   # a model object was not accepted
         compare(f"4 spins with a field on each of them, {name}, energy per spin", got, U/4, 1e-8)
+    # two sites have one bond, also with a periodic boundary: two spins 1, two bosons
+    b = f(2., 4.); two = dict(n_sites=2, bc_x="periodic"); H = J*sum(np.kron(a, a) for a in S3); ground = lambda **k: run_experiment(_spec(**k), solver="ed", compute_gap=False)["observables"]["energy"]
+    compare("two spins 1 with a periodic boundary", ground(family="spin1_haldane_chain", J=J, **two), np.linalg.eigvalsh(H)[0], 1e-9)
+    compare("two bosons on two sites with a periodic boundary", ground(family="bose_hubbard_1d", U=b, t=1., n_bosons=2, n_max=2, **two), (b-np.hypot(b, 4.))/2, 1e-9)
+    # impurity and one site of a bath, all electron numbers together, couplings in meV and in K
+    from equipoise.dmft import solve_finite_t_anderson_impurity
+    E = Electrons(2); lev, hyb, ub, hi, hz = f(-2., -1.), f(), f(), f(-.3, .3), f(.2, .5); up_dn = [E.N[2*i]@E.N[2*i+1] for i in range(2)]; bath = ub*up_dn[1]
+    for unit, given in ((1., dict(g_ab=1.3, g_c=gc)), (1., dict(g_ab=1., g_c=1.)), (KB, {})):
+        H = lev*(E.N[0]+E.N[1])+b*up_dn[0]+bath+E.hop(0, 1, -hyb)-hi*E.S[0][2]; field = given.get("g_c", 1.)*hz; S_z = E.total()[2]; g2 = given.get("g_c", 2.)**2*EMU
+        _, m, chi = _gibbs(H-field*S_z, [E.N[0]+E.N[1], up_dn[0], E.S[0][2], S_z], beta); free = _gibbs(bath-field*E.S[1][2], [E.S[1][2]], beta)[2][0, 0]
+        spec = _spec(family="anderson_impurity_1d", n_sites=2, bc_x="open", U=b/unit, U_bath=ub/unit, eps_f=lev/unit, V_hyb=hyb/unit, hz_imp=hi/unit, hz=hz/unit, metadata={"energy_unit": "K" if unit < 1 else "meV"}, **given); o = solve_finite_t_anderson_impurity([T], spec=spec, method="exact_sector_lehmann", n_matsubara=8)
+        compare(f"impurity in a field, {given or 'no g'}, couplings in {'K' if unit < 1 else 'meV'}, occupations", [o.impurity_occupancy[0], o.impurity_double_occupancy[0]], m[:2], 1e-8)
+        compare("the same, susceptibility of the impurity site and change of the total one", [o.chi_f_local_kubo_emu_per_mol[0], o.chi_imp_incremental_emu_per_mol[0]], [g2*chi[2, 2], g2*(chi[3, 3]-free)], 1e-8)
     for given, want in ((dict(family="custom_spin_lattice", custom_bonds=[(0, 1, 1.), (1, 2, 1.)]), [3]), (dict(family="heisenberg_xyz_chain", n_sites=4), [4]), (dict(family="tj_lattice", l1=2, l2=1, n_layers=2), [2, 1, 2])):
         got = run_experiment(_spec(**given), solver="ed", compute_gap=False)["certificate"]["finite_size_constraints"]["dimensions"]; n += 1
         if got != want: bad.append(f"certificate of {given['family']}: lengths {got}, not {want}")

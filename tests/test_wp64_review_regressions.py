@@ -1162,12 +1162,39 @@ class TestCopies(unittest.TestCase):
         for copy_ in (electrons.with_param("n_holes", 1), dataclasses.replace(electrons, n_holes=1)):
             np.testing.assert_allclose(self.numbers(copy_), self.numbers(electrons), rtol=0, atol=1e-9)
             self.assertIn("n_holes=1 are not used", " ".join(copy_._unused_input_notes))
+        # A scan of the inner layer replaces given potentials of three layers; two layers have no inner one, and they lost their potentials
+        for layers, potentials in ((3, (0.1, 0.9, -0.2)), (2, (0.0, 1.5))):
+            base = dict(family="tj_lattice", l1=2, l2=1, bc_x="open", n_layers=layers, n_elec=3, J=0.4)
+            spec = SpinModelSpec(**base, layer_potentials=potentials)
+            copy_ = spec.with_param("delta_eps_inner", 0.6)
+            want = SpinModelSpec(**base, delta_eps_inner=0.6) if layers == 3 else spec
+            np.testing.assert_allclose(self.numbers(copy_), self.numbers(want), rtol=0, atol=1e-9)
+            self.assertEqual("delta_eps_inner=0.6 are not used" in " ".join(copy_._unused_input_notes), layers == 2)
         # `allow_zero_J` in the metadata belongs to the J = 0 that it was given with
         pair = dict(family="tj_lattice", l1=2, l2=1, bc_x="open", U=8.0, n_elec=2)
         zero = SpinModelSpec(**pair, J=0.0, metadata={"allow_zero_J": True})
         for copy_ in (dataclasses.replace(zero, J=None), zero.with_param("J", None)):
             np.testing.assert_allclose(self.numbers(copy_), self.numbers(SpinModelSpec(**pair)), rtol=0, atol=1e-9)
         self.assertAlmostEqual(self.numbers(zero)[-1] - self.numbers(SpinModelSpec(**pair, J=0.0))[-1], 0.0, places=9)
+
+    def test_a_given_value_that_the_model_already_shows(self) -> None:
+        """`toric_code_2d` shows a periodic boundary, `hubbard_2leg` two legs. The same value, given with another model, was lost."""
+        toric, plane = dict(family="toric_code_2d", l1=2, l2=2), dict(l1=2, l2=2)
+        for base, change, want in (
+            (toric, dict(family="kitaev_honeycomb", bc_x="periodic"), dict(plane, bc_x="periodic")),
+            (dict(toric, bc_x="open"), dict(family="kitaev_honeycomb", bc_x="periodic"), dict(plane, bc_x="periodic")),
+            (dict(toric, boundary="open"), dict(family="kitaev_honeycomb", bc_x="periodic", bc_y="periodic"), dict(plane, boundary="periodic")),
+            (dict(toric, bc_x="open"), dict(family="kitaev_honeycomb"), dict(plane, bc_x="open")), (toric, dict(family="kitaev_honeycomb"), plane),
+            (dict(family="hubbard_2leg", l1=2), dict(family="triangular_2d", l2=2), plane), (dict(family="bilayer_tj", **plane), dict(family="tj_2d", n_layers=2), dict(plane, n_layers=2)),
+            (dict(family="tj_2d", **plane), dict(family="triangular_2d", J=0.4), dict(plane, J=0.4)),
+        ):  # fmt: skip
+            spec, want = SpinModelSpec(**base), SpinModelSpec(family=change["family"], **want)
+            for way, found in (("replace", dataclasses.replace(spec, **change)), ("twice", dataclasses.replace(dataclasses.replace(spec), **change))):
+                with self.subTest(base=base, change=change, way=way):
+                    self.assertEqual((found.bc_x, found.bc_y, found.l1, found.l2, found.P), (want.bc_x, want.bc_y, want.l1, want.l2, want.P))
+                    self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
+                    if want.P <= 8:
+                        np.testing.assert_allclose(self.numbers(found), self.numbers(want), rtol=0, atol=1e-9)
 
     def test_couplings_of_the_rungs_in_a_file(self) -> None:
         """The rungs of a ladder take `J` and `V_intra`: a file showed a default of `J_perp` that is not used."""
@@ -1337,6 +1364,54 @@ class TestFilesAndFlags(unittest.TestCase):
         for name, value in (("Dm", (0.0, 0.0, 0.5)), ("vacancy_sites", (1,)), ("B_cubic", (0.0, 0.0, 0.7))):  # arrays were a ValueError
             given = dict(chain, B_cubic=(0.0, 0.0, 0.3))
             self.compare(SpinModelSpec.from_dict({**SpinModelSpec(**given).to_dict(), name: np.array(value)}), **{**given, name: value})
+
+    def test_an_input_that_is_written_again(self) -> None:
+        """The file holds `J`, `B_cubic`, `bc_x` and `bc_y`. The same value under another name, `J_dimer`, `hz` or `boundary`, was lost."""
+        dimers, chain = dict(family="shastry_sutherland_2d", l1=1, l2=1), dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0)
+        spin1, impurity = dict(family="spin1_haldane_chain", n_sites=3), dict(family="anderson_impurity_1d", n_sites=3)
+        in_file = {
+            "J_dimer": ("J",), "Jz_dimer": ("Jz",), "J_inter": ("J_prime",), "Jz_inter": ("Jz_prime",), "D": ("D_aniso",), "beta": ("beta_bq",),
+            "eta": ("spectral_eta",), "hx": ("B_cubic",), "hz": ("B_cubic",), "boundary": ("bc_x", "bc_y"),
+        }  # fmt: skip
+        for base, first, written in (
+            (dimers, dict(J_dimer=0.9), dict(J_dimer=0.9)), (dimers, dict(J=0.9), dict(J_dimer=0.9)), (dimers, dict(Jz_dimer=0.5), dict(Jz_dimer=0.5)),
+            (dimers, dict(J_inter=0.7), dict(J_inter=0.7)), (dimers, dict(Jz_inter=0.6), dict(Jz_inter=0.6)), (impurity, dict(eta=0.2), dict(eta=0.2)),
+            (spin1, dict(D=0.3), dict(D=0.3)), (spin1, dict(D_aniso=0.3), dict(D=0.3)), (spin1, dict(beta=0.2), dict(beta=0.2)),
+            (chain, dict(hz=0.4), dict(hz=0.4)), (chain, dict(hx=0.3, hz=0.4), dict(hx=0.3, hz=0.4)), (chain, dict(B_cubic=(0.0, 0.0, 0.4)), dict(hz=0.4)),
+            (chain, dict(boundary="periodic"), dict(boundary="periodic")), (chain, dict(bc_x="periodic"), dict(boundary="periodic")),
+            (dimers, dict(boundary="open"), dict(boundary="open")), (dimers, dict(bc_y="open"), dict(boundary="open")),
+        ):  # fmt: skip
+            data, old = saved(SpinModelSpec(**base, **first)), {name for other in written for name in in_file[other]}
+            ways = {
+                "in place of the old entry": SpinModelSpec.from_dict({**{k: v for k, v in data.items() if k not in old}, **written}),
+                "beside the old entry": SpinModelSpec.from_dict({**data, **written}),
+            }
+            if {*written} <= {"boundary", "hx", "hz", "D", "beta", "eta"}:
+                ways["flags"] = from_flags(data, *(f"--{name}={value}" for name, value in written.items()))
+            for way, found in ways.items():
+                with self.subTest(base=base, first=first, written=written, way=way):
+                    self.compare(found, **base, **written)
+
+    def test_values_that_were_shown_but_not_given(self) -> None:
+        """A file of the t-J model says `J: 0.4`. With another model in the file the default is 1; nothing said that 0.4 is not used."""
+        triangle, chain = dict(family="triangular_2d", l1=2, l2=2), dict(family="hubbard_1d", n_sites=4)
+        for given, edits, unused in (
+            (dict(family="tj_2d", l1=2, l2=2), triangle, ["J=0.4"]), (dict(family="tj_2d", l1=2, l2=2, J=0.4), triangle, []),
+            (dict(family="toric_code_2d", l1=2, l2=2), dict(family="kitaev_honeycomb"), ["bc_x='periodic'"]), (dict(triangle), dict(family="kagome_2d"), []),
+            (dict(family="hubbard_2leg", l1=2), dict(family="hubbard_1d", n_sites=4), []), (dict(family="hubbard_2leg", l1=2), triangle, ["J=0.0", "l2=2"]),
+            (dict(family="bilayer_tj", l1=2, l2=1), dict(family="tj_2d"), ["n_layers=2"]), (dict(family="bilayer_tj", l1=2, l2=1), dict(J=0.7), []),
+            (dict(chain, two_sz=2), dict(two_sz=4), ["sz_target=1.0"]), (dict(chain, two_sz=2), dict(two_sz=None), ["sz_target=1.0"]),
+            (dict(chain, two_sz=2), dict(two_sz=4, sz_target=2), []), (dict(chain, sz_target=1), dict(two_sz=4), []),
+        ):  # fmt: skip
+            with self.subTest(given=given, edits=edits):
+                if "l2" in edits and "l2=2" in unused:
+                    edits = {k: v for k, v in edits.items() if k != "l2"}
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    found = SpinModelSpec.from_dict({**saved(SpinModelSpec(**given)), **edits})
+                named = [note.split(" of the saved specification is not used")[0] for note in found._unused_input_notes if "saved specification" in note]
+                self.assertEqual(named, unused)
+                self.assertEqual([str(w.message) for w in caught if "saved specification" in str(w.message)], [n for n in found._unused_input_notes if "saved" in n])
 
     def test_files_of_older_versions(self) -> None:
         """The files were written by v0.17.1, v0.18.0 and `8678f3b`. The first recorded sizes and boundaries as given that were not."""
