@@ -85,6 +85,7 @@ from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _compute_si_moriya_nmr_t1,
     _extract_lattice_geometry,
+    _q_vectors_like_positions,
     _resolve_component_indices,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -3969,17 +3970,7 @@ class SymmetryReducedSolver:
             auto_srcs = tuple(range(n_s))
         if dyn_dec.site_positions.shape[0] == n_s:
             pos = dyn_dec.site_positions
-        qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
-        if qs.ndim == 1:
-            qs = qs[:, None]
-        if qs.shape[1] != pos.shape[1]:
-            # Pad/slice matching active spatial coordinates (e.g. 2D lattice with 3D q = (qx, qy, 0))
-            d_min = min(qs.shape[1], pos.shape[1])
-            pos_use = pos[:, :d_min]
-            qs_use = qs[:, :d_min]
-        else:
-            pos_use = pos
-            qs_use = qs
+        qs = _q_vectors_like_positions(q_vectors, q_def, pos)
 
         comp_names, comp_idxs = _resolve_component_indices(components)
         is_mag_obs = str(observable).strip().lower().startswith("mag")
@@ -4027,7 +4018,7 @@ class SymmetryReducedSolver:
             shifts: List[int] = []
             for ax, (L_ax, perm_ax) in enumerate(zip(dyn_dec.translation_periods, dyn_dec.translation_perms)):
                 # Test phase ratio across all sites via translation of phase vector ph[j] = exp(-i q . r_j)
-                ph = np.exp(-1.0j * (pos_use @ q_vec))
+                ph = np.exp(-1.0j * (pos @ q_vec))
                 # Under U_tau O_q U_tau^dag = sum_j ph[j] O_{tau(j)}: coefficient of O_{tau(j)} is ph[j],
                 # while in O_q coefficient of O_{tau(j)} is ph[tau(j)] -> ratio = ph[j] / ph[tau(j)] = exp(+i q . a_ax)!
                 ratios = ph / ph[list(perm_ax)]
@@ -4053,13 +4044,13 @@ class SymmetryReducedSolver:
         need_local_t1 = bool(has_nmr_req and hyperfine_bonds is None)
 
         # Build deduplicated evaluation wavevector batch `qs_eval`:
-        #   - indices `0 .. n_q - 1`: user/default `qs_use`
-        #   - `neg_q_eval_idx[iq]`: exact `-qs_use[iq]` for FDT `chi''(q, w) = 0.5 [S(q, w) - S^T(-q, -w)]`
+        #   - indices `0 .. n_q - 1`: user/default `qs`
+        #   - `neg_q_eval_idx[iq]`: exact `-qs[iq]` for FDT `chi''(q, w) = 0.5 [S(q, w) - S^T(-q, -w)]`
         #   - `bravais_eval_idx[m]`: complete `n_s`-point commensurate Bravais mesh when transitive 1-site torus
-        qs_eval_list: List[np.ndarray] = [qs_use[iq] for iq in range(n_q)]
+        qs_eval_list: List[np.ndarray] = [qs[iq] for iq in range(n_q)]
         neg_q_eval_idx = np.empty(n_q, dtype=np.int64)
         for iq in range(n_q):
-            q_neg = -qs_use[iq]
+            q_neg = -qs[iq]
             found_j = -1
             for jq, q_cand in enumerate(qs_eval_list):
                 if float(np.linalg.norm(q_cand - q_neg)) <= 1.0e-7:
@@ -4071,20 +4062,19 @@ class SymmetryReducedSolver:
                 neg_q_eval_idx[iq] = len(qs_eval_list)
                 qs_eval_list.append(q_neg)
 
-        q_def_2d = q_def[:, None] if q_def.ndim == 1 else q_def
-        q_def_use = q_def_2d[:, : pos_use.shape[1]]
+        q_def = _q_vectors_like_positions(None, q_def, pos)
         has_bravais_mesh = False
         bravais_eval_idx = np.empty(0, dtype=np.int64)
-        if dyn_dec.discovery.translation_group_order == n_s and q_def_use.shape[0] == n_s:
-            def_shifts = [_commensurate_q_shift(q_def_use[m]) for m in range(n_s)]
+        if dyn_dec.discovery.translation_group_order == n_s and q_def.shape[0] == n_s:
+            def_shifts = [_commensurate_q_shift(q_def[m]) for m in range(n_s)]
             if all(s is not None for s in def_shifts) and len(set(def_shifts)) == n_s:
                 has_bravais_mesh = True
                 bravais_eval_idx = np.empty(n_s, dtype=np.int64)
                 for m in range(n_s):
-                    ph_target = np.exp(-1.0j * (pos_use @ q_def_use[m]))
+                    ph_target = np.exp(-1.0j * (pos @ q_def[m]))
                     found_m = -1
                     for jq, q_cand in enumerate(qs_eval_list):
-                        ph_cand = np.exp(-1.0j * (pos_use @ q_cand))
+                        ph_cand = np.exp(-1.0j * (pos @ q_cand))
                         if float(np.max(np.abs(ph_cand - ph_target))) <= 1.0e-7:
                             found_m = jq
                             break
@@ -4092,9 +4082,9 @@ class SymmetryReducedSolver:
                         bravais_eval_idx[m] = found_m
                     else:
                         bravais_eval_idx[m] = len(qs_eval_list)
-                        qs_eval_list.append(q_def_use[m])
+                        qs_eval_list.append(q_def[m])
 
-        qs_eval = np.asarray(qs_eval_list, dtype=np.float64).reshape(len(qs_eval_list), pos_use.shape[1])
+        qs_eval = np.asarray(qs_eval_list, dtype=np.float64).reshape(len(qs_eval_list), pos.shape[1])
         n_q_eval = int(qs_eval.shape[0])
         n_loc_eff = len(auto_srcs) if (need_local_t1 and len(auto_srcs) > 0) else 0
         eye_loc_srcs = (
@@ -4147,7 +4137,7 @@ class SymmetryReducedSolver:
             km_partner = np.full((n_q_eval, n_k_sec), -1, dtype=np.int32)
             for iq in range(n_q_eval):
                 qv = qs_eval[iq]
-                ph_pos_mat[iq] = np.exp(-1.0j * (pos_use @ qv)) / math.sqrt(float(n_s))
+                ph_pos_mat[iq] = np.exp(-1.0j * (pos @ qv)) / math.sqrt(float(n_s))
                 dq_shift = _commensurate_q_shift(qv)
                 if dq_shift is not None:
                     for kid, k_n in enumerate(all_ks_cpp):
@@ -4235,7 +4225,7 @@ class SymmetryReducedSolver:
                 stm_check_stopped()
                 if iq < n_q_eval:
                     q_vec = qs_eval[iq]
-                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    ph_pos = np.exp(-1.0j * (pos @ q_vec)) / math.sqrt(float(n_s))
                     dq_shift = _commensurate_q_shift(q_vec)
                 else:
                     ph_pos = eye_loc_srcs[iq - n_q_eval]
@@ -4363,7 +4353,7 @@ class SymmetryReducedSolver:
                 stm_check_stopped()
                 if iq < n_q_eval:
                     q_vec = qs_eval[iq]
-                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    ph_pos = np.exp(-1.0j * (pos @ q_vec)) / math.sqrt(float(n_s))
                     dq_shift = _commensurate_q_shift(q_vec)
                 else:
                     ph_pos = eye_loc_srcs[iq - n_q_eval]
@@ -4513,7 +4503,7 @@ class SymmetryReducedSolver:
                 stm_check_stopped()
                 if iq < n_q_eval:
                     q_vec = qs_eval[iq]
-                    ph_pos = np.exp(-1.0j * (pos_use @ q_vec)) / math.sqrt(float(n_s))
+                    ph_pos = np.exp(-1.0j * (pos @ q_vec)) / math.sqrt(float(n_s))
                     dq_shift = _commensurate_q_shift(q_vec)
                 else:
                     ph_pos = eye_loc_srcs[iq - n_q_eval]
@@ -4574,7 +4564,7 @@ class SymmetryReducedSolver:
             _resolve_hyperfine_site_clusters,
             _scale_q_vectors_to_inv_angstrom,
         )
-        period_vecs_sym = tuple(_get_cluster_period_vectors(dyn_dec.original_spec, n_s, pos_use.shape[1]))
+        period_vecs_sym = tuple(_get_cluster_period_vectors(dyn_dec.original_spec, n_s, pos.shape[1]))
         is_ti_sym = _is_translation_invariant_cluster(dyn_dec.original_spec, n_s)
 
         # Exact real-space spacetime correlator C_{ab}(r_j, t; r_0, T) for `source_sites=auto_srcs` (`RE-19`):
@@ -4584,7 +4574,7 @@ class SymmetryReducedSolver:
         if has_nmr_req and hyperfine_bonds is not None:
             g_spin_s_pre = None if is_mag_obs else g_base_unaligned
             clusters_sym_pre = _resolve_hyperfine_site_clusters(
-                pos_use, auto_srcs, n_s, hyperfine_bonds, period_vecs_sym, g_spin_mat=g_spin_s_pre
+                pos, auto_srcs, n_s, hyperfine_bonds, period_vecs_sym, g_spin_mat=g_spin_s_pre
             )
             if clusters_sym_pre is not None:
                 seen_st = set(st_srcs)
@@ -4599,7 +4589,7 @@ class SymmetryReducedSolver:
         gw_ten_st: np.ndarray | None = None
         if has_bravais_mesh and n_src_sym > 0:
             gw_bravais_qt = gw_ten_all[:, :, :, bravais_eval_idx, :]
-            inv_ph = np.exp(+1.0j * ((pos_use[None, :, :] - pos_use[src_idx_arr, None, :]) @ q_def_use.T))
+            inv_ph = np.exp(+1.0j * ((pos[None, :, :] - pos[src_idx_arr, None, :]) @ q_def.T))
             gw_ten_st = np.einsum("sjm,TabmS->TabsSj", inv_ph, gw_bravais_qt) / float(n_s)
         elif n_s <= 10 and n_src_sym > 0:
             if dyn_dec.discovery.continuous_spin_symmetry == "SU(2)" and dyn_dec.uses_su2_highest_weight:
@@ -4825,7 +4815,7 @@ class SymmetryReducedSolver:
                                 for j_b, b_mat in matched_s:
                                     if j_b in src_to_idx_s:
                                         c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[j_b], :, j_a]
-                                    elif is_ti_sym and 0 in src_to_idx_s and pos_use.shape[1] == 1:
+                                    elif is_ti_sym and 0 in src_to_idx_s and pos.shape[1] == 1:
                                         c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[0], :, (j_a - j_b) % n_s]
                                     else:
                                         cl_ok = False
@@ -4838,7 +4828,7 @@ class SymmetryReducedSolver:
                                 n_valid_s += 1
                         if n_valid_s > 0:
                             hf_field_sym = hf_acc_s / float(n_valid_s)
-                if hf_field_sym is None and (not _is_complete_reciprocal_mesh(qs, pos_use, n_s) or not is_ti_sym):
+                if hf_field_sym is None and (not _is_complete_reciprocal_mesh(qs, pos, n_s) or not is_ti_sym):
                     raise ValueError(
                         "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
                         "incomplete q-vector list or multi-sublattice cluster without real-space correlators covering all coupled sites."
@@ -4937,7 +4927,7 @@ class SymmetryReducedSolver:
             _wightman_tensor_qt_full33=gw_ten_qt,
             _wightman_loc_tensor33=gw_loc_ten,
             _resolved_g_tensor=g_base_unaligned,
-            _site_positions=pos_use.copy(),
+            _site_positions=pos.copy(),
             _period_vecs=period_vecs_sym,
             _is_ti_cluster=is_ti_sym,
             _compact_source_sites=tuple(auto_srcs),

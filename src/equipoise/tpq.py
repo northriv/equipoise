@@ -2390,23 +2390,13 @@ def run_tpq_dynamical_correlations(
         _check_eta_vs_kt_warning,
         _get_cluster_period_vectors,
         _is_translation_invariant_cluster,
+        _q_vectors_like_positions,
         _resolve_hyperfine_site_clusters,
         _resolve_source_sites,
     )
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
-    d_pos_tpq = int(pos.shape[1])
-    qs = q_def if q_vectors is None else np.asarray(q_vectors, dtype=np.float64)
-    if qs.ndim == 1:
-        if d_pos_tpq == 1:
-            qs = qs[:, None]
-        else:
-            raise ValueError(
-                f"1D q_vectors of shape {qs.shape} is ambiguous for a {d_pos_tpq}D lattice; "
-                f"pass a 2D array of shape (N_q, {d_pos_tpq})."
-            )
-    if not np.all(np.isfinite(qs)):
-        raise ValueError("q_vectors must contain only finite values.")
+    qs = _q_vectors_like_positions(q_vectors, q_def, pos)
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
     explicit_src_tpq = not isinstance(source_sites, str)
     srcs, reported_srcs_tpq = _resolve_source_sites(

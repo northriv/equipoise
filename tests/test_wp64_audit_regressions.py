@@ -22,6 +22,9 @@ from test_wp59_audit_regressions import NO_COUPLING, SMALL  # noqa: E402
 from equipoise import FermionGraphModel, SpinModelSpec, TJLatticeModel, analyze_model, cli, run_experiment  # noqa: E402
 from equipoise.lab import PauliSumTable, estimate_resources, pauli_commutator_table  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver, discover_symmetries  # noqa: E402
+from equipoise.thermo_dynamics import run_finite_t_spin_dynamics  # noqa: E402
+from equipoise.tpq import run_tpq_dynamical_correlations  # noqa: E402
+from equipoise.units import KB_MEV_PER_K  # noqa: E402
 
 ALL_AXES = ["x", "y", "z"]
 G_ONE = {"mu_b": 1.0, "g_ab": 1.0, "g_c": 1.0}
@@ -670,6 +673,70 @@ class TestNoInputIsDropped(unittest.TestCase):
     def test_displayed_tj_model_with_vacancies_has_its_couplings(self) -> None:
         text = SpinModelSpec(family="tj_lattice", l1=2, l2=2, t=1.3, J=0.7, vacancy_sites=(3,)).rendered_hamiltonian_formula()
         self.assertIn("t_ij = +1.3000, J_ij = +0.7000", text)
+
+
+class TestWaveVectors(unittest.TestCase):
+    """The functions at finite temperature read a list of wave vectors in one way, whatever the number of components."""
+
+    T_K = 20.0
+    GRID = dict(omegas_meV=np.linspace(-4.0, 4.0, 9), observable="spin")
+
+    def routes(self, spec):
+        yield "sums over the states", lambda q: run_finite_t_spin_dynamics(
+            spec, [self.T_K], q_vectors=q, method="exact_lehmann", **self.GRID
+        )
+        yield "purified states", lambda q: run_finite_t_spin_dynamics(
+            spec, [self.T_K], q_vectors=q, method="barthel_tfd", t_max_meV_inv=0.4, **self.GRID
+        )
+        yield "random states", lambda q: run_tpq_dynamical_correlations(
+            spec, [self.T_K], q_vectors=q, n_samples=1, t_max_meV_inv=0.4, seed=1, **self.GRID
+        )
+        yield "blocks", lambda q: SymmetryReducedSolver(spec).solve_dynamical_correlations(
+            [self.T_K], q_vectors=q, **self.GRID
+        )
+
+    def check(self, spec, given, same, other):
+        """`given` has to act like `same`, and `other` must give another spectrum (the check can fail)."""
+        for name, run in self.routes(spec):
+            with self.subTest(route=name, given=given):
+                a, b, c = run(given), run(same), run(other)
+                np.testing.assert_array_equal(a.q_vectors, same)
+                np.testing.assert_allclose(a.sqw_total, b.sqw_total, rtol=1e-12, atol=0)
+                self.assertGreater(np.abs(c.sqw_total - b.sqw_total).max(), 0.01 * np.abs(b.sqw_total).max())
+
+    def test_planar_lattice(self) -> None:
+        spec = SpinModelSpec(family="triangular_2d", l1=2, l2=2, bc_x="open", bc_y="open", J=1.0)
+        self.check(spec, [[0.7]], [[0.7, 0.0]], [[0.7, 0.9]])
+        self.check(spec, [[0.7, 0.9, 5.0]], [[0.7, 0.9]], [[0.9, 0.7 + math.pi]])
+        for name, run in self.routes(spec):
+            with self.subTest(route=name), self.assertRaisesRegex(ValueError, "ambiguous"):
+                run([0.7, 0.9])
+
+    def test_chain(self) -> None:
+        spec = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, bc_x="open")
+        self.check(spec, [0.7, 1.9], [[0.7], [1.9]], [[1.9], [0.7]])
+        self.check(spec, [[0.7, 1.9]], [[0.7]], [[1.9]])
+
+    def test_equal_time_correlations(self) -> None:
+        """Against sums over the pairs of spins with a Hamiltonian built in the test: which wave vector was used?"""
+        spec = SpinModelSpec(family="triangular_2d", l1=2, l2=2, bc_x="open", bc_y="open", J=1.0)
+        where = np.array([x * np.array([1.0, 0.0]) + y * np.array([0.5, math.sqrt(0.75)]) for x in (0, 1) for y in (0, 1)])
+        cl = ref.SpinCluster(4, [(i, j, np.eye(3)) for i, j, _ in ref.bonds_by_distance(where, (), 1.0)])
+        beta = 1.0 / (KB_MEV_PER_K * self.T_K)
+        corr = np.array(
+            [[ref.thermal_average(cl.eigh(), cl.spin(i, 2) @ cl.spin(j, 2), beta) for j in range(4)] for i in range(4)]
+        )
+        for q in ([0.7], [0.7, 0.9], [0.7, 0.9, 5.0]):
+            phase = np.exp(1j * where[:, : len(q)] @ np.array(q[:2]))
+            want = float((phase.conj() @ corr @ phase).real) / 4
+            for name, run in self.routes(spec):
+                if name == "random states":  # one random state has a statistical error of its own
+                    continue
+                with self.subTest(route=name, q=q):
+                    r = run([q])
+                    got = r.wightman_qt[0, r.components.index("z"), 0, 0]
+                    # The purified states have an error of 5e-6 from their steps in 1/T; (0.7, 0) and (0.7, 0.9) differ by 8 %.
+                    self.assertLess(abs(got - want), 1e-4 * want)
 
 
 if __name__ == "__main__":
