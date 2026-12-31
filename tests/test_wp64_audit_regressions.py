@@ -1,4 +1,4 @@
-"""Regression tests for the WP64 findings (`V42-1`-`V42-5`, `V42-7`-`V42-9`): symmetry reports and unused inputs."""
+"""Regression tests for the WP64 findings (`V42-1`-`V42-5`, `V42-7`-`V42-10`): symmetry reports and unused inputs."""
 
 from __future__ import annotations
 
