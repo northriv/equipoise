@@ -1631,7 +1631,7 @@ def run_zero_t_mps_dynamical_structure_factor(
         )
     if is_ed:
         eta_ed = float(eta_broadening_meV) if eta_broadening_meV is not None else max(0.03 * typ_e, 2.5 * float(np.median(np.diff(w_grid))))
-        return _exact_lanczos_zero_t_sqw(
+        res_ed = _exact_lanczos_zero_t_sqw(
             h_tab_raw,
             e_scale,
             pauli_coeffs,
@@ -1642,6 +1642,9 @@ def run_zero_t_mps_dynamical_structure_factor(
             eta_meV=eta_ed,
             seed=seed,
         )
+        # The site arrays in `audit` follow the order of the calculation: row k is the site `site_numbers[k]` of the full lattice.
+        res_ed.audit["site_numbers"] = list(site_numbers)
+        return res_ed
     if meth not in ("chebyshev_mps", "tdvp2"):
         raise ValueError(f"Unsupported zero-T MPS dynamics method {method!r}; expected 'chebyshev_mps', 'tdvp2', or 'exact_lanczos_ed'.")
 
@@ -2057,6 +2060,7 @@ def run_zero_t_mps_dynamical_structure_factor(
             "eta_broadening_meV": eta_val,
             "tdvp_window": str(tdvp_window),
             "source_sites": [site_numbers[s] for s in srcs],
+            "site_numbers": list(site_numbers),  # column k of `spacetime_correlator` is the site `site_numbers[k]`
             "sum_rule_window_max_rel_error": sr_err,
             "positivity_min_diagonal_value": float(np.min(sqw_comp)),
         }

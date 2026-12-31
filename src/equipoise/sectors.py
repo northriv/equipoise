@@ -46,6 +46,7 @@ sectors** `H = (+) _q H_q` satisfying `||[H, P_q]|| == 0`:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 import time
@@ -143,6 +144,42 @@ def _resolve_g_And_vv(
 # ============================================================================
 
 
+def _honeycomb_positions(l1: int, l2: int) -> np.ndarray:
+    """Positions of all sites of the honeycomb cluster, in units of the cell vector."""
+    hc = KitaevHoneycombModel(l1, l2)
+    a1 = np.array([1.0, 0.0], dtype=np.float64)
+    a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+    tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
+    pos = np.zeros((2 * l1 * l2, 2), dtype=np.float64)
+    for r1 in range(l1):
+        for r2 in range(l2):
+            pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
+            pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
+    return pos
+
+
+def _positions_of_kept_sites(pos: np.ndarray, sp: SpinModelSpec, n_kept: int) -> np.ndarray:
+    """Rows of `pos` without the vacancies. A site next to a vacancy keeps its own position."""
+    if pos.shape[0] != n_kept:
+        gone = set(int(v) for v in (sp.vacancy_sites or ()))
+        pos = pos[[i for i in range(pos.shape[0]) if i not in gone]]
+    if pos.shape[0] != n_kept:
+        raise ValueError(f"The model has {n_kept} spins, but positions of {pos.shape[0]} sites.")
+    return np.array(pos, dtype=np.float64)
+
+
+def _spec_in_user_site_order(sp: SpinModelSpec) -> SpinModelSpec:
+    """
+    A copy of `sp` without `optimize_1d_ordering`. The internal order only helps matrix-product states; a full
+    diagonalization needs no such order, and sites, positions and orbitals then keep the numbers of the user.
+    """
+    if not (sp.optimize_1d_ordering and sp.family in ("custom_spin_lattice", "custom_fermion_lattice")):
+        return sp
+    out = copy.copy(sp)
+    out.optimize_1d_ordering = False
+    return out
+
+
 @dataclass
 class ConservedSectorBlock:
     """Single conserved symmetry sector `H_q` of dimension `dim`."""
@@ -210,7 +247,7 @@ class SectorDecomposition:
         for `d = 2` spin-1/2 or `d = 3` Spin-1 lattice models, deterministically refusing
         via `SectorConservationError` whenever `[H, S_tot^z] != 0`.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
         g_mat, vv_mat = _resolve_g_And_vv(
             sp,
@@ -247,32 +284,26 @@ class SectorDecomposition:
         vv_mat: np.ndarray,
         tol: float,
     ) -> "SectorDecomposition":
-        if sp.family not in (
+        if not sp.is_frustrated_2d_spin and sp.family not in (
             "heisenberg_xyz_chain",
             "kitaev_honeycomb",
             "kitaev_heisenberg",
             "jkgamma_j3",
             "toric_code_2d",
             "hyperhoneycomb_3d",
-            "triangular_2d",
-            "kagome_2d",
-            "shastry_sutherland_2d",
             "custom_spin_lattice",
         ):
             raise SectorConservationError(
                 f"Spin-1/2 U(1)_Sz decomposition does not apply to model family {sp.family!r}."
             )
+        from .ftlm import _compact_vacancy_pauli_table
+
         h_tab, _, _ = build_pauli_hamiltonian(sp)
+        h_tab = _compact_vacancy_pauli_table(h_tab, sp)  # a removed site leaves no free spin behind
         n_sites = int(h_tab.num_qubits)
         if n_sites > 20:
             raise ValueError(
                 f"Full U(1)_Sz enumeration across all magnetization sectors requires P <= 20 (got P = {n_sites})."
-            )
-        n_vac = len(set(sp.vacancy_sites or ()))
-        if n_vac and n_sites > int(sp.resolved_n_sites()) - n_vac and not sp.is_custom_spin_lattice:
-            raise ValueError(
-                f"The sector decomposition of {sp.family!r} keeps a removed site as a free spin (R ln 2 of entropy per vacancy); "
-                "use run_ftlm_thermodynamics, or a custom_spin_lattice without the site."
             )
 
         # Condition A: Exact polynomial-time algebraic verification of ||[H, S_tot^z]||_HS == 0!
@@ -441,36 +472,25 @@ class SectorDecomposition:
         # Lattice coordinates
         has_explicit_positions = True
         if sp.site_positions is not None:
-            pos_raw = np.asarray(sp.site_positions, dtype=np.float64)
-            if pos_raw.ndim == 1:
-                pos_raw = pos_raw.reshape(-1, 1)
-            vac = set(int(v) for v in (sp.vacancy_sites or ()))
-            if vac and pos_raw.shape[0] == n_sites + len(vac):
-                active = [i for i in range(pos_raw.shape[0]) if i not in vac]
-                pos = pos_raw[active].copy()
-            elif pos_raw.shape[0] == n_sites:
-                pos = pos_raw.copy()
-            else:
-                raise ValueError(
-                    f"site_positions has {pos_raw.shape[0]} rows, expected {n_sites} active sites."
-                )
+            pos = np.asarray(sp.site_positions, dtype=np.float64)
+            if pos.ndim == 1:
+                pos = pos.reshape(-1, 1)
         elif sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
-            hc = KitaevHoneycombModel(sp.l1, sp.l2)
-            a1 = np.array([1.0, 0.0], dtype=np.float64)
-            a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-            tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
-            pos = np.zeros((n_sites, 2), dtype=np.float64)
-            for r1 in range(sp.l1):
-                for r2 in range(sp.l2):
-                    pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
-                    pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
-        elif sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+            pos = _honeycomb_positions(sp.l1, sp.l2)
+        elif sp.is_frustrated_2d_spin:
             pos = sp.to_frustrated_2d_model().site_positions.copy()
+        elif sp.family == "hyperhoneycomb_3d":
+            from .kitaev3d import KitaevHyperhoneycomb3D
+
+            pos = np.asarray(KitaevHyperhoneycomb3D(int(sp.l1), int(sp.l2), int(sp.l3)).positions, dtype=np.float64)
         elif sp.family in ("custom_spin_lattice", "custom_graph"):
             has_explicit_positions = False
-            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+            n_full = int(sp.P)
+            pos = np.arange(n_full, dtype=np.float64).reshape(n_full, 1)
         else:
-            pos = np.arange(n_sites, dtype=np.float64).reshape(n_sites, 1)
+            n_full = int(sp.P)
+            pos = np.arange(n_full, dtype=np.float64).reshape(n_full, 1)
+        pos = _positions_of_kept_sites(pos, sp, n_sites)
 
         return cls(
             symmetry_kind="u1_sz",
@@ -876,15 +896,7 @@ class SectorDecomposition:
                 f"Kitaev flux sector block leakage {leak_metric:.4e} meV exceeded tolerance."
             )
 
-        hc = KitaevHoneycombModel(sp.l1, sp.l2)
-        a1 = np.array([1.0, 0.0], dtype=np.float64)
-        a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-        tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
-        pos = np.zeros((p_qubits, 2), dtype=np.float64)
-        for r1 in range(sp.l1):
-            for r2 in range(sp.l2):
-                pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
-                pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
+        pos = _positions_of_kept_sites(_honeycomb_positions(sp.l1, sp.l2), sp, p_qubits)
 
         return cls(
             symmetry_kind="kitaev_z2_flux",
@@ -1276,7 +1288,7 @@ class SectorDecomposition:
         """
         from .jkgamma import deduplicate_pauli_terms
 
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
         g_mat, vv_mat = _resolve_g_And_vv(
             sp,

@@ -515,22 +515,30 @@ def check_uniform_sources(led: h.Ledger, case: h.Case) -> None:
     kw.update(grid, components=d["components"], observable=d["observable"])
 
     tol_s = tol_chi = SPECTRUM_RTOL * size(want_s)  # chi'' is a difference of two spectra
+    c_active = set(cluster(d["model"]).active)
     routes: Dict[str, Callable[[], Any]] = {
         "lehmann": lambda: run_finite_t_spin_dynamics(spec, temps, method="exact_lehmann", source_sites="all", **kw)
     }
     for cpp in h.BACKENDS:
-        def symmetry(cpp: bool = cpp) -> Any:
+        def symmetry(cpp: bool = cpp, sp_arg: Any = spec) -> Any:
             solver_kw = {k: v for k, v in kw.items() if k in ("energy_unit", "g_tensor")}
             run_kw = {k: v for k, v in kw.items() if k not in solver_kw}
-            return SymmetryReducedSolver(spec, use_cpp=cpp, **solver_kw).solve_dynamical_correlations(
+            return SymmetryReducedSolver(sp_arg, use_cpp=cpp, **solver_kw).solve_dynamical_correlations(
                 temps, use_cpp=cpp, **run_kw
             )
 
         routes[f"symmetry/{BACKEND[cpp]}"] = symmetry
+    if d["model"]["family"] == "custom_spin_lattice" and "vacancy" not in case.features:
+        import copy as _copy
+
+        spec_reord = _copy.copy(spec)
+        spec_reord.optimize_1d_ordering = True
+        routes["symmetry/reordered"] = lambda sp_r=spec_reord: symmetry(h.HAS_CPP, sp_r)
     for route, call in routes.items():
         res = led.run(case, route, call)
         if res is None:
             continue
+        led.compare(case, route, "source_sites in active", float(set(res.source_sites) <= c_active), 1.0, 0.0)
         diag = np.stack([want_s[:, a, a].real for a in axes], axis=1)
         led.compare(case, route, "S_aa(q,w)", res.sqw_components, diag, tol_s)
         led.compare(case, route, "S_total(q,w)", res.sqw_total, diag.sum(axis=1), 3 * tol_s)
@@ -1031,6 +1039,66 @@ def ignored_by_plateaus(p: Mapping[str, Any]) -> List[str]:
     return [k for k in keys + ["vacancy_sites"] * (p["family"] == "heisenberg_xyz_chain") if k in p]
 
 
+def check_sector_decomposition(led: h.Ledger, case: h.Case, p: Mapping[str, Any]) -> None:
+    """`SectorDecomposition` thermodynamics, Kubo susceptibility, and `S^z(q)` (including `optimize_1d_ordering`)."""
+    import copy as _copy
+    from equipoise.sectors import InterSectorOperator, SectorDecomposition, SectorResolvedThermalSolver
+
+    d = case.params
+    unit = UNIT_MEV[d["unit"]]
+    c = cluster(p)
+    e_mev, u_mat = c.eigh()
+    e_mev = e_mev * unit
+    g_mat = observable_g(d)
+    pos_act = positions(p)[c.active]
+    temps = np.array([0.5, 2.5]) * d["scale"] / ref.KB_MEV_PER_K
+    q_vec = np.linspace(0.7, 1.3, pos_act.shape[1])
+    op_q = sum(np.exp(-1j * float(q_vec @ pos_act[k])) * c.spin(k, 2) for k in range(c.n)) / math.sqrt(c.n)
+    op_q_sq = op_q.conj().T @ op_q
+    m_ops = [sum(g_mat[a, b] * c.moment(b) for b in range(3)) for a in range(3)]
+    ent_want, chi_zz_want, sq_want = [], [], []
+    for t_k in temps:
+        beta = 1.0 / (ref.KB_MEV_PER_K * t_k)
+        w = ref.boltzmann(e_mev, beta)
+        ent_want.append(-float(w @ np.log(np.maximum(w, 1e-300))) / c.n)
+        chi_zz_want.append(ref.CHI_EMU * ref.kubo_susceptibility((e_mev, u_mat), m_ops[2], m_ops[2], beta) / c.n)
+        sq_want.append(float(np.einsum("n,an,ab,bn->", w, u_mat.conj(), op_q_sq, u_mat).real))
+
+    base_spec = spec_of(p)
+    variants = [("sector_decomp", base_spec)]
+    if p["family"] == "custom_spin_lattice" and "vacancy" not in case.features:
+        sp_ord = _copy.copy(base_spec)
+        sp_ord.optimize_1d_ordering = True
+        variants.append(("sector_decomp", sp_ord))
+    for route, sp_v in variants:
+        dec = led.run(case, route, lambda sp_arg=sp_v: SectorDecomposition.from_u1_sz(
+            sp_arg, energy_unit=d["unit"], g_tensor=(g_mat if "g_tensor" in p else None)
+        ))
+        if dec is None:
+            continue
+        th = led.run(case, route, lambda dec_arg=dec: SectorResolvedThermalSolver(dec_arg).solve(temps))
+        if th is None:
+            continue
+        led.compare(case, route, "entropy/R", th.entropy_J_per_mol_K / ref.R_GAS, np.array(ent_want), 1e-7)
+        if "local" not in case.features:  # SectorDecomposition uses uniform g_tensor; site fields commute with S_tot^z
+            led.compare(case, route, "chi_zz", th.chi_kubo_tensor_emu_per_mol[:, 2, 2], np.array(chi_zz_want),
+                        1e-7 * max(1.0, size(np.array(chi_zz_want))))
+        op_sec = InterSectorOperator.u1_spin_z_q(dec, float(q_vec[0]) if q_vec.size == 1 else q_vec)
+        eig_sec = [np.linalg.eigh(s.build_dense_h_meV()) for s in dec.sectors]
+        e0_s = min(float(ev[0]) for ev, _ in eig_sec)
+        sq_got = []
+        for t_k in temps:
+            beta = 1.0 / (ref.KB_MEV_PER_K * t_k)
+            w_s = [np.exp(-beta * (ev - e0_s)) for ev, _ in eig_sec]
+            z_s = sum(float(ws.sum()) for ws in w_s)
+            val = sum(
+                float((np.abs(blk.build_dense_block() @ eig_sec[blk.src_index][1]) ** 2).sum(0) @ w_s[blk.src_index])
+                for blk in op_sec.blocks
+            ) / z_s
+            sq_got.append(val)
+        led.compare(case, route, "S^z(q)", np.array(sq_got), np.array(sq_want), 1e-7)
+
+
 def check_sectors(led: h.Ledger, case: h.Case) -> None:
     p = case.params["model"]
     check_plateaus(led, case, p)
@@ -1039,6 +1107,7 @@ def check_sectors(led: h.Ledger, case: h.Case) -> None:
         rest = h.Case(case.generator, case.index, case.params, case.features - {"pinning", "local", "vacancy"})
         check_plateaus(led, rest, {k: v for k, v in p.items() if k not in dropped})
     check_sz_sectors(led, case, p)
+    check_sector_decomposition(led, case, p)
 
 
 def check_plateaus(led: h.Ledger, case: h.Case, p: Mapping[str, Any]) -> None:
@@ -1336,7 +1405,7 @@ GROUPS: Dict[str, Tuple[str, Callable[..., Any], Callable[..., None], int]] = {
 class TestRandomSpinDynamics(h.Suite):
     #: Reached at every seed, with some room for refusals.
     minimum = {"lehmann": 180, "lanczos": 40, "across": 75, "xxz": 130, "scan": 40, "constructor": 2}
-    minimum |= {"plateau/window": 110, "plateau/defaults": 45}
+    minimum |= {"plateau/window": 110, "plateau/defaults": 45, "sector_decomp": 75}
     for _name in map(BACKEND.get, h.BACKENDS):
         minimum |= {f"symmetry/{_name}": 105, f"plateau/{_name}": 470, f"sector/{_name}": 270}
     #: Tensor networks and TPQ: every model with the C++ extension, or in pure Python when there is no extension.

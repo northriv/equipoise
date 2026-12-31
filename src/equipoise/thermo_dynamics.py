@@ -156,7 +156,7 @@ def _extract_lattice_geometry(
         fm2 = spec.to_frustrated_2d_model()
         vac = set(int(v) for v in (fm2.vacancy_sites or ()))
         act = [i for i in range(fm2.n_sites) if i not in vac]
-        pos = np.asarray(fm2.site_positions[act], dtype=np.float64).reshape(num_sites, 2)
+        pos = np.asarray(fm2.site_positions[act], dtype=np.float64).reshape(num_sites, -1)
         l1_f = max(1, int(fm2.l1))
         l2_f = max(1, int(fm2.l2))
         if fam in ("triangular_2d", "kagome_2d"):
@@ -227,8 +227,8 @@ def _extract_lattice_geometry(
         from .lab import KitaevHyperhoneycomb3D
 
         hh = KitaevHyperhoneycomb3D(int(spec.l1), int(spec.l2), int(spec.l3))
+        vac_hh = {int(v) for v in (getattr(spec, "vacancy_sites", ()) or ())}
         if hasattr(hh, "positions") and hh.positions is not None:
-            vac_hh = {int(v) for v in (getattr(spec, "vacancy_sites", ()) or ())}
             act_hh = [i for i in range(hh.P) if i not in vac_hh]
             pos = np.asarray(hh.positions, dtype=np.float64)[act_hh].reshape(num_sites, 3)
         else:
@@ -244,7 +244,8 @@ def _extract_lattice_geometry(
                     for z in range(l3_h):
                         for s in range(4):
                             pts_h.append(np.array([2.0 * x, 2.0 * y, 2.0 * z]) + basis_4[s])
-            pos = np.asarray(pts_h[:num_sites], dtype=np.float64).reshape(num_sites, 3)
+            pts_kept = [pts_h[i] for i in range(len(pts_h)) if i not in vac_hh]
+            pos = np.asarray(pts_kept[:num_sites], dtype=np.float64).reshape(num_sites, 3)
         s3 = math.sqrt(3.0)
         a1_3d = np.array([s3, 0.0, 0.0], dtype=np.float64)
         a2_3d = np.array([0.0, s3, 0.0], dtype=np.float64)
@@ -1707,6 +1708,9 @@ class FiniteTDynamicsResult:
     _is_ti_cluster: bool = False
     _lattice_to_spin_rotation: np.ndarray | None = None  # from the axes of q to the spin axes (None: the same axes)
     _compact_source_sites: Tuple[int, ...] | None = None
+    # Column k on the last axis of `wightman_spacetime` and `wightman_tensor_spacetime` is the site `site_numbers[k]`
+    # of the full lattice (vacancies are left out; `optimize_1d_ordering` changes the order).
+    site_numbers: Tuple[int, ...] | None = None
 
     def compute_nmr_t1(
         self,
@@ -1868,6 +1872,7 @@ class FiniteTDynamicsResult:
             "omegas_meV": self.omegas_meV.tolist(),
             "q_vectors": self.q_vectors.tolist(),
             "source_sites": list(self.source_sites),
+            "site_numbers": None if self.site_numbers is None else list(self.site_numbers),
             "components": list(self.components),
             "eta_broadening_meV": self.eta_broadening_meV,
             "sqw_total": self.sqw_total.tolist(),
@@ -2698,6 +2703,7 @@ def exact_lehmann_dynamical_spin_correlations(
         _period_vecs=period_vecs_ex,
         _is_ti_cluster=is_ti_ex,
         _compact_source_sites=srcs,
+        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
     )
 
 
@@ -3383,6 +3389,7 @@ def run_finite_t_spin_dynamics(
         _period_vecs=period_vecs_tfd,
         _is_ti_cluster=is_ti_tfd,
         _compact_source_sites=srcs,
+        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
     )
 
 

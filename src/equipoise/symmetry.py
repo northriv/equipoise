@@ -70,7 +70,7 @@ from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb, deduplicate_paul
 from .lab import SolverRefusalError, SpinModelSpec, build_pauli_hamiltonian
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel
 from .resonance import nv_stray_field_t1_rate
-from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv
+from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv, _spec_in_user_site_order
 from .single_ion import spin_matrices
 from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
@@ -1429,6 +1429,7 @@ def _discover_symmetries_impl(
         sp = SpinModelSpec.from_dict(dict(model_or_spec))
     else:
         raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r} for discover_symmetries.")
+    sp = _spec_in_user_site_order(sp)
 
     e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
     notes: List[str] = []
@@ -1700,7 +1701,7 @@ def _discover_symmetries_impl(
     # 4c. Site positions & term-wise Pauli GF(2) Z_2 symmetries
     pos, _, _ = _extract_lattice_geometry(sp, n_sites)
     vac_set_pos = set(int(v) for v in (sp.vacancy_sites or ()))
-    if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+    if sp.is_frustrated_2d_spin:
         pos_full = sp.to_frustrated_2d_model().site_positions.copy()
         if vac_set_pos and pos_full.shape[0] > n_sites:
             pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
@@ -2640,6 +2641,7 @@ def build_irrep_decomposition(
         sp = SpinModelSpec.from_dict(dict(model_or_spec))
     else:
         raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r}.")
+    sp = _spec_in_user_site_order(sp)
 
     disc = discover_symmetries(sp, energy_unit=energy_unit, tol=tol)
     if disc.total_hilbert_dim > int(max_hilbert_dim):
@@ -2792,7 +2794,7 @@ def build_irrep_decomposition(
 
     pos, _, _ = _extract_lattice_geometry(sp, n_sites)
     vac_set_pos = set(int(v) for v in (sp.vacancy_sites or ()))
-    if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+    if sp.is_frustrated_2d_spin:
         pos_full = sp.to_frustrated_2d_model().site_positions.copy()
         if vac_set_pos and pos_full.shape[0] > n_sites:
             pos_full = np.asarray([pos_full[i] for i in range(pos_full.shape[0]) if i not in vac_set_pos], dtype=np.float64)
@@ -4871,6 +4873,10 @@ class SymmetryReducedSolver:
             from .jkgamma import CRYST_TO_CUBIC_MATRIX
 
             rot_ls = CRYST_TO_CUBIC_MATRIX.copy()  # q in the (a, b, c*) axes of the layer, spins in the cubic axes
+        from .thermo_dynamics import _resolve_source_sites
+
+        # Like the other dynamics functions: the result counts the sites of the full lattice, vacancies included.
+        site_numbers = _resolve_source_sites(dyn_dec.original_spec, n_s, "all", ())[1]
         res = FiniteTDynamicsResult(
             _lattice_to_spin_rotation=rot_ls,
             method_used="symmetry_irrep_lehmann",
@@ -4885,7 +4891,7 @@ class SymmetryReducedSolver:
             times_meV_inv=times,
             omegas_meV=omegas,
             q_vectors=qs,
-            source_sites=auto_srcs,
+            source_sites=tuple(site_numbers[c] for c in auto_srcs),
             components=comp_names,
             eta_broadening_meV=eta_val,
             wightman_qt=gw_qt_sel,
@@ -4921,6 +4927,8 @@ class SymmetryReducedSolver:
             _site_positions=pos_use.copy(),
             _period_vecs=period_vecs_sym,
             _is_ti_cluster=is_ti_sym,
+            _compact_source_sites=tuple(auto_srcs),
+            site_numbers=site_numbers,
         )
         res.symmetry_certificate = dyn_dec.certificate.to_dict()  # type: ignore[attr-defined]
         res.selection_rule_stats = {  # type: ignore[attr-defined]

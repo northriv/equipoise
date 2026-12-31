@@ -2855,6 +2855,7 @@ def run_tpq_dynamical_correlations(
         _period_vecs=period_vecs_tpq,
         _is_ti_cluster=is_ti_tpq,
         _compact_source_sites=srcs,
+        site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
     )
 
 

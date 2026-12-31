@@ -3596,6 +3596,43 @@ def check_time_reversal_invariance(h_tab: PauliSumTable, tol: float = 1e-14) -> 
     return odd_norm <= tol, odd_norm
 
 
+def check_fermion_time_reversal(h_tab: PauliSumTable, spinful: bool, tol: float = 1e-13) -> Tuple[bool, float]:
+    """
+    Time reversal for Jordan-Wigner orbitals. With the spin-orbitals (up, down) on the qubits (2 i, 2 i + 1),
+    `Theta = exp(i pi S^y) K` maps `c_up -> c_down` and `c_down -> -c_up`; without spin it is the complex conjugation `K`.
+    Returns whether `Theta H Theta^{-1} == H`, and half the normalized Hilbert-Schmidt norm of the difference.
+    The rule for spins (`check_time_reversal_invariance`) does not apply: a density `Z` has odd weight and is even.
+    """
+    pauli = (np.eye(2), np.array([[0.0, 1.0], [1.0, 0.0]]), np.diag([1.0, -1.0]), np.array([[0.0, -1j], [1j, 0.0]]))
+    # Images of the 16 two-qubit strings under the rotation of one orbital. The basis is |00>, |0 1_down>, |1_up 0>, |11>.
+    turn = np.eye(4)
+    turn[1:3, 1:3] = [[0.0, 1.0], [-1.0, 0.0]]
+    image: Dict[Tuple[int, int], Tuple[int, int, float]] = {}
+    for a in range(4):
+        for b in range(4):
+            moved = turn @ np.kron(pauli[a], pauli[b]).conj() @ turn.T
+            image[a, b] = next(
+                (c, d, float(np.sign(np.trace(np.kron(pauli[c], pauli[d]) @ moved).real)))
+                for c in range(4)
+                for d in range(4)
+                if abs(np.trace(np.kron(pauli[c], pauli[d]) @ moved)) > 1.0
+            )
+    diff: Dict[Tuple[int, ...], float] = {}
+    codes = np.asarray(h_tab.x_bits, dtype=np.int64) + 2 * np.asarray(h_tab.z_bits, dtype=np.int64)
+    for row, w in zip(codes.tolist(), h_tab.signed_weights().tolist()):
+        sign, new = 1.0, list(row)
+        if spinful:
+            for q in range(0, len(row), 2):
+                new[q], new[q + 1], s = image[row[q], row[q + 1]]
+                sign *= s
+        elif row.count(3) % 2:
+            sign = -1.0
+        diff[tuple(row)] = diff.get(tuple(row), 0.0) - w
+        diff[tuple(new)] = diff.get(tuple(new), 0.0) + sign * w
+    norm = 0.5 * math.sqrt(sum(v * v for v in diff.values()))
+    return norm <= tol, norm
+
+
 def _compact_pauli_table_vacancies(
     h_tab: PauliSumTable,
     plaquettes: Sequence[Sequence[Tuple[int, str]]],
@@ -4670,17 +4707,20 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         s1 = spec.to_spin1_model()
         n_s = s1.n_sites
         mpo_s1 = s1.build_mpo()
-        so3_ok = bool(abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
+        hy_s1 = float(getattr(s1, "hy", 0.0))
+        so3_ok = bool(abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14)
         u1_axes_s1: List[str] = []
         if so3_ok:
             u1_axes_s1 = ["x", "y", "z"]
         else:
-            if abs(s1.hx) < 1e-14:
-                u1_axes_s1.append("z")
-            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14:
+            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(hy_s1) < 1e-14:
                 u1_axes_s1.append("x")
-        tr_ok = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
-        dihedral_d2 = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14)
+            if abs(s1.D) < 1e-14 and abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14:
+                u1_axes_s1.append("y")
+            if abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14:
+                u1_axes_s1.append("z")
+        tr_ok = bool(abs(s1.hz) < 1e-14 and abs(s1.hx) < 1e-14 and abs(hy_s1) < 1e-14)
+        dihedral_d2 = tr_ok
         sec_dim = s1.sector_dimension
         ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)
         mps_ok = bool(n_s <= 64)
@@ -4793,7 +4833,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "bond_inversion_symmetric": True,
                 "aklt_integrable_point": aklt_ok,
                 "time_reversal_invariant": tr_ok,
-                "time_reversal_odd_l2_norm": 0.0 if tr_ok else round(math.hypot(s1.hz, s1.hx), 10),
+                "time_reversal_odd_l2_norm": 0.0 if tr_ok else round(math.sqrt(s1.hz**2 + s1.hx**2 + hy_s1**2), 10),
                 "kramers_degeneracy_guaranteed": False,
                 "klein_duality": None,
                 "stabilizer_exact": False,
@@ -4806,18 +4846,19 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         tm = spec.to_tj_model()
         n_s = tm.n_sites
         mpo_tj = tm.build_mpo(penalty_weight=0.0, real_dtype=True)
-        su2_ok = bool(
+        has_dm_tj = any(abs(float(d)) > 1.0e-15 for d in spec.Dm)
+        dm_breaks_sz_tj = abs(float(spec.Dm[0])) > 1.0e-15 or abs(float(spec.Dm[1])) > 1.0e-15
+        fields_zero_tj = bool(
             abs(tm.hz) < 1.0e-14
             and abs(tm.hx) < 1.0e-14
             and not any(abs(v) > 1.0e-14 for v in tm.layer_fields)
         )
-        u1_axes_tj = ["x", "y", "z"] if su2_ok else (["z"] if tm.u1_conserved else [])
-        tr_ok_tj = su2_ok
+        su2_ok = bool(fields_zero_tj and not has_dm_tj)
+        u1_axes_tj = ["x", "y", "z"] if su2_ok else (["z"] if (tm.u1_conserved and not dm_breaks_sz_tj) else [])
+        tr_ok_tj = fields_zero_tj
         kramers_tj = bool(tr_ok_tj and (tm.n_elec & 1) == 1)
         sec_dim_tj = tm.sector_dimension
         max_ed_tj = MAX_TJ_SECTOR_ED_DIM_CPP if (HAS_CPP and HAS_TJ_CPP) else MAX_TJ_SECTOR_ED_DIM_PY
-        has_dm_tj = any(abs(float(d)) > 1.0e-15 for d in spec.Dm)
-        dm_breaks_sz_tj = abs(float(spec.Dm[0])) > 1.0e-15 or abs(float(spec.Dm[1])) > 1.0e-15
         dm_ed_dim_tj = (
             math.comb(n_s, tm.n_elec) * (1 << tm.n_elec)
             if (dm_breaks_sz_tj or not tm.u1_conserved)
@@ -4963,9 +5004,30 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
     b_cub = spec.resolved_b_cubic()
     b_norm = math.sqrt(b_cub[0] ** 2 + b_cub[1] ** 2 + b_cub[2] ** 2)
 
-    all_comm, anti_pairs = check_all_terms_commute(h_tab)
-    tr_inv, tr_odd_norm = check_time_reversal_invariance(h_tab)
-    kramers_guaranteed = bool(tr_inv and (p % 2 == 1))
+    is_ferm_like_ana = bool(
+        spec.is_fermionic
+        or spec.is_impurity
+        or spec.is_custom_fermion_lattice
+        or spec.is_kondo_lattice
+        or spec.is_multilayer_hubbard
+        or spec.is_periodic_anderson
+    )
+    h_sym = h_tab
+    if not is_ferm_like_ana and spec.vacancy_sites:
+        from .ftlm import _compact_vacancy_pauli_table
+
+        try:
+            h_sym = _compact_vacancy_pauli_table(h_tab, spec)
+        except ValueError:
+            h_sym = h_tab
+    p_sym = int(h_sym.num_qubits)
+
+    all_comm, anti_pairs = check_all_terms_commute(h_sym)
+    tr_inv, tr_odd_norm = check_time_reversal_invariance(h_sym)
+    # Some builders keep a removed site as an idle qubit; only the spins that are left count.
+    vac_in_range = {int(v) for v in (spec.vacancy_sites or ()) if 0 <= int(v) < p}
+    n_spins_left = p_sym if h_sym is not h_tab else (p - (len(vac_in_range) if p == int(spec.P) else 0))
+    kramers_guaranteed = bool(tr_inv and (n_spins_left % 2 == 1))
 
     # Plaquette flux conservation [H, W_p]
     max_wp_comm = 0.0
@@ -5053,8 +5115,9 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 _, pn = pauli_commutator_table(h_tab, par_tab)
                 z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
             fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
-            tr_inv = bool(abs(mm_sym.hz) <= 1e-14)
-            tr_odd_norm = abs(mm_sym.hz)
+            layer_hz_norm = math.sqrt(sum(float(v) ** 2 for v in getattr(mm_sym, "layer_fields", ())))
+            tr_inv = bool(abs(mm_sym.hz) <= 1e-14 and layer_hz_norm <= 1e-14)
+            tr_odd_norm = math.hypot(mm_sym.hz, layer_hz_norm)
             kramers_guaranteed = bool(tr_inv and (mm_sym.n_elec % 2 == 1))
         elif spec.is_periodic_anderson:
             norb_p = 2 * spec.resolved_n_sites()
@@ -5083,15 +5146,37 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             kramers_guaranteed = bool(tr_inv and (spec.to_periodic_anderson_model().n_elec % 2 == 1))
         else:
             for ch in ("x", "y", "z"):
-                s_tab = PauliSumTable.from_terms(p, [(0.5, [(q, ch)]) for q in range(p)])
-                _, sn = pauli_commutator_table(h_tab, s_tab)
+                s_tab = PauliSumTable.from_terms(p_sym, [(0.5, [(q, ch)]) for q in range(p_sym)])
+                _, sn = pauli_commutator_table(h_sym, s_tab)
                 s_tot_norms[ch] = round(sn, 10)
-                par_tab = PauliSumTable.from_terms(p, [(1.0, [(q, ch) for q in range(p)])])
-                _, pn = pauli_commutator_table(h_tab, par_tab)
+                par_tab = PauliSumTable.from_terms(p_sym, [(1.0, [(q, ch) for q in range(p_sym)])])
+                _, pn = pauli_commutator_table(h_sym, par_tab)
                 z2_parities[f"prod_sigma_{ch}"] = bool(pn <= 1e-13)
             if spec.is_fermionic or spec.is_impurity or spec.is_custom_fermion_lattice:
                 fermion_parity_conserved_flag = bool(z2_parities.get("prod_sigma_z", False))
                 u1_charge_conserved_flag = bool(s_tot_norms.get("z", 1.0) <= 1e-13)
+                fm_ana = (
+                    spec.to_impurity_model()
+                    if spec.is_impurity
+                    else (spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model())
+                )
+                spinful = bool(getattr(fm_ana, "spinful", True))
+                if spinful:
+                    # The total spin of the electrons, not of the Jordan-Wigner qubits
+                    pairs = [(2 * i, 2 * i + 1) for i in range(p // 2)]
+                    spin_terms: Dict[str, List[Tuple[float, Sequence[Tuple[int, str]]]]] = {"x": [], "y": [], "z": []}
+                    for qu, qd in pairs:
+                        spin_terms["x"].extend([(0.25, [(qu, "x"), (qd, "x")]), (0.25, [(qu, "y"), (qd, "y")])])
+                        spin_terms["y"].extend([(0.25, [(qu, "x"), (qd, "y")]), (-0.25, [(qu, "y"), (qd, "x")])])
+                        spin_terms["z"].extend([(-0.25, [(qu, "z")]), (0.25, [(qd, "z")])])
+                    for ch, t_list in spin_terms.items():
+                        _, sn = pauli_commutator_table(h_tab, PauliSumTable.from_terms(p, t_list))
+                        s_tot_norms[ch] = round(sn, 10)
+                else:
+                    s_tot_norms = {}
+                tr_inv, tr_odd_norm = check_fermion_time_reversal(h_tab, spinful)
+                ne_ana = getattr(fm_ana, "n_elec", None)
+                kramers_guaranteed = bool(tr_inv and spinful and ne_ana is not None and int(ne_ana) % 2 == 1)
     else:
         s_tot_norms = {"x": float("nan"), "y": float("nan"), "z": float("nan")}
 
