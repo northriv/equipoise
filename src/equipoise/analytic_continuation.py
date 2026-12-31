@@ -1633,13 +1633,17 @@ def benchmark_analytic_continuation_on_impurity(
     n_bath: int = 3,
     n_matsubara: int = 48,
     eta_broadening_meV: float = 0.25,
-    w_max_meV: float = 6.0,
-    num_omega: int = 241,
+    w_max_meV: float | None = None,
+    num_omega: int | None = None,
 ) -> Dict[str, Any]:
     """
     Validates `nevanlinna`, `maxent`, and `pade` directly against the **exact real-frequency
     multi-sector Lehmann spectral density** `A_f^{exact}(omega; T)` of the finite-temperature
     Anderson impurity model (:func:`solve_finite_t_anderson_impurity`).
+
+    The frequencies run from `-w_max_meV` to `w_max_meV`. The default reaches 4.4 meV beyond the levels `eps_f` and `eps_f + U` of
+    the impurity (hybridization, bath and broadening), at least to 6 meV, in steps of a fifth of the broadening or 0.05 meV; the part
+    of the spectrum inside is `exact_zero_moment`.
 
     The quantitative measure is the relative L1 error, compared with the L1 distance between the exact
     spectrum and exact spectra of slightly wrong models (`control_l1_rel_distances`, `U +- 20%`,
@@ -1647,6 +1651,10 @@ def benchmark_analytic_continuation_on_impurity(
     To compare on equal footing with `a_exact`, `nevanlinna`, and `pade`, the deconvolved `maxent`
     density is broadened with the same Lorentzian width `eta_broadening_meV` (`-Im G^R(w + i*eta) / pi`).
     """
+    if w_max_meV is None:
+        w_max_meV = max(6.0, max(abs(float(eps_f_meV)), abs(float(eps_f_meV) + float(U_f_meV))) + 4.4)
+    if num_omega is None:
+        num_omega = 2 * int(math.ceil(abs(float(w_max_meV)) / min(0.05, max(0.2 * abs(float(eta_broadening_meV)), 1.0e-3)) - 1.0e-9)) + 1
     w_grid = np.linspace(-abs(float(w_max_meV)), +abs(float(w_max_meV)), int(num_omega), dtype=np.float64)
     dw = _trapezoid_weights(w_grid)
     imp = solve_finite_t_anderson_impurity(

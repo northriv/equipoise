@@ -1385,18 +1385,26 @@ def compare_finite_t_impurity_with_zero_t_lanczos(
     eps_f_meV: float | None = None,
     low_temperature_K: float = 0.05,
     eta_broadening_meV: float = 0.10,
-    w_min_meV: float = -5.0,
-    w_max_meV: float = +5.0,
-    num_omega: int = 201,
+    w_min_meV: float | None = None,
+    w_max_meV: float | None = None,
+    num_omega: int | None = None,
 ) -> Dict[str, Any]:
     """
     Cross-checks the grand-canonical finite-temperature Lehmann solver
     (:func:`solve_finite_t_anderson_impurity`) at low temperature ``k_B T << Delta E`` against
     the independent zero-temperature canonical continued-fraction Lanczos solver
     (:meth:`SingleImpurityAndersonChain.exact_sector_ed`).
+
+    The Green's functions are compared from ``w_min_meV`` to ``w_max_meV``. The default window reaches 3 meV beyond the levels of the
+    impurity and the edges of the bath, at least from -5 to 5 meV, in steps of 0.05 meV or of the broadening if that is smaller.
     """
     L = int(n_sites)
     ef = (-0.5 * float(U_f_meV)) if eps_f_meV is None else float(eps_f_meV)
+    reach = max(5.0, max(abs(ef), abs(ef + float(U_f_meV)), 2.0 * abs(float(t_bath_meV))) + 3.0)
+    w_lo = -reach if w_min_meV is None else float(w_min_meV)
+    w_hi = reach if w_max_meV is None else float(w_max_meV)
+    if num_omega is None:
+        num_omega = int(math.ceil(abs(w_hi - w_lo) / min(0.05, max(abs(float(eta_broadening_meV)), 1.0e-3)) - 1.0e-9)) + 1
     chain0 = SingleImpurityAndersonChain(
         L,
         bc="open",
@@ -1410,8 +1418,8 @@ def compare_finite_t_impurity_with_zero_t_lanczos(
     ed0 = chain0.exact_sector_ed(
         compute_gap=True,
         compute_spectral=True,
-        omega_min=float(w_min_meV),
-        omega_max=float(w_max_meV),
+        omega_min=w_lo,
+        omega_max=w_hi,
         num_omega=int(num_omega),
         eta=float(eta_broadening_meV),
         lanczos_poles=120,

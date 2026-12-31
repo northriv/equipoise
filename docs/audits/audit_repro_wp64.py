@@ -640,6 +640,18 @@ def v42_15():
         if not d < .02: bad.append(f"{route}, {L} spins {spin}, J = {J:.1f} meV: S(q, w) differs by {100*d:.0f} % of its maximum")
     n += 1; J = f(40., 60.); r, said = run("exact_lehmann", J, 4, .5, J/KB, 2., np.linspace(-4*J, 4*J, 41), t_max_meV_inv=8., dt_meV_inv=.08)
     if "pi / dt" not in said: bad.append(f"J = {J:.1f} meV with the step 0.08 / meV: no warning, although lines lie above pi / dt = 39 meV")
+    # Kitaev model of 8 spins with the three-spin term (unique ground state without fluxes): lines from the ground state with |<n|s^z_0|0>|^2
+    from equipoise import KitaevHoneycombModel
+    n += 1; J = f(15., 45.); jx, jy, jz, kappa = c = J*np.array([1., .85, 1.15, .23])*rng.uniform(.95, 1.05, 4); nb = {}
+    for r1, r2 in np.ndindex(2, 2):
+        for k, (d1, d2) in enumerate(((1, 0), (0, 1), (0, 0))): a, b = 4*r1+2*r2, 4*((r1+d1) % 2)+2*((r2+d2) % 2)+1; nb[a, k], nb[b, k] = b, a
+    s = [[np.kron(np.kron(np.eye(2**i), 2*o), np.eye(2**(7-i))) for o in S2] for i in range(8)]
+    H = -sum(c[k]*s[a][k]@s[nb[a, k]][k] for a in range(0, 8, 2) for k in range(3))
+    H = H-kappa*sum(s[nb[j, a]][a]@s[j][g]@s[nb[j, b]][b] for j in range(8) for a, b, g in ((0, 1, 2), (1, 2, 0), (2, 0, 1)))
+    e, v = np.linalg.eigh(H); weight = abs(v.conj().T@s[0][2]@v[:, 0])**2; eta = .08*J; w = np.unique(np.concatenate([np.linspace(-2*J, 9*J, 221), (e-e[0])[weight > 1e-3]]))
+    want = (eta/np.pi/((w[:, None]-(e-e[0]))**2+eta**2))@weight
+    d = abs(KitaevHoneycombModel(2, 2, jx=jx, jy=jy, jz=jz, kappa=kappa).dynamical_structure_factor(w, eta=eta)["s_local"]-want).max()/want.max()
+    if not d < .03: bad.append(f"Kitaev model with J = {J:.1f}: the local spectrum differs by {100*d:.0f} % of its maximum")
     return _report(bad, n)
 
 def main():

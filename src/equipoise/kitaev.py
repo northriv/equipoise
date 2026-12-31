@@ -1397,9 +1397,9 @@ class KitaevHoneycombModel:
         self,
         omegas: Sequence[float] | np.ndarray,
         *,
-        t_max: float = 50.0,
+        t_max: float | None = None,
         n_times: int = 400,
-        eta: float = 0.08,
+        eta: float | None = None,
         bond_type: str = "z",
         twist: Tuple[int, int] | None = None,
     ) -> Dict[str, np.ndarray | float]:
@@ -1410,18 +1410,27 @@ class KitaevHoneycombModel:
           - `s_local`    : `S_loc^{alpha,alpha}(omega)    = (1 / pi) Re int_0^{t_max} dt e^{i(omega + i eta)t} S_aa(t)`
                            (satisfies exact spectral sum rule `int_{-inf}^{+inf} S_loc(omega) d omega == 1`)
           - `two_vison_gap`: exact 2-vison excitation threshold `Delta_{2v} = E_0(2-vison) - E_0(0-vison)`.
+
+        Frequencies and `eta` are in the unit of the couplings, times in its inverse. Defaults: `t_max = 50` and `eta = 0.08` for
+        couplings up to 1; for a larger coupling J (the largest of `jx`, `jy`, `jz`, `kappa`) `50 / J` and `0.08 J`, so that the spectrum
+        in units of J stays the same. With only `eta` given the window reaches at least to `4 / eta`; with only `t_max` given the default
+        broadening for J > 1 is as narrow as the window allows, `4 / t_max`, but not below 0.08.
+        The integral takes steps finer than `t_max / (n_times - 1)` where that step could not tell a line at `omega` from one at
+        `omega + 2 pi / step`; `times` and the correlations in time are returned for the `n_times` times.
         """
         w_arr = np.asarray(omegas, dtype=np.float64)
-        if w_arr.ndim != 1 or len(w_arr) < 1:
-            raise ValueError("omegas must be a non-empty 1D array")
-        if t_max <= 0.0 or n_times < 8 or eta <= 0.0:
-            raise ValueError("Require t_max > 0, n_times >= 8, and eta > 0")
+        if w_arr.ndim != 1 or len(w_arr) < 1 or not np.all(np.isfinite(w_arr)):
+            raise ValueError("omegas must be a non-empty 1D array of finite numbers")
+        factor = max(1.0, abs(self.jx), abs(self.jy), abs(self.jz), abs(self.kappa))
+        if t_max is not None and not 0.0 < float(t_max) < math.inf or eta is not None and not 0.0 < float(eta) < math.inf or n_times < 8:
+            raise ValueError("Require finite t_max > 0, n_times >= 8, and finite eta > 0")
+        if eta is None:
+            eta = 0.08 * factor if t_max is None else min(0.08 * factor, max(0.08, 4.0 / float(t_max)))
+        if t_max is None:
+            t_max = max(50.0 / factor, 4.0 / float(eta))
 
         if twist is None:
             twist = self.lowest_physical_twist()
-        times = np.linspace(0.0, float(t_max), int(n_times))
-        s_aa, s_ab, losch = self.dynamical_spin_correlations(times, bond_type=bond_type, twist=twist)
-
         _, _, b_idx0 = self.bonds_by_type[bond_type][0]
         u0 = self.uniform_flux_bonds(twist=twist)
         u1 = u0.copy()
@@ -1431,6 +1440,14 @@ class KitaevHoneycombModel:
         e0_0 = -float(np.sum(ev0[self.P // 2 :]))
         e0_1 = -float(np.sum(ev1[self.P // 2 :]))
         two_vison_gap = float(e0_1 - e0_0)
+
+        # A sum over steps dt gives every line also at a distance of 2 pi / dt: keep these images away from the frequencies asked for.
+        # The lines reach up to three fermions of the largest energies above the gap (states of five and more carry no visible weight).
+        highest = two_vison_gap + 2.0 * float(np.sum(np.sort(ev1)[-3:]))
+        reach = max(highest, float(np.max(w_arr))) - min(0.0, float(np.min(w_arr))) + 50.0 * float(eta)
+        parts = max(1, int(math.ceil(float(t_max) / (int(n_times) - 1) * reach / (2.0 * math.pi) - 1.0e-9)))
+        times = np.linspace(0.0, float(t_max), parts * (int(n_times) - 1) + 1)
+        s_aa, s_ab, losch = self.dynamical_spin_correlations(times, bond_type=bond_type, twist=twist)
 
         damp = np.exp(-float(eta) * times)
         phase_mat = np.exp(1j * np.outer(w_arr, times)) * damp[None, :]
@@ -1447,10 +1464,10 @@ class KitaevHoneycombModel:
             "s_q0": s_q0,
             "s_local": s_local,
             "two_vison_gap": two_vison_gap,
-            "times": times,
-            "s_aa_t": s_aa,
-            "s_ab_t": s_ab,
-            "loschmidt_2vison": losch,
+            "times": times[::parts],
+            "s_aa_t": s_aa[::parts],
+            "s_ab_t": s_ab[::parts],
+            "loschmidt_2vison": losch[::parts],
         }
 
     @staticmethod

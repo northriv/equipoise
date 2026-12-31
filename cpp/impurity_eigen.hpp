@@ -417,7 +417,13 @@ public:
             obs.spectral_eta = eta;
             obs.omega_grid = Eigen::VectorXd::LinSpaced(nw, w_min, w_max);
 
-            auto eval_channel_gf = [&](bool is_up) -> std::tuple<Eigen::VectorXcd, double, double> {
+            constexpr double kInvPi = 0.31830988618379067154;
+            const double low_win = std::max(
+                2.0 * eta,
+                std::min(0.6 * std::max(obs.hybridization_gamma0, 0.15), 0.25 * std::max(std::abs(U_), 1.0))
+            );
+
+            auto eval_channel_gf = [&](bool is_up) -> std::tuple<Eigen::VectorXcd, double, double, double> {
                 std::vector<double> all_om, all_wt;
                 if (is_up) {
                     if (n_up_ < L) {
@@ -482,26 +488,28 @@ public:
                     }
                     g_ret(iw) = acc;
                 }
-                double w_sum = 0.0, m1 = 0.0;
+                double w_sum = 0.0, m1 = 0.0, low = 0.0;
                 for (size_t p = 0; p < np; ++p) {
                     w_sum += all_wt[p];
                     m1 += all_om[p] * all_wt[p];
+                    // Part of the broadened line between -low_win and low_win, whatever the frequency grid resolves.
+                    low += all_wt[p] * kInvPi * (std::atan((low_win - all_om[p]) / eta) + std::atan((low_win + all_om[p]) / eta));
                 }
-                return {std::move(g_ret), w_sum, m1};
+                return {std::move(g_ret), w_sum, m1, low};
             };
 
-            auto [g_up, wsum_up, m1_up] = eval_channel_gf(true);
+            auto [g_up, wsum_up, m1_up, low_up] = eval_channel_gf(true);
             Eigen::VectorXcd g_dn;
-            double wsum_dn = 0.0, m1_dn = 0.0;
+            double wsum_dn = 0.0, m1_dn = 0.0, low_dn = 0.0;
             if (n_up_ == n_down_ && std::abs(hz_imp_) < 1e-13 && std::abs(hz_) < 1e-13) {
                 g_dn = g_up;
                 wsum_dn = wsum_up;
                 m1_dn = m1_up;
+                low_dn = low_up;
             } else {
-                std::tie(g_dn, wsum_dn, m1_dn) = eval_channel_gf(false);
+                std::tie(g_dn, wsum_dn, m1_dn, low_dn) = eval_channel_gf(false);
             }
 
-            constexpr double kInvPi = 0.31830988618379067154;
             Eigen::VectorXcd g_avg = 0.5 * (g_up + g_dn);
             obs.spectral_A_up = (-kInvPi) * g_up.imag();
             obs.spectral_A_down = (-kInvPi) * g_dn.imag();
@@ -521,27 +529,18 @@ public:
             obs.omega_grid.cwiseAbs().minCoeff(&idx0);
             obs.kondo_peak_A0 = obs.spectral_A_imp(idx0);
 
-            const double low_win = std::max(
-                2.0 * eta,
-                std::min(0.6 * std::max(obs.hybridization_gamma0, 0.15), 0.25 * std::max(std::abs(U_), 1.0))
-            );
-            const double dw = (nw >= 2) ? (obs.omega_grid(1) - obs.omega_grid(0)) : 0.0;
-            double low_wt = 0.0;
             const double sat_thresh = std::max(0.25 * std::abs(U_), low_win);
             double best_sat_a = -1.0;
             double best_sat_w = std::numeric_limits<double>::quiet_NaN();
             for (int iw = 0; iw < nw; ++iw) {
                 const double wv = obs.omega_grid(iw);
-                if (std::abs(wv) <= low_win) {
-                    low_wt += obs.spectral_A_imp(iw) * dw;
-                }
                 if (std::abs(U_) > 1e-9 && wv >= sat_thresh && obs.spectral_A_imp(iw) > best_sat_a) {
                     best_sat_a = obs.spectral_A_imp(iw);
                     best_sat_w = wv;
                 }
             }
             obs.kondo_low_energy_window = low_win;
-            obs.kondo_low_energy_weight = low_wt;
+            obs.kondo_low_energy_weight = 0.5 * (low_up + low_dn);
             if (best_sat_a >= 0.0) {
                 obs.hubbard_satellite_omega_pos = best_sat_w;
                 obs.hubbard_satellite_A_max = best_sat_a;

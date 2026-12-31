@@ -250,6 +250,22 @@ class TestRingWithoutOneSite(unittest.TestCase):
                 self.assertEqual(got["distances"], want["distances"])
                 np.testing.assert_allclose(got["spin_dot_corr"], want["spin_dot_corr"], atol=TOL)
 
+    def test_xxz_chain_in_pieces(self) -> None:
+        """With a gap in the chain that is left the distances are those of the lattice: no pair at the distance of a removed site."""
+        bonds = [(i, i + 1, np.diag([1.0, 1.0, 0.7])) for i in range(5)] + [(5, 0, np.diag([1.0, 1.0, 0.7]))]
+        for bc, gone, first, distances in (("open", (2,), 0, [1, 3, 4, 5]), ("open", (0, 3), 1, [1, 3, 4]), ("periodic", (1, 4), 2, [1, 3, 4])):
+            with self.subTest(bc=bc, gone=gone):
+                left = [i for i in range(6) if i not in gone]
+                cluster = ref.SpinCluster(6, bonds if bc == "periodic" else bonds[:5], fields=(0.0, 0.0, 0.1), vacancies=gone)
+                e, v = cluster.eigh()
+                two_sz = [round(2.0 * np.real(np.vdot(v[:, k], sum(cluster.spin(i, 2) for i in range(len(left))) @ v[:, k]))) for k in range(cluster.dim)]
+                psi = v[:, two_sz.index(len(left) % 2)]
+                got = SpinHalfXXZChain(n_sites=6, bc=bc, J=1.0, delta=0.7, sz_twice_target=len(left) % 2, vacancy_sites=gone).exact_sector_ed()
+                self.assertEqual(got["distances"], distances)
+                at = {site: k for k, site in enumerate(left)}
+                want = [sum(np.real(np.vdot(psi, cluster.spin(at[first], a) @ cluster.spin(at[(first + r) % 6], a) @ psi)) for a in range(3)) for r in distances]
+                np.testing.assert_allclose(got["spin_dot_corr"], want, atol=1e-8)
+
 
 def pieces_left(n, periodic, gone):
     """The sites that are left, in groups of neighbours along the chain."""

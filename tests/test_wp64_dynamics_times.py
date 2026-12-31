@@ -7,11 +7,15 @@ gates, and a warning says when the spectrum reaches above pi / dt.
 
 The reference is a sum over the levels of `exact_reference.SpinCluster` (no import from the package) with the time integral
 `S(q, w) = 2 Re int_0^t_max exp(-(eta t)^2 / 2) exp(i w t) <dO(t) dO^+(0)> dt` on a fine grid of its own.
+
+`TestOtherSpectra`: further fixed times and frequencies (the spectrum of the Kitaev honeycomb model, the weight near the Fermi level of the
+impurity model, the windows of two comparisons of impurity spectra).
 """
 
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import math
@@ -385,6 +389,114 @@ class TestTimesOfTheDynamics(unittest.TestCase):
         for done in shot.completed_time_steps:
             self.assertIn(shot.total_time_steps - done, (0, 1))
         self.assertAlmostEqual(shot.times_meV_inv[-1], 0.78, places=9)
+
+
+class TestOtherSpectra(unittest.TestCase):
+    """Further functions whose default times or frequencies were made for energies of about 1, found by scaling all energies by 40."""
+
+    COUPLINGS = np.array([1.0, 0.85, 1.15, 0.23])  # Jx, Jy, Jz, kappa; the ground state of 8 spins is unique and without fluxes
+
+    def kitaev(self, scale):
+        """The model with eight spins; its lines from the ground state with the weights of s^z_0 and of s^z_0 (s^z_0 + s^z_1)."""
+        jx, jy, jz, kappa = scale * self.COUPLINGS
+        neighbour = {}
+        for r1, r2 in np.ndindex(2, 2):
+            for axis, (d1, d2) in enumerate(((1, 0), (0, 1), (0, 0))):
+                a, b = 2 * (2 * r1 + r2), 2 * (2 * ((r1 + d1) % 2) + (r2 + d2) % 2) + 1
+                neighbour[a, axis], neighbour[b, axis] = b, a
+        bonds = [(a, neighbour[a, k], -4.0 * j * np.diag(np.eye(3)[k])) for a in range(0, 8, 2) for k, j in enumerate((jx, jy, jz))]
+        triples = [(-8.0 * kappa, [(neighbour[j, a], a), (j, c), (neighbour[j, b], b)]) for j in range(8) for a, b, c in ((0, 1, 2), (1, 2, 0), (2, 0, 1))]
+        cluster = ref.SpinCluster(8, bonds, products=triples)
+        e, v = cluster.eigh()
+        s0, s1 = (2.0 * v.conj().T @ cluster.spin(i, 2) @ v[:, 0] for i in (0, 1))
+        model = eq.KitaevHoneycombModel(2, 2, jx=jx, jy=jy, jz=jz, kappa=kappa)
+        return model, e - e[0], np.abs(s0) ** 2, np.real(np.conj(s0) * (s0 + s1))
+
+    @staticmethod
+    def off(result, omegas, lines, weights, eta):
+        lorentz = eta / np.pi / ((omegas[:, None] - lines) ** 2 + eta**2)
+        return max(np.abs(result[key] - lorentz @ w).max() / (lorentz @ w).max() for key, w in zip(("s_local", "s_q0"), weights))
+
+    def test_kitaev_spectrum(self):
+        # analytic: the cut of the time integral at t_max leaves exp(-eta t_max) = 1.8 % of a line
+        limit = 1.05 * math.exp(-4.0)
+        for scale in (0.2, 1.0, 10.0, 40.0):
+            model, lines, *weights = self.kitaev(scale)
+            omegas = np.unique(np.concatenate([np.linspace(-2.0, 9.0, 551) * scale, lines[weights[0] > 1.0e-3]]))
+            usual = 0.08 * max(1.0, 1.15 * scale)
+            for given, eta in (({}, usual), (dict(eta=0.05 * scale), 0.05 * scale), (dict(n_times=9), usual), (dict(t_max=40.0 / scale, eta=0.1 * scale, n_times=30), 0.1 * scale)):
+                with self.subTest(scale=scale, **given):
+                    result = model.dynamical_structure_factor(omegas, **given)
+                    self.assertLess(self.off(result, omegas, lines, weights, eta), limit)
+                    self.assertEqual(len(result["times"]), given.get("n_times", 400))
+                    np.testing.assert_allclose(result["s_aa_t"], [np.sum(weights[0] * np.exp(-1j * lines * t)) for t in result["times"]], atol=1.0e-9)
+            for low, high in ((-60.0, -40.0), (-1.0, 0.2), (40.0, 60.0)) if scale in (0.2, 10.0) else ():  # no line there, with few times or many
+                few, many = (model.dynamical_structure_factor(np.linspace(low, high, 61) * scale, n_times=n)["s_q0"] for n in (9, 801))
+                # analytic: the images of the lines stay 50 broadenings away, where a line has 1 / 2500 of its height
+                np.testing.assert_allclose(few, many, atol=5.0 / 2500.0 / (np.pi * usual))
+            if scale == 10.0:  # the former default times, and the plain sum over them
+                t = np.linspace(0.0, 50.0, 400)
+                c = model.dynamical_spin_correlations(t)[0] * np.exp(-0.08 * t) * t[1]
+                c[[0, -1]] *= 0.5
+                former = {"s_local": np.real(np.exp(1j * np.outer(omegas, t)) @ c) / np.pi}
+                self.assertGreater(self.off(former, omegas, lines, weights[:1], 0.08), 0.1)
+
+    def test_default_times_of_the_kitaev_spectrum(self):
+        omegas = np.linspace(-6.0, 9.0, 31)
+        small = eq.KitaevHoneycombModel(3, 3, jx=1.0, jy=0.7, jz=0.9, kappa=0.1)
+        a, b = small.dynamical_structure_factor(omegas), small.dynamical_structure_factor(omegas, t_max=50.0, n_times=400, eta=0.08)
+        for key in a:
+            np.testing.assert_array_equal(a[key], b[key], err_msg=key)
+        large = eq.KitaevHoneycombModel(3, 3, jx=20.0, jy=14.0, jz=18.0, kappa=2.0)
+        np.testing.assert_allclose(20.0 * large.dynamical_structure_factor(20.0 * omegas)["s_q0"], a["s_q0"], atol=1.0e-9)
+        for given, window in ((dict(eta=0.2), 20.0), (dict(eta=10.0), 2.5), (dict(t_max=7.0), 7.0)):
+            self.assertAlmostEqual(large.dynamical_structure_factor(omegas, **given)["times"][-1], window, places=9)
+        middle = eq.KitaevHoneycombModel(3, 3, jx=4.0, jy=3.0, jz=2.0)
+        for window, eta in ((60.0, 0.08), (40.0, 0.1), (5.0, 0.32)):  # the broadening that belongs to a given window
+            a, b = middle.dynamical_structure_factor(omegas, t_max=window), middle.dynamical_structure_factor(omegas, t_max=window, eta=eta)
+            np.testing.assert_allclose(a["s_q0"], b["s_q0"], rtol=1.0e-12, err_msg=str(window))
+        triple = eq.KitaevHoneycombModel(3, 3, jx=0.5, jy=0.5, jz=0.5, kappa=-10.0)
+        self.assertAlmostEqual(triple.dynamical_structure_factor(omegas)["times"][-1], 5.0, places=9)
+        for wrong in (dict(t_max=math.nan), dict(t_max=math.inf), dict(t_max=0.0), dict(eta=math.nan), dict(eta=-0.1), dict(n_times=7)):
+            with self.subTest(**wrong), self.assertRaises(ValueError):
+                small.dynamical_structure_factor(omegas, **wrong)
+        with self.assertRaises(ValueError):
+            small.dynamical_structure_factor([0.0, math.nan])
+
+    def test_low_energy_weight_of_the_impurity(self):
+        """It is the integral of the spectrum over the window, also where the lines are narrower than the steps of the printed frequencies."""
+        for scale, sites in ((1.0, 5), (10.0, 6), (40.0, 6), (40.0, 5)):
+            u, v = 4.0 * scale, 0.6 * scale
+            model = SpinModelSpec("anderson_impurity_1d", n_sites=sites, t=scale, U=u, V_hyb=v, eps_f=-0.4 * u).to_impurity_model()
+            for cpp in (True, False) if HAS_CPP else (False,):
+                with self.subTest(scale=scale, sites=sites, cpp=cpp):
+                    result = model.exact_sector_ed(use_cpp=cpp)
+                    w = result["kondo_low_energy_window"]
+                    inside = model.exact_sector_ed(use_cpp=cpp, omega_min=-w, omega_max=w, num_omega=20001)
+                    # definition: integral of the spectrum between -w and w
+                    integral = np.trapezoid(inside["spectral_A_imp"], inside["omega_grid"])
+                    self.assertAlmostEqual(result["kondo_low_energy_weight"] / integral, 1.0, places=4)
+                    self.assertAlmostEqual(inside["kondo_low_energy_weight"], result["kondo_low_energy_weight"], places=12)
+                    if (scale, sites) == (40.0, 6):  # the former sum over the printed frequencies
+                        grid, a = np.array(result["omega_grid"]), np.array(result["spectral_A_imp"])
+                        self.assertGreater(abs(np.sum(a[np.abs(grid) <= w]) * (grid[1] - grid[0]) / integral - 1.0), 0.2)
+
+    def test_frequency_windows_of_two_comparisons(self):
+        """A comparison of spectra says nothing if the lines lie outside of its window."""
+        module = importlib.import_module("equipoise.analytic_continuation")
+        with mock.patch.object(module, "solve_finite_t_anderson_impurity", wraps=module.solve_finite_t_anderson_impurity) as called:
+            wide = eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=-10.0, eta_broadening_meV=0.25)
+        self.assertLessEqual(np.max(np.diff(called.call_args.kwargs["omegas_meV"])), 0.25 / 5.0 + 1.0e-9)
+        self.assertGreater(wide["exact_zero_moment"], 0.95)
+        self.assertTrue(wide["resolves_model_change"]["nevanlinna"] and wide["resolves_model_change"]["pade"])
+        self.assertLess(eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=-10.0, w_max_meV=6.0)["exact_zero_moment"], 0.1)
+        for kw, reach in (({}, 5.0), (dict(U_f_meV=160.0, t_bath_meV=40.0, V_hyb_meV=18.0, low_temperature_K=2.0), 80.0)):
+            with mock.patch.object(eq.dmft, "solve_finite_t_anderson_impurity", wraps=eq.dmft.solve_finite_t_anderson_impurity) as called:
+                result = eq.compare_finite_t_impurity_with_zero_t_lanczos(**kw)
+            grid = called.call_args.kwargs["omegas_meV"]
+            self.assertLessEqual(max(grid[0], -grid[-1]), -reach)
+            self.assertLessEqual(np.max(np.diff(grid)), 0.05 + 1.0e-9)
+            self.assertLess(result["retarded_greens_max_abs_diff"], 1.0e-9)
 
 
 class TestMemoryOfTheSymmetryCheck(unittest.TestCase):

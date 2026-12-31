@@ -979,8 +979,9 @@ class SingleImpurityAndersonChain:
         if compute_spectral:
             omega_grid = np.linspace(w_min, w_max, max(11, int(num_omega)), dtype=np.float64)
             z_grid = omega_grid.astype(np.complex128) + 1j * float(eta)
+            low_win = max(2.0 * float(eta), min(0.6 * max(self.hybridization_gamma0, 0.15), 0.25 * max(abs(self.U), 1.0)))
 
-            def eval_channel_gf(spin_ch: str) -> Tuple[np.ndarray, float, float]:
+            def eval_channel_gf(spin_ch: str) -> Tuple[np.ndarray, float, float, float]:
                 poles_om: List[np.ndarray] = []
                 poles_wt: List[np.ndarray] = []
                 if spin_ch == "up":
@@ -1039,13 +1040,15 @@ class SingleImpurityAndersonChain:
                 g_ret = np.sum(all_wt[None, :] / (z_grid[:, None] - all_om[None, :]), axis=1)
                 w_sum = float(np.sum(all_wt))
                 m1 = float(np.sum(all_om * all_wt))
-                return g_ret, w_sum, m1
+                # Part of the broadened lines between -low_win and low_win, whatever the frequency grid resolves.
+                inside = np.arctan((low_win - all_om) / float(eta)) + np.arctan((low_win + all_om) / float(eta))
+                return g_ret, w_sum, m1, float(np.sum(all_wt * inside)) / math.pi
 
-            g_up, wsum_up, m1_up = eval_channel_gf("up")
+            g_up, wsum_up, m1_up, low_up = eval_channel_gf("up")
             if self.n_up == self.n_down and abs(self.hz_imp) < 1e-13 and abs(self.hz) < 1e-13:
-                g_dn, wsum_dn, m1_dn = g_up, wsum_up, m1_up
+                g_dn, wsum_dn, m1_dn, low_dn = g_up, wsum_up, m1_up, low_up
             else:
-                g_dn, wsum_dn, m1_dn = eval_channel_gf("down")
+                g_dn, wsum_dn, m1_dn, low_dn = eval_channel_gf("down")
 
             g_avg = 0.5 * (g_up + g_dn)
             a_up = (-1.0 / math.pi) * np.imag(g_up)
@@ -1060,10 +1063,6 @@ class SingleImpurityAndersonChain:
 
             idx0 = int(np.argmin(np.abs(omega_grid)))
             a0_val = float(a_avg[idx0])
-            low_win = max(2.0 * float(eta), min(0.6 * max(self.hybridization_gamma0, 0.15), 0.25 * max(abs(self.U), 1.0)))
-            dw = float(omega_grid[1] - omega_grid[0]) if len(omega_grid) >= 2 else 0.0
-            low_mask = np.abs(omega_grid) <= low_win
-            low_weight = float(np.sum(a_avg[low_mask]) * dw)
             pos_sat_mask = omega_grid >= max(0.25 * abs(self.U), low_win)
             if np.any(pos_sat_mask) and abs(self.U) > 1e-9:
                 pos_sub_w = omega_grid[pos_sat_mask]
@@ -1098,7 +1097,7 @@ class SingleImpurityAndersonChain:
                     "spectral_first_moment_error": abs(m1_avg - m1_avg_exact),
                     "kondo_peak_A0": a0_val,
                     "kondo_low_energy_window": low_win,
-                    "kondo_low_energy_weight": low_weight,
+                    "kondo_low_energy_weight": 0.5 * (low_up + low_dn),
                     "hubbard_satellite_omega_pos": sat_omega,
                     "hubbard_satellite_A_max": sat_amax,
                     "noninteracting_gf_max_error": nonint_err,
