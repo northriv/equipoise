@@ -5061,10 +5061,11 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
         ]
         gone = {int(v) for v in getattr(s1, "vacancy_sites", ()) or ()}
         n_spins_s1 = n_s - len(gone)
-        # The inversions i -> c - i about the centre of a bond that map the chain, and the set of its removed sites, onto itself
+        # The inversions i -> c - i about the centre of a bond that map the remaining spins onto themselves
+        left = {i for i in range(n_s) if i not in gone}
         ring = s1.periodic and n_s > 2
-        centres = [c for c in (range(n_s) if ring else [n_s - 1]) if (c % 2 or (ring and n_s % 2))]
-        inversion = any({(c - v) % n_s for v in gone} == gone for c in centres)
+        centres = [c for c in (range(n_s) if ring else [min(left) + max(left)] if left else []) if (c % 2 or (ring and n_s % 2))]
+        inversion = any({(c - i) % n_s if ring else c - i for i in left} == left for c in centres)
         dihedral_d2 = tr_ok
         sec_dim = s1.sector_dimension
         ed_ok = bool(sec_dim <= MAX_LOCAL_SECTOR_ED_DIM)

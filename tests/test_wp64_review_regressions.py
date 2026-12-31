@@ -1817,6 +1817,7 @@ class TestInputsThatActOnNothing(unittest.TestCase):
     def test_symmetries_that_a_geometry_or_site_fields_break(self) -> None:
         for given, expected in (  # definition: an inversion about the centre of a bond maps the chain onto itself
             (dict(n_sites=4), True), (dict(n_sites=5), False), (dict(n_sites=4, vacancy_sites=(0,)), False), (dict(n_sites=4, vacancy_sites=(0, 3)), True),
+            (dict(n_sites=5, vacancy_sites=(4,)), True), (dict(n_sites=6, vacancy_sites=(0, 2)), False), (dict(n_sites=6, vacancy_sites=(0, 3)), False),
             (dict(n_sites=5, bc_x="periodic"), True), (dict(n_sites=4, bc_x="periodic", vacancy_sites=(0,)), False),
             (dict(n_sites=6, bc_x="periodic", vacancy_sites=(2, 3)), True), (dict(n_sites=7, bc_x="periodic", vacancy_sites=(0, 1, 3)), False),
         ):  # fmt: skip
