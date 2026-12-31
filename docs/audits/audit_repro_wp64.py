@@ -238,7 +238,7 @@ def v42_8():
             if abs(e-e0) < 1e-9 and not any(key in str(w.message) and "not used" in str(w.message) for w in seen): bad.append(f"{fam}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
     return _report(bad, n)
 
-@check("V42-9", "definition: an explicit input changes the energy, is refused, or is named as unused; analytic: two electrons on two sites with V, J and U")
+@check("V42-9", "definition: an explicit input changes the energy, is refused, or is named as unused, and of two inputs that contradict each other one is named or both are refused; analytic: two electrons on two sites with V, J and U")
 def v42_9():
     from equipoise import run_experiment
     rng = _rng(9); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b))
@@ -256,9 +256,11 @@ def v42_9():
              (dict(family="hubbard_2d", l1=2, l2=2, U=f(2, 5)), dict(layer_potentials=(f(), f()))), (S, dict(n_up=1)), (S, dict(n_holes=1)), (S, dict(n_layers=2)), (S, dict(layer_potentials=(f(),))), (B, dict(n_up=1)), (B, dict(B_cryst=(0., f(), f()))),
              (dict(family="tj_1d", l1=4), dict(l2=2)), (T, dict(n_sites=9)), (T, dict(l1=6, l2=6)), (dict(family="toric_code_2d", l1=2, l2=2), dict(n_sites=10)), (dict(family="toric_code_2d", l1=2, l2=2), dict(bc_x="open")),
              (dict(family="kitaev_honeycomb", l1=2, l2=2, K=1.), dict(n_sites=10)), (dict(family="kitaev_heisenberg", l1=2, l2=2, K=1., J=.3), dict(num_spins=10)), (G["tj"], dict(U=f())), (G["tj"], dict(metadata={"layer_fields": [f(), f()]})),
-             (G["el"], dict(V_hyb=f())), (G["el"], dict(eps_f=f())), ({**G["el"], "custom_bonds": [dict(u=0, v=1, V=f(), kind="density")]}, dict(V=f())), (G["less"], dict(U=f())), (G["less"], dict(n_up=1))]
+             (G["el"], dict(V_hyb=f())), (G["el"], dict(eps_f=f())), ({**G["el"], "custom_bonds": [dict(u=0, v=1, V=f(), kind="density")]}, dict(V=f())), (G["less"], dict(U=f())), (G["less"], dict(n_up=1)),
+             (dict(family="tj_lattice", l1=3, l2=1, n_up=1, n_down=1), dict(t_perp=f())), (dict(family="tj_lattice", l1=3, l2=1, n_up=1, n_down=1), dict(U_parent=f(5, 9))), (dict(family="tj_lattice", l1=2, l2=1, n_layers=2, n_up=1, n_down=1), dict(delta_eps_inner=f())),
+             (H4, dict(alpha_nn=f())), (H4, dict(three_site_scale=f())), (S, dict(metadata={"alpha_nn": f()})), (dict(family="kitaev_honeycomb", l1=2, l2=2, K=1.), dict(Jz_dimer=f()))]
     for base, more in cases:
-        e0 = solve(base)[0]; e, said = solve({**base, **more}); n += 1; key = next(iter(more)); key = next(iter(more[key])) if key == "metadata" else key
+        e0 = solve(base)[0]; e, said = solve({**base, **more}); n += 1; key = next(iter(more)); key = next(iter(more[key])) if key == "metadata" else "Jz" if key == "Jz_dimer" else key
         if e is not None and abs(e-e0) < 1e-9 and (key not in said and not (key == "bc_x" and "boundary" in said)): bad.append(f"{base['family']}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
     for g, name, key in (("spin", "custom_bonds", "J_z"), ("spin", "custom_bonds", "dm"), ("el", "custom_hoppings", "t_dn"), ("el", "custom_bonds", "Vnn"), ("tj", "custom_hoppings", "t_up"), ("tj", "custom_bonds", "Jz")):
         first = {"u": 0, "v": 1, ("t" if "hop" in name else "V" if g == "el" else "J"): f()}; base = {**G[g], name: [first, *(G[g].get(name) or [])[1:]]}
@@ -270,6 +272,45 @@ def v42_9():
         if e is None or abs(e-exact) > 1e-9: bad.append(f"{fam}: one bond with V and J gives {e}, exact {exact:.6f}")
     t, j = f(), f(); text = _spec(family="tj_lattice", l1=2, l2=2, t=t, J=j, vacancy_sites=(3,)).rendered_hamiltonian_formula(); n += 1
     if f"{t:.4f}" not in text or f"{j:.4f}" not in text: bad.append("the displayed t-J Hamiltonian with a vacancy has no values of t and J")
+    pair = dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1); one = dict(family="spin1_haldane_chain", n_sites=3); free = {k: v for k, v in S.items() if k != "J"}; el = {k: v for k, v in G["el"].items() if k != "U"}
+    for base, first, second in ((pair, dict(J=f()), dict(U=f(5, 9))), (pair, dict(J_dimer=f()), dict(U=f(5, 9))), (pair, dict(J=f(), V_intra=f()), dict(V=f(1., 2.))), (pair, dict(alpha_nn=f()), dict(metadata={"alpha_nn": f(1., 2.)})),
+                                (free, dict(Jx=f(), Jy=f(), Jz=f()), dict(J=f(1., 2.))), (dict(family="triangular_2d", l1=3, l2=1), dict(Jx=.5, Jy=.5), dict(J=f(1., 2.))), (dict(family="kitaev_honeycomb", l1=2, l2=2), dict(Kx=f(), Ky=f(), Kz=f()), dict(K=f(1., 2.))),
+                                (el, dict(metadata={"U_onsite": [f(2, 5), f(2, 5), f(2, 5)]}), dict(U=f(6, 9))), ({**one, "J": 1.}, dict(D_aniso=f()), dict(D=f(1., 2.))), ({**one, "J": 1.}, dict(beta_bq=f(.1, .2)), dict(beta=f(.3, .5))),
+                                (S, dict(bc_x="periodic"), dict(boundary="open")), (B, dict(n_bosons=2), dict(n_elec=3))):
+        e, said = solve({**base, **first, **second}); n += 1
+        if e is not None and not said: bad.append(f"{base['family']}: {', '.join(first)} and {', '.join(second)} contradict each other, and nothing is said (energy {e:.6f})")
+    for base, name in ((pair, "J"), (pair, "J_dimer"), (one, "J_dimer")):   # no coupling, no energy
+        e = solve({**base, name: 0.})[0]; n += 1
+        if e is None or abs(e) > 1e-9: bad.append(f"{base['family']}: {name} = 0 gives {e}, exact 0")
+    return _report(bad, n)
+
+@check("V42-10", "own operators of the t-J model (electrons without double occupancy): D.(S_i x S_j) acts on the nearest neighbours in the planes and between the layers, whatever J, J_prime and J_perp are; on given bonds on those with an exchange")
+def v42_10():
+    from equipoise import run_experiment
+    rng = _rng(10); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b)); D = tuple(float(x) for x in rng.uniform(.2, .8, 3))
+    def exact(size, hops, exchange, dm, ne):
+        E = Electrons(size); site = [E.N[2*i]+E.N[2*i+1] for i in range(size)]; one = np.eye(4**size); keep = np.ones(4**size, bool)
+        H = sum(E.hop(i, j, -t) for i, j, t in hops)+sum(c*(E.dot(i, j)-site[i]@site[j]/4) for i, j, c in exchange)
+        for i, j in dm: H = H+sum(D[a]*(E.S[i][b]@E.S[j][c]-E.S[i][c]@E.S[j][b]) for a, b, c in ((0, 1, 2), (1, 2, 0), (2, 0, 1)))
+        for i in range(size): keep &= np.abs(np.diag((one-E.N[2*i])@(one-E.N[2*i+1])-(one-site[i])).real) < .5   # no site with two electrons
+        keep &= np.abs(np.diag(sum(site)).real-ne) < .5; return float(np.linalg.eigvalsh(H[np.ix_(keep, keep)])[0])
+    t, tz = f(), f(); chain = lambda m: [(i, i+1) for i in range(m-1)]
+    for J, Jp in ((0., 0.), (f(), 0.), (f(), f()), (0., f())):   # chain with second neighbours
+        want = exact(4, [(*b, t) for b in chain(4)], [(*b, J) for b in chain(4)]+[(0, 2, Jp), (1, 3, Jp)], chain(4), 3)
+        cases = [(f"4 sites, J = {J:.2f}, J_prime = {Jp:.2f}", dict(l1=4, l2=1, n_elec=3, t=t, J=J, J_prime=Jp), want)]
+        plane, rungs = [(0, 2), (1, 3)], [(0, 1), (2, 3)]; Jz = Jp   # two sites in each of two layers
+        want = exact(4, [(*b, t) for b in plane]+[(*b, tz) for b in rungs], [(*b, J) for b in plane]+[(*b, Jz) for b in rungs], plane+rungs, 3)
+        cases.append((f"two layers, J = {J:.2f}, J_perp = {Jz:.2f}", dict(l1=2, l2=1, n_layers=2, n_elec=3, t=t, t_perp=tz, J=J, J_perp=Jz), want))
+        want = exact(3, [(1, 2, t)], [(1, 2, J), (0, 1, Jp)], [(1, 2)], 2)   # sites 0, 2, 3 of a chain
+        cases.append((f"4 sites without site 1, J = {J:.2f}, J_prime = {Jp:.2f}", dict(l1=4, l2=1, vacancy_sites=(1,), n_elec=2, t=t, J=J, J_prime=Jp), want))
+        want = exact(3, [(0, 1, t), (1, 2, t)], [(0, 1, J)], [(0, 1)], 2)
+        cases.append((f"given bonds, one with J = {J:.2f}", dict(n_sites=3, custom_hoppings=[(0, 1, t), (1, 2, t)], custom_bonds=[(0, 1, J)], n_elec=2), want))
+        for what, kw, want in cases:
+            n += 1
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always"); e = run_experiment(_spec(family="tj_lattice", bc_x="open", bc_y="open", Dm=D, **kw), solver="ed", compute_gap=False)["observables"]["energy"]
+            if abs(e-want) > 1e-8: bad.append(f"{what}: energy with Dm {e:.6f}, exact {want:.6f}")
+            elif any("Dm=" in str(w.message) and "not used" in str(w.message) for w in seen): bad.append(f"{what}: Dm acts, but is named as unused")
     return _report(bad, n)
 
 def main():

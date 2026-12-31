@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
+import json
 import math
 import os
+import pathlib
 import sys
+import tempfile
 import unittest
 import warnings
 
@@ -15,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
 from test_wp59_audit_regressions import NO_COUPLING, SMALL  # noqa: E402
 
-from equipoise import FermionGraphModel, SpinModelSpec, TJLatticeModel, analyze_model, run_experiment  # noqa: E402
+from equipoise import FermionGraphModel, SpinModelSpec, TJLatticeModel, analyze_model, cli, run_experiment  # noqa: E402
 from equipoise.lab import PauliSumTable, estimate_resources, pauli_commutator_table  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver, discover_symmetries  # noqa: E402
 
@@ -202,6 +206,8 @@ HOPS = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)]
 EXCHANGE = [(0, 1, 0.4)]
 # Models beside those of `SMALL`: with vacancies, layers, bonds given one by one, without spin
 VARIANTS = {
+    "tj chain": dict(family="tj_lattice", l1=3, l2=1, n_up=1, n_down=1),
+    "tj three layers": dict(family="tj_lattice", l1=2, l2=1, n_layers=3, n_up=1, n_down=1),
     "tj vacancy": dict(family="tj_lattice", l1=2, l2=2, vacancy_sites=(3,), n_up=2, n_down=0),
     "tj layers": dict(family="tj_lattice", l1=2, l2=1, n_layers=2, n_up=2, n_down=1),
     "tj bonds": dict(family="tj_lattice", n_sites=4, custom_hoppings=HOPS, custom_bonds=EXCHANGE, n_up=2, n_down=1),
@@ -223,19 +229,47 @@ SETTINGS = {
     "n_up": 3, "n_elec": 1, "n_holes": 2, "n_bosons": 1, "n_max": 2, "l1": 7, "l2": 7, "l3": 3, "num_spins": 7, "n_sites": 7,
     "n_layers": 3, "layer_potentials": (0.5,), "cluster_preset": "kagome_12", "sublattice_labels": [1, 0] * 4,
     "site_positions": [[7.0 * k, 3.0 * k * k, 0.0] for k in range(8)], "include_three_site": True, "B_cryst": (0.0, 0.2, 0.3),
-    "B_spherical_cryst": (0.4, 40.0, 70.0), "bc_x": "periodic",
+    "B_spherical_cryst": (0.4, 40.0, 70.0), "bc_x": "periodic", "B_cubic": (0.1, 0.2, 0.3), "Dm": (0.1, 0.2, 0.3), "two_sz": 2,
+    "vacancy_sites": (1,), "impurity_site": 1, "pinning_sublattice": 1,
 }  # fmt: skip
 METADATA = {
     "layer_fields": [9.0, 5.0], "onsite_potentials": [9.0, 8.0, 7.0, 1.0], "U_onsite": [9.0, 8.0, 7.0, 6.0], "n_holes": 2,
+    "alpha_nn": 0.3, "include_three_site": True,
     "local_fields": [[0.0, 0.0, 9.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
     "custom_exchange_bonds": [(0, 1, 9.0)], "custom_density_bonds": [(0, 1, -9.0)], "spinful": True,
 }  # fmt: skip
 
 
+# Second names of inputs; a warning uses either
+ALIASES = {"D": "D_aniso", "beta": "beta_bq", "J_dimer": "J", "Jz_dimer": "Jz", "J_inter": "J_prime", "Jz_inter": "Jz_prime"}
+# No couplings: factors of a field, and broadenings
+NOT_IN_THE_ENERGY = {"g_ab", "g_c", "mu_b", "spectral_eta", "eta"}
+
+
+# Inputs that change the lowest energy of a model when they are given alone
+ACTING = {
+    "hubbard_1d": "t t_prime U V V_prime", "hubbard_2d": "t t_perp U V V_prime", "tv_chain_1d": "t t_prime V V_prime",
+    "multilayer_hubbard_2d": "t t_perp t_prime U J_perp V_perp V_intra", "bose_hubbard_1d": "t U V",
+    "anderson_impurity_1d": "t U hz V_hyb eps_f U_bath hz_imp", "periodic_anderson_1d": "t U V_hyb eps_f t_f",
+    "kondo_lattice_1d": "t J_K J_H U_c", "heisenberg_xyz_chain": "J Jx Jy Jz h111 hz hx",
+    "spin1_haldane_chain": "J h111 beta_bq D_aniso hx", "triangular_2d": "J Jz J_prime Jz_prime pinning_field",
+    "shastry_sutherland_2d": "J Jz hz hx J_prime Jz_prime pinning_field", "toric_code_2d": "Je Jm hx_toric hz_toric h111 hz hx",
+    "kitaev_honeycomb": "K Kx Ky Kz kappa h111 hz hx", "kitaev_heisenberg": "J K Kx Ky Kz h111 hz hx",
+    "jkgamma_j3": "J K Kx Ky Kz Gamma J3 h111 hz hx", "tj_lattice": "J t t_perp t_prime U V hz V_perp V_intra J_prime alpha_nn",
+    "tj chain": "J t t_prime U V V_intra J_prime alpha_nn", "tj layers": "J t t_perp U V hz J_perp V_perp V_intra alpha_nn",
+    "tj three layers": "J t t_perp U V J_perp V_perp V_intra delta_eps_inner alpha_nn",
+    "tj vacancy": "t t_perp t_prime V hz V_perp V_intra alpha_nn", "tj bonds": "hz alpha_nn", "fermion bonds, V": "U hz",
+    "spin bonds": "h111 hz hx pinning_field",
+}  # fmt: skip
+ACTING = {model: inputs.split() for model, inputs in ACTING.items()}
+
+
 def outcome(base: dict, more: dict, reference: tuple[float, str]) -> str:
     """What becomes of one more input: "acts", "refused", "named", "displayed" or "dropped" (energy of the exact diagonalization)."""
-    name = next(k for k in more if k != "impurity_site")
-    label = f"metadata['{next(k for k in more[name] if k not in base.get(name, {}))}']" if name == "metadata" else f"{name}="
+    name = next(iter(more))
+    labels = {f"{name}=", f"{ALIASES.get(name, name)}="}
+    if name == "metadata":
+        labels = {f"metadata['{next(k for k in more[name] if k not in base.get(name, {}))}']"}
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         try:
@@ -243,7 +277,7 @@ def outcome(base: dict, more: dict, reference: tuple[float, str]) -> str:
             energy = run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"]
         except ValueError:
             return "refused"
-    told = any(label in str(w.message) and "not used" in str(w.message) for w in seen)
+    told = any(label in str(w.message) and "not used" in str(w.message) for w in seen for label in labels)
     if abs(energy - reference[0]) > 1.0e-9 * max(1.0, abs(reference[0])):
         return "acts, but is named as ignored" if told else "acts"
     return "named" if told else ("displayed" if spec.rendered_hamiltonian_formula() != reference[1] else "dropped")
@@ -264,19 +298,27 @@ class TestNoInputIsDropped(unittest.TestCase):
     def test_couplings_of_the_variants(self) -> None:
         names = [f.name for f in dataclasses.fields(SpinModelSpec) if "float" in str(f.type) and "[f" not in str(f.type)]
         self.assertGreater(len(names), 50)
-        for variant, base in VARIANTS.items():
+        self.assertLess(NOT_IN_THE_ENERGY, NO_COUPLING)
+        rest = {family: dict(family=family, **base) for family, base in SMALL.items()}  # their couplings: tests of WP59
+        for variant, base in {**VARIANTS, **rest}.items():
             reference = solved(base)
-            for name in set(names) - set(base) - NO_COUPLING:
+            for name in (set(names) if variant in VARIANTS else NO_COUPLING) - set(base) - NOT_IN_THE_ENERGY:
                 more = {name: 0.77, **({"impurity_site": 0} if name == "V_imp" else {})}
+                known = ("dropped",) if name == "U_parent" and "custom_bonds" in base else ()  # the origin of the given J
                 with self.subTest(variant=variant, input=name):
-                    self.assertIn(outcome(base, more, reference), ("acts", "refused", "named", "displayed"))
+                    self.assertIn(outcome(base, more, reference), ("acts", "refused", "named", "displayed", *known))
 
     def test_settings_and_metadata_of_all_models(self) -> None:
         models = {**{family: dict(family=family, **base) for family, base in SMALL.items()}, **VARIANTS}
         # Settings that a model has although its ground-state energy does not depend on them: positions and labels of
         # given bonds, a label of the t-J model, the boundary of a ring of two sites, and the torus of the toric code
         keeps = {("site_positions", v) for v in VARIANTS if "bonds" in v} | {("sublattice_labels", "spin bonds")}
-        keeps |= {("cluster_preset", v) for v in models if v.startswith("tj") or "bonds" in v} | {("bc_x", "tj vacancy"), ("bc_x", "toric_code_2d")}
+        keeps |= {("cluster_preset", v) for v in models if v.startswith("tj") or "bonds" in v}
+        keeps |= {("bc_x", "tj vacancy"), ("bc_x", "toric_code_2d"), ("l3", "tj three layers")}  # the last: three, as `n_layers`
+        keeps |= {("two_sz", "tj vacancy"), ("two_sz", "tj bonds, vacancy")}  # the electrons are polarized already
+        # Factors of a term that is zero: the site of `V_imp`, the sublattice of `pinning_field`
+        keeps |= {("impurity_site", m) for m in models if m in ("hubbard_1d", "hubbard_2d", "tv_chain_1d") or m.startswith("tj")}
+        keeps |= {("pinning_sublattice", m) for m in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "spin bonds")}
         found = {}
         for model, base in models.items():
             reference = solved(base)
@@ -295,6 +337,7 @@ class TestNoInputIsDropped(unittest.TestCase):
             ("include_three_site", "tj_lattice"), ("B_cryst", "heisenberg_xyz_chain"), ("bc_x", "heisenberg_xyz_chain"),
             ("layer_fields", "multilayer_hubbard_2d"), ("onsite_potentials", "tj bonds"), ("U_onsite", "fermion bonds"),
             ("local_fields", "spin bonds"), ("custom_exchange_bonds", "tj bonds"), ("custom_density_bonds", "tj bonds"),
+            ("Dm", "tj bonds"), ("Dm", "tj layers"), ("Dm", "kagome_2d"), ("two_sz", "hubbard_1d"), ("vacancy_sites", "tj_lattice"),
         ):  # fmt: skip
             with self.subTest(model=model, input=key):
                 self.assertIn(found[key, model], ("acts", "refused") if key in ("n_up", "n_holes") else ("acts",))
@@ -322,8 +365,11 @@ class TestNoInputIsDropped(unittest.TestCase):
                 SpinModelSpec(family=family, cluster_preset=preset, n_sites=sites - 3).to_frustrated_2d_model()
             with self.assertWarnsRegex(UserWarning, "l1=6, l2=6 are not used"):
                 SpinModelSpec(family=family, cluster_preset=preset, l1=6, l2=6)
-        with self.assertWarnsRegex(UserWarning, "l2=2 are not used"):
-            SpinModelSpec(family="tj_1d", l1=4, l2=2)
+        for size, sites in ((dict(l1=4), 4), (dict(n_sites=6), 6), (dict(l1=6, num_spins=6), 6)):  # with `n_sites` it was 3 x 2
+            with self.assertWarnsRegex(UserWarning, "l2=2 are not used"):
+                self.assertEqual(SpinModelSpec(family="tj_1d", l2=2, **size).resolved_tj_dims(), (sites, 1, 1))
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            SpinModelSpec(family="tj_1d", l1=3, l2=2, n_sites=6)
 
     def test_couplings_of_one_given_bond(self) -> None:
         """An entry with both `V` and `J` lost one of them, and `kind` could select a coupling that was not there."""
@@ -364,13 +410,144 @@ class TestNoInputIsDropped(unittest.TestCase):
                 with self.subTest(family=base["family"], key=key), self.assertWarnsRegex(UserWarning, rf"{name}\[\.\.\.\]\['{key}'\]"):
                     SpinModelSpec(**{**given, name: [{**given[name][0], key: 0.3}]})
 
+    def test_two_names_of_one_input(self) -> None:
+        """`D=0.3, D_aniso=0.5` was the model with 0.3 or the one with 0.5, depending on how it was made."""
+        spin1, dimers = dict(family="spin1_haldane_chain", n_sites=3, J=1.0), dict(family="shastry_sutherland_2d", l1=2, l2=2)
+        for base, name, second in (
+            (spin1, "D_aniso", "D"), (spin1, "beta_bq", "beta"), (dict(family="anderson_impurity_1d", n_sites=3), "spectral_eta", "eta"),
+            (dimers, "J", "J_dimer"), (dimers, "Jz", "Jz_dimer"), (dimers, "J_prime", "J_inter"), (dimers, "Jz_prime", "Jz_inter"),
+        ):  # fmt: skip
+            with self.subTest(names=(name, second)):
+                for make in (lambda **k: SpinModelSpec(**k), lambda **k: SpinModelSpec.from_dict(k)):
+                    with self.assertRaisesRegex(ValueError, f"{name}.*(two names|second name)"):
+                        make(**base, **{name: 0.5, second: 0.3})
+                    self.assertEqual(getattr(make(**base, **{name: 0.3, second: 0.3}), name), 0.3)
+                    for old, new in ((name, second), (second, name)):  # definition: the later of two changes counts
+                        spec = make(**base, **{old: 0.3})
+                        self.assertEqual(getattr(dataclasses.replace(spec, **{new: 0.5}), name), 0.5)
+                        self.assertEqual(getattr(SpinModelSpec.from_dict({**spec.to_dict(), new: 0.5}), name), 0.5)
+        with self.assertRaisesRegex(ValueError, "second name"):
+            SpinModelSpec.from_dict({"family": "hubbard_1d", "model": "tj_lattice", "n_sites": 4})
+        with self.assertRaisesRegex(ValueError, "second name"):
+            SpinModelSpec.from_dict({"family": "multilayer_hubbard_2d", "l1": 2, "l2": 1, "n_layers": 2, "layers": 3})
+        # analytic: no coupling, no energy. A zero under the second name selected the default coupling
+        for free in (dict(family="spin1_haldane_chain", n_sites=3), dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1)):
+            for name in ("J", "J_dimer"):
+                self.assertAlmostEqual(solved({**free, name: 0.0})[0], 0.0, delta=1.0e-12, msg=f"{free['family']} {name}")
+
+    def test_boundary_and_its_two_parts(self) -> None:
+        """`boundary="open", bc_x="periodic"` was the open chain without a word."""
+        ring = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0)
+        for make in (lambda **k: SpinModelSpec(**k), lambda **k: SpinModelSpec.from_dict(k)):
+            with self.assertRaisesRegex(ValueError, "contradict"):
+                make(**ring, boundary="open", bc_x="periodic")
+            self.assertEqual(make(**ring, boundary="cylinder", bc_x="open").bc_y, "periodic")
+            self.assertEqual(make(**ring, boundary="periodic", bc_y="open").bc_x, "periodic")  # a chain has no y direction
+            with self.assertRaisesRegex(ValueError, "contradict"):
+                make(family="hubbard_2d", l1=2, l2=2, boundary="cylinder", bc_y="open")
+            for old, new, bc in (({"bc_x": "periodic"}, {"boundary": "open"}, "open"), ({"boundary": "open"}, {"bc_x": "periodic"}, "periodic")):
+                spec = make(**ring, **old)
+                self.assertEqual(dataclasses.replace(spec, **new).bc_x, bc)
+                self.assertEqual(SpinModelSpec.from_dict({**spec.to_dict(), **new}).bc_x, bc)
+
+    def test_inputs_that_others_replace(self) -> None:
+        """`U` set the exchange of a t-J model with a given `J_dimer`, and vanished without a word beside `J`."""
+        pair = dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1)
+        self.assertAlmostEqual(solved({**pair, "U": 8.0})[0], -0.5, delta=1.0e-12)  # analytic: singlet of two sites, J = 4 t^2 / U
+        chain, fermions = dict(family="heisenberg_xyz_chain", n_sites=4), dict(family="custom_fermion_lattice", n_sites=3)
+        for base, used, name, value, exact in (
+            (pair, dict(J=0.3), "U", 8.0, -0.3), (pair, dict(J_dimer=0.3), "U", 8.0, -0.3),  # analytic: E = -J
+            (pair, dict(J=0.3, V_intra=0.5), "V", 0.2, 0.2),  # analytic: E = V - J
+            ({**fermions, "custom_hoppings": HOPS[:2], "n_up": 1, "n_down": 1}, dict(metadata={"U_onsite": [3.0, 4.0, 5.0]}), "U", 2.0, None),
+            (chain, dict(Jx=0.5, Jy=0.4, Jz=0.3), "J", 1.0, None),
+            (dict(family="triangular_2d", l1=3, l2=1), dict(Jx=0.5, Jy=0.5), "J", 1.0, None),
+            (dict(family="kitaev_honeycomb", l1=2, l2=2), dict(Kx=0.5, Ky=0.4, Kz=0.3), "K", 1.0, None),
+        ):  # fmt: skip
+            with self.subTest(family=base["family"], used=used, replaced=name):
+                reference = solved({**base, **used})
+                self.assertEqual(outcome({**base, **used}, {name: value}, reference), "named")
+                if exact is not None:
+                    self.assertAlmostEqual(reference[0], exact, delta=1.0e-12)
+        # The same input in `metadata`, the second name of the number of bosons, and `allow_zero_J`
+        layers, bosons = dict(pair, n_layers=2, n_up=2, n_down=1, include_three_site=True), dict(family="bose_hubbard_1d", n_sites=3)
+        for base, used, more in (
+            (layers, dict(alpha_nn=0.5), {"metadata": {"alpha_nn": 0.25}}), (layers, dict(three_site_scale=0.5), {"metadata": {"three_site_scale": 0.25}}),
+            (layers, dict(U_parent=6.0), {"metadata": {"U_parent": 9.0}}), (layers, {}, {"metadata": {"include_three_site": False}}),
+            (dict(family="tj_lattice", l1=4, l2=1), dict(n_holes=2), {"metadata": {"n_holes": 3}}),
+            (bosons, dict(n_bosons=2), {"n_elec": 3}), (dict(pair, J=0.0), dict(metadata={"allow_zero_J": True}), {"U": 8.0}),
+        ):  # fmt: skip
+            with self.subTest(used=used, replaced=more):
+                reference = solved({**base, **used})
+                self.assertEqual(outcome({**base, **used}, more, reference), "named")
+                self.assertGreater(abs(solved(base)[0] - reference[0]) if used and "metadata" not in used else 1.0, 1.0e-6)
+        # Two inputs that agree are no contradiction, and equal components are the coupling of the spin-1 chain
+        solved({**fermions, "custom_hoppings": HOPS[:2], "n_up": 1, "n_down": 1, "U": 2.0, "metadata": {"U_onsite": [2.0, 2.0, 2.0]}})
+        solved({**chain, "J": 1.0, "Jx": 1.0, "Jy": 1.0, "Jz": 0.5})
+        spin1 = dict(family="spin1_haldane_chain", n_sites=3)
+        self.assertAlmostEqual(solved({**spin1, "Jx": 0.5, "Jy": 0.5, "Jz": 0.5})[0], solved({**spin1, "J": 0.5})[0], delta=1.0e-12)
+
+    def test_antisymmetric_exchange_of_the_tj_model(self) -> None:
+        """`Dm` vanished without a word at `J=0`, and was named as unused on given bonds although it acted."""
+        d = (0.1, 0.2, 0.3)
+
+        def exact(j: float) -> float:  # analytic: J (S1.S2 - 1/4) + D.(S1 x S2) mixes the singlet and one triplet
+            return -(j + math.hypot(j, math.hypot(*d))) / 2
+
+        two = dict(family="tj_lattice", n_up=1, n_down=1, Dm=d)
+        bond = dict(two, n_sites=2, custom_hoppings=[(0, 1, 1.0)])
+        for base, name in (
+            (dict(two, l1=2, l2=1), "J"), (dict(two, l1=1, l2=2), "J"), (dict(two, l1=1, l2=1, n_layers=2), "J_perp"),
+        ):  # fmt: skip
+            for j in (0.0, 1.0e-7, 0.4):
+                self.assertAlmostEqual(solved({**base, name: j})[0], exact(j), delta=1.0e-10, msg=f"{base} {name}={j}")
+        for j in (0.0, 0.4):
+            self.assertAlmostEqual(solved({**bond, "custom_bonds": [(0, 1, j)]})[0], exact(j), delta=1.0e-10)
+        self.assertAlmostEqual(solved({**bond, "U_parent": 8.0})[0], exact(0.5), delta=1.0e-10)  # analytic: J = 4 t^2 / U
+        # Two electrons that are second neighbours: only `J_prime` couples them
+        apart = dict(two, l1=3, l2=1, vacancy_sites=(1,), J=0.0, J_prime=0.4)
+        self.assertAlmostEqual(solved(apart)[0], -0.4, delta=1.0e-10)  # analytic: singlet, -J'
+        # Without an exchange on the given bonds `Dm` has no place
+        reference = solved({k: v for k, v in bond.items() if k != "Dm"})
+        self.assertEqual(outcome({k: v for k, v in bond.items() if k != "Dm"}, {"Dm": d}, reference), "named")
+
+    def test_inputs_beside_all_others(self) -> None:
+        """An input that acts alone also acts when all are given, or the model says that it does not."""
+        random = np.random.default_rng(64)
+        for model, inputs in ACTING.items():
+            base = VARIANTS.get(model) or dict(family=model, **SMALL[model])
+            value = {name: round(float(random.uniform(0.2, 0.8)), 3) for name in inputs}
+            replaced = {"J"} & set(value) if "Jx" in value else {"K"} & set(value) or ({"U", "V"} & set(value) if model.startswith("tj") else set())
+            together = {**base, **{k: v for k, v in value.items() if k not in replaced}}
+            together = {k: v for k, v in together.items() if k not in replaced}
+            reference = solved(together)
+            for name in inputs:
+                with self.subTest(model=model, input=name):
+                    found = outcome(together, {name: value[name] + 0.13}, reference)
+                    self.assertIn(found, ("named",) if name in replaced else ("acts",))
+
+    def test_flags_replace_what_a_file_says_under_another_name(self) -> None:
+        parser = argparse.ArgumentParser()
+        cli._add_model_args(parser)
+        with tempfile.TemporaryDirectory() as folder:
+            for given, flags, name, value in (
+                ({"family": "spin1_haldane_chain", "D": 0.3}, ("--D", "0.5"), "D_aniso", 0.5),
+                ({"family": "spin1_haldane_chain", "bc_x": "periodic"}, ("--boundary", "open"), "bc_x", "open"),
+                ({"family": "shastry_sutherland_2d", "l1": 2, "l2": 2, "J_dimer": 1.0}, ("--J", "2"), "J", 2.0),
+                ({"model": "hubbard_1d", "n_sites": 4}, ("--model", "tj_lattice"), "family", "tj_lattice"),
+            ):
+                path = pathlib.Path(folder) / "model.json"
+                path.write_text(json.dumps(given), encoding="utf-8")
+                spec = cli._build_spec_from_args(parser.parse_args(["--spec", str(path), *flags]))
+                self.assertEqual(getattr(spec, name), value)
+
     def test_models_give_specs_without_unused_inputs(self) -> None:
         graph = FermionGraphModel(3, HOPS[:2], U=[1.0, 2.0, 3.0], onsite_potentials=[0.1, 0.2, 0.3], n_up=1, n_down=1)
+        uniform = FermionGraphModel(3, HOPS[:2], U=2.0, n_up=1, n_down=1)
         spinless = FermionGraphModel(3, HOPS[:2], spinful=False, n_elec=1)
         layered = TJLatticeModel(2, 1, 2, t_perp=0.5, J_perp=0.2, layer_fields=(0.3, -0.1), n_up=1, n_down=1)
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            back = [m.to_spec() for m in (graph, spinless, layered)]
+            back = [m.to_spec() for m in (graph, spinless, layered, uniform)]
             again = [SpinModelSpec.from_dict(s.to_dict()) for s in back]
         self.assertEqual(again[0].to_fermion_graph().onsite_potentials.tolist(), [0.1, 0.2, 0.3])
         self.assertEqual(tuple(again[2].to_tj_model().layer_fields), (0.3, -0.1))

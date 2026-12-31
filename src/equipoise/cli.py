@@ -205,9 +205,16 @@ def _build_spec_from_args(args: argparse.Namespace) -> SpinModelSpec:
         "hz": args.hz,
         "hx": args.hx,
     }
+    second_names = {  # a flag replaces what the file says under another name
+        "family": ("model",), "J": ("J_dimer",), "Jz": ("Jz_dimer",), "J_prime": ("J_inter",), "Jz_prime": ("Jz_inter",),
+        "D_aniso": ("D",), "beta_bq": ("beta",), "spectral_eta": ("eta",), "n_layers": ("layers",),
+        "boundary": ("bc_x", "bc_y"),
+    }  # fmt: skip
     for k, v in overrides.items():
         if v is not None:
             base[k] = v
+            for other in second_names.get(k, ()):
+                base.pop(other, None)
     return SpinModelSpec.from_dict(base)
 
 

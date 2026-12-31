@@ -643,6 +643,11 @@ class SpinModelSpec:
         self.n_max = int(self.n_max)
         if self.n_max < 1 or self.n_max > 15:
             raise ValueError(f"n_max must satisfy 1 <= n_max <= 15 (got {self.n_max})")
+        given = self._effective_explicit_keys()
+        for name, alias in (("D_aniso", "D"), ("beta_bq", "beta"), ("spectral_eta", "eta")):
+            v_name, v_alias = getattr(self, name), getattr(self, alias)
+            if {name, alias} <= given and None not in (v_name, v_alias) and abs(float(v_name) - float(v_alias)) > 1.0e-12:
+                raise ValueError(f"{name}={v_name!r} and {alias}={v_alias!r} are two names of one input and differ.")
         if self.D is not None:
             self.D_aniso = float(self.D)
         else:
@@ -673,17 +678,10 @@ class SpinModelSpec:
                     cur_b[2] = bz_init
                 self.B_cubic = (cur_b[0], cur_b[1], cur_b[2])
         if self.boundary is not None:
-            b = str(self.boundary).strip().lower()
-            if b in ("torus", "periodic", "pbc", "ring"):
-                self.bc_x, self.bc_y = "periodic", "periodic"
-            elif b == "cylinder":
-                self.bc_x, self.bc_y = "open", "periodic"
-            elif b in ("open", "obc"):
-                self.bc_x, self.bc_y = "open", "open"
-            else:
-                raise ValueError(
-                    f"Unknown boundary preset {self.boundary!r} (expected 'torus', 'periodic', 'cylinder', or 'open')"
-                )
+            for name, bc in _boundary_parts(self.boundary).items():
+                if name in given and getattr(self, name) != bc and not (name == "bc_y" and self.family in _CHAINS):
+                    raise ValueError(f"boundary={self.boundary!r} and {name}={getattr(self, name)!r} contradict each other.")
+                setattr(self, name, bc)
         if self.bc_x not in ("periodic", "open") or self.bc_y not in ("periodic", "open"):
             raise ValueError("bc_x and bc_y must be 'periodic' or 'open'")
         self.Dm = (float(self.Dm[0]), float(self.Dm[1]), float(self.Dm[2]))
@@ -954,9 +952,11 @@ class SpinModelSpec:
                 unused_params.append(f"J_prime={self.J_prime}")
             if ({"Jz_prime", "Jz_inter"} & given) and self.Jz_prime is not None and abs(float(self.Jz_prime)) > 1.0e-15:
                 unused_params.append(f"Jz_prime={self.Jz_prime}")
-        if self.family not in ("heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
+        if self.family not in (  # the spin-1 chain takes Jx = Jy = Jz as J and refuses anything else
+            "heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d", "spin1_haldane_chain",
+        ):  # fmt: skip
             for k_xyz in ("Jx", "Jy", "Jz"):
-                if k_xyz in given and getattr(self, k_xyz) is not None:
+                if ({k_xyz, f"{k_xyz}_dimer"} & given) and getattr(self, k_xyz) is not None:
                     unused_params.append(f"{k_xyz}={getattr(self, k_xyz)}")
         if self.family not in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d"):
             if "K" in given and abs(float(self.K)) > 1.0e-15:
@@ -985,18 +985,19 @@ class SpinModelSpec:
             for k_ferm in ("t", "mu", "eps_f", "V_hyb", "U", "V"):
                 if k_ferm in given and getattr(self, k_ferm) is not None and abs(float(getattr(self, k_ferm))) > 1.0e-15:
                     unused_params.append(f"{k_ferm}={getattr(self, k_ferm)}")
+        # `mu` enters the t-J, boson and impurity models; the others have a fixed number of electrons and no such term
         unused_by_family = {
-            "tv_chain_1d": ("J", "J_dimer", "U", "eps_f", "V_hyb"),
-            "hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb"),
-            "hubbard_2d": ("J", "J_dimer", "eps_f", "V_hyb"),
-            "multilayer_hubbard_2d": ("J", "J_dimer", "V", "eps_f", "V_hyb"),
-            "kondo_lattice_1d": ("J", "J_dimer", "U", "V", "eps_f", "V_hyb"),
-            "periodic_anderson_1d": ("J", "J_dimer", "V"),
+            "tv_chain_1d": ("J", "J_dimer", "U", "eps_f", "V_hyb", "mu"),
+            "hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb", "mu"),
+            "hubbard_2d": ("J", "J_dimer", "eps_f", "V_hyb", "mu"),
+            "multilayer_hubbard_2d": ("J", "J_dimer", "V", "eps_f", "V_hyb", "mu"),
+            "kondo_lattice_1d": ("J", "J_dimer", "U", "V", "eps_f", "V_hyb", "mu"),
+            "periodic_anderson_1d": ("J", "J_dimer", "V", "mu"),
             "bose_hubbard_1d": ("J", "J_dimer", "eps_f", "V_hyb", "hx", "hz", "h111"),
             "anderson_impurity_1d": ("J", "J_dimer", "V"),
             "tj_lattice": ("eps_f", "V_hyb"),
             "toric_code_2d": ("J", "J_dimer"),
-            "custom_fermion_lattice": ("eps_f", "V_hyb"),
+            "custom_fermion_lattice": ("eps_f", "V_hyb", "mu"),
         }.get(self.family, ())
         for k_un in unused_by_family:
             if k_un in given and getattr(self, k_un, None) is not None and abs(float(getattr(self, k_un))) > 1.0e-15:
@@ -1019,7 +1020,8 @@ class SpinModelSpec:
             unused_params.append(f"V_imp={self.V_imp}")
         if self._tj_from_bond_list():
             for k_uni in (
-                "t", "t_prime", "t_perp", "J", "J_prime", "J_inter", "J_perp", "U", "V", "V_intra", "V_perp", "delta_eps_inner",
+                "t", "t_prime", "t_perp", "J", "J_dimer", "J_prime", "J_inter", "J_perp", "U", "V", "V_intra", "V_perp",
+                "delta_eps_inner",
             ):  # fmt: skip
                 if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
                     unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
@@ -1033,7 +1035,7 @@ class SpinModelSpec:
                 if k_uni in given and getattr(self, k_uni) is not None and abs(float(getattr(self, k_uni))) > 1.0e-15:
                     unused_params.append(f"{k_uni}={getattr(self, k_uni)}")
         if (
-            (self.family == "toric_code_2d" or self.is_custom_spin_lattice or self._tj_from_bond_list())
+            (self.family == "toric_code_2d" or self.is_custom_spin_lattice or (self._tj_from_bond_list() and not self._tj_list_has_exchange()))
             and "Dm" in given
             and any(abs(float(x)) > 1.0e-15 for x in (self.Dm or ()))
         ):
@@ -1419,10 +1421,11 @@ class SpinModelSpec:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         eff_exp = self._effective_explicit_keys()
         nl = int(self.n_layers) if self.n_layers is not None else (int(self.l3) if "l3" in eff_exp else 1)
+        chain = meta.get("tj_dim_hint") == "1d" and nl == 1  # `l2` has no meaning there
         if self.n_sites is not None or self.num_spins is not None:
             ns_explicit = int(self.n_sites if self.n_sites is not None else self.num_spins)
-            if nl >= 2 or ("l1" in eff_exp) or ("l2" in eff_exp):
-                lx_e, ly_e = int(self.l1), int(self.l2)
+            if nl >= 2 or ("l1" in eff_exp) or ("l2" in eff_exp and not chain):
+                lx_e, ly_e = int(self.l1), 1 if chain else int(self.l2)
                 if ns_explicit != lx_e * ly_e * nl:
                     raise ValueError(
                         f"{self.family} n_sites={ns_explicit} conflicts with "
@@ -1430,9 +1433,7 @@ class SpinModelSpec:
                     )
                 return lx_e, ly_e, nl
             return ns_explicit, 1, 1
-        if meta.get("tj_dim_hint") == "1d" and nl == 1:
-            return int(self.l1), 1, 1
-        return int(self.l1), int(self.l2), nl
+        return int(self.l1), 1 if chain else int(self.l2), nl
 
     def to_tj_model(self) -> TJLatticeModel:
         b_vec = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
@@ -1623,7 +1624,7 @@ class SpinModelSpec:
             )
 
         lx, ly, nl = self.resolved_tj_dims()
-        if "J" in eff_exp or bool(meta.get("allow_zero_J", False)):
+        if {"J", "J_dimer"} & eff_exp or bool(meta.get("allow_zero_J", False)):
             j_val = float(self.J)
         elif "U" in eff_exp and self.U > 0.0:
             j_val = 4.0 * (float(self.t) ** 2) / float(self.U)
@@ -1848,7 +1849,7 @@ class SpinModelSpec:
 
     def resolved_spin1_j(self) -> float:
         exp = self._effective_explicit_keys()
-        if "J" in exp or abs(self.J) > 1e-15:
+        if {"J", "J_dimer"} & exp or abs(self.J) > 1e-15:
             return float(self.J)
         return 1.0
 
@@ -1867,7 +1868,7 @@ class SpinModelSpec:
                 (self.Jx is not None and abs(float(self.Jx) - j_ref) > 1.0e-12)
                 or (self.Jy is not None and abs(float(self.Jy) - j_ref) > 1.0e-12)
                 or (self.Jz is not None and abs(float(self.Jz) - j_ref) > 1.0e-12)
-                or (("J" in eff_exp or abs(self.J) > 1.0e-15) and abs(j_iso - j_ref) > 1.0e-12)
+                or ((({"J", "J_dimer"} & eff_exp) or abs(self.J) > 1.0e-15) and abs(j_iso - j_ref) > 1.0e-12)
             ):
                 raise ValueError(
                     "Anisotropic exchange (Jx, Jy, Jz) is not supported on spin1_haldane_chain; "
@@ -2086,6 +2087,16 @@ class SpinModelSpec:
             or self.metadata.get("custom_tj_mode", False)
         )
 
+    def _tj_list_has_exchange(self) -> bool:
+        """`True` when one of the given bonds has an exchange (`Dm` acts on those), given itself or as 4 t^2 / U_parent."""
+        meta = self.metadata
+        if meta.get("custom_exchange_bonds") or any(
+            kind == "exchange" for b in self.custom_bonds or () for kind, _ in _electron_bond_couplings(b, "exchange")
+        ):
+            return True
+        u_parent = self.U_parent if self.U_parent is not None else meta.get("U_parent")
+        return bool(self.custom_hoppings) and not meta.get("custom_tj_mode", False) and u_parent is not None and float(u_parent) > 0.0
+
     def _tj_on_custom_graph(self) -> bool:
         """`True` when the t-J model is solved as a list of bonds: bonds of the user, or a lattice with vacancies."""
         return self._tj_from_bond_list() or (self.is_tj_lattice and bool(self.vacancy_sites))
@@ -2205,6 +2216,10 @@ class SpinModelSpec:
                 )
             if any(abs(float(d)) > 1e-15 for d in self.Dm):
                 s += f" + ({self.Dm[0]:+.4f},{self.Dm[1]:+.4f},{self.Dm[2]:+.4f}) . sum_<ij> (S_i x S_j)"
+                if self._tj_from_bond_list():
+                    s += " (<ij>: the bonds given with an exchange)"
+                elif self.resolved_tj_dims()[2] >= 2:
+                    s += " (<ij>: in the planes and between the layers)"
             if tm.include_three_site and tm.U_eff is not None:
                 s += f" + H_{{3-site}}(U_eff={tm.U_eff:.3f}, wedges={len(tm.three_site_triples)})"
             if abs(tm.hz) > 1e-15:
@@ -2911,15 +2926,19 @@ class SpinModelSpec:
         ):
             raise ValueError("Unknown model family None: family cannot be None.")
         saved_before = (data.get("metadata") or {}).get("_saved_values") or {}
+
+        def family_of(name: Any) -> str:
+            return MODEL_ALIASES.get(str(name).strip().lower().replace("-", "_"), str(name))
+
         for k, v in data.items():
             key = alias_key_map.get(k, k)
             if key in allowed and v is not None:
-                if key in ("J", "Jz", "J_prime", "Jz_prime") and key in kw and abs(float(kw[key]) - float(v)) > 1.0e-12:
+                if key in kw and (family_of(kw[key]) != family_of(v) if key == "family" else abs(float(kw[key]) - float(v)) > 1.0e-12):
                     # A saved model dict holds the canonical key: if either entry still matches _saved_values, keep the edited one.
                     old = saved_before.get(key)
                     if old is not None and abs(float(v) - float(old)) <= 1.0e-12:
                         continue
-                    if old is None or abs(float(kw[key]) - float(old)) > 1.0e-12:
+                    if not saved_before or (old is not None and abs(float(kw[key]) - float(old)) > 1.0e-12):
                         raise ValueError(f"{key!r} and its second name are given with different values ({kw[key]!r}, {v!r}).")
                 kw[key] = v
             elif key not in allowed and v is not None and k not in ("hx", "hz", "boundary", "P", "local_hilbert_dim", "B_cubic_resolved"):
@@ -2944,19 +2963,13 @@ class SpinModelSpec:
                     cur_b[2] = bz_f
                 if kw.get("B_cubic") is not None or any(abs(c) > 0.0 for c in cur_b):
                     kw["B_cubic"] = (float(cur_b[0]), float(cur_b[1]), float(cur_b[2]))
-        if "boundary" in data and data["boundary"] is not None:
-            b = str(data["boundary"]).strip().lower()
-            if b in ("torus", "periodic", "ring", "pbc"):
-                kw["bc_x"], kw["bc_y"] = "periodic", "periodic"
-            elif b == "cylinder":
-                kw["bc_x"], kw["bc_y"] = "open", "periodic"
-            elif b in ("open", "obc"):
-                kw["bc_x"], kw["bc_y"] = "open", "open"
-            else:
-                raise ValueError(
-                    f"Unknown boundary={data['boundary']!r}; expected one of "
-                    "'torus', 'cylinder', 'open', 'periodic', 'ring', 'pbc'."
-                )
+        if data.get("boundary") is not None:
+            for name, bc in _boundary_parts(data["boundary"]).items():
+                old = saved_before.get(name)  # a saved dict holds bc_x and bc_y: only an edited one can contradict
+                edited = not saved_before or (old is not None and kw.get(name) != old)
+                if kw.get(name, bc) != bc and edited and not (name == "bc_y" and family_of(kw.get("family")) in _CHAINS):
+                    raise ValueError(f"boundary={data['boundary']!r} and {name}={kw[name]!r} contradict each other.")
+                kw[name] = bc
         meta = dict(kw.get("metadata") or {})
         saved_vals = meta.pop("_saved_values", None)
         if "explicit_keys" not in meta:
@@ -3309,6 +3322,14 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             kwargs["D"] = None
         if "beta_bq" in changed and "beta" not in changed:
             kwargs["beta"] = None
+        if "spectral_eta" in changed and "eta" not in changed:
+            kwargs["eta"] = None
+        for k_src, k_copy in (("D", "D_aniso"), ("beta", "beta_bq"), ("eta", "spectral_eta")):
+            if k_src in changed and k_copy not in changed and (kwargs[k_src] is not None or k_src == "eta"):
+                kwargs[k_copy] = kwargs[k_src]
+        if "boundary" in changed and kwargs["boundary"] is not None:  # the new preset replaces both parts
+            explicit -= {"bc_x", "bc_y"} - changed
+            cleared_to_default |= {"bc_x", "bc_y"} - changed
         # __post_init__ copies D -> D_aniso, beta -> beta_bq, boundary -> bc_x/bc_y and hx/hz -> B_cubic:
         # a name emptied by the user must take its copy along.
         for k_src, k_copies in (("D", ("D_aniso",)), ("beta", ("beta_bq",)), ("boundary", ("bc_x", "bc_y"))):
@@ -3865,6 +3886,15 @@ def _selects_nothing(value: Any) -> bool:
         return False
 
 
+def _boundary_parts(boundary: str) -> Dict[str, str]:
+    """`bc_x` and `bc_y` of a `boundary` preset."""
+    b = str(boundary).strip().lower()
+    if b not in ("torus", "periodic", "pbc", "ring", "cylinder", "open", "obc"):
+        raise ValueError(f"Unknown boundary={boundary!r}; expected one of 'torus', 'periodic', 'ring', 'pbc', 'cylinder', 'open', 'obc'.")
+    ring = b in ("torus", "periodic", "pbc", "ring")
+    return {"bc_x": "periodic" if ring else "open", "bc_y": "periodic" if ring or b == "cylinder" else "open"}
+
+
 def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
     """Explicit inputs that `spec` does not use, other than uniform couplings: fillings, sizes, boundaries, positions, `metadata`."""
     fam, meta = spec.family, spec.metadata
@@ -3878,17 +3908,37 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
     # A tilted cluster has its own cell vectors; `l1` and `l2` can only state its size
     tilted = spec._preset_sites() not in (None, spec.l1 * spec.l2 * (3 if fam == "kagome_2d" else 1))
     tj_chain = tj and meta.get("tj_dim_hint") == "1d" and spec.n_layers in (None, 1)
+    pots, three_site = spec.layer_potentials, spec.include_three_site
+    if "include_three_site" not in given:
+        three_site = bool(meta.get("include_three_site", three_site))
+    if tj and not tj_list:
+        _, l_y, n_l = spec.resolved_tj_dims()
+        rungs = n_l >= 2 or l_y == 2  # bonds between two layers, or the rungs of a two-leg ladder
+        inner = n_l == 3 and (pots is None or tuple(map(float, pots)) == (0.0, spec.delta_eps_inner, 0.0))
+    else:  # `_INPUTS_OF_SOME_FAMILIES` names these couplings for the other families
+        rungs, inner = True, not spec.is_multilayer_hubbard or spec.resolved_multilayer_dims()[2] >= 3
+    j_given = bool({"J", "J_dimer"} & given) or bool(meta.get("allow_zero_J", False))
+    u_sites = meta.get("U_onsite") if fermion_graph and not spinless_graph else None
     no_ring = graph or spec.is_impurity  # the bath is no lattice, and a list of bonds contains those across the boundary
     used = {
         "n_up": electrons and not spinless_graph,
         "n_down": electrons and not spinless_graph,
         "two_sz": not spinless_graph,
         "sz_target": not spinless_graph,
-        "n_elec": electrons or bosons,
+        "n_elec": electrons or (bosons and spec.n_bosons in (None, spec.n_elec)),
         "n_holes": tj,
         "n_bosons": bosons,
         "n_max": bosons,
         "include_three_site": tj,
+        "alpha_nn": tj or spec.alpha_nn == 1.0,
+        "three_site_scale": (tj and three_site) or spec.three_site_scale == 1.0,
+        "U_parent": not tj or tj_list or three_site or j_given or "U" in given,  # without them J has its default
+        "U": not (tj and not tj_list and j_given) and (u_sites is None or bool(np.allclose(u_sites, spec.U))),
+        "V": not (tj and not tj_list) or spec.V_intra in (0.0, spec.V),
+        "t_perp": rungs,
+        "J_perp": rungs,
+        "V_perp": rungs,
+        "delta_eps_inner": inner,
         "B_cubic": not bosons,
         "B_cryst": not bosons,
         "B_spherical_cryst": not bosons,
@@ -3897,6 +3947,8 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "cluster_preset": graph or tj or fam in ("triangular_2d", "kagome_2d"),
         "site_positions": graph or tj,
         "sublattice_labels": spec.is_custom_spin_lattice,
+        "pinning_sublattice": spec.is_frustrated_2d_spin or spec.is_custom_spin_lattice,
+        "impurity_site": tj or fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"),
         "num_spins": spec.num_spins == (spec.l1 * spec.l2 if fam == "hubbard_2d" else n_count),
         "l1": not graph and not tilted and not (chain and n_count is not None and int(n_count) != spec.l1),
         "l2": not graph and not tilted and (spec.l2 == 1 or not (chain or tj_chain)),
@@ -3910,6 +3962,14 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         for name, ok in used.items()
         if not ok and name in given and not _selects_nothing(getattr(spec, name))
     ]
+    if tj and not tj_list and "U" in given and not j_given and spec.U <= 0.0:  # J = 4 t^2 / U needs U > 0
+        unused.append(f"U={spec.U}")
+    kitaev = fam in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d")
+    xyz = ("Jx", "Jy", "Jz") if fam == "heisenberg_xyz_chain" else ("Jx", "Jy") if spec.is_frustrated_2d_spin else ()
+    for name, parts in (("J", xyz), ("K", ("Kx", "Ky", "Kz") if kitaev else ())):  # not used beside all of its components
+        total, values = getattr(spec, name), [getattr(spec, k) for k in parts]
+        if values and None not in values and {name, f"{name}_dimer"} & given and total and all(abs(v - total) > 1.0e-12 for v in values):
+            unused.append(f"{name}={total}")
     used_meta = {
         "local_fields": _family_takes_local_fields(spec),
         "layer_fields": layers,
@@ -3917,9 +3977,12 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "U_onsite": fermion_graph and not spinless_graph,
         "custom_exchange_bonds": tj_list,
         "custom_density_bonds": tj_list,
-        "n_holes": tj,
     }
     unused += [f"metadata['{key}']" for key, ok in used_meta.items() if not ok and not _selects_nothing(meta.get(key))]
+    for key in ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent"):
+        value, first = meta.get(key), getattr(spec, key) if key in given else None  # the one outside `metadata` comes first
+        if (not tj and not _selects_nothing(value)) or (None not in (value, first) and float(value) != float(first)):
+            unused.append(f"metadata['{key}']")
     if "spinful" in meta and not fermion_graph and bool(meta["spinful"]) != (electrons and fam != "tv_chain_1d"):
         unused.append("metadata['spinful']")
     for name, keys in (("custom_bonds", _BOND_KEYS), ("custom_hoppings", _HOPPING_KEYS)):
@@ -4546,7 +4609,8 @@ def _solve_tj_with_dm_exact_ed(
 ) -> Dict[str, Any]:
     """
     Exact Gutzwiller-projected Fock diagonalization for `tj_lattice` with Dzyaloshinskii-Moriya
-    interaction `D . (S_i x S_j)` on translational exchange bonds (`n_sites <= 12`).
+    interaction `D . (S_i x S_j)` (`n_sites <= 12`) on the nearest-neighbour bonds, in the planes and between the layers,
+    whatever `J`, `J_prime` and `J_perp` are; on a custom graph, on the bonds that are given with an exchange.
     """
     t0 = time.perf_counter()
     n = int(native.n_sites)
@@ -4645,6 +4709,13 @@ def _solve_tj_with_dm_exact_ed(
                     key_b = (min(bu_i, bv_i), max(bu_i, bv_i))
                     if key_b not in custom_dir_map:
                         custom_dir_map[key_b] = (bu_i, bv_i)
+        dm_bonds = {(u, v) for u, v, _ in native.exchange_bonds}
+        dm_bonds |= {(min(int(b[0]), int(b[1])), max(int(b[0]), int(b[1]))) for b in getattr(native, "_custom_exch_in", None) or ()}
+    else:
+        lattice = TJLatticeModel(lx_v, ly_v, nl_v, bc_x=spec.bc_x, bc_y=spec.bc_y, n_up=0, n_down=0)
+        new = {int(s): k for k, s in enumerate(range(n) if orig_sites is None else orig_sites)}
+        pairs = [b[:2] for b in (*lattice.intralayer_nn_bonds(), *lattice.interlayer_vertical_rungs())]
+        dm_bonds = {(min(new[a], new[b]), max(new[a], new[b])) for a, b in pairs if a in new and b in new}
     alpha_nn = float(native.alpha_nn)
     for u, v, j_uv in native.exchange_bonds:
         if abs(j_uv) > 1.0e-15:
@@ -4657,7 +4728,7 @@ def _solve_tj_with_dm_exact_ed(
                 for su in (0, 1):
                     for sv in (0, 1):
                         monomials.append((c_nn, [(2 * u + su, True), (2 * u + su, False), (2 * v + sv, True), (2 * v + sv, False)]))
-        i_dm, j_dm = (u, v) if u < v else (v, u)
+    for i_dm, j_dm in sorted(dm_bonds):
         if is_custom_graph_dm:
             key_dm = (i_dm, j_dm)
             if key_dm in custom_dir_map:
