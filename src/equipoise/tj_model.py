@@ -935,7 +935,6 @@ class TJLatticeModel:
                 spec_kw_c["B_cubic"] = (self.hx, 0.0, hz_out)
             if self._has_explicit_positions:
                 spec_kw_c["site_positions"] = self.positions.tolist()
-            meta["explicit_keys"] = sorted(spec_kw_c.keys())
             return SpinModelSpec(**spec_kw_c, metadata=meta)
 
         spec_kw: Dict[str, Any] = {
@@ -974,7 +973,6 @@ class TJLatticeModel:
             spec_kw["B_cubic"] = (self.hx, 0.0, hz_out)
         if self._has_explicit_positions:
             spec_kw["site_positions"] = self.positions.tolist()
-        meta["explicit_keys"] = sorted(spec_kw.keys())
         return SpinModelSpec(**spec_kw, metadata=meta)
 
     # ------------------------------------------------------------------

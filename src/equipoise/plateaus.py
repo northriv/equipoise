@@ -2986,6 +2986,35 @@ def _build_1d_chain_as_2d_graph(
     return mod
 
 
+def _electron_spin_sectors(spec: Any) -> Tuple[int, List[int]] | None:
+    """Electron number of a model of electrons with spin, and all `2 S_tot^z` that it allows; None for any other model."""
+    if spec.is_tj_lattice:
+        n_elec = int(spec.to_tj_model().n_elec)
+        top = n_elec
+    elif spec.is_kondo_lattice:
+        kondo = spec.to_kondo_lattice_model()
+        n_elec = int(kondo.n_elec)
+        top = min(n_elec, 2 * int(kondo.n_sites) - n_elec) + int(kondo.n_sites)
+    else:
+        model: Any
+        if spec.is_periodic_anderson:
+            model = spec.to_periodic_anderson_model()
+            orbitals = int(model.n_orbitals)
+        elif spec.is_multilayer_hubbard or spec.is_impurity:
+            model = spec.to_multilayer_hubbard_model() if spec.is_multilayer_hubbard else spec.to_impurity_model()
+            orbitals = int(model.n_sites)
+        elif spec.is_fermionic or spec.is_custom_fermion_lattice:
+            model = spec.to_fermion_graph() if spec.is_custom_fermion_lattice else spec.to_fermionic_model()
+            orbitals = int(model.n_sites) - len(spec.vacancy_sites or ())
+            if not model.spinful:
+                return None
+        else:
+            return None
+        n_elec = int(model.n_up) + int(model.n_down)
+        top = min(n_elec, 2 * orbitals - n_elec)
+    return n_elec, list(range(-top, top + 1, 2))
+
+
 def scan_field_magnetization(
     spec: Any,
     fields_h: Sequence[float],
@@ -3003,6 +3032,14 @@ def scan_field_magnetization(
 
     `fields_h` are values of `B_cubic` along `field_axis`: the g factors and `mu_b` of the specification multiply
     them, and they replace a uniform field in the specification (`hz`, `B_cubic`, `h111`, ...).
+
+    Models of electrons keep the electron number of the specification. In a field along z the lowest of all `S_tot^z` is
+    taken, whatever `n_up`, `n_down` or `two_sz` say, and `S_tot^z` is given relative to its largest value. In a transverse
+    field (t-J model only) the magnetization is NaN.
+
+    Where the ground state is degenerate, e.g. a total spin in zero field, the magnetization of electrons is the mean over
+    the degenerate sectors (the limit T -> 0) and that of spin-1 chains the smallest one. Other spin models give the value
+    of the state that the solver finds.
     """
     from .lab import SpinModelSpec, build_pauli_hamiltonian, run_experiment
 
@@ -3027,7 +3064,32 @@ def scan_field_magnetization(
             stacklevel=2,
         )
 
+    sectors = _electron_spin_sectors(base_sp)
+    b_eff = float(base_sp.mu_b) * np.outer(f_arr, u_ax) @ base_sp.resolved_g_tensor()
+    solved: List[Tuple[float, float, str]] = []  # energy, variance and solver of every S^z of a model of electrons
+
     for idx_f, h_val in enumerate(f_arr):
+        if sectors is not None and float(np.hypot(b_eff[idx_f, 0], b_eff[idx_f, 1])) <= 1.0e-12 * abs(float(b_eff[idx_f, 2])):
+            # A field along z only shifts the energies of the sectors, so one solution of each is enough.
+            n_elec, all_two_sz = sectors
+            for two_sz in all_two_sz[len(solved) :]:
+                d_sp = {**base_sp.to_dict(), **dict.fromkeys(("n_up", "n_down", "hx", "hz", "h111", "B_cryst", "B_spherical_cryst"))}
+                for key in ("P", "B_cubic_resolved", "local_hilbert_dim", "sz_target"):
+                    d_sp.pop(key, None)
+                d_sp.update(B_cubic=(0.0, 0.0, 0.0), n_elec=n_elec, two_sz=two_sz)
+                one = run_experiment(
+                    SpinModelSpec.from_dict(d_sp), solver=solver, chi_max=chi_max, n_sweeps=n_sweeps, compute_gap=False, seed=seed
+                )
+                obs = one["observables"]
+                solved.append((float(obs["energy"]), float(obs.get("energy_variance", 0.0) or 0.0), str(one["solver"])))
+            s_z = 0.5 * np.asarray(all_two_sz, dtype=np.float64)
+            shifted = np.asarray([sector[0] for sector in solved]) - float(b_eff[idx_f, 2]) * s_z
+            lowest = np.flatnonzero(shifted - np.min(shifted) <= 1.0e-10 * float(np.max(np.abs(shifted))))
+            energies.append(float(shifted[lowest[0]]))
+            variances.append(float(max(solved[k][1] for k in lowest)))
+            m_over_msat.append(float(np.mean(s_z[lowest]) / s_z[-1]) if s_z[-1] > 0.0 else float("nan"))
+            chosen_solver = solved[lowest[0]][2]
+            continue
         d_sp = base_sp.to_dict()
         d_sp.pop("P", None)
         d_sp.pop("B_cubic_resolved", None)
@@ -3041,7 +3103,7 @@ def scan_field_magnetization(
             n_s1 = int(base_sp.resolved_n_sites()) - len(base_sp.vacancy_sites or ())
             d_sp["two_sz"] = None
             along_z = float(np.hypot(u_ax[0], u_ax[1])) < 1.0e-12 or h_val == 0.0
-            sector_list: List[Any] = list(range(-n_s1, n_s1 + 1)) if along_z else [None]
+            sector_list: List[Any] = sorted(range(-n_s1, n_s1 + 1), key=abs) if along_z else [None]
         else:
             sector_list = ["as given"]
         res = None

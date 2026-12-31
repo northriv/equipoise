@@ -9,8 +9,11 @@ The references are `exact_reference` (no import from the package) and the closed
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import math
 import os
+import pickle
 import sys
 import tracemalloc
 import unittest
@@ -607,6 +610,136 @@ class TestFieldScans(unittest.TestCase):
         notes = solve_magnetization_plateaus(given, field_grid_h=[0.0, 1.5]).guardrail_warnings
         self.assertTrue(any("is not used" in note for note in notes))
         self.assertFalse(any("is not used" in note for note in solve_magnetization_plateaus(plain, field_grid_h=[0.0, 1.5]).guardrail_warnings))
+
+    def test_spin_1_in_zero_field(self) -> None:
+        """A chain with a total spin had the magnetization -1 (ferromagnet) or -1/3 (three sites) in zero field."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        for n, j, polarized in ((4, -1.0, 1.0), (3, 1.0, 1.0 / 3.0)):
+            with self.subTest(n=n, J=j):
+                m = scan_field_magnetization(SpinModelSpec(family="spin1_haldane_chain", n_sites=n, J=j, bc_x="open"), [-0.2, 0.0, 0.2])
+                np.testing.assert_allclose(m["magnetization_m_over_msat"], [-polarized, 0.0, polarized], atol=1e-9)
+
+    def test_electrons_change_their_spin(self) -> None:
+        """The lowest S^z in every field at the same number of electrons; only the S^z of the specification had been solved."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        dense, fields = TestStatementsAgainstDenseMatrices, [0.0, 0.4, 1.1, 2.0, 5.0]
+        three, four = ([(2 * i, 2 * i + 1) for i in range(n)] for n in (3, 4))
+        square = [term for s in (0, 1) for i, j, t in ((0, 4, 1.0), (2, 6, 1.0), (0, 2, 0.6), (4, 6, 0.6)) for term in ref.hop(i + s, j + s, -t)]
+        square += [(4.0, ref.number(2 * i) + ref.number(2 * i + 1)) for i in range(4)] + zeeman(four, [0.3, -0.2] * 2)
+        graph = dict(family="custom_fermion_lattice", n_sites=3, U=3.0, custom_hoppings=((0, 1, 1.0), (1, 2, 1.0), (0, 2, 1.0)))
+        cases = [
+            ("ring", dict(family="hubbard_1d", n_sites=3, bc_x="periodic", U=3.0, n_up=2, n_down=1), hubbard_chain(3, 3.0, periodic=True), three, 0, 3),
+            ("graph", dict(**graph, n_elec=4, two_sz=0), hubbard_chain(3, 3.0, periodic=True), three, 0, 4),
+            ("ring without a site", dict(family="hubbard_1d", n_sites=4, bc_x="periodic", U=3.0, vacancy_sites=(1,), n_elec=2), hubbard_chain(3, 3.0), three, 0, 2),
+            ("impurity", dict(family="anderson_impurity_1d", n_sites=3, V_hyb=0.7, U=3.0, eps_f=-1.2, n_up=1, n_down=2), dense.impurity_terms(0.0), three, 0, 3),
+            ("cells", dict(family="periodic_anderson_1d", n_sites=2, bc_x="open", V_hyb=0.7, U=3.0, eps_f=-1.2, t_f=0.0, n_elec=5), dense.cell_terms(0.0), four, 0, 5),
+            ("Kondo", dict(family="kondo_lattice_1d", n_sites=2, bc_x="open", J_K=1.3, J_H=0.4, n_elec=2, two_sz=2), dense.kondo_terms(0.0), four, 2, 4),
+            ("layers", dict(family="multilayer_hubbard", l1=2, l2=1, n_layers=2, U=4.0, t_perp=0.6, n_elec=3, metadata={"layer_fields": [0.3, -0.2]}), square, four, 0, 3),
+        ]  # fmt: skip
+        spins = set()
+        for name, k, terms, orbitals, localized, electrons in cases:
+            keep = lambda b, m=localized, n=electrons: sum(b) == n and all(b[-2 * i - 1] + b[-2 * i - 2] == 1 for i in range(m))  # noqa: E731
+            fock = ref.FockModel(2 * len(orbitals), terms, keep)
+            self.check_scan(name, scan_field_magnetization(SpinModelSpec(**k, g_c=2.6, mu_b=0.5), fields), fock, total_spin(fock, orbitals)[2], 1.3, fields, spins)
+        fock, s_tot = two_layers(2, (1.0, 0.4), (0.5, 0.3), layers=(0.3, -0.1), electrons=3)
+        spec = SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, J=0.5, t_perp=0.4, J_perp=0.3, n_elec=3, bc_x="open", g_ab=1.7, metadata={"layer_fields": [0.3, -0.1]})
+        self.check_scan("t-J", scan_field_magnetization(spec, fields), fock, s_tot[2], 1.0, fields, spins)
+        strong = {"layer_fields": [4.0, 4.0]}  # in this field the ground state is polarized, unlike the sector of the specification
+        fock, s_tot = two_layers(2, (1.0, 0.4), (0.5, 0.3), layers=strong["layer_fields"], electrons=3)
+        tilted = scan_field_magnetization(dataclasses.replace(spec, metadata=strong), [0.0, 0.5], field_axis=(1.0, 0.0, 0.0), chi_max=81)
+        for b, energy in zip((0.0, 0.85), tilted["energies"]):
+            self.assertAlmostEqual(energy, np.linalg.eigvalsh(fock.hamiltonian() - b * s_tot[0])[0], places=7)
+        self.assertEqual(tilted["magnetization_m_over_msat"][0], 1.0)
+        self.assertTrue(math.isnan(tilted["magnetization_m_over_msat"][1]))
+        self.assertLess({0.0, 1.0}, spins)  # the cases must cover zero, full and partial magnetization
+
+    def check_scan(self, name, found, fock, s_z, factor, fields, seen):
+        for b, energy, m in zip(fields, found["energies"], found["magnetization_m_over_msat"]):
+            e, v = np.linalg.eigh(fock.hamiltonian() - factor * b * s_z)
+            low = v[:, e < e[0] + 1e-9]
+            want = np.trace(low.conj().T @ s_z @ low).real / low.shape[1] / np.linalg.eigvalsh(s_z)[-1]
+            seen.add(round(want, 6))
+            with self.subTest(model=name, field=b):
+                self.assertAlmostEqual(energy, e[0], places=8)
+                self.assertAlmostEqual(m, want, places=8)
+
+
+class TestCopies(unittest.TestCase):
+    """`V42-11`: a copy of a specification has the inputs of the original; which ones were given was lost with new `metadata`."""
+
+    def test_new_metadata(self) -> None:
+        """chi / 4 for spins, J = 0.4 instead of 4 t^2 / U for the t-J model, odd numbers of electrons refused."""
+        from equipoise.ftlm import run_ftlm_thermodynamics
+
+        temperature, note = 30.0, {"note": "copy"}
+        cluster = ref.SpinCluster(4, [(i, i + 1, np.eye(3)) for i in range(3)])
+        s_z = sum(cluster.spin(i, 2) for i in range(4))
+        unit = ref.CHI_EMU * ref.kubo_susceptibility(cluster.eigh(), s_z, s_z, 1.0 / (ref.KB_MEV_PER_K * temperature)) / 4  # for g = 1
+        for given, g in (({}, 2.0), (dict(g_ab=1.0, g_c=1.0), 1.0), (dict(g_ab=2.6, g_c=2.6), 2.6)):  # definition: 2 if none is given
+            spec = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, bc_x="open", J=1.0, **given)
+            for name, copy_ in self.copies(spec, note, {}):
+                with self.subTest(g=given, copy=name):
+                    chi = run_ftlm_thermodynamics(copy_, [temperature], method="exact_full").chi_kubo_tensor_emu_per_mol
+                    np.testing.assert_allclose(np.diag(chi[0]), g**2 * unit, rtol=1e-9)
+        fock, _ = two_layers(2, (1.0, 0.4), (0.5, 0.0), electrons=3)
+        spec = SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, U=8.0, t_perp=0.4, J_perp=0.0, n_elec=3, bc_x="open")
+        for name, copy_ in self.copies(spec, note, {}):
+            with self.subTest(model="t-J", copy=name):
+                self.assertAlmostEqual(run_experiment(copy_, solver="ed", compute_gap=False)["observables"]["energy"], np.linalg.eigvalsh(fock.hamiltonian())[0], places=9)
+
+    def test_changes(self) -> None:
+        """The reference is the constructor with all inputs; `Jx=Jy=Jz`, `U=4`, `hz=None` and others failed in one way or another."""
+        chain, ladder = dict(family="heisenberg_xyz_chain", n_sites=4, bc_x="open"), dict(family="tj_lattice", l1=2, l2=1, bc_x="open")
+        cases = [
+            (dict(**chain, Jx=1.0, Jy=0.5, Jz=0.2, hz=0.3), [dict(hz=0.7), dict(hz=None), dict(hx=0.4), dict(g_c=1.0), dict(Jz=None)]),
+            (dict(**chain, J=1.0), [dict(g_ab=1.0), dict(g_c=2.2), dict(J=None), dict(Jx=0.3)]),
+            (dict(family="spin1_haldane_chain", n_sites=4), [dict(Jx=0.3, Jy=0.3, Jz=0.3), dict(D=0.4), dict(sz_target=1), dict(J=0.0, D=0.2)]),
+            (dict(family="shastry_sutherland_2d", l1=1, l2=1, J_dimer=1.0, J_inter=0.4), [dict(J_inter=0.7), dict(J_dimer=0.8), dict(Jz=0.5)]),
+            (dict(**ladder, n_elec=3, n_layers=2, t_perp=0.4), [dict(U=4.0), dict(J=0.0), dict(J=0.7), dict(two_sz=3)]),
+            (dict(family="tj_lattice", l1=3, l2=1, bc_x="open", U=8.0, n_elec=3), [dict(l3=2), dict(J=0.4), dict(l2=2), dict(n_elec=None)]),
+            (dict(**ladder, U=8.0, n_layers=2, t_perp=0.0, J_perp=0.3, n_elec=3), [dict(J_perp=0.0), dict(t_perp=None), dict(U=None)]),
+            (dict(family="bilayer_tj", l1=2, l2=1, bc_x="open", n_elec=3), [dict(J=0.7), dict(t_perp=0.4)]),
+            (dict(family="tj_1d", l1=3, bc_x="open", n_elec=2), [dict(J=0.7), dict(l1=4)]),
+            (dict(family="hubbard_1d", n_sites=3, n_elec=3, two_sz=1, hz=0.4), [dict(U=2.0), dict(two_sz=3), dict(hz=None), dict(n_elec=2, two_sz=2)]),
+            (dict(family="kondo_lattice_1d", n_sites=2, bc_x="open", n_elec=1, two_sz=3), [dict(J_K=1.0), dict(two_sz=1), dict(J_H=0.4)]),
+        ]  # fmt: skip
+        for given, changes in cases:
+            spec, meta = SpinModelSpec(**given), {"note": "copy"}
+            unchanged = self.numbers(spec)
+            for change in changes:
+                want = self.numbers(SpinModelSpec(**{**given, **change}))
+                self.assertGreater(np.max(np.abs(want - unchanged)), 1e-3, (given, change))  # the change must be visible
+                for name, copy_ in self.copies(spec, meta, change):
+                    with self.subTest(given=given, change=change, copy=name):
+                        np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
+
+    def test_saved_and_loaded_specifications_are_equal(self) -> None:
+        small = [dict(family=family, **k) for family, k in SMALL.items()]
+        for given in (*small, dict(family="spin1_haldane_chain", n_sites=4, D=0.3, beta=0.1, hz=0.2, two_sz=2), dict(family="bilayer_tj", l1=2, l2=1)):
+            spec = SpinModelSpec(**given)
+            for name, copy_ in self.copies(spec, dict(given.get("metadata", {})), {}):
+                with self.subTest(given=given, copy=name):
+                    self.assertEqual(copy_, spec)
+                    self.assertEqual(copy_.to_dict(), spec.to_dict())
+
+    @staticmethod
+    def numbers(spec):
+        return np.append(spec.moment_g_tensor(), run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"])
+
+    @staticmethod
+    def copies(spec, metadata, change):
+        loaded = SpinModelSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+        fields = json.loads(json.dumps(dataclasses.asdict(spec)))
+        yield "replace", dataclasses.replace(spec, **change)
+        yield "replace, new metadata", dataclasses.replace(spec, **change, metadata=metadata)
+        yield "new metadata, then replace", dataclasses.replace(dataclasses.replace(spec, metadata=metadata), **change)
+        yield "loaded", dataclasses.replace(loaded, **change)
+        yield "loaded, new metadata", dataclasses.replace(loaded, **change, metadata=metadata)
+        yield "pickled", dataclasses.replace(pickle.loads(pickle.dumps(spec)), **change)
+        yield "asdict", dataclasses.replace(SpinModelSpec(**fields), **change)
+        yield "asdict, from_dict", dataclasses.replace(SpinModelSpec.from_dict(fields), **change)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ A model that is too large for a statement may answer None ("not determined"); it
 After a repair run the check with at least three seeds, with and without the C++ extension.
 Do not tune the code or this file to make a check pass.
 """
-import os, subprocess, sys, time, warnings
+import dataclasses, os, subprocess, sys, time, warnings
 import numpy as np
 SEED = int(os.environ.get("AUDIT_SEED", "42"))
 CHECKS = []
@@ -345,6 +345,10 @@ def v42_11():
     h, ops = part(H-gc*hz*Sz, 2); U, m, _ = _gibbs(h, ops, beta); o = run_fermion_tpq_thermodynamics(spec, [T], method="exact_sector")
     compare("Hubbard chain with a removed site, TPQ, energy per orbital", o.internal_energy_per_orbital_meV[0], U/3, 1e-8); compare("the same, density", o.orbital_density[0], full(m), 1e-8)
     e0 = np.linalg.eigvalsh(part(H, 2)[0])[0]; o = run_experiment(_spec(**base), solver="ed", compute_gap=False)["observables"]; compare("the same, ground state per site and hole doping", [o["energy_per_site"], o["hole_doping"]], [e0/3, 0.], 1e-8)
+    fields = [0., f(.2, .5), f(8., 10.)]; o = scan_field_magnetization(_spec(**base, g_c=gc), fields); exact = []   # the electrons may turn their spins
+    for b in fields:
+        h, ops = part(H-gc*b*Sz); e, w = np.linalg.eigh(h); w = w[:, e < e[0]+1e-9]; exact.append([e[0], np.trace(w.conj().T@ops[3]@w).real/w.shape[1]/1.5])
+    compare("the same, field scan, energy and magnetization", np.transpose([o["energies"], o["magnetization_m_over_msat"]]), exact, 1e-8)
     H = sum(E.hop(a, b, -t) for (a, b), d in near.items() if d in (1, 3))+u*sum(E.N[2*i]@E.N[2*i+1] for i in range(3))   # ring
     levels = np.sort(SymmetryReducedSolver(_spec(family="hubbard_1d", n_sites=4, bc_x="periodic", t=t, U=u, vacancy_sites=(r,), n_up=2, n_down=1)).full_spectrum_meV()); compare("Hubbard ring with a removed site, all levels", levels, np.linalg.eigvalsh(H), 1e-9)
     # g = 1 that is given stays 1; without a g factor it is 2
@@ -352,8 +356,9 @@ def v42_11():
     chi = _gibbs(H, [sum(one(i, 2) for i in range(3))], beta)[2][0, 0]/3*EMU
     for given, g in ((dict(g_ab=1., g_c=1.), 1.), (dict(g_c=1.), 1.), ({}, 2.)):
         spec = _spec(family="heisenberg_xyz_chain", n_sites=3, bc_x="open", J=J, **given)
-        compare(f"spin chain with {given or 'no g'}, FTLM, susceptibility", np.diag(run_ftlm_thermodynamics(spec, [T], method="exact_full").chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
-        compare(f"spin chain with {given or 'no g'}, S^z sectors, susceptibility", np.diag(SectorResolvedThermalSolver(SectorDecomposition.from_spec(spec)).solve([T]).chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
+        for name, s in ((f"spin chain with {given or 'no g'}", spec), (f"spin chain with {given or 'no g'}, copy with other metadata", dataclasses.replace(spec, metadata={"note": "copy"}))):
+            compare(f"{name}, FTLM, susceptibility", np.diag(run_ftlm_thermodynamics(s, [T], method="exact_full").chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
+            compare(f"{name}, S^z sectors, susceptibility", np.diag(SectorResolvedThermalSolver(SectorDecomposition.from_spec(s)).solve([T]).chi_kubo_tensor_emu_per_mol[0]), [g**2*chi]*3, 1e-8)
     # two layers with one site each: t-J model with a field in any direction
     E = Electrons(2); site = [E.N[2*i]+E.N[2*i+1] for i in range(2)]; keep = np.abs(np.diag(sum(E.N[2*i]@E.N[2*i+1] for i in range(2))).real) < .5; S = E.total()
     for g in ({}, dict(g_ab=f(1.2, 1.8), g_c=f(2.2, 3.))):
@@ -362,7 +367,14 @@ def v42_11():
         o = run_purification_thermodynamics(_spec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=t, J_perp=j, mu=mu, B_cubic=B, metadata={"layer_fields": layers}, **g), [T], chi_max=9)
         compare(f"t-J model with {g or 'no g'}, magnetization per site", o.magnetization_per_site_muB[0], gM*m/2, 1e-4)
     spec = _spec(family="tj_lattice", l1=2, l2=1, n_layers=2, t_perp=t, J_perp=j, n_elec=3, metadata={"layer_fields": layers}); solve = lambda s: run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"]
-    compare("energy of a t-J model with layer fields after to_tj_model().to_spec()", solve(spec.to_tj_model().to_spec()), solve(spec), 1e-9); n += 1
+    compare("energy of a t-J model with layer fields after to_tj_model().to_spec()", solve(spec.to_tj_model().to_spec()), solve(spec), 1e-9)
+    # two sites in two layers, J = 4 t^2/U, three electrons with S^z = 1/2: only the metadata of the copy differ
+    E = Electrons(4); N = [E.N[2*i]+E.N[2*i+1] for i in range(4)]; two = np.diag(sum(E.N[2*i]@E.N[2*i+1] for i in range(4))).real
+    H = sum(E.hop(a, b, -x)+y*(E.dot(a, b)-N[a]@N[b]/4) for a, b, x, y in ((0, 1, 1., 4/u), (2, 3, 1., 4/u), (0, 2, t, j), (1, 3, t, j)))-sum(layers[i//2]*E.S[i][2] for i in range(4))
+    q = (two < .5) & (np.abs(np.diag(sum(N)).real-3) < .1) & (np.abs(np.diag(E.total()[2]).real-.5) < .1); spec = _spec(family="tj_lattice", l1=2, l2=1, n_layers=2, U=u, t_perp=t, J_perp=j, n_elec=3)
+    try: e0 = solve(dataclasses.replace(spec, metadata={"layer_fields": layers}))
+    except ValueError: e0 = np.nan   # the copy had two_sz=0 as if it were given
+    compare("t-J model with U and three electrons, copy with the fields of the layers", e0, np.linalg.eigvalsh(H[np.ix_(q, q)])[0], 1e-8); n += 1
     with warnings.catch_warnings(record=True) as seen: warnings.simplefilter("always"); scan_field_magnetization(_spec(family="heisenberg_xyz_chain", n_sites=4, J=1., hz=hz), [0., 1.])
     if not any("not used" in str(w.message) for w in seen): bad.append("scan_field_magnetization replaces the field of the specification and does not say so")
     return _report(bad, n)

@@ -624,6 +624,8 @@ class SpinModelSpec:
     three_site_scale: float = 1.0
     U_parent: float | None = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Not an input: the record of the inputs that were given. `dataclasses.replace` hands it on to the copy.
+    _given: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.metadata = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
@@ -1051,10 +1053,8 @@ class SpinModelSpec:
             _warnings.warn(param_note, UserWarning, stacklevel=2)
 
     def _effective_explicit_keys(self) -> set[str]:
-        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        if "explicit_keys" in meta:
-            return set(str(k) for k in meta.get("explicit_keys", ()))
-        return set(str(k) for k in getattr(self, "_init_explicit_keys", ()))
+        """Names of the inputs that were given, by the constructor, by a saved specification or by a copy with changes."""
+        return set(self._given.keys) if self._given is not None else set()
 
     def _resolve_spinful_filling(
         self,
@@ -1381,6 +1381,11 @@ class SpinModelSpec:
             mod_f2d.local_hz = mod_f2d.local_hz.copy() + lf_arr[:, 2]
         return mod_f2d
 
+    def _resolved_n_layers(self) -> int | None:
+        if self.is_multilayer_hubbard:
+            return self.resolved_multilayer_dims()[2]
+        return self.resolved_tj_dims()[2] if self.is_tj_lattice else self.n_layers
+
     def resolved_multilayer_dims(self) -> Tuple[int, int, int]:
         nl = int(self.n_layers) if self.n_layers is not None else max(2, int(self.l3))
         lx, ly = int(self.l1), int(self.l2)
@@ -1451,12 +1456,7 @@ class SpinModelSpec:
         bx_eff = math.hypot(float(eff_b[0]), float(eff_b[1]))
         bz_eff = float(eff_b[2])
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        exp = set(meta.get("explicit_keys", []))
-        has_exp = "explicit_keys" in meta
-        init_exp = getattr(self, "_init_explicit_keys", frozenset())
-        # When explicit_keys is recorded in metadata (e.g. from_dict / with_param / to_spec / dataclasses.replace),
-        # trust metadata['explicit_keys'] rather than __init__ kwargs (which receive all default fields).
-        eff_exp = exp if has_exp else init_exp
+        eff_exp = self._effective_explicit_keys()
         inc3 = (
             bool(self.include_three_site)
             if "include_three_site" in eff_exp
@@ -1882,7 +1882,7 @@ class SpinModelSpec:
                 (self.Jx is not None and abs(float(self.Jx) - j_ref) > 1.0e-12)
                 or (self.Jy is not None and abs(float(self.Jy) - j_ref) > 1.0e-12)
                 or (self.Jz is not None and abs(float(self.Jz) - j_ref) > 1.0e-12)
-                or ((({"J", "J_dimer"} & eff_exp) or abs(self.J) > 1.0e-15) and abs(j_iso - j_ref) > 1.0e-12)
+                or (({"J", "J_dimer"} & eff_exp) and abs(j_iso - j_ref) > 1.0e-12)
             ):
                 raise ValueError(
                     "Anisotropic exchange (Jx, Jy, Jz) is not supported on spin1_haldane_chain; "
@@ -2465,7 +2465,7 @@ class SpinModelSpec:
         Lists physical convention & geometry choices that commonly differ across papers or natural-language
         prompts, flagging which ones were defaulted vs explicitly supplied in `from_dict`.
         """
-        exp = set(self.metadata.get("explicit_keys", []))
+        exp = self._effective_explicit_keys()
         bx, by, bz = self.resolved_b_cubic()
         b_mag = math.sqrt(bx * bx + by * by + bz * bz)
         items: List[Dict[str, Any]] = []
@@ -2759,7 +2759,7 @@ class SpinModelSpec:
         return items
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "family": self.family,
             "P": self.P,
             "l1": self.l1,
@@ -2829,11 +2829,7 @@ class SpinModelSpec:
             "t_f": self.t_f,
             "two_sz": self.two_sz,
             "spectral_eta": self.spectral_eta,
-            "n_layers": (
-                self.resolved_multilayer_dims()[2]
-                if self.is_multilayer_hubbard
-                else (self.resolved_tj_dims()[2] if self.is_tj_lattice else self.n_layers)
-            ),
+            "n_layers": self._resolved_n_layers(),
             "J_perp": self.J_perp,
             "V_perp": self.V_perp,
             "V_intra": self.V_intra,
@@ -2859,15 +2855,14 @@ class SpinModelSpec:
             "local_hilbert_dim": self.local_hilbert_dim,
             "metadata": self._serialized_metadata_with_explicit_keys(),
         }
+        return {name: _plain_number(value) for name, value in out.items()}
 
     def _serialized_metadata_with_explicit_keys(self) -> Dict[str, Any]:
         meta_out = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
-        if "explicit_keys" not in meta_out:
-            init_exp = set(str(k) for k in getattr(self, "_init_explicit_keys", ()))
-            keep_exp = set(init_exp) | {"family"}
-            if self.family == "hyperhoneycomb_3d":
-                keep_exp.add("l3")
-            meta_out["explicit_keys"] = sorted(keep_exp)
+        keep_exp = self._effective_explicit_keys() | {"family"}
+        if self.family == "hyperhoneycomb_3d":
+            keep_exp.add("l3")
+        meta_out["explicit_keys"] = sorted(keep_exp)
         sz_ser = (
             (float(self.two_sz) / 2.0)
             if (
@@ -2877,7 +2872,7 @@ class SpinModelSpec:
             )
             else self.sz_target
         )
-        meta_out["_saved_values"] = {
+        saved = {
             "J": self.J,
             "U": self.U,
             "t": self.t,
@@ -2916,7 +2911,9 @@ class SpinModelSpec:
             "n_sites": self.n_sites,
             "bc_x": self.bc_x,
             "bc_y": self.bc_y,
+            "n_layers": self._resolved_n_layers(),
         }
+        meta_out["_saved_values"] = {name: _plain_number(value) for name, value in saved.items()}
         return meta_out
 
     @classmethod
@@ -2949,6 +2946,10 @@ class SpinModelSpec:
             "J_inter": "J_prime",
             "Jz_inter": "Jz_prime",
         }
+        record = data.get("_given")
+        if isinstance(record, Mapping):  # from `dataclasses.asdict`
+            meta_rec = {**(data.get("metadata") or {}), "explicit_keys": sorted(record["keys"]), "_saved_values": record["values"]}
+            data = {**{k: v for k, v in data.items() if k != "_given"}, "metadata": meta_rec}
         kw: Dict[str, Any] = {}
         unknown: List[str] = []
         if ("family" in data and data["family"] is None) or (
@@ -3063,9 +3064,26 @@ class SpinModelSpec:
                 if k_emp in data and data[k_emp] is None:
                     exp_m.discard(k_emp)
                     meta.pop(f"explicit_{k_emp}", None)
+            if "sz_target" not in exp_m and "two_sz" in exp_m:
+                kw.pop("sz_target", None)  # `to_dict` writes two_sz / 2 there
+            if "n_layers" not in exp_m and "n_layers" in (saved_vals or {}):
+                kw.pop("n_layers", None)  # `to_dict` writes the number that follows from the other inputs
             meta["explicit_keys"] = sorted(exp_m)
+        given = set(meta.pop("explicit_keys"))
+        # `to_dict` writes one name of each input. If the other one was given, the copy has it again.
+        for name, second in (
+            ("J", "J_dimer"), ("Jz", "Jz_dimer"), ("J_prime", "J_inter"), ("Jz_prime", "Jz_inter"), ("spectral_eta", "eta"),
+        ):
+            if second in given and name not in given and name in kw:
+                kw[second] = kw[name]
+        for second, axis in (("hx", 0), ("hz", 2)):
+            if second in given and "B_cubic" not in given and kw.get("B_cubic") is not None:
+                kw[second] = float(kw["B_cubic"][axis])
+        if "boundary" in given and not {"bc_x", "bc_y"} & given:
+            parts = {"bc_x": kw.get("bc_x"), "bc_y": kw.get("bc_y")}
+            kw["boundary"] = next((b for b in ("periodic", "open", "cylinder") if _boundary_parts(b) == parts), None)
         kw["metadata"] = meta
-        return cls(**kw)
+        return cls(**kw, _given=_GivenInputs(tuple(given)))
 
     def with_param(self, param_name: str, value: float | None) -> "SpinModelSpec":
         """Returns a copy with `param_name` updated (for 1D parameter scans); `None` restores the parameter default."""
@@ -3209,7 +3227,7 @@ class SpinModelSpec:
             if p == "J":
                 meta.pop("allow_zero_J", None)
             if p in ("t_perp", "J_perp", "V_perp"):
-                meta[f"explicit_{p}"] = True
+                meta.pop(f"explicit_{p}", None)
             if p == "delta_eps_inner" and self.is_tj_lattice:
                 d["layer_potentials"] = None
                 exp_set.discard("layer_potentials")
@@ -3295,8 +3313,25 @@ class SpinModelSpec:
         return SpinModelSpec.from_dict(d)
 
 
-class _SpecMetadataDict(dict):
-    """JSON-transparent dict carrying constructor explicit-key provenance across dataclasses.replace."""
+class _DefaultFloat(float):
+    """A number that was not given, so that `dataclasses.replace(spec, U=4.0)` differs from no change where U is 4 by default."""
+
+
+class _DefaultInt(int):
+    """The same for integers."""
+
+
+def _plain_number(value: Any) -> Any:
+    return float(value) if isinstance(value, _DefaultFloat) else int(value) if isinstance(value, _DefaultInt) else value
+
+
+@dataclass(frozen=True)
+class _GivenInputs:
+    """Names of the inputs that were given. A finished specification also records its values, to find changes in a copy."""
+
+    keys: Tuple[str, ...]
+    values: Mapping[str, Any] | None = None
+    markers: Mapping[str, Any] = field(default_factory=dict)  # what the constructor wrote into the metadata
 
 
 def _same_spec_field_value(a: Any, b: Any) -> bool:
@@ -3326,15 +3361,16 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         for f_info in _dc_fields(self)
         if f_info.default is not _MISSING and f_info.default is not None and f_info.name != "family"
     }
+    record = kwargs.pop("_given", None)
+    if isinstance(record, Mapping):  # from `dataclasses.asdict`
+        record = _GivenInputs(**record)
     raw_meta = kwargs.get("metadata")
-    is_dc_replace = (
-        not args
-        and isinstance(raw_meta, _SpecMetadataDict)
-        and hasattr(raw_meta, "_owner_field_values")
-    )
+    meta_in = {k: v for k, v in raw_meta.items() if k != "explicit_keys"} if isinstance(raw_meta, Mapping) else {}
+    is_dc_replace = record is not None and record.values is not None
     if is_dc_replace:
-        prev_vals = getattr(raw_meta, "_owner_field_values", {})
-        prev_exp = set(getattr(raw_meta, "_owner_explicit_keys", ()))
+        meta_in = {**record.markers, **meta_in}
+        prev_vals = record.values
+        prev_exp = set(record.keys)
         changed = {
             k
             for k, v in kwargs.items()
@@ -3467,33 +3503,31 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
                 cleared_to_default.add(k_clr)
         if "n_max" in changed and "n_bosons" not in changed and "n_bosons" not in prev_exp:
             kwargs["n_bosons"] = None
-        if changed and "explicit_keys" in raw_meta:
-            # Update explicit_keys before __post_init__ so family-default checks see the edited couplings.
-            exp_updated = (set(raw_meta["explicit_keys"]) | changed) - cleared_to_default
-            if "sz_target" in changed and "two_sz" not in changed:
-                exp_updated.discard("two_sz")
-            for _al, _nm in (("J_dimer", "J"), ("Jz_dimer", "Jz"), ("J_inter", "J_prime"), ("Jz_inter", "Jz_prime")):
-                if _al in changed and _nm not in changed:
-                    exp_updated.discard(_nm)
-                    if kwargs[_al] is None:
-                        exp_updated.discard(_al)
-            kwargs["metadata"] = {**raw_meta, "explicit_keys": sorted(exp_updated)}
     else:
         changed = set()
-        explicit = set(kwargs.keys())
+        explicit = set(kwargs)
         for k_dir in list(kwargs.keys()):
             if kwargs[k_dir] is None:
                 explicit.discard(k_dir)
                 if k_dir in non_none_defaults:
                     kwargs[k_dir] = non_none_defaults[k_dir]
+            elif k_dir in ("g_ab", "g_c") and isinstance(kwargs[k_dir], _DefaultFloat):
+                explicit.discard(k_dir)  # copied from a specification without a g factor, whose moments have g = 2
         if args:
             for f_info, _ in zip(_dc_fields(self), args):
                 explicit.add(f_info.name)
+        if record is not None:
+            explicit = set(record.keys)
 
-    object.__setattr__(self, "_init_explicit_keys", frozenset(explicit))
-    _orig_spin_model_spec_init(self, *args, **kwargs)
+    if kwargs.get("n_layers") is None and str(args[0] if args else kwargs.get("family")).strip().lower().replace("-", "_") in (
+        "bilayer_tj", "trilayer_tj",
+    ):
+        explicit.add("n_layers")
+    if len(args) <= [f_info.name for f_info in _dc_fields(self)].index("metadata"):
+        kwargs["metadata"] = meta_in
+    _orig_spin_model_spec_init(self, *args, **kwargs, _given=_GivenInputs(tuple(sorted(explicit))))
 
-    meta_wrapped = _SpecMetadataDict(self.metadata)
+    meta_wrapped = self.metadata
     if is_dc_replace and changed:
         for ck in changed:
             if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
@@ -3501,19 +3535,19 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             elif ck == "J":
                 meta_wrapped.pop("allow_zero_J", None)
             elif ck in ("t_perp", "J_perp", "V_perp"):
-                if ck in cleared_to_default:
-                    meta_wrapped.pop(f"explicit_{ck}", None)
-                else:
-                    meta_wrapped[f"explicit_{ck}"] = True
+                meta_wrapped.pop(f"explicit_{ck}", None)
             elif ck in ("n_elec", "n_up", "n_down", "n_holes"):
                 meta_wrapped.pop("n_holes", None)
-    meta_wrapped._owner_explicit_keys = frozenset(explicit)  # type: ignore[attr-defined]
-    meta_wrapped._owner_field_values = {  # type: ignore[attr-defined]
-        f_info.name: getattr(self, f_info.name)
-        for f_info in _dc_fields(self)
-        if f_info.name != "metadata"
-    }
-    self.metadata = meta_wrapped
+    names = [f_info.name for f_info in _dc_fields(self) if f_info.name not in ("metadata", "_given")]
+    for name in names:
+        kind = {float: _DefaultFloat, int: _DefaultInt}.get(type(getattr(self, name)))
+        if kind is not None and name not in explicit:
+            setattr(self, name, kind(getattr(self, name)))
+    self._given = _GivenInputs(
+        tuple(sorted(explicit)),
+        {name: getattr(self, name) for name in names},
+        {"tj_dim_hint": meta_wrapped["tj_dim_hint"]} if "tj_dim_hint" in meta_wrapped else {},
+    )
 
 
 SpinModelSpec.__init__ = _tracked_spin_model_spec_init  # type: ignore[method-assign]
