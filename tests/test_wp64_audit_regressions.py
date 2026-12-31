@@ -521,7 +521,8 @@ class TestNoInputIsDropped(unittest.TestCase):
                         spec, changed, plain = make(**base, **{old: 0.3}), make(**base, **{new: 0.5}), make(**{k: v for k, v in base.items() if k != new})
                         self.assertEqual(getattr(changed, name), 0.5)
                         self.assertEqual(dataclasses.replace(spec, **{new: 0.5}), changed)
-                        self.assertIn(SpinModelSpec.from_dict({**spec.to_dict(), new: 0.5}), (changed, make(**base, **{name: 0.5})))  # a file has the first name
+                        edited = (changed,) if old == new else (changed, make(**base, **{name: 0.5}))  # a file has the first name
+                        self.assertIn(SpinModelSpec.from_dict({**spec.to_dict(), new: 0.5}), edited)
                         self.assertEqual(dataclasses.replace(spec, **{new: None}), spec if getattr(spec, new) is None else plain)
                         self.assertEqual(SpinModelSpec.from_dict({**spec.to_dict(), name: None}), plain)
         electrons = dict(family="hubbard_1d", n_sites=4, U=4.0)

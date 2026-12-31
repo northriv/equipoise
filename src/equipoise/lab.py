@@ -3384,6 +3384,7 @@ def _same_spec_field_value(a: Any, b: Any) -> bool:
         return False
 
 
+_TJ_INPUTS_IN_METADATA = ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent")  # accepted there as well
 _orig_spin_model_spec_init = SpinModelSpec.__init__
 
 
@@ -3561,21 +3562,23 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     elif name_in == "hubbard_2leg" and "l2" not in explicit:
         kwargs["l2"] = 2
         explicit.add("l2")
+    if is_dc_replace:  # an entry of `metadata` that the new value replaces
+        for name in changed:
+            if name == "J":
+                meta_in.pop("allow_zero_J", None)
+            elif name in ("t_perp", "J_perp", "V_perp"):
+                meta_in.pop(f"explicit_{name}", None)
+            else:
+                name = "n_holes" if name in ("n_elec", "n_up", "n_down") else name
+                if name in _TJ_INPUTS_IN_METADATA and name in meta_in and meta_in[name] == prev_vals[name]:
+                    del meta_in[name]  # another value is a new one: it is named as unused
+    for name in _TJ_INPUTS_IN_METADATA:
+        if name not in explicit:  # show the value that counts, also if it was given in `metadata`
+            kwargs[name] = non_none_defaults.get(name) if meta_in.get(name) is None else meta_in[name]
     if len(args) <= [f_info.name for f_info in _dc_fields(self)].index("metadata"):
         kwargs["metadata"] = meta_in
     _orig_spin_model_spec_init(self, *args, **kwargs, _given=_GivenInputs(tuple(sorted(explicit))))
 
-    meta_wrapped = self.metadata
-    if is_dc_replace and changed:
-        for ck in changed:
-            if ck in ("alpha_nn", "three_site_scale", "U_parent", "include_three_site"):
-                meta_wrapped.pop(ck, None)
-            elif ck == "J":
-                meta_wrapped.pop("allow_zero_J", None)
-            elif ck in ("t_perp", "J_perp", "V_perp"):
-                meta_wrapped.pop(f"explicit_{ck}", None)
-            elif ck in ("n_elec", "n_up", "n_down", "n_holes"):
-                meta_wrapped.pop("n_holes", None)
     names = [f_info.name for f_info in _dc_fields(self) if f_info.name not in ("metadata", "_given")]
     for name in names:
         kind = {float: _DefaultFloat, int: _DefaultInt}.get(type(getattr(self, name)))
@@ -3584,7 +3587,7 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     self._given = _GivenInputs(
         tuple(sorted(explicit)),
         {name: getattr(self, name) for name in names},
-        {"tj_dim_hint": meta_wrapped["tj_dim_hint"]} if "tj_dim_hint" in meta_wrapped else {},
+        {"tj_dim_hint": self.metadata["tj_dim_hint"]} if "tj_dim_hint" in self.metadata else {},
     )
 
 
@@ -4214,7 +4217,7 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "g_tensor_override": not no_spin,
     }
     unused += [f"metadata['{key}']" for key, ok in used_meta.items() if not ok and not _selects_nothing(meta.get(key))]
-    for key in ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent"):
+    for key in _TJ_INPUTS_IN_METADATA:
         value, first = meta.get(key), getattr(spec, key) if key in given else None  # the one outside `metadata` comes first
         idle = not tj or (key == "U_parent" and not used[key]) or (key == "three_site_scale" and not three_site and value != 1.0)
         if (idle and not _selects_nothing(value)) or (None not in (value, first) and float(value) != float(first)):

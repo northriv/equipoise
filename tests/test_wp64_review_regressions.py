@@ -735,6 +735,10 @@ class TestCopies(unittest.TestCase):
                     with self.subTest(given=given, change=change, copy=name):
                         np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
 
+        # One component of the vector D: the other two stay
+        ring = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=3, J=1.0, Dm=(0.1, 0.2, 0.3))
+        for name, want in (("Dx", (0.7, 0.2, 0.3)), ("Dy", (0.1, 0.7, 0.3)), ("Dz", (0.1, 0.2, 0.7))):
+            self.assertEqual(ring.with_param(name, 0.7), dataclasses.replace(ring, Dm=want))
         # A model that has no `n_holes` keeps its filling, and `n_holes` is named; it was the half-filled chain
         electrons = SpinModelSpec(family="hubbard_1d", n_sites=4, bc_x="open", U=4.0, n_up=1, n_down=1)
         for copy_ in (electrons.with_param("n_holes", 1), dataclasses.replace(electrons, n_holes=1)):
@@ -746,6 +750,37 @@ class TestCopies(unittest.TestCase):
         for copy_ in (dataclasses.replace(zero, J=None), zero.with_param("J", None)):
             np.testing.assert_allclose(self.numbers(copy_), self.numbers(SpinModelSpec(**pair)), rtol=0, atol=1e-9)
         self.assertAlmostEqual(self.numbers(zero)[-1] - self.numbers(SpinModelSpec(**pair, J=0.0))[-1], 0.0, places=9)
+
+    def test_inputs_of_the_tj_model_given_in_the_metadata(self) -> None:
+        """definition: the new value counts, not the one in `metadata`. With `metadata={"include_three_site": True}`,
+        `dataclasses.replace(spec, include_three_site=False)` kept the three-site term without a word."""
+        chain, pair = dict(family="tj_lattice", l1=3, l2=1, bc_x="open"), dict(n_up=1, n_down=1, include_three_site=True)
+        for name, old, new, rest in (
+            ("include_three_site", True, False, dict(n_up=1, n_down=1, U_parent=8.0)), ("U_parent", 6.0, 12.0, pair), ("n_holes", 1, 2, {}),
+            ("alpha_nn", 0.0, 1.0, dict(pair, U_parent=8.0)), ("three_site_scale", 0.2, 1.0, dict(pair, U_parent=8.0)),
+        ):  # fmt: skip
+            spec = SpinModelSpec(**chain, **rest, metadata={name: old})
+            self.assertEqual(getattr(spec, name), old)  # the field shows the value that counts
+            loaded = SpinModelSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
+            self.assertEqual(loaded, spec)
+            for value in (new, None):
+                plain = SpinModelSpec(**chain, **rest, **({} if value is None else {name: value}))
+                want = self.numbers(plain)
+                if (name, value) != ("n_holes", None):  # one hole is the default
+                    self.assertGreater(float(np.max(np.abs(self.numbers(spec) - want))), 1e-3, name)
+                copies = [dataclasses.replace(spec, **{name: value}), dataclasses.replace(loaded, **{name: value}), spec.with_param(name, value)]
+                for copy_ in copies:
+                    with self.subTest(name=name, value=value):
+                        np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
+                        self.assertEqual(copy_._unused_input_notes, plain._unused_input_notes)  # nothing about an entry that is gone
+                if value is not None:  # a file with both: the entry in `metadata` is named
+                    edited = SpinModelSpec.from_dict({**json.loads(json.dumps(spec.to_dict())), name: value})
+                    np.testing.assert_allclose(self.numbers(edited), want, rtol=0, atol=1e-9, err_msg=name)
+                    self.assertIn(f"metadata['{name}']", " ".join(edited._unused_input_notes))
+            if name != "include_three_site":  # two new values that contradict each other
+                both = dataclasses.replace(spec, **{name: new}, metadata={name: 3})
+                self.assertIn(f"metadata['{name}']", " ".join(both._unused_input_notes))
+            self.assertEqual(getattr(dataclasses.replace(spec, metadata={}), name), getattr(SpinModelSpec(**chain, **rest), name))
 
     def test_saved_and_loaded_specifications_are_equal(self) -> None:
         small = [dict(family=family, **k) for family, k in SMALL.items()]
@@ -891,6 +926,8 @@ class TestObjectsAndSpecifications(unittest.TestCase):
     def test_g_factor_of_the_moments(self) -> None:
         """chi of a lattice without a given g was 4 times too small, once a given g of 1 counted as given."""
         from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.jkgamma import JKGammaJ3Honeycomb
+        from equipoise.plateaus import simulate_plateau_nmr_spectrum, solve_magnetization_plateaus
         from equipoise.tpq import run_tpq_thermodynamics
 
         temperature = 25.0
@@ -917,6 +954,17 @@ class TestObjectsAndSpecifications(unittest.TestCase):
                     first = first or tpq / g**2
                     self.assertAlmostEqual(tpq / (g**2 * first), 1.0, delta=1e-9)
                     np.testing.assert_allclose((spec if name == "specification" else _coerce_spin_half_spec(model)).moment_g_tensor(), g * np.eye(3), atol=1e-14)
+            # analytic: 1.5 J = g mu_B B at saturation of a triangle, the field g mu_B B of a classical spin, and
+            # A g <S^z> at the nuclei, where the three sites have S^z = 1/2 together
+            model = FrustratedSpin2DModel("kagome_2d", l1=1, l2=1, J=1.0, bc_x="open", bc_y="open", **tensor)
+            mu_b = 5.7883818060e-2  # ref: CODATA 2018, meV/T
+            self.assertAlmostEqual(solve_magnetization_plateaus(model).saturation_field_tesla * g * mu_b, 1.5, places=8)
+            classical = CrystalSpinGraph(3, self.TRIANGLE, **tensor).to_classical_spin_lattice(field_tesla=[0, 0, 1])
+            np.testing.assert_allclose(classical.uniform_field_meV / (g * mu_b), [[0.0, 0.0, 1.0]] * 3, atol=1e-8)
+            lines = simulate_plateau_nmr_spectrum(model, target_m_over_msat=(1, 3), pinning_field=0.2, hyperfine_T_per_muB=-10.0)["sublattice_internal_fields"]
+            self.assertAlmostEqual(sum(x["multiplicity"] * x["b_int_z_T"] for x in lines) / (-10.0 * g * 0.5), 1.0, places=8)
+            honeycomb = JKGammaJ3Honeycomb(l1=2, l2=2, J=1.0, K=0.4, **tensor)
+            np.testing.assert_allclose(_coerce_spin_half_spec(honeycomb).moment_g_tensor(), g * np.eye(3), atol=1e-14)
 
     def test_fields_of_single_sites_and_labels(self) -> None:
         """The fields of the sites, along any axis, and the labels for the pinning field were lost on the way to the object or back."""
@@ -999,6 +1047,13 @@ class TestObjectsAndSpecifications(unittest.TestCase):
                 way = spec.to_tj_model if spec.is_tj_lattice else spec.to_fermion_graph if spec.is_custom_fermion_lattice else spec.to_frustrated_2d_model
                 back = way().to_spec()
                 np.testing.assert_allclose(TestCopies.numbers(back), TestCopies.numbers(spec), rtol=0, atol=1e-9)
+        with warnings.catch_warnings():  # `U_parent` has nothing to do in this model: its specification does not hold it
+            warnings.simplefilter("ignore", UserWarning)
+            model = SpinModelSpec(family="tj_lattice", **lists, custom_bonds=[(0, 1, 0.3)], U_parent=8.0).to_tj_model()
+        self.assertEqual(model.to_spec()._unused_input_notes, ())
+        spec = SpinModelSpec(family="custom_spin_lattice", custom_bonds=hops, sublattice_labels=[0, 1, 1], metadata={"three_color_labels": [2, 0, 1]})
+        for back in (spec.to_frustrated_2d_model().to_spec(), spec.to_spin_graph().to_spec()):
+            self.assertEqual((list(back.sublattice_labels), list(back.metadata["three_color_labels"])), ([0, 1, 1], [2, 0, 1]))
 
     def test_number_of_layers_and_sizes(self) -> None:
         """`trilayer_hubbard` was the model with two layers, and `n_layers` beside such a name was not used."""

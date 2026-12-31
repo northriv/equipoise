@@ -286,7 +286,8 @@ def v42_9():
         got = _spec(**{**dict(family=fam, l1=2, l2=1), **more}).resolved_n_sites(); n += 1
         if got != sites: bad.append(f"{fam} with two sites along x has {got} sites, not {sites}")
     plane = dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1, J=f(), t_perp=f())   # a saved model with one more or another input is the model with that input
-    for base, more in ((plane, dict(l3=2)), ({**plane, "n_layers": 2}, dict(layers=3)), (H4, dict(mu=f())), (S, dict(B_cubic=[0., 0., f()]))):
+    for base, more in ((plane, dict(l3=2)), ({**plane, "n_layers": 2}, dict(layers=3)), (H4, dict(mu=f())), (S, dict(B_cubic=[0., 0., f()])),
+                       (dict(family="tj_lattice", l1=3, l2=1, n_up=1, n_down=1, U_parent=f(5, 9), metadata={"include_three_site": True}), dict(include_three_site=False))):
         want, said0 = solve({**base, **({"n_layers": 3} if "layers" in more else more)}); saved = {**_spec(**base).to_dict(), **more}; n += 1
         with warnings.catch_warnings(record=True) as seen:
             warnings.simplefilter("always")
