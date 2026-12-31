@@ -40,8 +40,9 @@ from .camps import (
     CliffordAugmentedMPS,
     PauliSumTable,
 )
-from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms
+from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms, start_state_between_groups
 from .jkgamma import build_pauli_table_squared, deduplicate_pauli_terms
+from .lattice_graph_components import connected_groups, links_between_groups
 from .stm import stm_check_stopped, stm_publish_krylov_step
 from .units import SpecificationNotes
 
@@ -485,6 +486,11 @@ class MultilayerHubbardModel(SpecificationNotes):
                 for ell in range(self.n_layers - 1):
                     out.append((self.site_index(x, y, ell), self.site_index(x, y, ell + 1), x, y, ell))
         return out
+
+    def charge_components(self) -> List[List[int]]:
+        """Groups of sites connected by hopping; the electron number of each group is conserved."""
+        hops = [(self.t, self.intralayer_nn_bonds()), (self.t_prime, self.intralayer_nnn_bonds()), (self.t_perp, self.interlayer_vertical_rungs())]
+        return connected_groups(self.n_sites, [b[:2] for amp, bonds in hops if abs(amp) > 1e-15 for b in bonds])
 
     def plaquettes_2x2(self) -> List[Dict[str, Any]]:
         """Returns all elementary `2 x 2` in-plane square plaquettes per layer `(bx0, bx1, by0, by1)`."""
@@ -1681,7 +1687,8 @@ def run_multilayer_hubbard_camps(
     else:
         raise ValueError(f"Unsupported multilayer solver method {method!r} (use 'camps', 'camps_u1', or 'mps')")
 
-    if use_cpp and HAS_CPP and not model.has_layer_fields:
+    links = links_between_groups(model.charge_components())
+    if use_cpp and HAS_CPP and not model.has_layer_fields and not links:  # the C++ solver has no start state for groups without hopping between them
         eng = _cpp.MultilayerHubbardCpp(
             model.lx,
             model.ly,
@@ -1746,12 +1753,16 @@ def run_multilayer_hubbard_camps(
     best_out: Dict[str, Any] | None = None
     tot_trials = max(1, int(n_trials))
     gen_model.n_trials = tot_trials
-    for tr in range(tot_trials):
-        gen_model.trial_idx = tr
+    for tr in range(tot_trials + bool(links)):
+        gen_model.trial_idx = min(tr, tot_trials - 1)
         tr_seed = int(seed) + 1009 * tr
         seeds_b = _build_multilayer_camps_seed_states(model, int(chi_max), tr_seed)
         rot_seeds = seeds_b[tr % len(seeds_b) :] + seeds_b[: tr % len(seeds_b)]
         init_ten = _build_multilayer_multi_slater_tensors(model.P, rot_seeds, int(chi_max), tr_seed)
+        if tr == tot_trials:
+            modes = [(model.mode_index(i, s), model.mode_index(j, s)) for i, j in links for s in (0, 1)]
+            largest = max(abs(v) for v in (model.t, model.t_prime, model.t_perp, model.U, model.J_perp, model.V_perp, model.V_intra, model.hz, max_abs_lp, max_abs_lf))
+            init_ten = start_state_between_groups(h_pen, modes, largest, chi_max=int(chi_max), seed=tr_seed)
         slv = CliffordAugmentedMPS(
             gen_model,  # type: ignore[arg-type]
             chi_max=int(chi_max),

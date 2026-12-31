@@ -64,6 +64,7 @@ Core Solvers & Diagnostics:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 import time
@@ -71,6 +72,7 @@ from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .lattice_graph_components import EXTRA_HOPPING, connected_groups, links_between_groups
 from .spin1 import LocalHilbertSpace, LocalOperatorMPO, safe_svd
 from .stm import (
     current_bound_run,
@@ -2373,8 +2375,9 @@ class TJLatticeModel(SpecificationNotes):
         """
         Builds a right-canonicalized real MPS of shape `(chi_L, 3, chi_R)` initialized as an
         equal-norm superposition of `n_configs` distinct `(n_up, n_down)` product configurations
-        (delocalized holes + alternating antiferromagnetic spins) so 2-site DMRG on ladders and
-        bilayers never starts trapped in a single charge-pinned sector partition.
+        (delocalized holes + alternating antiferromagnetic spins). Where no hopping connects two groups of
+        sites, these configurations need not hold the distribution of the electrons in the ground state:
+        `run_dmrg` then adds the start state of `_start_state_between_groups`.
         """
         ns = self.n_sites
         m_cfg = max(1, min(int(n_configs), max(2, int(chi_max))))
@@ -2451,6 +2454,30 @@ class TJLatticeModel(SpecificationNotes):
             mps[0] /= nrm
         return mps
 
+    def charge_components(self) -> List[List[int]]:
+        """
+        Groups of sites connected by hopping; the electron number of each group is conserved. Without holes no electron can move: then the groups that
+        the exchange connects, which conserve their spin.
+        """
+        bonds = self.hop_bonds if self.n_up + self.n_down < self.n_sites else self.exchange_bonds
+        return connected_groups(self.n_sites, [bond[:2] for bond in bonds])
+
+    def _start_state_between_groups(
+        self, start: List[np.ndarray], solve: Callable[..., Tuple[Any, ...]], penalty_weight: float, scale: float
+    ) -> List[np.ndarray]:
+        """
+        A start state for groups of sites that exchange no electrons, and that also keep their spin where no exchange connects them: the sweeps cannot
+        change the share of a group. Short runs with a weak extra hopping and exchange between neighbouring groups, which is taken down to zero.
+        """
+        model = copy.copy(self)
+        links = links_between_groups(self.charge_components())
+        for x in EXTRA_HOPPING:
+            extra = [(i, j, x * scale) for i, j in links]
+            model.hop_bonds, model.exchange_bonds = [*self.hop_bonds, *extra], [*self.exchange_bonds, *extra]
+            mpo = model.build_mpo(penalty_weight=penalty_weight, real_dtype=True)
+            start = solve(mpo, mpo, [start], 3, False)[0]
+        return start
+
     def run_dmrg(
         self,
         *,
@@ -2494,34 +2521,35 @@ class TJLatticeModel(SpecificationNotes):
         ]
 
         can_cpp = bool(use_cpp and HAS_TJ_DMRG_CPP)
-        if can_cpp:
-            backend_used = "cpp20_kamestm"
-            cpp_out = _cpp.run_real_fsa_dmrg_cpp(
-                [np.ascontiguousarray(w, dtype=np.float64) for w in mpo_opt.tensors],
-                [np.ascontiguousarray(w, dtype=np.float64) for w in mpo_phys.tensors],
-                [[np.ascontiguousarray(a, dtype=np.float64) for a in mps0] for mps0 in init_mps_list],
+        backend_used = "cpp20_kamestm" if can_cpp else "python_numpy"
+
+        def solve(opt: LocalOperatorMPO, phys: LocalOperatorMPO, starts: List[List[np.ndarray]], sweeps: int, variance: bool) -> Tuple[Any, ...]:
+            """The best state of the runs from `starts`, its energy and variance, the energies of its sweeps and the largest bond dimension."""
+            if not can_cpp:
+                return self._run_dmrg_py(
+                    opt, phys, starts, chi_max=int(chi_max), n_sweeps=sweeps, mixer_noise=float(mixer_noise), compute_variance=variance
+                )
+            out = _cpp.run_real_fsa_dmrg_cpp(
+                [np.ascontiguousarray(w, dtype=np.float64) for w in opt.tensors],
+                [np.ascontiguousarray(w, dtype=np.float64) for w in phys.tensors],
+                [[np.ascontiguousarray(a, dtype=np.float64) for a in mps0] for mps0 in starts],
                 int(chi_max),
-                int(n_sweeps),
+                sweeps,
                 float(mixer_noise),
-                bool(compute_variance),
+                variance,
                 int(seed),
             )
-            best_mps = [np.asarray(a, dtype=np.float64) for a in cpp_out["mps_tensors"]]
-            e_phys = float(cpp_out["energy"])
-            e_var = float(cpp_out["energy_variance"]) if compute_variance else None
-            sweep_energies = np.asarray(cpp_out["sweep_energies"], dtype=np.float64).tolist()
-            max_chi_used = int(cpp_out["max_bond_dim_used"])
-        else:
-            backend_used = "python_numpy"
-            best_mps, e_phys, e_var, sweep_energies, max_chi_used = self._run_dmrg_py(
-                mpo_opt,
-                mpo_phys,
-                init_mps_list,
-                chi_max=int(chi_max),
-                n_sweeps=int(n_sweeps),
-                mixer_noise=float(mixer_noise),
-                compute_variance=bool(compute_variance),
+            return (
+                [np.asarray(a, dtype=np.float64) for a in out["mps_tensors"]],
+                float(out["energy"]),
+                float(out["energy_variance"]) if variance else None,
+                np.asarray(out["sweep_energies"], dtype=np.float64).tolist(),
+                int(out["max_bond_dim_used"]),
             )
+
+        if len(self.charge_components()) > 1:
+            init_mps_list.append(self._start_state_between_groups(init_mps_list[0], solve, lam, e_scale))
+        best_mps, e_phys, e_var, sweep_energies, max_chi_used = solve(mpo_opt, mpo_phys, init_mps_list, int(n_sweeps), bool(compute_variance))
 
         obs = self._evaluate_mps_observables_real(best_mps, compute_pairing=compute_pairing)
         obs["sweep_energies"] = sweep_energies

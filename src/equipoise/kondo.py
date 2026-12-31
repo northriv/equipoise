@@ -80,8 +80,9 @@ from .camps import (
     _mul_f2_4x4,
     _symp_mat_2q_for_gates,
 )
-from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms
+from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms, start_state_between_groups
 from .jkgamma import build_pauli_table_squared, deduplicate_pauli_terms
+from .lattice_graph_components import connected_groups, links_between_groups
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -619,6 +620,10 @@ class KondoLatticeChain:
         if self.bc == "periodic" and L > 2:
             out.append((L - 1, 0))
         return out
+
+    def charge_components(self) -> List[List[int]]:
+        """Groups of sites connected by hopping; the number of conduction electrons of each group is conserved."""
+        return connected_groups(self.n_sites, self.bonds() if abs(self.t) > 1e-15 else [])
 
     def sector_blocks_spec(self, n_elec: int | None = None, two_sz: int | None = None) -> List[Tuple[int, int, int, int]]:
         """
@@ -1467,7 +1472,8 @@ def run_kondo_lattice_camps(
         else max(6.0, 2.5 * (abs(model.t) + abs(model.J_K) + abs(model.J_H) + abs(model.U_c) + abs(model.hz) + 1.0))
     )
 
-    if use_cpp and HAS_CPP and hasattr(_cpp, "KondoLatticeCpp"):
+    links = links_between_groups(model.charge_components())
+    if use_cpp and HAS_CPP and hasattr(_cpp, "KondoLatticeCpp") and not links:  # the C++ solver has no start state for sites without hopping
         cpp_mod = _cpp.KondoLatticeCpp(
             L,
             model.bc == "periodic",
@@ -1554,7 +1560,7 @@ def run_kondo_lattice_camps(
     solver: CliffordAugmentedMPS | None = None
     run_out: Dict[str, Any] | None = None
     best_pen_py = float("inf")
-    for tr in range(tot_trials):
+    for tr in range(tot_trials + bool(links)):
         tr_seed = int(seed) + 1009 * tr
         rng = np.random.default_rng(tr_seed)
         init_tensors: List[np.ndarray] = []
@@ -1563,6 +1569,10 @@ def run_kondo_lattice_camps(
             ten = 3e-2 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
             ten[0, int(occ_bits[q]), 0] += 1.0
             init_tensors.append(ten)
+        if tr == tot_trials:
+            modes = [(3 * i + s, 3 * j + s) for i, j in links for s in (0, 1)]
+            largest = max(abs(v) for v in (model.t, model.J_K, model.J_H, model.U_c, model.hz))
+            init_tensors = start_state_between_groups(h_pen, modes, largest, chi_max=int(chi_max), seed=tr_seed)
         slv = CliffordAugmentedMPS(
             adapter,  # type: ignore[arg-type]
             chi_max=int(chi_max),
@@ -1869,6 +1879,12 @@ class PeriodicAndersonChain:
         if self.bc == "periodic" and L > 2:
             out.append((L - 1, 0))
         return out
+
+    def charge_components(self) -> List[List[int]]:
+        """Groups of orbitals (`2 i` for c, `2 i + 1` for f of cell `i`) connected by hopping; the electron number of each group is conserved."""
+        hops = [(self.t, [(2 * i, 2 * j) for i, j in self.bonds()]), (self.t_f, [(2 * i + 1, 2 * j + 1) for i, j in self.bonds()]),
+                (self.V_hyb, [(2 * i, 2 * i + 1) for i in range(self.n_sites)])]
+        return connected_groups(self.n_orbitals, [b for amp, bonds in hops if abs(amp) > 1e-15 for b in bonds])
 
     @property
     def sector_dimension(self) -> int:
@@ -2584,7 +2600,8 @@ def run_periodic_anderson_camps(
         )
     )
 
-    if use_cpp and HAS_CPP and hasattr(_cpp, "PeriodicAndersonCpp"):
+    links = links_between_groups(model.charge_components())
+    if use_cpp and HAS_CPP and hasattr(_cpp, "PeriodicAndersonCpp") and not links:  # the C++ solver has no start state for groups without hopping
         cpp_mod = _cpp.PeriodicAndersonCpp(
             L,
             model.bc == "periodic",
@@ -2673,7 +2690,7 @@ def run_periodic_anderson_camps(
     solver: CliffordAugmentedMPS | None = None
     run_out: Dict[str, Any] | None = None
     best_pen_py = float("inf")
-    for tr in range(tot_trials):
+    for tr in range(tot_trials + bool(links)):
         tr_seed = int(seed) + 1009 * tr
         rng = np.random.default_rng(tr_seed)
         init_tensors: List[np.ndarray] = []
@@ -2682,6 +2699,10 @@ def run_periodic_anderson_camps(
             ten = 1e-3 * (rng.normal(size=(dl, 2, dr)) + 1j * rng.normal(size=(dl, 2, dr)))
             ten[0, int(occ_bits[q]), 0] = 1.0
             init_tensors.append(ten)
+        if tr == tot_trials:
+            modes = [(2 * a + s, 2 * b + s) for a, b in links for s in (0, 1)]
+            largest = max(abs(v) for v in (model.t, model.t_f, model.V_hyb, model.U, model.eps_f, model.hz))
+            init_tensors = start_state_between_groups(h_pen, modes, largest, chi_max=int(chi_max), seed=tr_seed)
         slv = CliffordAugmentedMPS(
             adapter,  # type: ignore[arg-type]
             chi_max=int(chi_max),

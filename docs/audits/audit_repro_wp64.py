@@ -264,11 +264,13 @@ def v42_9():
              (H4, dict(alpha_nn=f())), (H4, dict(three_site_scale=f())), (S, dict(metadata={"alpha_nn": f()})), (dict(family="kitaev_honeycomb", l1=2, l2=2, K=1.), dict(Jz_dimer=f()))]
     for base, more in cases:
         e0 = solve(base)[0]; e, said = solve({**base, **more}); n += 1; key = next(iter(more)); key = next(iter(more[key])) if key == "metadata" else "Jz" if key == "Jz_dimer" else key
-        if e is not None and abs(e-e0) < 1e-9 and (key not in said and not (key == "bc_x" and "boundary" in said)): bad.append(f"{base['family']}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
+        if e0 is None: bad.append(f"{base['family']} is refused without {key}, too")
+        elif e is not None and abs(e-e0) < 1e-9 and (key not in said and not (key == "bc_x" and "boundary" in said)): bad.append(f"{base['family']}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
     for g, name, key in (("spin", "custom_bonds", "J_z"), ("spin", "custom_bonds", "dm"), ("el", "custom_hoppings", "t_dn"), ("el", "custom_bonds", "Vnn"), ("tj", "custom_hoppings", "t_up"), ("tj", "custom_bonds", "Jz")):
         first = {"u": 0, "v": 1, ("t" if "hop" in name else "V" if g == "el" else "J"): f()}; base = {**G[g], name: [first, *(G[g].get(name) or [])[1:]]}
         e0 = solve(base)[0]; e, said = solve({**base, name: [{**first, key: f()}, *base[name][1:]]}); n += 1
-        if e is not None and abs(e-e0) < 1e-9 and key not in said: bad.append(f"{base['family']}: the key {key!r} in {name} is ignored without a warning")
+        if e0 is None: bad.append(f"{base['family']} is refused without the key {key!r} in {name}, too")
+        elif e is not None and abs(e-e0) < 1e-9 and key not in said: bad.append(f"{base['family']}: the key {key!r} in {name} is ignored without a warning")
     v, j, u = f(), f(), f(2, 5); two = dict(n_sites=2, n_up=1, n_down=1, custom_hoppings=[(0, 1, 1.)])
     for fam, exact in (("tj_lattice", v-j), ("custom_fermion_lattice", (v-.75*j+u)/2-np.hypot((v-.75*j-u)/2, 2.))):   # singlet
         e = solve(dict(family=fam, **two, U=u if fam != "tj_lattice" else 0., custom_bonds=[dict(u=0, v=1, V=v, J=j)]))[0]; n += 1
@@ -281,7 +283,8 @@ def v42_9():
                                 (el, dict(metadata={"U_onsite": [f(2, 5), f(2, 5), f(2, 5)]}), dict(U=f(6, 9))), ({**one, "J": 1.}, dict(D_aniso=f()), dict(D=f(1., 2.))), ({**one, "J": 1.}, dict(beta_bq=f(.1, .2)), dict(beta=f(.3, .5))),
                                 (S, dict(bc_x="periodic"), dict(boundary="open")), (B, dict(n_bosons=2), dict(n_elec=3))):
         e, said = solve({**base, **first, **second}); n += 1
-        if e is not None and not said: bad.append(f"{base['family']}: {', '.join(first)} and {', '.join(second)} contradict each other, and nothing is said (energy {e:.6f})")
+        if solve({**base, **second})[0] is None: bad.append(f"{base['family']} with {', '.join(second)} is refused without {', '.join(first)}, too")
+        elif e is not None and not said: bad.append(f"{base['family']}: {', '.join(first)} and {', '.join(second)} contradict each other, and nothing is said (energy {e:.6f})")
     for fam, more, sites in (("trilayer_tj", {}, 6), ("trilayer_hubbard", {}, 6), ("trilayer_hubbard_2d", {}, 6), ("bilayer_hubbard", {}, 4), ("hubbard_2leg", dict(l2=None), 4)):   # the names say how many layers or legs
         got = _spec(**{**dict(family=fam, l1=2, l2=1), **more}).resolved_n_sites(); n += 1
         if got != sites: bad.append(f"{fam} with two sites along x has {got} sites, not {sites}")
@@ -309,11 +312,11 @@ def v42_9():
         base = dict(family=fam, **two, **({} if fam == "tj_lattice" else {"U": u})); tensor = dict(u=0, v=1, J=j, J_tensor=(f()*np.eye(3)).tolist())
         for entries, want, key in (([(0, 1, v, "density")], exact(v, 0.), ""), ([(0, 1, j, "exchange")], exact(0., j), ""), ([(0, 1, v, "density"), (0, 1, j, "exchange")], exact(v, j), ""), ([tensor], exact(0., j), "J_tensor"), ([dict(u=0, v=1, J=j), (1, 1, f())], exact(0., j), "(1, 1)")):
             e, said = solve({**base, "custom_bonds": entries}); n += 1
-            if e is not None and (abs(e-want) > 1e-9 or key not in said): bad.append(f"{fam} with the bonds {entries}: energy {e:.6f}, exact {want:.6f}, {'nothing is said' if not said else said}")
+            if e is None or abs(e-want) > 1e-9 or key not in said: bad.append(f"{fam} with the bonds {entries}: {'refused' if e is None else f'energy {e:.6f}'}, exact {want:.6f}, {'nothing is said' if not said else said}")
     t = f(); single = dict(family="tj_lattice", n_sites=2, n_elec=1)
     for more, want, key in ((dict(t=t, custom_hoppings=[dict(u=0, v=1)]), t, ""), (dict(custom_hoppings=[(0, 1, t, 2*t)]), None, ""), (dict(custom_hoppings=[(0, 1, t, t)]), t, ""), (dict(custom_hoppings=[(0, 1, t), (1, 1, f())]), t, "(1, 1)")):
         e, said = solve({**single, **more}); n += 1
-        if (e is not None and want is None) or (e is not None and (abs(e+want) > 1e-9 or key not in said)): bad.append(f"one electron with {more}: energy {e:.6f}, exact {'none, the t-J model has one t for both spins' if want is None else round(-want, 6)}, {'nothing is said' if not said else said}")
+        if (e is None) != (want is None) or (e is not None and (abs(e+want) > 1e-9 or key not in said)): bad.append(f"one electron with {more}: {'refused' if e is None else f'energy {e:.6f}'}, exact {'none, the t-J model has one t for both spins' if want is None else round(-want, 6)}, {'nothing is said' if not said else said}")
     # a term that acts on nothing: D without a bond (in the plane all S^z are solved together; one electron up and one down have no energy in a field along z), the pinning field of a label that no site has
     b, h = f(), f(1., 2.); alone = dict(family="tj_lattice", l1=3, l2=1, bc_x="open", vacancy_sites=(1,), hz=h); e, said = solve({**alone, "Dm": (b, 0., 0.)}); n += 1
     if e is None or abs(e) > 1e-9 or "Dm" not in said: bad.append(f"t-J model without a pair of neighbours, Dm in the plane and a field along z: energy {e}, exact 0, {'nothing is said' if not said else said}")

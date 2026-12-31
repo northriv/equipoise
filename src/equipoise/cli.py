@@ -803,7 +803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             ob = res["observables"]
             cert = res["certificate"]
-            print(f"Completed [{res['solver']}] via {cert['backend_used']} on {spec.family} (P = {spec.P}):")
+            print(f"Completed [{res['solver']}] via {cert['backend_used']} on {spec.family} (P = {spec._remaining_modes()}):")
             if "energy_per_spin" in ob and isinstance(ob["energy_per_spin"], (int, float)):
                 print(f"  E / P           = {ob['energy_per_spin']:+.8f}   (Var/P^2 = {cert['energy_variance_per_spin2']})")
             if ob.get("energy_per_site") is not None:
@@ -921,7 +921,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             cmp = res["comparison"]
-            print(f"Solver Comparison on {spec.family} (P = {spec.P}, chi = {args.chi}):")
+            print(f"Solver Comparison on {spec.family} (P = {spec._remaining_modes()}, chi = {args.chi}):")
             for sk, sv in cmp["per_solver"].items():
                 if not sv.get("eligible"):
                     print(f"  - {sk:10s}: REFUSED ({sv.get('reason')})")
@@ -958,7 +958,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
-            print(f"1D Parameter Scan [{spec.family}, P={spec.P}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
+            print(f"1D Parameter Scan [{spec.family}, P={spec._remaining_modes()}] sweeping {args.param} ({len(args.values)} points, {res['wall_time_s']}s):")
             for note in spec._unused_input_notes:
                 print(f"  WARNING: {note}")
             _print_ground_state_warnings(

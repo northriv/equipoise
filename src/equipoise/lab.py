@@ -34,6 +34,7 @@ from __future__ import annotations
 import cmath
 from dataclasses import dataclass, field, fields as _spec_fields, replace
 import datetime
+import inspect
 import json
 import math
 import pathlib
@@ -5251,7 +5252,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
                 "reason": (
                     f"Exact analytical Affleck-Kennedy-Lieb-Tasaki Valence-Bond-Solid MPS (beta_bq = 1/3, D = B = 0, E_0 = -(2/3)*J*N_bonds = {-(2.0/3.0)*s1.J*len(s1.bonds()):.6f}, sigma_H^2 = 0) applies."
                     if aklt_ok
-                    else f"Refused: Analytical AKLT MPS applies only at the integrable point beta_bq = 1/3, D = 0, hz = hx = 0, J > 0 (current beta_bq = {s1.beta_bq:.6f}, D = {s1.D:.4f}, hz = {s1.hz:.4f}, hx = {s1.hx:.4f})."
+                    else f"Refused: Analytical AKLT MPS applies only at the integrable point beta_bq = 1/3, D = 0, hz = hx = 0, J > 0 and without removed sites (current beta_bq = {s1.beta_bq:.6f}, D = {s1.D:.4f}, hz = {s1.hz:.4f}, hx = {s1.hx:.4f}, vacancy_sites = {s1.vacancy_sites})."
                 ),
             },
             "lswt": {
@@ -6275,7 +6276,7 @@ def select_solver(
             refusal = {
                 "eligible": False,
                 "requested_solver": "auto",
-                "reason": f"No exact or 1D/cylinder variational solver covers family={spec.family!r} at P={spec.P}, T={t_val}.",
+                "reason": f"No exact or 1D/cylinder variational solver covers family={spec.family!r} at P={spec._remaining_modes()}, T={t_val}.",
                 "recommended_alternatives": ranked_alternatives(),
                 "symmetries": analysis["symmetries"],
             }
@@ -7239,8 +7240,10 @@ def _run_experiment_impl(
                             obs[k_s2] = s2_ext[k_s2]
 
     elif chosen in ("camps", "camps_id", "camps_u1", "mps"):
+        # The Python solvers have a start state for groups of sites that exchange no particles; the C++ solvers do not
+        in_groups = _model_in_groups(spec) is not None
         if isinstance(native, BoseHubbardChain):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "BoseHubbardCpp"):
+            if use_cpp and HAS_CPP and hasattr(_cpp, "BoseHubbardCpp") and not in_groups:
                 backend_used = "cpp20_eigen_boson_fsa_mpo_dmrg"
                 eng_b = _cpp.BoseHubbardCpp(
                     native.n_sites,
@@ -7381,7 +7384,8 @@ def _run_experiment_impl(
             backend_used = str(raw_pam_c.get("backend", f"python_fermion_{pam_m}"))
             obs = _clean_json_scalars(raw_pam_c)
         elif isinstance(native, SingleImpurityAndersonChain):
-            if use_cpp and HAS_CPP and hasattr(_cpp, "AndersonImpurityCpp"):
+            # at V_hyb = 0 both solvers go through the occupations of the impurity
+            if use_cpp and HAS_CPP and hasattr(_cpp, "AndersonImpurityCpp") and len(native.charge_components()) <= 1 + (native.V_hyb == 0.0):
                 cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_u1" else 2)
                 backend_used = (
                     "cpp20_eigen_impurity_dmrg"
@@ -7463,6 +7467,7 @@ def _run_experiment_impl(
                 and hasattr(_cpp, "FermionicCampsCpp")
                 and (native.impurity_site is None or abs(native.V_imp) < 1e-15)
                 and not native.vacancy_sites
+                and not in_groups
             ):
                 cpp_mode = 0 if chosen == "mps" else (1 if chosen == "camps_u1" else 2)
                 backend_used = (
@@ -8280,6 +8285,32 @@ def _compare_solvers_impl(
     }
 
 
+def _model_in_groups(spec: SpinModelSpec) -> Any | None:
+    """
+    The model of `spec` if its sites fall into groups between which no particle can move (no hopping connects them), or for a spin-1 chain no S^z, else
+    None. The sweeps of a matrix product state keep the distribution among the groups that the start state has.
+    """
+    if spec.is_spin1:
+        chain = spec.to_spin1_model()
+        return chain if chain.u1_sz_conserved and len(chain._pieces()) > 1 else None
+    for is_family, build in (
+        (spec.is_fermionic, spec.to_fermionic_model), (spec.is_bosonic, spec.to_boson_model), (spec.is_tj_lattice, spec.to_tj_model),
+        (spec.is_impurity, spec.to_impurity_model), (spec.is_kondo_lattice, spec.to_kondo_lattice_model),
+        (spec.is_periodic_anderson, spec.to_periodic_anderson_model), (spec.is_multilayer_hubbard, spec.to_multilayer_hubbard_model),
+        (spec.is_custom_fermion_lattice, spec.to_fermion_graph),
+    ):
+        if is_family:
+            model = build()
+            return model if len(model.charge_components()) > 1 else None
+    return None
+
+
+def _sector_dimension(model: Any) -> int:
+    if isinstance(model, Spin1HaldaneChain):
+        return model.trinomial_sector_dim(model.n_sites - len(model.vacancy_sites), int(model.sz_target))
+    return int(model.sector_dimension)
+
+
 def _classify_variational_eigenstate_quality(
     spec: SpinModelSpec,
     chosen_solver: str,
@@ -8512,24 +8543,24 @@ def _classify_variational_eigenstate_quality(
                     f"no exact Majorana/ED reference available for P={spec.P - len(spec.vacancy_sites)} Kitaev cluster; "
                     f"verify against higher chi_max / alternative seeds to rule out trapped flux sectors)"
                 )
-        elif spec.is_fermionic and spec.vacancy_sites:
+        elif (model := _model_in_groups(spec)) is not None:
+            # Nothing moves between the groups: the run may have ended in the lowest state of another distribution, with zero variance as well
+            unverified = (
+                f"eigenstate_unverified_global_ground (sigma_H^2 / E^2 = {rel_var:.2e}; no {'S^z' if spec.is_spin1 else 'particle'} can move between "
+                f"the separate groups of sites, and the lowest state of another distribution among them has zero variance, too)"
+            )
+            if _sector_dimension(model) > 50_000:
+                return unverified
             try:
-                fm_chk = spec.to_fermionic_model()
-                if fm_chk.sector_dimension <= 50_000:
-                    ed_f = fm_chk.exact_sector_ed(compute_gap=False, seed=42)
-                    e_ex_f = float(ed_f["energy"])
-                    if float(energy_val) > e_ex_f + 1.0e-4 * max(1.0e-12, abs(e_ex_f)):
-                        return (
-                            f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
-                            f"E={float(energy_val):.6f} > exact E0={e_ex_f:.6f}; trapped in disconnected vacancy sub-sector)"
-                        )
-                else:
-                    return (
-                        f"eigenstate_unverified_disconnected_vacancy (sigma_H^2 / E^2 = {rel_var:.2e}; "
-                        f"verify particle partitioning across disconnected vacancy components)"
-                    )
+                options = [name for name in inspect.signature(model.exact_sector_ed).parameters if name.startswith("compute_")]
+                e_exact = float(model.exact_sector_ed(**dict.fromkeys(options, False))["energy"])
             except Exception:
-                pass
+                return unverified
+            if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
+                return (
+                    f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
+                    f"E={float(energy_val):.6f} > exact E0={e_exact:.6f}; another distribution among the separate groups of sites is lower)"
+                )
         elif (
             not (
                 spec.is_fermionic
@@ -8654,8 +8685,8 @@ def _scan_parameter_impl(
     # Optional lock-free kamestm cooperative cross-parameter continuation for C++20 Fermionic CAMPS scans
     stm_batch_cache: Dict[str, Dict[str, Any]] = {}
     batch_values = _values_of_a_batched_scan(base_spec, param_name, vals)
-    if batch_values is None:
-        pass  # one run for each value
+    if batch_values is None or any(_model_in_groups(base_spec.with_param(param_name, value)) is not None for value in vals):
+        pass  # one run for each value (the batched solvers have no start state for groups of sites that exchange no particles)
     elif (
         base_spec.is_fermionic
         and use_cpp

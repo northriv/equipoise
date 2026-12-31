@@ -67,8 +67,9 @@ from .camps import (
     CliffordAugmentedMPS,
     PauliSumTable,
 )
-from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms
+from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms, start_state_between_groups
 from .jkgamma import build_pauli_table_squared, deduplicate_pauli_terms
+from .lattice_graph_components import connected_groups, links_between_groups
 from .spin1 import MAX_LOCAL_SECTOR_ED_DIM, Spin1HaldaneChain
 
 try:
@@ -559,6 +560,10 @@ class SingleImpurityAndersonChain:
         if self.periodic_bath and self.n_bath >= 3 and abs(self.t) > 0.0:
             bonds.append((1, self.n_sites - 1, self.t))
         return bonds
+
+    def charge_components(self) -> List[List[int]]:
+        """Groups of sites connected by hopping; the electron number of each group is conserved."""
+        return connected_groups(self.n_sites, [bond[:2] for bond in self.hop_bonds()])
 
     def single_particle_hamiltonian(self, spin: str = "up") -> np.ndarray:
         """Constructs the `L x L` single-particle matrix `h_{1p}` (exact at `U = U_bath = 0`)."""
@@ -1345,29 +1350,36 @@ def run_anderson_impurity_camps(
         if len(valid_parts) >= 2:
             imp_partitions = list(valid_parts)
 
+    runs = [(p_idx, part, tr_idx, False) for p_idx, part in enumerate(imp_partitions) for tr_idx in range(tot_trials)]
+    links = links_between_groups(model.charge_components())
+    if links not in ([], [(0, 1)]):  # without hopping in the bath, its sites keep their electrons as well
+        runs.append((len(imp_partitions), None, 0, True))
     best_solver: CliffordAugmentedMPS | None = None
     best_e_opt = float("inf")
     best_res_opt: Dict[str, Any] = {}
-    for p_idx, part in enumerate(imp_partitions):
-        for tr_idx in range(tot_trials):
-            adapter.trial_idx = tr_idx
-            tr_seed = int(seed) + 1009 * tr_idx + 7919 * p_idx
-            init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed), imp_occ=part)
-            solver = CliffordAugmentedMPS(
-                adapter,
-                chi_max=int(chi_max),
-                mode=camps_mode,
-                use_flux_init=False,
-                seed=tr_seed,
-                init_tensors=init_mps,
-                cosets=cosets,
-            )
-            r_opt = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=2)
-            e_cand = float(r_opt["energy"]) + c0_opt
-            if e_cand < best_e_opt:
-                best_e_opt = e_cand
-                best_solver = solver
-                best_res_opt = r_opt
+    for p_idx, part, tr_idx, between_groups in runs:
+        adapter.trial_idx = tr_idx
+        tr_seed = int(seed) + 1009 * tr_idx + 7919 * p_idx
+        init_mps = build_parity_graded_seed_mps(np.random.default_rng(tr_seed), imp_occ=part)
+        if between_groups:
+            modes = [(2 * i + s, 2 * j + s) for i, j in links for s in (0, 1)]
+            largest = max(abs(v) for v in (model.t, model.V_hyb, model.U, model.eps_f, model.mu_bath, model.U_bath, model.hz_imp, model.hz))
+            init_mps = start_state_between_groups(tab_opt, modes, largest, chi_max=int(chi_max), seed=tr_seed)
+        solver = CliffordAugmentedMPS(
+            adapter,
+            chi_max=int(chi_max),
+            mode=camps_mode,
+            use_flux_init=False,
+            seed=tr_seed,
+            init_tensors=init_mps,
+            cosets=cosets,
+        )
+        r_opt = solver.run(n_sweeps=int(n_sweeps), polish_sweeps=2)
+        e_cand = float(r_opt["energy"]) + c0_opt
+        if e_cand < best_e_opt:
+            best_e_opt = e_cand
+            best_solver = solver
+            best_res_opt = r_opt
 
     assert best_solver is not None
     e_phys = c0_phys + float(np.sum(best_solver.measure_pauli_table(tab_phys)))

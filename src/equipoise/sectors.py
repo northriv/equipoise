@@ -66,6 +66,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    noted_van_vleck_chi,
 )
 
 
@@ -97,20 +98,8 @@ def _resolve_g_And_vv(
     else:
         g_mat = spec.moment_g_tensor()
 
-    if van_vleck_override_emu_per_mol is not None:
-        vv_mat = np.asarray(van_vleck_override_emu_per_mol, dtype=np.float64).reshape(3, 3)
-    elif (
-        isinstance(spec.metadata, Mapping)
-        and isinstance(spec.metadata.get("operator_dictionary"), Mapping)
-        and "van_vleck_chi_emu_per_mol" in spec.metadata["operator_dictionary"]
-    ):
-        vv_mat = np.asarray(
-            spec.metadata["operator_dictionary"]["van_vleck_chi_emu_per_mol"],
-            dtype=np.float64,
-        ).reshape(3, 3)
-    else:
-        vv_mat = np.zeros((3, 3), dtype=np.float64)
-    return g_mat, vv_mat
+    vv_mat = noted_van_vleck_chi(spec.metadata) if van_vleck_override_emu_per_mol is None else van_vleck_override_emu_per_mol
+    return g_mat, np.zeros((3, 3), dtype=np.float64) if vv_mat is None else np.asarray(vv_mat, dtype=np.float64).reshape(3, 3)
 
 
 # ============================================================================

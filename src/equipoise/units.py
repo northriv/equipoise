@@ -150,23 +150,40 @@ def field_in_tesla(on_spins_meV: np.ndarray, g_tensors: np.ndarray, noted_T: Any
     return np.linalg.lstsq(rows, on_spins, rcond=1.0e-9)[0]
 
 
+def noted_van_vleck_chi(metadata: Any) -> np.ndarray | None:
+    """The Van Vleck susceptibility in emu/mol, shape (3, 3), that the operator dictionary in the metadata gives, or None."""
+    dictionary = metadata.get("operator_dictionary") if isinstance(metadata, Mapping) else None
+    dictionary = dictionary if isinstance(dictionary, Mapping) else {}
+    for name in ("van_vleck_chi_emu_per_mol", "chi_vv_emu_per_mol"):
+        if dictionary.get(name) is not None:
+            return np.array(dictionary[name], dtype=np.float64).reshape(3, 3)
+    return None
+
+
 def van_vleck_part(
-    model: Any, *, energy_scale_meV: float, g_tensors: np.ndarray, chi_override: np.ndarray | None = None, use_metadata: bool = True
+    model: Any,
+    *,
+    energy_scale_meV: float,
+    g_tensors: np.ndarray,
+    chi_override: np.ndarray | None = None,
+    use_metadata: bool = True,
+    applied_T: np.ndarray | None = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """
     Van Vleck susceptibility `chi` in emu/mol (given, or from the operator dictionary in the metadata) and Van Vleck moment `chi B` per
-    site in mu_B, in the field that acts on the spins of a specification or a model object.
+    site in mu_B, in the field that acts on the spins of a specification or a model object, or in the field `applied_T` that replaces it.
     """
     metadata = getattr(model, "spec_metadata", getattr(model, "metadata", None))
     metadata = metadata if isinstance(metadata, Mapping) else {}
-    chi = chi_override
-    if chi is None and use_metadata and isinstance(metadata.get("operator_dictionary"), Mapping):
-        chi = metadata["operator_dictionary"].get("van_vleck_chi_emu_per_mol")
+    chi = noted_van_vleck_chi(metadata) if chi_override is None and use_metadata else chi_override
     if chi is None or not np.any(np.asarray(chi, dtype=np.float64)):
         return np.zeros((3, 3), dtype=np.float64), np.zeros(3, dtype=np.float64)
     chi = np.array(chi, dtype=np.float64).reshape(3, 3)
-    field_T = model.applied_field_tesla(float(energy_scale_meV), np.asarray(g_tensors, dtype=np.float64))
-    noted = metadata.get("B_cubic_T")
+    if applied_T is None:
+        field_T = model.applied_field_tesla(float(energy_scale_meV), np.asarray(g_tensors, dtype=np.float64))
+    else:
+        field_T = np.asarray(applied_T, dtype=np.float64).reshape(3)
+    noted = metadata.get("B_cubic_T") if applied_T is None else None
     if noted is not None and np.linalg.norm(field_T - noted) > 1.0e-6 * max(np.linalg.norm(field_T), np.linalg.norm(noted)):
         warnings.warn(
             f"metadata['B_cubic_T'] = {[float(x) for x in noted]} is not the field that acts on the spins; the Van Vleck moment is the one in "

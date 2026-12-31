@@ -68,6 +68,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .lattice_graph_components import EXTRA_HOPPING, links_between_groups, with_sites
 from .stm import (
     current_bound_run,
     stm_check_stopped,
@@ -1238,21 +1239,30 @@ class Spin1HaldaneChain:
         h1 = self.D * sz2 - self.hz * sz - self.hx * sx - self.hy * sy
         return 0.5 * (h1 + h1.conj().T)
 
-    def build_mpo(self, *, u1_penalty_weight: float = 0.0, sz_sector: int | None = None) -> LocalOperatorMPO:
+    def build_mpo(
+        self, *, u1_penalty_weight: float = 0.0, sz_sector: int | None = None, links: Sequence[Tuple[int, int, float]] | None = None
+    ) -> LocalOperatorMPO:
+        """
+        The Hamiltonian, with a penalty for other sectors than `sz_sector`. With `links`, the chain of the remaining sites alone, with an additional
+        exchange `x S_i.S_j` for each entry `(i, j, x)`.
+        """
         h1_mat = self.onsite_operator_3x3()
         vac_set = set(self.vacancy_sites)
         vac_mat = self._vacancy_onsite_3x3()
+        at = {i: k for k, i in enumerate(i for i in range(self.n_sites) if links is None or i not in vac_set)}
         onsite: Dict[int, np.ndarray] = {}
-        for i in range(self.n_sites):
+        for i, k in at.items():
             if i in vac_set:
-                onsite[i] = vac_mat
+                onsite[k] = vac_mat
             elif float(np.linalg.norm(h1_mat)) > 0.0:
-                onsite[i] = h1_mat
+                onsite[k] = h1_mat
         h2_mat = self.bond_operator_9x9()
-        two_site = [(i, j, h2_mat) for i, j in sorted(self.bonds())] if float(np.linalg.norm(h2_mat)) > 0.0 else []
+        two_site = [(at[i], at[j], h2_mat) for i, j in sorted(self.bonds())] if float(np.linalg.norm(h2_mat)) > 0.0 else []
+        spins = [self.local_space.op(name) for name in ("Sx", "Sy", "Sz")]
+        two_site += [(at[i], at[j], x * sum(np.kron(op, op) for op in spins)) for i, j, x in links or ()]
         q_targ = (self.sz_target if sz_sector is None else int(sz_sector)) if (u1_penalty_weight > 0.0 and self.u1_sz_conserved) else None
         return LocalOperatorMPO.build(
-            self.spaces,
+            [self.spaces[i] for i in at],
             onsite,
             two_site,
             u1_penalty_weight=u1_penalty_weight if q_targ is not None else 0.0,
@@ -2370,7 +2380,7 @@ class Spin1HaldaneChain:
         if obs.get("gap") is not None or (
             obs.get("sector_dimension") == 1 and "intra_sector_gap" in obs
         ):
-            if len(self._pieces()) > 1 and not (unchecked and abs(self.hz) > 1e-14):
+            if (len(self._pieces()) > 1 or n_act == 1) and not (unchecked and abs(self.hz) > 1e-14):
                 obs["gap"], obs["haldane_gap"] = self._gaps_of_pieces(chi_max=int(obs.get("chi_max") or 32), seed=seed)
                 if sz0 != 0:
                     obs["haldane_gap"] = obs["gap"]
@@ -2395,12 +2405,10 @@ class Spin1HaldaneChain:
                     if sol_m["next_level_intra"] is not None:
                         all_ex.append(float(sol_m["next_level_intra"]) - float(sol_m["energy"]))
                 pos_ex = [g for g in all_ex if g > deg_tol]
-                if any(math.isnan(g) for g in all_ex):
+                if not pos_ex or any(math.isnan(g) for g in all_ex):  # no level above the ground energy, or not known
                     obs["gap"] = None
-                elif pos_ex:
+                else:
                     obs["gap"] = float(min(pos_ex))
-                elif all_ex:
-                    obs["gap"] = float(max(0.0, min(all_ex)))
                 # `haldane_gap` of an open chain without a field stays the bulk gap E0(2) - min(E0(0), E0(1));
                 # only in the large-D phase (no edge spins) is it the lowest excitation itself.
                 phase_now = obs.get("phase_diagnosis") or self._classify_spin1_regime(obs)
@@ -2418,14 +2426,14 @@ class Spin1HaldaneChain:
     def _gaps_of_pieces(self, *, chi_max: int, seed: int) -> Tuple[float | None, float | None]:
         """
         `gap` and `haldane_gap` of a chain that removed sites cut into pieces: the smallest ones of the pieces, because a level of
-        the whole is a sum of their levels. `None` if that of a piece is not known.
+        the whole is a sum of their levels. `None` if that of a piece is not known, or if there is no level above the ground energy.
         """
         first: List[float | None] = []
         bulk: List[float | None] = []
         for length in sorted({len(piece) for piece in self._pieces()}):
             if length == 1:  # a free spin, which has no bulk
                 levels = np.linalg.eigvalsh(self.onsite_operator_3x3())
-                first.append(next((float(e - levels[0]) for e in levels if e - levels[0] > DEGENERATE), 0.0))
+                first += [min(float(e - levels[0]) for e in levels if e - levels[0] > DEGENERATE)] if levels[-1] - levels[0] > DEGENERATE else []
                 continue
             piece = Spin1HaldaneChain(length, bc="open", J=self.J, beta_bq=self.beta_bq, D=self.D, hz=self.hz, sz_target=0)
             for _ in range(2):  # in a field the second time in the sector of the lowest level
@@ -2438,7 +2446,7 @@ class Spin1HaldaneChain:
                 piece.sz_target = int(res["lowest_sz_sector"])
             first.append(res["gap"])
             bulk.append(res["haldane_gap"])
-        gap = None if None in first else min((g for g in first if g > 0.0), default=0.0)  # 0.0: all states of the piece are ground states
+        gap = None if None in first else min(first, default=None)
         return gap, (None if not bulk or None in bulk else min(bulk))
 
     def exact_aklt_observables(self) -> Dict[str, Any]:
@@ -2548,6 +2556,25 @@ class Spin1HaldaneChain:
             seeds.append(t_list)
         return seeds
 
+    def _start_states(self, sz_sec: int | None, penalty: float, *, chi_max: int, seed: int) -> List[List[np.ndarray]]:
+        """
+        The start states of a run in the sector `sz_sec`. The parts of a chain without exchange between them each conserve their S^z, which the sweeps
+        then cannot change. For them one more start state: short runs with a weak extra exchange between neighbouring parts, which is taken down to zero.
+        """
+        seeds = self._build_dmrg_seed_mps_list(sz_sec)
+        links = links_between_groups(self._pieces())
+        if links and sz_sec is not None:
+            largest = max(abs(self.J), abs(self.J * self.beta_bq), abs(self.D), abs(self.hz))
+            starts: List[List[np.ndarray]] = []  # first a random state
+            for x in EXTRA_HOPPING:
+                mpo = self.build_mpo(u1_penalty_weight=penalty, sz_sector=sz_sec, links=[(i, j, x * largest) for i, j in links])
+                run = run_local_dmrg_mps(
+                    mpo, chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed
+                )
+                starts = [run["mps_tensors"]]
+            seeds.append(with_sites(starts[0], self.vacancy_sites, state=1))  # the removed sites again, in the state m = 0
+        return seeds
+
     def _classify_spin1_regime(self, obs: Mapping[str, Any]) -> str:
         if self.beta_bq == 0.0 and self.J > 0.0 and self.D > 0.97 * self.J:
             # Large-D side of the transition of the uniform chain: the string order of a short chain is still sizable there
@@ -2601,7 +2628,7 @@ def run_spin1_mps(
         else 0.0
     )
     mpo_opt0 = model.build_mpo(u1_penalty_weight=pen_w, sz_sector=model.sz_target) if pen_w > 0.0 else mpo_phys
-    seeds0 = model._build_dmrg_seed_mps_list(model.sz_target if model.u1_sz_conserved else None)
+    seeds0 = model._start_states(model.sz_target if model.u1_sz_conserved else None, pen_w, chi_max=chi_max, seed=seed)
 
     dmrg0 = run_local_dmrg_mps(
         mpo_opt0,
@@ -2640,7 +2667,7 @@ def run_spin1_mps(
             mpo_phys=mpo_phys,
             chi_max=chi_max,
             n_sweeps=n_sweeps,
-            seed_tensors_list=model._build_dmrg_seed_mps_list(1),
+            seed_tensors_list=model._start_states(1, sec_pen, chi_max=chi_max, seed=seed),
             n_random_trials=max(1, int(n_trials)),
             compute_variance=False,
             seed=seed + 101,
@@ -2711,7 +2738,7 @@ def run_spin1_mps(
                     mpo_phys=mpo_phys,
                     chi_max=chi_max,
                     n_sweeps=n_sweeps,
-                    seed_tensors_list=model._build_dmrg_seed_mps_list(2),
+                    seed_tensors_list=model._start_states(2, sec_pen, chi_max=chi_max, seed=seed),
                     n_random_trials=max(1, int(n_trials)),
                     compute_variance=False,
                     seed=seed + 203,

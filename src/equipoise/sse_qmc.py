@@ -60,6 +60,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    van_vleck_part,
 )
 
 __all__ = [
@@ -1055,6 +1056,7 @@ class SSECompiledLattice:
     g_tensor: np.ndarray        # (3, 3) float64
     g_parallel: float           # signed `(meas_axis @ g) . quantization_axis`
     chi_vv_parallel_emu_per_mol: float
+    van_vleck_moment_muB: float  # `meas_axis . chi_VV B` per site in the applied field `B`
     area_2d: float
     periodic_axes: Tuple[bool, bool, bool]
     sign_audit: SSESignAudit
@@ -1207,16 +1209,9 @@ class SSECompiledLattice:
                     if not improved:
                         break
 
-        chi_vv = 0.0
-        if isinstance(sp.metadata, Mapping) and isinstance(sp.metadata.get("operator_dictionary"), Mapping):
-            od = sp.metadata["operator_dictionary"]
-            vv_raw = od.get("van_vleck_chi_emu_per_mol")
-            if vv_raw is None:
-                vv_raw = od.get("chi_vv_emu_per_mol")
-            if vv_raw is not None:
-                vv_mat = np.asarray(vv_raw, dtype=np.float64).reshape(3, 3)
-                vv_axis = b_hat if b_hat is not None else n_hat
-                chi_vv = float(vv_axis @ vv_mat @ vv_axis)
+        chi_vv, moment_vv = van_vleck_part(
+            sp, energy_scale_meV=float(energy_to_mev(1.0, u_str)), g_tensors=g_phys, applied_T=None if field_tesla is None else np.asarray(field_tesla)
+        )
 
         return cls(
             family=sp.family,
@@ -1237,7 +1232,8 @@ class SSECompiledLattice:
             quantization_axis=n_hat,
             g_tensor=g_phys,
             g_parallel=g_par,
-            chi_vv_parallel_emu_per_mol=chi_vv,
+            chi_vv_parallel_emu_per_mol=float(meas_axis @ chi_vv @ meas_axis),
+            van_vleck_moment_muB=float(meas_axis @ moment_vv),
             area_2d=area_2d,
             periodic_axes=p_axes,
             sign_audit=audit,
@@ -2050,15 +2046,7 @@ def run_sse_thermodynamics(
         chi_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_par * g_par)
         chi_perp_pref = CHI_ION_MEV_TO_EMU_PER_MOL * (g_perp * g_perp)
         active_p_axes = [ax for ax in range(3) if lat.periodic_axes[ax]]
-        if field_tesla is not None:
-            b_mag_T = float(np.linalg.norm(np.asarray(field_tesla, dtype=np.float64).reshape(3)))
-        elif abs(float(lat.chi_vv_parallel_emu_per_mol)) > 0.0 and abs(g_par) > 1.0e-12:
-            # Recover effective applied field along quantization axis from spec's Zeeman field
-            b_mag_T = float(np.mean(lat.site_fields_z_meV)) / (g_par * MUB_MEV_PER_T)
-        else:
-            b_mag_T = 0.0
-        emu_to_mub_per_t = float(MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
-        m_vv_muB = float(lat.chi_vv_parallel_emu_per_mol) * emu_to_mub_per_t * b_mag_T
+        m_vv_muB = float(lat.van_vleck_moment_muB)
 
         for ti in range(n_t):
             raw = per_t_raw[ti]

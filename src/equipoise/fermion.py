@@ -56,6 +56,7 @@ from .jkgamma import (
     stabilizer_renyi_entropy_exact_statevector,
     stabilizer_renyi_entropy_mps_markov,
 )
+from .lattice_graph_components import EXTRA_HOPPING, connected_groups, links_between_groups, with_sites
 from .stm import stm_check_stopped, stm_publish_krylov_step
 from .units import SpecificationNotes
 
@@ -2341,35 +2342,12 @@ class FermionicLatticeModel(SpecificationNotes):
             ),
         }
 
-    def _hopping_components(self) -> List[List[int]]:
-        """Sites connected by hopping (more than one piece when a vacancy cuts a chain)."""
-        vac = set(self.vacancy_sites)
-        bonds = list(self.nn_bonds()) + (list(self.nnn_bonds()) if abs(self.t_prime) > 1e-15 else [])
-        left = [x for x in range(self.n_sites) if x not in vac]
-        comps: List[List[int]] = []
-        while left:
-            comp = {left[0]}
-            while True:
-                more = {b for a, b in [*bonds, *[(j, i) for i, j in bonds]] if a in comp and b not in vac} - comp
-                if not more:
-                    break
-                comp |= more
-            comps.append(sorted(comp))
-            left = [x for x in left if x not in comp]
-        return comps
+    def charge_components(self) -> List[List[int]]:
+        """Groups of sites connected by hopping; the particle number of each group is conserved."""
+        hops = [(self.t_perp, self.rung_bonds()), (self.t, self.leg_bonds()), (self.t_prime, self.nnn_bonds())]
+        return connected_groups(self.n_sites, [b for amp, bonds in hops if abs(amp) > 1e-15 for b in bonds], self.vacancy_sites)
 
-    def _particle_partitions(self, comps: List[List[int]]) -> List[Tuple[Tuple[int, ...], ...]]:
-        """All ways to share the particles (per spin species) among the pieces. Hopping cannot change them."""
-        import itertools
-
-        def split(total: int) -> List[Tuple[int, ...]]:
-            return [p for p in itertools.product(*[range(min(len(c), total) + 1) for c in comps]) if sum(p) == total]
-
-        return list(itertools.product(*[split(n) for n in ((self.n_up, self.n_down) if self.spinful else (self.n_elec,))]))
-
-    def _build_sector_seed_mps_tensors(
-        self, chi_max: int, rng: np.random.Generator, partition: Tuple[Tuple[int, ...], ...] | None = None
-    ) -> List[np.ndarray]:
+    def _build_sector_seed_mps_tensors(self, chi_max: int, rng: np.random.Generator) -> List[np.ndarray]:
         """
         Builds a diversified initial MPS directly inside the target canonical `(N_up, N_down)` or `N_elec`
         Fock sector by summing `K = min(max(3, chi_max), 8)` distinct physical Slater configurations
@@ -2383,79 +2361,6 @@ class FermionicLatticeModel(SpecificationNotes):
         n_free = len(free_sites)
         k_states = min(max(3, int(chi_max)), 8)
         bitstrings: List[np.ndarray] = []
-
-        # Detect disconnected hopping components (e.g. when a vacancy cuts a chain into pieces)
-        adj_c: Dict[int, List[int]] = {s: [] for s in free_sites}
-        for u_b, v_b in self.nn_bonds():
-            if u_b in adj_c and v_b in adj_c:
-                adj_c[u_b].append(v_b)
-                adj_c[v_b].append(u_b)
-        if abs(self.t_prime) > 1e-15:
-            for u_b, v_b in self.nnn_bonds():
-                if u_b in adj_c and v_b in adj_c:
-                    adj_c[u_b].append(v_b)
-                    adj_c[v_b].append(u_b)
-        comps: List[List[int]] = []
-        seen_c: set[int] = set()
-        for s0 in free_sites:
-            if s0 in seen_c:
-                continue
-            comp: List[int] = []
-            stack = [s0]
-            seen_c.add(s0)
-            while stack:
-                cur = stack.pop()
-                comp.append(cur)
-                for nb in adj_c[cur]:
-                    if nb not in seen_c:
-                        seen_c.add(nb)
-                        stack.append(nb)
-            comps.append(sorted(comp))
-
-        if len(comps) >= 2:
-            def _enum_parts(sizes: List[int], total: int, cap: int = 32) -> List[Tuple[int, ...]]:
-                out_p: List[Tuple[int, ...]] = []
-                def _rec(idx: int, rem: int, cur: List[int]) -> None:
-                    if len(out_p) >= cap:
-                        return
-                    if idx == len(sizes) - 1:
-                        if 0 <= rem <= sizes[idx]:
-                            out_p.append(tuple(cur + [rem]))
-                        return
-                    hi = min(sizes[idx], rem)
-                    for k in range(hi + 1):
-                        _rec(idx + 1, rem - k, cur + [k])
-                _rec(0, total, [])
-                return out_p
-
-            c_sizes = [len(c) for c in comps]
-            max_comp_states = max(k_states, min(int(chi_max), 24))
-            if self.spinful:
-                u_parts = _enum_parts(c_sizes, self.n_up, cap=16)
-                d_parts = _enum_parts(c_sizes, self.n_down, cap=16)
-                for up_t in u_parts:
-                    if len(bitstrings) >= max_comp_states:
-                        break
-                    for dn_t in d_parts:
-                        if len(bitstrings) >= max_comp_states:
-                            break
-                        b_p = np.zeros(P, dtype=np.uint8)
-                        for ci, comp in enumerate(comps):
-                            for s_u in comp[: up_t[ci]]:
-                                b_p[2 * s_u] = 1
-                            for s_d in comp[len(comp) - dn_t[ci] :]:
-                                b_p[2 * s_d + 1] = 1
-                        bitstrings.append(b_p)
-            else:
-                e_parts = _enum_parts(c_sizes, self.n_elec, cap=max_comp_states)
-                for ep_t in e_parts:
-                    if len(bitstrings) >= max_comp_states:
-                        break
-                    b_p = np.zeros(P, dtype=np.uint8)
-                    for ci, comp in enumerate(comps):
-                        for s_e in comp[: ep_t[ci]]:
-                            b_p[s_e] = 1
-                    bitstrings.append(b_p)
 
         def spread_positions(n_tot: int, count: int) -> List[int]:
             if count <= 0:
@@ -2582,17 +2487,6 @@ class FermionicLatticeModel(SpecificationNotes):
                     bk[int(x)] = 1
                 bitstrings.append(bk)
 
-        if partition is not None:  # seeds with a fixed number of particles on every disconnected piece
-            comps = self._hopping_components()
-            bitstrings = []
-            for _ in range(k_states):
-                bk = np.zeros(P, dtype=np.uint8)
-                for sp_i, counts in enumerate(partition):
-                    for comp, cnt in zip(comps, counts):
-                        for x in rng.choice(comp, size=cnt, replace=False):
-                            bk[2 * int(x) + sp_i if self.spinful else int(x)] = 1
-                bitstrings.append(bk)
-
         # Build direct-sum rank-K MPS with random complex amplitudes
         n_states = len(bitstrings)
         amps = rng.normal(size=n_states) + 0.3j * rng.normal(size=n_states)
@@ -2672,6 +2566,29 @@ class _PenalizedFermionPauliAdapter:
         return [], [], []
 
 
+def start_state_between_groups(
+    h_pen: PauliSumTable, links: Sequence[Tuple[int, int]], scale: float, *, chi_max: int, seed: int, empty: Sequence[int] = ()
+) -> List[np.ndarray]:
+    """
+    A start state for groups of sites that exchange no particles (`charge_components`): the sweeps cannot change the share of a group. Short runs from a
+    random state with a weak extra hopping on `links` (pairs of modes of neighbouring groups), which is taken down to zero. `scale` is the largest
+    coupling. The runs leave out the modes `empty` (of removed sites).
+    """
+    at = {m: k for k, m in enumerate(m for m in range(h_pen.num_qubits) if m not in empty)}
+    p = len(at)
+    terms = [(w, [(at[q], axis) for q, axis in ops if q in at]) for w, ops in h_pen.to_terms()]  # Z = 1 on an empty mode
+    tensors: List[np.ndarray] | None = None
+    for x in EXTRA_HOPPING:
+        extra = [t for a, b in links for t in fermion_monomial_hermitian_pauli_terms(p, [(at[a], True), (at[b], False)], coeff=-2.0 * x * scale)[1]]
+        solver = CliffordAugmentedMPS(
+            _PenalizedFermionPauliAdapter(p, deduplicate_pauli_terms(p, [*terms, *extra])),
+            chi_max=min(int(chi_max), 16), mode="mps", use_flux_init=False, seed=int(seed), init_tensors=tensors,
+        )
+        solver.run(n_sweeps=3, polish_sweeps=0)
+        tensors = solver.tensors
+    return with_sites(tensors, empty)
+
+
 def run_fermionic_camps(
     model: FermionicLatticeModel,
     *,
@@ -2720,28 +2637,19 @@ def run_fermionic_camps(
     tot_trials = max(1, int(n_trials))
     adapter.n_trials = tot_trials
 
-    # Pieces without hopping between them (a chain cut by a vacancy): the sweeps cannot move particles from one piece to
-    # another, so every way to share the particles is tried in a short run and the best ones are solved in full.
-    partitions: List[Any] = [None]
-    comps = model._hopping_components()
-    if len(comps) >= 2:
-        scan: List[Tuple[float, Any]] = []
-        for p_i, part in enumerate(model._particle_partitions(comps)):
-            rng = np.random.default_rng(int(seed) + 7919 * (p_i + 1))
-            chi_s = min(int(chi_max), 16)
-            slv = CliffordAugmentedMPS(
-                adapter, chi_max=chi_s, mode="mps", use_flux_init=False, seed=int(seed) + p_i,
-                init_tensors=model._build_sector_seed_mps_tensors(chi_s, rng, part), cosets=CL2_PARITY_EVEN_FERMION_COSETS,
-            )
-            scan.append((float(slv.run(n_sweeps=min(int(n_sweeps), 4), polish_sweeps=0)["energy"]), part))
-        partitions = [p for _, p in sorted(scan, key=lambda x: x[0])[:3]]
-
-    for tr in range(tot_trials * len(partitions)):
-        adapter.trial_idx = tr // len(partitions)
+    links = links_between_groups(model.charge_components())
+    n_runs = tot_trials + bool(links)
+    for tr in range(n_runs):
+        adapter.trial_idx = min(tr, tot_trials - 1)
         tr_seed = int(seed) + 1009 * tr
         rng = np.random.default_rng(tr_seed)
         # Every trial starts in a freshly diversified Z_2^F parity-graded canonical multi-Slater seed MPS
-        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng, partitions[tr % len(partitions)])
+        init_ten = model._build_sector_seed_mps_tensors(chi_max, rng)
+        if tr == tot_trials:
+            modes = [(2 * i + s, 2 * j + s) for i, j in links for s in (0, 1)] if model.spinful else links
+            scale = max(abs(v) for v in (model.t, model.t_perp, model.t_prime, model.U, model.V, model.V_prime, model.hz, model.V_imp))
+            empty = [2 * i + s for i in model.vacancy_sites for s in (0, 1)] if model.spinful else model.vacancy_sites
+            init_ten = start_state_between_groups(h_pen, modes, scale, chi_max=chi_max, seed=tr_seed, empty=empty)
         slv = CliffordAugmentedMPS(
             adapter,
             chi_max=chi_max,

@@ -45,6 +45,7 @@ Key Capabilities & Physical Diagnostics:
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import math
 import time
@@ -52,6 +53,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
+from .lattice_graph_components import EXTRA_HOPPING, connected_groups
 from .spin1 import (
     MAX_LOCAL_SECTOR_ED_DIM,
     LocalHilbertSpace,
@@ -235,6 +237,10 @@ class BoseHubbardChain:
         if self.periodic:
             b.append((0, self.n_sites - 1))
         return b
+
+    def charge_components(self) -> List[List[int]]:
+        """Groups of sites connected by hopping; the particle number of each group is conserved."""
+        return connected_groups(self.n_sites, self.bonds() if abs(self.t) > 1e-15 else [])
 
     def onsite_operator_dxd(self, *, include_mu: bool = True) -> np.ndarray:
         nn1 = self.local_space.op("n_n_minus_1")
@@ -1154,6 +1160,25 @@ class BoseHubbardChain:
         return seeds
 
 
+def _start_states(model: BoseHubbardChain, n_target: int, penalty: float, *, chi_max: int, seed: int) -> List[List[np.ndarray]]:
+    """
+    The start states of a run with `n_target` particles. Without hopping each site keeps its number, which the sweeps then cannot change; one more
+    start state then comes from short runs with a weak hopping that is taken down to zero.
+    """
+    seeds = model._build_dmrg_seed_mps_list(n_target)
+    if len(model.charge_components()) > 1 and seeds:
+        with_hopping, starts = copy.copy(model), seeds[:1]
+        for x in EXTRA_HOPPING:
+            with_hopping.t = x * max(abs(model.U), abs(model.V))
+            run = run_local_dmrg_mps(
+                with_hopping.build_mpo(u1_penalty_weight=penalty, n_target=n_target, include_mu=False),
+                chi_max=min(int(chi_max), 16), n_sweeps=3, seed_tensors_list=starts, n_random_trials=0, compute_variance=False, seed=seed,
+            )
+            starts = [run["mps_tensors"]]
+        seeds += starts
+    return seeds
+
+
 def run_bose_hubbard_mps(
     model: BoseHubbardChain,
     *,
@@ -1182,7 +1207,7 @@ def run_bose_hubbard_mps(
         mpo_phys=mpo_phys,
         chi_max=chi_max,
         n_sweeps=n_sweeps,
-        seed_tensors_list=model._build_dmrg_seed_mps_list(model.n_bosons),
+        seed_tensors_list=_start_states(model, model.n_bosons, pen_w, chi_max=chi_max, seed=seed),
         n_random_trials=max(1, int(n_trials)),
         compute_variance=compute_variance,
         seed=seed,
@@ -1203,7 +1228,7 @@ def run_bose_hubbard_mps(
             mpo_phys=mpo_phys_mu0,
             chi_max=chi_max,
             n_sweeps=n_sweeps,
-            seed_tensors_list=model._build_dmrg_seed_mps_list(model.n_bosons + 1),
+            seed_tensors_list=_start_states(model, model.n_bosons + 1, pen_w, chi_max=chi_max, seed=seed),
             n_random_trials=max(1, int(n_trials)),
             compute_variance=False,
             seed=seed + 101,
@@ -1214,7 +1239,7 @@ def run_bose_hubbard_mps(
             mpo_phys=mpo_phys_mu0,
             chi_max=chi_max,
             n_sweeps=n_sweeps,
-            seed_tensors_list=model._build_dmrg_seed_mps_list(model.n_bosons - 1),
+            seed_tensors_list=_start_states(model, model.n_bosons - 1, pen_w, chi_max=chi_max, seed=seed),
             n_random_trials=max(1, int(n_trials)),
             compute_variance=False,
             seed=seed + 203,

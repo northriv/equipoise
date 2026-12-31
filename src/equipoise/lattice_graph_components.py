@@ -15,13 +15,19 @@ distribution of the electrons over the groups then stays in it:
 of independent terms: `solve_charge_components` solves each group in the particle-number sectors
 near its share of the electrons and returns the distribution of the lowest total energy. This is
 exact for such a model and replaces one large problem by several small ones.
+
+The other lattice models (Hubbard, t-V, t-J, multilayer, periodic Anderson, ...) name their groups with a
+method `charge_components()` of their own, from `connected_groups`. Their matrix-product-state solvers add
+a start state that finds its distribution itself: short runs with a weak extra hopping between neighbouring
+groups (`links_between_groups`), which is taken down in the steps `EXTRA_HOPPING`. These runs leave out the
+removed sites (`with_sites` puts them back), which an electron could not cross in a sweep over two sites.
 """
 
 from __future__ import annotations
 
 import math
 import warnings
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Sequence, Tuple
 
 import numpy as np
 
@@ -30,6 +36,10 @@ if TYPE_CHECKING:  # pragma: no cover
 
 __all__ = [
     "ChargeComponentWarning",
+    "EXTRA_HOPPING",
+    "connected_groups",
+    "links_between_groups",
+    "with_sites",
     "charge_components",
     "components_are_decoupled",
     "split_charge_components",
@@ -39,6 +49,52 @@ __all__ = [
 
 class ChargeComponentWarning(UserWarning):
     """The model has several charge-conserving components and the solver keeps one distribution of the electrons."""
+
+
+EXTRA_HOPPING = (0.5, 0.2, 0.08, 0.03, 0.01, 0.003)
+"""The extra hopping between groups in the runs that prepare a start state, in units of the largest coupling."""
+
+
+def connected_groups(n: int, bonds: Iterable[Tuple[int, int]], removed: Iterable[int] = ()) -> List[List[int]]:
+    """The groups of `0 ... n - 1` without `removed` that `bonds` connect, each sorted, in the order of their first member."""
+    parent = list(range(n))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    gone = {int(i) for i in removed}
+    for u, v in bonds:
+        if int(u) not in gone and int(v) not in gone:
+            parent[find(int(u))] = find(int(v))
+    groups: Dict[int, List[int]] = {}
+    for i in range(n):
+        if i not in gone:
+            groups.setdefault(find(i), []).append(i)
+    return sorted(groups.values(), key=lambda g: g[0])
+
+
+def links_between_groups(groups: Sequence[Sequence[int]]) -> List[Tuple[int, int]]:
+    """Neighbours in the numbering of the sites that belong to different groups. Together these links connect all groups."""
+    where = {i: g for g, members in enumerate(groups) for i in members}
+    sites = sorted(where)
+    return [(i, j) for i, j in zip(sites, sites[1:]) if where[i] != where[j]]
+
+
+def with_sites(tensors: Sequence[np.ndarray], removed: Iterable[int], state: int = 0) -> List[np.ndarray]:
+    """The matrix product state `tensors` of the other sites together with the sites `removed`, all of them in the basis state `state`."""
+    gone, rest = {int(i) for i in removed}, iter(tensors)
+    out: List[np.ndarray] = []
+    for i in range(len(tensors) + len(gone)):
+        if i in gone:
+            bond = out[-1].shape[2] if out else 1
+            out.append(np.zeros((bond, tensors[0].shape[1], bond), dtype=tensors[0].dtype))
+            out[-1][:, state, :] = np.eye(bond)
+        else:
+            out.append(next(rest))
+    return out
 
 
 def charge_components(model: "FermionGraphModel") -> List[List[int]]:
@@ -52,23 +108,7 @@ def charge_components(model: "FermionGraphModel") -> List[List[int]]:
 
 def _components_internal(model: "FermionGraphModel") -> List[List[int]]:
     """As `charge_components`, in the internal (possibly bandwidth-reordered) orbital order of the bond lists."""
-    n = int(model.n_orbitals)
-    parent = list(range(n))
-
-    def find(i: int) -> int:
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for u, v, _tu, _td in model.hop_bonds:
-        parent[find(int(u))] = find(int(v))
-    for u, v, _p in model.pair_hopping_bonds:
-        parent[find(int(u))] = find(int(v))
-    groups: Dict[int, List[int]] = {}
-    for i in range(n):
-        groups.setdefault(find(i), []).append(i)
-    return sorted(groups.values(), key=lambda g: g[0])
+    return connected_groups(int(model.n_orbitals), [b[:2] for b in (*model.hop_bonds, *model.pair_hopping_bonds)])
 
 
 def _coupling_bonds(model: "FermionGraphModel", comps: Sequence[Sequence[int]]) -> List[Tuple[str, int, int, float]]:

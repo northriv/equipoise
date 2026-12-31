@@ -1052,8 +1052,8 @@ class FrustratedSpin2DModel(SpecificationNotes):
         zero-variance eigenstate** of `H_0` (`E_dimer = -(2*J_xy + J_z)/4 * N_dimer = -(3/4) J * N_dimer`)
         at zero DM and zero external field for arbitrary interdimer `J' / J` (ground state for `J' / J < 0.675`).
 
-        With removed sites, `N_dimer` counts the complete dimers. A spin that lost its partner is free beside the
-        singlets, whatever its state, unless it is coupled to another one; the ground state can then be lower than this state.
+        With removed sites, `N_dimer` counts the complete dimers. A spin that lost its partner is coupled to only one end of neighbouring
+        dimers: the state is then no eigenstate in general, and its energy an upper bound of the ground-state energy.
         """
         if self.family != "shastry_sutherland_2d":
             raise ValueError("verify_shastry_sutherland_dimer_singlet_eigenstate applies only to shastry_sutherland_2d.")
@@ -2228,7 +2228,7 @@ def _spins_in_a_field_along_z(model: FrustratedSpin2DModel, g_tensor: np.ndarray
         raise SectorConservationError(
             f"The z row of the g tensor is {[float(x) for x in row]}: a field along z acts on the spins along this direction, not along +z. The "
             "sectors of S^z give this only without local or pinning fields and, for a direction other than -z, with isotropic exchange. "
-            "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
+            "Use scan_field_magnetization(spec, fields_h=..., solver='ed' or 'mps')."
         )
     return (float(row[2]) if along_z else size), row / size
 
@@ -2339,7 +2339,7 @@ def solve_magnetization_plateaus(
         cause = "transverse local_fields (x or y) break" if np.any(base_mod.local_hxy) else f"in-plane Dzyaloshinskii-Moriya Dm = {base_mod.Dm} breaks"
         raise SectorConservationError(
             f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: {cause} [H_0, S_tot^z] = 0. "
-            "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
+            "Use scan_field_magnetization(spec, fields_h=..., solver='ed' or 'mps')."
         )
     if abs(float(base_mod.eff_field[0])) > 1.0e-14 or abs(float(base_mod.eff_field[1])) > 1.0e-14:
         from .sectors import SectorConservationError
@@ -2347,7 +2347,7 @@ def solve_magnetization_plateaus(
         raise SectorConservationError(
             f"Refusing U(1)_{{S^z}} convex-hull plateau solver on {base_mod.family}: "
             f"transverse field eff_B_xy = ({base_mod.eff_field[0]:.3e}, {base_mod.eff_field[1]:.3e}) breaks [H, S_tot^z] = 0. "
-            "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
+            "Use scan_field_magnetization(spec, fields_h=..., solver='ed' or 'mps')."
         )
     if g_zz is None:
         g_zz = _spins_in_a_field_along_z(base_mod, (base_mod if sp_resolved is None else sp_resolved).moment_g_tensor())[0]
