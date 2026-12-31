@@ -77,7 +77,7 @@ from .jkgamma import (
     deduplicate_pauli_terms,
 )
 from .kondo import build_kondo_hybrid_bond_cosets
-from .lab import SpinModelSpec, build_pauli_hamiltonian
+from .lab import SpinModelSpec, _compact_pauli_table_vacancies, build_pauli_hamiltonian
 from .multilayer_hubbard import (
     MultilayerHubbardModel,
     _build_multilayer_multi_slater_tensors,
@@ -630,7 +630,7 @@ class CliffordFrame(UnitaryFrame):
         if not hasattr(model_obj, "build_flux_disentangler"):
             raise ValueError(f"Model family {sp.family!r} does not define a Kitaev flux disentangler.")
         gates, _, _ = model_obj.build_flux_disentangler()
-        return cls(sp.P, gates, name=name)
+        return cls(_qubits_of_hamiltonian(sp), gates, name=name)
 
     @classmethod
     def from_camps_solver(
@@ -1562,13 +1562,19 @@ def _build_global_orbital_unitary(
     return u_full
 
 
+def _qubits_of_hamiltonian(sp: SpinModelSpec) -> int:
+    """The number of qubits on which a frame acts. A removed spin has none; a removed site of an electron model stays as an empty one."""
+    return int(sp.P) - (0 if sp.is_fermionic else len({int(v) for v in sp.vacancy_sites or ()}))
+
+
 def resolve_named_frame(
     spec: SpinModelSpec | Mapping[str, Any],
     frame_spec: UnitaryFrame | str | None,
 ) -> UnitaryFrame:
     """
-    Resolves a declarative frame preset name or `UnitaryFrame` instance for `spec`:
-      - `None` / `"identity"`: `IdentityFrame(spec.P)`
+    Resolves a declarative frame preset name or `UnitaryFrame` instance for `spec`. The frame has `spec.P` qubits, for a
+    spin model with `vacancy_sites` one for each remaining spin:
+      - `None` / `"identity"`: `IdentityFrame`
       - `"clifford_flux"` / `"kitaev_flux"`: `CliffordFrame.from_kitaev_flux_disentangler(spec)`
       - `"gaussian_rung"` / `"rung_bonding"`: `GaussianOrbitalFrame.rung_bonding_frame(spec)`
       - `"gaussian_rung_grouped"`: `GaussianOrbitalFrame.rung_bonding_frame(spec, group_by_band=True)`
@@ -1576,17 +1582,18 @@ def resolve_named_frame(
       - `"gaussian_rhf"` / `"rhf_natural_orbitals"`: `GaussianOrbitalFrame.hartree_fock_natural_orbital_frame(spec)`
     """
     sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    num_qubits = _qubits_of_hamiltonian(sp)
     if frame_spec is None:
-        return IdentityFrame(sp.P)
+        return IdentityFrame(num_qubits)
     if isinstance(frame_spec, UnitaryFrame):
-        if frame_spec.num_qubits != sp.P:
+        if frame_spec.num_qubits != num_qubits:
             raise ValueError(
-                f"UnitaryFrame num_qubits ({frame_spec.num_qubits}) != spec.P ({sp.P})."
+                f"UnitaryFrame num_qubits ({frame_spec.num_qubits}) != qubits of the Hamiltonian ({num_qubits})."
             )
         return frame_spec
     key = str(frame_spec).strip().lower()
     if key in ("identity", "id", "none"):
-        return IdentityFrame(sp.P)
+        return IdentityFrame(num_qubits)
     if key in ("clifford_flux", "kitaev_flux", "c_flux"):
         return CliffordFrame.from_kitaev_flux_disentangler(sp)
     if key in ("gaussian_rung", "rung_bonding", "rung", "dimer_bonding"):
@@ -1881,6 +1888,7 @@ def run_framed_experiment(
             f"Qubit/fermion UnitaryFrame solver targets d = 2 models (got {sp.family!r} with d = {sp.local_hilbert_dim})."
         )
 
+    num_qubits = _qubits_of_hamiltonian(sp)
     u_frame = resolve_named_frame(sp, frame)
     ps_low = str(post_solver).strip().lower()
     if ps_low in ("mps", "dmrg", "fermionic_mps"):
@@ -1903,6 +1911,7 @@ def run_framed_experiment(
     model_obj: Any = None
     c_pen0 = 0.0
     h_pen0: PauliSumTable | None = None
+    flux_table: PauliSumTable | None = None
 
     if fam in ("hubbard_1d", "hubbard_2d", "tv_chain_1d"):
         fm = sp.to_fermionic_model()
@@ -2040,7 +2049,10 @@ def run_framed_experiment(
         n_elec = km.n_elec
 
     else:
-        h_phys0, _, model_obj = build_pauli_hamiltonian(sp)
+        h_phys0, flux_table, model_obj = build_pauli_hamiltonian(sp)
+        if h_phys0.num_qubits > num_qubits:  # some families leave the removed sites in the table
+            flux_table, _, _ = _compact_pauli_table_vacancies(flux_table, (), sp.vacancy_sites)
+            h_phys0, _, _ = _compact_pauli_table_vacancies(h_phys0, (), sp.vacancy_sites)
         c_phys0 = 0.0
         h_pen0, c_pen0 = h_phys0, 0.0
         cosets = CL2_ENTANGLING_COSETS
@@ -2059,7 +2071,7 @@ def run_framed_experiment(
         u_orb = u_frame.orbital_unitary
         if up_qubits is None:
             c_pen_eff, h_pen_eff = _add_invariant_number_penalty_pauli(
-                h_phys_eff, c_phys_eff, [(list(range(sp.P)), n_elec)], sector_penalty_lam
+                h_phys_eff, c_phys_eff, [(list(range(num_qubits)), n_elec)], sector_penalty_lam
             )
             used_direct_penalty = True
         elif orig_up_qubits is not None and orig_dn_qubits is not None and dn_qubits is not None:
@@ -2091,7 +2103,7 @@ def run_framed_experiment(
         c_pen_eff, h_pen_eff = u_frame.transform_pauli_table(h_pen0, const_shift=c_pen0)
 
     adapter = _PenalizedFermionPauliAdapter(
-        sp.P, h_pen_eff, phys_table=h_phys_eff, phys_const=c_phys_eff
+        num_qubits, h_pen_eff, phys_table=h_phys_eff, phys_const=c_phys_eff
     )
     tot_trials = max(1, int(n_trials))
     adapter.n_trials = tot_trials
@@ -2141,7 +2153,7 @@ def run_framed_experiment(
     e_phys = float(c_phys_eff + e_no_shift)
 
     var_phys: float | None = None
-    if compute_variance and sp.P <= 28 and h_phys_eff.num_terms <= 900:
+    if compute_variance and num_qubits <= 28 and h_phys_eff.num_terms <= 900:
         c2, h2_tab = build_pauli_table_squared(h_phys_eff)
         h2_val = c2 + float(np.sum(best_solver.measure_pauli_table(h2_tab)))
         var_phys = max(0.0, float(h2_val - e_no_shift * e_no_shift))
@@ -2149,7 +2161,7 @@ def run_framed_experiment(
     proxy = _FramedSolverMeasurementProxy(best_solver, u_frame)
     obs: Dict[str, Any] = {
         "energy": e_phys,
-        "energy_per_spin": e_phys / float(sp.P),
+        "energy_per_spin": e_phys / float(max(1, sp._remaining_modes())),
         "energy_variance": var_phys,
         "half_cut_entropy": float(best_out["mps_half_cut_entropy"]),
         "mps_max_entropy": max(0.0, float(best_out["mps_max_entropy"])),
@@ -2169,12 +2181,12 @@ def run_framed_experiment(
     }
 
     if is_fermion_sector:
-        n_sites_u = int(sp.resolved_n_sites())
+        n_sites_u = max(1, int(sp.resolved_n_sites()) - len(sp.vacancy_sites))
         if fam in ("kondo_lattice_1d", "periodic_anderson_1d"):
             obs["energy_per_cell"] = e_phys / float(n_sites_u)
         else:
             obs["energy_per_site"] = e_phys / float(n_sites_u)
-        par_tab = PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z") for q in range(sp.P)])])
+        par_tab = PauliSumTable.from_terms(num_qubits, [(1.0, [(q, "z") for q in range(num_qubits)])])
         obs["fermion_parity"] = float(np.sum(proxy.measure_pauli_table(par_tab)))
 
     # Pull back model-specific primary physical observables via `proxy`!
@@ -2214,26 +2226,25 @@ def run_framed_experiment(
                 for sf_q, sgn_f in ((fd, 0.25), (fu, -0.25)):
                     k_cf_terms.append(((sgn_c * sgn_f) / L_c, [(sc_q, "z"), (sf_q, "z")]))
             sh_pm, t_pm = fermion_monomial_hermitian_pauli_terms(
-                sp.P, [(cu, True), (cd, False), (fd, True), (fu, False)], coeff=1.0 / L_c
+                num_qubits, [(cu, True), (cd, False), (fd, True), (fu, False)], coeff=1.0 / L_c
             )
             c0_k += sh_pm
             k_cf_terms.extend(t_pm)
         obs["mean_f_local_moment_s2"] = c0_s2 + float(
-            np.sum(proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, s2_f_terms)))
+            np.sum(proxy.measure_pauli_table(PauliSumTable.from_terms(num_qubits, s2_f_terms)))
         )
         obs["mean_local_kondo_singlet"] = c0_k + float(
-            np.sum(proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, k_cf_terms)))
+            np.sum(proxy.measure_pauli_table(PauliSumTable.from_terms(num_qubits, k_cf_terms)))
         )
     elif hasattr(model_obj, "plaquette_pauli_table"):
-        p_tab = model_obj.plaquette_pauli_table()
-        if p_tab.num_terms > 0:
-            flx = proxy.measure_pauli_table(p_tab)
+        if flux_table is not None and flux_table.num_terms > 0:
+            flx = proxy.measure_pauli_table(flux_table)
             obs["mean_flux"] = float(np.mean(flx))
         mag_xyz = [
             float(
                 np.mean(
                     proxy.measure_pauli_table(
-                        PauliSumTable.from_terms(sp.P, [(1.0, [(q, ax)]) for q in range(sp.P)])
+                        PauliSumTable.from_terms(num_qubits, [(1.0, [(q, ax)]) for q in range(num_qubits)])
                     )
                 )
             )
@@ -2245,7 +2256,7 @@ def run_framed_experiment(
     if is_fermion_sector or fam == "kondo_lattice_1d":
         if fam == "kondo_lattice_1d":
             c_qs = [q for i in range(model_obj.n_sites) for q in (3 * i, 3 * i + 1)]
-            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(num_qubits, [(1.0, [(q, "z")]) for q in range(num_qubits)]))
             n_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in c_qs))
             two_sz_meas = float(
                 sum(
@@ -2268,7 +2279,7 @@ def run_framed_experiment(
                     stacklevel=2,
                 )
         elif orig_up_qubits is not None and orig_dn_qubits is not None:
-            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(num_qubits, [(1.0, [(q, "z")]) for q in range(num_qubits)]))
             nu_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in orig_up_qubits))
             nd_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in orig_dn_qubits))
             obs.setdefault("n_up_expectation", nu_meas)
@@ -2286,8 +2297,8 @@ def run_framed_experiment(
                     stacklevel=2,
                 )
         else:
-            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(sp.P, [(1.0, [(q, "z")]) for q in range(sp.P)]))
-            n_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in range(sp.P)))
+            z_vals = proxy.measure_pauli_table(PauliSumTable.from_terms(num_qubits, [(1.0, [(q, "z")]) for q in range(num_qubits)]))
+            n_meas = float(sum(0.5 * (1.0 - float(z_vals[q])) for q in range(num_qubits)))
             obs.setdefault("n_elec_expectation", n_meas)
             sector_preserved = abs(n_meas - float(n_elec)) < 1e-2
             if not sector_preserved:
@@ -2309,7 +2320,7 @@ def run_framed_experiment(
         "wall_time_s": elapsed,
         "certificate": {
             "energy_variance_per_spin2": (
-                float(var_phys) / float(max(1, sp.P * sp.P))
+                float(var_phys) / float(max(1, sp._remaining_modes() ** 2))
                 if isinstance(var_phys, (int, float))
                 else None
             ),

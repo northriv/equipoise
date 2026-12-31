@@ -2084,6 +2084,12 @@ class SpinModelSpec:
             return self.to_frustrated_2d_model().n_sites
         return 2 * self.l1 * self.l2
 
+    def _remaining_modes(self) -> int:
+        """`P` without the spins or electron modes of removed sites, by which values "per spin" are divided (`P` of a t-J lattice does not count them)."""
+        if self.is_tj_lattice:
+            return self.P
+        return self.P - len(self.vacancy_sites) * (2 if self.family in ("hubbard_1d", "hubbard_2d") else 1)
+
     def resolved_b_cubic(self) -> Tuple[float, float, float]:
         """Resolves `(Bx, By, Bz)` in spin axes (`[111]` Kitaev cubic frame for Kitaev families, Cartesian `(x, y, z)` otherwise)."""
         uses_kitaev_cubic = self.family in (
@@ -6359,7 +6365,7 @@ def run_experiment(
             obs = res.get("observables") or {}
             snap_now = active_node.take_snapshot()
             if snap_now.kind == "single_point" and isinstance(obs.get("sweep_energies"), (list, tuple)) and obs["sweep_energies"]:
-                se = np.asarray(obs["sweep_energies"], dtype=np.float64) / max(1.0, float(spec.P))
+                se = np.asarray(obs["sweep_energies"], dtype=np.float64) / max(1.0, float(spec._remaining_modes()))
                 active_node.update_python_payload(
                     kind="variational_sweeps",
                     n_trials=n_trials,
@@ -7715,7 +7721,7 @@ def _run_experiment_impl(
     # Remap local_sz / local_spins back to original site numbering for reordered graphs or vacancies (V16-93 / V18-16)
     _remap_spin_half_site_observables(spec, obs)
     var_val = obs.get("energy_variance")
-    var_ps2 = (float(var_val) / (p * p)) if (var_val is not None) else None
+    var_ps2 = (float(var_val) / spec._remaining_modes() ** 2) if (var_val is not None) else None
     elig_key = "camps" if chosen in ("camps_id", "camps_u1") else chosen
     if chosen == "ed":
         if spec.is_bosonic:
@@ -8885,7 +8891,7 @@ def _scan_parameter_impl(
                 _remap_spin_half_site_observables(sp, raw_stm_d)
                 ob = _clean_json_scalars(raw_stm_d)
                 var_v = ob.get("energy_variance")
-                var_ps2 = round(float(var_v) / (sp.P * sp.P), 12) if var_v is not None else None
+                var_ps2 = round(float(var_v) / sp._remaining_modes() ** 2, 12) if var_v is not None else None
                 cert = {
                     "hermitian_verified": True,
                     "hamiltonian_formula": sp.rendered_hamiltonian_formula(),

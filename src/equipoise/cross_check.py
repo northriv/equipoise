@@ -447,9 +447,7 @@ def _run_tj_solver(sp: SpinModelSpec, temps: np.ndarray, **options: Any) -> Tupl
 def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
     if sp.family != "heisenberg_xyz_chain" or str(sp.bc_x) != "open" or sp.vacancy_sites:
         return False, 0.0, 0
-    if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.hx, sp.hz, sp.h111)):
-        return False, 0.0, 0
-    if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.B_cubic or ())):
+    if np.any(np.abs(np.asarray(sp.resolved_b_cubic(), dtype=np.float64)) > 1.0e-12):  # the sum of all inputs of the field
         return False, 0.0, 0
     if any(abs(float(x or 0.0)) > 1.0e-12 for x in (sp.Dm or ())):
         return False, 0.0, 0
@@ -533,7 +531,7 @@ def compare_finite_t_solvers(
             and str(sp.bc_x) == "periodic"
             and str(sp.bc_y) == "periodic"
         )
-        if sp.family == "kitaev_honeycomb" and is_2d_torus:
+        if sp.family == "kitaev_honeycomb" and is_2d_torus and not sp.vacancy_sites:
             ana_k = analyze_model(sp)
             if ana_k["symmetries"]["plaquette_flux_conserved"] and abs(float(sp.kappa or 0.0)) <= 1.0e-12:
                 if int(sp.P) <= 18:
@@ -582,7 +580,7 @@ def compare_finite_t_solvers(
         try:
             if s_name == "free_xx_exact":
                 if not is_xx:
-                    msg_xx = "free_xx_exact requires an open zero-field 1D XX chain (Jx == Jy, Jz == 0)."
+                    msg_xx = "free_xx_exact requires an open zero-field 1D XX chain (Jx == Jy, Jz == 0) without Dm and vacancy_sites."
                     raise SolverRefusalError(msg_xx, {"requested_solver": s_name, "eligible": False, "reason": msg_xx})
                 g_row = sp.moment_g_tensor()[2]
                 rx = exact_xx_open_chain_thermodynamics(n_xx, temps, J_meV=j_xx_mev, g_zz=float(g_row[2]))
@@ -666,6 +664,9 @@ def compare_finite_t_solvers(
                 if sp.family != "kitaev_honeycomb" or not ana["symmetries"]["plaquette_flux_conserved"] or abs(float(sp.kappa or 0.0)) > 1.0e-12:
                     msg_kit = f"{s_name} requires pure zero-field 2D Kitaev honeycomb with [H, W_p] == 0."
                     raise SolverRefusalError(msg_kit, {"requested_solver": s_name, "eligible": False, "reason": msg_kit})
+                if sp.vacancy_sites:
+                    msg_vac = f"{s_name} knows only the complete honeycomb lattice; vacancy_sites is not supported."
+                    raise SolverRefusalError(msg_vac, {"requested_solver": s_name, "eligible": False, "reason": msg_vac})
                 if str(sp.bc_x) != "periodic" or str(sp.bc_y) != "periodic":
                     msg_bc = f"{s_name} comparison requires periodic torus boundary conditions."
                     raise SolverRefusalError(msg_bc, {"requested_solver": s_name, "eligible": False, "reason": msg_bc})

@@ -96,8 +96,9 @@ class FrameCandidateSpec:
 def _energy_unit_info(spec: SpinModelSpec, obs: Mapping[str, Any]) -> Tuple[str, int, float]:
     """Returns `(unit_label, unit_count, energy_per_unit)` consistently across ED and variational runs."""
     e_tot = float(obs["energy"])
+    n_left = max(1, int(spec.resolved_n_sites()) - (0 if spec.is_tj_lattice else len(spec.vacancy_sites)))
     if spec.family in ("kondo_lattice_1d", "periodic_anderson_1d"):
-        n_u = max(1, int(spec.resolved_n_sites()))
+        n_u = n_left
         return "cell", n_u, float(obs.get("energy_per_cell", e_tot / n_u))
     if (
         spec.is_fermionic
@@ -106,9 +107,9 @@ def _energy_unit_info(spec: SpinModelSpec, obs: Mapping[str, Any]) -> Tuple[str,
         or spec.is_bosonic
         or spec.is_spin1
     ):
-        n_u = max(1, int(spec.resolved_n_sites()))
+        n_u = n_left
         return "site", n_u, float(obs.get("energy_per_site", e_tot / n_u))
-    n_u = max(1, int(spec.P))
+    n_u = max(1, int(spec._remaining_modes()))
     return "spin", n_u, float(obs.get("energy_per_spin", e_tot / n_u))
 
 
@@ -469,7 +470,7 @@ def benchmark_frames(
         half_s, max_s = _extract_entropies(ob)
         var_ps2 = cert.get("energy_variance_per_spin2")
         if var_ps2 is None and isinstance(ob.get("energy_variance"), (int, float)):
-            var_ps2 = float(ob["energy_variance"]) / float(max(1, sp.P * sp.P))
+            var_ps2 = float(ob["energy_variance"]) / float(max(1, sp._remaining_modes() ** 2))
 
         f_par = ob.get("fermion_parity", ob.get("fermion_parity_expectation"))
         if isinstance(f_par, (int, float)):
@@ -667,7 +668,7 @@ def benchmark_frames(
 
     return {
         "family": sp.family,
-        "num_spins_or_modes": sp.P,
+        "num_spins_or_modes": sp._remaining_modes(),
         "hamiltonian_formula": sp.rendered_hamiltonian_formula(),
         "chi_max_equal": int(chi_max),
         "n_sweeps": int(n_sweeps),

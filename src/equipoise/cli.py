@@ -898,7 +898,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if ob.get(ok) is not None:
                     print(f"  {ok:15s} = {ob[ok]:.6f}")
             if ob.get("magic_m2") is not None:
-                print(f"  Magic M_2 / P   = {float(ob['magic_m2']) / spec.P:.6f}")
+                print(f"  Magic M_2 / P   = {float(ob['magic_m2']) / spec._remaining_modes():.6f}")
             if cert["cross_checks"]:
                 print(f"  Cross-checks    = {cert['cross_checks']}")
         return 0

@@ -819,6 +819,9 @@ def exact_kitaev_majorana_raman(
     if sp.bc_x != "periodic" or sp.bc_y != "periodic":
         msg = "Refusing free_majorana co-tree / torus Raman on open/cylinder boundary: requires periodic torus (bc_x='periodic', bc_y='periodic')."
         raise SolverRefusalError(msg, {"solver": "free_majorana_raman", "eligible": False, "reason": msg})
+    if sp.vacancy_sites:
+        msg = "Refusing free_majorana Raman with vacancy_sites: the co-tree gauge sectors are those of the complete honeycomb torus."
+        raise SolverRefusalError(msg, {"solver": "free_majorana_raman", "eligible": False, "reason": msg})
     b_cub = np.asarray(sp.resolved_b_cubic(), dtype=np.float64)
     if float(np.linalg.norm(b_cub)) > 1.0e-15 or abs(float(sp.kappa)) > 1.0e-15 or _spec_active_local_fields(sp) is not None:
         msg = "Refusing bipartite free_majorana Raman when magnetic field B != 0, local_fields != 0, or 3-spin kappa != 0."

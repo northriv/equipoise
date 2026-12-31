@@ -463,6 +463,72 @@ class TestRemovedSites(unittest.TestCase):
         self.assertAlmostEqual(found["energy"], levels[0], places=9)
         self.assertAlmostEqual(found["staggered_afm_structure_factor"], 3.0 * np.linalg.norm(staggered @ states[:, 0]) ** 2 / 5, places=8)  # a singlet
 
+    def test_methods_of_the_complete_honeycomb_lattice(self) -> None:
+        """The free-fermion methods of the Kitaev model know only the complete lattice. Asked for by name, they ignored `vacancy_sites`."""
+        from equipoise.cross_check import compare_finite_t_solvers
+        from equipoise.rixs_raman import compute_magnetic_raman
+
+        coupling, temperatures = (0.536, -0.592, -0.927), [13.2, 30.0]
+        pos, periods = ref.honeycomb(2, 2, True, True)
+        bonds = [(i, j, np.diag(np.eye(3)[ref.honeycomb_bond_flavor(d, i % 2 == 0)]) * coupling) for i, j, d in ref.bonds_by_distance(pos, periods, 1.0)]
+        self.assertEqual(len(bonds), 12)
+        torus = dict(family="kitaev_honeycomb", l1=2, l2=2, Kx=coupling[0], Ky=coupling[1], Kz=coupling[2], boundary="torus")
+        named = ("exact_full", "kitaev_majorana_exact", "majorana_qmc")
+        for gone in ((), (4,)):
+            cluster = ref.SpinCluster(8, bonds, vacancies=gone)
+            energy = [ref.thermal_scalars(cluster.eigh()[0], 1.0 / (ref.KB_MEV_PER_K * t))["U"] / cluster.n for t in temperatures]
+            spec = SpinModelSpec(**torus, vacancy_sites=gone)
+            for solvers in (None, named):
+                with self.subTest(gone=gone, solvers=solvers):
+                    found = compare_finite_t_solvers(spec, temperatures, solvers=solvers)
+                    used = {name for name, run in found.runs.items() if run["eligible"]}
+                    self.assertEqual(used >= set(named[1:]), not gone)
+                    self.assertEqual(found.all_consistent, solvers is None or not gone)  # one solver alone confirms nothing
+                    for name in used & set(named[:2]):
+                        np.testing.assert_allclose(found.runs[name]["u_meV"], energy, rtol=1e-9)
+            grid = dict(omegas_meV=[0.0, 1.0, 2.0], eta_broadening_meV=0.3)
+            with self.subTest(gone=gone, function="compute_magnetic_raman"):
+                exact = compute_magnetic_raman(spec, method="exact_lehmann", **grid).raman_intensity_per_meV
+                np.testing.assert_allclose(compute_magnetic_raman(spec, **grid).raman_intensity_per_meV, exact, rtol=1e-6)
+                if gone:
+                    self.assertRaisesRegex(ValueError, "vacancy_sites", compute_magnetic_raman, spec, method="free_majorana", **grid)
+
+    def test_framed_experiments(self) -> None:
+        """
+        `run_framed_experiment` returned the energy of the complete toric code, and broke off for the honeycomb lattices and the chain.
+        Exact: matrices of the remaining spins; the terms of the toric code commute, so each one that is left adds minus its coupling.
+        """
+        from equipoise.frame_benchmark import benchmark_frames
+        from equipoise.frames import run_framed_experiment
+
+        field, coupling = (0.1, -0.3, 0.2), np.diag([1.0, 0.4, -0.7])
+        pos, periods = ref.honeycomb(2, 2, True, True)
+        near = [(i, j, 0.3 * np.eye(3) - np.diag(np.eye(3)[ref.honeycomb_bond_flavor(d, i % 2 == 0)])) for i, j, d in ref.bonds_by_distance(pos, periods, 1.0)]
+        ring = [(i, i + 1, coupling) for i in range(4)] + [(0, 4, coupling)]
+        for given, gone, want in (
+            (dict(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=0.7), (1,), -2 * 1.0 - 2 * 0.7),  # a qubit belongs to two stars and two plaquettes
+            (dict(family="kitaev_heisenberg", l1=2, l2=2, J=0.3, K=-1.0, B_cubic=field, g_ab=1.0, g_c=1.0, boundary="torus"), (6,), ref.SpinCluster(8, near, field, vacancies=(6,))),
+            (dict(family="heisenberg_xyz_chain", n_sites=5, Jx=1.0, Jy=0.4, Jz=-0.7, bc_x="periodic", B_cubic=field), (0, 3), ref.SpinCluster(5, ring, field, vacancies=(0, 3))),
+            (dict(family="custom_spin_lattice", n_sites=5, custom_bonds=[{"u": i, "v": j, "J_tensor": a.tolist()} for i, j, a in ring], B_cubic=field), (2,), ref.SpinCluster(5, ring, field, vacancies=(2,))),
+        ):  # fmt: skip
+            spec = SpinModelSpec(**given, vacancy_sites=gone)
+            left = spec.P - len(gone)
+            want = want if isinstance(want, float) else float(want.eigh()[0][0])
+            with self.subTest(family=spec.family):
+                rough = run_framed_experiment(spec, chi_max=2, n_sweeps=1, n_trials=1)
+                report = benchmark_frames(spec, chi_max=16)
+                for found in (run_experiment(spec, solver="ed", compute_gap=False), run_framed_experiment(spec), run_framed_experiment(spec, "identity", post_solver="camps")):
+                    self.assertAlmostEqual(found["observables"]["energy"], want, places=8)
+                    self.assertAlmostEqual(found["observables"]["energy_per_spin"], want / left, places=8)
+                self.assertAlmostEqual(rough["certificate"]["energy_variance_per_spin2"], rough["observables"]["energy_variance"] / left**2, places=12)
+                self.assertEqual([report["num_spins_or_modes"], report["ed_reference"]["unit_count"]] + [c["unit_count"] for c in report["candidates"]], [left] * (2 + len(report["candidates"])))
+                self.assertTrue(all(abs(c["energy"] - want) < 1e-6 for c in report["candidates"]))
+        chain = dict(family="hubbard_1d", n_sites=3, bc_x="open", t=1.0, t_prime=0.4, U=3.0, n_up=1, n_down=1)
+        framed = run_framed_experiment(SpinModelSpec(**chain, vacancy_sites=(1,)))["observables"]
+        want = 1.5 - math.sqrt(1.5**2 + 4 * 0.4**2)  # two electrons on the two sites that are left
+        for key, value in (("energy", want), ("energy_per_site", want / 2), ("energy_per_spin", want / 4)):
+            self.assertAlmostEqual(framed[key], value, places=8)
+
     def test_electron_solvers_at_finite_temperature(self) -> None:
         from equipoise.tpq import run_fermion_ftlm_thermodynamics as ftlm
         from equipoise.tpq import run_fermion_tpq_thermodynamics as tpq
@@ -785,6 +851,18 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
         found = benchmark_purification_gauges(chain, [temperature], include_equal_time_standard=False)
         self.assertEqual(found["reference_kind"], "exact_full_ed")
         self.assertLess(max(r["max_abs_chi_zz_err_emu_mol"] for r in found["candidates"]), 1e-4 * want)
+
+    def test_free_fermions_know_no_field(self) -> None:
+        """The free fermions of the XX chain are its exact solution without a field. A field in the axes of the crystal was not seen."""
+        from equipoise.cross_check import compare_finite_t_solvers
+
+        chain = dict(family="heisenberg_xyz_chain", n_sites=4, Jx=1.0, Jy=1.0, Jz=0.0, bc_x="open")
+        for field in ({}, dict(hx=0.8), dict(hz=0.8), dict(h111=0.8), dict(B_cryst=(0.0, 0.0, 0.8)), dict(B_cryst=(0.8, 0.0, 0.0)), dict(B_spherical_cryst=(0.8, 0.0, 0.0))):
+            with self.subTest(field=field):
+                for solvers in (None, ("free_xx_exact", "exact_full")):
+                    found = compare_finite_t_solvers(SpinModelSpec(**chain, **field), [8.0], solvers=solvers)
+                    self.assertEqual("free_xx_exact" in found.runs and found.runs["free_xx_exact"]["eligible"], not field)
+                    self.assertEqual(found.all_consistent, solvers is None or not field)  # one solver alone confirms nothing
 
     def test_total_moment_of_the_spin_1_chain(self) -> None:
         """The total moment along z of a state is `sum_b g_zb <S_b>` with the g tensor of the moments; it had the g factor of the field term."""
