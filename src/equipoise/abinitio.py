@@ -4782,6 +4782,8 @@ class AbInitioMaterialModel:
         if self.van_vleck_chi_emu_per_mol is not None:
             dictionary["van_vleck_chi_emu_per_mol"] = self.van_vleck_chi_emu_per_mol.tolist()
         graph.spec_metadata = {"energy_unit": "meV", "operator_dictionary": dictionary}
+        if has_b:
+            graph.spec_metadata["B_cubic_T"] = [float(x) for x in b_t]
         return graph
 
     def to_spin_spec(

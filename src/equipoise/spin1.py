@@ -78,6 +78,10 @@ from .stm import (
 MAX_LOCAL_SECTOR_ED_DIM = 650_000
 #: The exact spin-1 solver enumerates all states of each half of the numbering, whatever the sector: at most 15 sites.
 MAX_SPIN1_HALF_DIM = 3 ** 15
+#: Levels closer than this to the ground energy, relative to it (at least 1), belong to the ground state.
+DEGENERATE = 1.0e-7
+#: The level above the ground state is given if a sector holds fewer ground states than this.
+MAX_GROUND_STATES = 16
 
 
 def _gram_qr_svd_tall(
@@ -1403,6 +1407,16 @@ class Spin1HaldaneChain:
             chain.pop()
         return chain
 
+    def _pieces(self) -> List[List[int]]:
+        """The connected parts of the chain, each with its sites in their order along the chain. A ring without removed sites is one part."""
+        gone, pieces = set(self.vacancy_sites), [[]]
+        for site in self._chain_left():
+            if site in gone:
+                pieces.append([])
+            else:
+                pieces[-1].append(site)
+        return [piece for piece in pieces if piece]
+
     def _package_correlation_summaries(
         self,
         *,
@@ -1443,7 +1457,8 @@ class Spin1HaldaneChain:
 
         # Bulk string order reference pair:
         #   - Periodic: antipodal separation (0, n // 2) averaged over all chord starts 0 .. n - 1 - n // 2
-        #   - Open: interior bulk window (n // 4, n - 1 - n // 4) eliminating open Spin-1/2 edge modes
+        #   - Open: interior bulk window (n // 4, n - 1 - n // 4) eliminating open Spin-1/2 edge modes; of the longest
+        #     piece if removed sites cut the chain, because there are no correlations between two pieces
         local_s2 = [0.0 if (i in gone) else 2.0 for i in range(n)]
         start_site = ((self.vacancy_sites[0] + 1) % n) if self.vacancy_sites else 0
         ordered_active = [
@@ -1478,14 +1493,14 @@ class Spin1HaldaneChain:
             i_b, j_b = 0, r_b
             str_bulk = float(np.mean([str_mat[i, i + r_b] for i in range(n - r_b)]))
             stag_zz_bulk = ((-1.0) ** r_b) * float(np.mean([zz_mat[i, i + r_b] for i in range(n - r_b)]))
-        elif ordered_active:
-            m_act = len(ordered_active)
-            i_b = ordered_active[(m_act // 4) if m_act >= 6 else 0]
-            j_b = ordered_active[(m_act - 1 - (m_act // 4)) if m_act >= 6 else (m_act - 1)]
+        elif len(longest := max(self._pieces(), key=len, default=[0])) > 1:
+            m_act = len(longest)
+            i_b = longest[(m_act // 4) if m_act >= 6 else 0]
+            j_b = longest[(m_act - 1 - (m_act // 4)) if m_act >= 6 else (m_act - 1)]
             str_bulk = float(str_mat[i_b, j_b])
             stag_zz_bulk = ((-1.0) ** abs(chain.index(j_b) - chain.index(i_b))) * float(zz_mat[i_b, j_b])
-        else:
-            i_b, j_b, str_bulk, stag_zz_bulk = 0, 0, 0.0, 0.0
+        else:  # free spins
+            i_b, j_b, str_bulk, stag_zz_bulk = longest[0], longest[0], 0.0, 0.0
 
         pkg: Dict[str, Any] = {
             "vacancy_sites": list(self.vacancy_sites),
@@ -1795,33 +1810,34 @@ class Spin1HaldaneChain:
             e0 = float(evals[0])
             psi0 = evecs[:, 0]
             e1 = float(evals[1]) if (compute_intra_gap and tot_dim >= 2) else None
+            next_level = next((float(e) for e in evals if e - e0 > DEGENERATE * max(1.0, abs(e0))), None) if compute_intra_gap else None
         else:
             # 2-pass Lanczos (zero M x tot_dim Krylov storage overhead!)
             rng = np.random.default_rng(int(seed))
             v_start = rng.standard_normal(tot_dim).astype(vec_dtype)
             v_start /= float(np.linalg.norm(v_start))
 
-            def run_two_pass_lanczos(v_init: np.ndarray, ortho_to: np.ndarray | None) -> Tuple[float, np.ndarray]:
-                v = v_init.copy()
-                if ortho_to is not None:
-                    v = v - np.vdot(ortho_to, v) * ortho_to
+            def run_two_pass_lanczos(v_init: np.ndarray, ortho_to: Sequence[np.ndarray] = ()) -> Tuple[float, np.ndarray]:
+                def rest(w: np.ndarray) -> np.ndarray:
+                    for known in ortho_to:
+                        w = w - np.vdot(known, w) * known
+                    return w
+
+                v = rest(v_init.copy())
                 v /= float(np.linalg.norm(v))
                 v_prev = np.zeros_like(v)
                 alphas: List[float] = []
                 betas: List[float] = []
                 b_prev = 0.0
-                n_it = min(max_iter, tot_dim - (1 if ortho_to is not None else 0))
+                n_it = min(max_iter, tot_dim - len(ortho_to))
                 for it in range(n_it):
                     w = matvec(v)
                     if it > 0:
                         w = w - b_prev * v_prev
-                    if ortho_to is not None:
-                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    w = rest(w)
                     a_k = float(np.real(np.vdot(v, w)))
                     alphas.append(a_k)
-                    w = w - a_k * v
-                    if ortho_to is not None:
-                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    w = rest(w - a_k * v)
                     b_k = float(np.linalg.norm(w))
                     if b_k < tol or it == n_it - 1:
                         break
@@ -1840,9 +1856,7 @@ class Spin1HaldaneChain:
                 y = ec_t[:, 0]
 
                 # Pass 2: reconstruct eigenvector in O(tot_dim) memory
-                v = v_init.copy()
-                if ortho_to is not None:
-                    v = v - np.vdot(ortho_to, v) * ortho_to
+                v = rest(v_init.copy())
                 v /= float(np.linalg.norm(v))
                 v_prev = np.zeros_like(v)
                 psi = float(y[0]) * v
@@ -1850,11 +1864,8 @@ class Spin1HaldaneChain:
                     w = matvec(v)
                     if ki > 0:
                         w = w - betas[ki - 1] * v_prev
-                    if ortho_to is not None:
-                        w = w - np.vdot(ortho_to, w) * ortho_to
-                    w = w - alphas[ki] * v
-                    if ortho_to is not None:
-                        w = w - np.vdot(ortho_to, w) * ortho_to
+                    w = rest(w)
+                    w = rest(w - alphas[ki] * v)
                     n_w = float(np.linalg.norm(w))
                     if n_w < 1e-15:
                         break
@@ -1864,13 +1875,13 @@ class Spin1HaldaneChain:
                 psi /= float(np.linalg.norm(psi))
                 return e_low, psi
 
-            e0, psi0 = run_two_pass_lanczos(v_start, ortho_to=None)
+            e0, psi0 = run_two_pass_lanczos(v_start)
             # Polish once for machine-precision residual
-            e0, psi0 = run_two_pass_lanczos(psi0 + 1e-6 * rng.standard_normal(tot_dim).astype(vec_dtype), ortho_to=None)
-            e1 = None
+            e0, psi0 = run_two_pass_lanczos(psi0 + 1e-6 * rng.standard_normal(tot_dim).astype(vec_dtype))
+            e1 = next_level = None
             if compute_intra_gap and tot_dim >= 2:
                 v1_init = rng.standard_normal(tot_dim).astype(vec_dtype)
-                e1_raw, psi1 = run_two_pass_lanczos(v1_init, ortho_to=psi0)
+                _, psi1 = run_two_pass_lanczos(v1_init, ortho_to=(psi0,))
                 # 2x2 Rayleigh-Ritz subspace projection
                 h_psi0 = matvec(psi0)
                 h_psi1 = matvec(psi1)
@@ -1883,10 +1894,16 @@ class Spin1HaldaneChain:
                 )
                 ev2, ec2 = np.linalg.eigh(0.5 * (h_sub + h_sub.conj().T))
                 e0 = float(ev2[0])
-                e1 = float(ev2[1])
-                psi0 = ec2[0, 0] * psi0 + ec2[1, 0] * psi1
-                psi0 = (np.real(psi0) if is_real else psi0)
-                psi0 /= float(np.linalg.norm(psi0))
+                e1 = next_level = float(ev2[1])
+                psi0, psi1 = (ec2[0, k] * psi0 + ec2[1, k] * psi1 for k in (0, 1))
+                psi0, psi1 = ((np.real(v) if is_real else v) / float(np.linalg.norm(v)) for v in (psi0, psi1))
+                ground = [psi0, psi1]
+                while next_level - e0 <= DEGENERATE * max(1.0, abs(e0)):  # another ground state of this sector
+                    if len(ground) == MAX_GROUND_STATES:
+                        next_level = math.nan
+                        break
+                    next_level, psi_k = run_two_pass_lanczos(rng.standard_normal(tot_dim).astype(vec_dtype), ortho_to=ground)
+                    ground.append(psi_k)
 
         h_psi0 = matvec(psi0)
         e_check = float(np.real(np.vdot(psi0, h_psi0)))
@@ -1913,6 +1930,8 @@ class Spin1HaldaneChain:
         return {
             "energy": e_check,
             "first_excited_intra": e1,
+            # The first level above the energy; `first_excited_intra` can be a second ground state. NaN if there are too many of them.
+            "next_level_intra": next_level,
             "energy_variance": var_e,
             "psi0": psi0,
             "blocks": blocks,
@@ -2122,7 +2141,8 @@ class Spin1HaldaneChain:
             * **Periodic Ring (`PBC`)**: `haldane_gap = E_0(S^z = 1) - E_0(S^z = 0)`.
             * **Open Chain (`OBC`)**:
               - `edge_triplet_splitting = |E_0(S^z = 1) - E_0(S^z = 0)|` (`0.0` at AKLT, `~ exp(-L/xi)` in Haldane),
-              - `haldane_gap = E_0(S^z = 2) - min(E_0(S^z = 0), E_0(S^z = 1))` (bulk magnon gap above 4-fold edge manifold),
+              - `haldane_gap = E_0(S^z = 2) - min(E_0(S^z = 0), E_0(S^z = 1))` (bulk magnon gap above 4-fold edge manifold);
+                of a chain that removed sites cut into pieces, the smallest one of the pieces,
               - `edge_sz_profile`, `edge_spin_left`, `edge_spin_right` (`-> +1/2` each in `S^z = +1`),
               - `spt_entanglement_spectrum_sz1` & `spt_entanglement_doublet_splitting` (exact 2-fold pairing in `S^z = +1`).
         """
@@ -2140,6 +2160,8 @@ class Spin1HaldaneChain:
             else None
         )
         haldane_gap: float | None = intra_gap
+        if not self.u1_sz_conserved and sol0["next_level_intra"] is not None:  # all states: ground states are not excitations
+            haldane_gap = None if math.isnan(sol0["next_level_intra"]) else float(sol0["next_level_intra"]) - e0
         edge_splitting: float | None = None
         edge_sz_profile: List[float] | None = None
         edge_spin_l_sz1: float | None = None
@@ -2171,7 +2193,7 @@ class Spin1HaldaneChain:
                 spt_spec_sz1 = sol1["entanglement_spectrum"]
                 if (self.n_sites - len(self.vacancy_sites)) % 2 == 0:
                     spt_doublet_split = _spt_doublet_splitting_from_spectrum(spt_spec_sz1)
-                if self.trinomial_sector_dim(self.n_sites - len(self.vacancy_sites), 2) <= 220_000:
+                if len(self._pieces()) == 1 and self.trinomial_sector_dim(self.n_sites - len(self.vacancy_sites), 2) <= 220_000:
                     sol2 = self._solve_bipartite_sector_lanczos(2, compute_intra_gap=False, seed=seed + 203)
                     haldane_gap = float(sol2["energy"]) - min(e0, e_sz1)
                 else:
@@ -2348,7 +2370,11 @@ class Spin1HaldaneChain:
         if obs.get("gap") is not None or (
             obs.get("sector_dimension") == 1 and "intra_sector_gap" in obs
         ):
-            if not unchecked:
+            if len(self._pieces()) > 1 and not (unchecked and abs(self.hz) > 1e-14):
+                obs["gap"], obs["haldane_gap"] = self._gaps_of_pieces(chi_max=int(obs.get("chi_max") or 32), seed=seed)
+                if sz0 != 0:
+                    obs["haldane_gap"] = obs["gap"]
+            elif not unchecked:
                 if is_mps and obs.get("intra_sector_gap") is None and self.trinomial_sector_dim(n_act, abs(sz0)) <= max_check_dim:
                     # The MPS run gives one state per sector; the second level of its own sector can be the lowest
                     # excitation (S^z = 0 member of the edge triplet for D < 0).
@@ -2360,9 +2386,18 @@ class Spin1HaldaneChain:
                 ]
                 if obs.get("intra_sector_gap") is not None:
                     all_ex.append(float(obs["intra_sector_gap"]))
-                deg_tol = 1.0e-7 * max(1.0, abs(e_ref_target))
+                deg_tol = DEGENERATE * max(1.0, abs(e_ref_target))
+                # Of a sector that holds a ground state as well, the next level counts. Without a field and `D` the sector S^z = 0
+                # contains a state of every multiplet, and otherwise the levels of S^z = -m are those of S^z = m.
+                shared = {0} if abs(self.hz) + abs(self.D) < 1.0e-14 else {abs(m) for m in levels if levels[m] - e_ref_target <= deg_tol}
+                for m in sorted(shared - ({abs(sz0)} if (obs.get("intra_sector_gap") or 0.0) > deg_tol else set())):
+                    sol_m = self._solve_bipartite_sector_lanczos(m, compute_intra_gap=True, seed=seed + 419 + m)
+                    if sol_m["next_level_intra"] is not None:
+                        all_ex.append(float(sol_m["next_level_intra"]) - float(sol_m["energy"]))
                 pos_ex = [g for g in all_ex if g > deg_tol]
-                if pos_ex:
+                if any(math.isnan(g) for g in all_ex):
+                    obs["gap"] = None
+                elif pos_ex:
                     obs["gap"] = float(min(pos_ex))
                 elif all_ex:
                     obs["gap"] = float(max(0.0, min(all_ex)))
@@ -2379,6 +2414,32 @@ class Spin1HaldaneChain:
             elif abs(self.hz) > 1e-14:
                 obs["gap"] = None
                 obs["haldane_gap"] = None
+
+    def _gaps_of_pieces(self, *, chi_max: int, seed: int) -> Tuple[float | None, float | None]:
+        """
+        `gap` and `haldane_gap` of a chain that removed sites cut into pieces: the smallest ones of the pieces, because a level of
+        the whole is a sum of their levels. `None` if that of a piece is not known.
+        """
+        first: List[float | None] = []
+        bulk: List[float | None] = []
+        for length in sorted({len(piece) for piece in self._pieces()}):
+            if length == 1:  # a free spin, which has no bulk
+                levels = np.linalg.eigvalsh(self.onsite_operator_3x3())
+                first.append(next((float(e - levels[0]) for e in levels if e - levels[0] > DEGENERATE), 0.0))
+                continue
+            piece = Spin1HaldaneChain(length, bc="open", J=self.J, beta_bq=self.beta_bq, D=self.D, hz=self.hz, sz_target=0)
+            for _ in range(2):  # in a field the second time in the sector of the lowest level
+                if self.trinomial_sector_dim(length, 0) <= 220_000:
+                    res = piece.exact_sector_ed(seed=seed)
+                else:
+                    res = run_spin1_mps(piece, chi_max=chi_max, compute_gap=True, compute_variance=False, seed=seed)
+                if not res.get("ground_state_missed") or res.get("lowest_sz_sector") is None:
+                    break
+                piece.sz_target = int(res["lowest_sz_sector"])
+            first.append(res["gap"])
+            bulk.append(res["haldane_gap"])
+        gap = None if None in first else min((g for g in first if g > 0.0), default=0.0)  # 0.0: all states of the piece are ground states
+        return gap, (None if not bulk or None in bulk else min(bulk))
 
     def exact_aklt_observables(self) -> Dict[str, Any]:
         """Evaluates exact observables on the analytical `chi = 2` (`OBC`) / `chi = 4` (`PBC`) AKLT MPS."""

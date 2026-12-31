@@ -1040,63 +1040,59 @@ class FrustratedSpin2DModel(SpecificationNotes):
     # ------------------------------------------------------------------
     # Exact Analytical Benchmark States (SS Dimer Singlet & Kagome Magnon Crystal)
     # ------------------------------------------------------------------
+    def _complete_dimers(self) -> List[Tuple[int, int]]:
+        """The dimers of which no site was removed."""
+        removed = set(self.vacancy_sites)
+        return [pair for pair in self.dimer_pairs if not removed & {*pair}]
+
     def verify_shastry_sutherland_dimer_singlet_eigenstate(self) -> Dict[str, Any]:
         """
         Analytically and numerically verifies that the orthogonal-dimer singlet product state
         `|Psi_SS> = bigotimes_{d=1}^{N_dimer} (|up, dn> - |dn, up>) / sqrt(2)` is an **exact
         zero-variance eigenstate** of `H_0` (`E_dimer = -(2*J_xy + J_z)/4 * N_dimer = -(3/4) J * N_dimer`)
         at zero DM and zero external field for arbitrary interdimer `J' / J` (ground state for `J' / J < 0.675`).
+
+        With removed sites, `N_dimer` counts the complete dimers. A spin that lost its partner is free beside the
+        singlets, whatever its state, unless it is coupled to another one; the ground state can then be lower than this state.
         """
         if self.family != "shastry_sutherland_2d":
             raise ValueError("verify_shastry_sutherland_dimer_singlet_eigenstate applies only to shastry_sutherland_2d.")
-        n_dimers = len(self.dimer_pairs)
-        complete_tiling = (2 * n_dimers == self.n_sites) and (len(self.vacancy_sites) == 0)
+        dimers = self._complete_dimers()
+        n_left = self.n_sites - len(set(self.vacancy_sites))
+        single = set(range(self.n_sites)) - set(self.vacancy_sites) - {x for pair in dimers for x in pair}
         e_single_dimer = -0.5 * self.J - 0.25 * self.Jz  # = -(3/4) J when Jz == J
-        e_analytic = float(n_dimers) * e_single_dimer
+        e_analytic = float(len(dimers)) * e_single_dimer
 
         # Exact dimer-pair singlet-annihilation audit:
         # Writing S_{u} = (S_+ + S_-)/2 and S_{v} = (S_+ - S_-)/2 on each dimer (where S_+ |s> == 0),
         # sum_{a in d1, b in d2} J_{ab} S_a . S_b annihilates |s>_{d1} (x) |s>_{d2} iff the S_-^{(1)} . S_-^{(2)}
         # coefficient (J_{u1,u2} - J_{u1,v2} - J_{v1,u2} + J_{v1,v2}) vanishes identically for every dimer pair!
-        adj_j: Dict[Tuple[int, int], Tuple[float, float]] = {}
+        # A spin w without a partner leaves a singlet alone iff J_{u,w} = J_{v,w}.
+        adj_j: Dict[Tuple[int, int], np.ndarray] = {}
         for b in self.bonds:
             if b.kind != "dimer":
-                adj_j[(b.u, b.v)] = (b.j_xy, b.j_z)
-                adj_j[(b.v, b.u)] = (b.j_xy, b.j_z)
+                adj_j[(b.u, b.v)] = adj_j[(b.v, b.u)] = np.array([b.j_xy, b.j_z])
+        units = [((u, 1.0), (v, -1.0)) for u, v in dimers] + [((w, 1.0),) for w in sorted(single)]
         max_triangle_imb = 0.0
-        dimer_verts = {x for pair in self.dimer_pairs for x in pair}
-        for i_d in range(n_dimers):
-            u1, v1 = self.dimer_pairs[i_d]
-            for j_d in range(i_d + 1, n_dimers):
-                u2, v2 = self.dimer_pairs[j_d]
-                juu = adj_j.get((u1, u2), (0.0, 0.0))
-                juv = adj_j.get((u1, v2), (0.0, 0.0))
-                jvu = adj_j.get((v1, u2), (0.0, 0.0))
-                jvv = adj_j.get((v1, v2), (0.0, 0.0))
-                max_triangle_imb = max(
-                    max_triangle_imb,
-                    abs(juu[0] - juv[0] - jvu[0] + jvv[0]),
-                    abs(juu[1] - juv[1] - jvu[1] + jvv[1]),
-                )
+        for i_d, first in enumerate(units):
+            for second in units[i_d + 1 :]:
+                left_over = sum(sa * sb * adj_j.get((a, b), np.zeros(2)) for a, sa in first for b, sb in second)
+                max_triangle_imb = max(max_triangle_imb, float(np.max(np.abs(left_over))))
         dm_norm = float(np.linalg.norm(self.Dm))
-        exact_eigenstate = bool(
-            complete_tiling
-            and len(dimer_verts) == self.n_sites
-            and max_triangle_imb <= 1.0e-13
-            and dm_norm <= 1.0e-14
-        )
+        site_fields = np.max(np.abs(self.local_hz)) + abs(self.pinning_field)  # a uniform field leaves singlets alone
+        exact_eigenstate = bool(dimers and max_triangle_imb <= 1.0e-13 and dm_norm <= 1.0e-14 and site_fields <= 1.0e-14)
 
-        # When N <= 20, explicitly construct |Psi_SS> in the S^z = 0 sector and measure ||H_0 |Psi_SS> - E |Psi_SS>||!
+        # When N <= 20, explicitly construct |Psi_SS> (spins without a partner up) and measure ||H_0 |Psi_SS> - E |Psi_SS>||!
         residual_norm: float | None = None
-        if exact_eigenstate and self.n_sites <= 20:
-            res_ed = self.exact_u1_sector_ed(n_down=self.n_sites // 2, evaluate_dimer_product_residual=True)
+        if exact_eigenstate and n_left <= 20:
+            res_ed = self.exact_u1_sector_ed(n_down=len(dimers), evaluate_dimer_product_residual=True)
             residual_norm = res_ed.get("dimer_singlet_eigenstate_residual_norm")
 
         return {
-            "num_dimers": n_dimers,
-            "complete_dimer_tiling": complete_tiling,
+            "num_dimers": len(dimers),
+            "complete_dimer_tiling": not single,
             "analytic_dimer_energy": e_analytic,
-            "analytic_dimer_energy_per_spin": e_analytic / float(max(1, self.n_sites - len(set(self.vacancy_sites)))),
+            "analytic_dimer_energy_per_spin": e_analytic / float(max(1, n_left)),
             "max_interdimer_triangle_imbalance": max_triangle_imb,
             "is_exact_zero_variance_eigenstate": exact_eigenstate,
             "numerical_eigenstate_residual_norm": residual_norm,
@@ -1794,14 +1790,14 @@ class FrustratedSpin2DModel(SpecificationNotes):
             szz_k_point, szz_stripe_max = self._evaluate_szz_structure_factors(szz_full, local_sz)
 
         dimer_res_norm: float | None = None
-        if evaluate_dimer_product_residual and self.family == "shastry_sutherland_2d" and 2 * len(self.dimer_pairs) == self.n_sites and nd == self.n_sites // 2:
+        if evaluate_dimer_product_residual and self.family == "shastry_sutherland_2d" and nd == len(self._complete_dimers()):
             # Construct exact dimer singlet product |Psi_SS> inside this bipartite sector
             psi_ss = np.zeros(dim, dtype=dtype)
             mask_a_low = (1 << na) - 1
-            amp_ss = (1.0 / math.sqrt(2.0)) ** len(self.dimer_pairs)
+            amp_ss = (1.0 / math.sqrt(2.0)) ** nd
             terms_ss: List[Tuple[int, float]] = [(0, amp_ss)]
             s2a = meta["site_to_act"]
-            for u_d, v_d in self.dimer_pairs:
+            for u_d, v_d in self._complete_dimers():
                 au_d, av_d = s2a[u_d], s2a[v_d]
                 nxt_ss: List[Tuple[int, float]] = []
                 for m_prev, c_prev in terms_ss:
@@ -2288,7 +2284,7 @@ def solve_magnetization_plateaus(
     else:
         from .lab import SpinModelSpec
 
-        sp = spec_or_model if isinstance(spec_or_model, SpinModelSpec) else SpinModelSpec.from_dict(spec_or_model)
+        sp = SpinModelSpec.of(spec_or_model)
         sp_resolved = sp
         if sp.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice"):
             base_mod = sp.to_frustrated_2d_model()
@@ -3136,7 +3132,7 @@ def scan_field_magnetization(
     """
     from .lab import SpinModelSpec, build_pauli_hamiltonian, run_experiment
 
-    base_sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(spec)
+    base_sp = SpinModelSpec.of(spec)
     ax = np.asarray(field_axis, dtype=np.float64).reshape(3)
     ax_nrm = float(np.linalg.norm(ax))
     if ax_nrm <= 1.0e-15:
@@ -3299,7 +3295,7 @@ def simulate_plateau_nmr_spectrum(
     else:
         from .lab import SpinModelSpec
 
-        sp = spec_or_model if isinstance(spec_or_model, SpinModelSpec) else SpinModelSpec.from_dict(spec_or_model)
+        sp = SpinModelSpec.of(spec_or_model)
         base_mod = sp.to_frustrated_2d_model()
 
     oya = audit_plateau_commensurability(base_mod, target_m_over_msat)
@@ -3526,18 +3522,23 @@ def simulate_plateau_nmr_spectrum(
         fwhm_MHz=fwhm_MHz,
     )
 
-    sym_note = (
-        f"Applied infinitesimal sublattice symmetry-breaking pinning_field = {pin_used:.4g} on periodic torus "
-        "to select a single broken-symmetry plateau crystal state out of the quasi-degenerate translational manifold "
-        "(pass pinning_field=0.0 to inspect the unsplit translationally symmetric torus average)."
-        if (abs(pin_used) > 0.0 and auto_pinned)
-        else (
+    uniform = is_full_torus and not mod_calc.vacancy_sites and not np.any(mod_calc.local_hz)
+    if abs(pin_used) > 0.0 and auto_pinned:
+        sym_note = (
+            f"Applied infinitesimal sublattice symmetry-breaking pinning_field = {pin_used:.4g} on periodic torus "
+            "to select a single broken-symmetry plateau crystal state out of the quasi-degenerate translational manifold "
+            + ("(pass pinning_field=0.0 to inspect the unsplit translationally symmetric torus average)." if uniform else "(pass pinning_field=0.0 for the state without it).")
+        )
+    elif abs(pin_used) > 1.0e-15 or not is_full_torus:
+        sym_note = f"Explicit pinning_field = {pin_used:.4g} used."
+    elif uniform:
+        sym_note = (
             "Unpinned periodic torus: exact translational symmetry [H, T_a] = 0 enforces uniform <S_i^z> = m; "
             "pass pinning_field > 0 (or open/cylinder boundaries) to resolve spontaneous superlattice NMR splitting."
-            if (is_full_torus and abs(pin_used) <= 1.0e-15)
-            else f"Explicit pinning_field = {pin_used:.4g} used."
         )
-    )
+    else:
+        cause = "Removed sites break" if mod_calc.vacancy_sites else "The fields of the single sites break"
+        sym_note = f"Unpinned periodic torus. {cause} its translational symmetry: <S_i^z> differs from site to site."
 
     return {
         "family": mod_calc.family,

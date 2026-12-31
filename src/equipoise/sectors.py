@@ -221,7 +221,7 @@ class SectorDecomposition:
         for `d = 2` spin-1/2 or `d = 3` Spin-1 lattice models, deterministically refusing
         via `SectorConservationError` whenever `[H, S_tot^z] != 0`.
         """
-        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
+        sp = _spec_in_user_site_order(SpinModelSpec.of(spec))
         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
         g_mat, vv_mat = _resolve_g_And_vv(
             sp,
@@ -675,7 +675,7 @@ class SectorDecomposition:
         pure-Kitaev zero-field point), deterministically raising `SectorConservationError` whenever
         `max_p ||[H, W_p]||_HS > tol`.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         if sp.family not in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
             raise SectorConservationError(
                 f"Kitaev Z_2 plaquette-flux decomposition requires honeycomb family, got {sp.family!r}."
@@ -1262,7 +1262,7 @@ class SectorDecomposition:
         """
         from .jkgamma import deduplicate_pauli_terms
 
-        sp = _spec_in_user_site_order(spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec)))
+        sp = _spec_in_user_site_order(SpinModelSpec.of(spec))
         e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
         g_mat, vv_mat = _resolve_g_And_vv(
             sp,
@@ -1418,7 +1418,7 @@ class SectorDecomposition:
         tol: float = 1.0e-12,
     ) -> "SectorDecomposition":
         """Dispatches automatically to `from_fermion_number`, `from_kitaev_flux`, or `from_u1_sz`."""
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         if sp.family in (
             "anderson_impurity_1d",
             "hubbard_1d",

@@ -95,6 +95,7 @@ from .units import (
     KB_MEV_PER_K,
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
+    read_observable,
 )
 
 _SYMMETRY_CPP_MOD: Any = None
@@ -1433,14 +1434,8 @@ def _discover_symmetries_impl(
     # Normalize input into SpinModelSpec
     if hasattr(model_or_spec, "to_spin_spec"):
         sp = model_or_spec.to_spin_spec(optimize_1d_ordering=False)
-    elif isinstance(model_or_spec, (CrystalSpinGraph, FermionGraphModel)):
-        sp = model_or_spec.to_spec()
-    elif isinstance(model_or_spec, SpinModelSpec):
-        sp = model_or_spec
-    elif isinstance(model_or_spec, Mapping):
-        sp = SpinModelSpec.from_dict(dict(model_or_spec))
     else:
-        raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r} for discover_symmetries.")
+        sp = SpinModelSpec.of(model_or_spec)
     sp = _spec_in_user_site_order(sp)
 
     e_unit, e_scale = _resolve_energy_scale_mev(sp, energy_unit)
@@ -2644,14 +2639,8 @@ def build_irrep_decomposition(
     t0 = time.perf_counter()
     if hasattr(model_or_spec, "to_spin_spec"):
         sp = model_or_spec.to_spin_spec(optimize_1d_ordering=False)
-    elif isinstance(model_or_spec, (CrystalSpinGraph, FermionGraphModel)):
-        sp = model_or_spec.to_spec()
-    elif isinstance(model_or_spec, SpinModelSpec):
-        sp = model_or_spec
-    elif isinstance(model_or_spec, Mapping):
-        sp = SpinModelSpec.from_dict(dict(model_or_spec))
     else:
-        raise TypeError(f"Unsupported model_or_spec type {type(model_or_spec)!r}.")
+        sp = SpinModelSpec.of(model_or_spec)
     sp = _spec_in_user_site_order(sp)
 
     disc = discover_symmetries(sp, energy_unit=energy_unit, tol=tol)
@@ -3932,6 +3921,7 @@ class SymmetryReducedSolver:
           covariantly into global crystal coordinates!
         """
         t_start = time.perf_counter()
+        observable = read_observable(observable)
         temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         if temps.size == 0 or np.any(temps <= 0.0):
             raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
@@ -3974,7 +3964,7 @@ class SymmetryReducedSolver:
         qs = q_def if q_vectors is None else _read_q_vectors(q_vectors, pos.shape[1])
 
         comp_names, comp_idxs = _resolve_component_indices(components)
-        is_mag_obs = str(observable).strip().lower().startswith("mag")
+        is_mag_obs = observable == "magnetic_moment"
         g_base_unaligned = dyn_dec.aligned_g_per_site[0] @ dyn_dec.discovery.u1_alignment_rotation_SO3.T
         g_al = dyn_dec.aligned_g_per_site[0] if is_mag_obs else dyn_dec.discovery.u1_alignment_rotation_SO3
         vv_full33 = dyn_dec.van_vleck_chi_emu_per_mol if is_mag_obs else np.zeros((3, 3), dtype=np.float64)

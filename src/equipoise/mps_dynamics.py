@@ -50,7 +50,7 @@ from .lattice_graph import CrystalSpinGraph
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
 from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
-from .units import coupling_unit, energy_to_mev
+from .units import coupling_unit, energy_to_mev, read_observable
 
 
 __all__ = [
@@ -357,13 +357,10 @@ def _build_pauli_site_coeffs(
     g_tensor_override: np.ndarray | None,
 ) -> np.ndarray:
     """Returns `(3 * P, 3)` matrix where row `alpha * P + j` holds `(c_x, c_y, c_z)` of `O_{j, alpha}`."""
-    obs = str(observable).strip().lower()
-    if obs.startswith("mag"):
+    if observable == "magnetic_moment":
         g_mat = _resolve_spin_g_tensor(sp, g_tensor_override, is_spin1=False)
-    elif obs in ("spin", "s"):
-        g_mat = np.eye(3, dtype=np.float64)
     else:
-        raise ValueError(f"Unsupported observable {observable!r}; expected 'spin' or 'magnetic_moment'.")
+        g_mat = np.eye(3, dtype=np.float64)
 
     # All `p` qubits in the compacted Hamiltonian are active physical spins (vacancies already removed).
     out = np.zeros((3 * p, 3), dtype=np.float64)
@@ -1452,6 +1449,7 @@ def run_zero_t_mps_dynamical_structure_factor(
     Jackson-damped Chebyshev-MPS (`method="chebyshev_mps"`) or symmetric 2-site Krylov TDVP (`method="tdvp2"`).
     """
     t0 = time.perf_counter()
+    observable = read_observable(observable)
     sp = _coerce_spin_half_spec(model)
     if (
         sp.is_spin1

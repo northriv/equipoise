@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 from .camps import pauli_table_locality_stats
 from .frames import (
+    _qubits_of_hamiltonian,
     IdentityFrame,
     UnitaryFrame,
     run_framed_experiment,
@@ -36,6 +37,7 @@ from .lab import (
     SolverRefusalError,
     SpinModelSpec,
     analyze_model,
+    _compact_pauli_table_vacancies,
     build_pauli_hamiltonian,
     run_experiment,
 )
@@ -340,7 +342,7 @@ def benchmark_frames(
     (`pauli_span_ratio`) are measured directly on `C^dag H_phys C`; pass `use_cpp=True` to benchmark
     the C++20 `Eigen`/`kamestm` kernels under the identical accuracy and wall-time protocol.
     """
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     analysis = analyze_model(sp)
     obs_keys = tuple(primary_observables or DEFAULT_PRIMARY_OBSERVABLES.get(sp.family, ()))
 
@@ -348,6 +350,8 @@ def benchmark_frames(
     init_pauli_stats: Dict[str, Any] | None = None
     try:
         h_init, _, _ = build_pauli_hamiltonian(sp)
+        if h_init.num_qubits > _qubits_of_hamiltonian(sp):  # some families leave the removed sites in the table
+            h_init, _, _ = _compact_pauli_table_vacancies(h_init, (), sp.vacancy_sites)
         init_pauli_stats = pauli_table_locality_stats(h_init)
     except ValueError:
         init_pauli_stats = None

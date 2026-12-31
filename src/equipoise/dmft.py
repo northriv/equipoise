@@ -927,7 +927,7 @@ def solve_finite_t_anderson_impurity(
 
     g_row = np.array([0.0, 0.0, 2.0])  # z row of the g tensor of the susceptibilities
     if spec is not None:
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         if sp.family != "anderson_impurity_1d":
             raise ValueError(f"Expected spec.family == 'anderson_impurity_1d', got {sp.family!r}")
         im = sp.to_impurity_model()

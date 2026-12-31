@@ -73,6 +73,7 @@ from .units import (
     MUB_GHZ_PER_T,
     convert_energy,
     energy_to_mev,
+    read_observable,
 )
 
 MUB_MHZ_PER_T: float = MUB_GHZ_PER_T * 1.0e3  # 13996.2449361 MHz / T
@@ -3015,7 +3016,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         bridge_warnings.append(coarse_msg)
         warnings.warn(coarse_msg, UserWarning, stacklevel=2)
 
-    is_mag_mom = str(getattr(dyn, "observable", "magnetic_moment")).strip().lower() == "magnetic_moment"
+    is_mag_mom = read_observable(getattr(dyn, "observable", "magnetic_moment")) == "magnetic_moment"
     g_res_raw = getattr(dyn, "_resolved_g_tensor", None)
     g_res_mat: np.ndarray | None = None
     if (not is_mag_mom) and g_res_raw is not None:

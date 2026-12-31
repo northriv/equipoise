@@ -84,6 +84,7 @@ from .units import (
     PLANCK_HBAR_J_S,
     coupling_unit,
     energy_to_mev,
+    read_observable,
 )
 
 # Exact reduced Planck constant in [meV * s]: hbar = 6.582119569...e-13 meV * s
@@ -996,10 +997,9 @@ def _build_local_observable_site_ops(
       - `observable == "spin"`: bare dimensionless spin operators `S_{j,alpha}` (`S = 1/2` or `S = 1`) on the axes of the
         specification.
     """
-    obs_norm = str(observable).strip().lower()
     n = ext.num_sites
     d = ext.local_space.dim
-    if obs_norm in ("magnetic_moment", "moment", "dipole", "mu_b"):
+    if read_observable(observable) == "magnetic_moment":
         if all(len(ext.mag_site_ops_muB[a]) == n for a in range(3)):
             return (
                 [m.copy() for m in ext.mag_site_ops_muB[0]],
@@ -1010,25 +1010,23 @@ def _build_local_observable_site_ops(
             "Local real-time correlation engine requires 1-body local magnetic-moment operators "
             "(physical_frame must be None / IdentityFrame)."
         )
-    if obs_norm in ("spin", "s"):
-        ops_loc = getattr(ext.local_space, "operators", None) or {}
-        if "Sx" in ops_loc and "Sy" in ops_loc and "Sz" in ops_loc:
-            sx = np.asarray(ops_loc["Sx"], dtype=np.complex128)
-            sy = np.asarray(ops_loc["Sy"], dtype=np.complex128)
-            sz = np.asarray(ops_loc["Sz"], dtype=np.complex128)
-        else:
-            spin_s = 0.5 * float(d - 1)
-            sm = spin_matrices(spin_s)
-            sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
-        _ = spec
-        if ext.spin_frame is not None:
-            sx, sy, sz = (row[0] * sx + row[1] * sy + row[2] * sz for row in ext.spin_frame)
-        return (
-            [sx.copy() for _ in range(n)],
-            [sy.copy() for _ in range(n)],
-            [sz.copy() for _ in range(n)],
-        )
-    raise ValueError(f"Unknown observable {observable!r}; expected 'magnetic_moment' or 'spin'.")
+    ops_loc = getattr(ext.local_space, "operators", None) or {}
+    if "Sx" in ops_loc and "Sy" in ops_loc and "Sz" in ops_loc:
+        sx = np.asarray(ops_loc["Sx"], dtype=np.complex128)
+        sy = np.asarray(ops_loc["Sy"], dtype=np.complex128)
+        sz = np.asarray(ops_loc["Sz"], dtype=np.complex128)
+    else:
+        spin_s = 0.5 * float(d - 1)
+        sm = spin_matrices(spin_s)
+        sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
+    _ = spec
+    if ext.spin_frame is not None:
+        sx, sy, sz = (row[0] * sx + row[1] * sy + row[2] * sz for row in ext.spin_frame)
+    return (
+        [sx.copy() for _ in range(n)],
+        [sy.copy() for _ in range(n)],
+        [sz.copy() for _ in range(n)],
+    )
 
 
 # ============================================================================
@@ -1766,7 +1764,7 @@ class FiniteTDynamicsResult:
         re-running real-time evolution (contracting the full 3x3 `S_{ab}(q, omega_0; T)` tensor
         by default when available, or diagonal-only when `use_off_diagonal_correlations=False`).
         """
-        is_mag_obs = str(self.observable).strip().lower().startswith("mag")
+        is_mag_obs = read_observable(self.observable) == "magnetic_moment"
         g_spin = None if is_mag_obs else (
             self._resolved_g_tensor if self._resolved_g_tensor is not None else 2.0 * np.eye(3, dtype=np.float64)
         )
@@ -2296,8 +2294,9 @@ def exact_lehmann_dynamical_spin_correlations(
     `chi''_{ab}(q, omega; T)`, and SI-unit-converted tensorial Moriya NMR `1 / T_1(T)` [`s^-1`].
     """
     t0 = time.perf_counter()
+    observable = read_observable(observable)
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
-    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    sp = spec if is_custom_lme else SpinModelSpec.of(spec)
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
@@ -2503,7 +2502,7 @@ def exact_lehmann_dynamical_spin_correlations(
     gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
     gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
 
-    is_mag_obs = str(observable).strip().lower().startswith("mag")
+    is_mag_obs = observable == "magnetic_moment"
     vv_full33 = np.asarray(ext.van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3) if is_mag_obs else np.zeros((3, 3))
     vv_diag = np.array([float(vv_full33[ax, ax]) for ax in comp_idxs], dtype=np.float64)
     gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
@@ -2779,8 +2778,9 @@ def run_finite_t_spin_dynamics(
         finite-cluster `(N, eta_broadening_meV)` broadening sensitivity on discrete spectra.
     """
     t0 = time.perf_counter()
+    observable = read_observable(observable)
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
-    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    sp = spec if is_custom_lme else SpinModelSpec.of(spec)
     temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps_in.size == 0 or not np.all(np.isfinite(temps_in)) or np.any(temps_in <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of finite strictly positive temperatures [K].")
@@ -3150,7 +3150,7 @@ def run_finite_t_spin_dynamics(
         gw_loc_sel = np.stack([gw_loc_map[ax] for ax in comp_idxs], axis=1)
         gw_st_sel = np.stack([gw_spacetime_map[ax] for ax in comp_idxs], axis=1)
 
-        is_mag_obs = str(observable).strip().lower().startswith("mag")
+        is_mag_obs = observable == "magnetic_moment"
         vv_full33 = (
             np.asarray(ext.van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
             if is_mag_obs

@@ -31,6 +31,7 @@ and variational backends without duplicating physics engines:
 
 from __future__ import annotations
 
+import cmath
 from dataclasses import dataclass, field, fields as _spec_fields, replace
 import datetime
 import json
@@ -38,7 +39,7 @@ import math
 import pathlib
 import platform
 import time
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -110,7 +111,7 @@ from .stm import (
     bind_scan_point_index,
     scoped_solver_run,
 )
-from .units import noted_g_tensors, single_g_tensor
+from .units import MUB_MEV_PER_T, coupling_unit, energy_to_mev, field_in_tesla, noted_g_tensors, single_g_tensor
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -530,6 +531,16 @@ _NAMES_OF_ONE_INPUT = (
 )  # fmt: skip
 _SECOND_NAMES = {second: first for first, second in _NAMES_OF_ONE_INPUT[:-1]}
 
+# The families in which `vacancy_sites` can remove sites; the others refuse them
+_WITH_VACANCIES = (
+    "heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice", "kitaev_honeycomb",
+    "kitaev_heisenberg", "jkgamma_j3", "toric_code_2d", "hyperhoneycomb_3d", "spin1_haldane_chain", "hubbard_1d", "hubbard_2d",
+    "tv_chain_1d", "tj_lattice",
+)  # fmt: skip
+
+# The inputs of the uniform field term
+_FIELD_INPUTS = {"B_cubic", "hx", "hy", "hz", "h111", "B_cryst", "B_spherical_cryst", "mu_b", "g_ab", "g_c"}
+
 # The inputs that are whole numbers
 _WHOLE_NUMBERS = (
     "l1", "l2", "l3", "num_spins", "n_sites", "n_up", "n_down", "n_elec", "n_holes", "n_max", "n_bosons", "two_sz", "n_layers",
@@ -663,6 +674,11 @@ class SpinModelSpec:
     _given: Any = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        if not isinstance(self._given, _GivenInputs) or self._given.values is not None:  # the constructor that `@dataclass` gives a subclass
+            passed = {f.name: getattr(self, f.name) for f in _spec_fields(SpinModelSpec)}
+            if self._given is None:  # it does not say which inputs were given: those that differ from the default
+                passed = {f.name: passed[f.name] for f in _spec_fields(SpinModelSpec) if not _same_spec_field_value(passed[f.name], f.default)}
+            return _construct_spec(self, passed)
         self.metadata = dict(self.metadata) if isinstance(self.metadata, Mapping) else {}
         fam_key = str(self.family).strip().lower().replace("-", "_")
         if fam_key not in MODEL_ALIASES:
@@ -781,14 +797,8 @@ class SpinModelSpec:
                 float(self.B_spherical_cryst[2]),
             )
         if self.is_tj_lattice and self.custom_bonds is None and self.custom_hoppings is None:
-            init_exp_tj = self._effective_explicit_keys()
-            if (
-                not ({"J", "J_dimer"} & init_exp_tj)
-                and "U" not in init_exp_tj
-                and abs(float(self.J)) < 1.0e-15
-                and not bool((self.metadata or {}).get("allow_zero_J", False))
-            ):
-                self.J = 0.4
+            if not {"J", "J_dimer"} & given and abs(float(self.J)) < 1.0e-15 and not bool(self.metadata.get("allow_zero_J", False)):
+                self.J = 4.0 * float(self.t) ** 2 / float(self.U) if "U" in given and self.U > 0.0 else 0.4
         elif (
             self.family in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d")
             and "J" not in given
@@ -801,11 +811,9 @@ class SpinModelSpec:
             self.family == "spin1_haldane_chain"
             and not ({"J", "J_dimer"} & given)
             and abs(float(self.J)) < 1.0e-15
-            and self.Jx is None
-            and self.Jy is None
-            and self.Jz is None
+            and (self.Jz is None or (self.Jx, self.Jy) != (None, None))
         ):
-            self.J = 1.0
+            self.J = float(next((j for j in (self.Jx, self.Jy) if j is not None), 1.0))
         if self.family in (
             "heisenberg_xyz_chain", "triangular_2d", "kagome_2d", "shastry_sutherland_2d", "custom_spin_lattice",
             "kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "hyperhoneycomb_3d", "toric_code_2d",
@@ -897,6 +905,13 @@ class SpinModelSpec:
                         f"{'x'.join(str(x) for x in (self.l1, self.l2, self.l3)[: 3 if self.family == 'hyperhoneycomb_3d' else 2])} unit cells; "
                         "specify l1 and l2 explicitly."
                     )
+        if self.vacancy_sites and self.family in _WITH_VACANCIES:
+            n_all = self._sites_with_removed()
+            outside = [v for v in self.vacancy_sites if not 0 <= v < n_all]
+            if outside:
+                raise ValueError(f"vacancy site {outside[0]} out of range [0, {n_all})")
+            if len(self.vacancy_sites) == n_all:
+                raise ValueError(f"All {n_all} sites were removed by vacancy_sites={list(self.vacancy_sites)}.")
         if self.family == "kitaev_honeycomb":
             if has_j:
                 raise ValueError(
@@ -1091,6 +1106,14 @@ class SpinModelSpec:
             param_note = f"Parameter(s) {', '.join(unused_params)} are not used by family={self.family!r} and will be ignored."
             self._unused_input_notes = (*self._unused_input_notes, param_note)
             _warnings.warn(param_note, UserWarning, stacklevel=2)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        """A field that is set later is a change of the given inputs, as in `dataclasses.replace`: it acts, or it is refused."""
+        given = self.__dict__.get("_given")
+        if isinstance(given, _GivenInputs) and given.values is not None and (name in given.values or name == "metadata"):
+            self.__dict__.update(replace(self, **{name: value}).__dict__)
+        else:  # during the construction, or not an input
+            object.__setattr__(self, name, value)
 
     def _effective_explicit_keys(self) -> set[str]:
         """Names of the inputs that were given, by the constructor, by a saved specification or by a copy with changes."""
@@ -1601,9 +1624,9 @@ class SpinModelSpec:
             )
             compacted_tj._has_explicit_positions = placed
             compacted_tj.site_hz = np.asarray(base_m.site_hz, dtype=np.float64)[act_sites].copy()
-            compacted_tj._orig_site_indices = list(act_sites)  # type: ignore[attr-defined]
-            compacted_tj._orig_dims = (base_m.lx, base_m.ly, base_m.n_layers)  # type: ignore[attr-defined]
-            compacted_tj._was_custom_graph = was_custom  # type: ignore[attr-defined]
+            compacted_tj._orig_site_indices = list(act_sites)
+            if not was_custom:
+                compacted_tj._mark_as_left(base_m, act_sites)
             return compacted_tj
 
         custom_tj = bool(meta.get("custom_tj_mode", False)) or self.custom_hoppings is not None or self.custom_bonds is not None
@@ -1672,16 +1695,10 @@ class SpinModelSpec:
             )
 
         lx, ly, nl = self.resolved_tj_dims()
-        if {"J", "J_dimer"} & eff_exp or bool(meta.get("allow_zero_J", False)):
-            j_val = float(self.J)
-        elif "U" in eff_exp and self.U > 0.0:
-            j_val = 4.0 * (float(self.t) ** 2) / float(self.U)
-            if u_par_f is None:
-                u_par_f = float(self.U)
-        elif abs(self.J) > 1.0e-15:
-            j_val = float(self.J)
-        else:
-            j_val = 0.4
+        j_given = {"J", "J_dimer"} & eff_exp or bool(meta.get("allow_zero_J", False))
+        if u_par_f is None and not j_given and "U" in eff_exp and self.U > 0.0:  # then J = 4 t^2 / U
+            u_par_f = float(self.U)
+        j_val = float(self.J)
         jp_val = 0.0 if self.J_prime is None else float(self.J_prime)
         if nl >= 2:
             tp_val: float | None = float(self.t_perp) if self.t_perp is not None else 0.8
@@ -2085,6 +2102,17 @@ class SpinModelSpec:
             return self.to_frustrated_2d_model().n_sites
         return 2 * self.l1 * self.l2
 
+    def _sites_with_removed(self) -> int:
+        """The sites of the lattice, removed ones included."""
+        if self.is_tj_lattice:
+            return self.to_tj_model().n_sites + len(self.vacancy_sites) if self._tj_from_bond_list() else math.prod(self.resolved_tj_dims())
+        if self.is_custom_spin_lattice:
+            return self._number_of_custom_spins()
+        if self.is_frustrated_2d_spin:
+            l1, l2 = self.resolved_frustrated_2d_dims()
+            return self._preset_sites() or l1 * l2 * {"kagome_2d": 3, "shastry_sutherland_2d": 4}.get(self.family, 1)
+        return self.resolved_n_sites()
+
     def _remaining_modes(self) -> int:
         """`P` without the spins or electron modes of removed sites, by which values "per spin" are divided (`P` of a t-J lattice does not count them)."""
         if self.is_tj_lattice:
@@ -2133,6 +2161,21 @@ class SpinModelSpec:
             by += c
             bz += c
         return (bx, by, bz)
+
+    def applied_field_tesla(self, energy_scale_meV: float, g_tensors: np.ndarray) -> np.ndarray:
+        """
+        The applied field in T on the axes of the magnetic moments, whose g tensors are given (one, or one for each remaining spin):
+        `B_cubic` and its other names where `mu_b` is the Bohr magneton in meV/T, else the field that acts on the spins like the field term.
+        """
+        field = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
+        to_meV = float(energy_scale_meV) * float(self.mu_b)
+        if np.any(field) and abs(to_meV / MUB_MEV_PER_T - 1.0) < 1.0e-3:
+            return field
+        on_spins = to_meV * (field @ self.resolved_g_tensor())
+        if g_tensors.ndim == 3 and self.is_custom_spin_lattice and not np.allclose(g_tensors, g_tensors[0], rtol=0.0, atol=1.0e-12):
+            graph = self.to_spin_graph()  # a field on spins with g tensors of their own can only be given as site fields
+            on_spins = on_spins + float(energy_scale_meV) * np.delete(np.asarray(graph.local_fields), graph.vacancy_sites, axis=0)
+        return field_in_tesla(on_spins, g_tensors, self.metadata.get("B_cubic_T"))
 
     def resolved_g_tensor(self) -> np.ndarray:
         if isinstance(self.metadata, Mapping) and self.metadata.get("g_tensor_override") is not None:
@@ -2915,8 +2958,6 @@ class SpinModelSpec:
         return items
 
     def to_dict(self) -> Dict[str, Any]:
-        if any(not _same_spec_field_value(getattr(self, name), value) for name, value in self._given.values.items()):
-            return replace(self).to_dict()  # a field was set after the construction: another given input
         out = {
             "family": self.family,
             "P": self.P,
@@ -3027,6 +3068,19 @@ class SpinModelSpec:
         return {**out, "metadata": meta_out}
 
     @classmethod
+    def of(cls, model: Any) -> "SpinModelSpec":
+        """The specification itself, the one of a model object with `to_spec()`, or the one that a dictionary describes."""
+        if isinstance(model, SpinModelSpec):
+            return model
+        if callable(getattr(model, "to_spec", None)):
+            return model.to_spec()
+        if isinstance(model, Mapping):
+            return cls.from_dict(dict(model))
+        raise TypeError(
+            f"Expected a SpinModelSpec, a dictionary of its inputs or a model object with to_spec(), got {type(model).__name__}."
+        )
+
+    @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SpinModelSpec":
         """
         The specification of a dictionary that was written by hand, by `to_dict` or by `dataclasses.asdict`. In a saved one, entries that were
@@ -3130,6 +3184,9 @@ class SpinModelSpec:
         if "family" not in saved:  # an older version, which did not record everything that was given
             import warnings
 
+            if before.get("n_layers") and _canonical_family(name_in) in ("tj_lattice", "multilayer_hubbard_2d"):
+                inputs.setdefault("n_layers", before["n_layers"])  # often from the name, as `bilayer_tj`, which it does not hold
+
             with warnings.catch_warnings():  # the finished specification repeats them
                 warnings.simplefilter("ignore")
                 spec = cls(**inputs, metadata=dict(metadata))
@@ -3160,7 +3217,8 @@ class SpinModelSpec:
 
         Besides the numbers among the inputs, `Bx`, `By`, `Bz` are the components of `B_cubic`, `Ba`, `Bb`, `Bc` (or `Bc_star`) those of
         `B_cryst`, and `Dx`, `Dy`, `Dz` those of `Dm`. All other inputs stay as they are, among them the other names of the magnetic field:
-        their fields add up.
+        their fields add up. Two inputs take the place of others, beside which they would not act: `n_holes` that of the number of electrons
+        (and the reverse), and `delta_eps_inner` that of the `layer_potentials` of three layers.
         """
         p = param_name.strip()
         if self.is_custom_spin_lattice and p in (
@@ -3332,6 +3390,10 @@ def _same_spec_field_value(a: Any, b: Any) -> bool:
 
 
 _TJ_INPUTS_IN_METADATA = ("n_holes", "alpha_nn", "include_three_site", "three_site_scale", "U_parent")  # accepted there as well
+_NUMBERS_IN_METADATA = (
+    "local_fields", "layer_fields", "onsite_potentials", "U_onsite", "g_tensor_override", "moment_g_tensor", "site_g_tensors",
+    "custom_exchange_bonds", "custom_density_bonds", *_TJ_INPUTS_IN_METADATA,
+)  # fmt: skip
 
 
 def _with_changes(given: _GivenInputs, changes: Mapping[str, Any], metadata: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -3377,16 +3439,51 @@ def _with_changes(given: _GivenInputs, changes: Mapping[str, Any], metadata: Map
 _orig_spin_model_spec_init = SpinModelSpec.__init__
 
 
+def _collected(value: Any) -> Any:
+    """A set, a range or an iterator as a tuple: it could change, or be used up, before a copy reads it again."""
+    known = isinstance(value, (str, Mapping, list, tuple, np.ndarray, _GivenInputs))
+    return value if known or not hasattr(value, "__iter__") else tuple(value)
+
+
+def _not_finite(value: Any) -> Tuple[str, Any] | None:
+    """Place and value of the first number in `value` that is not finite."""
+    if isinstance(value, (float, complex, np.floating, np.complexfloating)):
+        return None if cmath.isfinite(value) else ("", value)
+    if isinstance(value, np.ndarray):
+        value = value.tolist()
+    entries = value.items() if isinstance(value, Mapping) else enumerate(value) if isinstance(value, (list, tuple)) else ()
+    for key, entry in entries:
+        found = _not_finite(entry)
+        if found is not None:
+            return f"[{key!r}]{found[0]}", found[1]
+    return None
+
+
+def _refuse_not_finite(name: str, value: Any) -> None:
+    """A coupling that is not a number would be left out without a word: every comparison with it is false."""
+    found = _not_finite(value)
+    if found is not None:
+        raise ValueError(f"{name}{found[0]}={found[1]!r} is not a finite number.")
+
+
 def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any) -> None:
     """The constructor, which records the inputs that were given. `dataclasses.replace` calls it with all fields and the record."""
-    infos = _spec_fields(self)
-    names = [f_info.name for f_info in infos]
+    names = [f_info.name for f_info in _spec_fields(SpinModelSpec)]
     if len(args) > len(names) or {*names[: len(args)]} & {*kwargs} or {*kwargs} - {*names}:
         _orig_spin_model_spec_init(self, *args, **kwargs)  # raises the TypeError of a wrong call
-    passed = {**dict(zip(names, args)), **kwargs}
+    _construct_spec(self, {**dict(zip(names, args)), **kwargs}, _orig_spin_model_spec_init)
+
+
+def _construct_spec(self: SpinModelSpec, passed: Mapping[str, Any], constructor: Callable[..., None] | None = None) -> None:
+    """Fills in `self` from the passed fields and records them. A subclass made by `@dataclass` has its own `constructor`, which ran before."""
+    infos = _spec_fields(SpinModelSpec)
+    names = [f_info.name for f_info in infos]
+    passed = {name: _collected(value) for name, value in passed.items()}
     record, metadata = passed.pop("_given", None), passed.pop("metadata", None)
     if isinstance(record, Mapping):  # from `dataclasses.asdict`
         record = _GivenInputs(**record)
+    elif isinstance(record, (list, tuple)):  # from `dataclasses.astuple`
+        record = _GivenInputs(*record)
     meta = dict(metadata) if isinstance(metadata, Mapping) else {}
     for name in ("explicit_keys", "_saved_values"):  # they describe a saved specification
         meta.pop(name, None)
@@ -3401,7 +3498,8 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
             # copied from a specification without a g factor, whose moments have g = 2
             and not (name in ("g_ab", "g_c") and isinstance(value, _DefaultFloat))
         }
-    inputs = {name: value if name in _LONG_LISTS else _plain_value(value) for name, value in inputs.items()}
+    keep = {name for name in _LONG_LISTS if name not in ("custom_bonds", "custom_hoppings") or not isinstance(inputs.get(name), np.ndarray)}
+    inputs = {name: value if name in keep else _plain_value(value) for name, value in inputs.items()}
     inputs = {name: tuple(value) if isinstance(value, list) and name not in _LONG_LISTS else value for name, value in inputs.items()}
     name_in, others = _family_key(inputs.get("family", type(self).family)), {}
     by_name = ("n_layers",) if name_in in _LAYERS_OF_NAME else ()
@@ -3411,7 +3509,15 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
         if name not in inputs and meta.get(name) is not None:
             others[name] = meta[name]
     hinted = "tj_dim_hint" in meta
-    _orig_spin_model_spec_init(self, **others, **inputs, metadata=meta, _given=_GivenInputs(inputs, by_name))
+    for name, value in (*inputs.items(), *((f"metadata[{key!r}]", meta.get(key)) for key in _NUMBERS_IN_METADATA)):
+        _refuse_not_finite(name, value)
+    self.__dict__["_given"] = None  # a finished record would take the assignments below as changes
+    first = _GivenInputs(inputs, by_name)
+    if constructor is not None:
+        constructor(self, **others, **inputs, metadata=meta, _given=first)
+    else:
+        self.__dict__.update({info.name: {**others, **inputs}.get(info.name, info.default) for info in infos}, metadata=meta, _given=first)
+        SpinModelSpec.__post_init__(self)
 
     values = {name: getattr(self, name) for name in names if name not in ("metadata", "_given")}
     for name, value in values.items():
@@ -3422,6 +3528,10 @@ def _tracked_spin_model_spec_init(self: SpinModelSpec, *args: Any, **kwargs: Any
     inputs.update({name: values[name] for name in _LONG_LISTS if name in inputs})  # an entry that is changed in place counts in a copy
     markers = {} if hinted or "tj_dim_hint" not in self.metadata else {"tj_dim_hint": self.metadata["tj_dim_hint"]}
     self._given = _GivenInputs(inputs, by_name, values, markers)
+    if record is not None and self.metadata.get("B_cubic_T") is not None and _FIELD_INPUTS & {*changes}:  # it notes the field in T
+        tensors = noted_g_tensors(self.metadata)
+        field_T = self.applied_field_tesla(energy_to_mev(1.0, coupling_unit(self)), self.moment_g_tensor() if tensors is None else tensors)
+        self.metadata["B_cubic_T"] = [float(x) for x in field_T]
 
 
 SpinModelSpec.__init__ = _tracked_spin_model_spec_init  # type: ignore[method-assign]
@@ -4237,6 +4347,7 @@ def build_pauli_hamiltonian(spec: SpinModelSpec) -> Tuple[PauliSumTable, PauliSu
     For `hyperhoneycomb_3d` at large `L` (`P > 256`), builds the exact spin-1/2 Kitaev bond table
     directly from `KitaevHyperhoneycomb3D.bonds`.
     """
+    spec = SpinModelSpec.of(spec)
     fam = spec.family
     b_cub = spec.resolved_b_cubic()
     g_ten = spec.resolved_g_tensor()
@@ -4919,7 +5030,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
     if isinstance(spec, Mapping):
         if "shell" in spec and "family" not in spec:
             return SingleIonSpec.from_dict(spec).analyze()
-        spec = SpinModelSpec.from_dict(spec)
+    spec = SpinModelSpec.of(spec)
     if spec.is_bosonic:
         bm = spec.to_boson_model()
         n_s = bm.n_sites
@@ -5367,6 +5478,7 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
     h_tab, p_tab, _ = build_pauli_hamiltonian(spec)
     p = int(h_tab.num_qubits)
     p_left = int(spec._remaining_modes())  # some tables keep the modes of removed sites
+    p_mps = p if spec.is_fermionic else p_left  # a removed site of an electron model stays in the chain of tensors as an empty one
     b_cub = spec.resolved_b_cubic()
     b_norm = math.sqrt(b_cub[0] ** 2 + b_cub[1] ** 2 + b_cub[2] ** 2)
 
@@ -5776,29 +5888,29 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             ),
         },
         "camps": {
-            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
+            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p_mps <= 64),
             "reason": (
-                f"Bond-selective (12, 4, 4) Z_2^F-preserving Hybrid Fermion-Spin Clifford-Augmented MPS ([w, (-1)^{{N_c}}] = 0, disentangling intra-cell Kondo Bell singlets to chi = 1) applies at T = 0 (L = {spec.resolved_n_sites()}, P = {p} qubits)."
-                if (spec.is_kondo_lattice and p <= 64)
+                f"Bond-selective (12, 4, 4) Z_2^F-preserving Hybrid Fermion-Spin Clifford-Augmented MPS ([w, (-1)^{{N_c}}] = 0, disentangling intra-cell Kondo Bell singlets to chi = 1) applies at T = 0 (L = {spec.resolved_n_sites()}, P = {p_mps} qubits)."
+                if (spec.is_kondo_lattice and p_mps <= 64)
                 else (
-                    f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p} modes)."
-                    if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_periodic_anderson) and p <= 64)
+                    f"12-coset Grassmann-even / Z_2^F fermion-parity-preserving Clifford-Augmented MPS ([w, Z_0 Z_1] = 0, Yosprakob et al. arXiv:2510.04164) with exact H^2 variance applies at T = 0 (P = {p_mps} modes)."
+                    if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_periodic_anderson) and p_mps <= 64)
                     else (
-                        f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p})."
-                        if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                        f"Clifford-Augmented MPS (C_flux / I + 20-coset Cl_2 + 2-site DMRG) with exact H^2 variance certificate applies at T = 0 (P = {p_mps})."
+                        if (spec.family != "hyperhoneycomb_3d" and p_mps <= 64)
                         else "Refused: 1D/cylinder CAMPS is restricted to 1D chains or 2D cylinders/tori with P <= 64 (3D lattices suffer volume-law MPS bond growth)."
                     )
                 )
             ),
         },
         "mps": {
-            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p <= 64),
+            "eligible": bool(spec.family != "hyperhoneycomb_3d" and p_mps <= 64),
             "reason": (
-                f"Standard Jordan-Wigner 2-site Fermionic/Hybrid DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p} modes/qubits)."
-                if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p <= 64)
+                f"Standard Jordan-Wigner 2-site Fermionic/Hybrid DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p_mps} modes/qubits)."
+                if ((spec.is_fermionic or spec.is_custom_fermion_lattice or spec.is_multilayer_hubbard or spec.is_impurity or spec.is_kondo_lattice or spec.is_periodic_anderson) and p_mps <= 64)
                 else (
-                    f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p})."
-                    if (spec.family != "hyperhoneycomb_3d" and p <= 64)
+                    f"Standard 2-site DMRG / MPS baseline (Clifford disabled, C = I) applies at T = 0 (P = {p_mps})."
+                    if (spec.family != "hyperhoneycomb_3d" and p_mps <= 64)
                     else "Refused: 1D/cylinder MPS is restricted to 1D chains or 2D cylinders/tori with P <= 64."
                 )
             ),
@@ -5834,6 +5946,10 @@ def analyze_model(spec: Any) -> Dict[str, Any]:
             ),
         },
     }
+
+    if p_mps < 2:
+        refusal = {"eligible": False, "reason": "Refused: a matrix product state needs at least 2 spins, and 1 is left; use solver='ed'."}
+        solvers.update({"camps": refusal, "mps": dict(refusal)})
 
     return {
         "spec": spec.to_dict(),
@@ -5946,8 +6062,9 @@ def estimate_resources(
             from .downfolding import estimate_two_site_downfolding_resources
 
             return estimate_two_site_downfolding_resources(spec, method=solver)
+        spec = SpinModelSpec.of(spec)
     analysis = analyze_model(spec)
-    p = spec.P
+    p = spec._remaining_modes()
     s_key = SOLVER_ALIASES.get(solver.strip().lower(), solver.strip().lower())
     if s_key == "auto":
         sel = select_solver(spec, "auto", allow_refusal_dict=True)
@@ -5989,10 +6106,14 @@ def estimate_resources(
             scale = 0.06 if HAS_CPP else 0.9
             est_time_s = 0.01 + scale * (s_dim / 65536.0)
         elif spec.is_spin1:
-            s_dim = _float_dimension(spec.to_spin1_model().sector_dimension)
-            est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
-            scale = 0.35 if HAS_CPP else 1.6
-            est_time_s = 0.01 + scale * (s_dim / 65536.0)
+            chain = spec.to_spin1_model()
+            s_dim = _float_dimension(chain.sector_dimension)
+            halves = float(sum(chain.half_dimensions))  # all states of each half of the numbering are listed
+            others = [chain.trinomial_sector_dim(p, m) for m in range(p)] if p <= 20 else []  # solved to compare the energies
+            others = [dim for dim in others if dim <= 220_000]
+            est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0 + halves * (125.0 if HAS_CPP else 250.0)) / (1024.0 * 1024.0))
+            per_state, per_sector = (9.0e-6, 0.005) if HAS_CPP else (1.3e-4, 0.45)
+            est_time_s = 0.01 + per_state * (s_dim + sum(others)) + per_sector * (1 + len(others)) + 1.0e-6 * halves
         elif spec.is_tj_lattice:
             s_dim = _float_dimension(spec.to_tj_model().sector_dimension)
             est_mem_mib = max(0.2, (s_dim * 8.0 * 10.0) / (1024.0 * 1024.0))
@@ -6342,6 +6463,7 @@ def run_experiment(
     attaches a deterministic `ValidationCertificate` separating numerical accuracy,
     finite-size boundary caveats, and physical observables.
     """
+    spec = SpinModelSpec.of(spec)
     with scoped_solver_run(
         action="run_experiment",
         family=spec.family,
@@ -7969,6 +8091,7 @@ def compare_solvers(
     comparison progress to `Root()["active"]`, and computes head-to-head energy error,
     `H^2` variance improvement, and half-cut entanglement reduction.
     """
+    spec = SpinModelSpec.of(spec)
     solver_list = list(solvers)
     with scoped_solver_run(
         action="compare_solvers",
@@ -8474,6 +8597,7 @@ def scan_parameter(
     Copy-on-Write STM `RunSnapshot` updates (`CampsFieldStmNode[]` in C++20 or per-point
     CoW arrays in Python) to `Root()["active"]`.
     """
+    base_spec = SpinModelSpec.of(base_spec)
     solver_list = list(solvers)
     with scoped_solver_run(
         action="scan_parameter",

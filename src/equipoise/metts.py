@@ -713,7 +713,7 @@ def run_metts_thermodynamics(
     """
     t0 = time.perf_counter()
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
-    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    sp = spec if is_custom_lme else SpinModelSpec.of(spec)
     fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
@@ -1241,7 +1241,7 @@ def compare_purification_and_metts(
     from .ftlm import run_ftlm_thermodynamics
 
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
-    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    sp = spec if is_custom_lme else SpinModelSpec.of(spec)
     fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
 

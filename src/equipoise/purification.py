@@ -78,6 +78,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    van_vleck_part,
 )
 
 try:
@@ -499,41 +500,6 @@ def _check_one_body_sum_commutes(
     return True
 
 
-def _resolve_g_and_vv(
-    spec: Any,
-    *,
-    g_tensor_override: np.ndarray | None,
-    van_vleck_chi_override: np.ndarray | None,
-    include_metadata_van_vleck: bool,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """g tensor of the moments, Van Vleck susceptibility and Van Vleck moment per site of a specification or a t-J model object."""
-    if g_tensor_override is not None:
-        g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-    else:
-        g_mat = spec.moment_g_tensor()
-    return g_mat, *_resolve_vv(spec, van_vleck_chi_override=van_vleck_chi_override, include_metadata_van_vleck=include_metadata_van_vleck)
-
-
-def _resolve_vv(
-    spec: Any, *, van_vleck_chi_override: np.ndarray | None, include_metadata_van_vleck: bool
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Van Vleck susceptibility and Van Vleck moment per site."""
-    metadata = getattr(spec, "spec_metadata", getattr(spec, "metadata", None))
-    vv_molar = np.zeros((3, 3), dtype=np.float64)
-    b_vec_T = np.zeros(3, dtype=np.float64)
-    if van_vleck_chi_override is not None:
-        vv_molar = np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
-    elif include_metadata_van_vleck and isinstance(metadata, Mapping):
-        od_meta = metadata.get("operator_dictionary")
-        if isinstance(od_meta, Mapping) and "van_vleck_chi_emu_per_mol" in od_meta:
-            vv_molar = np.asarray(od_meta["van_vleck_chi_emu_per_mol"], dtype=np.float64).reshape(3, 3)
-        if "B_cubic_T" in metadata:
-            b_vec_T = np.asarray(metadata["B_cubic_T"], dtype=np.float64).reshape(3)
-    vv_ion = vv_molar / CHI_ION_MEV_TO_EMU_PER_MOL
-    mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * b_vec_T)
-    return vv_molar, mu_vv_per_site
-
-
 def _permute_two_site_dict(
     d: int,
     two_site_ops: Mapping[Tuple[int, int], np.ndarray],
@@ -605,9 +571,6 @@ def _extract_purification_hamiltonian(
             ext_custom.mpo_bond_dim_raw = d_raw
             ext_custom.mpo_bond_dim_compressed = ext_custom.mpo_meV.max_bond_dim
         return ext_custom
-    vv_molar, mu_vv_site = _resolve_vv(
-        spec, van_vleck_chi_override=van_vleck_chi_override, include_metadata_van_vleck=include_metadata_van_vleck
-    )
     db_vec = (
         np.asarray(extra_field_cubic_T, dtype=np.float64).reshape(3)
         if extra_field_cubic_T is not None
@@ -1012,6 +975,13 @@ def _extract_purification_hamiltonian(
     ]
     max_nrm = max(norms) if norms else 0.0
     e_typ = max(1.0e-12, max_nrm) if max_nrm > 0.0 else 1.0
+    vv_molar, mu_vv_site = van_vleck_part(
+        spec,
+        energy_scale_meV=energy_scale_meV,
+        g_tensors=g_mat if spec.is_spin1 else g_sites,
+        chi_override=van_vleck_chi_override,
+        use_metadata=include_metadata_van_vleck,
+    )
 
     return _ExtractedPhysicalHamiltonian(
         num_sites=n_act,
@@ -2811,7 +2781,7 @@ def run_purification_thermodynamics(
     """
     t0 = time.perf_counter()
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
-    sp = spec if (is_custom_lme or isinstance(spec, SpinModelSpec)) else SpinModelSpec.from_dict(dict(spec))
+    sp = spec if is_custom_lme else SpinModelSpec.of(spec)
     fam_label = str(getattr(sp, "family", "multilevel_cef"))
     temps_in = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps_in.size == 0 or not np.all(np.isfinite(temps_in)) or np.any(temps_in <= 0.0):
@@ -3344,7 +3314,7 @@ def benchmark_purification_gauges(
     """
     from .ftlm import run_ftlm_thermodynamics
 
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
 
     ext_probe = _extract_purification_hamiltonian(sp, energy_scale_meV=1.0)
@@ -3383,12 +3353,7 @@ def benchmark_purification_gauges(
     if is_open_xx:
         e_sc = energy_to_mev(1.0, coupling_unit(sp))
         hz_eff = float(sp.resolved_b_cubic()[2])
-        g_mat_ref, _, _ = _resolve_g_and_vv(
-            sp,
-            g_tensor_override=None,
-            van_vleck_chi_override=None,
-            include_metadata_van_vleck=False,
-        )
+        g_mat_ref = sp.moment_g_tensor()
         if abs(hz_eff) <= 1.0e-15:
             ex = exact_xx_open_chain_thermodynamics(
                 sp.resolved_n_sites(),

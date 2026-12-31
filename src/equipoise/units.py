@@ -12,8 +12,9 @@ resonance units (`K`, `T`, `cm^-1`, `GHz`, `MHz`, `emu/mol`, `J/(mol K)`, `mu_B`
 
 from __future__ import annotations
 
+import warnings
 from types import MappingProxyType
-from typing import Any, Dict, Mapping
+from typing import Any, Dict, Mapping, Tuple
 
 import numpy as np
 
@@ -132,6 +133,60 @@ def single_g_tensor(tensors: np.ndarray) -> np.ndarray:
             "finite-temperature dynamics of the magnetic moments of a custom_spin_lattice, classical Monte Carlo, linear spin waves."
         )
     return tensors[0].copy()
+
+
+def field_in_tesla(on_spins_meV: np.ndarray, g_tensors: np.ndarray, noted_T: Any = None) -> np.ndarray:
+    """
+    The field `B` in T that acts on the spins as `-(mu_B B g) . S = -on_spins . S`. `on_spins_meV` and `g_tensors` may be given for each
+    site. A noted field is taken where it does the same: it also holds the part along an axis on which the g tensor vanishes.
+    """
+    tensors = np.asarray(g_tensors, dtype=np.float64).reshape(-1, 3, 3)
+    on_spins = np.broadcast_to(np.asarray(on_spins_meV, dtype=np.float64), (len(tensors), 3)).reshape(-1) / MUB_MEV_PER_T
+    rows = np.swapaxes(tensors, 1, 2).reshape(-1, 3)
+    if noted_T is not None:
+        noted = np.asarray(noted_T, dtype=np.float64).reshape(3)
+        if np.linalg.norm(rows @ noted - on_spins) <= 1.0e-6 * np.linalg.norm(on_spins):
+            return noted
+    return np.linalg.lstsq(rows, on_spins, rcond=1.0e-9)[0]
+
+
+def van_vleck_part(
+    model: Any, *, energy_scale_meV: float, g_tensors: np.ndarray, chi_override: np.ndarray | None = None, use_metadata: bool = True
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Van Vleck susceptibility `chi` in emu/mol (given, or from the operator dictionary in the metadata) and Van Vleck moment `chi B` per
+    site in mu_B, in the field that acts on the spins of a specification or a model object.
+    """
+    metadata = getattr(model, "spec_metadata", getattr(model, "metadata", None))
+    metadata = metadata if isinstance(metadata, Mapping) else {}
+    chi = chi_override
+    if chi is None and use_metadata and isinstance(metadata.get("operator_dictionary"), Mapping):
+        chi = metadata["operator_dictionary"].get("van_vleck_chi_emu_per_mol")
+    if chi is None or not np.any(np.asarray(chi, dtype=np.float64)):
+        return np.zeros((3, 3), dtype=np.float64), np.zeros(3, dtype=np.float64)
+    chi = np.array(chi, dtype=np.float64).reshape(3, 3)
+    field_T = model.applied_field_tesla(float(energy_scale_meV), np.asarray(g_tensors, dtype=np.float64))
+    noted = metadata.get("B_cubic_T")
+    if noted is not None and np.linalg.norm(field_T - noted) > 1.0e-6 * max(np.linalg.norm(field_T), np.linalg.norm(noted)):
+        warnings.warn(
+            f"metadata['B_cubic_T'] = {[float(x) for x in noted]} is not the field that acts on the spins; the Van Vleck moment is the one in "
+            f"the latter, B = {[round(float(x), 6) for x in field_T]} T.",
+            stacklevel=3,
+        )
+    return chi, chi @ field_T * (MUB_MEV_PER_T / CHI_ION_MEV_TO_EMU_PER_MOL)
+
+
+def read_observable(name: Any) -> str:
+    """
+    What the name of an observable of the spin dynamics stands for: `magnetic_moment` (moments `g S` in mu_B; also `moment`, `dipole`,
+    `mu_b`) or `spin` (also `s`). Any other name is refused.
+    """
+    key = str(name).strip().lower()
+    if key.startswith("mag") or key in ("moment", "dipole", "mu_b"):
+        return "magnetic_moment"
+    if key in ("spin", "s"):
+        return "spin"
+    raise ValueError(f"Unknown observable {name!r}; expected 'magnetic_moment' or 'spin'.")
 
 
 def spin_z_g_factor(g_row: np.ndarray, isotropic: bool) -> float:

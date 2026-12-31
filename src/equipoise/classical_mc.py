@@ -300,7 +300,7 @@ class ClassicalSpinLattice:
         Compiles a declarative `SpinModelSpec` into a `ClassicalSpinLattice` (see `_from_spec_uniform_field`) and adds
         the per-site fields of `metadata["local_fields"]` (`-sum_i h_i . S_i`, energy unit of the spec, original sites).
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         lat = cls._from_spec_uniform_field(
             sp,
             spin_length=spin_length,
@@ -334,7 +334,7 @@ class ClassicalSpinLattice:
         Compiles a declarative `SpinModelSpec` into a `ClassicalSpinLattice`, deterministically
         refusing non-bilinear multi-spin / fermionic / bosonic families via `SolverRefusalError`.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
 
         _supported_classical_families = {
             "custom_spin_lattice",

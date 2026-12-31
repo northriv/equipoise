@@ -920,7 +920,7 @@ def audit_sse_sign_problem(
     Never raises on sign-problem or symmetry failure; returns `SSESignAudit(eligible=...)` (use
     `SSECompiledLattice.from_spec` or `run_sse_thermodynamics` for deterministic `SolverRefusalError`).
     """
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     try:
         n_sites, bonds_raw, site_h, _pos, g_phys, _area, _p_ax, _u, _sb, _kp, b_hat = _extract_raw_spin_half_bonds_and_geometry(
             sp,
@@ -1074,7 +1074,7 @@ class SSECompiledLattice:
         field_direction: Sequence[float] | None = None,
         g_tensor_override: np.ndarray | None = None,
     ) -> "SSECompiledLattice":
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         audit = audit_sse_sign_problem(
             sp,
             energy_unit=energy_unit,
@@ -1896,7 +1896,7 @@ def run_sse_thermodynamics(
     `rho_s(T, H)`, and optional momentum-resolved Matsubara susceptibilities `chi^{zz}(q, i*Omega_m)`.
     """
     t0 = time.perf_counter()
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     lat = SSECompiledLattice.from_spec(
         sp,
         energy_unit=energy_unit,

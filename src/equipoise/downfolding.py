@@ -56,7 +56,7 @@ downfolding architecture in pure Python + NumPy:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import functools
 from itertools import combinations
 import math
@@ -2207,8 +2207,6 @@ def build_lattice_spec_from_downfolding(
             if float(np.linalg.norm(h_eff_rot)) > 1.0e-15
             else None
         )
-        if b_cub_s1 is not None and "sz_target" not in geom_kwargs:
-            geom_kwargs["sz_target"] = None
         return SpinModelSpec(
             family="spin1_haldane_chain",
             J=j_s1_avg,
@@ -3402,17 +3400,24 @@ def run_downfolding_pipeline(
                 exceeds_ed = (lat_spec.is_spin1 and lat_spec.resolved_n_sites() > 10) or (not lat_spec.is_spin1 and lat_spec.P > 16)
                 solver_name = "auto" if exceeds_ed else "ed"
             if solver_name.lower() not in ("none", "skip", "thermo_only"):
-                lat_res = run_experiment(
-                    lat_spec,
-                    solver=solver_name,
-                    chi_max=int(lat_cfg.get("chi_max", 24)),
-                    n_sweeps=int(lat_cfg.get("n_sweeps", 8)),
-                    n_trials=int(lat_cfg.get("n_trials", 2)),
-                    compute_gap=bool(lat_cfg.get("compute_gap", True)),
-                    use_cpp=bool(lat_cfg.get("use_cpp", True)),
-                    seed=int(lat_cfg.get("seed", 42)),
-                )
+                solver_kw: Dict[str, Any] = {
+                    "solver": solver_name,
+                    "chi_max": int(lat_cfg.get("chi_max", 24)),
+                    "n_sweeps": int(lat_cfg.get("n_sweeps", 8)),
+                    "n_trials": int(lat_cfg.get("n_trials", 2)),
+                    "compute_gap": bool(lat_cfg.get("compute_gap", True)),
+                    "use_cpp": bool(lat_cfg.get("use_cpp", True)),
+                    "seed": int(lat_cfg.get("seed", 42)),
+                }
+                lat_res = run_experiment(lat_spec, **solver_kw)
+                lowest = lat_res["observables"].get("lowest_sz_sector")
+                if lat_cfg.get("sz_target") is None and lowest not in (None, lat_spec.sz_target):
+                    # no sector was asked for: the ground state in the field, which the solver found in another sector than S^z = 0
+                    lat_spec = replace(lat_spec, sz_target=int(lowest))
+                    lat_res = run_experiment(lat_spec, **solver_kw)
                 ob = lat_res["observables"]
+                if ob.get("ground_state_warning"):
+                    all_warnings.append(f"Stage 'lattice': {ob['ground_state_warning']}")
                 e_mev = float(ob["energy"])
                 ep_mev = float(ob.get("energy_per_spin", e_mev / max(1, lat_spec.P)))
                 gap_mev = ob.get("gap", ob.get("spin_gap"))

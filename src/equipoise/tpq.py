@@ -71,6 +71,7 @@ from .ftlm import (
     _jackknife_mean_and_se,
     _lanczos_ritz_decomposition,
     _resolve_spin_g_tensor,
+    _site_g_tensors,
 )
 from .lab import SpinModelSpec, _spec_active_local_fields, analyze_model
 from .multilayer_hubbard import MultilayerHubbardModel
@@ -91,11 +92,12 @@ from .thermo_dynamics import (
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
-    MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    read_observable,
     spin_z_g_factor,
+    van_vleck_part,
 )
 
 
@@ -517,13 +519,7 @@ def run_tpq_thermodynamics(
     fmod_orig: FrustratedSpin2DModel | None = None
     if isinstance(spec, FrustratedSpin2DModel):
         fmod_orig = spec
-        sp = spec.to_spec()
-    elif isinstance(spec, SpinModelSpec):
-        sp = spec
-    elif hasattr(spec, "to_spec") and callable(getattr(spec, "to_spec")):
-        sp = spec.to_spec()
-    else:
-        sp = SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
 
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
@@ -552,18 +548,13 @@ def run_tpq_thermodynamics(
             "use run_fermion_tpq_thermodynamics for canonical correlated fermion models."
         )
 
-    vv_molar = np.zeros((3, 3), dtype=np.float64)
-    b_vec_T = np.zeros(3, dtype=np.float64)
-    if van_vleck_chi_emu_per_mol is not None:
-        vv_molar = np.asarray(van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
-    elif include_metadata_van_vleck and isinstance(sp.metadata, Mapping):
-        od_meta = sp.metadata.get("operator_dictionary")
-        if isinstance(od_meta, Mapping) and "van_vleck_chi_emu_per_mol" in od_meta:
-            vv_molar = np.asarray(od_meta["van_vleck_chi_emu_per_mol"], dtype=np.float64).reshape(3, 3)
-        if "B_cubic_T" in sp.metadata:
-            b_vec_T = np.asarray(sp.metadata["B_cubic_T"], dtype=np.float64).reshape(3)
-    vv_ion = vv_molar / CHI_ION_MEV_TO_EMU_PER_MOL
-    mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * b_vec_T)
+    vv_molar, mu_vv_per_site = van_vleck_part(
+        sp,
+        energy_scale_meV=e_scale,
+        g_tensors=_site_g_tensors(sp, g_tensor, sp._remaining_modes()),
+        chi_override=van_vleck_chi_emu_per_mol,
+        use_metadata=include_metadata_van_vleck,
+    )
 
     # Optional U(1)_{S^z} multi-sector hybrid exact + cTPQ fast path (enables N = 20..26 frustrated 2D clusters!)
     if isinstance(use_u1_sectors, str):
@@ -2369,12 +2360,8 @@ def run_tpq_dynamical_correlations(
     on the same time window to separate the two.
     """
     t0 = time.perf_counter()
-    if isinstance(spec, SpinModelSpec):
-        sp = spec
-    elif hasattr(spec, "to_spec") and callable(getattr(spec, "to_spec")):
-        sp = spec.to_spec()
-    else:
-        sp = SpinModelSpec.from_dict(dict(spec))
+    observable = read_observable(observable)
+    sp = SpinModelSpec.of(spec)
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
@@ -2439,7 +2426,7 @@ def run_tpq_dynamical_correlations(
     n_q = qs.shape[0]
     r_samples = max(1, int(n_samples))
 
-    is_mag_obs = str(observable).strip().lower().startswith("mag")
+    is_mag_obs = observable == "magnetic_moment"
     g_spin_tpq = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
     calc_srcs_list = list(srcs)
     clusters_tpq: List[List[Tuple[int, np.ndarray]]] | None = None

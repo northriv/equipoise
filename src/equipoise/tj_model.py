@@ -86,6 +86,8 @@ from .units import (
     SpecificationNotes,
     coupling_unit,
     energy_to_mev,
+    field_in_tesla,
+    van_vleck_part,
 )
 
 try:
@@ -380,6 +382,7 @@ class TJLatticeModel(SpecificationNotes):
         from .lab import SolverRefusalError
 
         self.custom_mode = custom_hop_bonds is not None or custom_exchange_bonds is not None
+        self._complete_lattice: TJLatticeModel | None = None  # if this is what is left of it (`_mark_as_left`)
         if self.custom_mode:
             if n_sites_override is not None:
                 ns = int(n_sites_override)
@@ -718,8 +721,48 @@ class TJLatticeModel(SpecificationNotes):
         x = rem // self.ly
         return x, y, ell
 
+    def _mark_as_left(self, lattice: "TJLatticeModel", sites: Sequence[int]) -> None:
+        """This list of bonds is what is left of `lattice` without its other sites: `sites[k]` is the old number of site `k`."""
+        self._complete_lattice, self._orig_site_indices = lattice, [int(site) for site in sites]
+
+    @property
+    def lattice(self) -> "TJLatticeModel":
+        """The complete lattice if sites were removed from it, otherwise the model itself."""
+        return self._complete_lattice or self
+
+    def _bonds_left(self, bonds: Sequence[Tuple[Any, ...]]) -> List[Tuple[Any, ...]]:
+        """Those `bonds` of the complete lattice that connect two of the sites that are left, with their numbers here."""
+        number = {site: k for k, site in enumerate(self._orig_site_indices)}
+        return [(number[a], number[b], *rest) for a, b, *rest in bonds if a in number and b in number]
+
+    def sites_of_layers(self) -> List[List[int]]:
+        """The sites of each layer, without removed ones."""
+        n_layers = self.lattice.n_layers
+        sites = range(self.n_sites) if self._complete_lattice is None else self._orig_site_indices
+        return [[k for k, site in enumerate(sites) if site % n_layers == layer] for layer in range(n_layers)]
+
+    def _density_of_layers(self, density: np.ndarray) -> Tuple[List[float | None], Dict[str, float | None]]:
+        """Electrons per site of each layer (`None` without sites) and, for three layers, how they differ between the outer and the inner ones."""
+
+        def mean(sites: Sequence[int]) -> float | None:
+            return float(np.mean(density[list(sites)])) if len(sites) else None
+
+        layers = self.sites_of_layers()
+        per_layer = [mean(sites) for sites in layers]
+        if len(layers) != 3:
+            return per_layer, {}
+        outer, inner = mean(layers[0] + layers[2]), per_layer[1]
+        return per_layer, {
+            "density_outer_plane": outer,
+            "density_inner_plane": inner,
+            "self_doping_op_minus_ip": None if outer is None or inner is None else outer - inner,
+            "mirror_asymmetry_abs": None if None in (per_layer[0], per_layer[2]) else abs(per_layer[0] - per_layer[2]),
+        }
+
     def intralayer_nn_bonds(self) -> List[Tuple[int, int, int, str]]:
-        """Returns `(s_a, s_b, layer, direction in {'x', 'y'})` for structured lattices."""
+        """Returns `(s_a, s_b, layer, direction in {'x', 'y'})` for structured lattices, also if sites were removed from them."""
+        if self._complete_lattice is not None:
+            return self._bonds_left(self.lattice.intralayer_nn_bonds())
         if self.custom_mode:
             return [(u, v, 0, "bond") for u, v, _ in self.hop_bonds]
         bonds: List[Tuple[int, int, int, str]] = []
@@ -764,6 +807,8 @@ class TJLatticeModel(SpecificationNotes):
           - For 1D chains (`ly == 1`): range-2 along `x` (`x -> x + 2`).
           - For 2D planes (`ly >= 2`): plaquette diagonals `(x +- 1, y + 1)`.
         """
+        if self._complete_lattice is not None:
+            return self._bonds_left(self.lattice.intralayer_nnn_bonds())
         if self.custom_mode:
             return []
         bonds: List[Tuple[int, int, int]] = []
@@ -811,6 +856,8 @@ class TJLatticeModel(SpecificationNotes):
 
     def interlayer_vertical_rungs(self) -> List[Tuple[int, int, int, int, int]]:
         """Returns `(s_low, s_high, x, y, low_layer)` for adjacent layers `(l, l + 1)`."""
+        if self._complete_lattice is not None:
+            return self._bonds_left(self.lattice.interlayer_vertical_rungs())
         if self.custom_mode or self.n_layers < 2:
             return []
         rungs: List[Tuple[int, int, int, int, int]] = []
@@ -1251,6 +1298,13 @@ class TJLatticeModel(SpecificationNotes):
         perm_mod.dm_left_out, perm_mod.spin_frame, perm_mod.spec_metadata = self.dm_left_out, self.spin_frame, self.spec_metadata
         return perm_mod
 
+    def applied_field_tesla(self, energy_scale_meV: float, g_tensors: np.ndarray) -> np.ndarray:
+        """The uniform field in T on the axes of the magnetic moments, whose g tensor is given."""
+        on_spins = float(energy_scale_meV) * np.array([self.hx, 0.0, self.hz])
+        if self.spin_frame is not None:
+            on_spins = np.asarray(self.spin_frame, dtype=np.float64) @ on_spins
+        return field_in_tesla(on_spins, g_tensors, self.spec_metadata.get("B_cubic_T"))
+
     def to_extracted_purification_hamiltonian(
         self,
         *,
@@ -1271,7 +1325,7 @@ class TJLatticeModel(SpecificationNotes):
         """
         self._refuse_dm("TJLatticeModel.to_extracted_purification_hamiltonian")
         from .frames import IdentityFrame
-        from .purification import _ExtractedPhysicalHamiltonian, _resolve_g_and_vv
+        from .purification import _ExtractedPhysicalHamiltonian
 
         if physical_frame is not None and not isinstance(physical_frame, IdentityFrame):
             if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
@@ -1324,11 +1378,9 @@ class TJLatticeModel(SpecificationNotes):
         work_mod = self.permuted_sites(mps_to_orig_tup) if any(mps_to_orig_tup[i] != i for i in range(n)) else self
 
         escale = float(energy_scale_meV)
-        g_axes, vv_molar, mu_vv_site = _resolve_g_and_vv(
-            self,
-            g_tensor_override=g_tensor_override,
-            van_vleck_chi_override=van_vleck_chi_override,
-            include_metadata_van_vleck=include_metadata_van_vleck,
+        g_axes = self.moment_g_tensor() if g_tensor_override is None else np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+        vv_molar, mu_vv_site = van_vleck_part(
+            self, energy_scale_meV=escale, g_tensors=g_axes, chi_override=van_vleck_chi_override, use_metadata=include_metadata_van_vleck
         )
         # The moments M_a = sum_b g_ab S_b on the axes of the specification, written with the spins S = spin_frame S' of this object
         g_mat = g_axes if self.spin_frame is None else g_axes @ np.asarray(self.spin_frame, dtype=np.float64)
@@ -1960,6 +2012,7 @@ class TJLatticeModel(SpecificationNotes):
         g_ud: np.ndarray | None = None,
         g_du: np.ndarray | None = None,
     ) -> Dict[str, Any]:
+        lattice = self.lattice
         # 1. Site-disjoint intralayer parallel vs perpendicular bond-singlet pairing (`d_{x^2-y^2}` vs `s_ext`)
         par_vals: List[float] = []
         perp_vals: List[float] = []
@@ -1998,10 +2051,10 @@ class TJLatticeModel(SpecificationNotes):
                 vr_nonlocal_all.append(cv)
                 dx = abs(xi - xj)
                 dy = abs(yi - yj)
-                if self.bc_x == "periodic" and self.lx > 2:
-                    dx = min(dx, self.lx - dx)
-                if self.bc_y == "periodic" and self.ly > 2:
-                    dy = min(dy, self.ly - dy)
+                if lattice.bc_x == "periodic" and lattice.lx > 2:
+                    dx = min(dx, lattice.lx - dx)
+                if lattice.bc_y == "periodic" and lattice.ly > 2:
+                    dy = min(dy, lattice.ly - dy)
                 if dx + dy == 1:
                     vr_nonlocal_nn.append(cv)
 
@@ -2016,7 +2069,7 @@ class TJLatticeModel(SpecificationNotes):
         p_bb_conn = 0.0
         p_aa_conn = 0.0
         p_ba_conn = 0.0
-        if self.n_layers == 2 and n_vr >= 2:
+        if lattice.n_layers == 2 and n_vr >= 2:
             for i in range(n_vr):
                 r0_i, r1_i, *_ = v_rungs[i]
                 for j in range(n_vr):
@@ -2049,22 +2102,7 @@ class TJLatticeModel(SpecificationNotes):
             p_ba_conn /= norm_r
 
         # Layer-resolved densities & Trilayer OP/IP self-doping diagnostics
-        layer_densities: List[float] = []
-        for ell in range(self.n_layers):
-            layer_sites = [s for s in range(self.n_sites) if (s % self.n_layers) == ell]
-            n_ell = float(np.mean([g_up[s, s] + g_dn[s, s] for s in layer_sites])) if layer_sites else 0.0
-            layer_densities.append(n_ell)
-
-        trilayer_diag: Dict[str, Any] = {}
-        if self.n_layers == 3:
-            n_op = 0.5 * (layer_densities[0] + layer_densities[2])
-            n_ip = layer_densities[1]
-            trilayer_diag = {
-                "density_outer_plane": float(n_op),
-                "density_inner_plane": float(n_ip),
-                "self_doping_op_minus_ip": float(n_op - n_ip),
-                "mirror_asymmetry_abs": abs(layer_densities[0] - layer_densities[2]),
-            }
+        layer_densities, trilayer_diag = self._density_of_layers(np.diag(g_up) + np.diag(g_dn))
 
         return {
             "pair_intralayer_bond_matrix_raw": ib_raw.tolist(),
@@ -2081,7 +2119,7 @@ class TJLatticeModel(SpecificationNotes):
             "pair_interband_BB_conn": float(p_bb_conn),
             "pair_interband_AA_conn": float(p_aa_conn),
             "pair_interband_BA_conn": float(p_ba_conn),
-            "spm_interband_sign_reversal": bool(self.n_layers == 2 and p_ba_conn < -1.0e-6 and vr_nn_mean > 1.0e-6),
+            "spm_interband_sign_reversal": bool(lattice.n_layers == 2 and p_ba_conn < -1.0e-6 and vr_nn_mean > 1.0e-6),
             "layer_densities": layer_densities,
             **trilayer_diag,
         }
@@ -3055,23 +3093,10 @@ class TJLatticeModel(SpecificationNotes):
             s_afm = None
 
         # Layer-resolved densities & trilayer OP/IP self-doping diagnostics (always available even when compute_pairing=False)
-        site_dens_arr = np.asarray(obs["site_density"], dtype=np.float64)
-        layer_dens: List[float] = []
-        for ell in range(self.n_layers):
-            l_sites = [s for s in range(self.n_sites) if (s % self.n_layers) == ell]
-            layer_dens.append(float(np.mean(site_dens_arr[l_sites])) if l_sites else 0.0)
-        trilayer_extra: Dict[str, Any] = {}
-        if self.n_layers == 3:
-            n_op_f = 0.5 * (layer_dens[0] + layer_dens[2])
-            n_ip_f = layer_dens[1]
-            trilayer_extra = {
-                "density_outer_plane": float(n_op_f),
-                "density_inner_plane": float(n_ip_f),
-                "outer_layer_density": float(n_op_f),
-                "inner_layer_density": float(n_ip_f),
-                "self_doping_op_minus_ip": float(n_op_f - n_ip_f),
-                "mirror_asymmetry_abs": abs(layer_dens[0] - layer_dens[2]),
-            }
+        layer_dens, trilayer_extra = self._density_of_layers(np.asarray(obs["site_density"], dtype=np.float64))
+        if trilayer_extra:
+            trilayer_extra["outer_layer_density"] = trilayer_extra["density_outer_plane"]
+            trilayer_extra["inner_layer_density"] = trilayer_extra["density_inner_plane"]
 
         gap_primary = spin_gap if spin_gap is not None else intra_gap
         res: Dict[str, Any] = {
@@ -3079,13 +3104,13 @@ class TJLatticeModel(SpecificationNotes):
             "method": str(method),
             "backend_used": str(backend_used),
             "local_dim": 3,
-            "lx": self.lx,
-            "ly": self.ly,
-            "n_layers": self.n_layers,
+            "lx": self.lattice.lx,
+            "ly": self.lattice.ly,
+            "n_layers": self.lattice.n_layers,
             "n_sites": self.n_sites,
             "num_sites": self.n_sites,
-            "bc_x": self.bc_x,
-            "bc_y": self.bc_y,
+            "bc_x": self.lattice.bc_x,
+            "bc_y": self.lattice.bc_y,
             "t": self.t,
             "t_prime": self.t_prime,
             "t_perp": self.t_perp,
@@ -3185,6 +3210,8 @@ def compute_tj_pair_binding(
                 label=base.label,
             )
             cloned.site_hz = base.site_hz.copy()
+            if base._complete_lattice is not None:
+                cloned._mark_as_left(base._complete_lattice, base._orig_site_indices)
             return cloned
         return TJLatticeModel(
             lx=base.lx,

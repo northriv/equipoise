@@ -625,7 +625,7 @@ class CliffordFrame(UnitaryFrame):
         name: str = "clifford_kitaev_flux",
     ) -> "CliffordFrame":
         """Builds the analytical hexagonal-plaquette stabilizer disentangler `C_flux` (`W_p -> +Z_{q_p}`)."""
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         _, _, model_obj = build_pauli_hamiltonian(sp)
         if not hasattr(model_obj, "build_flux_disentangler"):
             raise ValueError(f"Model family {sp.family!r} does not define a Kitaev flux disentangler.")
@@ -849,7 +849,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
         If `group_by_band=True`, permutes bonding modes before antibonding modes so low-energy
         band orbitals are contiguous on the MPS chain.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         fam = sp.family
         lbl = name or ("gaussian_rung_band_grouped" if group_by_band else "gaussian_rung_bonding")
 
@@ -965,7 +965,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
         ordering orbitals by ascending 1-body energy (`(orb 0 up, orb 0 dn, orb 1 up, ...)` for
         spinful models so singlet pairs occupy adjacent MPS qubits `2k, 2k + 1`).
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         u_orb = _build_global_orbital_unitary(sp, use_rhf=False)
         return cls.from_orbital_unitary(u_orb, name=name)
 
@@ -982,7 +982,7 @@ class GaussianOrbitalFrame(UnitaryFrame):
         Solves self-consistent Restricted / Spin-Resolved Mean-Field Hartree-Fock on `spec` and
         constructs the exact `U(P)` Gaussian frame of ascending-energy mean-field eigen-orbitals.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         u_orb = _build_global_orbital_unitary(sp, use_rhf=True, max_iter=max_iter, mixing=mixing)
         return cls.from_orbital_unitary(u_orb, name=name)
 
@@ -1581,7 +1581,7 @@ def resolve_named_frame(
       - `"gaussian_band"` / `"kinetic_band"`: `GaussianOrbitalFrame.kinetic_band_frame(spec)`
       - `"gaussian_rhf"` / `"rhf_natural_orbitals"`: `GaussianOrbitalFrame.hartree_fock_natural_orbital_frame(spec)`
     """
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     num_qubits = _qubits_of_hamiltonian(sp)
     if frame_spec is None:
         return IdentityFrame(num_qubits)
@@ -1878,7 +1878,7 @@ def run_framed_experiment(
     model-specific observables without approximation to the Hamiltonian.
     """
     t0 = time.perf_counter()
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     if sp.family == "custom_fermion_lattice":
         raise ValueError("run_framed_experiment does not fix the particle numbers of custom_fermion_lattice; use run_experiment.")
     if sp.vacancy_sites and (isinstance(frame, GaussianOrbitalFrame) or (isinstance(frame, str) and "gaussian" in frame.lower())):

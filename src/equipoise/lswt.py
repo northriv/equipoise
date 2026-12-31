@@ -385,7 +385,7 @@ class LinearSpinWaveModel:
         Compiles a declarative `SpinModelSpec` into a `LinearSpinWaveModel`, inheriting all
         non-bilinear / fermionic / bosonic / chiral `SolverRefusalError` guardrails.
         """
-        sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+        sp = SpinModelSpec.of(spec)
         try:
             cl = ClassicalSpinLattice.from_spec(
                 sp,
@@ -1968,8 +1968,11 @@ def run_lswt_experiment(
     stationarity (`SolverRefusalError` if non-stationary), diagonalizes `D(q)` via Colpa's
     para-unitary algorithm across a reciprocal-space path, and returns ground-state ZPE,
     spin contraction `Delta S`, magnon gap, INS intensities, and `q = 0` ESR/AFMR modes.
+
+    `energy`, `energy_per_spin`, `classical_energy_per_spin`, `zero_point_energy_per_spin` and `gap` are in the unit of the
+    couplings of `spec`, as for the other solvers of `run_experiment`; an energy with a unit in its name is in that unit.
     """
-    sp = spec if isinstance(spec, SpinModelSpec) else SpinModelSpec.from_dict(dict(spec))
+    sp = SpinModelSpec.of(spec)
     model = LinearSpinWaveModel.from_spec(
         sp,
         single_ion_renormalization=single_ion_renormalization,
@@ -2044,13 +2047,14 @@ def run_lswt_experiment(
     omegas_arr = np.asarray(spec_res["omegas_meV"], dtype=np.float64)
     min_gap = float(np.min(omegas_arr)) if omegas_arr.size > 0 else 0.0
     max_bw = float(np.max(omegas_arr)) if omegas_arr.size > 0 else 0.0
+    unit = model.energy_scale_meV
 
     return {
-        "energy": avg["lswt_ground_energy_per_spin_meV"] * n_sub,
-        "energy_per_spin": avg["lswt_ground_energy_per_spin_meV"],
-        "classical_energy_per_spin": spec_res["classical_coherent_energy_per_spin_meV"],
-        "zero_point_energy_per_spin": avg["zero_point_energy_shift_per_spin_meV"],
-        "gap": min_gap,
+        "energy": avg["lswt_ground_energy_per_spin_meV"] * n_sub / unit,
+        "energy_per_spin": avg["lswt_ground_energy_per_spin_meV"] / unit,
+        "classical_energy_per_spin": spec_res["classical_coherent_energy_per_spin_meV"] / unit,
+        "zero_point_energy_per_spin": avg["zero_point_energy_shift_per_spin_meV"] / unit,
+        "gap": min_gap / unit,
         "magnon_bandwidth_meV": max_bw,
         "dynamically_stable": spec_res["dynamically_stable"],
         "one_over_s_order_valid": order_valid,
