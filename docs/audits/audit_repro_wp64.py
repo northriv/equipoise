@@ -192,6 +192,34 @@ def v42_6():
             if r != "ok": bad.append(f"{'negative control' if j[0] == 'control' else 'model with site fields'}, seed {j[1]}: {r}")
     return _report(bad, len(jobs))
 
+@check("V42-7", "discover_symmetries for electrons: commutators with own dense operators (4 orbitals); Kramers pairs counted in the spectrum with the chosen number of electrons")
+def v42_7():
+    from equipoise import FermionGraphModel
+    from equipoise.symmetry import discover_symmetries
+    rng = _rng(7); bad = []; n = 0; E = Electrons(4); S = E.total(); count = np.rint(sum(np.diag(x).real for x in E.N)).astype(int); double = sum(E.N[2*i]@E.N[2*i+1] for i in range(4)); v, w, phi = (float(x) for x in rng.uniform((.2, .2, .4), (.6, .6, 1.2)))
+    def judge(name, sp, H, electrons, keep=True):
+        nonlocal n; n += 1; k = np.ix_(*[np.flatnonzero((count == electrons) & keep)]*2); h = H[k]; su2, _, tr = _statements(h, [s[k] for s in S]); e = np.linalg.eigvalsh(h); pairs = bool(len(e) % 2 == 0 and np.abs(e[::2]-e[1::2]).max() < 1e-9)
+        d = discover_symmetries(sp); got = (d.continuous_spin_symmetry, bool(d.time_reversal_conserved), d.kramers_sign == -1); want = ("SU(2)" if su2 else "U(1)", tr, tr and pairs); top = max(d.continuous_spin_commutator_singular_values_meV)
+        if got != want: bad.append(f"{name}: (spin, time reversal, Kramers) {got}, right {want}")
+        elif (top < 1e-9) != su2: bad.append(f"{name}: {got[0]}, but the singular values {d.continuous_spin_commutator_singular_values_meV} say the opposite")
+    for up, dn in ((2, 1), (1, 1)):
+        for hz, lf in ((0., (0., 0.)), (0., (v, -v)), (0., (v, 0.)), (v, (-v, -v)), (v, (0., 0.))):   # site = 2 r + layer; in the fourth case the fields cancel
+            k = dict(family="multilayer_hubbard", l1=2, l2=1, n_layers=2, t=1., t_perp=.5, U=4., n_up=up, n_down=dn, hz=hz, **(dict(metadata={"layer_fields": list(lf)}) if any(lf) else {}))
+            H = sum(E.hop(l, 2+l, -1.) for l in (0, 1))+sum(E.hop(2*r, 2*r+1, -.5) for r in (0, 1))+4*double-sum((hz+lf[i % 2])*E.S[i][2] for i in range(4)); name = f"bilayer, {up}+{dn} electrons, hz {hz:.2f}, layer fields {np.round(lf, 2).tolist()}"
+            judge(name, _spec(**k), H, up+dn); n += 1; a = _sym(**k)["time_reversal_invariant"]; tr = _statements(H, S)[2]
+            if a != tr: bad.append(f"{name}: analyze_model says time reversal {a}, right {tr}")
+        for kind, a, b in (("real", 1., 1.), ("same phase", np.exp(1j*phi), np.exp(1j*phi)), ("opposite phases", np.exp(1j*phi), np.exp(-1j*phi))):   # hopping of up and down on one bond of the ring
+            hop = [(0, 1, a, b), (1, 2, 1., 1.), (2, 3, w, w), (0, 3, 1., 1.)]; H = 4*double+0j
+            for i, j, *t in hop:
+                for s in (0, 1): x = -t[s]*E.d[2*i+s]@E.c[2*j+s]; H += x+x.conj().T
+            judge(f"ring, {kind}, {up}+{dn} electrons", _spec(family="custom_fermion_lattice", n_sites=4, custom_hoppings=[(i, j, x, y) if x != y else (i, j, x) for i, j, x, y in hop], U=4., n_up=up, n_down=dn), H, up+dn)
+    single = sum(np.diag(E.N[2*i]@E.N[2*i+1]).real+np.diag((np.eye(256)-E.N[2*i])@(np.eye(256)-E.N[2*i+1])).real for i in (2, 3)) < .5   # one electron on each localized orbital
+    for ne in (1, 2): judge(f"Kondo, 2 sites, {ne} electrons", _spec(family="kondo_lattice_1d", n_sites=2, boundary="open", t=1., J_K=w, n_elec=ne), E.hop(0, 1, -1.)+w*(E.dot(0, 2)+E.dot(1, 3)), ne+2, single)
+    for ne in (1, 2):   # no spin: no conserved axis, one electron number, and the complex conjugation K is the time reversal
+        d = discover_symmetries(FermionGraphModel(4, [(0, 1, 1.), (1, 2, w), (2, 3, 1.)], spinful=False, n_elec=ne)); n += 1; got = (d.continuous_spin_symmetry, d.conserved_u1_axis, d.particle_number_symmetry, bool(d.time_reversal_conserved), d.kramers_sign)
+        if got != ("none", None, "U(1)_N", True, 1): bad.append(f"spinless chain, {ne} electrons: {got}, right ('none', None, 'U(1)_N', True, 1)")
+    return _report(bad, n)
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("-")]; bad = skipped = 0; unknown = set(want)-{c[0] for c in CHECKS}
     if unknown: print(f"unknown ID: {', '.join(sorted(unknown))}"); return 2
