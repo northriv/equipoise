@@ -582,6 +582,66 @@ def v42_13():
     compare("spin-1 chain of 20 without 15, exact solution with this number of states", states, 51)
     return _report(bad, n)
 
+@check("V42-14", "lowest energy over all ways to distribute the particles among the separate pieces, from own matrices of the pieces")
+def v42_14():
+    from equipoise import run_experiment
+    rng = _rng(14); bad = []; n = 0; f = lambda a, b: float(rng.uniform(a, b)); two = dict(bc_x="open", bc_y="open")
+    def lowest(H, number, allowed=None):   # {particle numbers: lowest energy} of one piece
+        q = np.ones(len(H), bool) if allowed is None else allowed; e, w = np.linalg.eigh(H[np.ix_(q, q)]+1e-9*sum(k*np.diag(x[q]) for k, x in zip((1, 2**.5), number))); out = {}
+        for m, v in enumerate(w.T): key = tuple(int(round(np.sum(abs(v)**2*x[q]))) for x in number); out.setdefault(key, float(e[m]))
+        return out
+    def together(pieces, want):
+        best = {tuple(0 for _ in want): 0.}
+        for p in pieces:
+            merged = {}
+            for a, x in best.items():
+                for b, y in p.items(): k = tuple(i+j for i, j in zip(a, b)); merged[k] = min(merged.get(k, np.inf), x+y)
+            best = merged
+        return best[tuple(want)]
+    def chain(L, t=0., u=(), eps=(), J=0., double=True):   # open chain of electrons; J (S.S - n n / 4)
+        E = Electrons(L); N = [E.N[2*i]+E.N[2*i+1] for i in range(L)]; u, eps = (list(x)+[0.]*(L-len(x)) for x in (u, eps)); both = [np.diag(E.N[2*i]@E.N[2*i+1]).real for i in range(L)]
+        H = sum((E.hop(i, i+1, -t)+J*(E.dot(i, i+1)-N[i]@N[i+1]/4) for i in range(L-1)), np.zeros((4**L, 4**L), complex))+sum(u[i]*E.N[2*i]@E.N[2*i+1]+eps[i]*N[i] for i in range(L))
+        return lowest(H, [np.diag(sum(E.N[k::2])).real for k in (0, 1)], None if double else sum(both) < .5)
+    def judge(what, pieces, want, **k):
+        nonlocal n; n += 1; exact = together(pieces, want); r = run_experiment(_spec(**k), solver="mps", compute_gap=False); e = r["observables"]["energy"]
+        if not abs(e-exact) <= 1e-6*max(1., abs(exact)): bad.append(f"{what}: energy {e:.5f}, called {r['certificate']['eigenstate_quality'].split(' ')[0]}, right {exact:.5f}")
+    # Known cases in which the sweeps stopped in the lowest state of a wrong distribution; a random common factor of all energies
+    s = f(.6, 1.8); judge("t-J chain in three pieces", [chain(1), chain(1), chain(3, s, J=1.579*s, double=False)], (4, 0), family="tj_lattice", l1=7, l2=1, t=s, J=1.579*s, n_up=4, n_down=0, vacancy_sites=(1, 3), **two)
+    s = f(.6, 1.8); judge("t-J chain in two pieces", [chain(2, s, J=.193*s, double=False), chain(3, s, J=.193*s, double=False)], (2, 2), family="tj_lattice", l1=7, l2=1, t=s, J=.193*s, n_up=2, n_down=2, vacancy_sites=(2, 3), **two)
+    s = f(.6, 1.8); eps = [x*s for x in (-.046, -.228, .228)]; judge("t-J model with three separate layers", [chain(2, s, eps=[x]*2, J=.626*s, double=False) for x in eps], (2, 0), family="tj_lattice", l1=2, l2=1, n_layers=3, t=s, t_perp=0., J=.626*s, J_perp=0., layer_potentials=eps, n_up=2, n_down=0, **two)
+    s = f(.6, 1.8); judge("Anderson lattice without hopping between the cells", [chain(2, 1.63*s, [0., 5.157*s], [0., -.858*s])]*3, (1, 5), family="periodic_anderson_1d", n_sites=3, t=0., V_hyb=1.63*s, U=5.157*s, eps_f=-.858*s, n_up=1, n_down=5, bc_x="open")
+    s = f(.6, 1.8); many = lambda ops, N: __import__("functools").reduce(np.kron, [ops.get(i, np.eye(3)) for i in range(N)])
+    ring = lambda N: lowest(sum((-s*many({i: a, i+1: a}, N) for i in range(N-1) for a in S3), np.zeros((3**N, 3**N), complex))-.5*s*sum(many({i: S3[2]@S3[2]}, N) for i in range(N)), [np.diag(sum(many({i: S3[2]}, N) for i in range(N))).real])
+    judge("spin-1 chain in two pieces", [ring(1), ring(4)], (3,), family="spin1_haldane_chain", n_sites=7, J=-s, D_aniso=-.5*s, sz_target=3, bc_x="open", vacancy_sites=(1, 2))
+    for _ in range(4):   # Hubbard layers without hopping between them, drawn at random
+        t, u, eps = f(.5, 1.5), f(-4., 8.), [f(-.6, .6) for _ in range(2)]; up, dn = _pick(rng, (1, 3), (1, 2), (2, 1), (1, 0), (2, 3), (1, 1))
+        judge(f"two separate Hubbard layers with {up}+{dn} electrons", [chain(2, t, [u, u], [x, x]) for x in eps], (up, dn), family="multilayer_hubbard_2d", l1=2, l2=1, n_layers=2, t=t, t_perp=0., U=u, layer_potentials=eps, n_up=up, n_down=dn, **two)
+    return _report(bad, n)
+
+@check("V42-15", "S(q, w) from a sum over the levels of own matrices, with the time window and the broadening that the result states")
+def v42_15():
+    from equipoise import run_finite_t_spin_dynamics
+    from equipoise.symmetry import SymmetryReducedSolver
+    rng = _rng(15); bad = []; n = 0; f = lambda a, b: float(rng.uniform(a, b)); KB = 8.617333262e-2
+    def exact(J, L, spin, T, q, window, eta, w):   # 2 Re int_0^window exp(-(eta t)^2/2) exp(i w t) <dO(t) dO^+> dt, O = 2 sum_i exp(-i q i) S_i^z / L^(1/2)
+        ops = S2 if spin == .5 else S3; d = len(ops[0]); at = lambda i, a: np.kron(np.kron(np.eye(d**i), a), np.eye(d**(L-1-i)))
+        e, v = np.linalg.eigh(J*sum(at(i, a)@at(i+1, a) for i in range(L-1) for a in ops)); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
+        m = v.conj().T@sum(2*np.exp(-1j*q*i)*at(i, ops[2]) for i in range(L))@v/L**.5; m = m-np.sum(p*np.diag(m))*np.eye(len(e)); tt = np.linspace(0, window, 8001); g = np.full(tt.size, tt[1]); g[[0, -1]] /= 2; g *= np.exp(-(eta*tt)**2/2)
+        c = np.sum(np.exp(1j*np.outer(e, tt))*((p[:, None]*abs(m)**2)@np.exp(-1j*np.outer(e, tt))), axis=0); return 2*np.real((c*g)@np.exp(1j*np.outer(tt, w)))
+    def run(route, J, L, spin, T, q, w, **k):
+        spec = _spec(family="heisenberg_xyz_chain" if spin == .5 else "spin1_haldane_chain", n_sites=L, J=J); k = dict(q_vectors=[[q]], omegas_meV=w, components=("z",), **k)
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            r = SymmetryReducedSolver(spec).solve_dynamical_correlations([T], **k) if route == "symmetry" else run_finite_t_spin_dynamics(spec, [T], method=route, source_sites="all", **k)
+        return r, " ".join(str(x.message) for x in seen)
+    for route, L, spin in (("exact_lehmann", 4, .5), ("symmetry", 4, .5), ("barthel_tfd", 3, .5), ("exact_lehmann", 3, 1), ("barthel_tfd", 3, 1)):
+        J, q = f(25., 45.), f(1., 3.); T = f(.6, 2.)*J/KB; w = np.linspace(-4*J, 4*J, 41); n += 1
+        r, _ = run(route, J, L, spin, T, q, w); want = exact(J, L, spin, T, q, r.times_meV_inv[-1], r.eta_broadening_meV, w); d = abs(r.sqw_total[0, 0]-want).max()/want.max()
+        if not d < .02: bad.append(f"{route}, {L} spins {spin}, J = {J:.1f} meV: S(q, w) differs by {100*d:.0f} % of its maximum")
+    n += 1; J = f(40., 60.); r, said = run("exact_lehmann", J, 4, .5, J/KB, 2., np.linspace(-4*J, 4*J, 41), t_max_meV_inv=8., dt_meV_inv=.08)
+    if "pi / dt" not in said: bad.append(f"J = {J:.1f} meV with the step 0.08 / meV: no warning, although lines lie above pi / dt = 39 meV")
+    return _report(bad, n)
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("-")]; bad = skipped = 0; unknown = set(want)-{c[0] for c in CHECKS}
     if unknown: print(f"unknown ID: {', '.join(sorted(unknown))}"); return 2

@@ -92,7 +92,7 @@ def dynamics(route, spec, temperature, omegas, **options):
         if route == "symmetry":
             result = SymmetryReducedSolver(spec).solve_dynamical_correlations([temperature], **common)
         elif route == "tpq":
-            result = eq.run_tpq_dynamical_correlations(spec, [temperature], n_samples=60, source_sites="all", **common)
+            result = eq.run_tpq_dynamical_correlations(spec, [temperature], **{"n_samples": 60, "source_sites": "all", **common})
         elif route == "exact":
             result = eq.run_finite_t_spin_dynamics(spec, [temperature], method="exact_lehmann", source_sites="all", **common)
         else:  # two-site gates for a chain, TDVP else
@@ -163,17 +163,19 @@ class TestTimesOfTheDynamics(unittest.TestCase):
 
     def test_a_coarse_step_that_was_given(self):
         """A coarse step for the output is divided for the two-site gates; without that the splitting error is several times larger."""
-        for name, limit in (("chain", 4.0e-3), ("spin1", 2.0e-2)):
-            given, cluster, x = model(name, 10.0)
-            omegas = np.linspace(-4.0, 4.0, 41) * 10.0
+        for name, j, dt, limit in (("chain", 10.0, 0.06, 4.0e-3), ("spin1", 10.0, 0.06, 2.0e-2), ("field", 1.0, 0.08, 3.0e-3)):  # the last one: only for the levels of a site
+            given, cluster, x = model(name, j)
+            temperature, omegas = 8.0 * j, np.linspace(-4.0, 4.0, 41) * j * (6.0 if name == "field" else 1.0)
+            options = dict(dt_meV_inv=dt, t_max_meV_inv=8.0 / j if name != "field" else 4.0)
             with self.subTest(name=name):
-                result, _ = dynamics("gates", SpinModelSpec(**given), 80.0, omegas, dt_meV_inv=0.06)
-                np.testing.assert_allclose(np.diff(result.times_meV_inv), 0.06)
-                error = largest_error(result, cluster, x, 80.0, omegas)
+                result, _ = dynamics("gates", SpinModelSpec(**given), temperature, omegas, **options)
+                np.testing.assert_allclose(np.diff(result.times_meV_inv), dt)
+                error = largest_error(result, cluster, x, temperature, omegas)
                 self.assertLess(error, limit)
-                with mock.patch.object(thermo_dynamics._EnergyScales, "trotter_substeps", lambda self, dt: 1):
-                    undivided, _ = dynamics("gates", SpinModelSpec(**given), 80.0, omegas, dt_meV_inv=0.06)
-                self.assertGreater(largest_error(undivided, cluster, x, 80.0, omegas), 2.0 * error)
+                by_coupling = lambda self, dt: math.ceil(self.coupling * dt / 0.16 - 1.0e-9) if name == "field" else 1  # noqa: E731
+                with mock.patch.object(thermo_dynamics._EnergyScales, "trotter_substeps", by_coupling):
+                    undivided, _ = dynamics("gates", SpinModelSpec(**given), temperature, omegas, **options)
+                self.assertGreater(largest_error(undivided, cluster, x, temperature, omegas), 2.0 * error)
 
     def test_rule_of_the_defaults(self):
         """Up to J = 1 meV nothing changes; above, J t stays the same; a given number is kept; a given broadening keeps a window of 3 / eta."""
@@ -194,6 +196,8 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                 with self.subTest(J=j, given=given, route=route):
                     options = {"omegas": np.array([0.0, j]), **given}
                     options.pop("omegas_meV", None)
+                    if route == "tpq":
+                        options.update(n_samples=1, source_sites=[0], components=("z",))  # only the times count here
                     shorter = 6.0 / 8.0 if route == "tpq" and "t_max_meV_inv" not in given else 1.0  # its default window is 6
                     window_of_route = window if window == 6.0 else window * shorter
                     result, _ = dynamics(route, SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=j), 8.0 * j, **options)
@@ -218,6 +222,20 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                 scales = thermo_dynamics._EnergyScales.of(thermo_dynamics._extract_purification_hamiltonian(spec, energy_scale_meV=unit))
                 self.assertAlmostEqual(scales.coupling, coupling, delta=1.0e-5 * coupling)
                 self.assertAlmostEqual(scales.levels, levels, places=9)
+
+    def test_highest_frequency(self):
+        """The estimate for the warning lies above 99.9 % of the weight of the spins of single sites, but not far above."""
+        for name in ("chain", "ring", "field", "spin1", "spin1 D"):
+            with self.subTest(name=name):
+                given, cluster, x = model(name, 2.0)
+                e, v = cluster.eigh()
+                matrices = [v.conj().T @ cluster.spin(i, a) @ v for i in range(len(x)) for a in range(3)]  # every state counts the same: high temperature
+                weights = sum(np.abs(m - np.trace(m) / e.size * np.eye(e.size)) ** 2 for m in matrices).ravel()
+                order = np.argsort(np.abs(np.subtract.outer(e, e)).ravel())
+                reached = np.abs(np.subtract.outer(e, e)).ravel()[order][np.searchsorted(np.cumsum(weights[order]), 0.999 * weights.sum())]
+                scales = thermo_dynamics._EnergyScales.of(thermo_dynamics._extract_purification_hamiltonian(SpinModelSpec(**given), energy_scale_meV=1.0))
+                self.assertGreater(scales.highest, reached)
+                self.assertLess(scales.highest, 3.0 * reached)
 
     def test_warning_only_where_lines_are_folded(self):
         """The exact solution knows the weight above pi / dt: levels above it without weight are no reason for a warning."""
