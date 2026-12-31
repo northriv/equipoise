@@ -1051,6 +1051,8 @@ class TestObjectsAndSpecifications(unittest.TestCase):
             warnings.simplefilter("ignore", UserWarning)
             model = SpinModelSpec(family="tj_lattice", **lists, custom_bonds=[(0, 1, 0.3)], U_parent=8.0).to_tj_model()
         self.assertEqual(model.to_spec()._unused_input_notes, ())
+        for given, exchange in ({}, 0.5), (dict(J=0.3), 0.3):  # analytic: 4 t^2 / U, unless the object was made with a J
+            self.assertEqual(TJLatticeModel(lx=2, ly=1, **given).to_spec().with_param("U", 8.0).to_tj_model().J, exchange)
         spec = SpinModelSpec(family="custom_spin_lattice", custom_bonds=hops, sublattice_labels=[0, 1, 1], metadata={"three_color_labels": [2, 0, 1]})
         for back in (spec.to_frustrated_2d_model().to_spec(), spec.to_spin_graph().to_spec()):
             self.assertEqual((list(back.sublattice_labels), list(back.metadata["three_color_labels"])), ([0, 1, 1], [2, 0, 1]))
@@ -1066,6 +1068,7 @@ class TestObjectsAndSpecifications(unittest.TestCase):
         for given, sizes in ({}, [3, 2]), ({"l1": 4}, [4, 2]), ({"l1": 4, "l2": None}, [4, 2]), ({"l1": 2, "l2": 4}, [2, 4]):
             for made in (SpinModelSpec(family="hubbard_2leg", **given), SpinModelSpec.from_dict({"model": "hubbard_2leg", **given})):
                 self.assertEqual([[made.l1, made.l2]] + [[c.l1, c.l2] for c in (SpinModelSpec.from_dict(saved(made)), dataclasses.replace(made, U=3.0))], [sizes] * 3)
+                self.assertIn("l2", made._effective_explicit_keys())  # the name gives it
         self.assertEqual(dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4), family="hubbard_2leg").l2, 2)
         for call in (lambda: SpinModelSpec(family="hubbard_2leg", l1=4, l2=3), lambda: dataclasses.replace(SpinModelSpec(family="hubbard_2d", l1=4, l2=3), family="hubbard_2leg")):
             with self.assertRaisesRegex(ValueError, "has two legs, but l1=4 and l2=3 are given"):
