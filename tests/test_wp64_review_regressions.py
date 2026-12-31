@@ -735,6 +735,11 @@ class TestCopies(unittest.TestCase):
                     with self.subTest(given=given, change=change, copy=name):
                         np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
 
+        # A model that has no `n_holes` keeps its filling, and `n_holes` is named; it was the half-filled chain
+        electrons = SpinModelSpec(family="hubbard_1d", n_sites=4, bc_x="open", U=4.0, n_up=1, n_down=1)
+        for copy_ in (electrons.with_param("n_holes", 1), dataclasses.replace(electrons, n_holes=1)):
+            np.testing.assert_allclose(self.numbers(copy_), self.numbers(electrons), rtol=0, atol=1e-9)
+            self.assertIn("n_holes=1 are not used", " ".join(copy_._unused_input_notes))
         # `allow_zero_J` in the metadata belongs to the J = 0 that it was given with
         pair = dict(family="tj_lattice", l1=2, l2=1, bc_x="open", U=8.0, n_elec=2)
         zero = SpinModelSpec(**pair, J=0.0, metadata={"allow_zero_J": True})
@@ -774,6 +779,9 @@ class TestCopies(unittest.TestCase):
         loaded = SpinModelSpec.from_dict(json.loads(json.dumps(spec.to_dict())))
         fields = json.loads(json.dumps(dataclasses.asdict(spec)))
         yield "replace", dataclasses.replace(spec, **change)
+        name, value = next(iter(change.items()), (None, None))
+        if len(change) == 1 and value is not None and name in ("J", "Jz", "U", "D", "hx", "hz", "t_perp", "J_perp", "J_K", "J_H", "two_sz", "sz_target", "n_elec", "g_c"):
+            yield "with_param", spec.with_param(name, value)
         yield "replace, new metadata", dataclasses.replace(spec, **change, metadata=metadata)
         yield "new metadata, then replace", dataclasses.replace(dataclasses.replace(spec, metadata=metadata), **change)
         yield "loaded", dataclasses.replace(loaded, **change)
