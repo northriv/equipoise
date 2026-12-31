@@ -324,6 +324,110 @@ class TestAbInitioMaterialBridge(unittest.TestCase):
         e_ref = fg_ref.exact_sector_ed()["energy"]
         self.assertAlmostEqual(e_w, e_ref, places=11)
 
+    @staticmethod
+    def _qe_relax_stdout(cycles) -> str:
+        """`pw.x` relax stdout for a two-atom cell; each cycle is (outcome, iterations, energy_Ry, E_F_eV, moment_muB).
+
+        ref: line layout from the QE 7.6 sources, `PW/src/electrons.f90` (formats 9002, 9010, 9101, 9110, 9120) and
+        `PW/src/report_mag.f90` (format 1021). As in QE, the Fermi energy, the `!` energy and the site moments are
+        printed only by a converged cycle.
+        """
+        out = [
+            "     Program PWSCF v.7.6 starts on  1Jan2027",
+            "     lattice parameter (alat)  =       7.8800  a.u.",
+            "     crystal axes: (cart. coord. in units of alat)",
+            "               a(1) = (   1.000000   0.000000   0.000000 )",
+            "               a(2) = (   0.000000   1.000000   0.000000 )",
+            "               a(3) = (   0.000000   0.000000   1.000000 )",
+            "     Starting magnetic structure",
+        ]
+        for step, (outcome, n_it, e_ry, ef, mom) in enumerate(cycles):
+            out += ["ATOMIC_POSITIONS (crystal)", "Ni 0.0 0.0 0.0", f"O 0.5 0.5 {0.5 + 0.01 * step:.4f}", ""]
+            out += ["", "     Self-consistent Calculation"]
+            for it in range(1, n_it + 1):
+                out += ["", f"     iteration #{it:3d}     ecut=    60.00 Ry     beta= 0.25"]
+                if it < n_it or outcome != "achieved":
+                    out += [f"     total energy              =  {e_ry + 0.5:15.8f} Ry"]
+                    out += [f"     total magnetization       = {mom + 0.5:9.2f} Bohr mag/cell"]
+            if outcome == "achieved":
+                out += [
+                    "",
+                    "     Magnetic moment per site  (integrated on atomic sphere of radius R)",
+                    f"     atom   1 (R=0.103)  charge={7.2:8.4f}  magn={mom:8.4f}",
+                    f"     atom   2 (R=0.076)  charge={3.9:8.4f}  magn={-0.02:8.4f}",
+                    "",
+                    "     End of self-consistent calculation",
+                    "",
+                    f"     the Fermi energy is {ef:9.4f} ev",
+                    "",
+                    f"!    total energy              =  {e_ry:15.8f} Ry",
+                    f"     total magnetization       = {mom:9.2f} Bohr mag/cell",
+                    "",
+                    f"     convergence has been achieved in {n_it:3d} iterations",
+                ]
+            elif outcome == "failed":
+                out += ["", "     End of self-consistent calculation", ""]
+                out += [f"     convergence NOT achieved after {n_it:3d} iterations: stopping"]
+        return "\n".join(out) + "\n"
+
+    def test_qe_relax_scf_status_is_that_of_the_last_cycle(self) -> None:
+        steps = [("achieved", 12, -100.0, 5.0, 1.10), ("achieved", 7, -100.2, 5.2, 1.30)]
+        for name, last, n_last in (("failed", ("failed", 9, -99.0, 0.0, 0.2), 9), ("killed", ("killed", 4, -99.0, 0.0, 0.2), 4)):
+            with self.subTest(name):
+                txt = self._qe_relax_stdout(steps + [last])
+                rep, pw = eq.parse_qe_pw_output(txt), eq.parse_qe_pw_structure(txt)
+                self.assertIs(rep["scf_converged"], False)
+                self.assertIs(pw["scf_converged"], False)
+                self.assertEqual((rep["scf_iterations"], rep["n_scf_cycles"], rep["n_scf_cycles_converged"]), (n_last, 3, 2))
+                # Everything electronic comes from step 2, the last converged one, not from a mixture of steps 2 and 3.
+                self.assertEqual((rep["total_energy_ry"], rep["fermi_energy_eV"]), (-100.2, 5.2))  # definition: value written into the input text above
+                self.assertEqual((rep["total_magnetization_muB_cell"], rep["site_moments_muB"][1]), (1.30, 1.30))
+                self.assertEqual((pw["fermi_energy_eV"], pw["total_magnetization_muB"], pw["site_moments_muB"][0]), (5.2, 1.30, 1.30))
+                self.assertAlmostEqual(pw["structure"].sites[1].frac_coords[2], 0.52, places=9)
+                for w in (rep["warnings"], pw["warnings"]):
+                    self.assertTrue(any("scf_not_converged" in x and "2 of 3 cycles converged" in x for x in w), w)
+
+        # Negative control: the same run with a converged last cycle must not be flagged.
+        txt = self._qe_relax_stdout(steps + [("achieved", 5, -100.3, 5.3, 1.40)])
+        rep, pw = eq.parse_qe_pw_output(txt), eq.parse_qe_pw_structure(txt)
+        self.assertIs(rep["scf_converged"], True)
+        self.assertIs(pw["scf_converged"], True)
+        self.assertEqual((rep["scf_iterations"], rep["total_energy_ry"], rep["total_magnetization_muB_cell"]), (5, -100.3, 1.40))  # definition: value written into the input text above
+        self.assertEqual((rep["warnings"], pw["warnings"]), ([], []))
+
+        # An input file has no SCF cycle; a run whose only cycle failed keeps its last iteration.
+        self.assertIsNone(eq.parse_qe_pw_structure(self._qe_relax_stdout([]) + "ATOMIC_POSITIONS (crystal)\nNi 0 0 0\n")["scf_converged"])
+        only = eq.parse_qe_pw_output(self._qe_relax_stdout([("failed", 9, -99.0, 0.0, 0.2)]))
+        self.assertEqual((only["scf_converged"], only["scf_iterations"], only["total_energy_ry"]), (False, 9, -98.5))
+
+    def test_unconverged_last_relax_cycle_is_refused_as_scf_seed(self) -> None:
+        import pathlib
+        import tempfile
+
+        good = [("achieved", 12, -100.0, 5.0, 1.1)]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "a.save"
+            src.mkdir()
+            (src / "charge-density.dat").write_bytes(b"rho")
+            eq.stage_qe_scf_seed_bundle(src, pathlib.Path(tmp) / "b.save", require_converged_pw_out=self._qe_relax_stdout(good))
+            with self.assertRaisesRegex(Exception, "unconverged_scf_seed_source"):
+                eq.stage_qe_scf_seed_bundle(
+                    src,
+                    pathlib.Path(tmp) / "c.save",
+                    require_converged_pw_out=self._qe_relax_stdout(good + [("failed", 9, -99.0, 0.0, 0.2)]),
+                )
+
+    def test_pw_structure_reads_qe7_site_moments(self) -> None:
+        txt = self._qe_relax_stdout([("achieved", 12, -100.0, 5.0, 1.0604)])
+        pw = eq.parse_qe_pw_structure(txt)
+        self.assertEqual(pw["site_moments_muB"], {0: 1.0604, 1: -0.02})  # definition: value written into the input text above; 0-based
+        self.assertEqual(eq.parse_qe_pw_output(txt)["site_moments_muB"], {1: 1.0604, 2: -0.02})  # definition: value written into the input text above; 1-based
+        self.assertEqual([s.is_magnetic for s in pw["structure"].sites], [True, False])
+        self.assertFalse(any("missing_site_moments" in w for w in pw["warnings"]))
+        # Negative control: without the moment lines the warning must still appear.
+        bare = "\n".join(ln for ln in txt.splitlines() if "magn=" not in ln)
+        self.assertTrue(any("missing_site_moments" in w for w in eq.parse_qe_pw_structure(bare)["warnings"]))
+
     def test_real_fortran_qe_pw_and_gipaw_stdout_formats(self) -> None:
         pw_stdout = """
      Program PWSCF v.7.3 starts on 10Dec2026

@@ -2283,6 +2283,75 @@ def export_qe_pw_input(
     return "\n".join(lines_out) + "\n"
 
 
+# `PW/src/report_mag.f90`: `atom   1 (R=0.144)  charge=  7.3061  magn=  0.4893` (QE 7.x) and
+# `atom:   13    charge:  7.3061    magn:  0.4893` (older versions), optionally followed by `constr`.
+_QE_SITE_MOMENT_RE = re.compile(
+    r"atom\s*(?::\s*(\d+)|(\d+)\s*\(R=\s*[0-9.]+\))\s+charge\s*[:=]\s*([+-]?[0-9.]+)\s+magn\s*[:=]\s*([+-]?[0-9.]+)"
+)
+
+
+def _parse_qe_site_moments(txt: str) -> Dict[int, float]:
+    """Last printed atomic-sphere moment of every atom, `{1-based atom index: moment_muB}`."""
+    return {int(m.group(1) or m.group(2)): float(m.group(4)) for m in _QE_SITE_MOMENT_RE.finditer(txt)}
+
+
+def _qe_scf_cycle_status(txt: str) -> Dict[str, Any]:
+    """
+    Convergence of the last SCF cycle in a `pw.x` output. A `relax` / `vc-relax` / `md` output holds one cycle
+    per ionic step, so a `convergence has been achieved` line of an earlier step says nothing about the last one.
+
+      - `converged`: True / False for the last cycle (False also when it was cut off before QE printed the
+        outcome), None when the text contains no SCF cycle at all (`pw.x` input, `nscf`, `bands`),
+      - `iterations`: iterations of that last cycle,
+      - `n_cycles`, `n_converged`: number of cycles, and of converged ones,
+      - `state_end`: when the last cycle did not converge but an earlier one did, the position where the output of
+        the last converged step ends; otherwise `len(txt)`. Reading energies, Fermi energies and moments from
+        `txt[:state_end]` keeps them on one and the same ionic step.
+    """
+    ends = list(re.finditer(r"convergence (has been achieved in|NOT achieved after)\s+(\d+)\s+iterations", txt))
+    iters = [m.start() for m in re.finditer(r"^[ \t]*iteration #\s*\d+", txt, flags=re.MULTILINE)]
+    last_end = ends[-1].end() if ends else 0
+    open_iters = [p for p in iters if p >= last_end]
+    good = [m for m in ends if m.group(1).startswith("has")]
+    if open_iters:
+        converged: bool | None = False
+        n_iter = len(open_iters)
+    elif ends:
+        converged = ends[-1] is good[-1] if good else False
+        n_iter = int(ends[-1].group(2))
+    else:
+        converged, n_iter = None, 0
+    state_end = len(txt)
+    if converged is False and good:
+        nxt = re.compile(r"^[ \t]*(?:Self-consistent Calculation|iteration #)", flags=re.MULTILINE).search(
+            txt, good[-1].end()
+        )
+        if nxt is not None:
+            state_end = nxt.start()
+    return {
+        "converged": converged,
+        "iterations": n_iter,
+        "n_cycles": len(ends) + (1 if open_iters else 0),
+        "n_converged": len(good),
+        "state_end": state_end,
+    }
+
+
+def _qe_scf_not_converged_warning(status: Mapping[str, Any]) -> str:
+    """Warning text for an output whose last SCF cycle did not converge."""
+    msg = (
+        f"scf_not_converged: the last SCF cycle of this Quantum ESPRESSO `pw.x` output did not converge "
+        f"(`convergence NOT achieved`, or the run stopped, after {status['iterations']} iterations); "
+        "do not feed unconverged charge/spin density into `gipaw.x` or `wannier90.x`."
+    )
+    if status["n_converged"]:
+        msg += (
+            f" {status['n_converged']} of {status['n_cycles']} cycles converged: energies, Fermi energy and moments are "
+            "those of the last converged step, while the last printed atomic positions belong to a later step."
+        )
+    return msg
+
+
 def parse_qe_pw_structure(
     text_or_path: str | pathlib.Path,
     *,
@@ -2293,8 +2362,15 @@ def parse_qe_pw_structure(
     Parses crystal structure, Fermi energy, and atomic magnetic moments from Quantum ESPRESSO
     `pw.x` input (`.in`) or output (`.out`) text in pure Python (supporting `CELL_PARAMETERS`
     in `angstrom` / `bohr` / `alat` and `ATOMIC_POSITIONS` in `crystal` / `angstrom` / `bohr` / `alat`).
+
+    `scf_converged` refers to the last SCF cycle of the output (None when there is none). When that cycle failed in a
+    multi-step run, the Fermi energy, moments and `negative rho` are those of the last converged step (see `warnings`);
+    the structure is always the last one printed. `site_moments_muB` is keyed by 0-based site index.
     """
     txt = _read_text_or_path(text_or_path)
+    scf_status = _qe_scf_cycle_status(txt)
+    scf_converged: bool | None = scf_status["converged"]
+    txt_state = txt[: scf_status["state_end"]]
     mag_elems = {_strip_element_symbol(e) for e in magnetic_elements}
 
     # Resolve alat [Angstrom] if present
@@ -2425,15 +2501,15 @@ def parse_qe_pw_structure(
 
     formula = "".join(f"{el}{cnt if cnt > 1 else ''}" for el, cnt in elem_counts.items())
     fermi_ev: float | None = None
-    m_ef = re.findall(r"the Fermi energy is\s*([+-]?\d+(?:\.\d+)?)\s*ev", txt, flags=re.IGNORECASE)
+    m_ef = re.findall(r"the Fermi energy is\s*([+-]?\d+(?:\.\d+)?)\s*ev", txt_state, flags=re.IGNORECASE)
     if m_ef:
         fermi_ev = float(m_ef[-1])
 
     site_moments: Dict[int, float] = {}
-    for m_mag in re.finditer(r"atom:\s*(\d+)\s+charge:.*?magn:\s*([+-]?\d+(?:\.\d+)?)", txt):
-        at_idx = int(m_mag.group(1)) - 1
+    for at_1b, mom in sorted(_parse_qe_site_moments(txt_state).items()):
+        at_idx = at_1b - 1
         if 0 <= at_idx < len(sites):
-            site_moments[at_idx] = float(m_mag.group(2))
+            site_moments[at_idx] = mom
             if abs(site_moments[at_idx]) > 0.05 and not mag_elems:
                 sites[at_idx].is_magnetic = True
 
@@ -2448,25 +2524,19 @@ def parse_qe_pw_structure(
     ):
         nspin_detected = 2
 
-    scf_converged: bool | None = None
-    if re.search(r"convergence\s+has\s+been\s+achieved", txt, flags=re.IGNORECASE):
-        scf_converged = True
-    elif re.search(r"convergence\s+NOT\s+achieved", txt, flags=re.IGNORECASE):
-        scf_converged = False
-
     m_tot_mag_1d = re.findall(
         r"total\s+magnetization\s*=\s*([+-]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
-        txt,
+        txt_state,
         flags=re.IGNORECASE,
     )
     m_tot_mag_3d = re.findall(
         r"total\s+magnetization\s*=\s*([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
-        txt,
+        txt_state,
         flags=re.IGNORECASE,
     )
     m_abs_mag = re.findall(
         r"absolute\s+magnetization\s*=\s*([+-]?\d+(?:\.\d+)?)\s*Bohr\s+mag/cell",
-        txt,
+        txt_state,
         flags=re.IGNORECASE,
     )
     tot_mag_vec_mub: Tuple[float, float, float] | None = None
@@ -2483,7 +2553,7 @@ def parse_qe_pw_structure(
     neg_rho_vals: List[float] = []
     for m_nr in re.finditer(
         r"negative\s+rho\s*\(up,\s*down\)\s*:\s*([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)\s+([+-]?\d+(?:\.\d+)?(?:[eEdD][+-]?\d+)?)",
-        txt,
+        txt_state,
         flags=re.IGNORECASE,
     ):
         u_nr = abs(float(m_nr.group(1).replace("D", "e").replace("d", "e")))
@@ -2494,10 +2564,7 @@ def parse_qe_pw_structure(
 
     pw_warnings: List[str] = []
     if scf_converged is False:
-        pw_warnings.append(
-            "scf_not_converged: Quantum ESPRESSO `pw.x` reported `convergence NOT achieved`; "
-            "do not feed unconverged charge/spin density into `gipaw.x` or `wannier90.x`."
-        )
+        pw_warnings.append(_qe_scf_not_converged_warning(scf_status))
     if final_neg_rho > 1.0e-2:
         pw_warnings.append(
             f"residual_negative_rho: `pw.x` reported `negative rho (up, down)` summing to {final_neg_rho:.4f} e "
@@ -2506,7 +2573,7 @@ def parse_qe_pw_structure(
     if nspin_detected == 2 and scf_converged is True and not site_moments:
         pw_warnings.append(
             "missing_site_moments_set_verbosity_high: spin-polarized `pw.x` output contains no per-site "
-            "`atom: i ... magn:` lines; set `verbosity = 'high'` in `&CONTROL` for GIPAW hyperfine normalization."
+            "`atom i (R=...) ... magn=` lines; set `verbosity = 'high'` in `&CONTROL` for GIPAW hyperfine normalization."
         )
 
     return {
@@ -5646,12 +5713,15 @@ def parse_qe_pw_output(
         `bfgs_converged` is true only with QE's `bfgs converged in ... bfgs steps` line; a failed BFGS
         (`bfgs_failed`) or an exhausted `nstep` (`bfgs_max_steps_reached`) also ends with
         `End of BFGS Geometry Optimization`, which therefore does not count as convergence.
-    """
-    txt = _read_text_or_path(pw_out_text_or_path)
 
-    m_conv = re.search(r"convergence has been achieved in\s+(\d+)\s+iterations", txt)
-    scf_converged = m_conv is not None
-    scf_iters = int(m_conv.group(1)) if m_conv else len(re.findall(r"iteration #\s*\d+", txt))
+    `scf_converged` and `scf_iterations` refer to the last SCF cycle (`relax` / `vc-relax` / `md` outputs hold one per
+    ionic step; `n_scf_cycles`, `n_scf_cycles_converged` count them). When the last cycle did not converge after
+    earlier ones did, energies, Fermi energies, moments, occupations and `negative rho` are all those of the last
+    converged step, and `warnings` says so.
+    """
+    txt_full = _read_text_or_path(pw_out_text_or_path)
+    scf_status = _qe_scf_cycle_status(txt_full)
+    txt = txt_full[: scf_status["state_end"]]  # electronic quantities, all from one ionic step
 
     energies = [float(x) for x in re.findall(r"!\s+total energy\s+=\s+([+-]?[0-9.]+)\s+Ry", txt)]
     if not energies:
@@ -5671,16 +5741,7 @@ def parse_qe_pw_output(
     neg_rhos = re.findall(r"negative rho \(up, down\):\s*([0-9.Ee+-]+)\s+([0-9.Ee+-]+)", txt)
     nk_m = re.search(r"number of k points=\s*(\d+)", txt)
 
-    # Parse last atomic sphere magnetic moment block:
-    #   - Legacy / USPP colon format: `atom:   13    charge:  7.3061    magn:  0.4893`
-    #   - PAW `verbosity='high'` sphere format: `atom  13 (R=0.144)  charge=  7.3061  magn=  0.4893`
-    site_moments: Dict[int, float] = {}
-    for m_at in re.finditer(
-        r"atom\s*(?::\s*(\d+)|(\d+)\s*\(R=[0-9.]+\))\s+charge\s*[:=]\s*([+-]?[0-9.]+)\s+magn\s*[:=]\s*([+-]?[0-9.]+)",
-        txt,
-    ):
-        at_idx_1b = int(m_at.group(1) or m_at.group(2))
-        site_moments[at_idx_1b] = float(m_at.group(4))
+    site_moments = _parse_qe_site_moments(txt)
 
     # Parse last HUBBARD atomic occupation matrices:
     #   - Legacy one-liner `atom  i   Tr[ns(na)] = ...`
@@ -5794,6 +5855,8 @@ def parse_qe_pw_output(
                     h_rec["d_z2_mag_muB"] = float(diag_mag[0])
                 hubbard_occ[at_id] = h_rec
 
+    txt = txt_full  # forces, BFGS status and positions: whole output
+
     # Parse final Cartesian per-atom force components (`forc_conv_thr` compares against max |F_{i,alpha}|!)
     force_blocks = re.findall(
         r"Forces acting on atoms \((?:cartesian axes, )?Ry/au\):\s*\n\n?((?:\s*atom\s+\d+.*\n)+)",
@@ -5875,8 +5938,10 @@ def parse_qe_pw_output(
             max_disp_ang = 0.0
 
     return {
-        "scf_converged": bool(scf_converged),
-        "scf_iterations": int(scf_iters),
+        "scf_converged": bool(scf_status["converged"]),
+        "scf_iterations": int(scf_status["iterations"]),
+        "n_scf_cycles": int(scf_status["n_cycles"]),
+        "n_scf_cycles_converged": int(scf_status["n_converged"]),
         "final_scf_accuracy_ry": accs[-1] if accs else None,
         "initial_energy_ry": energies[0] if energies else None,
         "total_energy_ry": energies[-1] if energies else None,
@@ -5898,6 +5963,7 @@ def parse_qe_pw_output(
         "max_force_component_ry_bohr": max_force_comp,
         "relaxed_structure": relaxed_struct,
         "max_displacement_angstrom": max_disp_ang,
+        "warnings": [_qe_scf_not_converged_warning(scf_status)] if scf_status["converged"] is False else [],
     }
 
 
