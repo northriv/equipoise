@@ -797,9 +797,11 @@ class TestCopies(unittest.TestCase):
             self.assertEqual(getattr(dataclasses.replace(spec, metadata={}), name), getattr(SpinModelSpec(**chain, **rest), name))
         # The holes stay when a number of electrons that was not given is emptied, and a new number of electrons replaces them
         holes = SpinModelSpec(**chain, metadata={"n_holes": 2})
-        for change, electrons in (({"n_elec": None}, 1), ({"n_up": None}, 1), ({"n_elec": 2}, 2), ({"n_elec": 3}, 3)):
-            for copy_ in (dataclasses.replace(holes, **change), holes.with_param(*next(iter(change.items())))):
-                with self.subTest(change=change):
+        both = SpinModelSpec(**chain, n_elec=1, metadata={"n_holes": 2})
+        for spec, change, electrons in ((holes, {"n_elec": None}, 1), (holes, {"n_up": None}, 1), (holes, {"n_elec": 2}, 2), (holes, {"n_elec": 3}, 3),
+                                        (both, {"n_elec": None}, 1), (both, {"n_elec": 2}, 2)):
+            for copy_ in (dataclasses.replace(spec, **change), spec.with_param(*next(iter(change.items())))):
+                with self.subTest(change=change, both=spec is both):
                     self.assertEqual(copy_.to_tj_model().n_up + copy_.to_tj_model().n_down, electrons)
 
     def test_saved_and_loaded_specifications_are_equal(self) -> None:
