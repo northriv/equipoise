@@ -488,6 +488,23 @@ class TestNoInputIsDropped(unittest.TestCase):
                 self.assertEqual(abs(found - without) > 1e-3, acts)
                 self.assertEqual(any(f"{name}[...]['{key}']" in str(w.message) for w in words), not acts)
 
+    def test_an_empty_key_of_a_bond_is_not_given(self) -> None:
+        """`"Jz": null` of a saved bond was a `TypeError`, or its other keys were named as ignored."""
+        sites = dict(n_sites=3, n_up=1, n_down=1)
+        hops = [dict(u=0, v=1, t=1.0, t_up=0.7), dict(u=1, v=2, t=0.8)]
+        for base, name, bond, empty in (
+            (dict(family="custom_spin_lattice"), "custom_bonds", dict(J=1.0), ("Jx", "Jz", "J_xy", "Dm", "J_tensor", "Gamma")),
+            (dict(family="custom_fermion_lattice", **sites), "custom_hoppings", dict(t=1.0), ("t_up", "t_down")),
+            (dict(family="custom_fermion_lattice", **sites, custom_hoppings=hops), "custom_bonds", dict(kind="density", V=0.4), ("J", "J_pair")),
+            (dict(family="tj_lattice", **sites, custom_hoppings=[(0, 1, 1.0), (1, 2, 1.0)]), "custom_bonds", dict(J=0.4), ("V", "kind")),
+        ):  # fmt: skip
+            want = solved({**base, name: [dict(u=0, v=1, **bond)]})
+            for key in empty:
+                model = {**base, name: [dict(u=0, v=1, **bond, **{key: None})]}
+                with self.subTest(family=base["family"], key=key):
+                    self.assertEqual(solved(model), want)
+                    self.assertEqual(SpinModelSpec.from_dict(model), SpinModelSpec(**model))
+
     def test_two_names_of_one_input(self) -> None:
         """`D=0.3, D_aniso=0.5` was the model with 0.3 or the one with 0.5, depending on how it was made."""
         spin1, dimers = dict(family="spin1_haldane_chain", n_sites=3, J=1.0), dict(family="shastry_sutherland_2d", l1=2, l2=2)
@@ -500,10 +517,27 @@ class TestNoInputIsDropped(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, f"{name}.*(two names|second name)"):
                         make(**base, **{name: 0.5, second: 0.3})
                     self.assertEqual(getattr(make(**base, **{name: 0.3, second: 0.3}), name), 0.3)
-                    for old, new in ((name, second), (second, name)):  # definition: the later of two changes counts
-                        spec = make(**base, **{old: 0.3})
-                        self.assertEqual(getattr(dataclasses.replace(spec, **{new: 0.5}), name), 0.5)
-                        self.assertEqual(getattr(SpinModelSpec.from_dict({**spec.to_dict(), new: 0.5}), name), 0.5)
+                    for old, new in ((name, second), (second, name), (name, name), (second, second)):  # definition: the later of two changes counts
+                        spec, changed, plain = make(**base, **{old: 0.3}), make(**base, **{new: 0.5}), make(**{k: v for k, v in base.items() if k != new})
+                        self.assertEqual(getattr(changed, name), 0.5)
+                        self.assertEqual(dataclasses.replace(spec, **{new: 0.5}), changed)
+                        self.assertIn(SpinModelSpec.from_dict({**spec.to_dict(), new: 0.5}), (changed, make(**base, **{name: 0.5})))  # a file has the first name
+                        self.assertEqual(dataclasses.replace(spec, **{new: None}), spec if getattr(spec, new) is None else plain)
+                        self.assertEqual(SpinModelSpec.from_dict({**spec.to_dict(), name: None}), plain)
+        electrons = dict(family="hubbard_1d", n_sites=4, U=4.0)
+        for old, name, value in ((dict(two_sz=2), "sz_target", 0), (dict(two_sz=2), "sz_target", 2), (dict(sz_target=1), "two_sz", 0), (dict(sz_target=1), "two_sz", 4)):
+            spec, want = SpinModelSpec(**electrons, **old), SpinModelSpec(**electrons, **{name: value})
+            for copy_ in (dataclasses.replace(spec, **{name: value}), spec.with_param(name, value)):
+                with self.subTest(old=old, name=name, value=value):
+                    self.assertEqual(copy_, want)
+                    self.assertEqual((copy_.to_fermionic_model().n_up, copy_.to_fermionic_model().n_down), (want.to_fermionic_model().n_up, want.to_fermionic_model().n_down))
+        chain = dict(family="heisenberg_xyz_chain", n_sites=3)
+        for name, axis in (("hx", 0), ("hz", 2)):  # names of two components of `B_cubic`
+            field = [0.1, 0.2, 0.3]
+            for make in (lambda **k: SpinModelSpec(**k), lambda **k: SpinModelSpec.from_dict(k)):
+                self.assertEqual(make(**chain, B_cubic=field, **{name: field[axis]}).B_cubic, (0.1, 0.2, 0.3))
+                with self.assertRaisesRegex(ValueError, f"Conflicting {name}="):
+                    make(**chain, B_cubic=field, **{name: 0.5})
         with self.assertRaisesRegex(ValueError, "second name"):
             SpinModelSpec.from_dict({"family": "hubbard_1d", "model": "tj_lattice", "n_sites": 4})
         with self.assertRaisesRegex(ValueError, "second name"):

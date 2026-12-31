@@ -716,6 +716,7 @@ class TestCopies(unittest.TestCase):
             (dict(**chain, J=1.0), [dict(g_ab=1.0), dict(g_c=2.2), dict(J=None), dict(Jx=0.3)]),
             (dict(family="spin1_haldane_chain", n_sites=4), [dict(Jx=0.3, Jy=0.3, Jz=0.3), dict(D=0.4), dict(sz_target=1), dict(J=0.0, D=0.2)]),
             (dict(family="shastry_sutherland_2d", l1=1, l2=1, J_dimer=1.0, J_inter=0.4), [dict(J_inter=0.7), dict(J_dimer=0.8), dict(Jz=0.5)]),
+            (dict(family="shastry_sutherland_2d", l1=1, l2=1, J_dimer=0.8, J_inter=0.4), [dict(J_dimer=None), dict(J_inter=None), dict(J_dimer=None, J=0.6)]),
             (dict(**ladder, n_elec=3, n_layers=2, t_perp=0.4), [dict(U=4.0), dict(J=0.0), dict(J=0.7), dict(two_sz=3)]),
             (dict(family="tj_lattice", l1=3, l2=1, bc_x="open", U=8.0, n_elec=3), [dict(l3=2), dict(J=0.4), dict(l2=2), dict(n_elec=None)]),
             (dict(**ladder, U=8.0, n_layers=2, t_perp=0.0, J_perp=0.3, n_elec=3), [dict(J_perp=0.0), dict(t_perp=None), dict(U=None)]),
@@ -734,9 +735,22 @@ class TestCopies(unittest.TestCase):
                     with self.subTest(given=given, change=change, copy=name):
                         np.testing.assert_allclose(self.numbers(copy_), want, rtol=0, atol=1e-9)
 
+        # `allow_zero_J` in the metadata belongs to the J = 0 that it was given with
+        pair = dict(family="tj_lattice", l1=2, l2=1, bc_x="open", U=8.0, n_elec=2)
+        zero = SpinModelSpec(**pair, J=0.0, metadata={"allow_zero_J": True})
+        for copy_ in (dataclasses.replace(zero, J=None), zero.with_param("J", None)):
+            np.testing.assert_allclose(self.numbers(copy_), self.numbers(SpinModelSpec(**pair)), rtol=0, atol=1e-9)
+        self.assertAlmostEqual(self.numbers(zero)[-1] - self.numbers(SpinModelSpec(**pair, J=0.0))[-1], 0.0, places=9)
+
     def test_saved_and_loaded_specifications_are_equal(self) -> None:
         small = [dict(family=family, **k) for family, k in SMALL.items()]
-        for given in (*small, dict(family="spin1_haldane_chain", n_sites=4, D=0.3, beta=0.1, hz=0.2, two_sz=2), dict(family="bilayer_tj", l1=2, l2=1)):
+        second_names = [  # `to_dict` writes the first name of an input
+            dict(family="shastry_sutherland_2d", l1=1, l2=1, J_dimer=1.0, Jz_dimer=0.8, J_inter=0.4, Jz_inter=0.3),
+            dict(family="anderson_impurity_1d", n_sites=3, eta=0.2), dict(family="spin1_haldane_chain", n_sites=4, D=0.3, beta=0.1, hz=0.2, two_sz=2),
+            dict(family="bilayer_tj", l1=2, l2=1), dict(family="hubbard_2leg", l1=2), dict(family="heisenberg_xyz_chain", n_sites=4, boundary="periodic", hx=0.2, hz=0.3),
+            dict(family="triangular_2d", l1=2, l2=2, boundary="cylinder"),
+        ]  # fmt: skip
+        for given in (*small, *second_names):
             spec = SpinModelSpec(**given)
             for name, copy_ in self.copies(spec, dict(given.get("metadata", {})), {}):
                 with self.subTest(given=given, copy=name):
@@ -827,6 +841,7 @@ class TestFilesAndFlags(unittest.TestCase):
         spin1, impurity = dict(family="spin1_haldane_chain", n_sites=3, D_aniso=0.3, beta_bq=0.1), dict(family="anderson_impurity_1d", n_sites=3, spectral_eta=0.3)
         chain, ladder = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0), dict(family="tj_lattice", l1=2, l2=1)
         graph = dict(family="custom_fermion_lattice", n_sites=3, custom_hoppings=[[0, 1, 1.0], [1, 2, 1.0]], n_up=1, n_down=1)
+        electrons = dict(family="hubbard_1d", n_sites=4, U=4.0)
         for given, edits, changed in (
             (dimers, {"J_dimer": 0.9}, dict(J=0.9)), (dimers, {"Jz_dimer": 0.5}, dict(Jz=0.5)),
             (dimers, {"J_inter": 0.7}, dict(J_prime=0.7)), (dimers, {"Jz_inter": 0.6}, dict(Jz_prime=0.6)),
@@ -837,6 +852,8 @@ class TestFilesAndFlags(unittest.TestCase):
             (dict(ladder, n_layers=2, U=8.0), {"J": 0.7}, dict(J=0.7)), (dict(ladder, n_layers=2, J=0.7), {"J": None}, dict(J=None)),
             (graph, {"custom_hoppings": [[0, 1, 1.0], [0, 2, 0.5]]}, dict(custom_hoppings=[[0, 1, 1.0], [0, 2, 0.5]])),
             (dict(graph, metadata={"onsite_potentials": [0.1, 0.2, 0.3]}), {"U": 3.0}, dict(U=3.0)),
+            (dict(electrons, sz_target=1), {"two_sz": 0}, dict(sz_target=None, two_sz=0)), (dict(electrons, sz_target=1), {"two_sz": 4}, dict(sz_target=None, two_sz=4)),
+            (dict(electrons, two_sz=2), {"sz_target": 0}, dict(two_sz=None, sz_target=0)), (dict(electrons, two_sz=2), {"sz_target": 2}, dict(two_sz=None, sz_target=2)),
         ):  # fmt: skip
             for order in ("sorted", "appended"):
                 data = {**saved(SpinModelSpec(**given)), **edits}

@@ -24,6 +24,9 @@ def _report(bad, n): return not bad, f"{n} comparisons, all right" if not bad el
 def _spec(**k):
     from equipoise import SpinModelSpec
     return SpinModelSpec(**k)
+def _from(d):
+    from equipoise import SpinModelSpec
+    return SpinModelSpec.from_dict(d)
 def _sym(**k):
     from equipoise import analyze_model
     return analyze_model(_spec(**k))["symmetries"]
@@ -279,6 +282,18 @@ def v42_9():
                                 (S, dict(bc_x="periodic"), dict(boundary="open")), (B, dict(n_bosons=2), dict(n_elec=3))):
         e, said = solve({**base, **first, **second}); n += 1
         if e is not None and not said: bad.append(f"{base['family']}: {', '.join(first)} and {', '.join(second)} contradict each other, and nothing is said (energy {e:.6f})")
+    for fam, more, sites in (("trilayer_tj", {}, 6), ("trilayer_hubbard", {}, 6), ("trilayer_hubbard_2d", {}, 6), ("bilayer_hubbard", {}, 4), ("hubbard_2leg", dict(l2=None), 4)):   # the names say how many layers or legs
+        got = _spec(**{**dict(family=fam, l1=2, l2=1), **more}).resolved_n_sites(); n += 1
+        if got != sites: bad.append(f"{fam} with two sites along x has {got} sites, not {sites}")
+    plane = dict(family="tj_lattice", l1=2, l2=1, n_up=1, n_down=1, J=f(), t_perp=f())   # a saved model with one more or another input is the model with that input
+    for base, more in ((plane, dict(l3=2)), ({**plane, "n_layers": 2}, dict(layers=3)), (H4, dict(mu=f())), (S, dict(B_cubic=[0., 0., f()]))):
+        want, said0 = solve({**base, **({"n_layers": 3} if "layers" in more else more)}); saved = {**_spec(**base).to_dict(), **more}; n += 1
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            try: e = run_experiment(_from(saved), solver="ed", compute_gap=False)["observables"]["energy"]
+            except ValueError: e = np.nan
+        said = any("not used" in str(w.message) for w in seen)
+        if not abs(e-want) < 1e-9 or said != bool(said0): bad.append(f"saved {base['family']} with {more}: energy {e:.6f}, {'a' if said else 'no'} warning; the constructor gives {want:.6f}, {'a' if said0 else 'no'} warning")
     for base, name in ((pair, "J"), (pair, "J_dimer"), (one, "J_dimer")):   # no coupling, no energy
         e = solve({**base, name: 0.})[0]; n += 1
         if e is None or abs(e) > 1e-9: bad.append(f"{base['family']}: {name} = 0 gives {e}, exact 0")
@@ -305,6 +320,10 @@ def v42_10():
         cases.append((f"4 sites without site 1, J = {J:.2f}, J_prime = {Jp:.2f}", dict(l1=4, l2=1, vacancy_sites=(1,), n_elec=2, t=t, J=J, J_prime=Jp), want))
         want = exact(3, [(0, 1, t), (1, 2, t)], [(0, 1, J)], [(0, 1)], 2)
         cases.append((f"given bonds, one with J = {J:.2f}", dict(n_sites=3, custom_hoppings=[(0, 1, t), (1, 2, t)], custom_bonds=[(0, 1, J)], n_elec=2), want))
+        ring = [(0, 1), (1, 2), (2, 0)]; want = exact(3, [(*b, t) for b in ring], [(*b, J) for b in ring]+[(0, 1, Jp)], ring+[(0, 1)], 3)   # every entry counts
+        cases.append((f"triangle, bond 0-1 given twice, J = {J:.2f} and {Jp:.2f}", dict(n_sites=3, custom_hoppings=[(*b, t) for b in ring], custom_bonds=[(*b, J) for b in ring]+[(0, 1, Jp)], n_elec=3), want))
+        U = f(6, 9); want = exact(3, [(*b, t) for b in ring], [(*b, 4*t*t/U) for b in ring], ring, 3)   # a removed site 0 beside the triangle
+        cases.append((f"triangle beside a removed site, J = 4 t^2/{U:.2f}", dict(n_sites=4, custom_hoppings=[(0, 1, t)]+[(a+1, b+1, t) for a, b in ring], U_parent=U, vacancy_sites=(0,), n_elec=3), want))
         for what, kw, want in cases:
             n += 1
             with warnings.catch_warnings(record=True) as seen:
@@ -320,7 +339,7 @@ def _gibbs(H, ops, beta):
     d = e[:, None]-e[None]; near = np.abs(d)*beta < 1e-9; K = np.where(near, beta*(w[:, None]+w[None])/2, (w[None]-w[:, None])/np.where(near, 1., d))
     return float((w*e).sum()), m, np.array([[float((K*a*b.T).sum().real)-beta*x*y for b, y in zip(A, m)] for a, x in zip(A, m)])
 
-@check("V42-11", "own operators: thermal energy, density and susceptibility without a removed site, magnetization along the field, g = 1 when it is given; definition: a value per site counts the sites that are left")
+@check("V42-11", "own operators: thermal energy, density and susceptibility without a removed site, magnetization along the field, g = 1 when it is given, energy in fields of single sites, the ground state in a field scan, copies; definition: a value per site counts the sites that are left")
 def v42_11():
     from equipoise import SymmetryReducedSolver, run_experiment
     from equipoise.ftlm import run_ftlm_thermodynamics
@@ -375,6 +394,17 @@ def v42_11():
     try: e0 = solve(dataclasses.replace(spec, metadata={"layer_fields": layers}))
     except ValueError: e0 = np.nan   # the copy had two_sz=0 as if it were given
     compare("t-J model with U and three electrons, copy with the fields of the layers", e0, np.linalg.eigvalsh(H[np.ix_(q, q)])[0], 1e-8); n += 1
+    # chain of 4 spins, as a triangular lattice with one row, in fields of single sites: a model object keeps them
+    four = lambda i, k: np.kron(np.kron(np.eye(2**i), S2[k]), np.eye(2**(3-i))); local = [[0., 0., f(-.6, .6)] for _ in range(4)]
+    H = J*sum(four(i, k)@four(i+1, k) for i in range(3) for k in range(3))-sum(local[i][2]*four(i, 2) for i in range(4)); U, m, _ = _gibbs(H, [four(i, 2) for i in range(4)], beta)
+    spec = _spec(family="triangular_2d", l1=4, l2=1, bc_x="open", bc_y="open", J=J, metadata={"local_fields": local})
+    for name, s in (("specification", spec), ("model object", spec.to_frustrated_2d_model())):
+        try: got = run_ftlm_thermodynamics(s, [T], method="exact_full").internal_energy_per_site_meV[0]
+        except TypeError: got = np.nan   # a model object was not accepted
+        compare(f"4 spins with a field on each of them, {name}, energy per spin", got, U/4, 1e-8)
+    for given, want in ((dict(family="custom_spin_lattice", custom_bonds=[(0, 1, 1.), (1, 2, 1.)]), [3]), (dict(family="heisenberg_xyz_chain", n_sites=4), [4]), (dict(family="tj_lattice", l1=2, l2=1, n_layers=2), [2, 1, 2])):
+        got = run_experiment(_spec(**given), solver="ed", compute_gap=False)["certificate"]["finite_size_constraints"]["dimensions"]; n += 1
+        if got != want: bad.append(f"certificate of {given['family']}: lengths {got}, not {want}")
     with warnings.catch_warnings(record=True) as seen: warnings.simplefilter("always"); scan_field_magnetization(_spec(family="heisenberg_xyz_chain", n_sites=4, J=1., hz=hz), [0., 1.])
     if not any("not used" in str(w.message) for w in seen): bad.append("scan_field_magnetization replaces the field of the specification and does not say so")
     return _report(bad, n)
