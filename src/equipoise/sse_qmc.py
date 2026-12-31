@@ -58,6 +58,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -536,11 +537,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
             {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": msg},
         )
 
-    u_str = (
-        str(energy_unit)
-        if energy_unit is not None
-        else str(sp.metadata.get("energy_unit", "meV") if isinstance(sp.metadata, Mapping) else "meV")
-    )
+    u_str = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, u_str))
 
     if g_tensor_override is not None:

@@ -69,7 +69,15 @@ from .camps import PauliSumTable
 from .jkgamma import deduplicate_pauli_terms
 from .resonance import NMRProbe
 from .stm import scoped_solver_run, stm_check_stopped
-from .units import KB_MEV_PER_K, MUB_MEV_PER_T, energy_to_mev
+from .units import (
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    SpecificationNotes,
+    coupling_unit,
+    energy_to_mev,
+    noted_g_tensors,
+    single_g_tensor,
+)
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -123,7 +131,7 @@ def moment_g_tensor(g_tensor: np.ndarray, given: bool) -> np.ndarray:
     return 2.0 * np.eye(3, dtype=np.float64)
 
 
-class FrustratedSpin2DModel:
+class FrustratedSpin2DModel(SpecificationNotes):
     r"""
     Frustrated 2D Spin-1/2 lattice model covering `triangular_2d`, `kagome_2d`, and
     `shastry_sutherland_2d` with `S^\alpha = \sigma^\alpha / 2`:
@@ -387,8 +395,12 @@ class FrustratedSpin2DModel:
         )
 
     def moment_g_tensor(self) -> np.ndarray:
-        """The g tensor of magnetizations and susceptibilities: the given one, else 2 as for a free electron spin."""
-        return moment_g_tensor(self.g_tensor, self.g_tensor_given)
+        """
+        The g tensor of magnetizations and susceptibilities: the one that the specification of this model names for the moments,
+        else the given one, else 2 as for a free electron spin.
+        """
+        noted = noted_g_tensors(self.spec_metadata)
+        return moment_g_tensor(self.g_tensor, self.g_tensor_given) if noted is None else single_g_tensor(noted)
 
     def to_spec(self) -> Any:
         """This model as a `SpinModelSpec`, with its site-dependent fields and its labels."""
@@ -398,7 +410,7 @@ class FrustratedSpin2DModel:
         site_fields = np.column_stack([self.local_hxy, self.local_hz])
         g_given = self.g_tensor.tolist() if self.g_tensor_given else None
         if self.family not in ("triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
-            return CrystalSpinGraph(
+            graph = CrystalSpinGraph(
                 self.n_sites,
                 [{"u": b.u, "v": b.v, "J_xy": b.j_xy, "Jz": b.j_z, "Dm": b.dm_vec, "kind": b.kind} for b in self.bonds],
                 site_positions=self.site_positions,
@@ -413,8 +425,10 @@ class FrustratedSpin2DModel:
                 pinning_sublattice=self.pinning_sublattice,
                 has_periodic_wrap_multiedges=self.has_periodic_wrap_multiedges,
                 label=self.geometry_tag,
-            ).to_spec()
-        meta: Dict[str, Any] = {}
+            )
+            graph.spec_metadata = self.spec_metadata
+            return graph.to_spec()
+        meta: Dict[str, Any] = dict(self.spec_metadata)
         if g_given is not None:
             meta["g_tensor_override"] = g_given
         if np.any(site_fields):
@@ -435,7 +449,7 @@ class FrustratedSpin2DModel:
             vacancy_sites=self.vacancy_sites,
             pinning_field=self.pinning_field,
             pinning_sublattice=self.pinning_sublattice,
-            metadata=meta,
+            metadata=self._with_moments(meta),
             **({} if tilted else {"l1": self.l1, "l2": self.l2}),
         )
 
@@ -2195,6 +2209,33 @@ class MagnetizationPlateauResult:
         }
 
 
+def _spins_in_a_field_along_z(model: FrustratedSpin2DModel, g_tensor: np.ndarray, pinning_field: float | None = None) -> Tuple[float, np.ndarray]:
+    """
+    g factor and direction of the spins that a field along +z polarizes: it acts on `sum_b g_zb S_b`, the z row of the g tensor.
+    The sectors of S^z are solved for spins along +z. They hold for -z if the model without the field is invariant under time
+    reversal (no field of its own), and for any other direction if its exchange is isotropic as well.
+    """
+    row = np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)[2]
+    size = float(np.linalg.norm(row))
+    if size == 0.0:
+        return 0.0, np.array([0.0, 0.0, 1.0])
+    left = np.setdiff1d(np.arange(model.n_sites), np.asarray(model.vacancy_sites, dtype=np.int64))
+    pin = float(model.pinning_field if pinning_field is None else pinning_field)
+    own_field = abs(pin) > 1.0e-14 or bool(np.any(np.abs(np.column_stack([model.local_hxy, model.local_hz])[left]) > 1.0e-14))
+    along_z = not np.any(np.abs(row[:2]) > 1.0e-12 * size)
+    bonds = [b for b in model.bonds if b.u in left and b.v in left]
+    isotropic = all(abs(b.j_xy - b.j_z) <= 1.0e-12 * abs(b.j_xy) and not np.any(np.abs(b.dm_vec) > 1.0e-14) for b in bonds) and not np.any(np.abs(model.Dm) > 1.0e-14)
+    if (row[2] < 0.0 or not along_z) and (own_field or not (along_z or isotropic)):
+        from .sectors import SectorConservationError
+
+        raise SectorConservationError(
+            f"The z row of the g tensor is {[float(x) for x in row]}: a field along z acts on the spins along this direction, not along +z. The "
+            "sectors of S^z give this only without local or pinning fields and, for a direction other than -z, with isotropic exchange. "
+            "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
+        )
+    return (float(row[2]) if along_z else size), row / size
+
+
 def solve_magnetization_plateaus(
     spec_or_model: Any,
     *,
@@ -2225,7 +2266,9 @@ def solve_magnetization_plateaus(
         E_GS(h) = min_{S^z} [ E_0(S^z) - h * S^z ],   h == g_zz * mu_B * B_z.
 
     `h` replaces a uniform field along z in the specification (`hz`, `B_cubic`); a field that differs from site
-    to site (`local_fields`, vacancies, pinning) belongs to `E_0`.
+    to site (`local_fields`, vacancies, pinning) belongs to `E_0`. If the z row of the g tensor has in-plane entries,
+    a field along z acts along another axis of the spins: `g_zz` is then the length of this row for an isotropic
+    model, and an anisotropic one is refused.
 
     Supports both full `[0, 1]` magnetization curves (`N <= 20..22`) and high-field partial windows
     (`min_m_over_msat > 0` or `max_n_down` on `N = 24..36` clusters, e.g. `N = 27` or `N = 36`
@@ -2291,23 +2334,7 @@ def solve_magnetization_plateaus(
                 base_mod.local_hz = base_mod.local_hz.copy() + lf_arr[:, 2]
                 base_mod.local_hxy[act_chk] += lf_arr[act_chk, :2]
 
-    if energy_unit is None:
-        if (
-            sp_resolved is not None
-            and isinstance(sp_resolved.metadata, Mapping)
-            and sp_resolved.metadata.get("energy_unit") is not None
-        ):
-            energy_unit = str(sp_resolved.metadata["energy_unit"])
-        else:
-            energy_unit = "meV"
-
-    if g_zz is None:
-        if sp_resolved is not None:
-            from .ftlm import _resolve_spin_g_tensor
-
-            g_zz = float(_resolve_spin_g_tensor(sp_resolved, None, is_spin1=False)[2, 2])
-        else:
-            g_zz = float(base_mod.moment_g_tensor()[2, 2])
+    energy_unit = coupling_unit(base_mod if sp_resolved is None else sp_resolved, energy_unit)
 
     if not base_mod.u1_sz_conserved_zero_field:
         from .sectors import SectorConservationError
@@ -2325,6 +2352,8 @@ def solve_magnetization_plateaus(
             f"transverse field eff_B_xy = ({base_mod.eff_field[0]:.3e}, {base_mod.eff_field[1]:.3e}) breaks [H, S_tot^z] = 0. "
             "Use scan_field_magnetization(spec, fields=..., solver='ed' or 'mps')."
         )
+    if g_zz is None:
+        g_zz = _spins_in_a_field_along_z(base_mod, (base_mod if sp_resolved is None else sp_resolved).moment_g_tensor())[0]
 
     with scoped_solver_run(action="solve_magnetization_plateaus", family=base_mod.family, solver="u1_convex_hull"):
         eff_max_dim = _resolve_max_sector_dim(max_sector_dim, use_cpp=use_cpp)
@@ -3092,13 +3121,17 @@ def scan_field_magnetization(
     `fields_h` are values of `B_cubic` along `field_axis`: the g factors and `mu_b` of the specification multiply
     them, and they replace a uniform field in the specification (`hz`, `B_cubic`, `h111`, ...).
 
+    `magnetization_m_over_msat` is the moment along the field over the one of polarized spins. The moment along the unit vector u
+    of the field is `u·g·S`, so this is the projection of the mean spin on the direction of `u·g`, relative to the spin length.
+
     Models of electrons keep the electron number of the specification. In a field along z the lowest of all `S_tot^z` is
-    taken, whatever `n_up`, `n_down` or `two_sz` say, and `S_tot^z` is given relative to its largest value. In a transverse
-    field (t-J model only) the magnetization is NaN.
+    taken, whatever `n_up`, `n_down` or `two_sz` say, and `S_tot^z` is given relative to its largest value. The solvers of
+    the t-J model and of the spin-1 chain give only the z component of the spin: if the field acts on another component, the
+    magnetization is NaN.
 
     Where the ground state is degenerate, e.g. a total spin in zero field, the magnetization of electrons is the mean over
-    the degenerate sectors (the limit T -> 0) and that of spin-1 chains the smallest one. Other spin models give the value
-    of the state that the solver finds.
+    the degenerate sectors (the limit T -> 0) and that of spin-1 chains the smallest one. Other spin models, and a t-J model
+    in which `S_tot^z` is not conserved (in-plane `Dm`), give the value of the state that the solver finds.
     """
     from .lab import SpinModelSpec, build_pauli_hamiltonian, run_experiment
 
@@ -3124,11 +3157,16 @@ def scan_field_magnetization(
         )
 
     sectors = _electron_spin_sectors(base_sp)
-    b_eff = float(base_sp.mu_b) * np.outer(f_arr, u_ax) @ base_sp.resolved_g_tensor()
+    in_plane_d = base_sp.is_tj_lattice and base_sp._dm_acts() and any(abs(float(x)) > 1.0e-15 for x in base_sp.Dm[:2])
+    acts_on = u_ax @ base_sp.resolved_g_tensor()  # the field couples to this component of the spins
+    b_eff = float(base_sp.mu_b) * np.outer(f_arr, acts_on)
+    s_ax = acts_on / (float(np.linalg.norm(acts_on)) or 1.0)
+    s_along_z = float(np.hypot(s_ax[0], s_ax[1])) <= 1.0e-12
     solved: List[Tuple[float, float, str]] = []  # energy, variance and solver of every S^z of a model of electrons
 
     for idx_f, h_val in enumerate(f_arr):
-        if sectors is not None and float(np.hypot(b_eff[idx_f, 0], b_eff[idx_f, 1])) <= 1.0e-12 * abs(float(b_eff[idx_f, 2])):
+        transverse = not s_along_z and h_val != 0.0
+        if sectors is not None and not transverse and not in_plane_d:
             # A field along z only shifts the energies of the sectors, so one solution of each is enough.
             n_elec, all_two_sz = sectors
             for two_sz in all_two_sz[len(solved) :]:
@@ -3146,7 +3184,7 @@ def scan_field_magnetization(
             lowest = np.flatnonzero(shifted - np.min(shifted) <= 1.0e-10 * float(np.max(np.abs(shifted))))
             energies.append(float(shifted[lowest[0]]))
             variances.append(float(max(solved[k][1] for k in lowest)))
-            m_over_msat.append(float(np.mean(s_z[lowest]) / s_z[-1]) if s_z[-1] > 0.0 else float("nan"))
+            m_over_msat.append(float(s_ax[2] * np.mean(s_z[lowest]) / s_z[-1]) if s_z[-1] > 0.0 else float("nan"))
             chosen_solver = solved[lowest[0]][2]
             continue
         d_sp = base_sp.to_dict()
@@ -3157,12 +3195,13 @@ def scan_field_magnetization(
         d_sp["B_cryst"] = None
         d_sp["B_spherical_cryst"] = None
         d_sp["B_cubic"] = (float(h_val * u_ax[0]), float(h_val * u_ax[1]), float(h_val * u_ax[2]))
+        if sectors is not None:  # S_tot^z is not conserved: only the electron number is kept
+            d_sp.update(n_up=None, n_down=None, two_sz=None, sz_target=None, n_elec=sectors[0])
         # Spin-1 chains solve one S^z sector at a time: compare all of them for a field along z, none otherwise
         if base_sp.is_spin1:
             n_s1 = int(base_sp.resolved_n_sites()) - len(base_sp.vacancy_sites or ())
             d_sp["two_sz"] = None
-            along_z = float(np.hypot(u_ax[0], u_ax[1])) < 1.0e-12 or h_val == 0.0
-            sector_list: List[Any] = sorted(range(-n_s1, n_s1 + 1), key=abs) if along_z else [None]
+            sector_list: List[Any] = [None] if transverse else sorted(range(-n_s1, n_s1 + 1), key=abs)
         else:
             sector_list = ["as given"]
         res = None
@@ -3185,17 +3224,20 @@ def scan_field_magnetization(
         energies.append(float(obs["energy"]))
         variances.append(float(obs.get("energy_variance", 0.0) or 0.0))
 
-        # Extract magnetization projection along u_ax
-        if "magnetization_m_over_msat" in obs and abs(u_ax[2]) > 0.999999 and abs(u_ax[0]) < 1e-8:
-            m_over_msat.append(float(obs["magnetization_m_over_msat"]))
+        # Extract the projection of the spins along s_ax
+        z_sign = float(np.sign(s_ax[2]))
+        if "magnetization_m_over_msat" in obs and s_along_z:
+            m_over_msat.append(z_sign * float(obs["magnetization_m_over_msat"]))
         elif all(k in obs for k in ("mx", "my", "mz")):
             m_vec = np.array([float(obs["mx"]), float(obs["my"]), float(obs["mz"])], dtype=np.float64)
-            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
-        elif "mag_xyz" in obs and obs["mag_xyz"] is not None and len(obs["mag_xyz"]) == 3:
-            m_vec = np.asarray(obs["mag_xyz"], dtype=np.float64).reshape(3)
-            m_over_msat.append(s_z_to_m * float(np.dot(u_ax, m_vec)))
-        elif "local_sz" in obs and abs(u_ax[2]) > 0.999999:
-            m_over_msat.append(s_z_to_m * float(np.mean(obs["local_sz"])))
+            m_over_msat.append(s_z_to_m * float(np.dot(s_ax, m_vec)))
+        elif any(np.size(obs.get(k)) == 3 for k in ("mag_xyz", "magnetization")):
+            m_vec = np.asarray(next(obs[k] for k in ("mag_xyz", "magnetization") if np.size(obs.get(k)) == 3), dtype=np.float64)
+            m_over_msat.append(s_z_to_m * float(np.dot(s_ax, m_vec)))
+        elif "local_sz" in obs and s_along_z:
+            m_over_msat.append(z_sign * s_z_to_m * float(np.mean(obs["local_sz"])))
+        elif sectors is not None and sectors[0] > 0 and "site_sz" in obs and s_along_z:
+            m_over_msat.append(z_sign * 2.0 * float(np.sum(obs["site_sz"])) / sectors[0])
         else:
             # Finite-difference fallback if solver didn't return vector magnetization
             m_over_msat.append(float("nan"))
@@ -3280,18 +3322,19 @@ def simulate_plateau_nmr_spectrum(
     is_full_torus = (base_mod.bc_x == "periodic" and base_mod.bc_y == "periodic") or (
         base_mod.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21") + KAGOME_36_PRESETS
     )
-    if g_tensor is None:
-        if not isinstance(spec_or_model, FrustratedSpin2DModel):  # the rule of solve_magnetization_plateaus
-            from .thermo_dynamics import _resolve_spin_g_tensor
-
-            g_tensor = _resolve_spin_g_tensor(sp, None, is_spin1=False)
-        else:
-            g_tensor = base_mod.moment_g_tensor()
+    if g_tensor is None:  # the rule of solve_magnetization_plateaus
+        g_tensor = (base_mod if isinstance(spec_or_model, FrustratedSpin2DModel) else sp).moment_g_tensor()
+    if isinstance(g_tensor, (int, float)):
+        g_mat = float(g_tensor) * np.eye(3, dtype=np.float64)
+    else:
+        ga = np.asarray(g_tensor, dtype=np.float64)
+        g_mat = np.diag(ga) if ga.shape == (3,) else ga.reshape(3, 3)
     if pinning_sublattice is None:
         pinning_sublattice = int(base_mod.pinning_sublattice)
     if pinning_field is None and abs(float(base_mod.pinning_field)) > 1.0e-15:
         pinning_field = float(base_mod.pinning_field)
-    if float(np.hypot(base_mod.eff_field[0], base_mod.eff_field[1])) > 1.0e-12:
+    spin_axis = _spins_in_a_field_along_z(base_mod, g_mat, pinning_field)[1]
+    if float(np.hypot(base_mod.B_field[0], base_mod.B_field[1])) > 1.0e-12:
         raise ValueError("simulate_plateau_nmr_spectrum needs a field along z: a transverse field breaks the S^z sector of the plateau.")
     if pinning_field is None:
         j_scale = max(abs(base_mod.J), abs(base_mod.J_prime), 1.0e-3)
@@ -3351,23 +3394,15 @@ def simulate_plateau_nmr_spectrum(
     )
     sz_sites = np.asarray(sec_res["local_sz"], dtype=np.float64)
 
-    # Resolve g-tensor and hyperfine tensor A_hf [T / mu_B]
-    if isinstance(g_tensor, (int, float)):
-        g_mat = float(g_tensor) * np.eye(3, dtype=np.float64)
-    else:
-        ga = np.asarray(g_tensor, dtype=np.float64)
-        g_mat = np.diag(ga) if ga.shape == (3,) else ga.reshape(3, 3)
-
+    # Hyperfine tensor A_hf [T / mu_B]
     if isinstance(hyperfine_T_per_muB, (int, float)):
         a_base = float(hyperfine_T_per_muB) * np.eye(3, dtype=np.float64)
     else:
         aa = np.asarray(hyperfine_T_per_muB, dtype=np.float64)
         a_base = np.diag(aa) if aa.shape == (3,) else aa.reshape(3, 3)
 
-    # Electronic magnetic polarization mu_j = g . (0, 0, <S_j^z>) [in mu_B]
-    spin_vecs = np.zeros((mod_calc.n_sites, 3), dtype=np.float64)
-    spin_vecs[:, 2] = sz_sites
-    moments_muB = spin_vecs @ g_mat.T
+    # Electronic magnetic polarization mu_j = g . <S_j> [in mu_B], with <S_j> along the direction in which a field along z turns the spins
+    moments_muB = np.outer(sz_sites, spin_axis) @ g_mat.T
 
     vac_set = set(mod_calc.vacancy_sites)
     pg = str(probe_geometry).strip().lower()

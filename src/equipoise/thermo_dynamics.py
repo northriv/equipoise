@@ -59,7 +59,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
-from .ftlm import _build_spin1_operators, _build_spin_half_operators, _resolve_spin_g_tensor
+from .ftlm import _build_spin1_operators, _build_spin_half_operators
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
 from .lab import SpinModelSpec, _spec_active_local_fields
 from .spin1 import LocalOperatorMPO
@@ -82,6 +82,7 @@ from .units import (
     MEV_TO_J,
     MEV_TO_MHZ,
     PLANCK_HBAR_J_S,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -948,6 +949,15 @@ def _check_eta_vs_kt_warning(eta_val: float, temps: np.ndarray, caller_name: str
         )
 
 
+def _g_tensor_of_spin_observable(model: Any, g_tensor: np.ndarray | None, is_mag_obs: bool) -> np.ndarray | None:
+    """The g tensor that turns spin correlations into those of the moments, for NMR and sensors; None if they are of the moments."""
+    if is_mag_obs:
+        return None
+    if g_tensor is not None:
+        return np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+    return model.moment_g_tensor() if hasattr(model, "moment_g_tensor") else 2.0 * np.eye(3, dtype=np.float64)
+
+
 def _build_local_observable_site_ops(
     spec: SpinModelSpec,
     ext: _ExtractedPhysicalHamiltonian,
@@ -958,7 +968,8 @@ def _build_local_observable_site_ops(
     Returns `(ops_x, ops_y, ops_z)` where each `ops_alpha` is a list of `N` `(d x d)` Hermitian matrices:
       - `observable == "magnetic_moment"`: `m_{j,alpha} = (g_j S_j)_alpha` [in `mu_B`]
         (requires `IdentityFrame` so site operators remain strictly 1-body),
-      - `observable == "spin"`: bare dimensionless spin operators `S_{j,alpha}` (`S = 1/2` or `S = 1`).
+      - `observable == "spin"`: bare dimensionless spin operators `S_{j,alpha}` (`S = 1/2` or `S = 1`) on the axes of the
+        specification.
     """
     obs_norm = str(observable).strip().lower()
     n = ext.num_sites
@@ -985,6 +996,8 @@ def _build_local_observable_site_ops(
             sm = spin_matrices(spin_s)
             sx, sy, sz = sm["Sx"], sm["Sy"], sm["Sz"]
         _ = spec
+        if ext.spin_frame is not None:
+            sx, sy, sz = (row[0] * sx + row[1] * sy + row[2] * sz for row in ext.spin_frame)
         return (
             [sx.copy() for _ in range(n)],
             [sy.copy() for _ in range(n)],
@@ -2264,12 +2277,7 @@ def exact_lehmann_dynamical_spin_correlations(
     if temps.size == 0 or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = energy_to_mev(1.0, e_unit)
 
     ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
@@ -2554,15 +2562,7 @@ def exact_lehmann_dynamical_spin_correlations(
     nmr_t1t: np.ndarray | None = None
     nmr_t1_diag: np.ndarray | None = None
     nmr_t1_off: np.ndarray | None = None
-    g_resolved = (
-        np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
-        if g_tensor is not None
-        else (
-            _resolve_spin_g_tensor(sp, None, is_spin1=getattr(sp, "is_spin1", False))
-            if isinstance(sp, SpinModelSpec)
-            else 2.0 * np.eye(3, dtype=np.float64)
-        )
-    )
+    g_resolved = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
     gw_loc_ten_ex = (
         np.mean(
             np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_ex], axis=0),
@@ -2573,7 +2573,7 @@ def exact_lehmann_dynamical_spin_correlations(
     )
     gw_hf_field_ex: np.ndarray | None = None
     if has_nmr_req and hyperfine_bonds is not None and need_all3:
-        g_spin_ex = None if is_mag_obs else g_resolved
+        g_spin_ex = g_resolved
         clusters_ex = _resolve_hyperfine_site_clusters(
             pos,
             nmr_srcs_ex,
@@ -2628,7 +2628,7 @@ def exact_lehmann_dynamical_spin_correlations(
             hyperfine_T_per_muB=hyperfine_T_per_muB,
             field_direction=field_direction,
             larmor_freq_MHz=larmor_freq_MHz,
-            g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved),
+            g_tensor_for_spin_obs=g_resolved,
         )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
@@ -2775,12 +2775,7 @@ def run_finite_t_spin_dynamics(
 
     _warn_if_tj_grand_canonical_ignores_filling(sp, "run_finite_t_spin_dynamics")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = energy_to_mev(1.0, e_unit)
 
     ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
@@ -3196,15 +3191,7 @@ def run_finite_t_spin_dynamics(
         nmr_t1t: np.ndarray | None = None
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
-        g_resolved_tfd = (
-            np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
-            if g_tensor is not None
-            else (
-                _resolve_spin_g_tensor(sp, None, is_spin1=getattr(sp, "is_spin1", False))
-                if isinstance(sp, SpinModelSpec)
-                else 2.0 * np.eye(3, dtype=np.float64)
-            )
-        )
+        g_resolved_tfd = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
         _check_eta_vs_kt_warning(eta_val, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
         gw_loc_ten_tfd = (
             np.mean(
@@ -3216,7 +3203,7 @@ def run_finite_t_spin_dynamics(
         )
         gw_hf_field_tfd: np.ndarray | None = None
         if has_nmr_req and hyperfine_bonds is not None:
-            g_spin_tfd = None if is_mag_obs else g_resolved_tfd
+            g_spin_tfd = g_resolved_tfd
             if gw_ten_st is not None:
                 clusters_tfd = _resolve_hyperfine_site_clusters(
                     pos,
@@ -3281,7 +3268,7 @@ def run_finite_t_spin_dynamics(
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
                 field_direction=field_direction,
                 larmor_freq_MHz=larmor_freq_MHz,
-                g_tensor_for_spin_obs=(None if is_mag_obs else g_resolved_tfd),
+                g_tensor_for_spin_obs=g_resolved_tfd,
             )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]

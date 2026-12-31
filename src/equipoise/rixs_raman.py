@@ -77,7 +77,7 @@ from .mps_dynamics import (
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
 from .thermo_dynamics import _extract_lattice_geometry
-from .units import KB_MEV_PER_K, energy_to_mev
+from .units import KB_MEV_PER_K, coupling_unit, energy_to_mev
 
 
 __all__ = [
@@ -427,12 +427,7 @@ def _extract_spin_half_bonds_and_positions(
             {"solver": "rixs_raman", "eligible": False, "family": sp.family, "reason": msg},
         )
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     axes_ch = ("x", "y", "z")
@@ -829,12 +824,7 @@ def exact_kitaev_majorana_raman(
         msg = "Refusing bipartite free_majorana Raman when magnetic field B != 0, local_fields != 0, or 3-spin kappa != 0."
         raise SolverRefusalError(msg, {"solver": "free_majorana_raman", "eligible": False, "reason": msg})
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     kx, ky, kz = (e_scale * float(x) for x in sp.resolved_kitaev_couplings())

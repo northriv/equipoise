@@ -65,7 +65,7 @@ from typing import Any, Dict, List, Mapping, Sequence, Tuple
 import numpy as np
 
 from .ftlm import FTLMResult, run_ftlm_thermodynamics
-from .jkgamma import CRYST_TO_CUBIC_MATRIX
+from .jkgamma import CRYST_TO_CUBIC_MATRIX, uniaxial_g_tensor_cubic
 from .lab import SpinModelSpec, run_experiment
 from .metts import METTSResult, run_metts_thermodynamics
 from .purification import PurificationResult, run_purification_thermodynamics
@@ -2078,6 +2078,9 @@ def build_lattice_spec_from_downfolding(
             "metadata": provenance_meta,
             **geom_kwargs,
         }
+        if np.max(np.abs(uniaxial_g_tensor_cubic(float(g_ab), float(g_c)) - od.g_tensor)) > 1.0e-6 * np.max(np.abs(od.g_tensor)):
+            # `g_ab`, `g_c` hold only the part that is uniaxial about [111]: the field term needs the whole tensor, as the moments do.
+            provenance_meta["g_tensor_override"] = [[float(x) for x in g_row] for g_row in od.g_tensor]
         # Support bond-directional Kx, Ky, Kz if x, y, z bonds were individually downfolded on kitaev_honeycomb
         if fam_raw in ("kitaev_honeycomb", "kitaev", "kitaev_2d") and all(
             ax in nn_bonds for ax in ("x", "y", "z")

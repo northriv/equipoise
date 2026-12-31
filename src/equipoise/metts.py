@@ -44,7 +44,7 @@ from dataclasses import dataclass
 import math
 import time
 import warnings
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
 
@@ -70,6 +70,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -724,12 +725,7 @@ def run_metts_thermodynamics(
 
     _warn_if_tj_grand_canonical_ignores_filling(sp, "run_metts_thermodynamics")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = energy_to_mev(1.0, e_unit)
 
     ext0 = _extract_purification_hamiltonian(

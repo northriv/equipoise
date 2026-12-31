@@ -57,6 +57,7 @@ from .jkgamma import (
     stabilizer_renyi_entropy_mps_markov,
 )
 from .stm import stm_check_stopped, stm_publish_krylov_step
+from .units import SpecificationNotes
 
 
 def _mul_complex_pauli_dicts(
@@ -395,7 +396,7 @@ def _build_spinless_hop_transitions(
     return masks, mask_to_idx, transitions
 
 
-class FermionicLatticeModel:
+class FermionicLatticeModel(SpecificationNotes):
     """
     Unified 1D & 2D ladder/cylinder strongly correlated fermionic lattice model
     (`hubbard_1d`, `hubbard_2d`, or `tv_chain_1d`) providing both exact canonical

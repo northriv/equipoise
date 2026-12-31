@@ -86,7 +86,7 @@ from .thermal_hall import (
 )
 from .thermo_dynamics import run_finite_t_spin_dynamics
 from .tpq import run_tpq_thermodynamics
-from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, energy_to_mev
+from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, coupling_unit, energy_to_mev
 
 
 #: z bound for jackknife error bars from 10 bins: Student t with 9 degrees of freedom, P(|t_9| > 5) = 7.4e-4
@@ -429,9 +429,19 @@ class FiniteTComparisonReport:
         return "\n".join(lines)
 
 
-def _resolve_g_zz(sp: SpinModelSpec) -> float:
-    """Length of the z row of the g tensor: `M_z = sum_b g_zb S_b`, and all `chi(S_b, S_b)` are equal without anisotropy and field."""
-    return float(np.linalg.norm(sp.moment_g_tensor()[2]))
+def _run_tj_solver(sp: SpinModelSpec, temps: np.ndarray, **options: Any) -> Tuple[Any, bool]:
+    """
+    `run_tj_thermodynamics`, and whether its susceptibility is that of the moments. `M_z = sum_b g_zb S_b`: if the z row of the g
+    tensor has in-plane entries, a method that knows only the response of `S^z` gives the energies, but no susceptibility in a field.
+    """
+    from .tj_model import run_tj_thermodynamics
+
+    try:
+        return run_tj_thermodynamics(sp, temps, **options), True
+    except SolverRefusalError:
+        if not np.any(sp.moment_g_tensor()[2, :2]):
+            raise
+        return run_tj_thermodynamics(sp, temps, g_z=1.0, **options), False
 
 
 def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
@@ -449,8 +459,7 @@ def _is_pure_open_xx_chain(sp: SpinModelSpec) -> Tuple[bool, float, int]:
     jy = float(sp.J if sp.Jy is None else sp.Jy)
     jz = float(sp.J if sp.Jz is None else sp.Jz)
     if abs(jx - jy) <= 1.0e-12 and abs(jz) <= 1.0e-12 and abs(jx) > 1.0e-12:
-        e_unit = str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV"
-        return True, jx * energy_to_mev(1.0, e_unit), int(sp.resolved_n_sites())
+        return True, jx * energy_to_mev(1.0, coupling_unit(sp)), int(sp.resolved_n_sites())
     return False, 0.0, 0
 
 
@@ -565,7 +574,7 @@ def compare_finite_t_solvers(
         cand_list = [str(s).strip().lower() for s in solvers]
 
     runs: Dict[str, Dict[str, Any]] = {}
-    e_unit = str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV"
+    e_unit = coupling_unit(sp)
     e_scale = energy_to_mev(1.0, e_unit)
 
     for s_name in cand_list:
@@ -575,7 +584,8 @@ def compare_finite_t_solvers(
                 if not is_xx:
                     msg_xx = "free_xx_exact requires an open zero-field 1D XX chain (Jx == Jy, Jz == 0)."
                     raise SolverRefusalError(msg_xx, {"requested_solver": s_name, "eligible": False, "reason": msg_xx})
-                rx = exact_xx_open_chain_thermodynamics(n_xx, temps, J_meV=j_xx_mev, g_zz=_resolve_g_zz(sp))
+                g_row = sp.moment_g_tensor()[2]
+                rx = exact_xx_open_chain_thermodynamics(n_xx, temps, J_meV=j_xx_mev, g_zz=float(g_row[2]))
                 runs[s_name] = {
                     "eligible": True,
                     "is_exact": True,
@@ -584,7 +594,7 @@ def compare_finite_t_solvers(
                     "s_J_mol_K": np.asarray(rx["entropy_J_per_mol_K"], dtype=np.float64).tolist(),
                     "chi_zz_emu_per_mol": (
                         np.asarray(rx["chi_zz_emu_per_mol"], dtype=np.float64).tolist()
-                        if compute_susceptibility
+                        if compute_susceptibility and not np.any(g_row[:2])  # the free fermions give the response of S^z alone
                         else None
                     ),
                     "elapsed_s": time.perf_counter() - ts0,
@@ -606,17 +616,8 @@ def compare_finite_t_solvers(
 
             elif s_name == "sector_exact":
                 if getattr(sp, "is_tj_lattice", False):
-                    from .tj_model import run_tj_thermodynamics
-
                     tj_ens = str(sp.metadata.get("ensemble", "canonical_n")) if isinstance(sp.metadata, Mapping) else "canonical_n"
-                    rtj = run_tj_thermodynamics(
-                        sp,
-                        temps,
-                        method="exact_gibbs",
-                        ensemble=tj_ens,
-                        energy_scale_meV=e_scale,
-                        g_z=_resolve_g_zz(sp),
-                    )
+                    rtj, has_chi = _run_tj_solver(sp, temps, method="exact_gibbs", ensemble=tj_ens, energy_scale_meV=e_scale)
                     runs[s_name] = {
                         "eligible": True,
                         "is_exact": True,
@@ -631,7 +632,7 @@ def compare_finite_t_solvers(
                             else None
                         ),
                         "chi_zz_emu_per_mol": (
-                            rtj.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility else None
+                            rtj.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility and has_chi else None
                         ),
                         "elapsed_s": time.perf_counter() - ts0,
                     }
@@ -697,17 +698,14 @@ def compare_finite_t_solvers(
 
             elif s_name == "purification":
                 if getattr(sp, "is_tj_lattice", False):
-                    from .tj_model import run_tj_thermodynamics
-
                     tj_ens = str(sp.metadata.get("ensemble", "canonical_n")) if isinstance(sp.metadata, Mapping) else "canonical_n"
-                    rp_tj = run_tj_thermodynamics(
+                    rp_tj, has_chi = _run_tj_solver(
                         sp,
                         temps,
                         method="purification",
                         ensemble=tj_ens,
                         chi_max=(72 if int(chi_max) < 72 else int(chi_max)),
                         energy_scale_meV=e_scale,
-                        g_z=_resolve_g_zz(sp),
                     )
                     runs[s_name] = {
                         "eligible": True,
@@ -723,7 +721,7 @@ def compare_finite_t_solvers(
                             else None
                         ),
                         "chi_zz_emu_per_mol": (
-                            rp_tj.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility else None
+                            rp_tj.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility and has_chi else None
                         ),
                         "elapsed_s": time.perf_counter() - ts0,
                     }
@@ -775,16 +773,13 @@ def compare_finite_t_solvers(
 
             elif s_name in ("tpq", "ctpq", "mtpq"):
                 if getattr(sp, "is_tj_lattice", False):
-                    from .tj_model import run_tj_thermodynamics
-
                     tj_ens = str(sp.metadata.get("ensemble", "canonical_n")) if isinstance(sp.metadata, Mapping) else "canonical_n"
-                    rtj_tpq = run_tj_thermodynamics(
+                    rtj_tpq, has_chi = _run_tj_solver(
                         sp,
                         temps,
                         method="ctpq",
                         ensemble=tj_ens,
                         energy_scale_meV=e_scale,
-                        g_z=_resolve_g_zz(sp),
                         n_samples=int(tpq_samples),
                         seed=int(seed),
                     )
@@ -797,7 +792,7 @@ def compare_finite_t_solvers(
                         "cv_J_mol_K": rtj_tpq.specific_heat_J_per_mol_K.tolist(),
                         "s_J_mol_K": None,
                         "chi_zz_emu_per_mol": (
-                            rtj_tpq.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility else None
+                            rtj_tpq.chi_spin_zz_emu_per_mol.tolist() if compute_susceptibility and has_chi else None
                         ),
                         "elapsed_s": time.perf_counter() - ts0,
                     }

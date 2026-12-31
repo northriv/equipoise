@@ -1145,9 +1145,9 @@ class Spin1HaldaneChain:
         hy: float = 0.0,
         sz_target: int | None = 0,
         vacancy_sites: Sequence[int] = (),
-        g: float = 2.0,
+        g: float | None = 2.0,
     ) -> None:
-        self.g = float(g)
+        self.g = None if g is None else float(g)  # of the total moment along z alone: `hz`, `hx`, `hy` are energies
         if n_sites < 2:
             raise ValueError(f"Spin1HaldaneChain requires n_sites >= 2, got {n_sites}")
         self.n_sites = int(n_sites)
@@ -1170,6 +1170,10 @@ class Spin1HaldaneChain:
 
         self.local_space = LocalHilbertSpace.spin_1()
         self.spaces = tuple(self.local_space for _ in range(self.n_sites))
+
+    def total_moment_muB(self, local_sz: Sequence[float]) -> float | None:
+        """Total magnetic moment along z in `mu_B`: `g sum_i <S_i^z>`, or None if no such `g` exists (`g=None`)."""
+        return None if self.g is None else self.g * float(sum(float(x) for x in local_sz))
 
     @property
     def local_dim(self) -> int:
@@ -2178,7 +2182,7 @@ class Spin1HaldaneChain:
             "spt_entanglement_spectrum_sz1": spt_spec_sz1,
             "spt_entanglement_doublet_splitting": spt_doublet_split,
             "aklt_exact_energy_abs_error": aklt_e_diff,
-            "magnetic_moment_total_muB": float(self.g * sum(float(x) for x in obs.get("local_sz", ()))),
+            "magnetic_moment_total_muB": self.total_moment_muB(obs.get("local_sz", ())),
             **obs,
         }
         if edge_sz_profile is not None:
@@ -2669,7 +2673,7 @@ def run_spin1_mps(
         "bond_entropies": dmrg0["bond_entropies"],
         "max_bond_dim_used": int(dmrg0["max_bond_dim_used"]),
         "chi_max": int(dmrg0["chi_max"]),
-        "magnetic_moment_total_muB": float(model.g * sum(float(x) for x in obs0.get("local_sz", ()))),
+        "magnetic_moment_total_muB": model.total_moment_muB(obs0.get("local_sz", ())),
         **obs0,
     }
     if edge_sz_profile is not None:

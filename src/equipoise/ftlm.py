@@ -55,7 +55,9 @@ from .units import (
     MU_B_PER_ION_TO_EMU_PER_MOL,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
+    noted_g_tensors,
 )
 
 
@@ -116,7 +118,7 @@ def _build_spin_half_operators(
         )
     dim = 1 << p
 
-    g_mat = _resolve_spin_g_tensor(spec, g_tensor_override, is_spin1=False)
+    g_sites = _site_g_tensors(spec, g_tensor_override, p)
 
     # Build 3 weight-1 PauliSumTables for M_alpha / mu_B = sum_{i=0}^{P-1} sum_{b in {x,y,z}} 0.5 * g[alpha, b] * sigma_i^b
     axes_ch = ("x", "y", "z")
@@ -125,7 +127,7 @@ def _build_spin_half_operators(
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
         for q in range(p):
             for b_idx, ch in enumerate(axes_ch):
-                c_val = 0.5 * float(g_mat[alpha, b_idx])
+                c_val = 0.5 * float(g_sites[q, alpha, b_idx])
                 if abs(c_val) > 1.0e-15:
                     terms.append((c_val, [(q, ch)]))
         m_tabs.append(PauliSumTable.from_terms(p, terms))
@@ -276,6 +278,16 @@ def _resolve_spin_g_tensor(
     return spec.moment_g_tensor()
 
 
+def _site_g_tensors(spec: SpinModelSpec, g_tensor_override: np.ndarray | None, n_active: int) -> np.ndarray:
+    """The g tensors of the moments of the active sites of a spin-1/2 model, in the order of the qubits: shape `(n_active, 3, 3)`."""
+    if g_tensor_override is None and spec.is_custom_spin_lattice:
+        noted = noted_g_tensors(spec.metadata)
+        if noted is not None and noted.ndim == 3:
+            graph = spec.to_spin_graph()  # it has the tensors in its own order of the sites, the one of the qubits
+            return np.delete(noted_g_tensors(graph.spec_metadata), graph.vacancy_sites, axis=0)
+    return np.broadcast_to(_resolve_spin_g_tensor(spec, g_tensor_override), (int(n_active), 3, 3))
+
+
 def _build_cpp_spin_spec_dict(
     spec: SpinModelSpec,
     *,
@@ -343,14 +355,14 @@ def _build_cpp_spin_spec_dict(
             f"Full-space spin-1/2 solver requires P <= {max_qubits} qubits (got P = {p}, dim = 2^{p})."
         )
     dim = 1 << p
-    g_mat = _resolve_spin_g_tensor(spec, g_tensor_override, is_spin1=False)
+    g_sites = _site_g_tensors(spec, g_tensor_override, p)
     axes_ch = ("x", "y", "z")
     m_tables_py: List[Dict[str, Any]] = []
     for alpha in range(3):
         terms: List[Tuple[float, List[Tuple[int, str]]]] = []
         for q in range(p):
             for b_idx, ch in enumerate(axes_ch):
-                c_val = 0.5 * float(g_mat[alpha, b_idx])
+                c_val = 0.5 * float(g_sites[q, alpha, b_idx])
                 if abs(c_val) > 1.0e-15:
                     terms.append((c_val, [(q, ch)]))
         mt = PauliSumTable.from_terms(p, terms)
@@ -661,12 +673,7 @@ def run_ftlm_thermodynamics(
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of finite strictly positive temperatures [K].")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = energy_to_mev(1.0, e_unit)
 
     if (

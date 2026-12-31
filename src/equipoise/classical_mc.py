@@ -66,6 +66,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -407,13 +408,29 @@ class ClassicalSpinLattice:
                 },
             )
 
-        u_str = (
-            str(energy_unit)
-            if energy_unit is not None
-            else str(sp.metadata.get("energy_unit", "meV") if isinstance(sp.metadata, Mapping) else "meV")
-        )
+        u_str = coupling_unit(sp, energy_unit)
         e_scale = float(energy_to_mev(1.0, u_str))
         s_len = float(spin_length) if spin_length is not None else (1.0 if sp.is_spin1 else 0.5)
+
+        if sp.family == "custom_spin_lattice":
+            g_custom = sp.to_spin_graph()  # with the g tensors of the sites, if the specification has them
+            cl_custom = g_custom.to_classical_spin_lattice(
+                spin_length=s_len,
+                energy_unit=u_str,
+                energy_scale_meV=e_scale,
+                field_tesla=field_tesla,
+                g_tensor_override=g_tensor_override,
+            )
+            vac_set_c = set(g_custom.vacancy_sites)
+            act_c = [i for i in range(g_custom.num_sites) if i not in vac_set_c]
+            pinned_c = np.zeros((len(act_c), 3), dtype=np.float64)
+            for idx_a, orig_i in enumerate(act_c):
+                pinned_c[idx_a] += e_scale * g_custom.local_fields[orig_i]
+                if abs(g_custom.pinning_field) > 1.0e-15 and int(g_custom.three_color_labels[orig_i]) == g_custom.pinning_sublattice:
+                    pinned_c[idx_a, 2] += e_scale * g_custom.pinning_field
+            cl_custom.pinned_field_meV = pinned_c
+            cl_custom.uniform_field_meV = cl_custom.eff_field_meV - pinned_c
+            return cl_custom
 
         if g_tensor_override is not None:
             g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
@@ -434,29 +451,6 @@ class ClassicalSpinLattice:
         bonds_mev: List[Tuple[int, int, np.ndarray]] = []
         onsite_k: np.ndarray | None = None
         sub_lbl: np.ndarray | None = None
-
-        if sp.family == "custom_spin_lattice":
-            od = sp.metadata.get("operator_dictionary", {}) if isinstance(sp.metadata, Mapping) else {}
-            site_g = od.get("site_g_tensors") if isinstance(od, Mapping) else None
-            g_custom = sp.to_spin_graph()
-            cl_custom = g_custom.to_classical_spin_lattice(
-                spin_length=s_len,
-                energy_unit=u_str,
-                energy_scale_meV=e_scale,
-                field_tesla=field_tesla,
-                g_tensor_override=g_tensor_override,
-                site_g_tensors=site_g,
-            )
-            vac_set_c = set(g_custom.vacancy_sites)
-            act_c = [i for i in range(g_custom.num_sites) if i not in vac_set_c]
-            pinned_c = np.zeros((len(act_c), 3), dtype=np.float64)
-            for idx_a, orig_i in enumerate(act_c):
-                pinned_c[idx_a] += e_scale * g_custom.local_fields[orig_i]
-                if abs(g_custom.pinning_field) > 1.0e-15 and int(g_custom.three_color_labels[orig_i]) == g_custom.pinning_sublattice:
-                    pinned_c[idx_a, 2] += e_scale * g_custom.pinning_field
-            cl_custom.pinned_field_meV = pinned_c
-            cl_custom.uniform_field_meV = cl_custom.eff_field_meV - pinned_c
-            return cl_custom
 
         if sp.is_frustrated_2d_spin:
             has_xy_aniso = (sp.Jx is not None or sp.Jy is not None) and (

@@ -12,7 +12,10 @@ resonance units (`K`, `T`, `cm^-1`, `GHz`, `MHz`, `emu/mol`, `J/(mol K)`, `mu_B`
 
 from __future__ import annotations
 
-from typing import Dict
+from types import MappingProxyType
+from typing import Any, Dict, Mapping
+
+import numpy as np
 
 # Exact SI defining constants (CODATA 2018 / 2022)
 EV_TO_J: float = 1.602176634e-19
@@ -98,3 +101,70 @@ def effective_moment_from_curie_constant(curie_emu_k_per_mol: float) -> float:
     if c_val < 0.0:
         raise ValueError(f"Curie constant must be non-negative, got {c_val}")
     return (c_val / CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL) ** 0.5
+
+
+def noted_g_tensors(metadata: Any) -> np.ndarray | None:
+    """
+    The g tensor that the metadata of a specification name for the magnetic moments, or None: `moment_g_tensor` (for the moments
+    alone), else `g_tensor_override` (for the field term as well), else `g_tensor` or `site_g_tensors` of the operator dictionary.
+    Shape (3, 3), or (n_sites, 3, 3) where each site has its own, which `moment_g_tensor` may also give.
+    """
+    if not isinstance(metadata, Mapping):
+        return None
+    dictionary = metadata.get("operator_dictionary")
+    dictionary = dictionary if isinstance(dictionary, Mapping) else {}
+    named = (metadata.get("moment_g_tensor"), metadata.get("g_tensor_override"), dictionary.get("g_tensor"), dictionary.get("site_g_tensors"))
+    for given in named:
+        if given is not None:
+            tensors = np.array(given, dtype=np.float64)
+            return tensors.reshape(3, 3) if tensors.size == 9 else tensors.reshape(-1, 3, 3)
+    return None
+
+
+def single_g_tensor(tensors: np.ndarray) -> np.ndarray:
+    """The one g tensor of the result of `noted_g_tensors`. Refuses tensors that differ between the sites."""
+    if tensors.ndim == 2:
+        return tensors
+    if not np.allclose(tensors, tensors[0], rtol=0.0, atol=1.0e-12):
+        raise ValueError(
+            "The g tensor differs between the sites (`site_g_tensors` of the operator dictionary), but one g tensor is needed here. "
+            "Give one, e.g. with g_tensor=, or use a function that has one for each site: FTLM, TPQ, purification, METTS and the "
+            "finite-temperature dynamics of the magnetic moments of a custom_spin_lattice, classical Monte Carlo, linear spin waves."
+        )
+    return tensors[0].copy()
+
+
+class SpecificationNotes:
+    """
+    Base class of the model objects that a `SpinModelSpec` can be turned into. It keeps what the Hamiltonian of the object
+    does not show, so that a solver gives the same answer for the object as for the specification.
+
+    `spec_metadata` holds entries as in `SpinModelSpec.metadata`: `energy_unit` (the unit of the couplings), `moment_g_tensor`
+    (the g tensor of the magnetic moments), `operator_dictionary` and `B_cubic_T` (the Van Vleck part). The conversions of a
+    specification set it, and `to_spec()` hands it back. It is empty for an object that is built directly.
+    """
+
+    spec_metadata: Mapping[str, Any] = MappingProxyType({})
+
+    def moment_g_tensor(self) -> np.ndarray:
+        """The g tensor of magnetizations and susceptibilities: the one of the specification, else 2 as for a free electron spin."""
+        noted = noted_g_tensors(self.spec_metadata)
+        return 2.0 * np.eye(3, dtype=np.float64) if noted is None else single_g_tensor(noted)
+
+    def _with_moments(self, metadata: Dict[str, Any]) -> Dict[str, Any]:
+        """The metadata of `to_spec()`, with `moment_g_tensor` added where they name another g tensor for the moments than this object has."""
+        noted = noted_g_tensors(self.spec_metadata)
+        if noted is not None and not np.array_equal(noted_g_tensors(metadata), noted):
+            metadata["moment_g_tensor"] = noted.tolist()
+        return metadata
+
+
+def coupling_unit(model: Any, energy_unit: str | None = None) -> str:
+    """
+    The unit of the couplings of a specification or a model object: `energy_unit` if it is given, else the entry `energy_unit`
+    of the metadata, else meV.
+    """
+    if energy_unit is not None:
+        return str(energy_unit)
+    metadata = getattr(model, "spec_metadata", getattr(model, "metadata", None))
+    return str(metadata.get("energy_unit") or "meV") if isinstance(metadata, Mapping) else "meV"

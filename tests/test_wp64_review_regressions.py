@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import itertools
 import json
 import math
 import os
@@ -544,6 +545,7 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
     def test_tj_susceptibility(self) -> None:
         """`run_tj_thermodynamics` used g = 2, and the comparison of solvers the column of the g tensor in place of its row."""
         from equipoise.cross_check import compare_finite_t_solvers
+        from equipoise.lab import SolverRefusalError
         from equipoise.tj_model import run_tj_thermodynamics
 
         temperature = 12.0
@@ -553,6 +555,8 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
             ("g factors", 2, dict(**G_TENSOR, hz=0.2), (0.0, 0.0, 2.6), (0.0, 0.0, 0.2 * 2.6), (0.0, 0.0)),
             ("no g factor", 2, {}, (0.0, 0.0, 2.0), (0.0, 0.0, 0.0), (0.0, 0.0)),
             ("g tensor", 1, dict(metadata={"g_tensor_override": turned}), turned[2], (0.0, 0.0, 0.0), (0.0, 0.0)),
+            ("g tensor in a field", 1, dict(hz=0.4, metadata={"g_tensor_override": turned}), turned[2], 0.4 * turned[2], (0.0, 0.0)),
+            ("moment only", 1, dict(hz=0.9, metadata={"moment_g_tensor": turned}), turned[2], (0.0, 0.0, 0.9), (0.0, 0.0)),
             ("transverse field", 1, dict(B_cubic=(0.4, 0.0, 0.0), metadata={"layer_fields": (0.9, 0.5)}), (0.0, 0.0, 2.0), (0.4, 0.0, 0.0), (0.9, 0.5)),
         ):
             electrons = 2 * cells - 1
@@ -563,12 +567,222 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
             with self.subTest(case=name), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 spec = SpinModelSpec(**base, **k)
-                accuracy = 1e-9 if name != "transverse field" else 2e-4  # purification with a difference of two fields
-                self.assertAlmostEqual(float(run_tj_thermodynamics(spec, [temperature], chi_max=81).chi_spin_zz_emu_per_mol[0]) / want, 1.0, delta=accuracy)
+                accuracy = 1e-9 if name in ("g factors", "no g factor", "g tensor") else 2e-4  # purification with a difference of two fields
+                for model in (spec, spec.to_tj_model()):
+                    found = run_tj_thermodynamics(model, [temperature], chi_max=81)
+                    self.assertAlmostEqual(float(found.chi_spin_zz_emu_per_mol[0]) / want, 1.0, delta=accuracy)
+                if name in ("g tensor in a field", "moment only"):  # it was the length of the row times the response of S^z
+                    along = ref.CHI_EMU * ref.kubo_susceptibility(fock.eigh(), spins[2], spins[2], beta) / (2 * cells)
+                    self.assertGreater(abs(np.dot(g_z, g_z) * along / want - 1.0), 0.005)
+                    with self.assertRaisesRegex(SolverRefusalError, "in-plane entries"):
+                        run_tj_thermodynamics(spec, [temperature], method="exact_gibbs")
                 if name == "g tensor":
                     found = compare_finite_t_solvers(spec, [temperature], solvers=("sector_exact", "purification"), chi_max=81).runs
                     self.assertAlmostEqual(found["sector_exact"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=1e-9)
                     self.assertAlmostEqual(found["purification"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=2e-4)
+
+
+    def test_spin_components_of_the_tj_model(self) -> None:
+        """The spins themselves had been given on axes turned with the transverse field; the moments were right."""
+        from equipoise.thermo_dynamics import run_finite_t_spin_dynamics
+
+        temperature = 12.0
+        beta = 1.0 / (ref.KB_MEV_PER_K * temperature)
+        exchanged = np.eye(3)[[1, 0, 2]]
+        for field in ((0.0, 1.8, 0.0), (-0.9, 0.7, 1.1), (1.2, 0.0, 0.0)):
+            spec = SpinModelSpec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=0.4, J_perp=0.9, mu=0.4, B_cubic=field)
+            fock, spins = two_layers(1, (0.0, 0.4), (0.0, 0.9), field, mu=0.4)
+            e, v = fock.eigh()
+            p, s = ref.boltzmann(e, beta), np.array([v.conj().T @ x @ v for x in spins])
+            s = s - np.einsum("n,ann->a", p, s)[:, None, None] * np.eye(len(e))  # the function gives <S S> - <S><S>
+            for name, model in (("specification", spec), ("object", spec.to_tj_model()), ("back", spec.to_tj_model().to_spec())):
+                with self.subTest(field=field, model=name), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    found = run_finite_t_spin_dynamics(model, [temperature], q_vectors=[[0.0, 0.0, 0.0]], observable="spin", t_max_meV_inv=0.8)
+                    phase = np.exp(1j * np.multiply.outer(found.times_meV_inv, np.subtract.outer(e, e)))
+                    want = np.einsum("n,anm,bmn,tnm->abt", p, s, s, phase) / 2
+                    np.testing.assert_allclose(found.wightman_tensor_qt[0, :, :, 0], want, atol=2e-5)
+                    if field[1] == 1.8:  # x and y were exchanged
+                        self.assertGreater(np.max(np.abs(np.einsum("ac,bd,cdt->abt", exchanged, exchanged, want) - want)), 0.05)
+
+    def test_a_g_tensor_for_each_site(self) -> None:
+        """They were read by the classical solvers only, and there in the wrong order if the graph renumbers the sites; elsewhere g was 2."""
+        from equipoise.classical_mc import ClassicalSpinLattice
+        from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.purification import run_purification_thermodynamics
+        from equipoise.sectors import SectorDecomposition
+        from equipoise.thermo_dynamics import run_finite_t_spin_dynamics
+
+        rng, temperature = np.random.default_rng(6464), 9.0
+        beta = 1.0 / (ref.KB_MEV_PER_K * temperature)
+        pairs = [(2, 0), (0, 4), (4, 1), (1, 3)]  # a chain whose sites are not numbered along it
+        orders = []
+        for gone, reorder in ((), False), ((), True), ((3,), False):
+            exchange, g = rng.normal(size=(4, 3, 3)), 2.0 * np.eye(3) + 0.5 * rng.normal(size=(5, 3, 3))
+            field = rng.normal(size=3)
+            spec = SpinModelSpec(
+                family="custom_spin_lattice", n_sites=5, custom_bonds=[{"u": u, "v": v, "J_tensor": j.tolist()} for (u, v), j in zip(pairs, exchange)],
+                B_cubic=tuple(field), vacancy_sites=gone, optimize_1d_ordering=reorder, metadata={"operator_dictionary": {"site_g_tensors": g.tolist()}},
+            )  # fmt: skip
+            cluster = ref.SpinCluster(5, [(u, v, j) for (u, v), j in zip(pairs, exchange)], field, vacancies=gone)
+            moments = [sum(g[old][a, b] * cluster.spin(new, b) for new, old in enumerate(cluster.active) for b in range(3)) for a in range(3)]
+            want = ref.CHI_EMU * np.array([[ref.kubo_susceptibility(cluster.eigh(), a, b, beta) / cluster.n for b in moments] for a in moments])
+            two = 4.0 * ref.CHI_EMU * ref.kubo_susceptibility(cluster.eigh(), *[sum(cluster.spin(i, 2) for i in range(cluster.n))] * 2, beta) / cluster.n
+            self.assertGreater(abs(two / want[2, 2] - 1.0), 0.05)  # g = 2, as it was
+            graph = spec.to_spin_graph()
+            orders.append(list(graph.mps_to_orig) != list(range(5)))
+            for name, model in (("specification", spec), ("graph", graph), ("back", graph.to_spec())):
+                with self.subTest(removed=gone, reordered=reorder, model=name):
+                    found = run_ftlm_thermodynamics(model, [temperature], method="exact_full")
+                    np.testing.assert_allclose(found.chi_kubo_tensor_emu_per_mol[0], want, atol=1e-10 * np.max(np.abs(want)))
+                    np.testing.assert_allclose(found.magnetization_per_site_muB[0], [ref.thermal_average(cluster.eigh(), m, beta) / cluster.n for m in moments], atol=1e-10)
+                    lattice = model.to_classical_spin_lattice() if name == "graph" else ClassicalSpinLattice.from_spec(model)
+                    np.testing.assert_allclose(lattice.g_tensors, [g[i] for i in graph.mps_to_orig if i not in gone], atol=1e-14)
+            with self.subTest(removed=gone, reordered=reorder, solver="purification"):
+                found = run_purification_thermodynamics(spec, [temperature], chi_max=32).chi_kubo_tensor_emu_per_mol[0]
+                np.testing.assert_allclose(found, want, atol=2e-4 * np.max(np.abs(want)))
+        self.assertEqual(orders, [False, True, False])
+        for call in (spec.moment_g_tensor, graph.moment_g_tensor, lambda: SectorDecomposition.from_spec(spec), lambda: run_finite_t_spin_dynamics(spec, [temperature], observable="spin")):
+            with self.assertRaisesRegex(ValueError, "The g tensor differs between the sites"):
+                call()  # one g tensor is needed there
+
+    def test_spin_waves_with_a_g_tensor_for_each_site(self) -> None:
+        """Linear spin waves are exact for one magnon on the polarized state; the sites of a renumbered chain had the g tensors of others."""
+        from equipoise.lswt import LinearSpinWaveModel
+
+        rng, n, field = np.random.default_rng(6465), 4, 6.0
+        bonds, g = [(2, 0, -1.0), (0, 3, -0.7), (3, 1, -1.3)], 2.0 * np.eye(3) + 0.5 * rng.normal(size=(4, 3, 3))
+        g[:, 2, :2] = 0.0  # the field along z acts on S^z alone
+        cluster = ref.SpinCluster(n, [(i, j, x * np.eye(3)) for i, j, x in bonds], 5.7883818060e-2 * field * g[:, 2])  # ref: CODATA 2018, meV/T
+        e, v = cluster.eigh()
+        flipped = [np.vdot(v[:, k], sum(cluster.spin(i, 2) for i in range(n)) @ v[:, k]).real for k in range(len(e))]
+        one = [k for k, s_z in enumerate(flipped) if abs(s_z - 1.0) < 1e-9]
+        self.assertAlmostEqual(flipped[0], 2.0, places=9)  # the ground state is polarized
+        to_one = np.array([[np.vdot(v[:, 0], sum(g[i, a, b] * cluster.spin(i, b) for i in range(n) for b in range(3)) @ v[:, k]) for a in range(3)] for k in one])
+        want = np.einsum("ka,kb->kab", to_one, to_one.conj()) / n
+        for reorder in (False, True):
+            spec = SpinModelSpec(
+                family="custom_spin_lattice", n_sites=n, custom_bonds=bonds, optimize_1d_ordering=reorder, metadata={"operator_dictionary": {"site_g_tensors": g.tolist()}},
+            )  # fmt: skip
+            found = LinearSpinWaveModel.from_spec(spec, field_tesla=(0.0, 0.0, field)).solve_spectrum(np.zeros((1, 3)), np.tile([0.0, 0.0, 1.0], (n, 1)))
+            order = np.argsort(found["omegas_meV"][0])
+            with self.subTest(reorder=reorder):
+                np.testing.assert_allclose(np.array(found["omegas_meV"][0])[order], e[one] - e[0], atol=1e-9)
+                np.testing.assert_allclose(found["moment_structure_weights_plus_muB2"][0][order], want, atol=1e-9)
+
+    def test_energy_unit_of_the_electron_functions(self) -> None:
+        """`energy_unit` in the metadata did nothing in four functions: couplings in K were taken as meV."""
+        from equipoise.tj_model import compute_tj_dynamical_response, run_tj_thermodynamics
+        from equipoise.tpq import run_fermion_ftlm_thermodynamics, run_fermion_tpq_thermodynamics
+
+        temperature, omega = 20.0, np.linspace(0.05, 3.0, 7)
+        energies = ("t", "U", "J", "t_perp", "J_perp", "hz")
+        hubbard = dict(family="hubbard_1d", n_sites=2, bc_x="open", t=0.9, U=4.0, n_elec=2, hz=0.3)
+        tj = dict(family="tj_lattice", l1=2, l2=1, n_layers=2, bc_x="open", t=0.9, J=0.5, t_perp=0.4, J_perp=0.3, n_elec=3, hz=0.3)
+        # t of the chain is 1 in the reference
+        e_hubbard = 0.9 * ref.FockModel(4, hubbard_chain(2, 4.0 / 0.9, [0.3 / 0.9] * 2), lambda b: sum(b) == 2).eigh()[0]
+        e_tj = two_layers(2, (0.9, 0.4), (0.5, 0.3), (0.0, 0.0, 0.3), electrons=3)[0].eigh()[0]
+        for name, given, call, e in (
+            ("ftlm", hubbard, lambda m: run_fermion_ftlm_thermodynamics(m, [temperature]).internal_energy_per_orbital_meV[0], e_hubbard),
+            ("tpq", hubbard, lambda m: run_fermion_tpq_thermodynamics(m, [temperature], n_samples=2, seed=1).internal_energy_per_orbital_meV[0], None),
+            ("t-J", tj, lambda m: run_tj_thermodynamics(m, [temperature]).internal_energy_per_site_meV[0], e_tj),
+            ("t-J response", tj, lambda m: compute_tj_dynamical_response(m, [[0.7, 0.0]], omega, channel="spin_z")["sqw"], None),
+        ):
+            numbers = {n: v / ref.KB_MEV_PER_K if n in energies else v for n, v in given.items()}
+            spec = SpinModelSpec(**numbers, metadata={"energy_unit": "K"})
+            objects = [spec.to_tj_model(), spec.to_tj_model().to_spec()] if name.startswith("t-J") else [spec.to_fermionic_model()]
+            want = np.asarray(call(SpinModelSpec(**given)))
+            for model in (spec, *objects):
+                with self.subTest(function=name, model=type(model).__name__):
+                    np.testing.assert_allclose(call(model), want, rtol=1e-7)
+            with self.subTest(function=name, control=True):  # the same numbers in meV are another model
+                self.assertGreater(np.max(np.abs(np.asarray(call(SpinModelSpec(**numbers))) - want)), 0.1 * np.max(np.abs(want)))
+            if e is not None:
+                self.assertAlmostEqual(float(want), ref.thermal_scalars(e, 1.0 / (ref.KB_MEV_PER_K * temperature))["U"] / spec.resolved_n_sites(), places=7)
+
+
+    def test_comparisons_with_a_tilted_g_tensor(self) -> None:
+        """
+        A method that knows only S^z has no susceptibility along z if the z row of g has in-plane entries: the comparisons gave it
+        the length of this row, and two such methods then agreed on a wrong value.
+        """
+        from equipoise.cross_check import compare_finite_t_solvers
+        from equipoise.purification import benchmark_purification_gauges
+
+        g = np.array([[2.0, 0.3, 0.4], [0.1, 1.9, 0.2], [0.9, -0.5, 2.2]])
+        temperature = 12.0
+        beta = 1.0 / (ref.KB_MEV_PER_K * temperature)
+        noted = {"metadata": {"moment_g_tensor": g.tolist()}}
+        xx = ref.SpinCluster(4, [(i, i + 1, np.diag([1.0, 1.0, 0.0])) for i in range(3)])
+        layers, s_layers = two_layers(2, (1.0, 0.4), (0.5, 0.3), (0.0, 0.0, 0.9), electrons=3)
+        chain = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, Jx=1.0, Jy=1.0, Jz=0.0, bc_x="open", **noted)
+        for name, spec, model, spins, silent in (
+            ("XX chain", chain, xx, [sum(xx.spin(i, a) for i in range(4)) for a in range(3)], "free_xx_exact"),
+            ("t-J", SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, bc_x="open", J=0.5, t_perp=0.4, J_perp=0.3, n_elec=3, hz=0.9, **noted), layers, s_layers, "sector_exact"),
+        ):  # fmt: skip
+            unit = ref.CHI_EMU / 4
+            moment = sum(x * op for x, op in zip(g[2], spins))
+            want = unit * ref.kubo_susceptibility(model.eigh(), moment, moment, beta)
+            length = unit * np.dot(g[2], g[2]) * ref.kubo_susceptibility(model.eigh(), spins[2], spins[2], beta)
+            self.assertGreater(abs(length / want - 1.0), 5e-3)
+            runs = compare_finite_t_solvers(spec, [temperature], chi_max=81).runs
+            with self.subTest(model=name):
+                self.assertTrue(runs[silent]["eligible"], runs[silent])
+                self.assertIsNone(runs[silent]["chi_zz_emu_per_mol"])
+                self.assertAlmostEqual(runs["purification"]["chi_zz_emu_per_mol"][0] / want, 1.0, delta=1e-4)  # Trotter steps of the imaginary time
+        found = benchmark_purification_gauges(chain, [temperature], include_equal_time_standard=False)
+        self.assertEqual(found["reference_kind"], "exact_full_ed")
+        self.assertLess(max(r["max_abs_chi_zz_err_emu_mol"] for r in found["candidates"]), 1e-4 * want)
+
+    def test_total_moment_of_the_spin_1_chain(self) -> None:
+        """The total moment along z of a state is `sum_b g_zb <S_b>` with the g tensor of the moments; it had the g factor of the field term."""
+        from equipoise.lab import scan_parameter
+
+        chain = dict(family="spin1_haldane_chain", n_sites=4, J=1.0, bc_x="open")
+        dictionary = {"operator_dictionary": {"g_tensor": np.diag([2.1, 2.1, 2.4]).tolist()}}
+        tilted = [[2.0, 0.0, 0.3], [0.0, 2.0, 0.0], [1.2, 0.0, 1.6]]
+        for given, g_zz in (
+            ({}, 2.0),  # definition: 2 if none is given, as for the susceptibility
+            (G_TENSOR, 2.6),
+            (dict(g_ab=1.0, g_c=1.0, metadata=dictionary), 2.4),
+            (dict(metadata={"moment_g_tensor": tilted}), 1.6),
+        ):
+            spec = SpinModelSpec(**chain, **given, sz_target=2)
+            for solver in "ed", "dmrg":
+                with self.subTest(g=g_zz, solver=solver):
+                    found = run_experiment(spec, solver=solver, compute_gap=False)["observables"]
+                    self.assertAlmostEqual(found["magnetic_moment_total_muB"], 2 * g_zz, places=6)
+            with self.subTest(g=g_zz, solver="object"):
+                self.assertAlmostEqual(spec.to_spin1_model().exact_sector_ed()["magnetic_moment_total_muB"], 2 * g_zz, places=6)
+            with self.subTest(g=g_zz, solver="scan"):
+                points = scan_parameter(spec, "hz", [0.1, 0.2], solvers=("mps",), compute_gap=False)["points"]
+                np.testing.assert_allclose([pt["runs"]["mps"]["observables"]["magnetic_moment_total_muB"] for pt in points], 2 * g_zz, atol=1e-6)
+        # A field that also acts on S^x gives <S^x>, which is not calculated and has a moment along z here: no number instead of a wrong one.
+        found = run_experiment(SpinModelSpec(**chain, hz=0.4, metadata={"g_tensor_override": tilted}), solver="ed", compute_gap=False)["observables"]
+        self.assertIsNone(found["magnetic_moment_total_muB"])
+
+
+    def test_moment_of_a_downfolded_honeycomb_model(self) -> None:
+        """The field term of a model of distorted ions had the mean g factors about [111], the moment the whole g tensor: it was not -dE/dB."""
+        from equipoise.downfolding import run_downfolding_pipeline
+
+        def solve(crystal_field, field):
+            stages = [
+                {"stage": "single_ion", "shell": "t2g5", "crystal_field": crystal_field, "soc": 400.0},
+                {"stage": "project", "keep": "lowest_kramers_doublet"},
+                {"stage": "exchange", "U": 2500.0, "hund": 300.0, "bonds": {"z": {"angle": 90, "t2": 140.0, "t1": 25.0, "t3": -35.0}}},
+                {"stage": "lattice", "family": "jkgamma_j3", "l1": 2, "l2": 2, "boundary": "torus", "B_cubic_T": tuple(field), "solver": "ed", "compute_gap": False},
+            ]
+            found = run_downfolding_pipeline({"pipeline": stages}).experimental_observables
+            return found["energy_per_site_meV"], np.array(found["magnetic_moment_spin_muB"])
+
+        field, along, step = np.array([9.0, 2.0, 5.0]), np.array([0.6, 0.0, -0.8]), 0.02
+        for crystal_field in {"trigonal": -20.0}, {"trigonal": -20.0, "tetragonal": 60.0}:
+            with self.subTest(crystal_field=crystal_field):
+                moment = solve(crystal_field, field)[1] @ along
+                slope = (solve(crystal_field, field + step * along)[0] - solve(crystal_field, field - step * along)[0]) / (2 * step)
+                self.assertGreater(abs(moment), 0.1)
+                self.assertAlmostEqual(-slope / ref.MU_B_MEV_PER_T, moment, delta=1e-4)  # analytic: Hellmann-Feynman
 
 
 class TestOneFamilyOnly(unittest.TestCase):
@@ -670,9 +884,132 @@ class TestFieldScans(unittest.TestCase):
         tilted = scan_field_magnetization(dataclasses.replace(spec, metadata=strong), [0.0, 0.5], field_axis=(1.0, 0.0, 0.0), chi_max=81)
         for b, energy in zip((0.0, 0.85), tilted["energies"]):
             self.assertAlmostEqual(energy, np.linalg.eigvalsh(fock.hamiltonian() - b * s_tot[0])[0], places=7)
-        self.assertEqual(tilted["magnetization_m_over_msat"][0], 1.0)
+        self.assertEqual(tilted["magnetization_m_over_msat"][0], 0.0)  # polarized along z: nothing along the field axis x
         self.assertTrue(math.isnan(tilted["magnetization_m_over_msat"][1]))
         self.assertLess({0.0, 1.0}, spins)  # the cases must cover zero, full and partial magnetization
+
+    def test_in_plane_dm_of_the_tj_model(self) -> None:
+        """An in-plane `Dm` breaks the conservation of S^z: the energies were those of single S^z sectors, without its effect."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        fields = [0.2, 0.7, 2.0]
+        for dm, axis in ((0.3, 0.0, 0.0), 1.0), ((0.1, 0.2, 0.3), -1.0), ((0.0, 0.0, 0.3), 1.0):
+            spec = SpinModelSpec(family="tj_lattice", l1=2, l2=1, n_layers=2, J=0.5, t_perp=0.4, J_perp=0.3, Dm=dm, n_elec=2, two_sz=0, bc_x="open", g_c=2.6)
+            found = scan_field_magnetization(spec, fields, field_axis=(0.0, 0.0, axis))
+            effect = []
+            for b, energy, m in zip(fields, found["energies"], found["magnetization_m_over_msat"]):
+                fock, s_tot = two_layers(2, (1.0, 0.4), (0.5, 0.3), (0.0, 0.0, 2.6 * b * axis), dm=dm, electrons=2)
+                e, v = fock.eigh()
+                s_z = [(v.conj().T @ s_tot[2] @ v)[0, 0].real, *np.sort(np.linalg.eigvalsh(s_tot[2]))[-1:]]
+                along = [fock.hamiltonian()[np.ix_(k, k)] for k in ([i for i, x in enumerate(np.diag(s_tot[2]).real) if x == sz] for sz in (-1, 0, 1))]
+                effect.append(min(np.linalg.eigvalsh(h)[0] for h in along) - e[0])  # what the sectors of S^z leave out
+                with self.subTest(Dm=dm, axis=axis, field=b):
+                    self.assertAlmostEqual(energy, e[0], places=8)
+                    self.assertAlmostEqual(m, axis * s_z[0] / s_z[1], places=6)
+            self.assertEqual(max(effect) > 1e-3, any(dm[:2]), effect)
+
+    def test_direction_of_the_magnetization(self) -> None:
+        """
+        The moment along the field over the one of polarized spins is the spin along `u·g` (u: the axis of the field). Along -z it had the
+        wrong sign, for honeycomb models it was NaN, and where g turns the spins away from the field it was their component along the field.
+        """
+        from equipoise.plateaus import scan_field_magnetization
+
+        near = ref.bonds_by_distance(*ref.honeycomb(2, 2, False, False), 1.0)
+        kitaev = [(i, j, np.diag(np.eye(3)[ref.honeycomb_bond_flavor(d, i % 2 == 0)])) for i, j, d in near]
+        chain, tilted = [(i, i + 1, np.eye(3)) for i in range(3)], np.array([[2.0, 0.3, 0.4], [0.1, -1.9, 0.2], [0.6, -0.5, 2.2]])
+        uniaxial = {axis: ref.uniaxial_g(1.7, 2.6, axis) for axis in ((1.0, 1.0, 1.0), (0.0, 0.0, 1.0))}
+        turned = []
+        for name, k, cluster, g_axis in (  # the g factors of the honeycomb belong to the axis [111] of the cubic coordinates
+            ("honeycomb", dict(family="kitaev_honeycomb", l1=2, l2=2, K=1.0, bc_x="open", bc_y="open"), (8, kitaev, 1), (1.0, 1.0, 1.0)),
+            ("chain", dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0, bc_x="open"), (4, chain, 1), (0.0, 0.0, 1.0)),
+            ("spin 1", dict(family="spin1_haldane_chain", n_sites=4, J=1.0, bc_x="open"), (4, chain, 2), (0.0, 0.0, 1.0)),
+        ):
+            for given, g in (G_TENSOR, uniaxial[g_axis]), ({"metadata": {"g_tensor_override": tilted.tolist()}}, tilted):
+                for axis in ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.6, 0.0, 0.8], [-1.0, 0.0, 0.0]):
+                    b = 0.5
+                    acts_on = np.array(axis) @ g
+                    model = ref.SpinCluster(cluster[0], cluster[1], b * acts_on, two_s=cluster[2])
+                    e, v = model.eigh()
+                    spins = [(v[:, 0].conj() @ sum(model.spin(i, a) for i in range(model.n)) @ v[:, 0]).real / (model.n * cluster[2] / 2) for a in range(3)]
+                    along = np.dot(acts_on, spins) / np.linalg.norm(acts_on)
+                    turned.append(abs(along - np.dot(axis, spins)))  # what the component along the field gives instead
+                    with self.subTest(model=name, axis=axis, g=g[2].tolist()):
+                        self.assertGreater(e[1] - e[0], 1e-3)
+                        self.assertGreater(along, 0.05)
+                        found = scan_field_magnetization(SpinModelSpec(**k, **given), [b], field_axis=axis)
+                        self.assertAlmostEqual(found["energies"][0], e[0], places=7)
+                        if name == "spin 1" and np.any(acts_on[:2]):  # its solvers give only the z component of the spin
+                            self.assertTrue(math.isnan(found["magnetization_m_over_msat"][0]))
+                        else:
+                            self.assertAlmostEqual(found["magnetization_m_over_msat"][0], along, places=5)
+        self.assertGreater(max(turned), 1e-2)
+
+    def test_plateaus_with_a_tilted_g_tensor(self) -> None:
+        """A field along z acts on the spins along the z row of the g tensor: its length sets the fields, its direction the moments."""
+        from equipoise.plateaus import simulate_plateau_nmr_spectrum, solve_magnetization_plateaus
+        from equipoise.sectors import SectorConservationError
+
+        triangle = dict(family="kagome_2d", l1=1, l2=1, J=1.0, bc_x="open", bc_y="open")
+        couplings, hyperfine = [(0, 1, 1.0), (1, 2, 0.7), (0, 2, 0.4)], np.array([[-3.0, 0.2, 0.0], [0.1, -4.0, 0.3], [0.0, 0.5, -10.0]])
+        graph = dict(family="custom_spin_lattice", n_sites=3, custom_bonds=couplings, site_positions=[[0.0, 0.0], [1.0, 0.0], [0.5, 0.8]])
+        for row in (0.0, 0.0, 2.0), (1.2, 0.0, 1.6), (0.3, -0.4, 2.1), (0.0, 0.0, -2.0):
+            g = np.array([[2.0, 0.0, 0.3], [0.0, 1.8, 0.0], row])
+            b_sat = 1.5 / (np.linalg.norm(row) * ref.MU_B_MEV_PER_T)  # analytic: E(S = 3/2) - E(S = 1/2) = 3 J / 2 of the triangle
+            for key in "g_tensor_override", "moment_g_tensor":
+                spec = SpinModelSpec(**triangle, metadata={key: g.tolist()})
+                for model in spec, spec.to_frustrated_2d_model():
+                    with self.subTest(row=row, given=key, model=type(model).__name__):
+                        found = solve_magnetization_plateaus(model, j_coupling_unit="meV")
+                        self.assertAlmostEqual(found.saturation_field_tesla, b_sat, places=6)
+            cluster = ref.SpinCluster(3, [(i, j, x * np.eye(3)) for i, j, x in couplings], 1e-3 * np.array(row))
+            state = cluster.eigh()[1][:, 0]
+            spins = np.array([[(state.conj() @ cluster.spin(i, a) @ state).real for a in range(3)] for i in range(3)])
+            spec = SpinModelSpec(**graph, metadata={"moment_g_tensor": g.tolist()})
+            for model in spec, spec.to_frustrated_2d_model():
+                found = simulate_plateau_nmr_spectrum(model, hyperfine_T_per_muB=hyperfine, field_grouping_tol_T=1e-9)
+                fields = {line["sites"][0]: line["b_int_T"] for line in found["sublattice_internal_fields"]}
+                with self.subTest(row=row, model=type(model).__name__):
+                    np.testing.assert_allclose([fields[i] for i in sorted(fields)], spins @ g.T @ hyperfine.T, atol=1e-6)
+        tilted, along_minus_z = {"moment_g_tensor": [[2, 0, 0], [0, 2, 0], [1.2, 0, 1.6]]}, {"moment_g_tensor": np.diag([2.0, 2.0, -2.0]).tolist()}
+        site_fields = {"local_fields": [[0.0, 0.0, 0.3], [0.0, 0.0, -0.1], [0.0, 0.0, 0.2]]}
+        for name, spec in (
+            ("anisotropic exchange", SpinModelSpec(**triangle, Jz=0.5, metadata=tilted)),
+            ("fields of sites", SpinModelSpec(**triangle, metadata={**tilted, **site_fields})),
+            ("fields of sites, -z", SpinModelSpec(**triangle, metadata={**along_minus_z, **site_fields})),
+        ):
+            for solver in solve_magnetization_plateaus, simulate_plateau_nmr_spectrum:
+                with self.subTest(model=name, solver=solver.__name__), self.assertRaisesRegex(SectorConservationError, "z row of the g tensor"):
+                    solver(spec)
+
+    def test_scans_of_a_field_with_a_given_g_tensor(self) -> None:
+        """With the C++ extension `scan_parameter` solves all values at once: a field had the factor of `g_ab`, `g_c` there, also beside a g tensor."""
+        from equipoise.lab import scan_parameter
+
+        def energies(spec, name, values):
+            points = scan_parameter(spec, name, values, solvers=("mps",), compute_gap=False, chi_max=32)["points"]
+            return [pt["runs"]["mps"]["observables"]["energy"] for pt in points]
+
+        diagonal, tilted = np.diag([1.8, 1.7, 2.6]), np.array([[1.8, 0.2, 0.1], [0.3, 1.7, -0.2], [0.4, 0.1, 2.6]])
+        fields = [0.2, 0.6]
+        for model in (
+            dict(family="hubbard_1d", n_sites=4, U=3.0, bc_x="open", n_elec=4),
+            dict(family="kondo_lattice_1d", n_sites=2, J_K=1.0),
+            dict(family="periodic_anderson_1d", n_sites=2, U=3.0, V_hyb=0.5),
+            dict(family="bilayer_hubbard", l1=2, l2=1, U=3.0),
+        ):
+            spec = SpinModelSpec(**model, two_sz=2, mu_b=0.7, metadata={"g_tensor_override": diagonal.tolist()})
+            low, high = energies(spec, "hz", fields)
+            with self.subTest(model=model["family"]):
+                self.assertAlmostEqual(high - low, -0.7 * 2.6 * (fields[1] - fields[0]), places=6)  # analytic: S^z = 1 is conserved
+        bonds = [(0, 1, np.eye(3)), (1, 2, np.eye(3))]
+        for g in diagonal, tilted:
+            for name, axis in ("hx", 0), ("hz", 2):
+                sector = {} if np.any(g[axis, :2]) else {"sz_target": 1}  # S^z is conserved only if the field acts along z
+                spec = SpinModelSpec(family="spin1_haldane_chain", n_sites=3, J=1.0, bc_x="open", **sector, metadata={"g_tensor_override": g.tolist()})
+                want = [ref.SpinCluster(3, bonds, b * g[axis], two_s=2).eigh()[0][0] for b in fields]
+                with self.subTest(model="spin 1", field=name, g=g[axis].tolist()):
+                    np.testing.assert_allclose(energies(spec, name, fields), want, atol=1e-6)
 
     def check_scan(self, name, found, fock, s_z, factor, fields, seen):
         for b, energy, m in zip(fields, found["energies"], found["magnetization_m_over_msat"]):
@@ -927,6 +1264,25 @@ class TestFilesAndFlags(unittest.TestCase):
                     if None in edits.values():  # an entry that is taken out is not given either
                         self.compare(SpinModelSpec.from_dict({k: v for k, v in data.items() if k not in edits}), **{**given, **changed})
 
+    def test_removed_spin_sector(self) -> None:
+        """The file holds the sector under `two_sz` and `sz_target`; taking out `two_sz` did nothing."""
+        hubbard = lambda keep: ref.FockModel(8, hubbard_chain(4, 4.0), keep).eigh()[0][0]  # noqa: E731
+        everything, polarized = hubbard(lambda b: sum(b) == 4), hubbard(lambda b: sum(b[::2]) == 4 and not any(b[1::2]))
+        self.assertGreater(polarized - everything, 1.0)
+        for given in (
+            dict(family="hubbard_1d", n_sites=4, U=4.0, bc_x="open"), dict(family="bilayer_hubbard", l1=2, l2=1), dict(family="kondo_lattice_1d", n_sites=2),
+            dict(family="tj_1d", n_sites=4, n_elec=2), dict(family="spin1_haldane_chain", n_sites=4),
+        ):  # fmt: skip
+            name = "sz_target" if given["family"] == "spin1_haldane_chain" else "two_sz"
+            data = saved(SpinModelSpec(**given, **{name: 2 if given["family"] == "tj_1d" else 4}))
+            for way, edited in (("None", {**data, name: None}), ("taken out", {k: v for k, v in data.items() if k != name})):
+                with self.subTest(given=given, way=way):
+                    self.compare(SpinModelSpec.from_dict(edited), **given)
+            if given["family"] == "hubbard_1d":
+                for name, spec, want in ("sector", SpinModelSpec.from_dict(data), polarized), ("taken out", SpinModelSpec.from_dict(edited), everything):
+                    with self.subTest(energy=name):
+                        self.assertAlmostEqual(run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"], want, places=9)
+
     def test_entries_that_follow_from_others(self) -> None:
         data = saved(SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=1.0, hz=0.3))
         lengths_and_words = ({"B_cubic_resolved": [0.0, 0.7]}, {"P": [4]}, {"P": "six"}, {"local_hilbert_dim": "qubit"})  # these were not named, or a TypeError
@@ -987,6 +1343,81 @@ class TestObjectsAndSpecifications(unittest.TestCase):
             self.assertAlmostEqual(sum(x["multiplicity"] * x["b_int_z_T"] for x in lines) / (-10.0 * g * 0.5), 1.0, places=8)
             honeycomb = JKGammaJ3Honeycomb(l1=2, l2=2, J=1.0, K=0.4, **tensor)
             np.testing.assert_allclose(_coerce_spin_half_spec(honeycomb).moment_g_tensor(), g * np.eye(3), atol=1e-14)
+
+    def test_unit_and_moments_go_with_the_object(self) -> None:
+        """The energy unit, the g tensor of the moments and the Van Vleck part, as the downfolding writes them, were lost on the way to the object."""
+        from equipoise.ftlm import run_ftlm_thermodynamics
+        from equipoise.purification import run_purification_thermodynamics
+        from equipoise.tpq import run_fermion_ftlm_thermodynamics
+
+        temperature, kelvin = 9.0, ref.KB_MEV_PER_K
+        beta = 1.0 / (kelvin * temperature)
+        g, van_vleck = np.array([[2.1, 0.3, 0.0], [0.1, 1.8, -0.2], [0.0, 0.4, 2.5]]), np.diag([1e-3, 2e-3, 3e-3])
+        notes = {"energy_unit": "K", "operator_dictionary": {"g_tensor": g.tolist(), "van_vleck_chi_emu_per_mol": van_vleck.tolist()}}
+        ring, field = [(0, 1, 7.0), (1, 2, 5.0), (2, 3, 7.0), (3, 0, 4.0)], np.array([1.0, -2.0, 3.0])
+        cluster = ref.SpinCluster(4, [(i, j, kelvin * j_ * np.eye(3)) for i, j, j_ in ring], kelvin * field)
+        moments = [sum(g[a, b] * cluster.spin(i, b) for i in range(4) for b in range(3)) for a in range(3)]
+        chi = van_vleck + ref.CHI_EMU * np.array([[ref.kubo_susceptibility(cluster.eigh(), a, b, beta) / 4 for b in moments] for a in moments])
+        spec = SpinModelSpec(family="custom_spin_lattice", custom_bonds=ring, B_cubic=tuple(field), metadata=notes)
+        graph, model = spec.to_spin_graph(), spec.to_frustrated_2d_model()
+        for name, x in (("specification", spec), ("graph", graph), ("graph, back", graph.to_spec()), ("model", model), ("model, back", model.to_spec()), ("model of the graph", graph.to_frustrated_2d_model())):
+            with self.subTest(model=name):
+                found = run_ftlm_thermodynamics(x, [temperature], method="exact_full")
+                self.assertAlmostEqual(4 * found.internal_energy_per_site_meV[0], ref.thermal_scalars(cluster.eigh()[0], beta)["U"], places=10)
+                np.testing.assert_allclose(found.chi_kubo_tensor_emu_per_mol[0], chi, atol=1e-10 * np.max(chi))
+                if name in ("specification", "graph, back"):  # purification takes no graph
+                    np.testing.assert_allclose(run_purification_thermodynamics(x, [temperature], chi_max=16).chi_kubo_tensor_emu_per_mol[0], chi, atol=2e-4 * np.max(chi))
+
+        along_z = {"energy_unit": "K", "operator_dictionary": {"g_tensor": np.diag([2.0, 2.0, 2.5]).tolist()}}
+        chain, square = {(0, 1): 1.0, (1, 2): 1.0}, {(0, 1): 1.0, (2, 3): 1.0, (0, 2): 0.6, (1, 3): 0.6}  # hoppings in units of 10 K
+        for way, given, hops in (
+            ("to_fermionic_model", dict(family="hubbard_1d", n_sites=3, bc_x="open", t=10.0), chain),
+            ("to_multilayer_hubbard_model", dict(family="bilayer_hubbard", l1=2, l2=1, t=10.0, t_perp=6.0, bc_x="open"), square),
+            ("to_fermion_graph", dict(family="custom_fermion_lattice", custom_hoppings=[(0, 1, 10.0), (1, 2, 10.0)]), chain),
+        ):
+            n = 1 + max(max(b) for b in hops)
+            terms = [(4.0, ref.number(2 * i) + ref.number(2 * i + 1)) for i in range(n)]
+            terms += [x for (i, j), amplitude in hops.items() for up in (0, 1) for x in ref.hop(2 * i + up, 2 * j + up, -amplitude)]
+            fock = ref.FockModel(2 * n, terms, lambda b: sum(b) == 2)
+            e, v = fock.eigh()
+            s_z = total_spin(fock, [(2 * i, 2 * i + 1) for i in range(n)])[2]
+            spec = SpinModelSpec(**given, U=40.0, n_elec=2, metadata=along_z)
+            native = getattr(spec, way)()
+            for name, x in (("specification", spec), ("object", native), *([("back", native.to_spec())] if hasattr(native, "to_spec") else [])):
+                with self.subTest(family=given["family"], model=name):
+                    found = run_fermion_ftlm_thermodynamics(x, [temperature])
+                    self.assertAlmostEqual(n * found.internal_energy_per_orbital_meV[0], 10 * kelvin * ref.thermal_scalars(e, 10 * kelvin * beta)["U"], places=10)
+                    want = ref.CHI_EMU * 2.5**2 * ref.kubo_susceptibility((10 * kelvin * e, v), s_z, s_z, beta) / n
+                    self.assertAlmostEqual(found.chi_spin_zz_emu_per_mol_orb[0] / want, 1.0, places=9)
+
+    def test_which_g_tensor_the_moments_have(self) -> None:
+        """All combinations of the ways to give one: the moments of the object and of its specification are those of the input, and so is the field term."""
+        from equipoise.units import noted_g_tensors
+
+        rng, n, field = np.random.default_rng(64), 4, np.array([1.0, 2.0, 3.0])
+        override, one, for_moments = 2.0 * np.eye(3) + 0.3 * rng.normal(size=(3, 3, 3))
+        each, moments_of_each = 2.0 * np.eye(3) + 0.3 * rng.normal(size=(2, n, 3, 3))
+        factors, bonds = np.diag([1.8, 1.8, 2.4]), [(2, 0, 1.0), (0, 3, 2.0), (3, 1, 3.0)]  # a chain that is not numbered along it
+        ways = 0
+        for given, by_hand, single, sites, special, reorder in itertools.product((0, 1), (0, 1), (0, 1), (0, 1), (None, for_moments, moments_of_each), (False, True)):
+            dictionary = {**({"g_tensor": one.tolist()} if single else {}), **({"site_g_tensors": each.tolist()} if sites else {})}
+            meta = {**({"g_tensor_override": override.tolist()} if by_hand else {}), **({"operator_dictionary": dictionary} if dictionary else {})}
+            meta.update({} if special is None else {"moment_g_tensor": special.tolist()})
+            # definition: the entry for the moments, the override, the dictionary (one tensor, then those of the sites), g_ab and g_c, 2
+            want = special if special is not None else override if by_hand else one if single else each if sites else factors if given else 2.0 * np.eye(3)
+            on_field = field @ (override if by_hand else factors if given else np.eye(3))
+            spec = SpinModelSpec(family="custom_spin_lattice", custom_bonds=bonds, B_cubic=tuple(field), optimize_1d_ordering=reorder, metadata=meta, **(dict(g_ab=1.8, g_c=2.4) if given else {}))
+            graph = spec.to_spin_graph()
+            back = graph.to_spec()
+            with self.subTest(factors=given, override=by_hand, one=single, sites=sites, special=np.shape(special), reorder=reorder):
+                for x in (graph.spec_metadata, back.metadata, back.to_spin_graph().to_spec().metadata):
+                    found = noted_g_tensors(x)
+                    found = graph.moment_g_tensor() if found is None else found
+                    np.testing.assert_allclose(np.broadcast_to(found, (n, 3, 3)), np.broadcast_to(want, (n, 3, 3))[graph.mps_to_orig], atol=1e-14)
+                for x in (spec, back):
+                    np.testing.assert_allclose(np.asarray(x.resolved_b_cubic()) @ x.resolved_g_tensor(), on_field, atol=1e-12)
+            ways += 1
+        self.assertEqual(ways, 96)
 
     def test_fields_of_single_sites_and_labels(self) -> None:
         """The fields of the sites, along any axis, and the labels for the pinning field were lost on the way to the object or back."""

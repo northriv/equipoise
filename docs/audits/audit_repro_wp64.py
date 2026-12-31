@@ -295,6 +295,9 @@ def v42_9():
             except ValueError: e = np.nan
         said = any("not used" in str(w.message) for w in seen)
         if not abs(e-want) < 1e-9 or said != bool(said0): bad.append(f"saved {base['family']} with {more}: energy {e:.6f}, {'a' if said else 'no'} warning; the constructor gives {want:.6f}, {'a' if said0 else 'no'} warning")
+    for base in (H4, dict(family="bilayer_hubbard", l1=2, l2=1), dict(family="kondo_lattice_1d", n_sites=2), dict(family="tj_1d", n_sites=4, n_elec=2)):   # a saved model without its spin sector is the model without one
+        want = solve(base)[0]; d = {k: v for k, v in _spec(**base, two_sz=2).to_dict().items() if k != "two_sz"}; e = run_experiment(_from(d), solver="ed", compute_gap=False)["observables"]["energy"]; n += 1
+        if not abs(e-want) < 1e-9: bad.append(f"saved {base['family']} without two_sz: energy {e:.6f}; the constructor without two_sz gives {want:.6f}")
     for base, name in ((pair, "J"), (pair, "J_dimer"), (one, "J_dimer")):   # no coupling, no energy
         e = solve({**base, name: 0.})[0]; n += 1
         if e is None or abs(e) > 1e-9: bad.append(f"{base['family']}: {name} = 0 gives {e}, exact 0")
@@ -333,6 +336,7 @@ def v42_10():
             elif any("Dm=" in str(w.message) and "not used" in str(w.message) for w in seen): bad.append(f"{what}: Dm acts, but is named as unused")
     return _report(bad, n)
 
+def _split(z): return [np.real(z), np.imag(z)]
 KB, EMU = .08617333262, 6.02214076e23*9.2740100783e-21**2/1.602176634e-15   # meV/K, and emu/mol for a susceptibility of 1 mu_B^2/meV
 def _gibbs(H, ops, beta):
     """thermal energy, mean values of ops, and their static susceptibilities d<A>/dh for H - h B"""
@@ -340,13 +344,16 @@ def _gibbs(H, ops, beta):
     d = e[:, None]-e[None]; near = np.abs(d)*beta < 1e-9; K = np.where(near, beta*(w[:, None]+w[None])/2, (w[None]-w[:, None])/np.where(near, 1., d))
     return float((w*e).sum()), m, np.array([[float((K*a*b.T).sum().real)-beta*x*y for b, y in zip(A, m)] for a, x in zip(A, m)])
 
-@check("V42-11", "own operators: thermal energy, density and susceptibility without a removed site, magnetization along the field, g = 1 when it is given, energy in fields of single sites, the ground state in a field scan, copies; definition: a value per site counts the sites that are left")
+@check("V42-11", "own operators: thermal energy, density and susceptibility without a removed site, magnetization along the field, g = 1 when it is given, energy in fields of single sites, the ground state in a field scan, copies, couplings in K, a g tensor for each site, a g tensor that turns the spins away from the field, spins in a field along y; definition: a value per site counts the sites that are left")
 def v42_11():
     from equipoise import SymmetryReducedSolver, run_experiment
     from equipoise.ftlm import run_ftlm_thermodynamics
-    from equipoise.plateaus import scan_field_magnetization
+    from equipoise.cross_check import compare_finite_t_solvers
+    from equipoise.plateaus import scan_field_magnetization, simulate_plateau_nmr_spectrum, solve_magnetization_plateaus
     from equipoise.purification import run_purification_thermodynamics
     from equipoise.sectors import SectorDecomposition, SectorResolvedThermalSolver
+    from equipoise.thermo_dynamics import run_finite_t_spin_dynamics
+    from equipoise.tj_model import run_tj_thermodynamics
     from equipoise.tpq import run_fermion_ftlm_thermodynamics, run_fermion_tpq_thermodynamics
     rng = _rng(11); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b)); T = f(12., 25.); beta = 1/(KB*T)
     def compare(what, got, want, tol):
@@ -386,6 +393,9 @@ def v42_11():
         H = E.hop(0, 1, -t)+j*(E.dot(0, 1)-site[0]@site[1]/4)-mu*sum(site)-sum(layers[i]*E.S[i][2] for i in range(2))-sum(B[k]*gH[k]*S[k] for k in range(3)); q = np.ix_(keep, keep); m = _gibbs(H[q], [s[q] for s in S], beta)[1]
         o = run_purification_thermodynamics(_spec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=t, J_perp=j, mu=mu, B_cubic=B, metadata={"layer_fields": layers}, **g), [T], chi_max=9)
         compare(f"t-J model with {g or 'no g'}, magnetization per site", o.magnetization_per_site_muB[0], gM*m/2, 1e-4)
+        o = run_finite_t_spin_dynamics(_spec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=t, J_perp=j, mu=mu, B_cubic=B, metadata={"layer_fields": layers}, **g), [T], q_vectors=[[0., 0., 0.]], observable="spin", t_max_meV_inv=.16, chi_cool=9)
+        e, w = np.linalg.eigh(H[q]); w = w*np.exp(-beta*(e-e[0])/2)/np.sqrt(np.exp(-beta*(e-e[0])).sum()); pairs = np.array([[np.trace(w.conj().T@a[q]@b[q]@w) for b in S] for a in S])   # <S_a S_b>
+        compare(f"t-J model with {g or 'no g'}, correlations of the spins at one time", _split(o.wightman_tensor_qt[0, :, :, 0, 0]), _split((pairs-np.outer(m, m))/2), 1e-4)
     spec = _spec(family="tj_lattice", l1=2, l2=1, n_layers=2, t_perp=t, J_perp=j, n_elec=3, metadata={"layer_fields": layers}); solve = lambda s: run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"]
     compare("energy of a t-J model with layer fields after to_tj_model().to_spec()", solve(spec.to_tj_model().to_spec()), solve(spec), 1e-9)
     # two sites in two layers, J = 4 t^2/U, three electrons with S^z = 1/2: only the metadata of the copy differ
@@ -395,6 +405,45 @@ def v42_11():
     try: e0 = solve(dataclasses.replace(spec, metadata={"layer_fields": layers}))
     except ValueError: e0 = np.nan   # the copy had two_sz=0 as if it were given
     compare("t-J model with U and three electrons, copy with the fields of the layers", e0, np.linalg.eigvalsh(H[np.ix_(q, q)])[0], 1e-8); n += 1
+    # Dm in the plane turns the spins out of the sectors of S^z; the magnetization is the component along the axis of the field
+    E = Electrons(3); N = [E.N[2*i]+E.N[2*i+1] for i in range(3)]; two = np.diag(sum(E.N[2*i]@E.N[2*i+1] for i in range(3))).real; S = E.total(); D = [f(), f(), f(-.6, .6)]; q = np.ix_(*[(two < .5) & (np.abs(np.diag(sum(N)).real-2) < .1)]*2)
+    H = sum(E.hop(a, a+1, -t)+j*(E.dot(a, a+1)-N[a]@N[a+1]/4)+sum(D[x]*(E.S[a][y]@E.S[a+1][z]-E.S[a][z]@E.S[a+1][y]) for x, y, z in ((0, 1, 2), (1, 2, 0), (2, 0, 1))) for a in range(2))
+    for sign in (1., -1.):
+        fields = [f(.2, .5), f(2., 3.)]; o = scan_field_magnetization(_spec(family="tj_1d", l1=3, bc_x="open", t=t, J=j, Dm=D, n_elec=2, g_c=gc), fields, field_axis=(0., 0., sign)); exact = []
+        for b in fields: e, w = np.linalg.eigh((H-gc*b*sign*S[2])[q]); exact.append([e[0], sign*(w[:, 0].conj()@S[2][q]@w[:, 0]).real])
+        compare(f"t-J chain with Dm in the plane, field scan along {'+' if sign > 0 else '-'}z, energy and magnetization", np.transpose([o["energies"], o["magnetization_m_over_msat"]]), exact, 1e-7)
+    # couplings in K, which the metadata say: the same model as with the values in meV
+    e = np.linalg.eigvalsh((H-sum(D[x]*(E.S[a][y]@E.S[a+1][z]-E.S[a][z]@E.S[a+1][y]) for a in range(2) for x, y, z in ((0, 1, 2), (1, 2, 0), (2, 0, 1))))[q]); w = np.exp(-beta*(e-e[0])); spec = _spec(family="tj_1d", l1=3, bc_x="open", t=t/KB, J=j/KB, n_elec=2, metadata={"energy_unit": "K"})
+    for name, s in (("specification", spec), ("model object", spec.to_tj_model())): compare(f"t-J chain with couplings in K, {name}, energy per site", run_tj_thermodynamics(s, [T]).internal_energy_per_site_meV[0], (w*e).sum()/w.sum()/3, 1e-7)
+    E = Electrons(3); N = np.diag(sum(E.N)).real; e = np.linalg.eigvalsh((sum(E.hop(a, a+1, -t) for a in range(2))+u*sum(E.N[2*i]@E.N[2*i+1] for i in range(3)))[np.ix_(np.abs(N-3) < .1, np.abs(N-3) < .1)]); w = np.exp(-beta*(e-e[0]))
+    compare("Hubbard chain with couplings in K, FTLM, energy per orbital", run_fermion_ftlm_thermodynamics(_spec(family="hubbard_1d", n_sites=3, bc_x="open", t=t/KB, U=u/KB, n_elec=3, metadata={"energy_unit": "K"}), [T]).internal_energy_per_orbital_meV[0], (w*e).sum()/w.sum()/3, 1e-7)
+    # a g tensor for each site of a chain that is not numbered along it
+    each = 2*np.eye(3)+.4*rng.normal(size=(3, 3, 3)); B = rng.normal(size=3); C = [f(), f()]; H = C[0]*sum(one(2, k)@one(0, k) for k in range(3))+C[1]*sum(one(0, k)@one(1, k) for k in range(3))-sum(B[k]*one(i, k) for i in range(3) for k in range(3))
+    M = [sum(each[i, k, x]*one(i, x) for i in range(3) for x in range(3)) for k in range(3)]; chi = _gibbs(H, M, beta)[2]/3*EMU
+    for order in (False, True):
+        spec = _spec(family="custom_spin_lattice", n_sites=3, custom_bonds=[(2, 0, C[0]), (0, 1, C[1])], B_cubic=tuple(B), optimize_1d_ordering=order, metadata={"operator_dictionary": {"site_g_tensors": each.tolist()}})
+        for name, s in (("specification", spec), ("graph", spec.to_spin_graph())):
+            compare(f"a g tensor for each site, {name}{' with another order of the sites' if order else ''}, susceptibility", run_ftlm_thermodynamics(s, [T], method="exact_full").chi_kubo_tensor_emu_per_mol[0], chi, 1e-8)
+    # a field along z acts on the spins along the z row of the g tensor, which has in-plane entries here
+    g = 2*np.eye(3)+.5*rng.normal(size=(3, 3)); row = g[2]; A = rng.normal(size=(3, 3)); C = [f(.8, 1.1), f(.5, .7), f(.2, .4)]; pairs = [(0, 1), (1, 2), (0, 2)]; noted = {"metadata": {"moment_g_tensor": g.tolist()}}
+    H = sum(c*one(i, k)@one(j, k) for c, (i, j) in zip(C, pairs) for k in range(3)); total = [sum(one(i, k) for i in range(3)) for k in range(3)]
+    spec = _spec(family="custom_spin_lattice", n_sites=3, custom_bonds=[(i, j, c) for c, (i, j) in zip(C, pairs)], site_positions=[[0., 0.], [1., 0.], [.5, .8]], **noted)
+    compare("three spins with a tilted g tensor, saturation field in T", solve_magnetization_plateaus(spec, j_coupling_unit="meV").saturation_field_tesla, (sum(C)/4-np.linalg.eigvalsh(H)[0])/np.linalg.norm(row)/.05788381806, 1e-6)
+    w = np.linalg.eigh(H-1e-3*sum(row[k]*total[k] for k in range(3)))[1][:, 0]; m = np.array([[(w.conj()@one(i, k)@w).real for k in range(3)] for i in range(3)])
+    lines = {x["sites"][0]: x["b_int_T"] for x in simulate_plateau_nmr_spectrum(spec, hyperfine_T_per_muB=A, field_grouping_tol_T=1e-9)["sublattice_internal_fields"]}
+    compare("the same, fields at the three nuclei", [lines[i] for i in sorted(lines)], m@g.T@A.T, 1e-7)
+    axis = rng.normal(size=3); axis /= np.linalg.norm(axis); h = f(); e, w = np.linalg.eigh(H-h*sum((axis@g)[k]*total[k] for k in range(3))); o = scan_field_magnetization(_spec(family="custom_spin_lattice", n_sites=3, custom_bonds=[(i, j, c) for c, (i, j) in zip(C, pairs)], metadata={"g_tensor_override": g.tolist()}), [h], field_axis=axis)
+    compare("the same, field scan along any axis, energy and moment along the field over the one of polarized spins", [o["energies"][0], o["magnetization_m_over_msat"][0]], [e[0], sum((axis@g)[k]*(w[:, 0].conj()@total[k]@w[:, 0]).real for k in range(3))/np.linalg.norm(axis@g)/1.5], 1e-6)
+    E = Electrons(3); N = [E.N[2*i]+E.N[2*i+1] for i in range(3)]; H = sum(E.hop(a, a+1, -t)+j*(E.dot(a, a+1)-N[a]@N[a+1]/4) for a in range(2))-gc*hz*S[2]; chi = _gibbs(H[q], [sum(row[k]*S[k] for k in range(3))[q]], beta)[2][0, 0]/3*EMU
+    runs = compare_finite_t_solvers(_spec(family="tj_1d", l1=3, bc_x="open", t=t, J=j, n_elec=2, hz=hz, g_c=gc, **noted), [T], solvers=("sector_exact", "purification"), chi_max=27).runs; found = {k: v["chi_zz_emu_per_mol"] for k, v in runs.items() if v["eligible"]}
+    compare("t-J chain with a tilted g tensor, susceptibility of every method that gives one", [v[0] for v in found.values() if v is not None], [chi]*sum(v is not None for v in found.values()), 1e-4*abs(chi)); n += 1
+    if found.get("purification") is None: bad.append(f"no method gives the susceptibility of a t-J chain with a tilted g tensor: {found}")
+    # honeycomb model of ions with a tetragonal distortion: the moment is the derivative of the energy with respect to the field
+    from equipoise.downfolding import run_downfolding_pipeline
+    B = np.array([f(4., 9.), f(1., 4.), f(4., 9.)]); axis = rng.normal(size=3); axis /= np.linalg.norm(axis); ion = {"stage": "single_ion", "shell": "t2g5", "crystal_field": {"trigonal": -20., "tetragonal": 60*f()}, "soc": 400.}
+    bond = {"stage": "exchange", "U": 2500., "hund": 300., "bonds": {"z": {"angle": 90, "t2": 140., "t1": 25., "t3": -35.}}}; place = {"stage": "lattice", "family": "jkgamma_j3", "l1": 2, "l2": 2, "boundary": "torus", "solver": "ed", "compute_gap": False}
+    solve = lambda B: run_downfolding_pipeline({"pipeline": [ion, {"stage": "project", "keep": "lowest_kramers_doublet"}, bond, {**place, "B_cubic_T": tuple(B)}]}).experimental_observables
+    compare("honeycomb model of distorted ions, moment along any axis", np.dot(solve(B)["magnetic_moment_spin_muB"], axis), -(solve(B+.02*axis)["energy_per_site_meV"]-solve(B-.02*axis)["energy_per_site_meV"])/.04/.05788381806, 1e-4)
     # chain of 4 spins, as a triangular lattice with one row, in fields of single sites: a model object keeps them
     four = lambda i, k: np.kron(np.kron(np.eye(2**i), S2[k]), np.eye(2**(3-i))); local = [[0., 0., f(-.6, .6)] for _ in range(4)]
     H = J*sum(four(i, k)@four(i+1, k) for i in range(3) for k in range(3))-sum(local[i][2]*four(i, 2) for i in range(4)); U, m, _ = _gibbs(H, [four(i, 2) for i in range(4)], beta)

@@ -64,6 +64,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -81,12 +82,7 @@ class SectorConservationError(SolverRefusalError):
 
 
 def _resolve_energy_scale_mev(spec: SpinModelSpec, energy_unit: str | None) -> Tuple[str, float]:
-    if energy_unit is not None:
-        u = str(energy_unit)
-    elif isinstance(spec.metadata, Mapping) and "energy_unit" in spec.metadata:
-        u = str(spec.metadata["energy_unit"])
-    else:
-        u = "meV"
+    u = coupling_unit(spec, energy_unit)
     return u, float(energy_to_mev(1.0, u))
 
 

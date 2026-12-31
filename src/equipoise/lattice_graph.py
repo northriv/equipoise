@@ -57,6 +57,7 @@ from .fermion import fermion_monomial_hermitian_pauli_terms
 from .jkgamma import deduplicate_pauli_terms
 from .plateaus import FrustratedSpin2DModel, SpinBond2D, moment_g_tensor
 from .stm import scoped_solver_run
+from .units import SpecificationNotes, coupling_unit, energy_to_mev, noted_g_tensors, single_g_tensor
 
 
 def _get_graph_camps_cpp() -> Any | None:
@@ -304,7 +305,7 @@ def parse_spin_bond_entry(entry: Any) -> Tuple[int, int, np.ndarray, str]:
     raise ValueError(f"Unsupported spin bond entry format: {entry!r}")
 
 
-class CrystalSpinGraph:
+class CrystalSpinGraph(SpecificationNotes):
     r"""
     General lattice-agnostic bilinear Spin-1/2 crystal / cluster graph:
 
@@ -482,8 +483,12 @@ class CrystalSpinGraph:
         )
 
     def moment_g_tensor(self) -> np.ndarray:
-        """The g tensor of magnetizations and susceptibilities: the given one, else 2 as for a free electron spin."""
-        return moment_g_tensor(self.g_tensor, self.g_tensor_given)
+        """
+        The g tensor of magnetizations and susceptibilities: the one that the specification of this graph names for the moments,
+        else the given one, else 2 as for a free electron spin.
+        """
+        noted = noted_g_tensors(self.spec_metadata)
+        return moment_g_tensor(self.g_tensor, self.g_tensor_given) if noted is None else single_g_tensor(noted)
 
     def _site_total_fields(self) -> np.ndarray:
         """Returns `(num_sites, 3)` total effective magnetic field on each site (zero on vacancies)."""
@@ -818,7 +823,7 @@ class CrystalSpinGraph:
         pos2 = self.site_positions[:, :2] if self.site_positions.shape[1] >= 2 else np.column_stack(
             [self.site_positions[:, 0], np.zeros(self.num_sites)]
         )
-        return FrustratedSpin2DModel.from_bonds(
+        model = FrustratedSpin2DModel.from_bonds(
             self.num_sites,
             sb_list,
             site_positions=pos2,
@@ -834,20 +839,31 @@ class CrystalSpinGraph:
             has_periodic_wrap_multiedges=self.has_periodic_wrap_multiedges,
             geometry_tag=self.label,
         )
+        model.spec_metadata = self.spec_metadata
+        return model
 
     def to_classical_spin_lattice(
         self,
         *,
         spin_length: float = 0.5,
-        energy_unit: str = "meV",
-        energy_scale_meV: float = 1.0,
+        energy_unit: str | None = None,
+        energy_scale_meV: float | None = None,
         field_tesla: Sequence[float] | None = None,
         g_tensor_override: np.ndarray | None = None,
         site_g_tensors: np.ndarray | Sequence[Any] | None = None,
     ) -> ClassicalSpinLattice:
-        """Converts `CrystalSpinGraph` directly to `ClassicalSpinLattice` (feeding classical MC & LSWT)."""
+        """
+        Converts `CrystalSpinGraph` directly to `ClassicalSpinLattice` (feeding classical MC & LSWT). `energy_unit` is the unit
+        of the couplings and `energy_scale_meV` its size, `site_g_tensors` has one g tensor for each site in the order of this
+        graph. By default they are those of the specification or of the crystal that the graph comes from.
+        """
         from .units import MUB_MEV_PER_T
 
+        energy_unit = coupling_unit(self, energy_unit)
+        energy_scale_meV = energy_to_mev(1.0, energy_unit) if energy_scale_meV is None else float(energy_scale_meV)
+        noted = noted_g_tensors(self.spec_metadata)
+        if site_g_tensors is None and noted is not None and noted.ndim == 3:
+            site_g_tensors = noted
         vac_set = set(self.vacancy_sites)
         act = [i for i in range(self.num_sites) if i not in vac_set]
         s_map = {orig: idx for idx, orig in enumerate(act)}
@@ -856,21 +872,11 @@ class CrystalSpinGraph:
         g_sites_act: np.ndarray | None = None
         if g_tensor_override is not None:
             g_phys = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
+        elif site_g_tensors is not None:
+            g_sites_act = np.asarray(site_g_tensors, dtype=np.float64).reshape(self.num_sites, 3, 3)[act]
+            g_phys = np.mean(g_sites_act, axis=0)
         else:
-            if site_g_tensors is not None:
-                g_all = np.asarray(site_g_tensors, dtype=np.float64).reshape(self.num_sites, 3, 3)
-                g_sites_act = g_all[act]
-                g_phys = np.mean(g_sites_act, axis=0)
-            else:
-                g_sub = getattr(self, "_sublattice_g_tensors", None)
-                if g_sub and not all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
-                    g_sites_act = np.array(
-                        [g_sub[int(self.sublattice_labels[orig_i])] for orig_i in act],
-                        dtype=np.float64,
-                    )
-                    g_phys = np.mean(g_sites_act, axis=0)
-                else:
-                    g_phys = self.moment_g_tensor()
+            g_phys = self.moment_g_tensor()
 
         if field_tesla is not None:
             b_t = np.asarray(field_tesla, dtype=np.float64).reshape(3)
@@ -936,14 +942,17 @@ class CrystalSpinGraph:
             "pinning_field": self.pinning_field,
             "pinning_sublattice": self.pinning_sublattice,
             "cluster_preset": self.label,
-            "metadata": {
-                "custom_label": self.label,
-                "three_color_labels": self.three_color_labels.tolist(),
-                "local_fields": self.local_fields.tolist() if float(np.max(np.abs(self.local_fields))) > 0.0 else None,
-                "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
-                "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
-                "unit_cell_info": getattr(self, "unit_cell_info", None),
-            },
+            "metadata": self._with_moments(
+                {
+                    "custom_label": self.label,
+                    "three_color_labels": self.three_color_labels.tolist(),
+                    "local_fields": self.local_fields.tolist() if float(np.max(np.abs(self.local_fields))) > 0.0 else None,
+                    "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
+                    "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
+                    "unit_cell_info": getattr(self, "unit_cell_info", None),
+                    **self.spec_metadata,
+                }
+            ),
         }
         base.update(overrides)
         return SpinModelSpec.from_dict(base)
@@ -1408,7 +1417,7 @@ class _PenalizedFermionGraphAdapter:
         return [], [], []
 
 
-class FermionGraphModel:
+class FermionGraphModel(SpecificationNotes):
     r"""
     General Arbitrary-Graph & Multi-Orbital Correlated Fermion Lattice Model:
 
@@ -2983,7 +2992,10 @@ class FermionGraphModel:
     # ------------------------------------------------------------------
 
     def to_spec(self, **overrides: Any) -> Any:
-        """Wraps this fermion graph into a declarative `SpinModelSpec(family='custom_fermion_lattice', ...)`."""
+        """
+        Wraps this fermion graph into a declarative `SpinModelSpec(family='custom_fermion_lattice', ...)`. Its field is the
+        effective one: `hz` contains the g factor and `mu_b`.
+        """
         from .lab import SpinModelSpec
 
         base: Dict[str, Any] = {
@@ -3019,6 +3031,7 @@ class FermionGraphModel:
                 "U_onsite": self.U_onsite.tolist(),
                 "onsite_potentials": self.onsite_potentials.tolist(),
                 "orbital_labels": list(self.orbital_labels),
+                **self.spec_metadata,
             },
         }
         base.update(overrides)

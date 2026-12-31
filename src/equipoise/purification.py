@@ -76,6 +76,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -333,6 +334,7 @@ class _ExtractedPhysicalHamiltonian:
     van_vleck_chi_emu_per_mol: np.ndarray
     mu_vv_per_site_muB: np.ndarray
     physical_frame: UnitaryFrame | None
+    spin_frame: np.ndarray | None = None  # S = spin_frame S': the spin operators on the axes of the specification (t-J model)
     used_rcm_ordering: bool = False
     mps_to_orig: Tuple[int, ...] | None = None
     orig_to_mps: Tuple[int, ...] | None = None
@@ -498,30 +500,38 @@ def _check_one_body_sum_commutes(
 
 
 def _resolve_g_and_vv(
-    spec: SpinModelSpec,
+    spec: Any,
     *,
     g_tensor_override: np.ndarray | None,
     van_vleck_chi_override: np.ndarray | None,
     include_metadata_van_vleck: bool,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """g tensor of the moments, Van Vleck susceptibility and Van Vleck moment per site of a specification or a t-J model object."""
     if g_tensor_override is not None:
         g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
     else:
         g_mat = spec.moment_g_tensor()
+    return g_mat, *_resolve_vv(spec, van_vleck_chi_override=van_vleck_chi_override, include_metadata_van_vleck=include_metadata_van_vleck)
 
+
+def _resolve_vv(
+    spec: Any, *, van_vleck_chi_override: np.ndarray | None, include_metadata_van_vleck: bool
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Van Vleck susceptibility and Van Vleck moment per site."""
+    metadata = getattr(spec, "spec_metadata", getattr(spec, "metadata", None))
     vv_molar = np.zeros((3, 3), dtype=np.float64)
     b_vec_T = np.zeros(3, dtype=np.float64)
     if van_vleck_chi_override is not None:
         vv_molar = np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
-    elif include_metadata_van_vleck and isinstance(spec.metadata, Mapping):
-        od_meta = spec.metadata.get("operator_dictionary")
+    elif include_metadata_van_vleck and isinstance(metadata, Mapping):
+        od_meta = metadata.get("operator_dictionary")
         if isinstance(od_meta, Mapping) and "van_vleck_chi_emu_per_mol" in od_meta:
             vv_molar = np.asarray(od_meta["van_vleck_chi_emu_per_mol"], dtype=np.float64).reshape(3, 3)
-        if "B_cubic_T" in spec.metadata:
-            b_vec_T = np.asarray(spec.metadata["B_cubic_T"], dtype=np.float64).reshape(3)
+        if "B_cubic_T" in metadata:
+            b_vec_T = np.asarray(metadata["B_cubic_T"], dtype=np.float64).reshape(3)
     vv_ion = vv_molar / CHI_ION_MEV_TO_EMU_PER_MOL
     mu_vv_per_site = vv_ion @ (MUB_MEV_PER_T * b_vec_T)
-    return g_mat, vv_molar, mu_vv_per_site
+    return vv_molar, mu_vv_per_site
 
 
 def _permute_two_site_dict(
@@ -595,11 +605,8 @@ def _extract_purification_hamiltonian(
             ext_custom.mpo_bond_dim_raw = d_raw
             ext_custom.mpo_bond_dim_compressed = ext_custom.mpo_meV.max_bond_dim
         return ext_custom
-    g_mat, vv_molar, mu_vv_site = _resolve_g_and_vv(
-        spec,
-        g_tensor_override=g_tensor_override,
-        van_vleck_chi_override=van_vleck_chi_override,
-        include_metadata_van_vleck=include_metadata_van_vleck,
+    vv_molar, mu_vv_site = _resolve_vv(
+        spec, van_vleck_chi_override=van_vleck_chi_override, include_metadata_van_vleck=include_metadata_van_vleck
     )
     db_vec = (
         np.asarray(extra_field_cubic_T, dtype=np.float64).reshape(3)
@@ -613,6 +620,7 @@ def _extract_purification_hamiltonian(
             if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
                 raise ValueError("Qubit physical UnitaryFrame is only supported on d = 2 spin-1/2 models.")
         s1_mod = spec.to_spin1_model()
+        g_mat = np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3) if g_tensor_override is not None else spec.moment_g_tensor()
         vac = set(int(v) for v in spec.vacancy_sites)
         active_sites = [i for i in range(int(s1_mod.n_sites)) if i not in vac]
         n_act = len(active_sites)
@@ -669,16 +677,10 @@ def _extract_purification_hamiltonian(
                     f"Non-zero Dzyaloshinskii-Moriya interaction Dm={tuple(float(x) for x in dm_arr)} "
                     "is not supported for t-J lattice models in purification/METTS thermodynamics."
                 )
-        # The t-J model keeps only the length of the transverse field and puts it along its x axis. The moments are the same
-        # operators in that frame: S = R S', with R the rotation about z that takes the x axis to the direction of the field.
-        b_eff = float(spec.mu_b) * (np.asarray(spec.resolved_b_cubic(), dtype=np.float64) @ spec.resolved_g_tensor())
-        b_perp = math.hypot(float(b_eff[0]), float(b_eff[1]))
-        cos_b, sin_b = (float(b_eff[0]) / b_perp, float(b_eff[1]) / b_perp) if b_perp > 0.0 else (1.0, 0.0)
-        frame = np.array([[cos_b, -sin_b, 0.0], [sin_b, cos_b, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        ext_tj = spec.to_tj_model().to_extracted_purification_hamiltonian(
+        return spec.to_tj_model().to_extracted_purification_hamiltonian(
             energy_scale_meV=energy_scale_meV,
-            g_tensor_override=g_mat @ frame,
-            van_vleck_chi_override=vv_molar,
+            g_tensor_override=g_tensor_override,
+            van_vleck_chi_override=van_vleck_chi_override,
             include_metadata_van_vleck=include_metadata_van_vleck,
             physical_frame=physical_frame,
             extra_field_cubic_T=extra_field_cubic_T,
@@ -686,8 +688,6 @@ def _extract_purification_hamiltonian(
             compress_mpo=compress_mpo,
             fixed_mps_to_orig=fixed_mps_to_orig,
         )
-        ext_tj.mu_vv_per_site_muB = mu_vv_site
-        return ext_tj
     elif (
         spec.is_bosonic
         or spec.is_fermionic
@@ -702,11 +702,12 @@ def _extract_purification_hamiltonian(
             f"models (got family={spec.family!r})."
         )
     else:
-        from .ftlm import _compact_vacancy_pauli_table
+        from .ftlm import _compact_vacancy_pauli_table, _site_g_tensors
 
         h_tab_raw, _, _ = build_pauli_hamiltonian(spec)
         h_tab_raw = _compact_vacancy_pauli_table(h_tab_raw, spec)
         p = int(h_tab_raw.num_qubits)
+        g_sites = _site_g_tensors(spec, g_tensor_override, p)
         sp_loc = LocalHilbertSpace.spin_half()
         if (
             physical_frame is not None
@@ -745,7 +746,7 @@ def _extract_purification_hamiltonian(
             m_terms: List[Tuple[float, List[Tuple[int, str]]]] = []
             for q in range(p):
                 for b_idx, ch in enumerate(axes_ch):
-                    c_val = 0.5 * float(g_mat[alpha, b_idx])
+                    c_val = 0.5 * float(g_sites[q, alpha, b_idx])
                     if abs(c_val) > 1.0e-15:
                         m_terms.append((c_val, [(q, ch)]))
             m_tabs_raw.append(PauliSumTable.from_terms(p, m_terms))
@@ -758,7 +759,7 @@ def _extract_purification_hamiltonian(
                 b_mev = -MUB_MEV_PER_T * float(db_vec[alpha])
                 for q in range(p):
                     for b_idx, ch in enumerate(axes_ch):
-                        c_val = b_mev * 0.5 * float(g_mat[alpha, b_idx])
+                        c_val = b_mev * 0.5 * float(g_sites[q, alpha, b_idx])
                         if abs(c_val) > 1.0e-15:
                             z_terms.append((c_val, [(q, ch)]))
             if z_terms:
@@ -818,8 +819,7 @@ def _extract_purification_hamiltonian(
         if isinstance(u_frame_obj, IdentityFrame):
             sx2, sy2, sz2 = 0.5 * paulis_2x2[(1, 0)], 0.5 * paulis_2x2[(1, 1)], 0.5 * paulis_2x2[(0, 1)]
             for alpha in range(3):
-                m_loc = g_mat[alpha, 0] * sx2 + g_mat[alpha, 1] * sy2 + g_mat[alpha, 2] * sz2
-                mag_ops[alpha].extend([m_loc.copy() for _ in range(p)])
+                mag_ops[alpha].extend([g[alpha, 0] * sx2 + g[alpha, 1] * sy2 + g[alpha, 2] * sz2 for g in g_sites])
         else:
             for alpha in range(3):
                 cm_0, mt_eff = u_frame_obj.pullback_observable_table(m_tabs_raw[alpha])
@@ -2821,12 +2821,7 @@ def run_purification_thermodynamics(
     ens_label = "grand_canonical" if is_tj_input else "canonical_spin"
     _warn_if_tj_grand_canonical_ignores_filling(sp, "run_purification_thermodynamics")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif not is_custom_lme and isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = energy_to_mev(1.0, e_unit)
 
     gauge_norm = str(ancilla_gauge).strip().lower()
@@ -3380,12 +3375,13 @@ def benchmark_purification_gauges(
         and bool(np.all(np.abs(np.asarray(sp.resolved_b_cubic(), dtype=np.float64)[:2]) <= 1.0e-14))
         and not sp.vacancy_sites
         and _spec_active_local_fields(sp) is None
+        and not (compute_susceptibility and np.any(sp.moment_g_tensor()[2, :2]))  # it gives the response of S^z alone
     )
     dim_full = (3 ** sp.resolved_n_sites()) if sp.is_spin1 else (1 << min(30, sp.P))
 
     ref_info: Dict[str, Any]
     if is_open_xx:
-        e_sc = energy_to_mev(1.0, str(sp.metadata.get("energy_unit", "meV")) if isinstance(sp.metadata, Mapping) else "meV")
+        e_sc = energy_to_mev(1.0, coupling_unit(sp))
         hz_eff = float(sp.resolved_b_cubic()[2])
         g_mat_ref, _, _ = _resolve_g_and_vv(
             sp,

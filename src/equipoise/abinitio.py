@@ -4774,6 +4774,14 @@ class AbInitioMaterialModel:
             graph.local_fields = loc_h
         # Stash sublattice g-tensors on graph for exact observable evaluation
         graph._sublattice_g_tensors = g_sub  # type: ignore[attr-defined]
+        dictionary: Dict[str, Any] = {}
+        if uniform_g:
+            dictionary["g_tensor"] = g_sub[0].tolist()
+        else:
+            dictionary["site_g_tensors"] = [g_sub[int(sub_l)].tolist() for sub_l in graph.sublattice_labels]
+        if self.van_vleck_chi_emu_per_mol is not None:
+            dictionary["van_vleck_chi_emu_per_mol"] = self.van_vleck_chi_emu_per_mol.tolist()
+        graph.spec_metadata = {"energy_unit": "meV", "operator_dictionary": dictionary}
         return graph
 
     def to_spin_spec(
@@ -4790,25 +4798,12 @@ class AbInitioMaterialModel:
             B_field_T=B_field_T,
             optimize_1d_ordering=optimize_1d_ordering,
         )
-        meta_extra: Dict[str, Any] = {"energy_unit": "meV", "material_name": self.name}
-        g_sub = getattr(g, "_sublattice_g_tensors", None)
-        if g_sub:
-            od: Dict[str, Any] = {}
-            if all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
-                od["g_tensor"] = g_sub[0].tolist()
-            else:
-                od["site_g_tensors"] = [
-                    g_sub[int(g.sublattice_labels[i])].tolist() for i in range(g.num_sites)
-                ]
-            if self.van_vleck_chi_emu_per_mol is not None:
-                od["van_vleck_chi_emu_per_mol"] = self.van_vleck_chi_emu_per_mol.tolist()
-            meta_extra["operator_dictionary"] = od
         sp = g.to_spec()
         d = sp.to_dict()
         d.pop("P", None)
         d.pop("B_cubic_resolved", None)
         d.pop("local_hilbert_dim", None)
-        d["metadata"] = {**dict(d.get("metadata") or {}), **meta_extra}
+        d["metadata"] = {**dict(d.get("metadata") or {}), "material_name": self.name}
         return SpinModelSpec.from_dict(d)
 
     def to_lswt(

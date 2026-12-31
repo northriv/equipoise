@@ -78,7 +78,15 @@ from .stm import (
     stm_publish_krylov_step,
     stm_publish_variational_sweep,
 )
-from .units import CHI_ION_MEV_TO_EMU_PER_MOL, KB_MEV_PER_K, MUB_MEV_PER_T, R_GAS_J_PER_MOL_K
+from .units import (
+    CHI_ION_MEV_TO_EMU_PER_MOL,
+    KB_MEV_PER_K,
+    MUB_MEV_PER_T,
+    R_GAS_J_PER_MOL_K,
+    SpecificationNotes,
+    coupling_unit,
+    energy_to_mev,
+)
 
 try:
     import equipoise_cpp as _cpp  # type: ignore
@@ -318,7 +326,7 @@ def _build_spin_bit_move_map(
 # ============================================================================
 
 
-class TJLatticeModel:
+class TJLatticeModel(SpecificationNotes):
     """
     No-double-occupancy (`d = 3`) `t-J` / multilayer `t-t_perp-J-J_perp` model with optional
     2nd-order Schrieffer-Wolff 3-site correlated hopping (`include_three_site=True`).
@@ -661,6 +669,10 @@ class TJLatticeModel:
     # The Dm of the specification that this object was made from: the object itself has no such term.
     dm_left_out: Tuple[float, float, float] | None = None
 
+    # The object has its transverse field along x. S = spin_frame S' gives the spins on the axes of the specification from those
+    # of the object (a rotation about z); None stands for the same axes.
+    spin_frame: np.ndarray | None = None
+
     def _refuse_dm(self, function: str) -> None:
         if self.dm_left_out is not None:
             raise ValueError(
@@ -899,10 +911,14 @@ class TJLatticeModel:
         return triples
 
     def to_spec(self) -> Any:
+        """
+        This model as a `SpinModelSpec`. The field is the effective one: `hx` and `hz` contain the g tensor and `mu_b`. A model that
+        comes from a specification gets its field back in the direction that it has there (`spin_frame`).
+        """
         self._refuse_dm("TJLatticeModel.to_spec")
         from .lab import SpinModelSpec
 
-        meta: Dict[str, Any] = {}
+        meta: Dict[str, Any] = dict(self.spec_metadata)
         if self._raw_site_potentials is not None:
             meta["onsite_potentials"] = list(self._raw_site_potentials)
         layer_f = np.array([self.layer_fields[self.site_coords(k)[2]] for k in range(self.n_sites)], dtype=np.float64)
@@ -917,6 +933,8 @@ class TJLatticeModel:
                 f"The fields along z differ from site to site ({[round(float(x), 6) for x in self.site_hz]}); a t-J specification "
                 "can only hold a uniform field and fields of whole layers."
             )
+        frame = np.eye(3, dtype=np.float64) if self.spin_frame is None else np.asarray(self.spin_frame, dtype=np.float64)
+        field_out = tuple(float(x) for x in frame @ np.array([self.hx, 0.0, hz_out], dtype=np.float64))
         if self.custom_mode:
             custom_bonds_out: List[Any] = []
             if not self._derived_custom_exchange:
@@ -942,7 +960,7 @@ class TJLatticeModel:
             if self.U_parent_input is not None and (self.include_three_site or self._derived_custom_exchange):
                 spec_kw_c["U_parent"] = self.U_parent_input
             if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
-                spec_kw_c["B_cubic"] = (self.hx, 0.0, hz_out)
+                spec_kw_c["B_cubic"] = field_out
             if self._has_explicit_positions:
                 spec_kw_c["site_positions"] = self.positions.tolist()
             return SpinModelSpec(**spec_kw_c, metadata=meta)
@@ -980,7 +998,7 @@ class TJLatticeModel:
         if self._explicit_layer_potentials:
             spec_kw["layer_potentials"] = list(self.layer_potentials)
         if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
-            spec_kw["B_cubic"] = (self.hx, 0.0, hz_out)
+            spec_kw["B_cubic"] = field_out
         if self._has_explicit_positions:
             spec_kw["site_positions"] = self.positions.tolist()
         return SpinModelSpec(**spec_kw, metadata=meta)
@@ -1230,7 +1248,7 @@ class TJLatticeModel:
             label=f"{self.label}_rcm",
         )
         perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
-        perm_mod.dm_left_out = self.dm_left_out
+        perm_mod.dm_left_out, perm_mod.spin_frame, perm_mod.spec_metadata = self.dm_left_out, self.spin_frame, self.spec_metadata
         return perm_mod
 
     def to_extracted_purification_hamiltonian(
@@ -1253,9 +1271,8 @@ class TJLatticeModel:
         """
         self._refuse_dm("TJLatticeModel.to_extracted_purification_hamiltonian")
         from .frames import IdentityFrame
-        from .purification import _ExtractedPhysicalHamiltonian
+        from .purification import _ExtractedPhysicalHamiltonian, _resolve_g_and_vv
 
-        _ = include_metadata_van_vleck
         if physical_frame is not None and not isinstance(physical_frame, IdentityFrame):
             if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
                 raise ValueError("Qubit physical UnitaryFrame is only supported on d = 2 spin-1/2 models.")
@@ -1307,16 +1324,14 @@ class TJLatticeModel:
         work_mod = self.permuted_sites(mps_to_orig_tup) if any(mps_to_orig_tup[i] != i for i in range(n)) else self
 
         escale = float(energy_scale_meV)
-        g_mat = (
-            np.asarray(g_tensor_override, dtype=np.float64).reshape(3, 3)
-            if g_tensor_override is not None
-            else 2.0 * np.eye(3, dtype=np.float64)
+        g_axes, vv_molar, mu_vv_site = _resolve_g_and_vv(
+            self,
+            g_tensor_override=g_tensor_override,
+            van_vleck_chi_override=van_vleck_chi_override,
+            include_metadata_van_vleck=include_metadata_van_vleck,
         )
-        vv_molar = (
-            np.asarray(van_vleck_chi_override, dtype=np.float64).reshape(3, 3)
-            if van_vleck_chi_override is not None
-            else np.zeros((3, 3), dtype=np.float64)
-        )
+        # The moments M_a = sum_b g_ab S_b on the axes of the specification, written with the spins S = spin_frame S' of this object
+        g_mat = g_axes if self.spin_frame is None else g_axes @ np.asarray(self.spin_frame, dtype=np.float64)
         sx, sy, sz = sp.op("Sx"), sp.op("Sy"), sp.op("Sz")
         mag_ops: Tuple[List[np.ndarray], ...] = ([], [], [])
         for alpha in range(3):
@@ -1383,8 +1398,9 @@ class TJLatticeModel:
             conserves_u1_sz=bool(not has_hx),
             energy_scale_typical_meV=e_typ,
             van_vleck_chi_emu_per_mol=vv_molar,
-            mu_vv_per_site_muB=np.zeros(3, dtype=np.float64),
+            mu_vv_per_site_muB=mu_vv_site,
             physical_frame=None,
+            spin_frame=self.spin_frame,
             used_rcm_ordering=used_rcm,
             mps_to_orig=mps_to_orig_tup,
             orig_to_mps=orig_to_mps_tup,
@@ -3138,6 +3154,7 @@ def compute_tj_pair_binding(
                     `= E_0(N - 2) + E_0(N) - 2 * E_0(N - 1)`.
     `Delta_pair < 0` signals a bound hole pair (attractive pairing glue, e.g. 2-leg/bilayer
     `J_perp` rung singlets or 2D `t-J` plaquettes), whereas `Delta_pair > 0` indicates hole repulsion.
+    All energies are in the unit of the couplings of the model.
     """
     base = model_or_spec.to_tj_model() if hasattr(model_or_spec, "to_tj_model") else model_or_spec
     if not isinstance(base, TJLatticeModel):
@@ -3409,7 +3426,7 @@ def _run_tj_purification_thermodynamics_impl(
     *,
     ens_norm: str,
     energy_scale_meV: float,
-    g_z: float,
+    g_tensor: np.ndarray,
     chi_max: int,
     ancilla_gauge: str,
     evolver: str,
@@ -3446,10 +3463,9 @@ def _run_tj_purification_thermodynamics_impl(
             {"reason": "broken_u1_sz_fixed_sector", "hx": base.hx},
         )
 
-    g_mat = float(g_z) * np.eye(3, dtype=np.float64)
     ext0 = base.to_extracted_purification_hamiltonian(
         energy_scale_meV=escale,
-        g_tensor_override=g_mat,
+        g_tensor_override=g_tensor,
         optimize_1d_ordering=optimize_1d_ordering,
         compress_mpo=compress_mpo,
     )
@@ -3551,14 +3567,20 @@ def _run_tj_purification_thermodynamics_impl(
     db_T = (
         float(finite_field_delta_T)
         if finite_field_delta_T is not None
-        else max(0.015, min(0.04, 0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (max(1.0, abs(float(g_z))) * MUB_MEV_PER_T)))
+        else max(
+            0.015,
+            min(
+                0.04,
+                0.04 * min(kt_min, ext0.energy_scale_typical_meV) / (max(1.0, float(np.linalg.norm(g_tensor[2]))) * MUB_MEV_PER_T),
+            ),
+        )
     )
 
     traj_exts: List[Tuple[str, Any]] = [("base", ext0)]
     if need_ff_kubo:
         ext_pz = base.to_extracted_purification_hamiltonian(
             energy_scale_meV=escale,
-            g_tensor_override=g_mat,
+            g_tensor_override=g_tensor,
             extra_field_cubic_T=(0.0, 0.0, +db_T),
             compress_mpo=compress_mpo,
             fixed_mps_to_orig=ext0.mps_to_orig,
@@ -3572,7 +3594,7 @@ def _run_tj_purification_thermodynamics_impl(
         if has_z_bias:
             ext_mz = base.to_extracted_purification_hamiltonian(
                 energy_scale_meV=escale,
-                g_tensor_override=g_mat,
+                g_tensor_override=g_tensor,
                 extra_field_cubic_T=(0.0, 0.0, -db_T),
                 compress_mpo=compress_mpo,
                 fixed_mps_to_orig=ext0.mps_to_orig,
@@ -3875,7 +3897,7 @@ def run_tj_thermodynamics(
     *,
     method: str = "auto",
     ensemble: str = "canonical_n",
-    energy_scale_meV: float = 1.0,
+    energy_scale_meV: float | None = None,
     g_z: float | None = None,
     n_samples: int = 8,
     n_deflate: int = 4,
@@ -3903,7 +3925,9 @@ def run_tj_thermodynamics(
         or `method="purification"` (sign-problem-free C++20 RCM + FSA-compressed imaginary-time TDVP
         thermofield-double MPS purification up to `N = 24--48` sites, also supporting `hx != 0`!).
 
-    `g_z` enters `chi_spin_zz`; by default it is the `g_c` of a specification that gives one, otherwise 2.
+    `g_z` enters `chi_spin_zz`; by default it is the z row of the g tensor that the specification gives (also for an object made
+    from it), otherwise 2. In a field, a z row with in-plane entries needs `method="purification"`. `energy_scale_meV` is the
+    couplings' unit in meV; by default it follows from `energy_unit` in the metadata of the specification, otherwise it is 1.
     """
     from .lab import SolverRefusalError
     from .tpq import _estimate_spectral_bounds_3term_py, _scaled_bessel_i_series_py
@@ -3912,14 +3936,19 @@ def run_tj_thermodynamics(
     if not isinstance(base, TJLatticeModel):
         raise TypeError("Expected TJLatticeModel or SpinModelSpec(family='tj_lattice')")
     base._refuse_dm("run_tj_thermodynamics")
-    if g_z is None:
-        g_z = 2.0 if base is model_or_spec else float(np.linalg.norm(model_or_spec.moment_g_tensor()[2]))
+    # chi_zz = row chi_S row^T with the z row of the g tensor. Without a field chi_S is isotropic and only the length of the row enters.
+    g_tensor = base.moment_g_tensor() if g_z is None else float(g_z) * np.eye(3, dtype=np.float64)
+    g_z = float(np.linalg.norm(g_tensor[2]))
+    in_field = not base.u1_conserved or bool(np.any(np.abs(base.site_hz) > 1.0e-15))
+    tilted_moment = in_field and bool(np.any(np.abs(g_tensor[2, :2]) > 1.0e-12 * g_z))
+    if not tilted_moment:
+        g_tensor = g_z * np.eye(3, dtype=np.float64)
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
-    escale = float(energy_scale_meV)
+    escale = energy_to_mev(1.0, coupling_unit(base)) if energy_scale_meV is None else float(energy_scale_meV)
     betas = 1.0 / (KB_MEV_PER_K * temps)
     order_asc = np.argsort(betas)
     betas_asc = betas[order_asc]
@@ -3945,7 +3974,7 @@ def run_tj_thermodynamics(
 
     m_norm = str(method).strip().lower()
     if m_norm == "auto":
-        if not base.u1_conserved:
+        if not base.u1_conserved or tilted_moment:
             m_norm = "purification"
         else:
             max_dim = max(math.comb(ns, nu + nd) * math.comb(nu + nd, nu) for nu, nd in sectors)
@@ -3957,13 +3986,20 @@ def run_tj_thermodynamics(
             else:
                 m_norm = "purification"
 
+    if tilted_moment and (m_norm != "purification" or ens_norm == "fixed_sector"):
+        raise SolverRefusalError(
+            f"The z row of the g tensor {[float(x) for x in g_tensor[2]]} has in-plane entries, so in a field the moment along z does not "
+            "conserve S^z: use method='purification' with ensemble='canonical_n' or 'grand_canonical', or give g_z.",
+            {"reason": "moment_along_z_breaks_u1_sz", "g_z_row": [float(x) for x in g_tensor[2]], "method": m_norm},
+        )
+
     if m_norm == "purification":
         return _run_tj_purification_thermodynamics_impl(
             base,
             temps,
             ens_norm=ens_norm,
             energy_scale_meV=escale,
-            g_z=g_z,
+            g_tensor=g_tensor,
             chi_max=chi_max,
             ancilla_gauge=ancilla_gauge,
             evolver=evolver,
@@ -4528,6 +4564,8 @@ def compute_tj_dynamical_response(
       - `channel="single_particle"` (computes BOTH `A^-_up` and `A^+_up` across all spins and certifies
         the Eskes-Meinders-Sawatzky doped Mott spectral-weight transfer sum rules:
         `sum_s <int dw/(2pi) A^-_s> == 1 - x` and `sum_s <int dw/(2pi) A^+_s> == 2*x`!).
+
+    All energies are in meV. The couplings are converted from the `energy_unit` in the metadata of the specification.
     """
     from .lab import SolverRefusalError
     from .multilayer_hubbard import _reorth_real_lanczos
@@ -4551,6 +4589,7 @@ def compute_tj_dynamical_response(
     w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     eta = max(1.0e-6, float(eta_meV if eta_meV is not None else eta_broadening_meV))
     ns = base.n_sites
+    escale = energy_to_mev(1.0, coupling_unit(base))  # `H`, `e0` and the Krylov spectra are in the unit of the couplings
 
     can_cpp = bool(use_cpp and HAS_TJ_CPP and hasattr(_cpp, "apply_tj_hamiltonian_cpp"))
     cargs = base._pack_cpp_args() if can_cpp else {}
@@ -4692,7 +4731,7 @@ def compute_tj_dynamical_response(
         import warnings as _warnings
 
         _warnings.warn(
-            f"t-J ground state is {gs_deg}-fold degenerate (E0={e0:.6f} meV); "
+            f"t-J ground state is {gs_deg}-fold degenerate (E0={escale * e0:.6f} meV); "
             "averaging dynamical response over the full degenerate ground manifold.",
             UserWarning,
             stacklevel=2,
@@ -4759,7 +4798,7 @@ def compute_tj_dynamical_response(
             tsub[idx, idx + 1] = be[: k_act - 1]
             tsub[idx + 1, idx] = be[: k_act - 1]
         ew, u_t = np.linalg.eigh(tsub)
-        poles = sign_omega * (ew - e0)
+        poles = sign_omega * escale * (ew - e0)
         weights = norm2 * (np.abs(u_t[0, :]) ** 2)
         # Lorentzian `2 * eta / ((w - pole)^2 + eta^2)` integrates over `dw / (2*pi)` to 1!
         diff = w_grid[:, None] - poles[None, :]
@@ -4820,7 +4859,7 @@ def compute_tj_dynamical_response(
             "omegas_meV": w_grid.tolist(),
             "intensity": sqw,
             "static_structure_factor": static_sq,
-            "ground_energy": e0,
+            "ground_energy": escale * e0,
             "gs_degeneracy": gs_deg,
         }
         out_dyn["sqw" if is_sz else "nqw"] = sqw
@@ -4916,7 +4955,7 @@ def compute_tj_dynamical_response(
             "omegas_meV": w_grid.tolist(),
             "spectral_function": a_minus,
             "integrated_weight_per_k": w_minus,
-            "ground_energy": e0,
+            "ground_energy": escale * e0,
             "gs_degeneracy": gs_deg,
         }
 
@@ -4937,7 +4976,7 @@ def compute_tj_dynamical_response(
             "omegas_meV": w_grid.tolist(),
             "spectral_function": a_plus,
             "integrated_weight_per_k": w_plus,
-            "ground_energy": e0,
+            "ground_energy": escale * e0,
             "gs_degeneracy": gs_deg,
         }
 
@@ -4982,7 +5021,7 @@ def compute_tj_dynamical_response(
             "expected_mott_removal_weight_1_minus_x": 1.0 - x_hole,
             "expected_mott_addition_weight_2x": 2.0 * x_hole,
             "expected_mott_total_weight_1_plus_x": 1.0 + x_hole,
-            "ground_energy": e0,
+            "ground_energy": escale * e0,
             "gs_degeneracy": gs_deg,
         }
 

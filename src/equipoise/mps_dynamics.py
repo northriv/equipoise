@@ -50,7 +50,7 @@ from .lattice_graph import CrystalSpinGraph
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
 from .thermo_dynamics import _extract_lattice_geometry
-from .units import energy_to_mev
+from .units import coupling_unit, energy_to_mev
 
 
 __all__ = [
@@ -359,10 +359,7 @@ def _build_pauli_site_coeffs(
     """Returns `(3 * P, 3)` matrix where row `alpha * P + j` holds `(c_x, c_y, c_z)` of `O_{j, alpha}`."""
     obs = str(observable).strip().lower()
     if obs.startswith("mag"):
-        g_ovr = g_tensor_override
-        if g_ovr is None and isinstance(sp.metadata, Mapping) and sp.metadata.get("g_tensor_override") is not None:
-            g_ovr = np.asarray(sp.metadata["g_tensor_override"], dtype=np.float64).reshape(3, 3)
-        g_mat = _resolve_spin_g_tensor(sp, g_ovr, is_spin1=False)
+        g_mat = _resolve_spin_g_tensor(sp, g_tensor_override, is_spin1=False)
     elif obs in ("spin", "s"):
         g_mat = np.eye(3, dtype=np.float64)
     else:
@@ -1470,12 +1467,7 @@ def run_zero_t_mps_dynamical_structure_factor(
             f"run_zero_t_mps_dynamical_structure_factor targets Spin-1/2 Pauli-sum models (got family={sp.family!r})."
         )
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     h_tab_raw, plaq_tab_raw, native_mod = build_pauli_hamiltonian(sp)

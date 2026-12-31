@@ -43,6 +43,7 @@ from .camps import (
 from .fermion import _PenalizedFermionPauliAdapter, fermion_monomial_hermitian_pauli_terms
 from .jkgamma import build_pauli_table_squared, deduplicate_pauli_terms
 from .stm import stm_check_stopped, stm_publish_krylov_step
+from .units import SpecificationNotes
 
 try:
     import equipoise_cpp as _cpp  # type: ignore
@@ -249,7 +250,7 @@ def _reorth_real_lanczos(
     return ev2.copy(), [v0_r, v1_r], it0 + it1
 
 
-class MultilayerHubbardModel:
+class MultilayerHubbardModel(SpecificationNotes):
     r"""
     Multilayer (Bilayer `n_layers = 2` & Trilayer `n_layers = 3`) 2D Spinful Hubbard /
     Hubbard-Heisenberg Model (`family = "multilayer_hubbard_2d"`) on an `L_x x L_y x L_z`

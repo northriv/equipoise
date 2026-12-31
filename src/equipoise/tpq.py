@@ -83,6 +83,7 @@ from .thermo_dynamics import (
     _compute_si_moriya_nmr_t1,
     _extract_lattice_geometry,
     _extract_purification_hamiltonian,
+    _g_tensor_of_spin_observable,
     _resolve_component_indices,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -92,6 +93,7 @@ from .units import (
     KB_MEV_PER_K,
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
+    coupling_unit,
     energy_to_mev,
 )
 
@@ -320,10 +322,10 @@ def _try_extract_u1_sz_bonds(
     energy_scale_meV: float,
     *,
     frustrated_model: FrustratedSpin2DModel | None = None,
-) -> Tuple[int, List[float], List[Tuple[int, int, float, float, float]], np.ndarray] | None:
+) -> Tuple[int, List[float], List[Tuple[int, int, float, float, float]]] | None:
     """
     If `sp` is a Spin-1/2 model strictly conserving `U(1)_{S^z}` (`[H, S_tot^z] == 0`), extracts
-    `(n_sites, hz_site_meV, [(u, v, j_xy_meV, j_z_meV, dz_meV)], g_mat)`. Returns `None` otherwise.
+    `(n_sites, hz_site_meV, [(u, v, j_xy_meV, j_z_meV, dz_meV)])`. Returns `None` otherwise.
     """
     if sp.is_spin1:
         return None
@@ -364,11 +366,7 @@ def _try_extract_u1_sz_bonds(
             for b in fmod.bonds
             if b.u in site_to_act and b.v in site_to_act
         ]
-        if frustrated_model is not None:
-            g_mat = fmod.moment_g_tensor()
-        else:
-            g_mat = _resolve_spin_g_tensor(sp, None, is_spin1=False)
-        return n_act, hz_act, btups, g_mat
+        return n_act, hz_act, btups
 
     if sp.family == "heisenberg_xyz_chain":
         jx = float(sp.J if sp.Jx is None else sp.Jx)
@@ -399,8 +397,7 @@ def _try_extract_u1_sz_bonds(
             for i in range(max_b)
             if i in s_map and ((i + 1) % p_full) in s_map and s_map[i] != s_map[(i + 1) % p_full]
         ]
-        g_mat = _resolve_spin_g_tensor(sp, None, is_spin1=False)
-        return n_s, hz_site, btups, g_mat
+        return n_s, hz_site, btups
 
     return None
 
@@ -537,12 +534,7 @@ def run_tpq_thermodynamics(
     if ens not in ("ctpq", "mtpq", "both"):
         raise ValueError(f"Unsupported TPQ ensemble {ensemble!r}; expected 'ctpq', 'mtpq', or 'both'.")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     if (
@@ -601,9 +593,8 @@ def run_tpq_thermodynamics(
             elif not (use_cpp and _cpp is not None and hasattr(_cpp, "run_tpq_u1_sz_sectors_cpp")):
                 u1_fallback_reason = "C++20 U(1)-sector kernel is unavailable (or use_cpp=False)"
             else:
-                n_act_u1, hz_u1, b_u1, g_mat_u1 = u1_ext
-                if g_tensor is not None:
-                    g_mat_u1 = np.asarray(g_tensor, dtype=np.float64).reshape(3, 3)
+                n_act_u1, hz_u1, b_u1 = u1_ext
+                g_mat_u1 = _resolve_spin_g_tensor(sp, g_tensor)
                 is_su2_ham = (
                     all(abs(h) <= 1.0e-12 for h in hz_u1)
                     and all(abs(jxy - jz) <= 1.0e-12 and abs(dz) <= 1.0e-12 for _, _, jxy, jz, dz in b_u1)
@@ -2042,7 +2033,7 @@ def run_fermion_tpq_thermodynamics(
     ensemble: str = "both",
     method: str = "auto",
     exact_dim_threshold: int = 256,
-    energy_unit: str = "meV",
+    energy_unit: str | None = None,
     orbitals_per_site: int | None = None,
     spin_probe_bonds: Sequence[Tuple[int, int]] | None = None,
     pair_probe_quads: Sequence[Tuple[int, int, int, int]] | None = None,
@@ -2059,14 +2050,15 @@ def run_fermion_tpq_thermodynamics(
     pair correlations `P^{conn}(T)` via `cTPQ` / `mTPQ` (or exact sector diagonalization when
     `sector_dimension <= exact_dim_threshold` or `method="exact_sector"`).
 
-    Values per orbital count the orbitals that remain after `vacancy_sites`; `orbital_density` keeps the
+    `energy_unit` is the unit of the couplings; by default it is the one in the metadata of the specification (also for an
+    object made from it), otherwise meV. Values per orbital count the orbitals that remain after `vacancy_sites`; `orbital_density` keeps the
     numbering of the model, with 0 at a removed site.
     """
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
-    e_scale = float(energy_to_mev(1.0, energy_unit))
+    e_scale = float(energy_to_mev(1.0, coupling_unit(model, energy_unit)))
     ens = str(ensemble).strip().lower()
     if ens == "tpq":
         ens = "both"
@@ -2386,12 +2378,7 @@ def run_tpq_dynamical_correlations(
     if temps.size == 0 or not np.all(np.isfinite(temps)) or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be non-empty, finite, and strictly positive.")
 
-    if energy_unit is not None:
-        e_unit = str(energy_unit)
-    elif isinstance(sp.metadata, Mapping) and "energy_unit" in sp.metadata:
-        e_unit = str(sp.metadata["energy_unit"])
-    else:
-        e_unit = "meV"
+    e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     ext = _extract_purification_hamiltonian(sp, energy_scale_meV=e_scale, g_tensor_override=g_tensor)
@@ -2462,10 +2449,7 @@ def run_tpq_dynamical_correlations(
     r_samples = max(1, int(n_samples))
 
     is_mag_obs = str(observable).strip().lower().startswith("mag")
-    g_resolved_tpq = _resolve_spin_g_tensor(
-        sp, g_tensor, is_spin1=getattr(sp, "is_spin1", False)
-    )
-    g_spin_tpq = None if is_mag_obs else g_resolved_tpq
+    g_spin_tpq = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
     calc_srcs_list = list(srcs)
     clusters_tpq: List[List[Tuple[int, np.ndarray]]] | None = None
     if has_nmr_req and hyperfine_bonds is not None:
@@ -2741,7 +2725,7 @@ def run_tpq_dynamical_correlations(
         _wightman_qt_full3=w3_full,
         _wightman_tensor_qt_full33=gw_ten_qt,
         _wightman_loc_tensor33=gw_loc_ten,
-        _resolved_g_tensor=g_resolved_tpq,
+        _resolved_g_tensor=g_spin_tpq,
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tpq,
         _is_ti_cluster=is_ti_tpq,
@@ -3648,7 +3632,7 @@ def run_fermion_ftlm_thermodynamics(
     ensemble: str = "canonical_n",
     target_n_elec: float | None = None,
     n_elec_window: int | None = None,
-    energy_unit: str = "meV",
+    energy_unit: str | None = None,
     g_z: float | None = None,
     orbitals_per_site: int | None = None,
     exact_dim_threshold: int = 512,
@@ -3672,13 +3656,14 @@ def run_fermion_ftlm_thermodynamics(
         `target_n_elec` with exact fixed-mean-`N` specific heat variance correction
         `C_{V,<N>} = k_B beta^2 [Var(E) - Cov(E, N)^2 / Var(N)]`.
 
-    `g_z` is the g factor of `chi_spin_zz`. Without it, a `SpinModelSpec` gives its own (`moment_g_tensor()`),
-    and every other model gets 2. Values per orbital count the orbitals that remain after `vacancy_sites`; the
-    arrays over orbitals keep the numbering of the model, with 0 at a removed site.
+    `energy_unit` is the unit of the couplings; by default it is the one in the metadata of the specification (also for an
+    object made from it), otherwise meV. `g_z` is the g factor of `chi_spin_zz`; by default it is the z row of the g tensor
+    that the specification gives (`moment_g_tensor()`, also of an object made from it), otherwise 2. Values per orbital count
+    the orbitals that remain after `vacancy_sites`; the arrays over orbitals keep the numbering of the model, with 0 at a
+    removed site.
     """
     t0 = time.perf_counter()
-    if g_z is None:
-        g_z = float(np.linalg.norm(model.moment_g_tensor()[2])) if isinstance(model, SpinModelSpec) else 2.0
+    g_row = model.moment_g_tensor()[2] if g_z is None and hasattr(model, "moment_g_tensor") else np.array([0.0, 0.0, 2.0])
     with scoped_solver_run(
         action="run_fermion_ftlm_thermodynamics",
         family="fermion_ftlm",
@@ -3690,8 +3675,8 @@ def run_fermion_ftlm_thermodynamics(
             ensemble=ensemble,
             target_n_elec=target_n_elec,
             n_elec_window=n_elec_window,
-            energy_unit=energy_unit,
-            g_z=g_z,
+            energy_unit=coupling_unit(model, energy_unit),
+            g_row=(g_row if g_z is None else np.array([0.0, 0.0, float(g_z)])),
             orbitals_per_site=orbitals_per_site,
             exact_dim_threshold=exact_dim_threshold,
             n_samples=n_samples,
@@ -3714,7 +3699,7 @@ def _run_fermion_ftlm_thermodynamics_impl(
     target_n_elec: float | None,
     n_elec_window: int | None,
     energy_unit: str,
-    g_z: float,
+    g_row: np.ndarray,
     orbitals_per_site: int | None,
     exact_dim_threshold: int,
     n_samples: int,
@@ -3820,6 +3805,13 @@ def _run_fermion_ftlm_thermodynamics_impl(
         and abs(hz_meV) <= 1.0e-15
         and all(abs(tu - td) <= 1.0e-15 for _, _, tu, td in hops)
     )
+    # chi_zz = row chi_S row^T with the z row of the g tensor; only the length of the row enters where chi_S is isotropic.
+    g_z = float(np.linalg.norm(g_row))
+    if not spin_sym and bool(np.any(np.abs(g_row[:2]) > 1.0e-12 * g_z)):
+        raise ValueError(
+            f"The z row of the g tensor {[float(x) for x in g_row]} has in-plane entries, and the spin susceptibility of this model in a "
+            "field is not isotropic: chi_spin_zz would need its in-plane part as well. Give g_z for the part along z."
+        )
 
     # Assemble sector list `(nu, nd, multiplicity)`
     sector_specs: List[Tuple[int, int, int]] = []

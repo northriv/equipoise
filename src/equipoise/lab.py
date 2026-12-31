@@ -109,6 +109,7 @@ from .stm import (
     bind_scan_point_index,
     scoped_solver_run,
 )
+from .units import noted_g_tensors, single_g_tensor
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -1226,7 +1227,7 @@ class SpinModelSpec:
         if n_s <= 0:
             n_s = max(2, int(self.l1))
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        return CrystalSpinGraph(
+        graph = CrystalSpinGraph(
             n_s,
             bonds_in,
             site_positions=self.site_positions,
@@ -1243,6 +1244,7 @@ class SpinModelSpec:
             has_periodic_wrap_multiedges=bool(meta.get("has_periodic_wrap_multiedges", False)),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_spin_lattice"),
         )
+        return self._with_notes(graph)
 
     def to_fermion_graph(self) -> Any:
         self._require_family("to_fermion_graph", "custom_fermion_lattice")
@@ -1285,7 +1287,7 @@ class SpinModelSpec:
             nu_fg, nd_fg, ne_fg = self._resolve_spinful_filling(n_orb)
         else:
             nu_fg, nd_fg, ne_fg = self.n_up, self.n_down, self.n_elec
-        return FermionGraphModel(
+        graph = FermionGraphModel(
             n_orb,
             hops_in,
             spinful=spinful,
@@ -1303,6 +1305,7 @@ class SpinModelSpec:
             optimize_1d_ordering=bool(self.optimize_1d_ordering and not self.vacancy_sites),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_fermion_lattice"),
         )
+        return self._with_notes(graph)
 
     def resolved_frustrated_2d_couplings(self) -> Tuple[float, float, float, float]:
         exp = self._effective_explicit_keys()
@@ -1394,7 +1397,7 @@ class SpinModelSpec:
             site_fields = np.array(self.metadata["local_fields"], dtype=np.float64).reshape(mod_f2d.n_sites, 3)
             site_fields[list(mod_f2d.vacancy_sites)] = 0.0
             mod_f2d.local_hxy, mod_f2d.local_hz = site_fields[:, :2], site_fields[:, 2]
-        return mod_f2d
+        return self._with_notes(mod_f2d)
 
     def _resolved_l3(self) -> int:
         """`l3`, or the number of layers of a t-J lattice for which it is not given (the default of `l3` does not act there)."""
@@ -1429,7 +1432,7 @@ class SpinModelSpec:
         lx, ly, nl = self.resolved_multilayer_dims()
         t_p = float(self.t_perp) if self.t_perp is not None else 1.0
         nu_ml, nd_ml, ne_ml = self._resolve_spinful_filling(lx * ly * nl)
-        return MultilayerHubbardModel(
+        model = MultilayerHubbardModel(
             lx=lx,
             ly=ly,
             n_layers=nl,
@@ -1450,6 +1453,7 @@ class SpinModelSpec:
             n_elec=ne_ml,
             layer_fields=(self.metadata.get("layer_fields") if isinstance(self.metadata, Mapping) else None),
         )
+        return self._with_notes(model)
 
     def resolved_tj_dims(self) -> Tuple[int, int, int]:
         if self._tj_from_bond_list():  # `l1`, `l2` and layers have no meaning there
@@ -1472,11 +1476,19 @@ class SpinModelSpec:
         return int(self.l1), 1 if chain else int(self.l2), nl
 
     def to_tj_model(self) -> TJLatticeModel:
-        """The t-J model object. It has no term for `Dm`: its solvers refuse a specification in which `Dm` acts."""
+        """
+        The t-J model object. It has no term for `Dm`: its solvers refuse a specification in which `Dm` acts. It has the
+        transverse field along x, and keeps the rotation to the axes of the specification in `spin_frame`.
+        """
         self._require_family("to_tj_model", "tj_lattice")
         model = self._tj_model_without_dm()
         model.dm_left_out = self.Dm if self._dm_acts() else None
-        return model
+        b_eff = float(self.mu_b) * (np.asarray(self.resolved_b_cubic(), dtype=np.float64) @ self.resolved_g_tensor())
+        b_perp = math.hypot(float(b_eff[0]), float(b_eff[1]))
+        if float(b_eff[1]) != 0.0 or float(b_eff[0]) < 0.0:
+            cos_b, sin_b = float(b_eff[0]) / b_perp, float(b_eff[1]) / b_perp
+            model.spin_frame = np.array([[cos_b, -sin_b, 0.0], [sin_b, cos_b, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        return self._with_notes(model)
 
     def _tj_model_without_dm(self) -> TJLatticeModel:
         b_vec = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
@@ -1771,8 +1783,8 @@ class SpinModelSpec:
         bx_eff, by_eff, bz_eff = float(eff_b[0]), float(eff_b[1]), float(eff_b[2])
         if abs(bx) > 1e-14 or abs(by) > 1e-14 or abs(bx_eff) > 1e-14 or abs(by_eff) > 1e-14:
             raise ValueError(
-                f"Transverse magnetic fields (Bx={bx}, By={by}) are not supported on {self.family!r}; "
-                "only longitudinal Bz (hz) is supported."
+                f"Transverse magnetic fields are not supported on {self.family!r}, only longitudinal Bz (hz): the field is "
+                f"B=({bx:g}, {by:g}, {bz:g}), with the g tensor ({bx_eff:g}, {by_eff:g}, {bz_eff:g}) on the spins."
             )
         if not is_spinful and (abs(bz) > 1e-14 or abs(bz_eff) > 1e-14):
             raise ValueError(f"Magnetic field Bz={bz} is not supported on spinless {self.family!r}.")
@@ -1932,6 +1944,8 @@ class SpinModelSpec:
             sz_t = sz_from_two
         b_vec = np.asarray(self.resolved_b_cubic(), dtype=np.float64)
         eff_b = float(self.mu_b) * (b_vec @ self.resolved_g_tensor())
+        g_row = self.moment_g_tensor()[2]  # a transverse field gives <S^x>, <S^y>, which in-plane entries turn into a moment along z
+        one_g = not np.any(g_row[:2]) or not np.any(eff_b[:2])
         return Spin1HaldaneChain(
             n_sites=self.resolved_n_sites(),
             bc=self.bc_x,
@@ -1943,7 +1957,7 @@ class SpinModelSpec:
             hy=float(eff_b[1]),
             sz_target=sz_t,
             vacancy_sites=self.vacancy_sites,
-            g=float(self.resolved_g_tensor()[2, 2]),
+            g=float(g_row[2]) if one_g else None,
         )
 
     def _resolved_dims(self) -> List[int]:
@@ -2012,7 +2026,7 @@ class SpinModelSpec:
         else:
             nu_f, nd_f, ne_f = self.n_up, self.n_down, self.n_elec
         if self.family == "hubbard_2d":
-            return FermionicLatticeModel(
+            model = FermionicLatticeModel(
                 family="hubbard_2d",
                 n_sites=ns_f,
                 l1=self.l1,
@@ -2033,7 +2047,8 @@ class SpinModelSpec:
                 V_imp=self.V_imp,
                 vacancy_sites=self.vacancy_sites,
             )
-        return FermionicLatticeModel(
+            return self._with_notes(model)
+        model = FermionicLatticeModel(
             family=self.family,
             n_sites=ns_f,
             bc=self.bc_x,
@@ -2050,6 +2065,7 @@ class SpinModelSpec:
             V_imp=self.V_imp,
             vacancy_sites=self.vacancy_sites,
         )
+        return self._with_notes(model)
 
     @property
     def P(self) -> int:
@@ -2131,14 +2147,33 @@ class SpinModelSpec:
 
     def moment_g_tensor(self) -> np.ndarray:
         """
-        The g tensor of magnetizations and susceptibilities: the tensor in the metadata, else `g_ab` and `g_c` when the
-        specification gives them (a value of 1 as well), else 2 as for a free electron spin.
+        The g tensor of magnetizations and susceptibilities: the tensor in the metadata (`moment_g_tensor` for the moments
+        alone, `g_tensor_override` for the field term as well, or the one of the operator dictionary), else `g_ab` and `g_c`
+        when the specification gives them (a value of 1 as well), else 2 as for a free electron spin.
         """
-        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        dictionary = meta.get("operator_dictionary")
-        if meta.get("g_tensor_override") is None and isinstance(dictionary, Mapping) and "g_tensor" in dictionary:
-            return np.asarray(dictionary["g_tensor"], dtype=np.float64).reshape(3, 3)
+        noted = noted_g_tensors(self.metadata)
+        if noted is not None:
+            return single_g_tensor(noted)
         return self.resolved_g_tensor() if self._g_tensor_given() else 2.0 * np.eye(3, dtype=np.float64)
+
+    def _with_notes(self, model: Any) -> Any:
+        """Hands a model object what its Hamiltonian does not show: the unit of the couplings and the data of the magnetic moments."""
+        meta = self.metadata if isinstance(self.metadata, Mapping) else {}
+        notes = {key: meta[key] for key in ("energy_unit", "operator_dictionary", "B_cubic_T") if meta.get(key) is not None}
+        noted = noted_g_tensors(meta)
+        if noted is None or noted.ndim == 2:
+            tensors = self.moment_g_tensor()
+        elif self.is_custom_spin_lattice:  # one tensor for each site: the graph may have another order of the sites
+            if len(noted) != model.num_sites:
+                raise ValueError(f"The metadata give g tensors of {len(noted)} sites for {model.num_sites} sites.")
+            tensors = noted[model.mps_to_orig]
+        else:
+            tensors = noted
+        own = noted_g_tensors(notes)
+        if not np.array_equal(model.moment_g_tensor() if own is None else own, tensors):
+            notes["moment_g_tensor"] = tensors.tolist()
+        model.spec_metadata = notes
+        return model
 
     def resolved_kitaev_couplings(self) -> Tuple[float, float, float]:
         kx = float(self.K if self.Kx is None else self.Kx)
@@ -3072,7 +3107,7 @@ class SpinModelSpec:
                 if name not in ("family", "metadata"):  # the entry was removed or emptied: no longer given
                     exp_m.discard(name)
                     meta.pop(f"explicit_{name}", None)
-            if "sz_target" not in exp_m and "two_sz" in exp_m:
+            if "sz_target" not in exp_m:
                 kw.pop("sz_target", None)  # `to_dict` writes two_sz / 2 there
             for name in ("n_layers", "l3"):
                 if name not in exp_m and name in (saved_vals or {}):
@@ -7855,7 +7890,7 @@ def _run_experiment_impl(
     if isinstance(native, Spin1HaldaneChain) and chosen != "aklt_exact":
         native.compare_with_other_sectors(obs, seed=seed)
     if isinstance(native, Spin1HaldaneChain) and obs.get("local_sz") is not None:
-        obs["magnetic_moment_total_muB"] = float(spec.g_c) * float(sum(float(x) for x in obs["local_sz"]))
+        obs["magnetic_moment_total_muB"] = native.total_moment_muB(obs["local_sz"])
 
     # Remap local_sz / local_spins back to original site numbering for reordered graphs or vacancies (V16-93 / V18-16)
     _remap_spin_half_site_observables(spec, obs)
@@ -8567,6 +8602,18 @@ def _classify_variational_eigenstate_quality(
     return f"moderate (sigma_H^2 / E^2 = {rel_var:.2e}; increase chi_max / n_sweeps for tighter convergence)"
 
 
+def _factor_of_a_scanned_field(spec: SpinModelSpec, param_name: str) -> float | None:
+    """
+    `mu_b g` of the field component `param_name` in a scan; 1 for other parameters. None if this component of the field acts on
+    other components of the spins as well (off-diagonal entries of the g tensor), which the batched scans have no argument for.
+    """
+    axis = {"hx": 0, "Bx": 0, "hz": 2, "Bz": 2}.get(param_name)
+    if axis is None:
+        return 1.0
+    row = float(spec.mu_b) * spec.resolved_g_tensor()[axis]
+    return None if np.any(np.delete(row, axis)) else float(row[axis])
+
+
 def scan_parameter(
     base_spec: SpinModelSpec,
     param_name: str,
@@ -8642,7 +8689,10 @@ def _scan_parameter_impl(
 
     # Optional lock-free kamestm cooperative cross-parameter continuation for C++20 Fermionic CAMPS scans
     stm_batch_cache: Dict[str, Dict[str, Any]] = {}
-    if (
+    field_factor = _factor_of_a_scanned_field(base_spec, param_name)
+    if field_factor is None:
+        pass  # one run for each value
+    elif (
         base_spec.is_fermionic
         and use_cpp
         and HAS_CPP
@@ -8653,8 +8703,7 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         fm_base = base_spec.to_fermionic_model()
-        hz_scale_f = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
-        cpp_vals_f = np.asarray(vals, dtype=np.float64) * hz_scale_f
+        cpp_vals_f = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -8705,14 +8754,7 @@ def _scan_parameter_impl(
                 if param_name in ("D", "D_aniso")
                 else ("beta_bq" if param_name in ("beta_bq", "beta") else ("hz" if param_name == "Bz" else ("hx" if param_name == "Bx" else param_name)))
             )
-            # Convert Tesla field scan values to meV via g * mu_B matching to_spin1_model().
-            if param_name in ("Bx", "hx"):
-                g_field_scale = float(base_spec.mu_b) * float(base_spec.g_ab)
-            elif param_name in ("Bz", "hz"):
-                g_field_scale = float(base_spec.mu_b) * float(base_spec.g_c)
-            else:
-                g_field_scale = 1.0
-            cpp_vals = np.asarray(vals, dtype=np.float64) * g_field_scale
+            cpp_vals = np.asarray(vals, dtype=np.float64) * field_factor
             for s_name in solvers:
                 resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
                 if resolved_s == "mps":
@@ -8812,8 +8854,7 @@ def _scan_parameter_impl(
         and len(vals) >= 2
     ):
         kl_base = base_spec.to_kondo_lattice_model()
-        hz_scale_k = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
-        cpp_vals_k = np.asarray(vals, dtype=np.float64) * hz_scale_k
+        cpp_vals_k = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "mps"):
@@ -8848,8 +8889,7 @@ def _scan_parameter_impl(
     ):
         mm_base = base_spec.to_multilayer_hubbard_model()
         if not mm_base.has_layer_fields:
-            hz_scale_m = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
-            cpp_vals_m = np.asarray(vals, dtype=np.float64) * hz_scale_m
+            cpp_vals_m = np.asarray(vals, dtype=np.float64) * field_factor
             for s_name in solvers:
                 resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
                 if resolved_s in ("camps", "camps_u1", "mps"):
@@ -8893,8 +8933,7 @@ def _scan_parameter_impl(
     ):
         pam_base = base_spec.to_periodic_anderson_model()
         sym_eps = "eps_f" not in base_spec._effective_explicit_keys()
-        hz_scale_p = (float(base_spec.mu_b) * float(base_spec.g_c)) if param_name == "hz" else 1.0
-        cpp_vals_p = np.asarray(vals, dtype=np.float64) * hz_scale_p
+        cpp_vals_p = np.asarray(vals, dtype=np.float64) * field_factor
         for s_name in solvers:
             resolved_s = select_solver(base_spec, s_name, allow_refusal_dict=True).get("selected_solver")
             if resolved_s in ("camps", "camps_u1", "mps"):
@@ -9016,14 +9055,13 @@ def _scan_parameter_impl(
                 elif sp.is_multilayer_hubbard:
                     raw_stm_d = sp.to_multilayer_hubbard_model()._augment_derived_diagnostics(raw_stm_d)
                 elif sp.is_spin1:
-                    sp.to_spin1_model().compare_with_other_sectors(raw_stm_d, seed=seed + 37 * idx)
+                    s1_model = sp.to_spin1_model()
+                    s1_model.compare_with_other_sectors(raw_stm_d, seed=seed + 37 * idx)
                     if sp.vacancy_sites and raw_stm_d.get("energy") is not None:
                         n_act_s1 = max(1, sp.resolved_n_sites() - len(sp.vacancy_sites))
                         raw_stm_d["energy_per_spin"] = float(raw_stm_d["energy"]) / float(n_act_s1)
                     if raw_stm_d.get("local_sz") is not None:
-                        raw_stm_d["magnetic_moment_total_muB"] = float(sp.g_c) * float(
-                            sum(float(x) for x in raw_stm_d["local_sz"])
-                        )
+                        raw_stm_d["magnetic_moment_total_muB"] = s1_model.total_moment_muB(raw_stm_d["local_sz"])
                 sector_warning = _default_sz_sector_warning(sp)
                 if sector_warning and not raw_stm_d.get("ground_state_warning"):
                     raw_stm_d["ground_state_warning"] = sector_warning
