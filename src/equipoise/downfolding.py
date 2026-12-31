@@ -1904,6 +1904,8 @@ def _rotate_g_metadata_to_lattice_spin_frame(meta: Dict[str, Any], r_spin: np.nd
         if od.get(key) is not None:
             od[key] = (np.asarray(od[key], dtype=np.float64).reshape(3, 3) @ r).tolist()
     meta["operator_dictionary"] = od
+    if meta.get("moment_g_tensor") is not None:
+        meta["moment_g_tensor"] = (np.asarray(meta["moment_g_tensor"], dtype=np.float64) @ r).tolist()
     meta["spin_frame_rotation"] = r.tolist()
 
 
@@ -2103,6 +2105,8 @@ def build_lattice_spec_from_downfolding(
         dm_vec = np.mean([np.asarray(b.dm_vector_meV, dtype=np.float64) for b in rep_bonds], axis=0)
         j_sym = 0.5 * (j_ten + j_ten.T)
         off_diag_sym = float(np.max(np.abs(j_sym - np.diag(np.diag(j_sym)))))
+        # The field term below holds the signed g tensor, so the moment does too: `M = -g_signed S` is along the field for either sign of det(g).
+        provenance_meta["moment_g_tensor"] = (-np.asarray(od.g_tensor_signed)).tolist()
         if off_diag_sym > 1.0e-12:
             j_eigs, r_spin = np.linalg.eigh(j_sym)
             if float(np.linalg.det(r_spin)) < 0.0:

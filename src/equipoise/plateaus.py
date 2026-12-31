@@ -3126,8 +3126,8 @@ def scan_field_magnetization(
 
     Models of electrons keep the electron number of the specification. In a field along z the lowest of all `S_tot^z` is
     taken, whatever `n_up`, `n_down` or `two_sz` say, and `S_tot^z` is given relative to its largest value. The solvers of
-    the t-J model and of the spin-1 chain give only the z component of the spin: if the field acts on another component, the
-    magnetization is NaN.
+    the t-J model and of the spin-1 chain give only the z component of the spin: in a field that acts on another component,
+    the magnetization is NaN.
 
     Where the ground state is degenerate, e.g. a total spin in zero field, the magnetization of electrons is the mean over
     the degenerate sectors (the limit T -> 0) and that of spin-1 chains the smallest one. Other spin models, and a t-J model
@@ -3214,20 +3214,20 @@ def scan_field_magnetization(
         energies.append(float(obs["energy"]))
         variances.append(float(obs.get("energy_variance", 0.0) or 0.0))
 
-        # Extract the projection of the spins along s_ax
-        z_sign = float(np.sign(s_ax[2]))
-        if "magnetization_m_over_msat" in obs and s_along_z:
-            m_over_msat.append(z_sign * float(obs["magnetization_m_over_msat"]))
+        # Extract the projection of the spins along s_ax. A state of one S^z has no other component (zero field along another axis).
+        only_z = s_along_z or (not transverse and (base_sp.is_spin1 or "two_sz" in obs))
+        if "magnetization_m_over_msat" in obs and only_z:
+            m_over_msat.append(float(s_ax[2] * obs["magnetization_m_over_msat"]))
         elif all(k in obs for k in ("mx", "my", "mz")):
             m_vec = np.array([float(obs["mx"]), float(obs["my"]), float(obs["mz"])], dtype=np.float64)
             m_over_msat.append(s_z_to_m * float(np.dot(s_ax, m_vec)))
         elif any(np.size(obs.get(k)) == 3 for k in ("mag_xyz", "magnetization")):
             m_vec = np.asarray(next(obs[k] for k in ("mag_xyz", "magnetization") if np.size(obs.get(k)) == 3), dtype=np.float64)
             m_over_msat.append(s_z_to_m * float(np.dot(s_ax, m_vec)))
-        elif "local_sz" in obs and s_along_z:
-            m_over_msat.append(z_sign * s_z_to_m * float(np.mean(obs["local_sz"])))
+        elif "local_sz" in obs and only_z:
+            m_over_msat.append(float(s_ax[2]) * s_z_to_m * float(np.sum(obs["local_sz"])) / (base_sp.P - len(base_sp.vacancy_sites or ())))
         elif sectors is not None and sectors[0] > 0 and "site_sz" in obs and s_along_z:
-            m_over_msat.append(z_sign * 2.0 * float(np.sum(obs["site_sz"])) / sectors[0])
+            m_over_msat.append(float(s_ax[2]) * 2.0 * float(np.sum(obs["site_sz"])) / sectors[0])
         else:
             # Finite-difference fallback if solver didn't return vector magnetization
             m_over_msat.append(float("nan"))

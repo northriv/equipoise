@@ -91,6 +91,16 @@ def _t2g5_chain() -> list:
     ]
 
 
+def _cu_chain(crystal_field: dict) -> list:
+    """Cu2+ has det(g_signed) > 0, unlike t2g5. The signed g is in the field term, so it must also be in the moments."""
+    return [
+        {"stage": "single_ion", "shell": "Cu2+", "crystal_field": {"ten_Dq": 1400.0, "tetragonal_eg": 300.0, **crystal_field}, "soc": 100.0, "U": 8000.0, "hund": 800.0},
+        {"stage": "project", "keep": "lowest_kramers_doublet"},
+        {"stage": "exchange", "bonds": {"x": {"angle": 180, "t_pi": 100.0, "t_sigma": 200.0}}},
+        {"stage": "lattice", "family": "heisenberg_xyz_chain", "n_sites": N_SITES, "boundary": "open", "solver": "none"},
+    ]
+
+
 class TestDownfoldingSpinFrame(unittest.TestCase):
     def _deviation(self, stages: list, s: float, b_vec: np.ndarray) -> float:
         """Largest error of M (relative to |M|) and of the chi tensor (relative to its largest element)."""
@@ -113,6 +123,8 @@ class TestDownfoldingSpinFrame(unittest.TestCase):
             ("tetragonal S = 1", _ni_chain({"tetragonal_eg": 120.0, "tetragonal_t2g": 40.0}), 1.0),
             ("trigonal S = 1", _ni_chain({"trigonal": 60.0}), 1.0),
             ("90 degree S = 1/2 with Gamma", _t2g5_chain(), 0.5),
+            ("Cu2+", _cu_chain({}), 0.5),  # the magnetization pointed against the field
+            ("Cu2+ in rotated axes", _cu_chain({"trigonal": 60.0}), 0.5),
         )
         for name, stages, s in cases:
             for b_vec in (np.array([0.0, 0.0, 9.0]), np.array([5.0, -3.0, 6.0])):

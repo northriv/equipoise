@@ -961,7 +961,7 @@ class TJLatticeModel(SpecificationNotes):
                 spec_kw_c["U_parent"] = self.U_parent_input
             if abs(self.hx) > 0.0 or abs(hz_out) > 0.0:
                 spec_kw_c["B_cubic"] = field_out
-            if self._has_explicit_positions:
+            if self._has_explicit_positions or not np.array_equal(self.positions[:, 0], np.arange(self.n_sites)):  # e.g. after a removed site
                 spec_kw_c["site_positions"] = self.positions.tolist()
             return SpinModelSpec(**spec_kw_c, metadata=meta)
 

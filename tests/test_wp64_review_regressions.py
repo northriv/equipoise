@@ -409,6 +409,60 @@ class TestRemovedSites(unittest.TestCase):
         out["chi"] = ref.kubo_susceptibility(eig, s_z, s_z, beta) / 3 * ref.CHI_EMU
         return out
 
+    def test_places_of_the_remaining_tj_sites(self) -> None:
+        """
+        The momentum of a spectrum needs the places of the sites. Without one site, a t-J model put the others at 0, 1, 2, ... of a chain.
+        Exact: `|O_q|^2` with `O_q = N^{-1/2} sum_r e^{-i q r} (o_r - <o_r>)` in the ground state of the sector.
+        """
+        from equipoise.tj_model import compute_tj_dynamical_response
+
+        ring, ladder = [(0, 1), (1, 2), (2, 3), (3, 0)], [(0, 2), (2, 4), (1, 3), (3, 5), (0, 1), (2, 3), (4, 5)]
+        chain = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 4, 1.0), (0, 2, 1.0)]
+        listed = dict(family="tj_lattice", n_sites=5, custom_hoppings=chain, custom_bonds=[(i, j, 0.4) for i, j, _ in chain])
+        q = np.array([[0.7, -0.4, 0.0], [math.pi / 2, 1.1, 0.0]])
+        for given, bonds, gone, count, place in (
+            (dict(family="tj_1d", l1=4, bc_x="periodic"), ring, (1,), (1, 1), lambda i: (i, 0, 0)),
+            (dict(family="tj_2d", l1=3, l2=2, bc_x="open", bc_y="open"), ladder, (0, 3), (2, 1), lambda i: (i // 2, i % 2, 0)),
+            (listed, chain, (1,), (2, 1), lambda i: (i, 0, 0)),  # without places: the numbers of the sites
+            (dict(listed, site_positions=[[i, 0.3 * i * i, 0.0] for i in range(5)]), chain, (3,), (2, 1), lambda i: (i, 0.3 * i * i, 0)),
+        ):  # fmt: skip
+            left = [i for i in range(1 + max(max(b[:2]) for b in bonds)) if i not in gone]
+            at = {old: new for new, old in enumerate(left)}
+            left_bonds = [(at[b[0]], at[b[1]]) for b in bonds if b[0] in at and b[1] in at]
+            model = ElectronsWithoutDoubleOccupancy(len(left), dict.fromkeys(left_bonds, 1.0), dict.fromkeys(left_bonds, 0.4), {}, np.zeros(len(left)), np.zeros((len(left), 3)))
+            fock = ref.FockModel(2 * len(left), model.terms(), lambda b, n=len(left), c=count: all(b[2 * i] + b[2 * i + 1] < 2 for i in range(n)) and (sum(b[::2]), sum(b[1::2])) == c)
+            levels, states = fock.eigh()
+            ground = states[:, levels - levels[0] < 1e-9]
+            spec = SpinModelSpec(**given, vacancy_sites=gone, n_up=count[0], n_down=count[1])
+            native = spec.to_tj_model()
+            np.testing.assert_array_equal(native.positions, [place(i) for i in left])
+            for channel, op in (("spin_z", lambda i: ref.fermion_spin(2 * i, 2 * i + 1, 2)), ("charge", lambda i: [(1.0, ref.number(2 * i)), (1.0, ref.number(2 * i + 1))])):
+                ops = [fock.operator(op(i)) for i in range(len(left))]
+
+                def weight(r, ops=ops, ground=ground):  # the mean over the ground states
+                    o_q = sum(np.exp(-1j * q @ np.array(x, float))[:, None, None] * (o - np.trace(ground.conj().T @ o @ ground) / ground.shape[1] * np.eye(len(o))) for x, o in zip(r, ops)) / math.sqrt(len(ops))
+                    return np.sum(np.abs(o_q @ ground) ** 2, axis=(1, 2)) / ground.shape[1]
+
+                want = weight([place(i) for i in left])
+                self.assertGreater(np.abs(weight([(i, 0, 0) for i in range(len(left))]) - want).max(), 1e-3 * want.max())  # the old places
+                for name, form in (("specification", spec), ("saved", SpinModelSpec.from_dict(saved(spec))), ("model", native), ("specification of the model", native.to_spec())):
+                    with self.subTest(given=given, gone=gone, channel=channel, form=name):
+                        found = compute_tj_dynamical_response(form, q, [0.0, 0.5], channel=channel)
+                        self.assertAlmostEqual(found["ground_energy"], levels[0], places=9)
+                        np.testing.assert_allclose(found["static_structure_factor"], want, rtol=0, atol=1e-8)
+
+    def test_staggered_order_without_a_site(self) -> None:
+        """The staggered structure factor of a t-J lattice without one site was not given at all."""
+        fock, _ = two_layers(3, (1.0, 0.8), (0.4, 0.3), gone=(1,), electrons=4)
+        levels, states = fock.eigh()
+        signs = [(-1) ** (i // 2 + i % 2) for i in range(6) if i != 1]
+        staggered = sum(s * o for s, o in zip(signs, (fock.operator(ref.fermion_spin(2 * i, 2 * i + 1, 2)) for i in range(5))))
+        spec = SpinModelSpec(family="tj_lattice", l1=3, l2=1, n_layers=2, bc_x="open", bc_y="open", t=1.0, t_perp=0.8, J=0.4, J_perp=0.3, n_up=2, n_down=2, vacancy_sites=(1,))
+        self.assertGreater(levels[1] - levels[0], 1e-3)
+        found = run_experiment(spec, solver="ed", compute_gap=False)["observables"]
+        self.assertAlmostEqual(found["energy"], levels[0], places=9)
+        self.assertAlmostEqual(found["staggered_afm_structure_factor"], 3.0 * np.linalg.norm(staggered @ states[:, 0]) ** 2 / 5, places=8)  # a singlet
+
     def test_electron_solvers_at_finite_temperature(self) -> None:
         from equipoise.tpq import run_fermion_ftlm_thermodynamics as ftlm
         from equipoise.tpq import run_fermion_tpq_thermodynamics as tpq
@@ -916,6 +970,22 @@ class TestFieldScans(unittest.TestCase):
             with self.subTest(n=n, J=j):
                 m = scan_field_magnetization(SpinModelSpec(family="spin1_haldane_chain", n_sites=n, J=j, bc_x="open"), [-0.2, 0.0, 0.2])
                 np.testing.assert_allclose(m["magnetization_m_over_msat"], [-polarized, 0.0, polarized], atol=1e-9)
+        for family, size in (("spin1_haldane_chain", dict(n_sites=4)), ("heisenberg_xyz_chain", dict(n_sites=4, J=1.0)), ("hubbard_1d", dict(n_sites=4, U=4.0, n_elec=3)), ("tj_1d", dict(l1=4, n_elec=3))):
+            with self.subTest(family=family):  # a removed site has no spin; it was counted for spin 1, so that all other spins together gave 3/4
+                polarized = scan_field_magnetization(SpinModelSpec(family=family, vacancy_sites=(1,), **size), [-9.0, 9.0], solver="ed")
+                np.testing.assert_allclose(polarized["magnetization_m_over_msat"], [-1.0, 1.0], atol=1e-9)
+
+    def test_zero_field_of_a_scan_along_any_axis(self) -> None:
+        """In zero field the solvers of one `S^z` were not asked for the other components, and the magnetization was NaN."""
+        from equipoise.plateaus import scan_field_magnetization
+
+        for given in (dict(family="triangular_2d", l1=2, l2=2), dict(family="custom_spin_lattice", n_sites=4, custom_bonds=[(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)]), dict(family="spin1_haldane_chain", n_sites=3)):
+            for axis in ((1.0, 0.0, 0.0), (1.0, -1.0, 1.0)):
+                with self.subTest(given=given, axis=axis):
+                    found = scan_field_magnetization(SpinModelSpec(**given), [0.0, 9.0], solver="ed", field_axis=axis)["magnetization_m_over_msat"]
+                    self.assertAlmostEqual(found[0], 0.0, places=8)  # analytic: the ground state is a singlet
+                    if "spin1" not in given["family"]:
+                        self.assertAlmostEqual(found[1], 1.0, places=7)  # analytic: polarized (the solver rounds the components)
 
     def test_electrons_change_their_spin(self) -> None:
         """The lowest S^z in every field at the same number of electrons; only the S^z of the specification had been solved."""

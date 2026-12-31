@@ -1574,11 +1574,7 @@ class SpinModelSpec:
                 if u in old_to_new and v in old_to_new
             ]
             pots_act = np.asarray(base_m.site_potentials, dtype=np.float64)[act_sites] + float(base_m.mu)
-            pos_act = (
-                [list(base_m.site_positions[s]) for s in act_sites]
-                if getattr(base_m, "site_positions", None) is not None
-                else None
-            )
+            placed = not was_custom or base_m._has_explicit_positions  # the sites of a list of bonds have no place of their own
             nu_tj, nd_tj, ne_tj = self._resolve_spinful_filling(
                 len(act_sites), n_holes=nh_i, default_n_elec=_tj_default_n_elec(len(act_sites))
             )
@@ -1599,9 +1595,10 @@ class SpinModelSpec:
                 n_down=nd_tj,
                 n_elec=ne_tj,
                 n_holes=nh_i,
-                site_positions=pos_act,
+                site_positions=np.asarray(base_m.positions)[act_sites],  # the other sites stay where they are
                 label=str(self.cluster_preset or meta.get("custom_label") or "tj_vacancies"),
             )
+            compacted_tj._has_explicit_positions = placed
             compacted_tj.site_hz = np.asarray(base_m.site_hz, dtype=np.float64)[act_sites].copy()
             compacted_tj._orig_site_indices = list(act_sites)  # type: ignore[attr-defined]
             compacted_tj._orig_dims = (base_m.lx, base_m.ly, base_m.n_layers)  # type: ignore[attr-defined]
