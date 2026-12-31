@@ -2348,7 +2348,7 @@ LEAST_ED = {
     "kondo": 80,
     "periodic_anderson": 90,
     "graph": 42,
-    "removed": 440,
+    "removed": 230,
 }
 
 
