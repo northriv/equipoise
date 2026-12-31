@@ -723,6 +723,14 @@ class TestCopies(unittest.TestCase):
                 with self.subTest(given=given, copy=name):
                     self.assertEqual(copy_, spec)
                     self.assertEqual(copy_.to_dict(), spec.to_dict())
+                    self.assertEqual(copy_.assumption_checklist(), spec.assumption_checklist())
+
+    def test_checklist_of_assumptions(self) -> None:
+        """What was given to the constructor was listed as a default value."""
+        for given, expected in ((dict(bc_x="open"), True), (dict(n_sites=4), True), ({}, False)):
+            with self.subTest(given=given):
+                items = SpinModelSpec(family="heisenberg_xyz_chain", J=1.0, **given).assumption_checklist()
+                self.assertEqual([i["explicitly_specified"] for i in items if "boundary" in i["parameter"]], [expected])
 
     @staticmethod
     def numbers(spec):
