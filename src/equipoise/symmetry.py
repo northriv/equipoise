@@ -67,7 +67,14 @@ import numpy as np
 
 from .camps import PauliSumTable
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb, deduplicate_pauli_terms
-from .lab import SolverRefusalError, SpinModelSpec, build_pauli_hamiltonian
+from .lab import (
+    SolverRefusalError,
+    SpinModelSpec,
+    _electron_spin_pauli_terms,
+    build_pauli_hamiltonian,
+    check_fermion_time_reversal,
+    pauli_commutator_table,
+)
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel
 from .resonance import nv_stray_field_t1_rate
 from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv, _spec_in_user_site_order
@@ -1441,8 +1448,29 @@ def _discover_symmetries_impl(
         h_perp = math.hypot(float(s1.hx), float(s1.hy))
         d_loc = 3
         d_tot = 3 ** n_s
-        cont = "SU(2)" if (h_perp <= tol and abs(s1.hz) <= tol and abs(s1.D) <= tol) else ("U(1)" if h_perp <= tol else "none")
-        ax_u1 = (0.0, 0.0, 1.0) if cont in ("SU(2)", "U(1)") else None
+        # [H, n.S_tot] for H = (isotropic exchange) - h.S_tot + D sum_i (S_i^z)^2: the field gives (h x n).S_tot, the
+        # anisotropy D {S^y, S^z}, -D {S^x, S^z}; the two are orthogonal and tr(S_a^2) / 3 = tr({S_a, S_b}^2) / 3 = 2 / 3.
+        h_s1 = np.array([float(s1.hx), float(s1.hy), float(s1.hz)], dtype=np.float64)
+        n_act = n_s - len(set(s1.vacancy_sites))
+        gram_s1 = float(h_s1 @ h_s1) * np.eye(3) - np.outer(h_s1, h_s1) + float(s1.D) ** 2 * np.diag([1.0, 1.0, 0.0])
+        gram_w = np.linalg.eigvalsh(gram_s1)
+        svals_s1 = tuple(float(e_scale) * math.sqrt(2.0 * n_act / 3.0 * max(0.0, float(w))) for w in gram_w)
+        h_abs = float(np.linalg.norm(h_s1))
+        ax_u1: Tuple[float, float, float] | None = None
+        if abs(s1.D) <= tol and h_abs <= tol:
+            cont, ax_u1, svals_s1 = "SU(2)", (0.0, 0.0, 1.0), (0.0, 0.0, 0.0)
+        elif h_perp <= tol:
+            cont, ax_u1 = "U(1)", (0.0, 0.0, 1.0)
+        elif abs(s1.D) <= tol:
+            # Without single-ion anisotropy the total spin along the field is conserved for every field direction
+            n_h = h_s1 / h_abs * (1.0 if next(v for v in h_s1[[2, 0, 1]] if abs(v) > 1.0e-8 * h_abs) > 0.0 else -1.0)
+            cont, ax_u1 = "U(1)", (float(n_h[0]), float(n_h[1]), float(n_h[2]))
+            notes.append(
+                "Spin-1 chain in a tilted field: the spin component along the field is conserved, but the sector solver "
+                "uses S^z sectors only and works in the full Hilbert space."
+            )
+        else:
+            cont = "none"
         tr_ok = h_perp <= tol and abs(s1.hz) <= tol
         tr_norm = float(e_scale * math.hypot(h_perp, s1.hz) * math.sqrt(float(n_s)))
         gens: List[SymmetryGenerator] = []
@@ -1513,7 +1541,7 @@ def _discover_symmetries_impl(
             continuous_spin_symmetry=cont,
             conserved_u1_axis=ax_u1,
             u1_alignment_rotation_SO3=np.eye(3, dtype=np.float64),
-            continuous_spin_commutator_singular_values_meV=(0.0, 0.0, 0.0) if cont == "SU(2)" else ((0.0, abs(e_scale * s1.D), abs(e_scale * s1.D)) if cont == "U(1)" else (abs(e_scale * s1.hx), abs(e_scale * s1.hx), abs(e_scale * s1.D))),
+            continuous_spin_commutator_singular_values_meV=svals_s1,
             particle_number_symmetry="none",
             time_reversal_conserved=tr_ok,
             time_reversal_breaking_norm_meV=tr_norm,
@@ -1595,22 +1623,6 @@ def _discover_symmetries_impl(
             notes=notes,
         )
 
-    def _sx_total_commutator_norm(tab: Any) -> float:
-        """|| [H, S^x_total] || / sqrt(dim) for spin-orbitals (up, down) on the qubits (2 i, 2 i + 1): S^x = sum_i (XX + YY) / 4 * 2."""
-        xb, zb, wt = np.asarray(tab.x_bits, dtype=np.int64), np.asarray(tab.z_bits, dtype=np.int64), tab.signed_weights()
-        acc: Dict[Tuple[bytes, bytes], complex] = {}
-        for i in range(int(tab.num_qubits) // 2):
-            for with_z in (0, 1):  # XX, YY on the pair
-                x2 = np.zeros(int(tab.num_qubits), dtype=np.int64)
-                x2[2 * i : 2 * i + 2] = 1
-                z2 = with_z * x2
-                anti = ((xb @ z2 + zb @ x2) & 1) == 1
-                for k in np.flatnonzero(anti):
-                    c = wt[k] * (1j) ** int(xb[k] @ zb[k]) * (-1.0) ** with_z * (-1.0) ** int(zb[k] @ x2)
-                    key = ((xb[k] ^ x2).tobytes(), (zb[k] ^ z2).tobytes())
-                    acc[key] = acc.get(key, 0.0) + c
-        return float(np.sqrt(sum(abs(v) ** 2 for v in acc.values())))
-
     # Branch 3: Fermionic & Kondo / Impurity models
     if (
         sp.is_fermionic
@@ -1623,23 +1635,46 @@ def _discover_symmetries_impl(
         h_tab_f, _, _ = build_pauli_hamiltonian(sp)
         n_q = int(h_tab_f.num_qubits)
         pauli_z2_f = _discover_termwise_pauli_z2_symmetries(h_tab_f, None, e_scale, tol, max_generators=8)
-        if sp.family == "tv_chain_1d":
-            p_sym = "U(1)_N"
-            c_spin = "none"
-        elif sp.is_kondo_lattice:
+        # Modes (up, down) of the orbitals, qubits of the localized spins, and the number of spins 1/2 in the chosen sector
+        orbitals: List[Tuple[int, int]] = []
+        local_spins: List[int] = []
+        n_half = 0
+        p_sym = "U(1)_up_x_U(1)_dn"
+        if sp.is_kondo_lattice:
             kl = sp.to_kondo_lattice_model()
             p_sym = "U(1)_N_c"
-            c_spin = "SU(2)" if abs(kl.hz) <= tol else "U(1)"
+            orbitals = [(3 * i, 3 * i + 1) for i in range(kl.n_sites)]
+            local_spins = [3 * i + 2 for i in range(kl.n_sites)]
+            n_half = int(kl.n_sites) + int(kl.n_elec)
+        elif sp.is_multilayer_hubbard:  # the layers lie between the two modes of a site
+            mm = sp.to_multilayer_hubbard_model()
+            orbitals = [(mm.mode_index(i, 0), mm.mode_index(i, 1)) for i in range(mm.n_sites)]
+            n_half = int(mm.n_elec)
         else:
-            p_sym = "U(1)_up_x_U(1)_dn"
-            if sp.is_multilayer_hubbard:  # other qubit order; SU(2) is broken only by a field
-                c_spin = "SU(2)" if abs(float(getattr(sp, "hz", 0.0) or 0.0)) <= tol else "U(1)"
+            if sp.is_impurity:
+                electrons: Any = sp.to_impurity_model()
+            elif sp.is_periodic_anderson:
+                electrons = sp.to_periodic_anderson_model()
+            elif sp.family == "custom_fermion_lattice":
+                electrons = sp.to_fermion_graph()
             else:
-                c_spin = "SU(2)" if _sx_total_commutator_norm(h_tab_f) <= max(tol, 1.0e-12) else "U(1)"
-        # Real Hamiltonian in the occupation basis: no Pauli string with an odd number of Y
-        n_y = np.sum(np.asarray(h_tab_f.x_bits, dtype=np.int64) & np.asarray(h_tab_f.z_bits, dtype=np.int64), axis=1)
-        real_h = not np.any(np.abs(h_tab_f.signed_weights()[(n_y & 1) == 1]) > max(tol, 1.0e-12))
-        tr_ok_f = real_h and (c_spin == "SU(2)" or sp.family == "tv_chain_1d")
+                electrons = sp.to_fermionic_model()
+            if getattr(electrons, "spinful", True):
+                orbitals = [(q, q + 1) for q in range(0, n_q, 2)]
+                n_half = int(electrons.n_elec)
+            else:
+                p_sym = "U(1)_N"
+        # S^z is conserved in all these models, so |[H, S^x]| = |[H, S^y]| decides between SU(2) and U(1)
+        tol_f = max(tol, 1.0e-12)
+        sx_terms = [term for up, dn in orbitals for term in _electron_spin_pauli_terms(up, dn)["x"]]
+        sx_terms += [(0.5, [(q, "x")]) for q in local_spins]
+        sx_norm = pauli_commutator_table(h_tab_f, PauliSumTable.from_terms(n_q, sx_terms))[1] if orbitals else 0.0
+        c_spin = "none" if not orbitals else ("SU(2)" if sx_norm <= tol_f else "U(1)")
+        if local_spins or sp.is_multilayer_hubbard:
+            # Real hopping: only a field along z breaks time reversal, and |[S^x, sum h_i S_i^z]| = |sum h_i S_i^z|
+            tr_ok_f, tr_norm_f = sx_norm <= tol_f, sx_norm
+        else:
+            tr_ok_f, tr_norm_f = check_fermion_time_reversal(h_tab_f, bool(orbitals), tol=tol_f)
         t_per_f = (int(sp.resolved_n_sites()),) if (str(sp.bc_x) == "periodic" and sp.family in ("hubbard_1d", "tv_chain_1d", "kondo_lattice_1d", "periodic_anderson_1d") and int(sp.resolved_n_sites()) > 1
                    and not sp.vacancy_sites and not (sp.impurity_site is not None and abs(float(sp.V_imp)) > tol)) else ()
         return SymmetryDiscoveryReport(
@@ -1652,11 +1687,11 @@ def _discover_symmetries_impl(
             continuous_spin_symmetry=c_spin,
             conserved_u1_axis=(0.0, 0.0, 1.0) if c_spin in ("SU(2)", "U(1)") else None,
             u1_alignment_rotation_SO3=np.eye(3, dtype=np.float64),
-            continuous_spin_commutator_singular_values_meV=(0.0, 0.0, 0.0),
+            continuous_spin_commutator_singular_values_meV=(0.0, sx_norm * e_scale, sx_norm * e_scale),
             particle_number_symmetry=p_sym,
-            time_reversal_conserved=tr_ok_f,
-            time_reversal_breaking_norm_meV=0.0 if tr_ok_f else abs(float(getattr(sp, "hz", 0.0) or 0.0)) * e_scale,
-            kramers_sign=+1,
+            time_reversal_conserved=bool(tr_ok_f),
+            time_reversal_breaking_norm_meV=0.0 if tr_ok_f else tr_norm_f * e_scale,
+            kramers_sign=-1 if (tr_ok_f and n_half % 2 == 1) else +1,
             translation_periods=t_per_f,
             translation_group_order=(t_per_f[0] if t_per_f else 1),
             point_or_spin_space_group_order=(t_per_f[0] if t_per_f else 1),
@@ -2672,7 +2707,7 @@ def build_irrep_decomposition(
         blocks_other: List[IrrepBlock] = []
         amb_other: Dict[Any, np.ndarray] = {}
         max_leak = 0.0
-        if sp.is_spin1 and disc.continuous_spin_symmetry in ("SU(2)", "U(1)"):
+        if sp.is_spin1 and disc.conserved_u1_axis == (0.0, 0.0, 1.0):
             s_dec = SectorDecomposition.from_u1_sz(sp, energy_unit=e_unit, g_tensor=g_base, van_vleck_chi_emu_per_mol=vv_mat, tol=max(tol, 1e-11))
             max_leak = float(s_dec.commutator_leakage_norm)
             for sec in s_dec.sectors:
@@ -2705,7 +2740,7 @@ def build_irrep_decomposition(
             blocks_other.append(
                 IrrepBlock(0, "Full", d_f, 1, 1, {}, hm, "full", np.eye(d_f, dtype=np.complex128))
             )
-            fallback_notes.append("No conserved U(1) symmetry on Spin-1 model; using unreduced Hilbert space.")
+            fallback_notes.append("S^z is not conserved on this Spin-1 model; using unreduced Hilbert space.")
         else:
             # Fermion / Boson Pauli representation fallback
             h_tf, _, nat_f = build_pauli_hamiltonian(sp)

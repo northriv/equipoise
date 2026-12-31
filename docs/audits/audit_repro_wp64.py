@@ -220,6 +220,58 @@ def v42_7():
         if got != ("none", None, "U(1)_N", True, 1): bad.append(f"spinless chain, {ne} electrons: {got}, right ('none', None, 'U(1)_N', True, 1)")
     return _report(bad, n)
 
+@check("V42-8", "definition: a coupling given in metadata changes the energy, is refused, or is named as unused; site potentials of 9 and more change every model that contains them")
+def v42_8():
+    from equipoise import run_experiment
+    rng = _rng(8); bad = []; n = 0
+    models = {"hubbard_1d": dict(n_sites=3), "hubbard_2d": dict(l1=2, l2=2), "multilayer_hubbard_2d": dict(l1=2, l2=1, n_layers=2, n_elec=2, two_sz=0), "tj_lattice": dict(l1=2, l2=2), "tv_chain_1d": dict(n_sites=4), "bose_hubbard_1d": dict(n_sites=3), "anderson_impurity_1d": dict(n_sites=3),
+              "kondo_lattice_1d": dict(n_sites=2), "periodic_anderson_1d": dict(n_sites=2), "heisenberg_xyz_chain": dict(n_sites=4, J=1.), "spin1_haldane_chain": dict(n_sites=3, J=1.), "triangular_2d": dict(l1=2, l2=2, J=1.), "kitaev_honeycomb": dict(l1=2, l2=2, K=1.), "toric_code_2d": dict(l1=2, l2=2)}
+    for fam, base in models.items():
+        e0 = run_experiment(_spec(family=fam, **base), solver="ed", compute_gap=False)["observables"]["energy"]
+        layers = 2 if fam == "multilayer_hubbard_2d" else 1; sites = 4 if fam in ("tj_lattice", "multilayer_hubbard_2d") else 3
+        for key, size in (("layer_fields", layers), ("onsite_potentials", sites), ("U_onsite", sites)):
+            v = [9.*(i+1)+float(rng.uniform(0, 1)) for i in range(size)]; n += 1
+            with warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                try: e = run_experiment(_spec(family=fam, **base, metadata={key: v}), solver="ed", compute_gap=False)["observables"]["energy"]
+                except ValueError: continue   # refused
+            if abs(e-e0) < 1e-9 and not any(key in str(w.message) and "not used" in str(w.message) for w in seen): bad.append(f"{fam}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
+    return _report(bad, n)
+
+@check("V42-9", "definition: an explicit input changes the energy, is refused, or is named as unused; analytic: two electrons on two sites with V, J and U")
+def v42_9():
+    from equipoise import run_experiment
+    rng = _rng(9); bad = []; n = 0; f = lambda a=.3, b=.9: float(rng.uniform(a, b))
+    def solve(kw):
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            try: e = run_experiment(_spec(**kw), solver="ed", compute_gap=False)["observables"]["energy"]
+            except ValueError: return None, ""   # refused
+        return e, " ".join(str(w.message) for w in seen if "not used" in str(w.message))
+    hops = [(0, 1, f()), (1, 2, f()), (0, 2, f())]; ex = [(0, 1, f()), (1, 2, f())]
+    G = {"tj": dict(family="tj_lattice", n_sites=3, custom_hoppings=hops, custom_bonds=ex, n_up=1, n_down=1), "el": dict(family="custom_fermion_lattice", n_sites=3, custom_hoppings=hops, U=f(), n_up=1, n_down=1),
+         "less": dict(family="custom_fermion_lattice", n_sites=3, custom_hoppings=hops, n_elec=1, metadata={"spinful": False}), "spin": dict(family="custom_spin_lattice", num_spins=3, custom_bonds=ex)}
+    H4 = dict(family="hubbard_1d", n_sites=4, U=f(2, 5)); B = dict(family="bose_hubbard_1d", n_sites=3, U=f(), n_max=2); S = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.); T = dict(family="triangular_2d", J=1., cluster_preset="bernu_12")
+    cases = [(H4, dict(n_holes=1)), (H4, dict(cluster_preset="ring")), (H4, dict(l3=3)), (H4, dict(metadata={"custom_exchange_bonds": ex})), (dict(family="hubbard_2d", l1=2, l2=2, U=f(2, 5)), dict(n_layers=2)),
+             (dict(family="hubbard_2d", l1=2, l2=2, U=f(2, 5)), dict(layer_potentials=(f(), f()))), (S, dict(n_up=1)), (S, dict(n_holes=1)), (S, dict(n_layers=2)), (S, dict(layer_potentials=(f(),))), (B, dict(n_up=1)), (B, dict(B_cryst=(0., f(), f()))),
+             (dict(family="tj_1d", l1=4), dict(l2=2)), (T, dict(n_sites=9)), (T, dict(l1=6, l2=6)), (dict(family="toric_code_2d", l1=2, l2=2), dict(n_sites=10)), (dict(family="toric_code_2d", l1=2, l2=2), dict(bc_x="open")),
+             (dict(family="kitaev_honeycomb", l1=2, l2=2, K=1.), dict(n_sites=10)), (dict(family="kitaev_heisenberg", l1=2, l2=2, K=1., J=.3), dict(num_spins=10)), (G["tj"], dict(U=f())), (G["tj"], dict(metadata={"layer_fields": [f(), f()]})),
+             (G["el"], dict(V_hyb=f())), (G["el"], dict(eps_f=f())), ({**G["el"], "custom_bonds": [dict(u=0, v=1, V=f(), kind="density")]}, dict(V=f())), (G["less"], dict(U=f())), (G["less"], dict(n_up=1))]
+    for base, more in cases:
+        e0 = solve(base)[0]; e, said = solve({**base, **more}); n += 1; key = next(iter(more)); key = next(iter(more[key])) if key == "metadata" else key
+        if e is not None and abs(e-e0) < 1e-9 and (key not in said and not (key == "bc_x" and "boundary" in said)): bad.append(f"{base['family']}: {key} is ignored without a warning (energy {e:.6f} with and without it)")
+    for g, name, key in (("spin", "custom_bonds", "J_z"), ("spin", "custom_bonds", "dm"), ("el", "custom_hoppings", "t_dn"), ("el", "custom_bonds", "Vnn"), ("tj", "custom_hoppings", "t_up"), ("tj", "custom_bonds", "Jz")):
+        first = {"u": 0, "v": 1, ("t" if "hop" in name else "V" if g == "el" else "J"): f()}; base = {**G[g], name: [first, *(G[g].get(name) or [])[1:]]}
+        e0 = solve(base)[0]; e, said = solve({**base, name: [{**first, key: f()}, *base[name][1:]]}); n += 1
+        if e is not None and abs(e-e0) < 1e-9 and key not in said: bad.append(f"{base['family']}: the key {key!r} in {name} is ignored without a warning")
+    v, j, u = f(), f(), f(2, 5); two = dict(n_sites=2, n_up=1, n_down=1, custom_hoppings=[(0, 1, 1.)])
+    for fam, exact in (("tj_lattice", v-j), ("custom_fermion_lattice", (v-.75*j+u)/2-np.hypot((v-.75*j-u)/2, 2.))):   # singlet
+        e = solve(dict(family=fam, **two, U=u if fam != "tj_lattice" else 0., custom_bonds=[dict(u=0, v=1, V=v, J=j)]))[0]; n += 1
+        if e is None or abs(e-exact) > 1e-9: bad.append(f"{fam}: one bond with V and J gives {e}, exact {exact:.6f}")
+    t, j = f(), f(); text = _spec(family="tj_lattice", l1=2, l2=2, t=t, J=j, vacancy_sites=(3,)).rendered_hamiltonian_formula(); n += 1
+    if f"{t:.4f}" not in text or f"{j:.4f}" not in text: bad.append("the displayed t-J Hamiltonian with a vacancy has no values of t and J")
+    return _report(bad, n)
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("-")]; bad = skipped = 0; unknown = set(want)-{c[0] for c in CHECKS}
     if unknown: print(f"unknown ID: {', '.join(sorted(unknown))}"); return 2

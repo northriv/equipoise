@@ -76,7 +76,7 @@ def _reduction_description(disc: Any, cert: Any, blocks: Sequence[Any]) -> Dict[
     labels: List[str] = []
     if disc.continuous_spin_symmetry == "SU(2)":
         labels.append("SU(2) total spin")
-    elif disc.continuous_spin_symmetry == "U(1)":
+    elif disc.continuous_spin_symmetry == "U(1)" and not (len(blocks) == 1 and blocks[0].label == "Full"):
         ax_txt = "(" + ", ".join(f"{float(x):+.4f}" for x in axis) + ")" if axis is not None else "?"
         labels.append(f"U(1) spin rotation about n = {ax_txt}")
     if disc.translation_group_order > 1:
