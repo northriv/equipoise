@@ -1520,7 +1520,7 @@ def _sites_of_bond(
     across `delta`. The bond names the sites by their `numbers` in the full lattice.
     """
     n = int(positions.shape[0])
-    if len(bond) >= 4:
+    if len(bond) == 4:
         a, b = int(bond[2]), int(bond[3])
         if a not in numbers or b not in numbers:
             sites = f"0 to {n - 1}" if numbers == tuple(range(n)) else ", ".join(str(x) for x in numbers)
@@ -1575,6 +1575,13 @@ def _in_magnetic_moments(run: Any, g: np.ndarray) -> Any:
         sqw_tensor=turned(run.sqw_tensor),
         _chi_static_tensor=(turned(static), turned(error, np.abs(g)), turned(moving)),
     )
+
+
+_ONLY_ISOTROPIC_PAIRS = (
+    "This result has no site-resolved susceptibility. For a pair of spins 1/2 its gap gives the staggered part, but only if the exchange is "
+    "isotropic and antiferromagnetic, no field acts and g_tensor is that of the result, which is not so here. "
+    "Solve the pair with method='exact_sector_lehmann'."
+)
 
 
 def cluster_perturbation_susceptibility(
@@ -1702,12 +1709,11 @@ def cluster_perturbation_susceptibility(
                 elif "2Sz=-2" in sl:
                     e_sz_m2 = float(s_e0[idx_s])
             if e_sz0 is not None and e_sz_p2 is not None and e_sz_m2 is not None:
-                if abs(e_sz_p2 - e_sz_m2) > 1.0e-6 or e_sz_p2 <= e_sz0:
-                    raise ValueError(
-                        "Analytic isotropic antiferromagnetic dimer formula is invalid for ferromagnetic, "
-                        "anisotropic, or finite-field dimers without a full site-resolved chi_ab tensor."
-                    )
-                dimer_staggered_delta_meV = e_sz_p2 - e_sz0
+                gap = e_sz_p2 - e_sz0
+                # J S_1.S_2 has the levels -3 J / 4 and J / 4 (three times); their sum is not zero with another exchange or a staggered field.
+                if gap <= 0.0 or max(abs(e_sz_p2 - e_sz_m2), abs(e_sz0 + 3.0 * e_sz_p2)) > 1.0e-6 * gap:
+                    raise ValueError(_ONLY_ISOTROPIC_PAIRS)
+                dimer_staggered_delta_meV = gap
     elif hasattr(cluster_chi_or_result, "chi_kubo_sum_rule_tensor_emu_per_mol"):
         run = cluster_chi_or_result
         if run._wightman_tensor_neg_qt is None:
@@ -1742,6 +1748,9 @@ def cluster_perturbation_susceptibility(
 
     if not inter_cluster_bonds:
         raise ValueError("inter_cluster_bonds must contain at least one (delta_vec, J_matrix_meV) pair.")
+    for bond in inter_cluster_bonds:
+        if len(bond) not in (2, 4):
+            raise ValueError(f"A bond is (delta, J) or (delta, J, site_a, site_b), got {len(bond)} entries: {bond!r}.")
     d0 = np.asarray(inter_cluster_bonds[0][0], dtype=np.float64).reshape(-1)
     sp_dim = int(d0.size)
 
@@ -1777,9 +1786,12 @@ def cluster_perturbation_susceptibility(
             raise ValueError(f"The g tensors of the {len(known_g)} sites of the cluster differ: leave cluster_num_sites out.")
         known_g = known_g[:1]
     g_sites = 2.0 * np.eye(3, dtype=np.float64)[None] if known_g is None else known_g
+    spin_run = run is not None and read_observable(run.observable) == "spin"
     if g_tensor is not None:
         g_sites = _as_g_tensor(g_tensor)[None]
-        if known_g is not None and not np.allclose(g_sites, known_g, rtol=1.0e-4, atol=1.0e-4):
+        if not (between_spins or spin_run or dimer_staggered_delta_meV is not None):
+            warnings.append("g_tensor is not used: the exchange couples the magnetic moments, and chi_0 is that of the moments.")
+        elif known_g is not None and not np.allclose(g_sites, known_g, rtol=1.0e-4, atol=1.0e-4):
             warnings.append("Supplied g_tensor differs from the g_tensor stored on the cluster solver result.")
     elif known_g is None and between_spins and (run is not None or hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol")):
         warnings.append(
@@ -1788,7 +1800,7 @@ def cluster_perturbation_susceptibility(
         )
     g_sites = np.broadcast_to(g_sites, (n_cluster, 3, 3))
     to_moment = np.eye(3, dtype=np.float64)  # from the operators of chi_0 to the moments
-    if run is not None and read_observable(run.observable) == "spin":
+    if spin_run:
         if between_spins:
             to_moment = g_sites[0]
         else:
@@ -1796,7 +1808,7 @@ def cluster_perturbation_susceptibility(
             chi_0 = np.moveaxis(run._chi_static_tensor[0], 3, 1)
     # The exchange couples the operators of chi_0 as O_a . J_ab O_b, with S = g^-1 m where chi_0 is that of the moments
     to_spin = np.broadcast_to(np.eye(3, dtype=np.float64), (n_cluster, 3, 3))
-    if between_spins and (run is None or read_observable(run.observable) != "spin"):
+    if between_spins and not spin_run:
         if np.min(np.linalg.svd(g_sites, compute_uv=False)) <= 1.0e-9 * np.max(np.abs(g_sites)):
             raise ValueError(
                 "An exchange between the spins needs the response of all spin components. With a singular g tensor, the susceptibility of the "
@@ -1853,10 +1865,11 @@ def cluster_perturbation_susceptibility(
         site_numbers = tuple(range(n_cluster))
     pos_scale = max(float(np.max(np.linalg.norm(pos_mat, axis=1))), 1.0)
     knows_q = run is not None and not use_sublattice_rpa and np.shape(raw_pos)[:1] == (n_cluster,)  # chi_0(q) of a dynamics run
-    if n_cluster > 1 and not (use_sublattice_rpa or knows_q) and any(len(bond) >= 4 for bond in inter_cluster_bonds):
+    if not (use_sublattice_rpa or knows_q) and any(len(b) == 4 and (n_cluster > 1 or b[2] != 0 or b[3] != 0) for b in inter_cluster_bonds):
         warnings.append(
             "The sites named in the bonds are not used: the cluster result has no site-resolved susceptibility. Each displacement is taken "
             "as the vector between the two coupled sites."
+            + ("" if n_cluster > 1 else " The cluster counts as one site: give cluster_num_sites if it has more.")
         )
     for bond_item in inter_cluster_bonds:
         delta_raw, j_raw = bond_item[0], bond_item[1]
@@ -1930,6 +1943,10 @@ def cluster_perturbation_susceptibility(
                 else:
                     chi_minus_ion = g2_mat * (w0 / (z_d * kT_mev))
                 chi_plus_ion = np.real(chi_0[ti, 0]) - inside[ti]
+                # The uniform part is known twice, from the result and from the gap: another g tensor or a D vector makes the two differ.
+                of_the_gap = g2_mat * (wt / (z_d * kT_mev))
+                if np.max(np.abs(chi_plus_ion - of_the_gap)) > 1.0e-6 * np.max(np.abs(of_the_gap)) + 1.0e-9 * np.max(np.abs(chi_minus_ion)):
+                    raise ValueError(_ONLY_ISOTROPIC_PAIRS)
                 c_00 = 0.5 * (chi_plus_ion + chi_minus_ion)
                 c_01 = 0.5 * (chi_plus_ion - chi_minus_ion)
                 chi_sub = np.block([[c_00, c_01], [c_01, c_00]])

@@ -2787,7 +2787,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         from .thermo_dynamics import run_finite_t_spin_dynamics
 
         # The run is asked for 1 / T1, so that its default times follow the couplings that decide the relaxation.
-        dyn = run_finite_t_spin_dynamics(dynamics_or_spec, temperatures_K, nmr_isotope=nmr_isotope)
+        dyn = run_finite_t_spin_dynamics(dynamics_or_spec, temperatures_K, nmr_isotope=nmr_isotope, field_direction=field_direction)
 
     sp_key = str(sensor_preset).strip().lower().replace("-", "_")
     if optical_cycle is not None:
@@ -3086,9 +3086,8 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         if dyn._slow_couplings_meV is not None:  # a default broadening
             from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
 
+            # Also if the run has a 1 / T1 of its own: its warning is about its field direction and its hyperfine couplings.
             for name, resolution, weights in zip(("sensor", "nucleus"), from_the_run[1], seen):
-                if name == "nucleus" and hyperfine_bonds is None and dyn.nmr_inv_t1_s_inv is not None:
-                    continue  # the run itself has warned
                 message = _warn_if_the_broadening_sets_the_rate(
                     resolution,
                     t_arr,

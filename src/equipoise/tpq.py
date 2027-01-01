@@ -93,6 +93,7 @@ from .thermo_dynamics import (
     _warn_if_lines_are_folded,
     _warn_if_sources_are_too_few_for_chi,
     _warn_if_the_broadening_sets_the_rate,
+    _warn_if_the_times_are_short_for_eta,
     _with_detailed_balance,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -2419,6 +2420,7 @@ def run_tpq_dynamical_correlations(
 
     scales = _EnergyScales.of(ext)
     default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+    default_times = default_eta and isinstance(t_max_meV_inv, _DefaultFloat)
     t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
         t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV, rate=has_nmr_req
     )
@@ -2429,6 +2431,8 @@ def run_tpq_dynamical_correlations(
     else:
         eta_val = 2.6 / max(float(times[-1]), 0.5 / max(1.0, scales.factor))
     eta_rate = eta_val if eta_rate is None else float(eta_rate)
+    if eta_broadening_meV is not None and not default_times:
+        _warn_if_the_times_are_short_for_eta(eta_val, times, "run_tpq_dynamical_correlations")
     _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations", eta=eta_val, omegas=omegas_meV)
     if omegas_meV is None:
         w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical, scales.highest), math.pi / dt_meV_inv)

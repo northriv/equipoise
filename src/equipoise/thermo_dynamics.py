@@ -1472,7 +1472,10 @@ def _warn_if_the_broadening_sets_the_rate(
     if unresolved or np.any(kind):
         worst = int(np.argmax(np.where(kind, np.abs(exponent), -1.0) if np.any(kind) else np.abs(exponent)))
         dependence = f"it changes like eta^({float(exponent[worst]):.2g})."
-        advice = "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
+        advice = (
+            "The sharp levels of a small group of spins decide the rate. Compare larger clusters and several values of eta_broadening_meV, "
+            "with t_max_meV_inv of at least 3 / eta."
+        )
         if lines[worst] and sharp[worst] <= 0.73:
             dependence = "only a few lines lie near the frequency of the rate."
         if tails[worst]:
@@ -1546,6 +1549,22 @@ def _first_disturbing_frequency(dt: float, omegas: Any, eta: float) -> float:
     """
     limit = math.pi / float(dt)
     return limit if omegas is None else max(0.0, 2.0 * limit - _largest_frequency(omegas) - 3.0 * float(eta))
+
+
+def _warn_if_the_times_are_short_for_eta(eta: float, times_meV_inv: np.ndarray, caller_name: str, *, stacklevel: int = 3) -> None:
+    """Warn if the times end before the Gaussian of a given broadening has fallen to 1 %, which is at eta * t_max = 3."""
+    t_max = float(times_meV_inv[-1])
+    if float(eta) * (t_max + float(times_meV_inv[1])) >= 3.0:  # a window chosen for a given eta is 3 / eta, in whole steps
+        return
+    import warnings as _warnings
+
+    _warnings.warn(
+        f"{caller_name}: eta_broadening_meV * t_max_meV_inv = {float(eta) * t_max:.3g} < 3.0 (eta={float(eta):.3g} meV, t_max={t_max:.3g} "
+        "meV^-1); finite-time truncation broadens peaks and introduces oscillatory/negative tails "
+        f"(recommend t_max_meV_inv >= {3.0 / float(eta):.3g}).",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
 
 
 def _warn_if_lines_are_folded(
@@ -3103,17 +3122,8 @@ def exact_lehmann_dynamical_spin_correlations(
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
         eta_val = float(eta_broadening_meV)
-        if eta_val * (t_tot + dt_meV_inv) < 3.0 and not default_times:  # a window chosen for a given eta is 3 / eta, in whole steps
-            import warnings as _warnings
-
-            _warnings.warn(
-                f"finite-T spin dynamics: eta_broadening_meV * t_max_meV_inv = "
-                f"{eta_val * t_tot:.3g} < 3.0 (eta={eta_val:.3g} meV, t_max={t_tot:.3g} meV^-1); "
-                f"finite-time truncation broadens peaks and introduces oscillatory/negative tails "
-                f"(recommend t_max_meV_inv >= {3.0 / eta_val:.3g}).",
-                UserWarning,
-                stacklevel=2,
-            )
+        if not default_times:
+            _warn_if_the_times_are_short_for_eta(eta_val, times, "finite-T spin dynamics")
     else:
         eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
     eta_rate = eta_val if eta_rate is None else float(eta_rate)
@@ -3630,17 +3640,8 @@ def run_finite_t_spin_dynamics(
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
         eta_val = float(eta_broadening_meV)
-        if eta_val * (t_tot + dt_meV_inv) < 3.0 and not default_times:  # a window chosen for a given eta is 3 / eta, in whole steps
-            import warnings as _warnings
-
-            _warnings.warn(
-                f"finite-T spin dynamics: eta_broadening_meV * t_max_meV_inv = "
-                f"{eta_val * t_tot:.3g} < 3.0 (eta={eta_val:.3g} meV, t_max={t_tot:.3g} meV^-1); "
-                f"finite-time truncation broadens peaks and introduces oscillatory/negative tails "
-                f"(recommend t_max_meV_inv >= {3.0 / eta_val:.3g}).",
-                UserWarning,
-                stacklevel=2,
-            )
+        if not default_times:
+            _warn_if_the_times_are_short_for_eta(eta_val, times, "finite-T spin dynamics")
     else:
         eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
     eta_rate = eta_val if eta_rate is None else float(eta_rate)

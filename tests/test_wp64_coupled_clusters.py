@@ -229,6 +229,38 @@ class TestGTensorsAndVanVleckPart(unittest.TestCase):
                 np.testing.assert_allclose(other.chi_cpt_emu_per_mol, one.chi_cpt_emu_per_mol, rtol=1.0e-9, atol=1.0e-12)
                 np.testing.assert_allclose(other.stoner_max_eigenvalue_vs_T, one.stoner_max_eigenvalue_vs_T, rtol=1.0e-9)
 
+    def test_pair_without_site_resolved_values(self):
+        """
+        A pair solved with random states has only its uniform chi, and the formula for the staggered one is that of an isotropic pair. Another
+        pair is refused, at every temperature; before, the pair (1, 1, 0) at k_B T = 0.6 meV got chi_zz = 0.0741 instead of 0.0577 emu/mol.
+        """
+        bonds, angle = [([2.0], 0.3, 1, 0), ([-2.0], 0.3, 0, 1)], 0.02
+        turned = np.array([[math.cos(angle), math.sin(angle), 0.0], [-math.sin(angle), math.cos(angle), 0.0], [0.0, 0.0, 1.0]])
+        rows = (  # exchange, fields of the two sites, g tensor, accepted
+            (np.eye(3), (0.0, 0.0), 2.0, True),
+            (1.0e-4 * np.eye(3), (0.0, 0.0), 2.3, True),
+            (np.diag([1.0, 1.0, 0.0]), (0.0, 0.0), 2.0, False),
+            (np.diag([1.0, 1.0, 1.02]), (0.0, 0.0), 2.0, False),
+            (-np.eye(3), (0.0, 0.0), 2.0, False),
+            (turned, (0.0, 0.0), 2.0, False),  # the levels of an isotropic pair, whose spins are turned against each other
+            (np.eye(3), (0.2, -0.2), 2.0, False),
+            (np.eye(3), (0.2, 0.2), 2.0, False),
+        )
+        for exchange, fields, g, accepted in rows:
+            more = {"local_fields": [[0.0, 0.0, h] for h in fields], "moment_g_tensor": (g * np.eye(3)).tolist()}
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, exchange)], site_positions=[[0.0], [1.0]], metadata=more)
+            solver = eq.SectorResolvedThermalSolver(eq.SectorDecomposition.from_u1_sz(spec))
+            for t in (0.01, 0.6, 5.0):
+                with self.subTest(exchange=exchange.tolist(), fields=fields, T=t):
+                    levels, random = (solver.solve([t * abs(exchange[0, 0]) / KB], method=x) for x in ("exact_sector_lehmann", "sector_ftlm"))
+                    couple = lambda x, g=g: eq.cluster_perturbation_susceptibility(x, bonds, q_vectors=[[0.0], [3.0]], g_tensor=g, strict=False)  # noqa: E731
+                    if accepted:
+                        np.testing.assert_allclose(couple(random).chi_bare_emu_per_mol, couple(levels).chi_bare_emu_per_mol, rtol=1.0e-9, atol=1.0e-12)
+                        if t > 0.1:  # nothing but the uniform part, which vanishes at low temperature, tells which g the result has
+                            self.assertRaisesRegex(ValueError, "exact_sector_lehmann", couple, random, 1.01 * g)
+                    else:
+                        self.assertRaisesRegex(ValueError, "exact_sector_lehmann", couple, random)
+
     def test_ions(self):
         """Of an ion with crystal-field levels the exchange couples the whole moment, with the part of the levels that were left out."""
         lattice, thermal = Bridge("ions").ions(eta_broadening_meV=0.3)
@@ -547,6 +579,45 @@ class TestBondsAndSites(unittest.TestCase):
                 sites(delta, positions)
         for other, same in (([[1.0]], True), ([1.0], True), ([[1.0, 0.0]], True), ([[1.0 + 1.0e-9]], True), ([[1.001]], False), ([[1.0, 0.001]], False)):
             self.assertEqual(effective_models._same_points(other, [[1.0]]), same)
+
+
+    def test_inputs_without_effect(self):
+        """
+        With an exchange between moments, a g tensor acts only on a run of spins. An array has no sites that a bond could name. Both are told,
+        and a bond with another number of entries is refused.
+        """
+        pair = SpinModelSpec("heisenberg_xyz_chain", n_sites=2, J=1.0)
+        moments, spins = (
+            eq.exact_lehmann_dynamical_spin_correlations(pair, [10.0], q_vectors=[[0.0], [1.0]], omegas_meV=[0.0, 1.0], observable=x)
+            for x in ("magnetic_moment", "spin")
+        )
+        thermal, array = eq.run_ftlm_thermodynamics(pair, [10.0]), np.diag([0.1, 0.2, 0.3])[None]
+        at = {"q_vectors": [[0.0], [1.0]]}
+        plain, wrong = [([2.0], 0.1), ([-2.0], 0.1)], "A bond is"
+        for name, source, options in (
+            ("run of moments", moments, {}),
+            ("run of spins", spins, {}),
+            ("thermal result", thermal, at),
+            ("array", array, {"temperatures_K": [10.0], **at}),
+        ):
+            couple = lambda bonds, source=source, options=options, **more: eq.cluster_perturbation_susceptibility(source, bonds, **options, **more)  # noqa: E731
+            for mode in ("spin", "moment"):
+                with self.subTest(name, exchange_acts_on=mode):
+                    one, other = (couple(plain, exchange_acts_on=mode, g_tensor=g) for g in (2.0, 2.6))
+                    acts = bool(np.max(np.abs(one.chi_cpt_emu_per_mol[..., 2, 2] / other.chi_cpt_emu_per_mol[..., 2, 2] - 1.0)) > 1.0e-3)
+                    self.assertEqual(acts, mode == "spin" or name == "run of spins")
+                    for result in (one, other):
+                        self.assertEqual(sum("g_tensor is not used" in text for text in result.warnings), int(not acts))
+                    self.assertFalse(any("g_tensor is not used" in text for text in couple(plain, exchange_acts_on=mode).warnings))
+            with self.subTest(name):
+                for bond in (([2.0], 0.1, 1), ([2.0], 0.1, 1, 0, 0), ([2.0],)):
+                    self.assertRaisesRegex(ValueError, wrong, couple, [bond])
+                if name.startswith("run"):
+                    self.assertRaisesRegex(ValueError, "has the sites 0 to 1", couple, [([2.0], 0.1, 3, 0)])
+        for given, sites, told in (({}, (1, 0), 2), ({}, (0, 0), 0), ({"cluster_num_sites": 2}, (1, 0), 1), ({"cluster_num_sites": 2}, (0, 0), 1)):
+            with self.subTest(given=given, sites=sites):
+                found = eq.cluster_perturbation_susceptibility(array, [([2.0], 0.1, *sites)], temperatures_K=[10.0], **at, **given).warnings
+                self.assertEqual(sum("sites named in the bonds are not used" in x for x in found) + sum("give cluster_num_sites" in x for x in found), told)
 
 
 class TestRandomStatesAtHighTemperature(unittest.TestCase):

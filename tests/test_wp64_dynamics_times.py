@@ -94,8 +94,8 @@ def largest_error(result, cluster, x, temperature, omegas):
     return float(np.abs(result.sqw_total[0, 0] - exact).max() / exact.max())
 
 
-def dynamics(route, spec, temperature, omegas, **options):
-    """The result of one of the solvers and its warnings about folded lines."""
+def dynamics(route, spec, temperature, omegas, words=FOLDED, **options):
+    """The result of one of the solvers and its warnings with these words (default: those about folded lines)."""
     common = {"q_vectors": [[Q]], "omegas_meV": omegas, **options}
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
@@ -107,7 +107,7 @@ def dynamics(route, spec, temperature, omegas, **options):
             result = eq.run_finite_t_spin_dynamics(spec, [temperature], method="exact_lehmann", source_sites="all", **common)
         else:  # two-site gates for a chain, TDVP else
             result = eq.run_finite_t_spin_dynamics(spec, [temperature], method="barthel_tfd", source_sites="all", chi_cool=32, chi_dyn=32, **common)
-    return result, [str(w.message) for w in seen if FOLDED in str(w.message)]
+    return result, [str(w.message) for w in seen if words in str(w.message)]
 
 
 @contextlib.contextmanager
@@ -293,6 +293,28 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                     error = np.abs(result.sqw_total[0, 0] - np.maximum(own, 0.0)).max() * result.eta_broadening_meV  # a line has the height 2.5 / eta
                     self.assertGreater(error, 0.1) if count else self.assertLess(error, 0.01)  # the cut at the end of the times leaves 0.004
 
+    def test_a_small_weight_of_folded_lines(self):
+        """In the exact solution a few per cent of the weight at wrong frequencies are told, with the share of the site that has most of it."""
+        spec, cluster = SpinModelSpec("heisenberg_xyz_chain", n_sites=5, J=1.0), ref.SpinCluster(5, [(a, b, np.eye(3)) for a, b in ref.chain_bonds(5, False)])
+        e, v = cluster.eigh()
+        p, moved = np.exp(-(e - e[0]) / (KB * 20.0)), np.abs(np.subtract.outer(e, e))
+        weights = [(p / p.sum())[:, None] * np.abs(v.conj().T @ cluster.spin(i, 2) @ v) ** 2 for i in range(5)]
+        for step, count in ((2.0, 1), (1.4, 0)):
+            result, folded = dynamics("exact", spec, 20.0, np.linspace(-0.3, 0.3, 13), dt_meV_inv=step)
+            # definition: lines whose copies at a distance of 2 pi / dt come within three widths of the frequencies asked for
+            first = 2.0 * math.pi / step - 0.3 - 3.0 * result.eta_broadening_meV
+            share = 100.0 * max(w[moved > first].sum() / w.sum() for w in weights)
+            with self.subTest(step=step):
+                self.assertEqual(len(folded), count)
+                if count:
+                    self.assertTrue(0.2 < share < 9.0, share)
+                    self.assertIn(f"has {share:.2g} % of its weight above {first:.3g} meV", folded[0])
+                    # definition: with the step that is advised the copy of the highest line stays three widths away
+                    advised = float(folded[0].split("Use dt_meV_inv <= ")[1].rstrip("."))
+                    self.assertAlmostEqual(advised, 2.0 * math.pi / (np.ptp(e) + 0.3 + 3.0 * result.eta_broadening_meV), delta=0.051)
+                else:
+                    self.assertLess(share, 1.0e-6)
+
     def test_lines_folded_to_zero_frequency(self):
         """Only the frequency 0 is asked for: lines between pi / dt and 2 pi / dt appear at other frequencies, and there is nothing to warn about."""
         given, cluster, x = model("ring", 1.0)
@@ -317,6 +339,28 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                     self.assertEqual(sum("eta_broadening_meV * t_max_meV_inv = " in str(w.message) for w in seen), count)
                     if not given:
                         self.assertAlmostEqual(result.times_meV_inv[-1], 8.0 / 0.95, delta=0.05)
+
+    def test_a_given_broadening_that_the_times_do_not_reach(self):
+        """
+        For J = 1 meV the default window does not become longer for a smaller given broadening. Where it ends before the Gaussian has fallen
+        to 1 %, every route says so and names the window to take. The symmetry solver and the random states did not.
+        """
+        spec, bonds = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=1.0), ref.chain_bonds(4, False)
+        cluster, omegas = ref.SpinCluster(4, [(i, j, np.eye(3)) for i, j in bonds]), np.linspace(-4.0, 4.0, 81)
+        moments = [sum(np.exp(-1j * Q * i) * cluster.spin(i, a) for i in range(4)) for a in range(3)]  # g = 2, and 4 sites under the root
+        for route in ("exact", "symmetry", "tpq", "gates") if HAS_CPP else ("exact", "symmetry"):
+            for eta, more, count in ((0.5, {}, 0), (0.1, {}, 1), (0.1, {"t_max_meV_inv": 30.0}, 0), (0.1, {"t_max_meV_inv": 20.0}, 1)):
+                if route in ("tpq", "gates") and more:
+                    continue  # slow, and the same lines of the code
+                with self.subTest(route=route, eta=eta, **more):
+                    result, told = dynamics(route, spec, 20.0, omegas, "eta_broadening_meV * t_max_meV_inv = ", eta_broadening_meV=eta, **more)
+                    self.assertEqual(len(told), count)
+                    if count:
+                        self.assertIn(f"recommend t_max_meV_inv >= {3.0 / eta:.3g}", told[0])
+                    own = spectrum(*cluster.eigh(), moments, 20.0, 60.0, eta, omegas)
+                    error = np.max(np.abs(result.sqw_total[0, 0] - own)) / np.max(own)
+                    limit = {"tpq": 0.1, "gates": 0.01}.get(route, 0.005)
+                    self.assertGreater(error, 0.2 if not more else 0.001) if count else self.assertLess(error, limit)
 
     def test_relaxation_rate(self):
         """1 / T1 with the default times is right for couplings of 0.05 to 20 meV: in units of J the spectrum at zero frequency is the same."""
@@ -608,13 +652,20 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                     rates = [run.nmr_inv_t1_s_inv[0] for run in kept]
                     self.assertGreater(abs(rates[1] / rates[0] - 1.0), 0.05)
                     self.assertLess(report.nmr_inv_t1_max_rel_diff, 0.01)
-                    spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=1.0)  # negative control: a wrong rate where there is weight
-                    self.assertTrue(eq.compare_dynamical_solvers(spec).passed)
-                    for factor in (0.9, 1.1):
-                        with mock.patch.object(cross_check, "run_finite_t_spin_dynamics", lambda *a, f=factor, **k: self.other_rate(original(*a, **k), f)):
-                            wrong = eq.compare_dynamical_solvers(spec)
-                        self.assertFalse(wrong.passed)
-                        self.assertAlmostEqual(wrong.nmr_inv_t1_max_rel_diff, 0.1, delta=0.01)
+                    # negative control: a wrong rate where there is weight, and where there is little (1.5 % of what the whole weight would give)
+                    for chain, share in ({"n_sites": 4}, (0.1, 1.0)), ({"n_sites": 2, "hz": 2.2}, (0.005, 0.05)):
+                        spec = SpinModelSpec("heisenberg_xyz_chain", J=1.0, **chain)
+                        right = eq.compare_dynamical_solvers(spec)
+                        self.assertTrue(right.passed)
+                        # analytic: moments 2 S of spins 1/2 have the squares 1, and the field along z leaves x and y
+                        whole = 0.5 * (GAMMA_CU63 * 1.0) ** 2 * HBAR * 2.0 * math.sqrt(2.0 * math.pi) / 0.28
+                        self.assertTrue(share[0] < right.nmr_inv_t1_exact_s_inv[0] / whole < share[1])
+                        for factor in (0.9, 1.1):
+                            changed = lambda *a, f=factor, **k: self.other_rate(original(*a, **k), f)  # noqa: E731
+                            with mock.patch.object(cross_check, "run_finite_t_spin_dynamics", changed):
+                                wrong = eq.compare_dynamical_solvers(spec)
+                            self.assertFalse(wrong.passed)
+                            self.assertAlmostEqual(wrong.nmr_inv_t1_max_rel_diff, 0.1, delta=0.01)
                 if name == "single-ion term":  # negative control: the default step of a single run is right for the spectra, not for C(t)
                     coarse = eq.compare_dynamical_solvers(spec, dt_meV_inv=0.6 / 12.0)
                     self.assertFalse(coarse.passed)
@@ -989,6 +1040,8 @@ class TestOtherSpectra(unittest.TestCase):
                 result = eq.compare_finite_t_impurity_with_zero_t_lanczos(**kw)
             grid = called.call_args.kwargs["omegas_meV"]
             self.assertLessEqual(max(grid[0], -grid[-1]), -reach)
+            level, hopping, mixing = 0.5 * kw.get("U_f_meV", 4.0), kw.get("t_bath_meV", 1.0), kw.get("V_hyb_meV", 0.45)
+            self.assertAlmostEqual(grid[-1], max(5.0, max(level, 2.0 * hopping) + mixing + 2.5), delta=0.05)  # definition: see its description
             self.assertLessEqual(np.max(np.diff(grid)), 0.05 + 1.0e-9)
             self.assertLess(result["retarded_greens_max_abs_diff"], 1.0e-9)
             spectrum = eq.solve_finite_t_anderson_impurity(*called.call_args.args, **called.call_args.kwargs).spectral_A_f_per_meV[0]

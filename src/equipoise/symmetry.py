@@ -95,6 +95,7 @@ from .thermo_dynamics import (
     _warn_if_lines_are_folded,
     _NV_INDEX,
     _warn_if_the_broadening_sets_the_rate,
+    _warn_if_the_times_are_short_for_eta,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -3987,6 +3988,7 @@ class SymmetryReducedSolver:
             _extract_purification_hamiltonian(dyn_dec.original_spec, energy_scale_meV=dyn_dec.energy_scale_meV, compress_mpo=False)
         )
         default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+        default_times = default_eta and isinstance(t_max_meV_inv, _DefaultFloat)
         has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
         t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
             t_max_meV_inv,
@@ -4001,6 +4003,8 @@ class SymmetryReducedSolver:
         t_tot = float(times[-1])
         eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / max(1.0, scales.factor)))
         eta_rate = eta_val if eta_rate is None else float(eta_rate)
+        if eta_broadening_meV is not None and not default_times:
+            _warn_if_the_times_are_short_for_eta(eta_val, times, "solve_dynamical_correlations")
         _warn_if_lines_are_folded(
             dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations", eta=eta_val, omegas=omegas_meV
         )
