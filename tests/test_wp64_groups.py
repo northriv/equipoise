@@ -151,6 +151,49 @@ class TestGroupsThatExchangeNoParticles(unittest.TestCase):
             self.assertTrue(_classify_variational_eigenstate_quality(spec, "mps", found(-7.0), 0.0).startswith(label), label)
 
 
+class TestLabelOfASector(unittest.TestCase):
+    """The label says whether a state is the lowest one with the electrons (or the S^z) of the run."""
+
+    def test_lists_of_hoppings(self):
+        """Compared with the lowest level of all numbers of electrons, nearly every correct state was called an excited one."""
+        bonds, potentials = [(0, 1, 1.0), (1, 2, 0.7), (2, 3, 1.3), (1, 3, 0.4)], [-0.9, 0.2, -0.4, 0.5]
+        for spinful, electrons in ((False, (1, 2, 3)), (True, (1, 3, 6))):
+            for n in electrons:
+                modes = lambda i: (2 * i, 2 * i + 1) if spinful else (i,)  # noqa: B023, E731
+                terms = [x for i, j, t in bonds for a, b in zip(modes(i), modes(j)) for x in ref.hop(a, b, -t)]
+                terms += [(v, ref.number(m)) for i, v in enumerate(potentials) for m in modes(i)]
+                terms += repulsion(range(4), 2.5) if spinful else []
+                keep = (lambda b: sum(b[::2]) == (n + 1) // 2 and sum(b[1::2]) == n // 2) if spinful else (lambda b: sum(b) == n)  # noqa: B023
+                energies = ref.FockModel(4 * len(modes(0)), terms, keep).eigh()[0]
+                every = ref.FockModel(4 * len(modes(0)), terms, lambda b: True).eigh()[0][0]
+                number = dict(n_up=(n + 1) // 2, n_down=n // 2, U=2.5) if spinful else dict(n_elec=n)
+                spec = SpinModelSpec("custom_fermion_lattice", n_sites=4, custom_hoppings=bonds, metadata={"spinful": spinful, "onsite_potentials": potentials}, **number)
+                with self.subTest(spinful=spinful, electrons=n):
+                    for solver in ("mps", "camps"):
+                        result = run_experiment(spec, solver=solver, compute_gap=False)
+                        self.assertLessEqual(abs(result["observables"]["energy"] - energies[0]), TOL * abs(energies[0]))
+                        self.assertEqual(result["certificate"]["eigenstate_quality"].split(" ")[0], "high")
+                    label = _classify_variational_eigenstate_quality(spec, "mps", dict(energy=float(energies[1]), energy_variance=0.0), 0.0)
+                    self.assertTrue(label.startswith("metastable_excited_eigenstate"), label)  # negative control: an excited state of this sector
+                if n == 1:
+                    self.assertLess(every, energies[0] - 0.1)  # the comparison with this level was the error
+
+    def test_lower_sector_of_a_spin_1_chain(self):
+        """The lowest state with the S^z asked for, while another S^z holds a lower one: both solvers use the same words."""
+        field = 1.5  # in units of J, above the gap: the ground state has S^z > 0
+        chain = ref.SpinCluster(4, [(i, i + 1, np.eye(3)) for i in range(3)], fields=(0.0, 0.0, field), two_s=2)
+        sectors = {m // 2: float(e[0]) for m, e in chain.sz_sector_energies().items()}
+        lowest_sector = min(sectors, key=sectors.get)
+        self.assertNotEqual(lowest_sector, 0)
+        for target, label in ((0, "wrong_sector_ground_state_missed"), (lowest_sector, None)):
+            spec = SpinModelSpec("spin1_haldane_chain", n_sites=4, J=1.0, hz=field, sz_target=target, bc_x="open")
+            for solver, good in (("ed", "exact"), ("mps", "high")):
+                with self.subTest(target=target, solver=solver):
+                    result = run_experiment(spec, solver=solver, compute_gap=False)
+                    self.assertAlmostEqual(result["observables"]["energy"], sectors[target], places=6)
+                    self.assertEqual(result["certificate"]["eigenstate_quality"].split(" ")[0], label or good)
+
+
 class TestHelpers(unittest.TestCase):
     def test_groups_and_links(self):
         groups = connected_groups(7, [(0, 1), (1, 2), (5, 4)], removed=(2,))

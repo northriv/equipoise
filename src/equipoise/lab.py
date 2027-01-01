@@ -8318,6 +8318,12 @@ def _sector_dimension(model: Any) -> int:
     return int(model.sector_dimension)
 
 
+def _exact_energy_of_the_sector(model: Any) -> float:
+    """Lowest energy of `model` with its numbers of particles (or its S^z), without the gap and other results of the exact solver."""
+    options = [name for name in inspect.signature(model.exact_sector_ed).parameters if name.startswith("compute_")]
+    return float(model.exact_sector_ed(**dict.fromkeys(options, False))["energy"])
+
+
 def _classify_variational_eigenstate_quality(
     spec: SpinModelSpec,
     chosen_solver: str,
@@ -8338,6 +8344,8 @@ def _classify_variational_eigenstate_quality(
         if energy_val is None or (isinstance(energy_val, (int, float)) and not math.isfinite(float(energy_val))):
             return "invalid_nonfinite_energy (variational solver produced non-finite energy)"
         if bool(observables.get("ground_state_missed", False)):
+            if "lowest_sz_sector" in observables:  # found by comparing the sectors of S^z: see `ground_state_warning`
+                return "wrong_sector_ground_state_missed"
             return "metastable_excited_eigenstate (excited-state search found a lower energy than primary variational state)"
         if observables.get("unchecked_sz_sectors") and observables.get("ground_state_warning"):
             return "unverified_global_ground_sector (some S^z sectors exceeded exact-check dimension limit)"
@@ -8559,8 +8567,7 @@ def _classify_variational_eigenstate_quality(
             if _sector_dimension(model) > 50_000:
                 return unverified
             try:
-                options = [name for name in inspect.signature(model.exact_sector_ed).parameters if name.startswith("compute_")]
-                e_exact = float(model.exact_sector_ed(**dict.fromkeys(options, False))["energy"])
+                e_exact = _exact_energy_of_the_sector(model)
             except Exception:
                 return unverified
             if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
@@ -8582,13 +8589,15 @@ def _classify_variational_eigenstate_quality(
             and (spec.P - len(spec.vacancy_sites)) <= 12
         ):
             try:
-                h_chk, p_chk, _ = build_pauli_hamiltonian(spec)
-                if spec.vacancy_sites and h_chk.num_qubits == spec.P:
-                    h_chk, _, _ = _compact_pauli_table_vacancies(h_chk, (), spec.vacancy_sites)
-                if spec.vacancy_sites and p_chk.num_qubits == spec.P:
-                    p_chk, _, _ = _compact_pauli_table_vacancies(p_chk, (), spec.vacancy_sites)
-                ed_chk = _lanczos_ed_generic_pauli_table(h_chk, p_chk, compute_gap=False, seed=42)
-                e_exact = float(ed_chk["energy"])
+                if spec.is_custom_fermion_lattice:  # with its number of electrons: the lowest level of all numbers of them says nothing about the run
+                    e_exact = _exact_energy_of_the_sector(spec.to_fermion_graph())
+                else:
+                    h_chk, p_chk, _ = build_pauli_hamiltonian(spec)
+                    if spec.vacancy_sites and h_chk.num_qubits == spec.P:
+                        h_chk, _, _ = _compact_pauli_table_vacancies(h_chk, (), spec.vacancy_sites)
+                    if spec.vacancy_sites and p_chk.num_qubits == spec.P:
+                        p_chk, _, _ = _compact_pauli_table_vacancies(p_chk, (), spec.vacancy_sites)
+                    e_exact = float(_lanczos_ed_generic_pauli_table(h_chk, p_chk, compute_gap=False, seed=42)["energy"])
                 if float(energy_val) > e_exact + 1.0e-4 * max(1.0e-12, abs(e_exact)):
                     return (
                         f"metastable_excited_eigenstate (sigma_H^2 / E^2 = {rel_var:.2e}, "
