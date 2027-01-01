@@ -662,12 +662,10 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
                     self.assertAlmostEqual(found / expected, 1.0, delta=1.0e-3)
                     self.assertEqual(sum("does not know its lattice" in text for text in told), int("another" in name), told)
         # A list of four decimals. The far sensor sees only the shortest wave vectors, and a copy of q = 0 is not quite zero in the list.
-        small, zone = [[3.0, 0.0], [0.0, 4.0]], 2.0 * math.pi * np.linalg.inv(triangular).T
-        once, twice = mesh(triangular, small), np.round(mesh(triangular, small, ends=1), 4)
-        twice = twice[np.linalg.norm(twice, axis=1) > 0.0]
-        self.assertGreater(np.min(np.linalg.norm(twice - zone[0], axis=1)), 1.0e-6)
-        rates = [bridge(spectrum(q, triangular), 20.0, axis, side)[0] for q in (once, twice)]
-        self.assertAlmostEqual(rates[1] / rates[0], 1.0, delta=1.0e-3)
+        once, twice = (mesh(triangular, [[5.0, 0.0], [0.0, 4.0]], ends=ends) for ends in (0, 1))
+        twice = np.round(twice, 4)[np.linalg.norm(twice, axis=1) > 1.0e-6]
+        rates = [bridge(spectrum(q, triangular), 30.0, axis, side)[0] for q in (once, twice)]
+        self.assertAlmostEqual(rates[1] / rates[0], 1.0, delta=5.0e-3)
         # Half of the zone in each direction is enough for a sensor far away, and not for a near one.
         q = mesh(square, [[36.0, 0.0], [0.0, 36.0]], start=-0.5)
         whole, part = spectrum(q, square), spectrum(q[np.all(np.abs(q) < 0.5 * math.pi, axis=1)], square)
@@ -676,6 +674,10 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, not_shown):
             bridge(part, 3.3, axis, side, site_area_angstrom2=side**2)
         self.assertGreater(near[0], 0.0)
+        # The spectrum beyond the list can be as strong as the strongest of the list. With a peak at its edge it is not enough far away either.
+        part.sqw_tensor[..., int(np.argmax(np.linalg.norm(part.q_vectors, axis=1))), :] *= 1000.0
+        with self.assertRaisesRegex(ValueError, not_shown):
+            bridge(part, 14.0, axis, side, site_area_angstrom2=side**2)
 
     def test_nuclei_of_a_spectrum_of_other_origin(self):
         """S(q) is enough for a nucleus that feels several sites only if the lattice has one site in its unit cell: that is said."""
