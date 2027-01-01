@@ -260,6 +260,11 @@ class TestFieldAtTheSensor(unittest.TestCase):
             found, _, told = bridge(source, distance, axis, self.SIDE)
             self.assertAlmostEqual(found / expected, 1.0, delta=2.0e-3)
             self.assertEqual(sum("periods are not known" in text for text in told), count, told)
+        # Ions of two spins that only join each other: no bond has a length, and the area of a place belongs to both of its spins.
+        places, inside = [[float(i // 2)] for i in range(6)], [(i, i + 1, -2.0) for i in (0, 2, 4)]
+        run = solve(SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=inside, site_positions=places), temperature)
+        own = self.own(run, ref.SpinCluster(6, [pair(*b) for b in inside]), places, 3.0, distance, axis, temperature, [])[0]
+        self.assertAlmostEqual(bridge(run, distance, axis, self.SIDE)[0] / own, 1.0, delta=2.0e-3)
 
     def test_wave_vectors_of_a_plot(self):
         """
@@ -751,6 +756,34 @@ class TestNuclei(unittest.TestCase):
                         sectors = SymmetryReducedSolver(spec).solve_dynamical_correlations([temperature], nmr_isotope="63Cu", hyperfine_bonds=couplings)
                     self.assertAlmostEqual(sectors.nmr_inv_t1_s_inv[0] / rates[0], 1.0, delta=2.0e-3)
 
+    def test_several_spins_at_one_place(self):
+        """
+        Ions of one or two spins in a row: a nucleus feels every spin at the place where its bond ends, and every ion has one nucleus. Negative
+        controls: only the first spin of each ion, and a nucleus for every spin.
+        """
+        temperature, ions = 8.0, [[0, 1], [2], [3, 4]]
+        joined = [(0, 1, -2.0), (3, 4, -2.0), *((i, j, 0.5) for a, b in zip(ions, ions[1:]) for i in a for j in b)]
+        places = [[float(k)] for k, ion in enumerate(ions) for _ in ion]
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=5, custom_bonds=joined, site_positions=places)
+        cluster = ref.SpinCluster(5, [(i, j, x * np.eye(3)) for i, j, x in joined])
+        moments = [2.0 * cluster.spin(j, a) for j in range(5) for a in range(3)]
+        own, middle = [[(i, 1.0) for i in ion] for ion in ions], [[(0, 0.5), (1, 0.5), (2, 1.0), (3, 0.5), (4, 0.5)]]
+        for couplings, felt in (([((0.0,), 1.0)], own), ([((-1.0,), 0.5), ((0.0,), 1.0), ((1.0,), 0.5)], middle)):
+            with self.subTest(bonds=len(couplings)):
+                run = solve(spec, temperature, hyperfine_bonds=couplings)
+                found = correlations(cluster.eigh(), moments, temperature, run.times_meV_inv[-1], run._eta_of_the_rates, 0.0)
+                expected = rate_of_a_nucleus(felt, found)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    sectors = SymmetryReducedSolver(spec).solve_dynamical_correlations([temperature], nmr_isotope="63Cu", hyperfine_bonds=couplings)
+                rates = [run.nmr_inv_t1_s_inv[0], run.compute_nmr_t1("63Cu", hyperfine_bonds=couplings)["inv_t1_s_inv"][0], sectors.nmr_inv_t1_s_inv[0]]
+                np.testing.assert_allclose(np.array(rates) / expected, 1.0, atol=2.0e-3)
+                first = [[(i, a) for i, a in place if i in (0, 2, 3)] for place in felt]
+                self.assertGreater(abs(rate_of_a_nucleus(first, found) / expected - 1.0), 0.1)
+        for_every_spin = [place for place, ion in zip(own, ions) for _ in ion]
+        once, twice = (rate_of_a_nucleus(x, found) for x in (own, for_every_spin))
+        self.assertGreater(abs(twice / once - 1.0), 0.05)
+
     def test_ions(self):
         """
         Rows and rings of ions, from their levels: a nucleus between two of them with two kinds of coupling, and the field at a sensor. One of the
@@ -1154,8 +1187,9 @@ class TestLattices(unittest.TestCase):
         )
         for name, sites, area in flat:
             with self.subTest(name):
-                found = [resonance._area_from_the_positions(x) for x in (sites, np.round(3.8 * sites @ turn.T, 3), sites[::-1])]
-                np.testing.assert_allclose(found, [area, 3.8**2 * area, area], rtol=2.0e-3)
+                pieces = (sites, np.round(3.8 * sites @ turn.T, 3), sites[::-1], np.repeat(sites, 2, axis=0))  # the last one: two spins at each place
+                found = [resonance._area_from_the_positions(x) for x in pieces]
+                np.testing.assert_allclose(found, [area, 3.8**2 * area, area, area / 2.0], rtol=2.0e-3)
         layers = np.array([[x + 0.5 * z, y + 0.5 * z, 0.6 * z] for z in range(2) for x in range(3) for y in range(2)])
         self.assertAlmostEqual(resonance._area_from_the_positions(layers), 0.5, places=9)
         terrace = layers[(layers[:, 2] == 0.0) | (layers[:, 0] < 2.0)]  # 6 sites below 4

@@ -3185,6 +3185,10 @@ def _area_from_the_positions(positions: np.ndarray) -> float | None:
     near = 0.02 * float(np.min(apart[apart > 1.0e-9], initial=math.inf))
     if not math.isfinite(near):
         return None
+    places = np.unique(np.argmax(apart <= 1.0e-9, axis=1))
+    if len(places) < len(sites):  # several spins at one place
+        area = _area_from_the_positions(sites[places])
+        return None if area is None else area * len(places) / len(sites)
     plane, same_height = sites[:, :2], np.abs(sites[:, None, 2] - sites[None, :, 2]) <= near
     _, width, axes = np.linalg.svd(plane - np.mean(plane, axis=0))
     if len(sites) == 2 or width[1] <= near:
@@ -3516,7 +3520,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
 
     if hasattr(dynamics_or_spec, "sqw_tensor") and hasattr(dynamics_or_spec, "omegas_meV"):
         dyn = dynamics_or_spec
-        if dyn.sqw_tensor is None or dyn.omegas_meV is None:
+        if dyn.omegas_meV is None or (dyn.sqw_tensor is None and getattr(dyn, "sqw_total", None) is None):
             raise ValueError("This result has no S(q, w): repeat its calculation with the dynamics (compute_dynamics=True).")
     else:
         from .thermo_dynamics import run_finite_t_spin_dynamics

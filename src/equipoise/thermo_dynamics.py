@@ -812,7 +812,7 @@ def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int,
         is_end = length >= 1.8 * shortest and strength >= least and (whole_row or length >= 0.9 * float(np.ptp(along)))
         (ends if is_end else others).append(step)
         strongest = max(strongest, strength) if is_end else strongest
-    if not ends and len(positions) > 4:
+    if steps and not ends and len(positions) > 4:
         at_a_site = [sorted(round(strength / typical, 6) for u, v, strength in bonds if k in (u, v) and strength > 1.0e-12) for k in range(len(positions))]
         if all(x == at_a_site[0] for x in at_a_site):
             longer = [length > 1.25 * shortest and strength >= (1.0 - 1.0e-6) * typical for _, _, length, strength in steps]
@@ -866,7 +866,8 @@ def _match_hyperfine_bonds_to_sites(
 ) -> List[Tuple[int, np.ndarray]]:
     """
     Maps real-space hyperfine bonds `(delta_k, A_k)` anchored at site `s0` to active site indices
-    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching.
+    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching. A bond to a place with several spins
+    couples the nucleus to each of them.
     """
     s_dim = pos.shape[1]
     r0 = pos[int(s0)]
@@ -893,15 +894,10 @@ def _match_hyperfine_bonds_to_sites(
         if g_spin_mat is not None:
             a_mat = a_mat @ g_spin_mat
 
-        apart = _lengths_to_the_nearest_copy(pos - (r0 + d_use), periods)
-        best_j = int(np.argmin(apart))
-        if apart[best_j] < 1.0e-4:
-            if best_j in matched:
-                matched[best_j] = matched[best_j] + a_mat
-            else:
-                matched[best_j] = a_mat.copy()
-        else:
-            all_matched = False
+        at_its_end = np.flatnonzero(_lengths_to_the_nearest_copy(pos - (r0 + d_use), periods) < 1.0e-4).tolist()
+        for j in at_its_end:
+            matched[j] = matched[j] + a_mat if j in matched else a_mat.copy()
+        all_matched = all_matched and bool(at_its_end)
     if require_all_bonds and not all_matched:
         return []
     return sorted(matched.items(), key=lambda kv: kv[0])
@@ -928,10 +924,17 @@ def _resolve_hyperfine_site_clusters(
          full coordinates so out-of-plane ligand offsets cancel identically and collects every site
          `j0` where all relative bonds match active spin sites.
       5. Refuses bonds that fit at no place of the cluster.
+    A place with several spins (an ion made of them) has one nucleus.
     """
     bonds_seq = list(hyperfine_bonds)
     if len(bonds_seq) == 0:
         return [[]]
+
+    def one_at_each_place(sites: Sequence[int]) -> List[int]:
+        first = np.unique(np.round(pos[list(sites)], 4), axis=0, return_index=True)[1]
+        return [int(sites[k]) for k in np.sort(first)]
+
+    source_sites = one_at_each_place(source_sites)
     spin_clusters: List[List[Tuple[int, np.ndarray]]] = []
     spin_ok = len(source_sites) > 0
     for s0 in source_sites:
@@ -966,7 +969,7 @@ def _resolve_hyperfine_site_clusters(
         for d_k, a_k in bonds_seq
     ]
     lig_clusters: List[List[Tuple[int, np.ndarray]]] = []
-    for j0 in range(int(num_sites)):
+    for j0 in one_at_each_place(range(int(num_sites))):
         m_lig = _match_hyperfine_bonds_to_sites(
             pos, int(j0), rel_bonds, period_vecs, g_spin_mat=g_spin_mat, require_all_bonds=True
         )
