@@ -1430,8 +1430,8 @@ def _warn_if_the_broadening_sets_the_rate(
     - if it is that of the tails of lines at other frequencies, as in a gapped system at low temperature or if a field shifts all lines by
       about eta: `finer` below 0.7 or an exponent above 0.7.
     - if it is what the end of the times leaves of such lines: zero, or an exponent below -1.05.
-    On 3,840 rates of random clusters of two to eight spins (own levels, not those that the limits were chosen on) it comes for 87 % of the
-    rates that fall below one half with eta / 2 or eta / 3.3, for 50 % of those that rise above twice their value, and for 10 % of those that
+    On 3,840 rates of random clusters of two to eight spins (own levels, not those that the limits were chosen on) it comes for 90 % of the
+    rates that fall below one half with eta / 2 or eta / 3.3, for 64 % of those that rise above twice their value, and for 14 % of those that
     change by less than a factor of 1.3.
 
     The warning also comes when `eta` is larger than one of `couplings` (`_EnergyScales.slow_couplings`). Larger than the first one, which

@@ -13,6 +13,7 @@ with sites removed anywhere against independent matrices.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import math
 import os
@@ -36,7 +37,7 @@ from equipoise.impurity import SpinHalfXXZChain  # noqa: E402
 from equipoise.lab import HAS_CPP, estimate_resources, select_solver  # noqa: E402
 from equipoise.plateaus import simulate_plateau_nmr_spectrum  # noqa: E402
 from equipoise.spin1 import Spin1HaldaneChain, run_spin1_mps  # noqa: E402
-from equipoise.stm import Root, RunNode, Snapshot  # noqa: E402
+from equipoise.stm import JobStoppedError, Root, RunNode, Snapshot, scoped_solver_run  # noqa: E402
 from equipoise.verification import assert_falsifiable  # noqa: E402
 
 SEED = 64
@@ -839,6 +840,41 @@ class TestLiveView(unittest.TestCase):
                 self.assertEqual(shot.kind, "qmc_parallel_tempering")
                 np.testing.assert_allclose(shot.temperatures, given, rtol=1e-12)
                 self.assertEqual([row["T"] for row in shot.table()], given)
+
+    def test_status(self) -> None:
+        """A calculation is shown as running, and as completed, failed or stopped at its end. Most functions did not say that they had ended."""
+        given = [5.0, 20.0]
+        chain = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=1.0)
+        sectors = eq.SectorResolvedThermalSolver(eq.SectorDecomposition.from_u1_sz(chain))
+        for name, run in (
+            ("run_classical_spin_mc", lambda: eq.run_classical_spin_mc(chain, given, n_therm=5, n_sweeps=20)),
+            ("run_classical_spin_mc, Python", lambda: eq.run_classical_spin_mc(chain, given, n_therm=5, n_sweeps=20, use_cpp=False)),
+            ("run_sse_thermodynamics", lambda: eq.run_sse_thermodynamics(chain, given, n_therm=10, n_sweeps=40)),
+            ("compute_magnetic_raman", lambda: eq.compute_magnetic_raman(SpinModelSpec("triangular_2d", l1=2, l2=2, J=1.0), method="exact_lanczos_ed")),
+            ("solve_magnetization_plateaus", lambda: eq.solve_magnetization_plateaus(chain)),
+            ("sectors", lambda: sectors.solve(given, method="exact_sector_lehmann")),
+            ("run_fermion_ftlm_thermodynamics", lambda: eq.run_fermion_ftlm_thermodynamics(SpinModelSpec("hubbard_1d", n_sites=3, U=2.0), given)),
+            ("symmetry", lambda: eq.SymmetryReducedSolver(chain).solve_thermodynamics(given)),
+            ("run_ftlm_thermodynamics", lambda: eq.run_ftlm_thermodynamics(chain, given)),
+            ("run_experiment", lambda: run_experiment(chain, solver="ed")),
+        ):
+            with self.subTest(name):
+                former = Root().active_run
+                quiet(run)
+                self.assertIsNot(Root().active_run, former)
+                shot = Snapshot(Root()["active"])
+                self.assertEqual((shot.status, shot.phase, shot.provisional), ("done", "completed", False))
+                self.assertEqual(shot.elapsed_s, Snapshot(Root()["active"]).elapsed_s)  # the clock stands still
+        for error, status in ((None, "done"), (ValueError("no"), "error"), (JobStoppedError("stop"), "stopped")):
+            with self.subTest(error=error), contextlib.suppress(ValueError, JobStoppedError):
+                with scoped_solver_run(action="test", family="", solver="none") as (node, outermost):
+                    self.assertTrue(outermost)
+                    with scoped_solver_run(action="part of it", family="", solver="none") as (same, outermost):
+                        self.assertEqual((same, outermost), (node, False))
+                    self.assertEqual(Snapshot(Root()["active"]).status, "running")  # the part has ended, the whole has not
+                    if error is not None:
+                        raise error
+            self.assertEqual(Snapshot(Root()["active"]).status, status)
 
     def test_runs_for_a_start_state(self) -> None:
         """They have an extra hopping, so that their energies are not shown."""

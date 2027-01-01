@@ -1786,6 +1786,7 @@ def scoped_solver_run(
     """
     Manages `RunNode` lifecycle for `run_experiment`, `compare_solvers`, and `scan_parameter`.
     Returns `(node, is_top_level)` and translates C++ `EQUIPOISE_JOB_STOPPED` into `JobStoppedError`.
+    A run that ends without an error is completed, also if the solver does not say so (`RunNode.mark_completed`).
     """
     existing = current_bound_run()
     async_stop_ev: threading.Event | None = getattr(_TLS_RUN, "async_stop_event", None)
@@ -1828,6 +1829,8 @@ def scoped_solver_run(
                 raise JobStoppedError(f"Run {node.run_id!r} stopped cooperatively") from exc
             node.mark_error(str(exc))
             raise
+        if node._py_payload.get("status") not in ("done", "stopped", "error"):
+            node.mark_completed()
 
 
 @contextlib.contextmanager

@@ -28,7 +28,7 @@ import peak_memory  # noqa: E402
 import equipoise as eq  # noqa: E402
 from equipoise import SpinModelSpec, effective_models, thermo_dynamics  # noqa: E402
 from equipoise.lab import HAS_CPP  # noqa: E402
-from test_wp64_relaxation_rates import KB, coupled_by_hand, solve, stated_doubt  # noqa: E402
+from test_wp64_relaxation_rates import KB, TestBridgeOfASensorAndANucleus as Bridge, coupled_by_hand, solve, stated_doubt  # noqa: E402
 
 ONE_MODE = "lacks an intra-cluster site-resolved chi_ab tensor"
 
@@ -91,7 +91,16 @@ class TestGTensorsAndVanVleckPart(unittest.TestCase):
             np.testing.assert_allclose(values[0, 0] / ref.CHI_EMU, own, atol=loose * np.max(np.abs(own)))
         for values, own in ((found.chi_dyn_cpt_ion_muB2_per_meV, chi + outside), (found.sqw_cpt_tensor_muB2_per_meV, lines)):
             np.testing.assert_allclose(np.moveaxis(values[0, :, :, 0], -1, 0), own, atol=2.0e-3 * np.max(np.abs(own)))
+        self.check_exchange_per_ion(run, named, n, found, exchange_acts_on=mode)
         return run, named, found, g[0]
+
+    def check_exchange_per_ion(self, result, bonds, n, found, **options):
+        """Definition: the exchange of the whole cluster divided by its number of ions gives the same."""
+        divided = [(bond[0], np.asarray(bond[1]) / n, *bond[2:]) for bond in bonds]
+        same = eq.cluster_perturbation_susceptibility(result, divided, bonds_normalization="per_ion", **options)
+        for name in ("chi_cpt_emu_per_mol", "stoner_max_eigenvalue_vs_T", "sqw_cpt_tensor_muB2_per_meV"):
+            if getattr(found, name) is not None:
+                np.testing.assert_allclose(getattr(same, name), getattr(found, name), atol=1.0e-9 * np.max(np.abs(getattr(found, name))), err_msg=name)
 
     def test_a_dynamics_run_brings_them(self):
         """Runs of moments and of spins, exchange between spins and between moments, one g tensor and one for each site, with a Van Vleck part."""
@@ -181,11 +190,59 @@ class TestGTensorsAndVanVleckPart(unittest.TestCase):
                 found = eq.cluster_perturbation_susceptibility(levels, named, q_vectors=[[q]], exchange_acts_on=mode)
                 self.assertEqual(found.warnings, ())
                 self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], 0.7, places=7)
+                self.check_exchange_per_ion(levels, named, n, found, q_vectors=[[q]], exchange_acts_on=mode)
                 phases = np.vstack([np.exp(1j * q * positions[i]) * np.eye(3) for i in left]) / math.sqrt(n)
                 dressed = np.linalg.solve(np.eye(3 * n) + strength * (alone + inside) @ at_q, alone + inside) + ions - inside
                 for values, own in ((found.chi_bare_emu_per_mol, alone + ions), (found.chi_cpt_emu_per_mol, dressed)):
                     own = real_symmetric(phases.conj().T @ own @ phases)
                     np.testing.assert_allclose(values[0, 0] / ref.CHI_EMU, own, atol=1.0e-7 * np.max(np.abs(own)))
+
+    def test_thermal_results(self):
+        """
+        The uniform chi of a thermal solver has the Van Vleck part in it. Under an exchange between spins this part stays beside them, under one
+        between moments it feels the exchange: own chi of a pair in the field, with the formula of the random phase approximation.
+        """
+        polarization = np.array([[0.05, 0.01, 0.0], [0.01, 0.03, 0.02], [0.0, 0.02, 0.06]])  # mu_B^2 / meV
+        g, t, j, positions = np.diag([1.8, 2.1, 2.9]), 0.8, np.diag([0.3, 0.2, 0.4]), [[0.0], [1.0]]
+        dictionary = {"g_tensor": g.tolist(), "van_vleck_chi_emu_per_mol": (ref.CHI_EMU * polarization).tolist()}
+        pair = dict(n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=positions)
+        spec = SpinModelSpec("custom_spin_lattice", **pair, hz=0.3, metadata={"operator_dictionary": dictionary})
+        cluster = ref.SpinCluster(2, [(0, 1, np.eye(3))], fields=(0.0, 0.0, 0.3))
+        moments = [sum(g[a, b] * (cluster.spin(0, b) + cluster.spin(1, b)) for b in range(3)) for a in range(3)]
+        alone = np.array([[ref.kubo_susceptibility(cluster.eigh(), x, y, 1.0 / t) for y in moments] for x in moments]) / 2.0
+        thermal = eq.run_ftlm_thermodynamics(spec, [t / KB])
+        for mode, unit, inside in (("spin", np.linalg.inv(g), 0.0 * polarization), ("moment", np.eye(3), polarization)):
+            found = eq.cluster_perturbation_susceptibility(thermal, [([2.0], j), ([-2.0], j)], q_vectors=[[0.0]], g_tensor=g, exchange_acts_on=mode)
+            chi = alone + inside
+            own = np.linalg.solve(np.eye(3) + chi @ unit.T @ j @ unit, chi) + polarization - inside  # two bonds and two sites
+            np.testing.assert_allclose(found.chi_cpt_emu_per_mol[0, 0] / ref.CHI_EMU, own, atol=1.0e-8)
+        # A dimer that was solved with random states has only its uniform chi; the staggered one follows from the gap. The levels give both.
+        for tensor in (2.0 * np.eye(3), np.diag([1.8, 1.8, 2.9])):
+            spec = SpinModelSpec("custom_spin_lattice", **pair, metadata={"operator_dictionary": {**dictionary, "g_tensor": tensor.tolist()}})
+            solver, bonds = eq.SectorResolvedThermalSolver(eq.SectorDecomposition.from_u1_sz(spec)), [([2.0], 0.2, 1, 0), ([-2.0], 0.2, 0, 1)]
+            levels, random = (solver.solve([0.6 / KB], method=method) for method in ("exact_sector_lehmann", "sector_ftlm"))
+            self.assertIsNone(random.site_resolved_chi_tensor_ion_meV_inv)
+            for mode in ("spin", "moment"):
+                one, other = (
+                    eq.cluster_perturbation_susceptibility(x, bonds, q_vectors=[[0.0], [1.3], [3.0]], exchange_acts_on=mode) for x in (levels, random)
+                )
+                np.testing.assert_allclose(other.chi_cpt_emu_per_mol, one.chi_cpt_emu_per_mol, rtol=1.0e-9, atol=1.0e-12)
+                np.testing.assert_allclose(other.stoner_max_eigenvalue_vs_T, one.stoner_max_eigenvalue_vs_T, rtol=1.0e-9)
+
+    def test_ions(self):
+        """Of an ion with crystal-field levels the exchange couples the whole moment, with the part of the levels that were left out."""
+        lattice, thermal = Bridge("ions").ions(eta_broadening_meV=0.3)
+        run = eq.exact_lehmann_dynamical_spin_correlations(lattice, [10.0], q_vectors=[[0.0, 0.0]], omegas_meV=[0.0, 1.0], eta_broadening_meV=0.3)
+        left_out = run._van_vleck_chi_emu_per_mol / ref.CHI_EMU
+        bonds = [([0.0, 1.0], 0.02), ([0.0, -1.0], 0.02)]
+        for result, options in ((run, {}), (thermal, {"q_vectors": [[0.0, 0.0]]})):
+            for mode, at_q in (("spin", 0.04 / 3.0 / 4.0), ("moment", 0.04 / 3.0)):  # two bonds and three ions; g = 2
+                found = eq.cluster_perturbation_susceptibility(result, bonds, exchange_acts_on=mode, **options)
+                chi = found.chi_bare_emu_per_mol[0, 0] / ref.CHI_EMU
+                whole, rest = np.linalg.solve(np.eye(3) + at_q * chi, chi), chi - left_out
+                np.testing.assert_allclose(found.chi_cpt_emu_per_mol[0, 0] / ref.CHI_EMU, whole, atol=1.0e-9)
+                beside = np.linalg.solve(np.eye(3) + at_q * rest, rest) + left_out
+                self.assertGreater(np.max(np.abs(beside - whole)), 1.0e-3)  # negative control
 
 
 def left_by_the_window(product):
@@ -309,6 +366,34 @@ class TestSpectrum(unittest.TestCase):
                     self.assertTrue(not stated or max(error, error_of_lines) < stated < 5.0 * max(error, 0.01), (error, error_of_lines, stated))
                     seen[stated > 0.0] += 1
         self.assertGreater(min(seen.values()), 4)
+
+    def test_temperature_that_is_named(self):
+        """
+        Of several temperatures the warning names that with the largest error, bare or coupled. The chi of a dimer at q = (0.5, pi) is the largest
+        at T = 0.6 J (closed form). There it is next to the ordering, while the times are shortest for T = 0.2 J. An order that the error cannot
+        undo comes without the doubt.
+        """
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0, 0.0], [1.0, 0.0]])
+        q, temperatures = 0.5, np.array([0.2, 0.6])
+        x = np.exp(-1.0 / temperatures)
+        static = (2.0 * (1.0 - math.cos(q)) * (1.0 - x) + 2.0 * (1.0 + math.cos(q)) * x / temperatures) / (1.0 + 3.0 * x)  # analytic, mu_B^2
+        solver = eq.SymmetryReducedSolver(spec)
+        run = solver.solve_dynamical_correlations(temperatures / KB, q_vectors=[[q, math.pi]], omegas_meV=[0.0, 1.0], t_max_meV_inv=1.0)
+        for part, worst in ((0.98, 1), (0.5, 0)):
+            between = 4.0 * part / static[1]
+            found = eq.cluster_perturbation_susceptibility(run, [([0.0, 1.0], between), ([0.0, -1.0], between)])
+            own = static / (1.0 - part * static / static[1])
+            errors = np.abs(np.array([found.chi_bare_emu_per_mol[:, 0, 2, 2] / static, found.chi_cpt_emu_per_mol[:, 0, 2, 2] / own]) / ref.CHI_EMU - 1.0)
+            self.assertEqual(int(np.argmax(np.max(errors, axis=0))), worst, errors)
+            self.assertGreater(errors[0, 0], 10.0 * errors[0, 1])
+            (text,) = (text for text in found.warnings if "are short for" in text)
+            self.assertIn(f"{temperatures[worst] / KB:.4g} K", text)
+        beyond = [([0.0, 1.0], 6.0 / static[0]), ([0.0, -1.0], 6.0 / static[0])]
+        for window, doubt in ((30.0, False), (1.0, True)):
+            run = solver.solve_dynamical_correlations([0.2 / KB], q_vectors=[[q, math.pi]], omegas_meV=[0.0, 1.0], t_max_meV_inv=window)
+            found = eq.cluster_perturbation_susceptibility(run, beyond, strict=False)
+            self.assertTrue(any("ordering instability" in text for text in found.warnings))
+            self.assertEqual(any("may not order at all" in text for text in found.warnings), doubt)
 
 
 class TestBondsAndSites(unittest.TestCase):
