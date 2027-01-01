@@ -452,15 +452,38 @@ class TestFieldAtTheSensor(unittest.TestCase):
             graph = eq.CrystalSpinGraph.from_unit_cell(cell, [[0.0] * 3], [(0, 0, (1, 0, 0), 0.4), (0, 0, (0, 1, 1), 0.3)], shape=(2, 2, 2), bc="periodic")
             places, lattice = resonance._sorted_for_the_plane(sites, thermo_dynamics._lattice_of(graph.to_spec(), 8, 3))
             np.testing.assert_allclose(places[:, 2], complete[:, 2], atol=1.0e-12)
-            plane = np.array([v[:2] for v in lattice.periods if v[2] == 0.0])  # the shortest ones, from which the step of the mesh is told
-            np.testing.assert_allclose(np.sort(np.linalg.norm(plane, axis=1)), [math.sqrt(area)] * 2, atol=1.0e-9)
+            plane = np.array([v[:2] for v in lattice.periods if v[2] == 0.0])
             self.assertAlmostEqual(abs(np.linalg.det(plane)), area, places=9)
+            lengths = dict(lattice_constant_angstrom=1.0, standoff_distance_angstrom=1.0, area_per_moment_angstrom2=1.0)
+            step = resonance._weights_of_a_sensor(places, lattice, [0], nv_axis=axis, **lengths)[1]
+            self.assertAlmostEqual(step, 2.0 * math.pi / math.sqrt(area), places=9)  # analytic: the shortest periods make a square
         # The sums of these periods come close to the plane, but none lies in it.
         tilted = {"periodic_vectors": [[2.0, 0.0, 0.5 * math.sqrt(2.0)], [0.0, 2.0, 0.5], [0.0, 0.0, 2.0]]}
         run = solve(SpinModelSpec("custom_spin_lattice", **given, metadata=tilted), temperature)
         with self.assertRaisesRegex(ValueError, "does not repeat itself in the plane"):
             bridge(run, distance, axis, self.SIDE)
 
+    def test_periods_given_as_long_sums(self):
+        """
+        The periods of an oblique layer as they are, and as long sums of these: the same lattice, with the same rates and the same warnings. At the
+        larger distance only the shortest wave vectors count, and the long sums hide them. Negative control: the wave vectors of the long sums
+        themselves, whose steps are several times longer.
+        """
+        cell = np.array([[1.1, 0.2], [-0.3, 1.2]])
+        sites = [(i * cell[0] + j * cell[1]).tolist() for i, j in np.ndindex(3, 2)]
+        bonds = [(2 * i + j, 2 * ((i + 1) % 3) + j, 1.0) for i, j in np.ndindex(3, 2)] + [(2 * i, 2 * i + 1, 0.6) for i in range(3)]
+        periods = cell * [[3.0], [2.0]]
+        sums = np.array([[-3.0, -5.0], [-2.0, -3.0]]) @ periods
+        given = dict(n_sites=6, custom_bonds=bonds, site_positions=sites)
+        runs = [solve(SpinModelSpec("custom_spin_lattice", **given, metadata={"periodic_vectors": p.tolist()}), 10.0) for p in (periods, sums)]
+        for distance in (4.0, 24.0):
+            (rate, nucleus, told), (again, same_nucleus, same) = (bridge(run, distance, (0.2, -0.5, 0.7), self.SIDE) for run in runs)
+            self.assertGreater(rate, 0.0)
+            np.testing.assert_allclose([again, same_nucleus], [rate, nucleus], rtol=1.0e-9)
+            self.assertEqual(same, told)
+            self.assertFalse(any("Are they in the units" in text for text in told), told)
+        longest = [np.max(np.linalg.norm(np.linalg.inv(p), axis=0)) for p in (periods, sums)]
+        self.assertGreater(longest[1], 4.0 * longest[0])
 
     def test_a_crystal_with_free_ends(self):
         """

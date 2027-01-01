@@ -716,8 +716,22 @@ def _lattice_of_own_positions(
     return _Lattice(sites, remark=remark, positions=positions)
 
 
+def _short_periods(periods: np.ndarray) -> np.ndarray:
+    """Periods (one in each row) that are sums of the given ones and make the same lattice: none gets shorter if another one is added to it."""
+    short = np.array(periods, dtype=np.float64)
+    for _ in range(100):
+        before = short.copy()
+        for i, j in np.ndindex(len(short), len(short)):
+            if i != j:
+                short[i] -= np.rint(float(short[i] @ short[j]) / float(short[j] @ short[j])) * short[j]
+        if np.array_equal(short, before):
+            break
+    return short
+
+
 def _lengths_to_the_nearest_copy(steps: np.ndarray, periods: np.ndarray) -> np.ndarray:
     """Length of each step between two sites of a cluster, or of a shorter one that differs from it by periods (one in each row)."""
+    periods = _short_periods(periods)
     near = steps - np.rint(steps @ np.linalg.pinv(periods)) @ periods
     around = (np.array(list(np.ndindex(*(3,) * len(periods)))) - 1) @ periods
     return np.min(np.linalg.norm(near[:, None] - around[None], axis=2), axis=1)
@@ -725,7 +739,7 @@ def _lengths_to_the_nearest_copy(steps: np.ndarray, periods: np.ndarray) -> np.n
 
 def _distances_of_copies(positions: np.ndarray, periods: np.ndarray) -> Tuple[float, float]:
     """The smallest distance between two places of a cluster and its copies by the periods, and that between two places of the cluster itself."""
-    around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ periods
+    around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ _short_periods(periods)
     nearest, shortest = float(np.min(np.linalg.norm(around, axis=1)[np.any(around != 0.0, axis=1)], initial=math.inf)), math.inf
     for i in range(1, len(positions)):
         steps = positions[:i] - positions[i]

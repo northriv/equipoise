@@ -2339,8 +2339,7 @@ def evaluate_lswt_stray_field_t1_rate(
     if lv is None or np.asarray(lv).shape[0] < 2:
         raise ValueError("lswt_model must define 2D lattice_vectors of shape (>= 2, >= 2).")
     lv_arr = np.asarray(lv, dtype=np.float64)
-    a1_A = a_scale * lv_arr[0, :2]
-    a2_A = a_scale * lv_arr[1, :2]
+    a1_A, a2_A = _shortest_pair(a_scale * lv_arr[0, :2], a_scale * lv_arr[1, :2])  # the given ones can be sums of these
     b1_A, b2_A, cell_area_A2 = _reciprocal_basis_2d(a1_A, a2_A)
     m_sub = int(lswt_model.num_sublattices)
 
@@ -2789,6 +2788,8 @@ def _weights_of_a_sensor(
     plane, depth = sites[:, :2], np.max(sites[:, 2]) - sites[:, 2]
     periods = [np.pad(v, (0, 3 - len(v))) * a for v in lattice.periods]
     repeated = [v[:2] for v in periods if abs(float(v[2])) < 1.0e-9 * float(np.linalg.norm(v))]
+    if len(repeated) == 2:
+        repeated = list(_shortest_pair(*repeated))  # the given ones can be sums of these, with much longer steps between the wave vectors
     remarks = []
     if len(repeated) < len(periods):
         remarks.append(
@@ -3130,7 +3131,6 @@ def _sorted_for_the_plane(positions: np.ndarray, lattice: Any) -> Tuple[np.ndarr
     spans = np.array(lattice.spans, dtype=np.float64)
     periods = spans[wraps]
     least = 1.0e-6 * float(np.max(np.abs(periods)))
-    given = np.count_nonzero(np.abs(periods[:, 2]) > least)
     for _ in range(12):  # the algorithm of Euclid for the components across the plane
         periods[np.abs(periods[:, 2]) <= least, 2] = 0.0
         up = np.flatnonzero(periods[:, 2])
@@ -3144,9 +3144,6 @@ def _sorted_for_the_plane(positions: np.ndarray, lattice: Any) -> Tuple[np.ndarr
             "The crystal does not repeat itself in the plane (x, y) under the sensor: its periods have no sums there. Turn the site positions and "
             "the periods so that a plane of the lattice lies in this plane."
         )
-    flat = np.flatnonzero(periods[:, 2] == 0.0)
-    if given > 1 and len(flat) == 2:  # the shortest ones
-        periods[flat] = _shortest_pair(*periods[flat])
     places, everywhere = positions, lattice.positions
     for period in periods[up]:
         top = float(np.max(positions[:, 2]))
@@ -3237,9 +3234,11 @@ def _area_of_a_site(lattice: Any, positions: np.ndarray, q_vectors: np.ndarray, 
     everywhere = positions if lattice.positions is None else lattice.positions
     for span in spans:
         length, beside = float(np.linalg.norm(span)), np.pad(everywhere - everywhere[0], ((0, 0), (0, 3 - everywhere.shape[1])))
-        beside[:, : len(span)] -= np.outer(beside[:, : len(span)] @ span, span) / length**2
-        if float(np.max(np.abs(beside))) < 1.0e-6 * length:  # a row, whose length is known: rows side by side, as far apart as their sites
-            return (length / lattice.sites * a) ** 2
+        along = beside[:, : len(span)] @ span / length**2
+        beside[:, : len(span)] -= np.outer(along, span)
+        if float(np.max(np.abs(beside))) < 1.0e-6 * length:  # a row, whose length is known: rows side by side, as far apart as their places
+            places = lattice.sites if lattice.positions is None else len(np.unique(np.round(along % 1.0, 6) % 1.0))  # of several spins each
+            return (length * a) ** 2 / (places * lattice.sites)
     area = _area_from_the_positions(everywhere)
     if area is not None:
         return area * a * a
