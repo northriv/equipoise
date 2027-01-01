@@ -4841,7 +4841,13 @@ class SymmetryReducedSolver:
             )
             if default_eta:
                 told = _warn_if_the_broadening_sets_the_rate(
-                    t1_d["resolution"], temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations"
+                    t1_d["resolution"],
+                    temps,
+                    eta_rate,
+                    scales.slow_couplings,
+                    "solve_dynamical_correlations",
+                    seen=t1_d["form_factor_of_one_moment"],
+                    sites=auto_srcs if hyperfine_bonds is None else None,
                 )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
@@ -4855,7 +4861,13 @@ class SymmetryReducedSolver:
             nv_rates, nv_resolution = _nv_rates(dyn_dec.original_spec, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
             if default_eta and told is None:
                 _warn_if_the_broadening_sets_the_rate(
-                    nv_resolution, temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations", quantity=_NV_INDEX
+                    nv_resolution,
+                    temps,
+                    eta_rate,
+                    scales.slow_couplings,
+                    "solve_dynamical_correlations",
+                    sites=auto_srcs,
+                    quantity=_NV_INDEX,
                 )
 
         rot_ls = None

@@ -110,6 +110,10 @@ def cases():
     yield "spin-1 chain in two pieces", dict(
         family="spin1_haldane_chain", n_sites=7, J=-1.0, D_aniso=-0.5, sz_target=3, bc_x="open", vacancy_sites=(1, 2)
     ), float(chain.sz_sector_energies()[6][0])
+    chain = ref.SpinCluster(8, [(i, i + 1, -0.27 * np.eye(3)) for i in range(7)], two_s=2, onsite=[(i, np.diag([-0.103, 0.0, -0.103])) for i in range(8)], vacancies=(3,))
+    yield "spin-1 chain in two pieces that needs a strong extra exchange", dict(  # calibrated: with the weakest one alone, the run ends at -1.867
+        family="spin1_haldane_chain", n_sites=8, J=-0.27, D_aniso=-0.103, sz_target=2, bc_x="open", vacancy_sites=(3,)
+    ), float(chain.sz_sector_energies()[4][0])
     pieces = [(0, 1), (1, 2), (2, 3)]  # and one site alone
     yield "Hubbard chain in two pieces", dict(
         family="hubbard_1d", n_sites=6, t=1.0, U=6.604, V=-0.998, n_up=1, n_down=1, vacancy_sites=(4,), bc_x="open"
@@ -124,7 +128,9 @@ class TestGroupsThatExchangeNoParticles(unittest.TestCase):
                 with self.subTest(name, solver=solver):
                     result = run_experiment(spec, solver=solver, compute_gap=False)
                     self.assertLessEqual(abs(result["observables"]["energy"] - exact), TOL * max(1.0, abs(exact)))
-                    self.assertTrue(result["certificate"]["eigenstate_quality"].startswith(("exact", "high")), result["certificate"]["eigenstate_quality"])
+                    # The fully polarized state lies below that of the S^z asked for in the one chain: 5 J + 7 D = -2.071 against -1.968.
+                    words = "wrong_sector_ground_state_missed" if "strong extra exchange" in name else ("exact", "high")
+                    self.assertTrue(result["certificate"]["eigenstate_quality"].startswith(words), result["certificate"]["eigenstate_quality"])
 
     def test_scan_through_a_point_without_hopping_between_the_layers(self):
         spec = SpinModelSpec(

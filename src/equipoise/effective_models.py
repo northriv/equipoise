@@ -1494,6 +1494,11 @@ def _dynamics_of_coupled_clusters(run: Any, exchange: np.ndarray) -> Tuple[np.nd
     return chi.transpose(0, 3, 4, 1, 2), _project_hermitian_3x3_psd(spectrum).transpose(0, 3, 4, 1, 2), doubt
 
 
+def _per_cent(part: float) -> str:
+    """A part of 1 as a percentage with two digits."""
+    return f"{float(f'{100.0 * float(part):.2g}'):g} %"
+
+
 def _same_points(given: Any, known: Any) -> bool:
     """Whether two lists of q points are the same; missing components count as zero."""
     a, b = (np.asarray(x, dtype=np.float64) for x in (given, known))
@@ -1618,7 +1623,8 @@ def cluster_perturbation_susceptibility(
       - `exchange_acts_on="moment"`: `V_inter` is already written in `mu_B` dipole units (`J_tilde = J^{ion}`).
       - `g_tensor`: by default that of the result, for a dynamics run also one for each site. For a result without one, the default is 2.
       - A Van Vleck susceptibility of the result is a polarization beside the spins. An exchange between the spins does not reach it, so it
-        is added to the dressed susceptibility; an exchange between the moments dresses it with the rest.
+        is added to the dressed susceptibility; an exchange between the moments dresses it with the rest. Ions with crystal-field levels have
+        no g tensor: every exchange couples their whole moments.
 
     Accepts:
       - Raw `(n_T, 3, 3)` or `(n_T, n_q, 3, 3)` static molar `chi_0` arrays [in `emu / mol`], complex ones too: `chi_0(q)` of a cluster
@@ -1631,7 +1637,8 @@ def cluster_perturbation_susceptibility(
         of the spectrum. For the dynamical part, the formula above is used without broadening; each line of the coupled clusters then has
         the width `eta_broadening_meV` of the run at its own energy, and in `S` its own thermal factor. The values at one frequency do not
         depend on the other frequencies of the run. At low temperature and close to the ordering, `S` next to `w = 0` needs a long
-        `t_max_meV_inv`; a warning says so where it may be wrong by more than 5 %.
+        `t_max_meV_inv`; a warning says so where it may be wrong by more than 5 %. The statistical error of a TPQ run goes on to the coupled
+        clusters, close to the ordering several times larger.
 
     The susceptibilities of the result (`chi_bare_emu_per_mol`, `chi_cpt_emu_per_mol`) are the real symmetric parts; the imaginary
     antisymmetric part of `chi_0(q)` enters the dressed response, the largest eigenvalue and the ordering temperature.
@@ -1712,15 +1719,12 @@ def cluster_perturbation_susceptibility(
                 "q_vectors differ from those of the dynamics run, and chi_0(q) of its cluster is known only there. "
                 "Leave q_vectors out, or repeat the run with these q_vectors."
             )
-        static, error, _ = run._chi_static_tensor  # from the levels or times of the run, without the broadening of its spectrum
-        chi_0 = np.moveaxis(static, 3, 1)
-        relative = np.max(error, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(static), axis=(1, 2, 3)), 1.0e-300)
-        worst = int(np.argmax(relative))
-        if relative[worst] > 0.03:
+        if not run._is_ti_cluster and len(set(run._compact_source_sites or range(n_cluster))) < n_cluster:
             warnings.append(
-                f"The times of the dynamics run are short for the temperature {float(temps[worst]):.4g} K: the static chi_0(q) may be wrong by "
-                f"{100.0 * float(relative[worst]):.0f} %. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
+                "The run has the correlations of chosen source sites only, and the sites of its cluster are not equivalent: the coupled clusters "
+                "are wrong by the difference to the mean over all sites. Repeat the run with source_sites='all'."
             )
+        chi_0 = np.moveaxis(run._chi_static_tensor[0], 3, 1)  # from the levels or times of the run, without the broadening of its spectrum
     else:
         if temperatures_K is None:
             raise ValueError("temperatures_K is required when passing a raw susceptibility ndarray.")
@@ -1904,6 +1908,8 @@ def cluster_perturbation_susceptibility(
     chi_cpt_tq_mol = np.zeros((n_t, n_q, 3, 3), dtype=np.float64)
     stoner_max = np.zeros(n_t, dtype=np.float64)
     ord_q_idx = np.zeros(n_t, dtype=np.int64)
+    error_of_chi_0 = np.zeros(chi_0.shape) if run is None else np.moveaxis(run._chi_static_tensor[1], 3, 1)
+    part = np.zeros(n_t, dtype=np.float64)  # the error of chi_0 at each temperature, as a part of its largest value
 
     if use_sublattice_rpa and j_tilde_sub_q is not None:
         g2_mat = g_sites[0] @ g_sites[0].T
@@ -1970,6 +1976,7 @@ def cluster_perturbation_susceptibility(
                     else ""
                 )
             )
+        dressed, grown = np.zeros_like(chi_0), np.zeros(chi_0.shape)
         for ti in range(n_t):
             best_lam = -1.0e30
             best_iq = 0
@@ -1983,13 +1990,25 @@ def cluster_perturbation_susceptibility(
                 denom_mat = eye3 + c0_ion @ j_tilde_q[iq]
                 if lam_q < 0.999999:
                     c_dressed = np.linalg.solve(denom_mat, c0_ion)
-                    c_herm = 0.5 * (c_dressed + c_dressed.conj().T)
-                    chi_cpt_tq_mol[ti, iq] = in_emu_per_mol(c_herm, ti)
+                    dressed[ti, iq] = 0.5 * (c_dressed + c_dressed.conj().T)
+                    chi_cpt_tq_mol[ti, iq] = in_emu_per_mol(dressed[ti, iq], ti)
+                    growth = np.abs(np.linalg.inv(denom_mat))  # an error of chi_0 grows on both sides, without limit at the ordering
+                    grown[ti, iq] = growth @ error_of_chi_0[ti, iq] @ growth.T
                 else:
                     chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
 
             stoner_max[ti] = best_lam
             ord_q_idx[ti] = best_iq
+        part, part_dressed = (
+            np.max(e, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(x), axis=(1, 2, 3)), 1.0e-300) for x, e in ((chi_0, error_of_chi_0), (dressed, grown))
+        )  # fmt: skip
+        short = int(np.argmax(np.maximum(part, part_dressed)))
+        if max(part[short], part_dressed[short]) > 0.03:
+            coupled = f", that of the coupled clusters, and S(q, w) next to w = 0, by {_per_cent(part_dressed[short])}" if part_dressed[short] > 0.0 else ""
+            warnings.append(
+                f"The times of the dynamics run are short for the temperature {float(temps[short]):.4g} K: the static chi_0(q) may be wrong by "
+                f"{_per_cent(part[short])}{coupled}. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
+            )
 
     # Estimate mean-field / CPT Néel ordering temperature T_N^{CPT} via linear interpolation in 1 / lambda_max(T)
     # (exact for Curie-Weiss 1/lambda(T) ~ T/T_N). Return None if T_N lies outside [T.min(), T.max()].
@@ -2025,6 +2044,11 @@ def cluster_perturbation_susceptibility(
             + tn_note
             + "; paramagnetic RPA breaks down in the ordered phase."
         )
+        if stoner_max[bad_i] * (1.0 - part[bad_i]) < 1.0:
+            msg += (
+                f" But the times of the dynamics run are short for this temperature: chi_0(q) may be wrong by {_per_cent(part[bad_i])}, and the "
+                "clusters may not order at all. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
+            )
         warnings.append(msg)
         if strict:
             raise ProjectionRefusalError(msg)
@@ -2045,7 +2069,7 @@ def cluster_perturbation_susceptibility(
         if doubt[worst] > 0.03:
             warnings.append(
                 f"The times of the dynamics run up to {float(run.times_meV_inv[-1]):.3g} meV^-1 are short for the temperature {float(temps[worst]):.4g} K: "
-                f"next to w = 0, S(q, w) of the coupled clusters may be wrong by {100.0 * float(doubt[worst]):.0f} % of its largest value"
+                f"next to w = 0, S(q, w) of the coupled clusters may be wrong by {_per_cent(doubt[worst])} of its largest value"
                 f"{' or more' if doubt[worst] > 0.3 else ''}. Use a longer t_max_meV_inv."
             )
 

@@ -908,6 +908,27 @@ class TestOtherSpectra(unittest.TestCase):
                     self.assertLess(np.minimum(np.abs(followed - amplitude), np.abs(followed + amplitude)).max(), 1.0e-9)
                     self.assertGreater(np.abs(followed - amplitude).max(), 1.0)
 
+    def test_lines_of_three_fermions(self):
+        """
+        With a large kappa, 17 % of the spectrum lies above the lines of one fermion after the flux quench. The step of the times has to keep the
+        images of these lines away, too: with few times asked for, it is divided.
+        """
+        model = eq.KitaevHoneycombModel(3, 3, jx=0.12, jy=-0.1, jz=-0.09, kappa=1.0)
+        k0, k1, a, b, u = self.flux_quench(model)
+        lines, _, weights, _ = self.quench_by_hand(k0, k1, a, b, u)
+        one = np.min(lines) + 2.0 * np.max(np.linalg.eigvalsh(1j * k1))
+        self.assertGreater(np.sum(weights[lines > one + 1.0e-6]), 0.15)
+        omegas = np.linspace(-1.0, 9.0, 501)
+        spectrum = (0.08 / np.pi / ((omegas[:, None] - lines) ** 2 + 0.08**2)) @ weights
+        for n_times in (9, 400):
+            found = model.dynamical_structure_factor(omegas, n_times=n_times)["s_local"]
+            self.assertLess(np.max(np.abs(found - spectrum)) / np.max(spectrum), 1.05 * math.exp(-4.0))  # analytic: what the last time leaves
+        t = np.linspace(0.0, 50.0, 8 * math.ceil(50.0 / 8.0 * (10.0 + 4.0) / (2.0 * np.pi)) + 1)  # negative control: the step for the lines of one fermion
+        c = (np.exp(-1j * np.outer(t, lines)) @ weights) * np.exp(-0.08 * t) * t[1]
+        c[[0, -1]] *= 0.5
+        folded = np.real(np.exp(1j * np.outer(omegas, t)) @ c) / np.pi
+        self.assertGreater(np.max(np.abs(folded - spectrum)) / np.max(spectrum), 2.0 * math.exp(-4.0))
+
     def test_sign_of_the_correlations_in_three_dimensions(self):
         """The same for the hyperhoneycomb model, whose states are too many: L(t) is a smooth function, and its values do not depend on the list of times."""
         model = eq.KitaevHyperhoneycomb3D(2, 2, 2, jx=0.354, jy=0.313, jz=-1.0)
@@ -949,17 +970,19 @@ class TestOtherSpectra(unittest.TestCase):
     def test_frequency_windows_of_two_comparisons(self):
         """A comparison of spectra says nothing if the lines lie outside of its window."""
         module = importlib.import_module("equipoise.analytic_continuation")
-        with mock.patch.object(module, "solve_finite_t_anderson_impurity", wraps=module.solve_finite_t_anderson_impurity) as called:
-            wide = eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=-10.0, eta_broadening_meV=0.25)
-        self.assertLessEqual(np.max(np.diff(called.call_args.kwargs["omegas_meV"])), 0.25 / 5.0 + 1.0e-9)
-        self.assertGreater(wide["exact_zero_moment"], 0.95)
-        self.assertTrue(wide["resolves_model_change"]["nevanlinna"] and wide["resolves_model_change"]["pade"])
+        for level in (-10.0, -2.0):  # the lines of the impurity lie at about `level` and `level` + U
+            with mock.patch.object(module, "solve_finite_t_anderson_impurity", wraps=module.solve_finite_t_anderson_impurity) as called:
+                wide = eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=level, eta_broadening_meV=0.25)
+            self.assertLessEqual(np.max(np.diff(called.call_args.kwargs["omegas_meV"])), 0.25 / 5.0 + 1.0e-9)
+            self.assertGreater(wide["exact_zero_moment"], 0.95)
+            self.assertTrue(level == -2.0 or (wide["resolves_model_change"]["nevanlinna"] and wide["resolves_model_change"]["pade"]))
         self.assertLess(eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=-10.0, w_max_meV=6.0)["exact_zero_moment"], 0.1)
         for kw, reach in (
             ({}, 5.0),
             (dict(U_f_meV=160.0, t_bath_meV=40.0, V_hyb_meV=18.0, low_temperature_K=2.0), 80.0),
             (dict(U_f_meV=4.0, V_hyb_meV=12.0), 15.0),  # the lines of the impurity lie at about +-V
             (dict(U_f_meV=4.0, t_bath_meV=6.0, V_hyb_meV=9.0), 15.0),
+            (dict(U_f_meV=4.0, t_bath_meV=12.0, V_hyb_meV=6.0), 24.0),  # those of the bath at +-2 t
         ):
             with mock.patch.object(eq.dmft, "solve_finite_t_anderson_impurity", wraps=eq.dmft.solve_finite_t_anderson_impurity) as called:
                 result = eq.compare_finite_t_impurity_with_zero_t_lanczos(**kw)

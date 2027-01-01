@@ -3073,6 +3073,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     )
     of_nucleus = nmr["form_factor_matrix"] * (nmr["nmr_inv_t1_s_inv"] / max(float(np.sum(nmr["form_factor_perp"])), 1.0e-300))
     kernels = np.stack([of_sensor, of_nucleus])  # (2, n_q, 3, 3)
+    seen = np.real(np.sum(kernels, axis=1))  # the weights of the components of one moment
     if (not is_mag_mom) and g_res_mat is not None:
         kernels = np.einsum("ia,kqij,jb->kqab", g_res_mat, kernels, g_res_mat)
 
@@ -3085,11 +3086,18 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         if dyn._slow_couplings_meV is not None:  # a default broadening
             from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
 
-            for name, resolution in zip(("sensor", "nucleus"), from_the_run[1]):
+            for name, resolution, weights in zip(("sensor", "nucleus"), from_the_run[1], seen):
                 if name == "nucleus" and hyperfine_bonds is None and dyn.nmr_inv_t1_s_inv is not None:
                     continue  # the run itself has warned
                 message = _warn_if_the_broadening_sets_the_rate(
-                    resolution, t_arr, dyn._eta_of_the_rates, dyn._slow_couplings_meV, f"Relaxation of the {name}"
+                    resolution,
+                    t_arr,
+                    dyn._eta_of_the_rates,
+                    dyn._slow_couplings_meV,
+                    f"Relaxation of the {name}",
+                    seen=weights,
+                    # A nucleus with one bond sees the fluctuations of single sites, the others correlations of a source site with all sites.
+                    sites=getattr(dyn, "_compact_source_sites", None) if name == "nucleus" and hyperfine_bonds is None else None,
                 )
                 if message is not None:
                     bridge_warnings.append(message)

@@ -220,6 +220,24 @@ class TestTjObjects(unittest.TestCase):
                 found = compute_tj_dynamical_response(m, q, np.linspace(0.1, 4.0, 5))
                 np.testing.assert_allclose(found["static_structure_factor"], want, atol=1e-9)
 
+    def test_lattice_with_given_positions(self) -> None:
+        """Positions given for a lattice are those of the object and of the specification made from it again: S(q) at a general q depends on them."""
+        from equipoise.tj_model import compute_tj_dynamical_response
+
+        places = [[0.0, 0.0], [1.3, 0.1], [2.1, -0.2]]
+        q = np.array([[0.9, 0.4], [2.3, -0.6]])
+        found = {}
+        for name, given in (("given", {"site_positions": places}), ("by default", {})):
+            spec = SpinModelSpec("tj_lattice", l1=3, l2=1, t=1.0, J=0.4, n_up=1, n_down=1, **given)
+            model = spec.to_tj_model()
+            for way, m in (("specification", spec), ("object", model), ("back", model.to_spec())):
+                found[name, way] = compute_tj_dynamical_response(m, q, np.linspace(0.1, 4.0, 5))["static_structure_factor"]
+            np.testing.assert_allclose(np.asarray(model.to_spec().to_tj_model().positions)[:, :2], places if given else [[i, 0.0] for i in range(3)], atol=1e-12)
+        for (name, way), values in found.items():
+            with self.subTest(positions=name, model=way):
+                np.testing.assert_allclose(values, found[name, "specification"], atol=1e-10)
+        self.assertGreater(np.abs(found["given", "back"] - found["by default", "back"]).max(), 0.01)  # negative control
+
     def test_field_handed_back_to_a_specification(self) -> None:
         """An object has the field on its spins along x and z. A specification made from it has the given field, or a changed one on the given axes."""
         spec = SpinModelSpec("tj_lattice", l1=3, l2=1, t=2.0, J=1.5, mu_b=MU_B, B_cubic=tuple(FIELD), metadata={"g_tensor_override": G.tolist()})

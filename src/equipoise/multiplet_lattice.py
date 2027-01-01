@@ -93,6 +93,8 @@ from .thermo_dynamics import (
     _resolution_of_lines,
     _project_hermitian_3x3_psd,
     _slow_couplings_of_low_levels,
+    _SlowCouplings,
+    _Unrelaxed,
     _warn_if_the_broadening_sets_the_rate,
     run_finite_t_spin_dynamics,
 )
@@ -698,7 +700,7 @@ class MultiLevelCEFLatticeResult:
     converged: bool = True
     warnings: Tuple[str, ...] = ()
     _eta_of_the_rates: float | None = None  # broadening that relaxation rates need, also in a run without a rate (exact_lehmann)
-    _slow_couplings_meV: Tuple[float, float, int, int] | None = None  # only with a default broadening, as in FiniteTDynamicsResult
+    _slow_couplings_meV: _SlowCouplings | None = None  # only with a default broadening, as in FiniteTDynamicsResult
     _source: Any = field(default=None, repr=False, compare=False)  # has the spectrum at other frequencies: the lattice, or its dynamics run
 
     def _rates_of_kernels(self, kernels: np.ndarray, omegas_meV: Sequence[float]) -> Tuple[np.ndarray, List[_Resolution]] | None:
@@ -1946,10 +1948,11 @@ class LocalMultipletExpansion:
             # Default broadening: 0.2 J for the largest coupling J between the ions. The spectrum needs a frequency grid that reaches to the
             # crystal-field levels and keeps at least 0.8 % of this range. 1 / T1 is a sum over the levels at a single frequency: 0.2 J for
             # the coupling that decides the relaxation.
-            slow, alone, group, factor = 0.0, 0, 1, 1.0
+            slow, group, factor = 0.0, 1, 1.0
+            unrelaxed: Tuple[_Unrelaxed, ...] = ()
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                slow, _, alone, group = _slow_couplings_of_low_levels(ext)
+                slow, _, unrelaxed, group = _slow_couplings_of_low_levels(ext)
                 slow, factor = min(_coupling_of_low_levels(ext), slow), _EnergyScales.of(ext).factor
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
@@ -2134,8 +2137,9 @@ class LocalMultipletExpansion:
                             _resolution_of_lines(*(x["inv_t1_s_inv"] for x in (t1_d, broader, finer))),
                             temps,
                             eta_rate,
-                            (slow, 0.0, alone, group),
+                            (slow, 0.0, unrelaxed, group),
                             "LocalMultipletExpansion.solve (exact_lehmann)",
+                            seen=t1_d["form_factor_of_one_moment"],
                         )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)
                     nmr_t1t = np.asarray(t1_d["inv_t1_T_s_inv_K_inv"], dtype=np.float64)
@@ -2201,7 +2205,7 @@ class LocalMultipletExpansion:
             nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
             nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None else None),
             _eta_of_the_rates=(eta_rate if want_dyn else None),
-            _slow_couplings_meV=((slow, 0.0, alone, group) if want_dyn and eta_broadening_meV is None else None),
+            _slow_couplings_meV=((slow, 0.0, unrelaxed, group) if want_dyn and eta_broadening_meV is None else None),
             _source=(self if want_dyn else None),
             dynamics_method_used=("exact_multilevel_lehmann" if want_dyn else None),
             backend_used="python_exact_ed",

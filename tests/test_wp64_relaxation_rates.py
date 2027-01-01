@@ -194,7 +194,7 @@ class TestRelaxationRates(unittest.TestCase):
         extracted = eq.LocalMultipletExpansion(quartet, **pair).to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
         in_a_field = dataclasses.replace(extracted, onsite_ops_meV={site: 0.2 * x + 1.2 * z for site in range(2)})
         self.assertAlmostEqual(thermo_dynamics._slow_couplings_of_low_levels(in_a_field)[0], 0.2, places=9)
-        self.assertEqual(thermo_dynamics._slow_couplings_of_low_levels(extracted)[2], 2)  # negative control: without the field nothing does
+        self.assertEqual(len(thermo_dynamics._slow_couplings_of_low_levels(extracted)[2]), 2)  # negative control: without the field nothing does
 
     def test_weakly_joined_groups(self):
         """
@@ -381,7 +381,7 @@ class TestRelaxationRates(unittest.TestCase):
         for *resolution, couplings, group, words, temperature in rows:
             with self.subTest(resolution=resolution, couplings=couplings, group=group), warnings.catch_warnings(record=True) as seen:
                 warnings.simplefilter("always")
-                text = warn(thermo_dynamics._Resolution(*map(np.array, resolution)), temperatures, 0.3, (*couplings, 0, group), "caller")
+                text = warn(thermo_dynamics._Resolution(*map(np.array, resolution)), temperatures, 0.3, (*couplings, (), group), "caller")
                 self.assertEqual([str(w.message) for w in seen], [] if words is None else [text])
                 if words is not None:
                     self.assertIn(words, text)
@@ -390,6 +390,7 @@ class TestRelaxationRates(unittest.TestCase):
                     for other in {small, few, tails, ended} - {words}:
                         self.assertEqual(other in text, (words, other) == (few, small), text)
         # With three spins that nothing relaxes: whatever the exponent, unless the rate is zero. What else is said is about the other spins.
+        free = tuple(thermo_dynamics._Unrelaxed(site, np.eye(3), math.inf) for site in (0, 2, 5))
         for exponents, couplings, words in (
             ((-0.1, 0.1), (1.0, 0.0), []),
             ((-0.9, -0.9), (0.0, 0.0), []),
@@ -400,7 +401,7 @@ class TestRelaxationRates(unittest.TestCase):
             with self.subTest(exponents=exponents, couplings=couplings), warnings.catch_warnings(record=True) as seen:
                 warnings.simplefilter("always")
                 resolution = thermo_dynamics._Resolution(np.array(exponents), -np.array(exponents), np.ones(2))
-                text = warn(resolution, temperatures, 0.3, (*couplings, 3, 20), "caller")
+                text = warn(resolution, temperatures, 0.3, (*couplings, free, 20), "caller")
                 expected = [] if words is None else [RELAXED_BY_NOTHING.format(3), *words]
                 self.assertEqual([word in str(w.message) for word, w in zip(expected, seen)], [True] * len(expected))
                 self.assertEqual(" ".join(str(w.message) for w in seen) or None, text)
@@ -432,8 +433,11 @@ class TestRelaxationRates(unittest.TestCase):
         )
         for spec, alone in rows:
             with self.subTest(spec=spec.family, alone=alone, sites=spec.n_sites):
-                self.assertEqual(scales_of(spec).alone, alone)
-                self.assertEqual(scales_of(spec).slow_couplings[2], alone)
+                found = scales_of(spec).slow_couplings[2]
+                self.assertEqual(len(found), alone)
+                for spin in found:  # no level was left out, and the neighbours of these Ising-like spins are constant too: all directions
+                    np.testing.assert_allclose(spin.directions, np.eye(3), atol=1.0e-12)
+                    self.assertEqual(spin.below, math.inf)
         for field, share in ((0.0, 1.0), (0.3, 0.66), (1.5, 0.0)):  # analytic: exp(-h^2 / 2 eta^2) with the default eta of 0.325 meV
             for route in ("exact", "symmetry", "gates") if HAS_CPP else ("exact", "symmetry"):
                 with self.subTest(field=field, route=route):
@@ -443,6 +447,80 @@ class TestRelaxationRates(unittest.TestCase):
                         free = rate
                     self.assertAlmostEqual(rate / free, share, delta=0.02)
                     self.assertEqual([RELAXED_BY_NOTHING.format(2) in text for text in seen], [True] if share else [], seen)
+
+    def test_directions_and_sites_that_nothing_relaxes(self):
+        """
+        An Ising-like spin keeps the component along its axis. The others turn in the exchange field of its neighbours, which relaxes them if
+        the neighbours are not constant themselves. So the message about spins that nothing relaxes depends on the components and sites that
+        the rate contains: for an isotropic hyperfine coupling, on the direction of the field. Own levels tell which spin components have
+        only sharp lines: those that commute with H, and those with no more frequencies than a constant neighbourhood can have.
+        """
+        z, tilted = np.array([0.0, 0.0, 1.0]), np.array([1.0, 2.0, 2.0]) / 3.0
+        ring, ising = [(i, (i + 1) % 5, np.eye(3)) for i in range(5)], np.diag([0.0, 0.0, 1.0])
+        clusters = {
+            "an Ising bond to a ring": (6, [*ring, (0, 5, np.outer(z, z))], {5: np.outer(z, z)}),
+            "the same, tilted": (6, [*ring, (0, 5, 0.7 * np.outer(tilted, tilted))], {5: np.outer(tilted, tilted)}),
+            "a free spin and a ring": (6, ring, {5: np.eye(3)}),
+            "an Ising chain": (5, [(i, i + 1, ising) for i in range(4)], {i: np.eye(3) for i in range(5)}),
+            "an Ising chain next to a ring": (6, [*[(i, (i + 1) % 3, np.eye(3)) for i in range(3)], (2, 3, ising), (3, 4, ising), (4, 5, ising)],
+                                              {3: ising, 4: np.eye(3), 5: np.eye(3)}),
+        }  # fmt: skip
+        for name, (n, bonds, expected) in clusters.items():
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=n, custom_bonds=bonds)
+            found = {spin.site: spin.directions for spin in scales_of(spec).unrelaxed}
+            self.assertEqual(sorted(found), sorted(expected), name)
+            cluster = ref.SpinCluster(n, bonds)
+            levels, states = cluster.eigh()
+            gaps = np.abs(levels[None] - levels[:, None])
+            for site in range(n):
+                np.testing.assert_allclose(found.get(site, np.zeros((3, 3))), expected.get(site, np.zeros((3, 3))), atol=1.0e-9)
+                for axis in (*np.eye(3), tilted, np.array([0.0, 1.0, -1.0]) / math.sqrt(2.0)):
+                    operator = sum(axis[a] * cluster.spin(site, a) for a in range(3))
+                    weights = np.abs(states.conj().T @ operator @ states) ** 2
+                    frequencies = np.unique(np.round(gaps[weights > 1.0e-9 * np.max(weights)], 6))
+                    with self.subTest(cluster=name, site=site, axis=axis):
+                        sharp = axis @ expected.get(site, np.zeros((3, 3))) @ axis
+                        if sharp > 0.999:  # with two constant neighbours at most |+-J/2 +-J/2|
+                            self.assertLessEqual(frequencies.size, 2)
+                        elif sharp < 0.001:
+                            self.assertGreater(frequencies.size, 2)
+        hung, alone = (SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=clusters[name][1]) for name in ("the same, tilted", "a free spin and a ring"))
+        along, across, slanted = tuple(tilted), (0.0, 1.0, -1.0), (1.0, 1.0, 1.0)
+        rows = (  # the nuclei relax by the components across the field
+            (hung, along, "all", 0), (hung, across, "all", 1), (hung, slanted, "all", 1), (hung, across, [0, 1, 2], 0), (hung, across, [5], 1),
+            (hung, along, [5], 0), (alone, along, "all", 1), (alone, across, [1, 2], 0), (alone, across, [5], 1),
+        )  # fmt: skip
+        for spec, field, sources, number in rows:
+            for route in ("exact", "symmetry", "tpq") if HAS_CPP else ("exact", "symmetry"):
+                if route == "symmetry" and sources != "all":
+                    continue
+                with self.subTest(route=route, field=field, sources=sources, expected=number):
+                    options = {} if route == "symmetry" else {"source_sites": sources}
+                    result, seen = solve(route, spec, 5.0 / KB, field_direction=field, **NMR, **options)
+                    words = RELAXED_BY_NOTHING.format(number)
+                    self.assertEqual([words in text for text in seen if RELAXED_BY_NOTHING[:-15] in text], [True] * (number > 0), seen)
+                    with warnings.catch_warnings(record=True) as later:
+                        warnings.simplefilter("always")
+                        result.compute_nmr_t1("63Cu", hyperfine_T_per_muB=2.5, field_direction=field)
+                    self.assertEqual(sum(words in str(w.message) for w in later), int(number > 0))
+        # A hyperfine coupling to given neighbours contains the correlations between all sites.
+        result, seen = solve("exact", alone, 5.0 / KB, nmr_isotope="63Cu", hyperfine_bonds=[([0.0], 2.5)], source_sites=[1, 2])
+        self.assertTrue(any(RELAXED_BY_NOTHING.format(1) in text for text in seen), seen)
+
+    def test_relaxation_through_a_level_left_out(self):
+        """
+        Spin-1 ions with an easy axis, D = -6 J: within the doublet m = +-1 the exchange is Ising-like and nothing relaxes. The level m = 0 lies
+        |D| higher; at temperatures that reach it the spins relax through it. A nucleus in a field across the axis sees the component along it.
+        """
+        spec = SpinModelSpec("spin1_haldane_chain", n_sites=3, J=1.0, D_aniso=-6.0, boundary="periodic")
+        below = [spin.below for spin in scales_of(spec).unrelaxed]
+        np.testing.assert_allclose(below, 3 * [6.0], rtol=1.0e-9)
+        for t, field, number in ((0.5, (1.0, 0.0, 0.0), 3), (1.15, (1.0, 0.0, 0.0), 3), (1.25, (1.0, 0.0, 0.0), 0), (10.0, (1.0, 0.0, 0.0), 0), (0.5, (0.0, 0.0, 1.0), 0)):
+            with self.subTest(t=t, field=field):
+                _, seen = solve("exact", spec, t / KB, field_direction=field, **NMR)
+                told = [text for text in seen if "nothing in the model relaxes" in text]
+                self.assertEqual(len(told), int(number > 0), seen)
+                self.assertTrue(all(RELAXED_BY_NOTHING.format(number) + " within their lowest levels" in text for text in told), seen)
 
     def test_couplings_between_large_groups_are_named(self):
         """
@@ -458,7 +536,7 @@ class TestRelaxationRates(unittest.TestCase):
             self.assertAlmostEqual(scales.between, between, places=9)
         original = thermo_dynamics._slow_couplings_of_low_levels
         for between in (0.2, 0.4, 0.0):  # the broadening is 0.325 meV, with typical states 0.433 meV
-            with mock.patch.object(thermo_dynamics, "_slow_couplings_of_low_levels", lambda ext, b=between: (original(ext)[0], b, 0, 20)):
+            with mock.patch.object(thermo_dynamics, "_slow_couplings_of_low_levels", lambda ext, b=between: (original(ext)[0], b, (), 20)):
                 for route in ("exact", "symmetry", "tpq", "gates") if HAS_CPP else ("exact", "symmetry"):
                     expected = int(0.0 < between < (0.433 if route == "tpq" else 0.325))
                     for options in (NMR, {}, {**NMR, "eta_broadening_meV": 0.325}):
@@ -467,7 +545,9 @@ class TestRelaxationRates(unittest.TestCase):
                             if "eta_broadening_meV" in options:
                                 self.assertIsNone(result._slow_couplings_meV)
                             else:
-                                np.testing.assert_allclose(result._slow_couplings_meV, (1.0, between, 0, 20), rtol=1.0e-9)
+                                slow, between_groups, unrelaxed, group = result._slow_couplings_meV
+                                np.testing.assert_allclose((slow, between_groups), (1.0, between), rtol=1.0e-9)
+                                self.assertEqual((unrelaxed, group), ((), 20))
                             self.assertEqual(sum(BETWEEN_GROUPS in text for text in seen), expected if options is NMR else 0, seen)
                             with warnings.catch_warnings(record=True) as later:
                                 warnings.simplefilter("always")
@@ -875,17 +955,21 @@ def dawson(x):
     return np.sum(np.exp(-((x[..., None] - 0.2 * (even[..., None] + odd)) ** 2)) / (even[..., None] + odd), axis=-1) / math.sqrt(math.pi)
 
 
-def coupled_by_hand(cluster, positions, q, t, eta, exchange, frequencies):
+def coupled_by_hand(cluster, positions, q, t, eta, exchange, frequencies, *, g=2.0, polarization=None):
     """
     Static chi_0(q), its part without the elastic line, and chi(q, w) and S(q, w) (n_w, 3, 3) of clusters coupled by J(q) = `exchange`, from the
     levels of one cluster, in units of mu_B^2. With chi_0(w) = V^dag (G - w)^-1 s V for its lines at the gaps G (s is their sign), the response
     of the coupled clusters is V^dag (G + s V J V^dag - w)^-1 s V: the eigenvalues of this matrix are their lines, Gaussians of the width eta.
+    `g` is a number, one tensor, or one for each site; `polarization` is a susceptibility without frequency dependence that the exchange
+    dresses as well, here lines at +-3e4 meV.
     """
     levels, states = cluster.eigh()
     p = np.exp(-(levels - levels[0]) / t)
     p /= np.sum(p)
     phases = np.exp(-1j * np.asarray(positions, dtype=float).reshape(cluster.n, -1) @ np.atleast_1d(q))
-    moments = [2.0 * sum(x * cluster.spin(i, a) for i, x in enumerate(phases)) / math.sqrt(cluster.n) for a in range(3)]
+    tensors = np.broadcast_to(np.asarray(g, dtype=float) if np.ndim(g) else g * np.eye(3), (cluster.n, 3, 3))
+    spins = np.array([[cluster.spin(i, a) for a in range(3)] for i in range(cluster.n)])
+    moments = np.einsum("i,iab,ibnm->anm", phases, tensors, spins) / math.sqrt(cluster.n)
     moments = np.array([states.conj().T @ m @ states for m in moments])
     moments -= np.einsum("ann,n->a", moments, p)[:, None, None] * np.eye(levels.size)
     gaps, drops = levels[None] - levels[:, None], p[:, None] - p[None]
@@ -894,6 +978,11 @@ def coupled_by_hand(cluster, positions, q, t, eta, exchange, frequencies):
     moving &= np.abs(drops) > 1.0e-300
     gap, sign = gaps[moving], np.sign(drops[moving])
     v = (np.sqrt(np.abs(drops)) * moments)[:, moving].conj().T
+    if polarization is not None:
+        strengths, axes = np.linalg.eigh(polarization)
+        axes, strengths = axes[:, strengths > 1.0e-14], strengths[strengths > 1.0e-14]
+        gap, sign = (np.concatenate([x, np.repeat([y, -y], strengths.size)]) for x, y in ((gap, 3.0e4), (sign, 1.0)))
+        v = np.concatenate([v, *2 * [(axes * np.sqrt(0.5 * 3.0e4 * strengths)).T]])
     lines, modes = np.linalg.eig(np.diag(gap) + sign[:, None] * (v @ exchange @ v.conj().T))
     assert np.max(np.abs(lines.imag)) < 1.0e-6 and np.min(np.abs(lines.real)) > 1.0e-9  # not beyond the order
     lines, parts = lines.real, np.einsum("am,mb->mab", v.conj().T @ modes, np.linalg.inv(modes) @ (sign[:, None] * v))

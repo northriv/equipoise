@@ -80,6 +80,7 @@ from .single_ion import _expm1c
 from .stm import _cpp, scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
     FiniteTDynamicsResult,
+    _broadened_kms_residual,
     _build_local_observable_site_ops,
     _compute_si_moriya_nmr_t1,
     _default_frequencies,
@@ -92,6 +93,7 @@ from .thermo_dynamics import (
     _warn_if_lines_are_folded,
     _warn_if_sources_are_too_few_for_chi,
     _warn_if_the_broadening_sets_the_rate,
+    _with_detailed_balance,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -2359,11 +2361,13 @@ def run_tpq_dynamical_correlations(
     Unlike Barthel TFD MPS evolution, `run_tpq_dynamical_correlations` is completely insensitive to
     2D periodic torus entanglement and frustration (`P <= 22` in C++20) and avoids single-state
     thermal energy-variance broadening.  KMS detailed balance `S(q, -omega) = exp(-beta omega) S(-q, +omega)`
-    is *not* exact here: it holds only up to the cTPQ sampling error (which falls off as
+    does *not* come out exactly: it holds only up to the cTPQ sampling error (which falls off as
     `1 / sqrt(n_samples * d_eff)`, with `d_eff` the thermally accessible dimension, so it is largest at
     low `T`) plus the finite-window broadening.  `detailed_balance_max_rel_error` reports the measured
     residual of the broadened raw spectra; compare against `exact_lehmann_dynamical_spin_correlations`
-    on the same time window to separate the two.
+    on the same time window to separate the two.  At high temperature this error would hide `chi''`, which is a small
+    difference there. Above `k_B T = 5 / t_max` the correlations `C(q, t)` of the result therefore keep only the anticommutator of
+    the samples and satisfy detailed balance; the site-resolved ones are those of the samples.
     The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
     """
     t0 = time.perf_counter()
@@ -2585,6 +2589,13 @@ def run_tpq_dynamical_correlations(
                 gw_ten_qt[ti, a_tgt, b_src] = acc_ab / float(n_src)
                 gw_ten_neg_qt[ti, a_tgt, b_src] = acc_neg_ab / float(n_src)
 
+    # Detailed balance as it comes out of the sampling, then the correlations that satisfy it
+    db_err, ten_kms_err = (
+        _broadened_kms_residual(np.stack([gw_ten_qt[:, ax, ax] for ax in axes], axis=1), temps, times, omegas, qs, float(eta_val))
+        for axes in (comp_idxs, (0, 1, 2))
+    )
+    gw_ten_qt, gw_ten_neg_qt = _with_detailed_balance(gw_ten_qt, gw_ten_neg_qt, times, temps)
+
     gw_qt_sel = np.stack([gw_ten_qt[:, ax, ax] for ax in comp_idxs], axis=1)
     gw_qt_neg_sel = np.stack([gw_ten_neg_qt[:, ax, ax] for ax in comp_idxs], axis=1)
     gw_st_sel = np.stack([gw_ten_st[:, ax, ax] for ax in comp_idxs], axis=1)
@@ -2606,7 +2617,7 @@ def run_tpq_dynamical_correlations(
         else np.zeros((3, 3), dtype=np.float64)
     )
     vv_diag = np.array([float(vv_full33[ax, ax]) for ax in comp_idxs], dtype=np.float64)
-    gw_qw, sqw_c, chi_im, chi_sum, db_err = _wightman_time_to_frequency_spectra(
+    gw_qw, sqw_c, chi_im, chi_sum, _ = _wightman_time_to_frequency_spectra(
         wightman_qt=gw_qt_sel,
         temperatures_K=temps,
         times_meV_inv=times,
@@ -2617,7 +2628,7 @@ def run_tpq_dynamical_correlations(
         wightman_neg_qt=gw_qt_neg_sel,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
-    sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
+    sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, _, chi_static = _wightman_tensor_time_to_frequency_spectra(
         wightman_tensor_qt=gw_ten_qt,
         temperatures_K=temps,
         times_meV_inv=times,
@@ -2666,7 +2677,13 @@ def run_tpq_dynamical_correlations(
         )
         if default_eta:
             _warn_if_the_broadening_sets_the_rate(
-                t1_d["resolution"], temps, eta_rate, scales.slow_couplings, "run_tpq_dynamical_correlations"
+                t1_d["resolution"],
+                temps,
+                eta_rate,
+                scales.slow_couplings,
+                "run_tpq_dynamical_correlations",
+                seen=t1_d["form_factor_of_one_moment"],
+                sites=srcs if hyperfine_bonds is None else None,
             )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
