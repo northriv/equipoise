@@ -1101,16 +1101,17 @@ def _warn_if_sources_are_too_few_for_chi(
     )
 
 
-def _slow_couplings_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> Tuple[float, float]:
+def _slow_couplings_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> Tuple[float, float, int]:
     """
-    The weakest coupling J [meV] between the low levels of the sites that decides how fast the spins relax, and the weakest one between
-    groups of more than eight sites (`_slow_couplings`).
+    The weakest coupling J [meV] between the low levels of the sites that decides how fast the spins relax, the weakest one between groups
+    of more than eight sites (`_slow_couplings`), and the number of sites that nothing relaxes: without any coupling, or Ising-like
+    without anything that changes the component that the exchange contains.
 
     Of every site, the levels count that lie no higher above the lowest one than the exchange reaches (at least the lowest two), so the
     result does not depend on crystal-field levels far above. J is that of J S_i.S_j, or the largest component of an anisotropic exchange.
     Where a spin feels almost only one component (Ising-like), this component changes only by the second largest one, or by a field or a
     splitting of the site across it, unless the field along it is stronger than all of its exchange fields. If nothing changes it (less
-    than a thousandth of J), no broadening is the right one, and the exchange counts like an isotropic one. Up to 1e-6 meV nothing counts
+    than a thousandth of J), no broadening is the right one: the exchange counts like an isotropic one. Up to 1e-6 meV nothing counts
     as a coupling, as in `_EnergyScales`: it is what rounding leaves of an exchange that vanishes between the low levels.
     """
     d, n_sites = int(ext.local_space.dim), int(ext.num_sites)
@@ -1155,18 +1156,22 @@ def _slow_couplings_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> Tuple[f
         free = [op - np.eye(d) * np.trace(op) / d for op in ops]
         add(sites, strength, [d] * len(sites), [strength * op.reshape(1, -1) / max(float(np.linalg.norm(op)), 1.0e-300) for op in free])
 
-    slow, between = _slow_couplings(n_sites, bonds)
+    slow, between, alone = _slow_couplings(n_sites, bonds)
     for site in np.flatnonzero(strongest > 0.0):
         weights, operators = np.linalg.eigh(seen[site])
         changes = float(strongest[site]) * math.sqrt(max(0.0, float(weights[-2] / weights[-1])))
+        across = 0.0
         if site in ext.onsite_ops_meV:
             strong, own = operators[:, -1].reshape(d, d), ext.onsite_ops_meV[site]  # `strong` has the norm 1
+            across = float(np.linalg.norm(own @ strong - strong @ own))
             along = abs(np.vdot(strong, own)) / math.sqrt(n_low[site] * (n_low[site] ** 2 - 1) / 12.0)
             if along <= exchange_field[site]:
-                changes = max(changes, float(np.linalg.norm(own @ strong - strong @ own)))
+                changes = max(changes, across)
         if changes > 1.0e-3 * strongest[site]:
             slow = min(slow, changes)
-    return slow, between
+        elif across <= 1.0e-3 * strongest[site]:
+            alone += 1
+    return slow, between, alone
 
 
 @dataclass(frozen=True)
@@ -1179,6 +1184,7 @@ class _EnergyScales:
     typical: float  # the scale of the default frequency range
     slow: float  # the weakest coupling that decides how fast the spins relax (`_slow_couplings`); 0 if nothing couples them
     between: float = 0.0  # the weakest coupling between groups of more than eight spins; 0 if there are no such groups
+    alone: int = 0  # how many spins nothing relaxes
 
     @property
     def factor(self) -> float:
@@ -1193,8 +1199,8 @@ class _EnergyScales:
         return max(self.coupling, min(1.0, self.levels / 75.0))
 
     @property
-    def slow_couplings(self) -> Tuple[float, float]:
-        return self.slow, self.between
+    def slow_couplings(self) -> Tuple[float, float, int]:
+        return self.slow, self.between, self.alone
 
     @classmethod
     def of(cls, ext: Any) -> "_EnergyScales":
@@ -1209,6 +1215,7 @@ class _EnergyScales:
                 typical=max(largest, levels),
                 slow=float(ext.slow_couplings_meV[0]),
                 between=float(ext.slow_couplings_meV[1]),
+                alone=int(ext.slow_couplings_meV[2]),
             )
         at_site = [0.0] * int(ext.num_sites)
         largest = 0.0
@@ -1226,7 +1233,7 @@ class _EnergyScales:
         d = int(ext.local_space.dim)
         # S_i.S_j spans s (2 s + 1) = d (d - 1) / 2. The factor 1.5 was measured on twelve small spin lattices (0.5 to 1.48).
         coupling = largest / (0.5 * d * (d - 1))
-        slow, between = _slow_couplings_of_low_levels(ext)
+        slow, between, alone = _slow_couplings_of_low_levels(ext)
         return cls(
             coupling=coupling,
             levels=levels,
@@ -1234,6 +1241,7 @@ class _EnergyScales:
             typical=float(ext.energy_scale_typical_meV),
             slow=min(coupling, slow),
             between=min(coupling, between),
+            alone=alone,
         )
 
     def time_grid(
@@ -1316,7 +1324,7 @@ def _warn_if_the_broadening_sets_the_rate(
     exponent: np.ndarray,
     temperatures_K: np.ndarray,
     eta: float,
-    couplings: Tuple[float, float],
+    couplings: Tuple[float, float, int],
     caller_name: str,
     *,
     stacklevel: int = 3,
@@ -1335,43 +1343,53 @@ def _warn_if_the_broadening_sets_the_rate(
     decides the rate: for a ring of eight spins at T = 5 J the rate with eta = J is a third smaller than with eta = J / 3, with eta = 3 J
     it is 3.4 times smaller. Larger than the second one, that between chains or layers of more than eight spins: for two rings of six at
     T >= J with a coupling of J / 10 between them the rate with eta = J / 3 is 3.5 to 5 times smaller than with eta = J / 30.
+
+    The third one is the number of spins that nothing relaxes. Their part of the rate is that of the broadening alone, whatever the
+    exponent: for spins without exchange it passes through zero where the broadening reaches the lines at the field.
     """
-    slow, between = couplings
+    slow, between, alone = couplings
     size = np.abs(np.where(np.isfinite(exponent), exponent, 0.0))
     worst = int(np.argmax(size))
     unresolved = 0.0 < slow < float(eta)
-    if size[worst] <= 0.7 and not unresolved and not 0.0 < between < float(eta):
-        return None
-    import warnings as _warnings
-
     advice_for = "about {0:.3g} meV: {1} eta_broadening_meV of about {2:.2g}.".format
-    if size[worst] <= 0.7 and not unresolved:
-        text = (
+    texts = []
+    if alone and np.any(np.isfinite(exponent)):  # a rate of zero far away from all lines is right
+        texts.append(
+            f"{caller_name}: nothing in the model relaxes {alone} of its spins (no exchange with another one, or only an Ising exchange with "
+            f"nothing across its axis). Their part of the relaxation rate 1 / T1 is set by the default broadening eta = {float(eta):.3g} meV, "
+            "not by the model. Leave these spins out, or give the width of their levels in the material as eta_broadening_meV."
+        )
+    if unresolved or (size[worst] > 0.7 and not texts):
+        if unresolved or -1.05 <= exponent[worst] < 0.0 < slow < 2.0 * float(eta):
+            advice = "The couplings that decide the rate are " + advice_for(slow, "use an", 0.3 * slow)
+        elif exponent[worst] < -1.05:
+            advice = (
+                "No line lies near the frequency of the rate (about zero): this is what the end of the time window leaves of the lines. Use "
+                "t_max_meV_inv and eta_broadening_meV with a product of 5 or more."
+            )
+        elif exponent[worst] < 0.0:
+            advice = (
+                "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
+            )
+        else:
+            advice = "The rate is that of the tails of lines at higher frequencies. Compare several smaller values of eta_broadening_meV."
+        texts.append(
+            f"{caller_name}: the relaxation rate 1 / T1 is set by the default broadening eta = {float(eta):.3g} meV, not by the model: at "
+            f"T = {float(temperatures_K[worst]):.4g} K it changes like eta^({float(exponent[worst]):.2g}). {advice}"
+        )
+    elif 0.0 < between < float(eta):
+        texts.append(
             f"{caller_name}: the default broadening eta = {float(eta):.3g} meV of the relaxation rate 1 / T1 does not resolve the couplings "
             "between the chains or layers of this lattice. They can make 1 / T1 larger, above all between chains at high temperature. "
             "They are " + advice_for(between, "compare with an", 0.3 * between)
         )
+    if not texts:
+        return None
+    import warnings as _warnings
+
+    for text in texts:
         _warnings.warn(text, UserWarning, stacklevel=stacklevel)
-        return text
-    if unresolved or -1.05 <= exponent[worst] < 0.0 < slow < 2.0 * float(eta):
-        advice = "The couplings that decide the rate are " + advice_for(slow, "use an", 0.3 * slow)
-    elif exponent[worst] < -1.05:
-        advice = (
-            "No line lies near the frequency of the rate (about zero): this is what the end of the time window leaves of the lines. Use "
-            "t_max_meV_inv and eta_broadening_meV with a product of 5 or more."
-        )
-    elif exponent[worst] < 0.0:
-        advice = (
-            "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
-        )
-    else:
-        advice = "The rate is that of the tails of lines at higher frequencies. Compare several smaller values of eta_broadening_meV."
-    text = (
-        f"{caller_name}: the relaxation rate 1 / T1 is set by the default broadening eta = {float(eta):.3g} meV, not by the model: at "
-        f"T = {float(temperatures_K[worst]):.4g} K it changes like eta^({float(exponent[worst]):.2g}). {advice}"
-    )
-    _warnings.warn(text, UserWarning, stacklevel=stacklevel)
-    return text
+    return " ".join(texts)
 
 
 def _default_frequencies(reach: float, eta: float, highest: float = math.inf) -> np.ndarray:
@@ -2255,7 +2273,7 @@ class FiniteTDynamicsResult:
     nmr_eta_broadening_meV: float | None = None
     # With a default broadening: the weak couplings that matter for the relaxation rates (`_EnergyScales`), for the warning of `compute_nmr_t1`
     _slow_couplings_meV: Tuple[float, float] | None = None
-    # Static susceptibility at every q (real symmetric part, without the Van Vleck part) and its estimated error, (n_T, 3, 3, n_q)
+    # Static susceptibility at every q (Hermitian in ab, without the Van Vleck part) and its estimated error, (n_T, 3, 3, n_q)
     _chi_static_tensor: Tuple[np.ndarray, np.ndarray] | None = None
 
     @property
@@ -2689,9 +2707,10 @@ def _wightman_tensor_time_to_frequency_spectra(
     half-endpoint trapezoidal Fourier integral — strictly Hermitian at every `(T, q, w)` and
     projected onto 3x3 Hermitian positive-semidefinite matrices `S(q, w; T) >= 0`!
 
-    `chi_static` holds the real symmetric part of the static susceptibility at every q and its estimated error, both `(n_T, 3, 3, n_q)`, in
-    the unit of the correlations per meV and without the Van Vleck part. It comes from the times (`_static_susceptibility`), because the
-    broadening of the spectrum raises the part of lines at a few times its width, by up to 28 %.
+    `chi_static` holds the static susceptibility at every q, a Hermitian matrix in ab, and its estimated error, both `(n_T, 3, 3, n_q)`, in
+    the unit of the correlations per meV and without the Van Vleck part. Its imaginary part is not zero for clusters without inversion, for
+    instance with a Dzyaloshinskii-Moriya exchange. It comes from the times (`_static_susceptibility`), because the broadening of the
+    spectrum raises the part of lines at a few times its width, by up to 28 %.
     """
     n_t, _, _, n_q, _ = wightman_tensor_qt.shape
 
@@ -2727,14 +2746,18 @@ def _wightman_tensor_time_to_frequency_spectra(
     chi_im_ten = 0.5 * (sqw_ten - np.swapaxes(sqw_neg, 1, 2))
 
     # Static isothermal susceptibility. With detailed balance, S_{ba}(-q, -w) = exp(-beta w) S_{ab}(q, w), it is the integral of
-    # [S_{ab}(q, w) + S_{ba}(-q, -w)] tanh(beta w / 2) / w, and in time the second term is the conjugate of C_{ab}(-q, t). The real symmetric
-    # part is therefore the mean over q and -q and over ab and ba.
+    # [S_{ab}(q, w) + S_{ba}(-q, -w)] tanh(beta w / 2) / w, and in time the second term is the conjugate of C_{ab}(-q, t). The real
+    # part is symmetric in ab: the mean over q and -q and over ab and ba. The imaginary part is antisymmetric in ab and in q.
     static = _static_susceptibility(wightman_tensor_qt, times_meV_inv, temperatures_K)
     if wightman_tensor_neg_qt is not None:
         static_neg = _static_susceptibility(wightman_tensor_neg_qt, times_meV_inv, temperatures_K)
+        odd = np.imag(wightman_tensor_qt - wightman_tensor_neg_qt)
     else:
         static_neg = (static[0][..., neg_q_idx], static[1][..., neg_q_idx])
-    chi_static, chi_static_error = (0.25 * (x + y + np.swapaxes(x + y, 1, 2)) for x, y in zip(static, static_neg))
+        odd = np.imag(wightman_tensor_qt - wightman_tensor_qt[:, :, :, neg_q_idx, :])
+    chi_even, error_even = (0.25 * (x + y + np.swapaxes(x + y, 1, 2)) for x, y in zip(static, static_neg))
+    chi_odd, error_odd = _static_susceptibility(0.25 * (odd - np.swapaxes(odd, 1, 2)), times_meV_inv, temperatures_K)
+    chi_static, chi_static_error = chi_even + 1.0j * chi_odd, np.hypot(error_even, error_odd)
 
     # The same at q = 0, with the Van Vleck part
     q_norms = np.linalg.norm(q_vectors, axis=1)
@@ -2742,7 +2765,7 @@ def _wightman_tensor_time_to_frequency_spectra(
     chi_ten_emu = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
         vv_33 = np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(3, 3)
-        chi_ten_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_static[..., q0_idx] + vv_33
+        chi_ten_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_even[..., q0_idx] + vv_33
 
     # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
@@ -3073,7 +3096,7 @@ def exact_lehmann_dynamical_spin_correlations(
     # The static susceptibility directly from the levels, so that neither the window nor the broadening enters
     static_q = np.einsum("sqj,tabsj->tabq", phases_pos_arr, static_st) / float(n_src)
     if chi_static is not None:
-        chi_static = (0.5 * np.real(static_q + np.swapaxes(static_q, 1, 2)), np.zeros((n_t, 3, 3, n_q)))
+        chi_static = (0.5 * (static_q + np.swapaxes(static_q.conj(), 1, 2)), np.zeros((n_t, 3, 3, n_q)))
     q_norms_ex = np.linalg.norm(qs, axis=1)
     q0_idx_ex = int(np.argmin(q_norms_ex))
     if q_norms_ex[q0_idx_ex] <= 1.0e-7:

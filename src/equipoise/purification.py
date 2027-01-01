@@ -348,13 +348,13 @@ class _ExtractedPhysicalHamiltonian:
     # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, the couplings that decide the slowest
     # relaxation (`_slow_couplings`), and the largest distance between the levels of one electron spin in the field.
     largest_coupling_meV: float | None = None
-    slow_couplings_meV: Tuple[float, float] = (0.0, 0.0)
+    slow_couplings_meV: Tuple[float, float, int] = (0.0, 0.0, 0)
     site_levels_meV: float = 0.0
 
 
-def _slow_couplings(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]) -> Tuple[float, float]:
+def _slow_couplings(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]) -> Tuple[float, float, int]:
     """
-    Two of the couplings `(sites, J)`, each 0 if there is none: `(slow, between)`.
+    Two of the couplings `(sites, J)`, each 0 if there is none, and the number of sites without any coupling: `(slow, between, alone)`.
 
     `slow` is the weakest of the couplings that decide how fast the spins relax. These are the strongest coupling of every spin, and the
     strongest coupling between a group of up to eight spins that stronger bonds hold together and the other spins: the levels of such a
@@ -369,7 +369,9 @@ def _slow_couplings(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]
         return site
 
     slow = between = math.inf
+    touched: set[int] = set()
     for sites, strength in sorted(((s, float(j)) for s, j in bonds if float(j) > 0.0), key=lambda bond: -bond[1]):
+        touched.update(int(site) for site in sites)
         joined = sorted({root(int(site)) for site in sites})
         if len(joined) > 1:
             if min(size[r] for r in joined) <= 8:
@@ -379,7 +381,7 @@ def _slow_couplings(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]
         for other in joined[1:]:
             group[other] = joined[0]
             size[joined[0]] += size[other]
-    return (slow if math.isfinite(slow) else 0.0), (between if math.isfinite(between) else 0.0)
+    return (slow if math.isfinite(slow) else 0.0), (between if math.isfinite(between) else 0.0), int(num_sites) - len(touched)
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:

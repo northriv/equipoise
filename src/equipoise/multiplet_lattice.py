@@ -1894,10 +1894,11 @@ class LocalMultipletExpansion:
             # Default broadening: 0.2 J for the largest coupling J between the ions. The spectrum needs a frequency grid that reaches to the
             # crystal-field levels and keeps at least 0.8 % of this range. 1 / T1 is a sum over the levels at a single frequency: 0.2 J for
             # the coupling that decides the relaxation.
-            slow, factor = 0.0, 1.0
+            slow, alone, factor = 0.0, 0, 1.0
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                slow, factor = min(_coupling_of_low_levels(ext), _slow_couplings_of_low_levels(ext)[0]), _EnergyScales.of(ext).factor
+                slow, _, alone = _slow_couplings_of_low_levels(ext)
+                slow, factor = min(_coupling_of_low_levels(ext), slow), _EnergyScales.of(ext).factor
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
                 eta_rate = 0.20 * slow if slow > 0.0 else eta
@@ -2124,7 +2125,7 @@ class LocalMultipletExpansion:
                             _log_slope(t1_d["inv_t1_s_inv"], t1_broader["inv_t1_s_inv"], 1.25),
                             temps,
                             eta_rate,
-                            (slow, 0.0),
+                            (slow, 0.0, alone),
                             "LocalMultipletExpansion.solve (exact_lehmann)",
                         )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)
