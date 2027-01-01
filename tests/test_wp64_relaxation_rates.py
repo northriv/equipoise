@@ -404,6 +404,9 @@ class TestRelaxationRates(unittest.TestCase):
                 result, seen = solve(route, pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]])
                 self.assertAlmostEqual(result.nmr_eta_broadening_meV, 2.6 / 8.0, delta=2.0e-3)  # of the weak pair
                 self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)  # pairs have sharp levels
+                if route != "gates":  # with 1 / T1 in the same run the warning comes once
+                    _, seen = solve(route, pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]], **NMR)
+                    self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)
 
 
 class TestBridgeOfASensorAndANucleus(unittest.TestCase):
