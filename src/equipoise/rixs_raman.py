@@ -771,6 +771,7 @@ def build_loudon_fleury_raman_operator(
     Constructs the Hermitian Loudon-Fleury magnetic Raman `PauliSumTable` (in `meV`)
     for polarization `channel` or explicit `(e_in, e_out)` vectors, returning
     `(raman_pauli_table_meV, channel_label, e_in_vec3, e_out_vec3)`.
+    The polarizations are on the axes of the site positions, as the directions of the bonds are (also for the Kitaev models).
     """
     r_re_tab, r_im_tab, lbl, e_in_rep, e_out_rep = _build_loudon_fleury_raman_re_im(
         model, channel=channel, e_in=e_in, e_out=e_out, energy_unit=energy_unit
@@ -1450,6 +1451,7 @@ def compute_magnetic_raman(
     Computes the polarization-resolved Loudon-Fleury magnetic Raman intensity `I_Raman(omega; T)`
     and dissipative Raman susceptibility `chi''_Raman(omega; T)` across `T = 0` (`free_majorana`,
     `exact_lanczos_ed` up to `P <= 18`, `camps_chebyshev` up to `P <= 64`) and `T > 0` (`exact_lehmann`).
+    The polarizations are on the axes of the site positions, as in `build_loudon_fleury_raman_operator`.
     """
     t0 = time.perf_counter()
     if polarization is not None:
@@ -2331,6 +2333,10 @@ def compute_rixs_spectrum(
         `(E_0 + omega_in - H_int^{(j)} + i * Gamma_c)^{-1}` + XAS `I_XAS(omega_in)`, or
       - `"ucl_ed"` (`P <= 18`) / `"ucl_camps_chebyshev"` (`P <= 64`, beyond ED!):
         Ultra-short Core-hole Lifetime (`Gamma_c >> ||H||`) effective cross-section.
+
+    The polarizations `eps_in` and `eps_out` are on the axes of the spins (the spin flip is that along `eps_out^* x eps_in`), `q_vectors` on those
+    of the site positions. For the Kitaev models these are the cubic axes and the axes a, b, c* of the layer: `jkgamma.CRYST_TO_CUBIC_MATRIX`
+    turns the second into the first.
     """
     t0 = time.perf_counter()
     sp, p, e_scale, pos3, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)

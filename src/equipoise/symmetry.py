@@ -90,6 +90,7 @@ from .thermo_dynamics import (
     _extract_lattice_geometry,
     _nv_rates,
     _read_q_vectors,
+    _refuse_two_kinds_of_hyperfine_couplings,
     _resolve_component_indices,
     _sum_over_levels,
     _warn_if_lines_are_folded,
@@ -3238,6 +3239,7 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) -> 
     q3 = np.zeros((n_q, 3), dtype=np.float64)
     q3[:, : min(3, qs.shape[1])] = qs[:, : min(3, qs.shape[1])]
 
+    to_spins = getattr(dyn_result, "_lattice_to_spin_rotation", None)  # the spins of the Kitaev models have cubic axes
     proj = np.zeros((n_q, 3, 3), dtype=np.float64)
     for iq in range(n_q):
         qn = float(np.linalg.norm(q3[iq]))
@@ -3245,8 +3247,8 @@ def compute_ins_unpolarized_cross_section(dyn_result: FiniteTDynamicsResult) -> 
             proj[iq] = (2.0 / 3.0) * np.eye(3, dtype=np.float64)
         else:
             qh = q3[iq] / qn
-            if dyn_result._lattice_to_spin_rotation is not None:
-                qh = dyn_result._lattice_to_spin_rotation @ qh
+            if to_spins is not None:
+                qh = to_spins @ qh
             proj[iq] = np.eye(3, dtype=np.float64) - np.outer(qh, qh)
 
     if dyn_result.sqw_tensor is None:
@@ -3931,6 +3933,7 @@ class SymmetryReducedSolver:
 
         The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
         """
+        _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB)
         t_start = time.perf_counter()
         observable = read_observable(observable)
         temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -4558,12 +4561,14 @@ class SymmetryReducedSolver:
         gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q_eval:, :], axis=3) if (need_local_t1 and n_loc_eff > 0) else None
 
         from .thermo_dynamics import (
-            _get_cluster_period_vectors,
             _is_complete_reciprocal_mesh,
             _is_translation_invariant_cluster,
+            _lattice_of,
             _resolve_hyperfine_site_clusters,
+            _rotation_to_spin_axes,
         )
-        period_vecs_sym = tuple(_get_cluster_period_vectors(dyn_dec.original_spec, n_s, pos.shape[1]))
+        lattice_sym = _lattice_of(dyn_dec.original_spec, n_s, pos.shape[1], None if q_vectors is None else qs)
+        period_vecs_sym = lattice_sym.periods
         is_ti_sym = _is_translation_invariant_cluster(dyn_dec.original_spec, n_s)
 
         # Exact real-space spacetime correlator C_{ab}(r_j, t; r_0, T) for `source_sites=auto_srcs` (`RE-19`):
@@ -4874,17 +4879,12 @@ class SymmetryReducedSolver:
                     quantity=_NV_INDEX,
                 )
 
-        rot_ls = None
-        if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
-            from .jkgamma import CRYST_TO_CUBIC_MATRIX
-
-            rot_ls = CRYST_TO_CUBIC_MATRIX.copy()  # q in the (a, b, c*) axes of the layer, spins in the cubic axes
         from .thermo_dynamics import _resolve_source_sites
 
         # Like the other dynamics functions: the result counts the sites of the full lattice, vacancies included.
         site_numbers = _resolve_source_sites(dyn_dec.original_spec, n_s, "all", ())[1]
         res = FiniteTDynamicsResult(
-            _lattice_to_spin_rotation=rot_ls,
+            _lattice_to_spin_rotation=_rotation_to_spin_axes(dyn_dec.original_spec),
             method_used="symmetry_irrep_lehmann",
             backend_used="cpp20_irrep_selection_rules" if used_cpp_dyn else "python_irrep_selection_rules",
             observable=observable,
@@ -4934,7 +4934,7 @@ class SymmetryReducedSolver:
             _site_g_tensors=dyn_dec.aligned_g_per_site @ dyn_dec.discovery.u1_alignment_rotation_SO3.T,
             _van_vleck_chi_emu_per_mol=np.array(dyn_dec.van_vleck_chi_emu_per_mol, dtype=np.float64),
             _site_positions=pos.copy(),
-            _period_vecs=period_vecs_sym,
+            _lattice=lattice_sym,
             _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
             _chi_static_tensor=chi_static,
             _wightman_tensor_neg_qt=gw_ten_neg_qt,

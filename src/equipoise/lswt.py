@@ -506,10 +506,11 @@ class LinearSpinWaveModel:
             periodic_vectors=(pvecs if pvecs else None),
             periodic_vectors_unknown=pvecs_unknown,
         )
-        if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
-            from .jkgamma import CRYST_TO_CUBIC_MATRIX
+        from .thermo_dynamics import _rotation_to_spin_axes
 
-            inst.lattice_to_spin_rotation = CRYST_TO_CUBIC_MATRIX.copy()
+        turn = _rotation_to_spin_axes(sp)
+        if turn is not None:
+            inst.lattice_to_spin_rotation = turn
         if any(abs(float(d)) > 1.0e-15 for d in sp.Dm) and any(
             int(n) == 2 and str(b).strip().lower() == "periodic" for n, b in ((sp.l1, sp.bc_x), (sp.l2, sp.bc_y))
         ) and sp.is_frustrated_2d_spin and sp.family == "triangular_2d":

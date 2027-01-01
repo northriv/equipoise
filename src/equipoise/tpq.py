@@ -2386,13 +2386,16 @@ def run_tpq_dynamical_correlations(
     d_loc = ext.local_space.dim
 
     from .thermo_dynamics import (
-        _get_cluster_period_vectors,
         _is_translation_invariant_cluster,
+        _lattice_of,
         _read_q_vectors,
+        _refuse_two_kinds_of_hyperfine_couplings,
         _resolve_hyperfine_site_clusters,
         _resolve_source_sites,
+        _rotation_to_spin_axes,
         _warn_if_the_times_are_short_for_chi,
     )
+    _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB)
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
     qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
@@ -2409,7 +2412,8 @@ def run_tpq_dynamical_correlations(
     nmr_srcs_tpq = srcs
     src_idx_map_tpq = {int(s): i for i, s in enumerate(srcs)}
     nmr_src_idxs_tpq = [src_idx_map_tpq[int(s)] for s in nmr_srcs_tpq if int(s) in src_idx_map_tpq] or list(range(len(srcs)))
-    period_vecs_tpq = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
+    lattice_tpq = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
+    period_vecs_tpq = lattice_tpq.periods
     is_ti_tpq = _is_translation_invariant_cluster(sp, n_sites)
 
     comp_names, comp_idxs = _resolve_component_indices(components)
@@ -2746,7 +2750,8 @@ def run_tpq_dynamical_correlations(
         _site_g_tensors=_g_tensors_of_the_sites(sp, ext),
         _van_vleck_chi_emu_per_mol=np.array(ext.van_vleck_chi_emu_per_mol, dtype=np.float64),
         _site_positions=pos.copy(),
-        _period_vecs=period_vecs_tpq,
+        _lattice=lattice_tpq,
+        _lattice_to_spin_rotation=_rotation_to_spin_axes(sp),
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
         _wightman_tensor_neg_qt=gw_ten_neg_qt,

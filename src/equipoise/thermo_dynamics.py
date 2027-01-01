@@ -176,10 +176,10 @@ def _extract_lattice_geometry(
         if (
             fam == "triangular_2d"
             and fm2.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21")
-        ) or (fam == "kagome_2d" and fm2.cluster_preset == "kagome_36"):
+        ) or (fam == "kagome_2d" and _cells_of_a_tilted_cluster(fm2.cluster_preset) is not None):
             # Tilted C_6-symmetric tori: enumerate exact reciprocal superlattice points
             # q = n1 G1 + n2 G2 modulo primitive reciprocal vectors (b1_r, b2_r).
-            if fm2.cluster_preset in ("bernu_12", "tilted_12", "kagome_36"):
+            if _cells_of_a_tilted_cluster(fm2.cluster_preset) == 12:
                 # T_1 = 2 a1 + 2 a2, T_2 = -2 a1 + 4 a2 (det = 12)
                 t_int = np.array([[2, 2], [-2, 4]], dtype=np.float64)
             else:
@@ -274,7 +274,8 @@ def _extract_lattice_geometry(
     if fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
         tjm = spec.to_tj_model() if hasattr(spec, "to_tj_model") else spec
         pos_full = np.asarray(tjm.positions, dtype=np.float64).reshape(num_sites, -1)
-        lx, ly, nl = int(tjm.lx), int(tjm.ly), int(tjm.n_layers)
+        complete = tjm.lattice  # with its removed sites: they do not change the wave vectors that fit
+        lx, ly, nl = int(complete.lx), int(complete.ly), int(complete.n_layers)
         spans_tj = np.ptp(pos_full, axis=0) if pos_full.shape[0] > 1 else np.zeros(pos_full.shape[1], dtype=np.float64)
         has_z_tj = pos_full.shape[1] >= 3 and float(spans_tj[2]) > 1.0e-8
         has_y_tj = pos_full.shape[1] >= 2 and float(spans_tj[1]) > 1.0e-8
@@ -300,7 +301,7 @@ def _extract_lattice_geometry(
                 q_default[[0, q0_i]] = q_default[[q0_i, 0]]
         else:
             pos = pos_full[:, :1]
-            nq = max(num_sites, 16) if str(tjm.bc_x) != "periodic" else max(2, num_sites)
+            nq = max(num_sites, 16) if str(complete.bc_x) != "periodic" else max(2, lx)
             q_1d = 2.0 * math.pi * np.arange(nq, dtype=np.float64) / float(nq)
             q_1d = np.where(q_1d > math.pi + 1.0e-12, q_1d - 2.0 * math.pi, q_1d)
             q_default = q_1d.reshape(nq, 1)
@@ -365,8 +366,9 @@ def _extract_lattice_geometry(
             stacklevel=3,
         )
     is_ring_1d = str(spec.bc_x) == "periodic"
+    n_ring = num_sites
     if getattr(spec, "vacancy_sites", None):
-        n_full = int(spec.resolved_n_sites())
+        n_full = n_ring = int(spec.resolved_n_sites())  # the wave vectors of a ring are those of all its sites
         vac = set(int(v) for v in spec.vacancy_sites)
         coords = [float(i) for i in range(n_full) if i not in vac]
         if len(coords) == num_sites:
@@ -380,7 +382,7 @@ def _extract_lattice_geometry(
     else:
         pos = np.arange(num_sites, dtype=np.float64).reshape(num_sites, 1)
 
-    nq = num_sites if (is_ring_1d and num_sites >= 4) else max(num_sites, 16)
+    nq = n_ring if (is_ring_1d and n_ring >= 4) else max(num_sites, 16)
     # Full 1D Brillouin zone [-pi, +pi) ordered starting at q = 0 so q_vectors[0] == 0!
     m_grid = np.arange(nq, dtype=np.float64)
     q_1d = (2.0 * math.pi * m_grid / float(nq))
@@ -591,50 +593,201 @@ def _resolve_source_sites(
     return srcs_compact, reported_srcs
 
 
-def _get_cluster_period_vectors(spec: Any, num_sites: int, spatial_dim: int) -> List[np.ndarray]:
-    """Returns periodic supercell translation vectors (in the same coordinate units as `site_positions`)."""
+def _rotation_to_spin_axes(spec: Any) -> np.ndarray | None:
+    """
+    Rotation from the axes of the positions and wave vectors to the spin axes, None where they are the same. The spins of the Kitaev models have
+    the cubic axes of their octahedra, and every bond is perpendicular to the axis that it is named after.
+
+    On the hyperhoneycomb lattice this is exact for the z bonds only: its ideal positions have chains at right angles, those between regular
+    octahedra meet at arccos(1/3) = 70.5 degrees. The x and y bonds deviate from it by 4.6 degrees.
+    """
     fam = getattr(spec, "family", None)
-    bc_x = str(getattr(spec, "bc_x", "open")).strip().lower()
-    bc_y = str(getattr(spec, "bc_y", "open")).strip().lower()
-    periods: List[np.ndarray] = []
     if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
-        l1 = int(getattr(spec, "l1", 1))
-        l2 = int(getattr(spec, "l2", 1))
-        a1 = np.array([math.sqrt(3.0), 0.0], dtype=np.float64)
-        a2 = np.array([0.5 * math.sqrt(3.0), 1.5], dtype=np.float64)
-        if bc_x in ("periodic", "ring", "torus"):
-            periods.append(float(l1) * a1)
-        if bc_y in ("periodic", "ring", "torus"):
-            periods.append(float(l2) * a2)
+        return CRYST_TO_CUBIC_MATRIX.copy()
+    if fam == "hyperhoneycomb_3d":
+        a, c = np.array([1.0, 1.0, 0.0]) / math.sqrt(2.0), np.array([0.0, 0.0, 1.0])
+        return np.array([(a + c) / math.sqrt(2.0), (c - a) / math.sqrt(2.0), np.cross(a, c)])
+    return None
+
+
+class _Lattice(NamedTuple):
+    """Where the lattice of a cluster ends and where it repeats itself, in the coordinates of its site positions."""
+
+    sites: int  # removed ones included
+    spans: np.ndarray | None = None  # one row for each direction: the vector from an end of the lattice to the other; None if they are not known
+    periodic: Tuple[bool, ...] = ()  # whether the lattice repeats itself after this vector
+    joined_ends: bool = False  # bonds join the ends of a lattice whose periods are not known
+    cut: bool = False  # the run was given wave vectors that do not fit the periods: its spectra are those of a cluster with free ends
+
+    @property
+    def periods(self) -> List[np.ndarray]:
+        return [] if self.spans is None else [v.copy() for v, wraps in zip(self.spans, self.periodic) if wraps]
+
+
+def _is_periodic(boundary: Any) -> bool:
+    return str(boundary).strip().lower() in ("periodic", "ring", "torus")
+
+
+def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None = None) -> _Lattice:
+    """
+    The lattice of a model, and whether `q_vectors` (only those that the user gave) fit its periods, also if they have three decimals. Lattices
+    with own site positions have the periods of `metadata["unit_cell_info"]` (`CrystalSpinGraph.from_unit_cell`) or `metadata["periodic_vectors"]`.
+    Without these a ring of equal distances shows its period, and any other lattice may have that for which `q_vectors` is a complete mesh.
+    """
+    lattice = _lattice_of_a_model(spec, num_sites, spatial_dim, q_vectors)
+    return lattice._replace(cut=q_vectors is not None and not _all_q_commensurate_with_periods(q_vectors, lattice.periods, 2.5e-2))
+
+
+def _lattice_of_a_model(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None) -> _Lattice:
+    fam = getattr(spec, "family", None)
+    sites = int(spec.resolved_n_sites()) if isinstance(spec, SpinModelSpec) else num_sites
+    wraps = [_is_periodic(getattr(spec, key, "open")) for key in ("bc_x", "bc_y")]
+    counts = [int(getattr(spec, key, 1) or 1) for key in ("l1", "l2")]
+    s3 = math.sqrt(3.0)
+    if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg"):
+        cells = [JKGammaJ3Honeycomb.A1_VEC, JKGammaJ3Honeycomb.A2_VEC]
     elif fam in ("triangular_2d", "kagome_2d"):
-        l1 = int(getattr(spec, "l1", 1))
-        l2 = int(getattr(spec, "l2", 1))
-        a1 = np.array([1.0, 0.0], dtype=np.float64)
-        a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-        preset = getattr(spec, "cluster_preset", None)
-        if preset in ("bernu_12", "tilted_12", "kagome_36"):
-            periods.extend([2.0 * a1 + 2.0 * a2, -2.0 * a1 + 4.0 * a2])
-        elif preset in ("bernu_21", "tilted_21"):
-            periods.extend([4.0 * a1 + 1.0 * a2, -1.0 * a1 + 5.0 * a2])
-        else:
-            if bc_x in ("periodic", "ring", "torus"):
-                periods.append(float(l1) * a1)
-            if bc_y in ("periodic", "ring", "torus"):
-                periods.append(float(l2) * a2)
+        cells = [np.array([1.0, 0.0]), np.array([0.5, 0.5 * s3])]
+        tilted = {12: [[2, 2], [-2, 4]], 21: [[4, 1], [-1, 5]]}.get(_cells_of_a_tilted_cluster(getattr(spec, "cluster_preset", None)))
+        if tilted is not None:
+            return _Lattice(sites, np.array(tilted) @ np.array(cells), (True, True))
     elif fam == "shastry_sutherland_2d":
-        l1 = int(getattr(spec, "l1", 1))
-        l2 = int(getattr(spec, "l2", 1))
-        if bc_x in ("periodic", "ring", "torus"):
-            periods.append(np.array([2.0 * float(l1), 0.0], dtype=np.float64))
-        if bc_y in ("periodic", "ring", "torus"):
-            periods.append(np.array([0.0, 2.0 * float(l2)], dtype=np.float64))
-    elif fam in ("heisenberg_xyz_chain", "spin1_haldane_chain", "tj_lattice"):
-        if bc_x in ("periodic", "ring", "torus"):
-            n_full = int(spec.resolved_n_sites()) if hasattr(spec, "resolved_n_sites") else num_sites
-            v = np.zeros(spatial_dim, dtype=np.float64)
-            v[0] = float(n_full)
-            periods.append(v)
-    return periods
+        cells = [np.array([2.0, 0.0]), np.array([0.0, 2.0])]
+    elif fam == "hyperhoneycomb_3d":
+        cells = [np.array([s3, 0.0, 0.0]), np.array([0.0, s3, 0.0]), np.array([-0.5 * s3, -0.5 * s3, 3.0])]
+        wraps, counts = [True] * 3, [int(spec.l1), int(spec.l2), int(spec.l3)]
+    elif fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
+        complete = (spec.to_tj_model() if isinstance(spec, SpinModelSpec) else spec).lattice  # with its removed sites
+        counts, sites = [int(complete.lx), int(complete.ly)], int(complete.n_sites)
+        wraps = [_is_periodic(complete.bc_x), _is_periodic(complete.bc_y) and counts[1] > 1]  # one row does not repeat itself
+        steps = [np.diff(np.reshape(complete.positions, (*counts, -1, 3)), axis=k).reshape(-1, 3)[:, :spatial_dim] for k in (0, 1)]
+        if complete.custom_mode or any(len(x) and float(np.max(np.ptp(x, axis=0))) > 1.0e-6 for x in steps):
+            return _Lattice(sites)
+        cells = [x[0] if len(x) else unit for x, unit in zip(steps, np.eye(spatial_dim))]
+    elif fam in ("heisenberg_xyz_chain", "spin1_haldane_chain"):
+        cells, counts = [np.eye(spatial_dim)[0]], [sites]
+    elif fam in ("custom_spin_lattice", "multilevel_cef"):
+        return _lattice_of_own_positions(spec, sites, spatial_dim, q_vectors)
+    else:
+        return _Lattice(sites)
+    return _Lattice(sites, np.array([float(n) * cell for cell, n in zip(cells, counts)]), tuple(wraps[: len(cells)]))
+
+
+def _cells_of_a_tilted_cluster(preset: str | None) -> int | None:
+    from .plateaus import KAGOME_36_PRESETS
+
+    return {"bernu_12": 12, "tilted_12": 12, "bernu_21": 21, "tilted_21": 21, **{name: 12 for name in KAGOME_36_PRESETS}}.get(preset)
+
+
+def _lattice_of_own_positions(spec: Any, sites: int, spatial_dim: int, q_vectors: np.ndarray | None) -> _Lattice:
+    def with_columns(vectors: Any) -> np.ndarray:
+        return np.array([np.pad(np.ravel(v), (0, 3))[:spatial_dim] for v in vectors], dtype=np.float64)
+
+    notes = getattr(spec, "metadata", None)
+    notes = notes if isinstance(notes, Mapping) else {}
+    unit = notes.get("unit_cell_info")
+    if isinstance(unit, Mapping) and all(key in unit for key in ("bravais_vectors", "shape", "bc")):
+        lengths = np.asarray(unit["shape"], dtype=np.float64)[:, None]
+        return _Lattice(sites, with_columns(unit["bravais_vectors"]) * lengths, tuple(_is_periodic(b) for b in unit["bc"]))
+    if notes.get("periodic_vectors") is not None:
+        spans = with_columns(notes["periodic_vectors"])
+        return _Lattice(sites, spans, (True,) * len(spans))
+    raw = getattr(spec, "site_positions", None)
+    positions = np.asarray(np.arange(sites) if raw is None else raw, dtype=np.float64).reshape(sites, -1)
+    ends, inner_lengths = _bonds_that_join_ends(positions, _strengths_of_own_bonds(spec))
+    if not len(ends):
+        return _Lattice(sites)
+    along = ends[0] / np.linalg.norm(ends[0])
+    x = np.sort(positions @ along)
+    beside = positions - positions[0] - np.outer((positions - positions[0]) @ along, along)
+    if float(np.ptp(np.diff(x))) < 1.0e-6 * float(np.ptp(x)) and float(np.max(np.abs(beside))) < 1.0e-6 * float(np.ptp(x)):
+        return _Lattice(sites, with_columns([(np.ptp(x) + x[1] - x[0]) * along]), (True,))  # a ring of equal distances
+    spans = np.zeros((0, positions.shape[1])) if q_vectors is None else _periods_of_a_mesh(q_vectors, positions.shape[1])
+    if len(spans):
+        images = np.array([np.array(n) @ spans for n in np.ndindex(*(3,) * len(spans))]) - np.sum(spans, axis=0)  # with factors -1, 0 and 1
+
+        def to_the_nearest_image(steps: np.ndarray) -> np.ndarray:
+            return np.min(np.linalg.norm(steps[:, None, :] - images[None], axis=2), axis=1)
+
+        pairs = np.array([positions[i] - positions[j] for i in range(sites) for j in range(i)])
+        apart = float(np.min(to_the_nearest_image(pairs))) > 0.5 * float(np.min(np.linalg.norm(pairs, axis=1)))
+        # With the right periods a bond between two ends is as short as one inside.
+        short = to_the_nearest_image(ends)
+        as_inside = np.min(np.abs(short[:, None] / inner_lengths - 1.0), axis=1) < 0.05
+        if apart and bool(np.all(as_inside & (short < 0.7 * np.linalg.norm(ends, axis=1)))):
+            return _Lattice(sites, with_columns(spans), (True,) * len(spans))
+    return _Lattice(sites, joined_ends=True)
+
+
+def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:
+    """The bonds `(site, site, strength)` of a lattice with own positions or of a lattice of ions."""
+    if hasattr(spec, "bond_exchange_ops_meV"):
+        size = {name: float(np.ptp(np.linalg.eigvalsh(op))) for name, op in spec.bond_exchange_ops_meV.items()}
+        return [(u, v, size[name]) for u, v, name in spec.bonds]
+    from .lattice_graph import parse_spin_bond_entry
+
+    return [(int(u), int(v), float(np.linalg.norm(j))) for u, v, j, _ in map(parse_spin_bond_entry, getattr(spec, "custom_bonds", None) or ())]
+
+
+def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int, float]]) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Displacements of the bonds that join two ends of a cluster, one in each row, and the lengths of the others. Such a bond is as long as the
+    cluster or as its own row of sites, longer than others, and about as strong as the others or as the weakest of those that hold the cluster
+    together (pairs of spins in a ring). Of three sites in a row the first and the last can also have a weaker coupling of their own.
+    """
+    steps = [(u, positions[v] - positions[u], strength) for u, v, strength in bonds if strength > 1.0e-12]
+    steps = [(u, step, float(np.linalg.norm(step)), strength) for u, step, strength in steps if np.linalg.norm(step) > 1.0e-9]
+    shortest = float(np.min([length for _, _, length, _ in steps])) if steps else 0.0
+    typical = float(np.median([strength for _, _, length, strength in steps if length <= 1.25 * shortest])) if steps else 0.0
+    least = (1.0 - 1.0e-6) * typical
+    if len(positions) > 3:
+        group, weakest = np.arange(len(positions)), typical
+        for u, v, strength in sorted(bonds, key=lambda bond: -bond[2]):
+            if strength > 1.0e-12 and group[u] != group[v]:
+                group[group == group[v]], weakest = group[u], strength
+        least = min(0.5 * typical, (1.0 - 1.0e-6) * weakest)
+    ends, others = [], []
+    for u, step, length, strength in steps:
+        along = (positions - positions[u]) @ step / length
+        row = np.sort(along[np.linalg.norm(positions - positions[u] - np.outer(along, step / length), axis=1) < 0.1 * shortest])
+        whole_row = len(row) > 2 and row[0] > -0.1 * shortest and row[-1] < length + 0.1 * shortest
+        is_end = length >= 1.8 * shortest and strength >= least and (whole_row or length >= 0.9 * float(np.ptp(along)))
+        (ends if is_end else others).append(step)
+    return np.array(ends).reshape(-1, positions.shape[1]), np.array([np.linalg.norm(x) for x in others])
+
+
+def _periods_of_a_mesh(q_vectors: np.ndarray, spatial_dim: int) -> np.ndarray:
+    """The translations in the plane (or along the chain) for which a list of wave vectors is a uniform mesh, one in each row."""
+    from .resonance import _infer_2d_lattice_basis
+
+    none = np.zeros((0, spatial_dim))
+    qs = np.unique(np.round(np.asarray(q_vectors, dtype=np.float64)[:, :2], 9), axis=0)
+    steps = qs - qs[0]
+    lengths = np.linalg.norm(steps, axis=1)
+    if len(qs) < 2:
+        return none
+    along = steps[int(np.argmax(lengths))] / np.max(lengths)
+    if float(np.max(np.abs(steps - np.outer(steps @ along, along)))) < 1.0e-6:  # on one line
+        x = np.sort(steps @ along)
+        number = np.round((x - x[0]) / np.min(np.diff(x)))
+        step = float(np.polyfit(number, x, 1)[0])
+        if np.max(np.abs((x - np.mean(x)) / step - (number - np.mean(number)))) > 2.5e-2:
+            return none
+        periods = (2.0 * math.pi / step) * along[None, :]
+    else:
+        try:
+            basis = _infer_2d_lattice_basis(qs)
+        except ValueError:  # no uniform mesh
+            return none
+        if basis is None:
+            return none
+        periods = 2.0 * math.pi * np.linalg.inv(np.array(basis[:2])).T
+    return np.pad(periods, ((0, 0), (0, max(0, spatial_dim - periods.shape[1]))))[:, :spatial_dim]
+
+
+def _get_cluster_period_vectors(spec: Any, num_sites: int, spatial_dim: int) -> List[np.ndarray]:
+    """Translations that map the periodic cluster onto itself, one for each periodic direction, in the coordinates of its site positions."""
+    return _lattice_of(spec, num_sites, spatial_dim).periods
 
 
 def _match_hyperfine_bonds_to_sites(
@@ -1430,9 +1583,9 @@ def _warn_if_the_broadening_sets_the_rate(
     - if it is that of the tails of lines at other frequencies, as in a gapped system at low temperature or if a field shifts all lines by
       about eta: `finer` below 0.7 or an exponent above 0.7.
     - if it is what the end of the times leaves of such lines: zero, or an exponent below -1.05.
-    On 3,840 rates of random clusters of two to eight spins (own levels, not those that the limits were chosen on) it comes for 90 % of the
-    rates that fall below one half with eta / 2 or eta / 3.3, for 64 % of those that rise above twice their value, and for 14 % of those that
-    change by less than a factor of 1.3.
+    On 2,476 rates of random clusters of four to eight spins (own levels, not those that the limits were chosen on) it comes for 80 % of the
+    rates that fall below one half with eta / 2 or eta / 3.3, for 34 % of those that rise above twice their value, and for 7 % of those that
+    change by less than a factor of 1.3. So no warning does not mean that the broadening has no influence.
 
     The warning also comes when `eta` is larger than one of `couplings` (`_EnergyScales.slow_couplings`). Larger than the first one, which
     decides the rate: for a ring of eight spins at T = 5 J the rate with eta = J is a third smaller than with eta = J / 3, with eta = 3 J
@@ -1456,7 +1609,12 @@ def _warn_if_the_broadening_sets_the_rate(
     lines, tails, ended = (x & (alone == 0) for x in (lines, tails, ended))
     alone = np.where(np.isfinite(resolution.exponent), alone, 0.0)  # a rate of zero far away from all lines of these spins is right
     unresolved = 0.0 < slow < float(eta)
-    advice_for = "about {0:.3g} meV: {1} eta_broadening_meV of about {2:.2g}.".format
+
+    def advice_for(coupling: float, verb: str) -> str:
+        width = float(f"{0.3 * coupling:.2g}")
+        times = float(f"{3.0 / width:.2g}")  # a shorter window would be another, larger broadening
+        return f"about {coupling:.3g} meV: {verb} eta_broadening_meV of about {width:.2g}, with t_max_meV_inv of at least {times:g}."
+
     texts = []
     if np.any(alone):
         reason = " (no exchange with another one, or only an Ising exchange with nothing across its axis)"
@@ -1488,7 +1646,7 @@ def _warn_if_the_broadening_sets_the_rate(
                 "of 5 or more."
             )
         if unresolved or (lines[worst] and 0.0 < slow < 2.0 * float(eta)):
-            advice = "The couplings that decide the rate are " + advice_for(slow, "use an", 0.3 * slow)
+            advice = "The couplings that decide the rate are " + advice_for(slow, "use an")
         texts.append(
             f"{caller_name}: {quantity} is set by the default broadening eta = {float(eta):.3g} meV, not by the model: at "
             f"T = {float(temperatures_K[worst]):.4g} K {dependence} {advice}"
@@ -1497,7 +1655,7 @@ def _warn_if_the_broadening_sets_the_rate(
         texts.append(
             f"{caller_name}: the default broadening eta = {float(eta):.3g} meV of {quantity} does not resolve the couplings "
             "between the chains or layers of this lattice. They can make 1 / T1 larger, above all between chains at high temperature. "
-            "They are " + advice_for(between, "compare with an", 0.3 * between)
+            "They are " + advice_for(between, "compare with an")
         )
     if not texts:
         return None
@@ -2138,6 +2296,39 @@ def _project_hermitian_3x3_psd(mat_batch: np.ndarray) -> np.ndarray:
     return np.einsum("...ik,...k,...jk->...ij", ev, ew_pos, ev.conj())
 
 
+def _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds: Any, hyperfine_T_per_muB: Any) -> None:
+    if hyperfine_bonds is not None and hyperfine_T_per_muB is not None:
+        raise ValueError(
+            "Give hyperfine_bonds or hyperfine_T_per_muB, not both. With hyperfine_bonds the coupling of the nucleus to the moment of its own site "
+            "is a bond with zero displacement."
+        )
+
+
+def _read_hyperfine_couplings(
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None, hyperfine_T_per_muB: Any, field_direction: Sequence[float], spatial_dim: int
+) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], np.ndarray, np.ndarray]:
+    """
+    The displacements and hyperfine tensors [T / mu_B] of the moments that a nucleus feels (without bonds the one of its own site), the projector
+    across the static field, and the weight of the components of a single moment in the rate [T^2 / mu_B^2].
+    """
+    _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB)
+    given = hyperfine_bonds
+    if given is None:
+        given = [(np.zeros(spatial_dim), 1.0 if hyperfine_T_per_muB is None else hyperfine_T_per_muB)]
+    along = np.asarray(field_direction, dtype=np.float64).reshape(3)
+    along = along / max(float(np.linalg.norm(along)), 1.0e-15)
+    across, seen = np.eye(3) - np.outer(along, along), np.zeros((3, 3))
+    bonds = []
+    for step, coupling in given:
+        step, coupling = (np.asarray(x, dtype=np.float64) for x in (step, coupling))
+        if step.size != spatial_dim:
+            raise ValueError(f"Hyperfine bond displacement dim {step.size} != q_vectors spatial dim {spatial_dim}.")
+        tensor = coupling.reshape(3, 3) if coupling.size == 9 else coupling * np.eye(3)
+        seen += tensor.T @ across @ tensor
+        bonds.append((step.reshape(-1), tensor))
+    return bonds, across, seen
+
+
 def _compute_si_moriya_nmr_t1(
     *,
     temperatures_K: np.ndarray,
@@ -2183,35 +2374,14 @@ def _compute_si_moriya_nmr_t1(
     n_q, spatial_dim = qs.shape
     _ = int(temperatures_K.size)
 
-    if hyperfine_bonds is not None:
-        bonds_list = list(hyperfine_bonds)
-    elif hyperfine_T_per_muB is not None:
-        bonds_list = [(tuple(0.0 for _ in range(spatial_dim)), hyperfine_T_per_muB)]
-    else:
-        bonds_list = [(tuple(0.0 for _ in range(spatial_dim)), 1.0)]
-
-    b_vec = np.asarray(field_direction, dtype=np.float64).reshape(3)
-    b_hat = b_vec / max(float(np.linalg.norm(b_vec)), 1.0e-15)
-    p_perp = np.eye(3, dtype=np.float64) - np.outer(b_hat, b_hat)
-
+    bonds_list, p_perp, seen = _read_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB, field_direction, spatial_dim)
     g_spin_mat = (
         np.asarray(g_tensor_for_spin_obs, dtype=np.float64).reshape(3, 3)
         if g_tensor_for_spin_obs is not None
         else None
     )
-    a_q, seen = np.zeros((n_q, 3, 3), dtype=np.complex128), np.zeros((3, 3), dtype=np.float64)
-    for delta_raw, a_raw in bonds_list:
-        d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
-        if d_vec.size != spatial_dim:
-            raise ValueError(
-                f"Hyperfine bond displacement dim {d_vec.size} != q_vectors spatial dim {spatial_dim}."
-            )
-        if isinstance(a_raw, (int, float)):
-            a_mat = float(a_raw) * np.eye(3, dtype=np.float64)
-        else:
-            arr = np.asarray(a_raw, dtype=np.float64)
-            a_mat = np.diag(arr) if arr.shape == (3,) else arr.reshape(3, 3)
-        seen += a_mat.T @ p_perp @ a_mat
+    a_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
+    for d_vec, a_mat in bonds_list:
         if g_spin_mat is not None:
             a_mat = a_mat @ g_spin_mat
         phase = np.exp(+1j * (qs @ d_vec))
@@ -2388,7 +2558,7 @@ class FiniteTDynamicsResult:
     _wightman_loc_tensor33: np.ndarray | None = None  # cached on-site 3x3 (n_T, 3, 3, n_steps + 1), mean over sites
     _resolved_g_tensor: np.ndarray | None = None
     _site_positions: np.ndarray | None = None
-    _period_vecs: Tuple[np.ndarray, ...] | None = None
+    _lattice: _Lattice | None = None
     _is_ti_cluster: bool = False
     _lattice_to_spin_rotation: np.ndarray | None = None  # from the axes of q to the spin axes (None: the same axes)
     _compact_source_sites: Tuple[int, ...] | None = None
@@ -2412,15 +2582,33 @@ class FiniteTDynamicsResult:
         """Broadening [meV] of the rates of the run, or that of the spectrum if the run was made without a rate."""
         return float(self.eta_broadening_meV if self.nmr_eta_broadening_meV is None else self.nmr_eta_broadening_meV)
 
+    @property
+    def _sources_of_the_rates(self) -> Tuple[int, ...]:
+        """The source sites, as columns of the time functions. The mean over them is the mean over the sites of the lattice."""
+        return tuple(self.source_sites if self._compact_source_sites is None else self._compact_source_sites)
+
+    def _rates_in_space(self, weights: np.ndarray, omegas_meV: Sequence[float]) -> Tuple[np.ndarray, List[_Resolution]] | None:
+        """
+        Relaxation rates `sum_{j, a, b} M_ab(j, s) S_ab(j, s; w)`, mean over the source sites s, with the broadening of `compute_nmr_t1`, for the
+        weights `(n_rates, 3, 3, n_sites, n_sources)` and the frequency of each rate. Shape `(n_rates, n_T)`, and the resolution of each rate.
+        None if the run has no time functions of all pairs of components in space.
+        """
+        in_space = self.wightman_tensor_spacetime
+        if in_space is None:
+            return None
+        in_space = in_space[:, :, :, : weights.shape[-1]]
+        turn = np.exp(1j * np.multiply.outer(np.asarray(omegas_meV, dtype=np.float64), self.times_meV_inv))
+        signals = np.real(np.einsum("kabjs,Tabstj->kTt", weights, in_space, optimize=True) * turn[:, None]) / weights.shape[-1]
+        return self._rates_of_signals(signals)
+
     def _rates_of_kernels(self, kernels: np.ndarray, omegas_meV: Sequence[float]) -> Tuple[np.ndarray, List[_Resolution]] | None:
-        """
-        Relaxation rates `sum_q Tr[K(q) S(q, w)]` with the broadening of `compute_nmr_t1`, shape `(n_rates, n_T)`, for the kernels
-        `(n_rates, n_q, 3, 3)` and the frequency of each, and their resolution. None if the run has no 3 x 3 time functions.
-        """
+        """The same as `_rates_in_space` for rates `sum_q Tr[K(q) S(q, w)]` with the kernels `(n_rates, n_q, 3, 3)`."""
         if self.wightman_tensor_qt is None:
             return None
         turn = np.exp(1j * np.multiply.outer(np.asarray(omegas_meV, dtype=np.float64), self.times_meV_inv))
-        signals = np.real(np.einsum("kqba,tabqs->kts", kernels, self.wightman_tensor_qt) * turn[:, None])
+        return self._rates_of_signals(np.real(np.einsum("kqba,tabqs->kts", kernels, self.wightman_tensor_qt) * turn[:, None]))
+
+    def _rates_of_signals(self, signals: np.ndarray) -> Tuple[np.ndarray, List[_Resolution]]:
         rates = np.maximum(0.0, signals @ _weights_of_the_times(self.times_meV_inv, self._eta_of_the_rates))
         return rates, [_resolution_of_a_rate(x, self.times_meV_inv, self._eta_of_the_rates) for x in signals]
 
@@ -2443,6 +2631,37 @@ class FiniteTDynamicsResult:
         The broadening is that of the rates of the run (`nmr_eta_broadening_meV`), or that of the spectrum if the run was made without a
         rate. Where weak couplings decide the rate, give the run a rate (`nmr_isotope`), so that its default times follow them.
         """
+        out = self._nmr_t1(
+            isotope,
+            hyperfine_bonds=hyperfine_bonds,
+            hyperfine_T_per_muB=hyperfine_T_per_muB,
+            field_direction=field_direction,
+            larmor_freq_MHz=larmor_freq_MHz,
+            use_off_diagonal_correlations=use_off_diagonal_correlations,
+        )
+        if self._slow_couplings_meV is not None:
+            _warn_if_the_broadening_sets_the_rate(
+                out["resolution"],
+                self.temperatures_K,
+                self._eta_of_the_rates,
+                self._slow_couplings_meV,
+                "compute_nmr_t1",
+                seen=out["form_factor_of_one_moment"],
+                sites=self._compact_source_sites if hyperfine_bonds is None else None,
+            )
+        return out
+
+    def _nmr_t1(
+        self,
+        isotope: str,
+        *,
+        hyperfine_bonds: Sequence[Tuple[Sequence[float], Any]] | None = None,
+        hyperfine_T_per_muB: Any = None,
+        field_direction: Sequence[float] = (0.0, 0.0, 1.0),
+        larmor_freq_MHz: float = 0.0,
+        use_off_diagonal_correlations: bool = True,
+    ) -> Dict[str, Any]:
+        """`compute_nmr_t1` without its warning."""
         is_mag_obs = read_observable(self.observable) == "magnetic_moment"
         g_spin = None if is_mag_obs else (
             self._resolved_g_tensor if self._resolved_g_tensor is not None else 2.0 * np.eye(3, dtype=np.float64)
@@ -2494,7 +2713,7 @@ class FiniteTDynamicsResult:
 
         hf_field_33: np.ndarray | None = None
         if hyperfine_bonds is not None:
-            p_vecs = list(self._period_vecs) if self._period_vecs is not None else []
+            p_vecs = [] if self._lattice is None else self._lattice.periods
             if self._site_positions is not None and self.wightman_tensor_spacetime is not None:
                 st_ten = self.wightman_tensor_spacetime  # (n_T, 3, 3, n_src, n_st, n_sites)
                 compact_srcs = (
@@ -2553,8 +2772,7 @@ class FiniteTDynamicsResult:
                     "incomplete or non-commensurate q-vector list without real-space spacetime correlators "
                     "covering all coupled sites."
                 )
-        eta = self._eta_of_the_rates
-        out = _compute_si_moriya_nmr_t1(
+        return _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
             omegas_meV=self.omegas_meV,
             q_vectors=self.q_vectors,
@@ -2565,7 +2783,7 @@ class FiniteTDynamicsResult:
             wightman_hyperfine_field_33=hf_field_33,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=self.times_meV_inv,
-            eta_meV=eta,
+            eta_meV=self._eta_of_the_rates,
             isotope=isotope,
             hyperfine_bonds=hyperfine_bonds,
             hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -2573,17 +2791,6 @@ class FiniteTDynamicsResult:
             larmor_freq_MHz=larmor_freq_MHz,
             g_tensor_for_spin_obs=g_spin,
         )
-        if self._slow_couplings_meV is not None:
-            _warn_if_the_broadening_sets_the_rate(
-                out["resolution"],
-                self.temperatures_K,
-                eta,
-                self._slow_couplings_meV,
-                "compute_nmr_t1",
-                seen=out["form_factor_of_one_moment"],
-                sites=self._compact_source_sites if hyperfine_bonds is None else None,
-            )
-        return out
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -2853,8 +3060,8 @@ def _with_detailed_balance(
     order of w / T. At high temperature it is smaller than their noise. The mean of both, the anticommutator `G(t)`, has no such problem,
     and the fluctuation-dissipation theorem gives the rest: `S(w) = G(w) [1 + tanh(w / 2 T)]`. For this, G has to be known for a few 1 / T
     before and behind each time. Behind the last time it is continued by its reflection in the last point, which fades into the mean.
-    On 228 exact runs of random clusters at T > 5 / t_max this changed S by less than 0.4 % and chi'' by less than 1 % with eta * t_max = 2.6
-    (one half of the runs), and by less than 1.3 % and 4 % with 1.3.
+    On exact runs of several hundred random clusters at T > 5 / t_max this changed S by less than 0.4 % and chi'' by less than 1 % with
+    eta * t_max = 2.6, and each of them by up to 4 % with 1.3.
     """
     n = int(times_meV_inv.size)
     out, out_neg = wightman_tensor_qt.copy(), wightman_tensor_neg_qt.copy()
@@ -3030,6 +3237,7 @@ def exact_lehmann_dynamical_spin_correlations(
     `chi''_{ab}(q, omega; T)`, and SI-unit-converted tensorial Moriya NMR `1 / T_1(T)` [`s^-1`].
     The time window, step and broadening are read as in `run_finite_t_spin_dynamics`.
     """
+    _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB)
     t0 = time.perf_counter()
     observable = read_observable(observable)
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
@@ -3093,7 +3301,8 @@ def exact_lehmann_dynamical_spin_correlations(
     nmr_srcs_ex = srcs
     src_idx_map_ex = {int(s): i for i, s in enumerate(srcs)}
     nmr_src_idxs_ex = [src_idx_map_ex[int(s)] for s in nmr_srcs_ex if int(s) in src_idx_map_ex] or list(range(len(srcs)))
-    period_vecs_ex = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
+    lattice_ex = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
+    period_vecs_ex = lattice_ex.periods
     is_ti_ex = _is_translation_invariant_cluster(sp, n_sites)
 
     comp_names, comp_idxs = _resolve_component_indices(components)
@@ -3459,7 +3668,8 @@ def exact_lehmann_dynamical_spin_correlations(
         _site_g_tensors=_g_tensors_of_the_sites(sp, ext),
         _van_vleck_chi_emu_per_mol=np.array(ext.van_vleck_chi_emu_per_mol, dtype=np.float64),
         _site_positions=pos.copy(),
-        _period_vecs=period_vecs_ex,
+        _lattice=lattice_ex,
+        _lattice_to_spin_rotation=_rotation_to_spin_axes(sp),
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
         _wightman_tensor_neg_qt=gw_ten_neg_qt,
@@ -3523,11 +3733,13 @@ def run_finite_t_spin_dynamics(
       distance between the levels of one site (crystal field, single-ion term, magnetic field), and short enough for the frequencies
       `omegas_meV`. If D is more than 75 J and J is below 1 meV, the default window stops at 600 / D (about 1000 steps), and the default
       broadening is larger than J: give `t_max_meV_inv` to resolve J. With a given broadening the window is 3 / eta, between the default for
-      1 meV and that for J. Given numbers are used as they are; a warning says when the spectrum reaches above pi / dt.
+      1 meV and that for J. Given numbers are used as they are; warnings say when the spectrum reaches above pi / dt, and when the times
+      end before 3 / eta, so that the lines do not get the broadening that was given.
     - `1 / T_1` and the NV index are decided by the weight at zero frequency. Where the couplings differ (pairs of spins with a strong
       coupling between weakly coupled ones, a strong Ising part and a weak transverse one) this is a matter of the weak couplings J'. By
       default the window then grows to 8 / J' (at most 1000 steps) and the rates have their own broadening `nmr_eta_broadening_meV`; the
-      spectra keep that of J. A warning says if the rate still changes in proportion to the default broadening, or nearly so.
+      spectra keep that of J. A warning says if the default broadening decides the rate and not the model: if it comes from a few sharp
+      lines, from the tails of lines at higher frequencies or from the end of the times, and always for two or three coupled spins.
     - Physical caveats:
       * On open/inhomogeneous clusters, `chi_kubo_sum_rule_emu_per_mol` reflects the `source_sites`-pinned
         susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)`; pass `source_sites="all"` or use `run_purification_thermodynamics` for
@@ -3537,6 +3749,7 @@ def run_finite_t_spin_dynamics(
         `nmr_inv_t1_diagonal_only_s_inv` and `nmr_off_diagonal_t1_contribution_s_inv`) and carries
         finite-cluster `(N, eta_broadening_meV)` broadening sensitivity on discrete spectra.
     """
+    _refuse_two_kinds_of_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB)
     t0 = time.perf_counter()
     observable = read_observable(observable)
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
@@ -3616,7 +3829,8 @@ def run_finite_t_spin_dynamics(
     nmr_srcs_tfd = srcs
     src_idx_map_tfd = {int(s): i for i, s in enumerate(srcs)}
     nmr_src_idxs_tfd = [src_idx_map_tfd[int(s)] for s in nmr_srcs_tfd if int(s) in src_idx_map_tfd] or list(range(len(srcs)))
-    period_vecs_tfd = tuple(_get_cluster_period_vectors(sp, n_sites, pos.shape[1]))
+    lattice_tfd = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
+    period_vecs_tfd = lattice_tfd.periods
     is_ti_tfd = _is_translation_invariant_cluster(sp, n_sites)
 
     comp_names, comp_idxs = _resolve_component_indices(components)
@@ -4143,7 +4357,8 @@ def run_finite_t_spin_dynamics(
         _site_g_tensors=_g_tensors_of_the_sites(sp, ext),
         _van_vleck_chi_emu_per_mol=np.array(ext.van_vleck_chi_emu_per_mol, dtype=np.float64),
         _site_positions=pos.copy(),
-        _period_vecs=period_vecs_tfd,
+        _lattice=lattice_tfd,
+        _lattice_to_spin_rotation=_rotation_to_spin_axes(sp),
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
         _wightman_tensor_neg_qt=gw_ten_neg_qt,

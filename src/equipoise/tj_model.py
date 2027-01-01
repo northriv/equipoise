@@ -1463,12 +1463,14 @@ class TJLatticeModel(SpecificationNotes):
         d_mpo_raw = mpo_raw.max_bond_dim
         mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
         d_mpo_comp = mpo_mev.max_bond_dim
-        # The largest hopping or exchange sets the steps in the inverse temperature.
-        largest = escale * max((abs(x) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for *_, x in bonds), default=0.0)
-        e_typ = max(0.25, largest, 0.5 * escale)
         # Hopping and exchange are isotropic, so M_a = g_a . S_tot commutes with H exactly when the row g_a of the g tensor is
         # parallel to the field h_i (here in meV) on every site.
         h_sites = escale * np.column_stack([np.full(n, self.hx), np.zeros(n), self.site_hz]) + MUB_MEV_PER_T * (db_vec @ g_mat)
+        # The largest hopping or exchange sets the steps in the inverse temperature, or half the largest energy of one site (chemical
+        # potential, layer potentials, field). With the steps of J alone the susceptibility was 1 to 13 % wrong for |mu| = 20 J.
+        largest = escale * max((abs(x) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for *_, x in bonds), default=0.0)
+        of_a_site = float(np.max(np.abs(escale * np.asarray(self.site_potentials)) + 0.5 * np.linalg.norm(h_sites, axis=1)))
+        e_typ = max(0.25, largest, 0.5 * escale, 0.5 * of_a_site)
         tol_h = 1.0e-13 * e_typ
         has_hx = bool(np.any(np.abs(h_sites[:, :2]) > tol_h))
         mag_comm = tuple(

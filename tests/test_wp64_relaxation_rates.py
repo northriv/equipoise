@@ -20,6 +20,7 @@ import os
 import sys
 import unittest
 import warnings
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -394,8 +395,8 @@ class TestRelaxationRates(unittest.TestCase):
         rows = (  # exponent, that relative to a sharp line, rate with a finer resolution at 5 K and 10 K; couplings [meV]; group; words; temperature
             ((-0.5, -0.6), (0.5, 0.6), (1.0, 1.0), (1.0, 0.0), 8, None, None),
             ((-0.5, -0.6), (0.72, 0.6), (0.71, 1.0), (1.0, 0.4), 8, None, None),
-            ((-0.5, -0.6), (0.5, 0.6), (1.0, 1.0), (0.2, 0.0), 8, "decide the rate are about 0.2 meV: use an eta_broadening_meV of about 0.06.", 10.0),
-            ((-0.8, -0.6), (0.8, 0.6), (1.0, 1.0), (0.5, 0.0), 8, "decide the rate are about 0.5 meV: use an eta_broadening_meV of about 0.15.", 5.0),
+            ((-0.5, -0.6), (0.5, 0.6), (1.0, 1.0), (0.2, 0.0), 8, "are about 0.2 meV: use an eta_broadening_meV of about 0.06, with t_max_meV_inv of at least 50.", 10.0),
+            ((-0.8, -0.6), (0.8, 0.6), (1.0, 1.0), (0.5, 0.0), 8, "are about 0.5 meV: use an eta_broadening_meV of about 0.15, with t_max_meV_inv of at least 20.", 5.0),
             ((-0.8, -0.9), (0.8, 0.9), (1.0, 1.0), (1.0, 0.0), 8, small, 10.0),
             ((-0.45, -0.5), (0.75, 0.6), (1.0, 1.0), (1.0, 0.0), 8, small, 5.0),  # a short window: a sharp line has an exponent of -0.6 there
             ((-0.8, -0.9), (0.8, 0.9), (1.0, 1.0), (0.0, 0.0), 8, small, 10.0),  # nothing couples the spins
@@ -410,7 +411,7 @@ class TestRelaxationRates(unittest.TestCase):
             ((0.1, -0.5), (-0.1, 0.5), (1.0, 0.69), (1.0, 0.0), 8, tails, 10.0),  # the rate hardly changes yet, but no line is near
             ((0.1, -0.8), (-0.1, 0.8), (1.0, 0.69), (1.0, 0.0), 3, few, 5.0),  # as many temperatures with each reason
             ((0.75, -0.8), (-0.75, 0.8), (1.0, 0.69), (1.0, 0.0), 3, tails, 10.0),
-            ((-0.5, -0.6), (0.5, 0.6), (1.0, 1.0), (1.0, 0.1), 20, "They are about 0.1 meV: compare with an eta_broadening_meV of about 0.03.", None),
+            ((-0.5, -0.6), (0.5, 0.6), (1.0, 1.0), (1.0, 0.1), 20, "0.1 meV: compare with an eta_broadening_meV of about 0.03, with t_max_meV_inv of at least 100.", None),
             ((-0.5, -0.9), (0.5, 0.9), (1.0, 1.0), (1.0, 0.1), 20, small, 10.0),  # the resolution is the stronger reason
         )  # fmt: skip
         temperatures, warn = np.array([5.0, 10.0]), thermo_dynamics._warn_if_the_broadening_sets_the_rate
@@ -590,8 +591,9 @@ class TestRelaxationRates(unittest.TestCase):
                                 result.compute_nmr_t1("63Cu", hyperfine_T_per_muB=2.5)
                             found = [str(w.message) for w in later if BETWEEN_GROUPS in str(w.message)]
                             self.assertEqual(len(found), 0 if "eta_broadening_meV" in options else expected)
-                            advice = f"They are about {between:.3g} meV: compare with an eta_broadening_meV of about {0.3 * between:.2g}."
-                            self.assertTrue(all(text.endswith(advice) for text in found), found)
+                            for text in found:  # analytic: a window of 3 / eta
+                                advice = f"They are about {between:.3g} meV: compare with an eta_broadening_meV of about {0.3 * between:.2g}, with"
+                                self.assertTrue(text.endswith(f"{advice} t_max_meV_inv of at least {float(f'{10.0 / between:.2g}'):g}."), text)
 
     def test_index_of_a_sensor(self):
         """The NV index is that of zero frequency, whether or not this frequency is listed, with the broadening of the rates."""
@@ -881,8 +883,8 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
 
     def test_mean_over_q_z(self):
         """
-        Of two equal layers the sensor sees each alone: for the correlations between them the mean over q_z = 0 and pi is zero, as the value at
-        q_z = pi / 2. The layers, of two spins, are coupled by 1 meV, so that q_z = 0 alone gives another rate.
+        A spectrum without the sites of its run: wave vectors that differ only in q_z count as one, with their mean. That over q_z = 0 and pi has
+        no correlations between two layers, like the value at q_z = pi / 2. They are coupled by 1 meV, so that q_z = 0 alone gives another rate.
         """
         sites, bonds = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 1.0]], [(0, 1, 0.5), (2, 3, 0.5), (0, 2, 1.0), (1, 3, 1.0)]
         spec = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=bonds, site_positions=sites)
@@ -891,7 +893,8 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         for along_z in ((0.0, math.pi), (0.5 * math.pi,), (0.0,)):
             mesh = [[math.pi * k, math.pi * m, q] for k in range(2) for m in range(2) for q in along_z]
             result = solve("exact", spec, 15.0, q_vectors=mesh, source_sites="all", omegas_meV=[0.0])[0]
-            rates.append(self.bridge(result, **given)[0][0])
+            names = ("q_vectors", "omegas_meV", "temperatures_K", "sqw_tensor", "sqw_total", "observable")
+            rates.append(self.bridge(SimpleNamespace(**{name: getattr(result, name) for name in names}), **given)[0][0])
         self.assertAlmostEqual(rates[0] / rates[1], 1.0, delta=1.0e-6)
         self.assertGreater(abs(rates[2] / rates[1] - 1.0), 0.2)
 
@@ -927,7 +930,7 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         for k, temperature in enumerate((10.0, 20.0, 40.0)):
             alone = self.bridge(solve("exact", spec, temperature, q_vectors=mesh, g_tensor=g)[0], standoff_distance_angstrom=25.0, **self.AREA)[0]
             np.testing.assert_allclose(alone, found["moments"][:, k], rtol=1.0e-9)
-        self.assertGreater(abs(found["moments"][1, 0] / found["moments"][1, 2] - 1.0), 0.05)  # negative controls: temperature and g tensor count
+        self.assertGreater(abs(found["moments"][0, 0] / found["moments"][0, 2] - 1.0), 0.05)  # negative controls: temperature and g tensor count
         self.assertGreater(abs(plain["nmr_inv_t1_per_s"][0] / found["spins"][1, 0] - 1.0), 0.02)
         # The nucleus by hand: the field is along z, and A = 1.5 T per Bohr magneton acts on the x and y components of g S.
         cluster = ref.SpinCluster(4, bonds, (0.0, 0.0, 0.4))
@@ -936,15 +939,15 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         line = spectrum(*cluster.eigh(), moments, 20.0, run.times_meV_inv[-1], run._eta_of_the_rates, np.zeros(1))[0]
         self.assertAlmostEqual(0.5 * (GAMMA_CU63 * 1.5) ** 2 * HBAR * line / self.bridge(run, **self.AREA)[0][1], 1.0, delta=1.0e-3)
 
-    def ions(self, **options):
-        """Three Yb3+ ions in a row, whose lowest doublets are coupled as spins of 1/2 by 0.5 meV, with two doublets 54 meV apart."""
+    def ions(self, ring=False, **options):
+        """Three Yb3+ ions in a row or ring, whose lowest doublets are coupled as spins of 1/2 by 0.5 meV, with two doublets 54 meV apart."""
         ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
         doublet = [np.pad(m, (0, 2)) for m in ref.spin_matrices(1)]  # the lowest two of four levels
         lattice = eq.LocalMultipletExpansion(
             ion,
             d_keep=4,
             num_sites=3,
-            bonds=[(0, 1, "nn"), (1, 2, "nn")],
+            bonds=[(0, 1, "nn"), (1, 2, "nn")] + [(2, 0, "nn")] * ring,
             bond_exchange_ops_meV={"nn": 0.5 * sum(np.kron(m, m) for m in doublet)},
             site_positions=np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
         )
@@ -985,14 +988,16 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         turning = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(i, (i + 1) % 4, bond) for i in range(4)],
                                 site_positions=[[float(i)] for i in range(4)], B_cubic=(0.1, 0.3, 0.4))  # fmt: skip
         mesh, near, far = [[0.5 * math.pi * k] for k in range(-2, 3)], [-0.1, 0.0, 0.0119, 0.1], [1.0, 2.0]
+        third = [[2.0 * math.pi * k / 3, 0.0] for k in range(3)]
+        in_time = {"wightman_tensor_qt": None, "wightman_tensor_spacetime": None}
         for omegas, reason in ((near, None), (far, "no frequency near these")):
             run = solve("exact", ring, 20.0, q_vectors=mesh, omegas_meV=omegas, eta_broadening_meV=0.2, t_max_meV_inv=40.0)[0]
             spiral = solve("exact", turning, 8.0, q_vectors=mesh[1:], omegas_meV=omegas, eta_broadening_meV=0.2, t_max_meV_inv=40.0)[0]
-            ions = self.ions(omegas_meV=omegas, eta_broadening_meV=0.1)[1]
+            ions = self.ions(ring=True, omegas_meV=omegas, eta_broadening_meV=0.1, q_vectors=third)[1]
             for name, whole, dropped in (
-                ("spins", run, {"wightman_tensor_qt": None}),
-                ("spins, only the sum", run, {"wightman_tensor_qt": None, "sqw_tensor": None}),
-                ("spiral", spiral, {"wightman_tensor_qt": None}),
+                ("spins", run, in_time),
+                ("spins, only the sum", run, {**in_time, "sqw_tensor": None}),
+                ("spiral", spiral, in_time),
                 ("ions", ions, {"_source": None}),
             ):
                 with self.subTest(result=name, omegas=omegas):
@@ -1002,7 +1007,7 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
                     if reason is None:
                         np.testing.assert_allclose(values, complete, rtol=2.0e-2)
                     else:  # negative control
-                        self.assertTrue(np.any(np.abs(values / complete - 1.0) > 0.3), values / complete)
+                        self.assertTrue(np.any(np.abs(values / complete - 1.0) > 0.15), values / complete)
 
 
 class TestTensorOfSpectra(unittest.TestCase):

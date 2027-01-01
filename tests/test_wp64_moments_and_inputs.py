@@ -16,6 +16,7 @@ import os
 import sys
 import unittest
 import warnings
+from unittest import mock
 
 import numpy as np
 
@@ -285,6 +286,41 @@ class TestTjObjects(unittest.TestCase):
                     np.testing.assert_allclose(b, a, atol=1e-8)
                     compared += 1
             self.assertGreater(compared, 40)
+
+
+class TestStepsOfTheCooling(unittest.TestCase):
+    """The steps in the inverse temperature of the tensor-network route follow the energies of one site too, not only t and J."""
+
+    def test_large_energies_of_a_site(self) -> None:
+        """Chemical potential, potentials of the sites and a field of 15 to 20 J. Negative control: the steps of J alone."""
+        from equipoise.tj_model import TJLatticeModel, run_tj_thermodynamics
+
+        whole, temperatures = TJLatticeModel.to_extracted_purification_hamiltonian, [30.0, 100.0]
+
+        def of_the_exchange(model, **options):
+            return dataclasses.replace(whole(model, **options), energy_scale_typical_meV=1.0)
+
+        bond = {(0, 1): 1.0}
+        for given, eps, h in (
+            (dict(mu=-20.0), (20.0, 20.0), 0.0),
+            (dict(mu=20.0), (-20.0, -20.0), 0.0),
+            (dict(mu=1.0, hz=20.0), (-1.0, -1.0), 20.0),
+            (dict(metadata={"onsite_potentials": [-15.0, 20.0]}), (-15.0, 20.0), 0.0),
+        ):
+            space = tj.Space(tj.Model(2, bond, bond, {}, np.array(eps), np.tile([0.0, 0.0, h], (2, 1))), tj.all_sectors(2))
+            exact = [tj.Thermal(space, t, 1.0, 2.0).values() for t in temperatures]
+            want = np.array([[x[k] for x in exact] for k in ("chi", "c", "density")])
+            spec = SpinModelSpec("tj_lattice", l1=2, l2=1, J=1.0, t=1.0, n_up=1, n_down=1, **given)
+
+            def error():
+                r = quiet(run_tj_thermodynamics, spec, temperatures, method="purification", ensemble="grand_canonical", compute_pairing=False)
+                found = np.array([r.chi_spin_zz_emu_per_mol, r.specific_heat_J_per_mol_K, r.electron_density_per_site])
+                return float(np.max(np.abs(found / want - 1.0)))
+
+            with self.subTest(given=given):
+                self.assertLess(error(), 2.0e-4)  # ref: own sum over all states
+                with mock.patch.object(TJLatticeModel, "to_extracted_purification_hamiltonian", of_the_exchange):
+                    self.assertGreater(error(), 3.0e-3)
 
 
 class TestElectronLattice(unittest.TestCase):

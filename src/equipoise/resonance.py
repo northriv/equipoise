@@ -1838,7 +1838,7 @@ def moriya_t1_form_factor_rate(
     Evaluates the q-space hyperfine form-factor-filtered Moriya `1 / T_1` relaxation sum, supporting
     both scalar `S(q, omega_0)` `(N_q,)` and full `3 x 3` tensor `S_{ab}(q, omega_0)` (`(3, 3, N_q)` or
     `(N_q, 3, 3)`):
-        `A(q) = sum_j A_j exp(-i q . delta_j)`  [in `T / mu_B`],
+        `A(q) = sum_j A_j exp(+i q . delta_j)`  [in `T / mu_B`],
         `1 / T_1 = (gamma_n^2 * hbar / 2) * (1 / N_q) sum_q Tr[ P_perp A(q) S(q, omega_0) A(q)^dag ]`
     where `P_perp = I_3 - b_hat b_hat^T` projects onto fluctuations perpendicular to `field_direction`.
     """
@@ -2068,6 +2068,15 @@ def _pearl_screening_transmission(q_mag_m: np.ndarray, pearl_lambda_angstrom: fl
     return q_mag_m / (q_mag_m + 1.0 / lp_m)
 
 
+def _across(direction: Sequence[float], name: str) -> np.ndarray:
+    """The projector on the plane across a direction."""
+    along = np.asarray(direction, dtype=np.float64).reshape(3)
+    length = float(np.linalg.norm(along))
+    if not 0.0 < length < math.inf:
+        raise ValueError(f"{name} must be a direction, got {tuple(along.tolist())}.")
+    return np.eye(3) - np.outer(along, along) / length**2
+
+
 def nv_stray_field_t1_rate(
     q_vectors_inv_angstrom: np.ndarray,
     sqw_at_nv_freq: np.ndarray,
@@ -2128,9 +2137,7 @@ def nv_stray_field_t1_rate(
         raise ValueError(f"standoff_distance_angstrom must be positive, got {d_A}")
     d_m = d_A * 1.0e-10
 
-    n_hat = np.asarray(nv_axis, dtype=np.float64).reshape(3)
-    n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1.0e-15)
-    p_perp = np.eye(3, dtype=np.float64) - np.outer(n_hat, n_hat)
+    p_perp = _across(nv_axis, "nv_axis")
 
     q_mag_A = np.linalg.norm(qs_2d, axis=1)
     q_hat_2d = np.zeros_like(qs_2d)
@@ -2313,6 +2320,7 @@ def evaluate_lswt_stray_field_t1_rate(
          guaranteeing exact supercell invariance;
       4. Both magnon creation (`+omegas_meV`, `moment_structure_weights_plus_muB2`) and
          annihilation (`-omegas_minus_meV`, `moment_structure_weights_minus_muB2`) branches.
+    `nv_axis` is given on the axes of the layer, with z as its normal. `spin_dirs` are on the axes of the spins (`lattice_to_spin_rotation`).
     """
     d_A = float(standoff_distance_angstrom)
     if d_A <= 0.0:
@@ -2471,6 +2479,9 @@ def evaluate_lswt_stray_field_t1_rate(
         lswt_warns.append(gap_msg)
         warnings.warn(gap_msg, UserWarning, stacklevel=2)
 
+    to_spins = getattr(lswt_model, "lattice_to_spin_rotation", None)
+    if to_spins is not None:  # the spins of the Kitaev models have cubic axes, and the field is that of moments on the axes of the layer
+        sqw_m_q33 = np.einsum("ca,qcd,db->qab", to_spins, sqw_m_q33, to_spins)
     dq_area_A2 = (4.0 * math.pi * math.pi) / (float(nq_1bz) * cell_area_A2)
     out = nv_stray_field_t1_rate(
         q_par_keep,
@@ -2741,6 +2752,478 @@ def evaluate_uncorrelated_2d_sheet_gradient_rate(
     }
 
 
+_COPIES_APART = 40.0  # distance between the copies of a cluster with free ends, in units of the standoff distance: an error below 1e-4
+
+
+def _weights_of_a_sensor(
+    positions: np.ndarray,
+    lattice: Any,
+    sources: Sequence[int],
+    *,
+    lattice_constant_angstrom: float,
+    standoff_distance_angstrom: float,
+    nv_axis: Sequence[float],
+    area_per_moment_angstrom2: float,
+) -> Tuple[np.ndarray, float, List[str]]:
+    """
+    Weights `M_ab(j, s)` in the relaxation rate [1/s] of a sensor above a layer that is made of copies of a cluster,
+    `sum_{j, a, b} M_ab(j, s) S_ab(j, s; w)` (mean over the source sites s), where `S_ab(j, s; w)` [mu_B^2 / meV] is the correlation function of
+    the moments of the sites j and s. Shape `(3, 3, n_sites, n_sources)`, for components on the axes of the `positions` (z is the normal of the
+    layer). Also the largest step between the wave vectors of a periodic direction [1/Angstrom], and remarks for the user.
+
+    `M_ab(j, s) = sum_k K_ba(k) v_j(k) v_s(k)*` with the kernel K(k) of `nv_stray_field_t1_rate` and `v_j(k) = exp(-|k| h_j - i k.r_j)` for a site
+    at r_j in the plane, h_j below the topmost one. Along a period of the `lattice` (a `thermo_dynamics._Lattice`) k has the values that fit
+    it. Across free ends the copies are so far apart that they do not matter, as in a layer of independent clusters.
+    """
+    a, d = float(lattice_constant_angstrom), float(standoff_distance_angstrom)
+    sites = np.pad(positions, ((0, 0), (0, 3 - positions.shape[1]))) * a
+    plane, depth = sites[:, :2], np.max(sites[:, 2]) - sites[:, 2]
+    periods = [np.pad(v, (0, 3 - len(v))) * a for v in ([] if lattice.cut else lattice.periods)]
+    repeated = [v[:2] for v in periods if abs(float(v[2])) < 1.0e-9 * float(np.linalg.norm(v))]
+    remarks = []
+    if len(repeated) < len(periods):
+        remarks.append(
+            f"The rate of the sensor is that of one period of this cluster across the plane, with its topmost sites at the standoff distance and "
+            f"its lowest ones {float(np.max(depth)):.3g} Angstrom below them. The crystal below is left out."
+        )
+    if lattice.joined_ends:
+        remarks.append(
+            "Bonds join the ends of this cluster, but its periods are not known. The rate of the sensor is that of a cluster with free ends. Give "
+            "the periods as metadata['periodic_vectors'] (in the units of the site positions), or the complete mesh of its wave vectors as q_vectors."
+        )
+    cell = list(repeated[:2])
+    for axis in (np.array([1.0, 0.0]), np.array([0.0, 1.0])):
+        if len(cell) < 2:
+            across = np.array([-cell[0][1], cell[0][0]]) / float(np.linalg.norm(cell[0])) if cell else axis
+            cell.append(across * (float(np.ptp(plane @ across)) + _COPIES_APART * d))
+    b1, b2, cell_area = _reciprocal_basis_2d(*cell)
+    step = float(np.max([0.0] + [np.linalg.norm(b) for b in (b1, b2)[: len(repeated)]]))
+
+    reach = 11.0 / d  # the kernel falls off as exp(-2 k d)
+    counts = [max(1, int(math.ceil(reach * float(np.linalg.norm(v)) / (2.0 * math.pi)))) for v in cell]
+    n1, n2 = np.meshgrid(*(np.arange(-n, n + 1, dtype=np.float64) for n in counts), indexing="ij")
+    k = n1.reshape(-1, 1) * b1 + n2.reshape(-1, 1) * b2
+    k = k[(np.linalg.norm(k, axis=1) <= reach) | (np.maximum(np.abs(n1), np.abs(n2)).reshape(-1) <= 1.0)]
+    weights = np.zeros((3, 3, len(plane), len(sources)), dtype=np.float64)
+    for part in np.array_split(k, 1 + len(k) // 20000):
+        field = nv_stray_field_t1_rate(
+            part,
+            np.broadcast_to(np.eye(3), (len(part), 3, 3)),
+            d,
+            nv_axis=nv_axis,
+            site_area_angstrom2=area_per_moment_angstrom2,
+            dq_area_inv_angstrom2=4.0 * math.pi * math.pi / cell_area,
+        )
+        dipolar = field["dipolar_kernel_T_per_A"]
+        kernel = np.einsum("kba,bc,kcd->kad", dipolar.conj(), _across(nv_axis, "nv_axis"), dipolar)
+        kernel *= field["rate_per_s"] / max(float(np.real(np.einsum("kaa->", kernel))), 1.0e-300)
+        waves = np.exp(-np.linalg.norm(part, axis=1) * depth[:, None] - 1j * (plane @ part.T))  # (n_sites, n_k)
+        for i in range(3):
+            for j in range(3):  # k and -k are both in the sum, which is real
+                weights[i, j] += np.real((waves * kernel[:, j, i]) @ waves[list(sources)].conj().T)
+    return weights, step, remarks
+
+
+def _kernels_of_wave_vectors(
+    q_vectors: np.ndarray, positions: np.ndarray, sources: Sequence[int], weights: np.ndarray
+) -> Tuple[np.ndarray, float]:
+    """
+    Kernels `K(q)` that give the rate of `weights` (`_weights_of_a_sensor`) from a result that has only S(q): `sum_q Tr[K(q) S(q)]` with
+    `sum_q K_ba(q) exp(-i q.(r_j - r_s)) = M_ab(j, s)`. Shape `(n_q, 3, 3)`. Also how far the wave vectors miss this, in units of the weight of a
+    single moment: they are too few if this is not small. Pairs with the same displacement have their mean weight, because S(q) has only
+    their sum.
+    """
+    steps = (positions[:, None, :] - positions[None, list(sources), :]).reshape(-1, positions.shape[1])
+    _, kind = np.unique(np.round(steps, 6), axis=0, return_inverse=True)
+    kind = np.ravel(kind)
+    mean = np.zeros((int(kind.max()) + 1, len(kind)))
+    mean[kind, np.arange(len(kind))] = 1.0 / np.bincount(kind)[kind]
+    wanted = mean @ np.moveaxis(weights, (0, 1), (2, 3)).reshape(-1, 9)
+    waves = np.exp(-1j * (mean @ steps) @ q_vectors.T)
+    found = np.linalg.lstsq(waves, wanted, rcond=1.0e-3)[0]
+    of_one = float(np.linalg.norm(wanted[kind[int(np.argmin(np.linalg.norm(steps, axis=1)))]]))
+    missed = float(np.max(np.linalg.norm(waves @ found - wanted, axis=1))) / max(of_one, 1.0e-300)
+    return np.swapaxes(found.reshape(-1, 3, 3), 1, 2), missed
+
+
+def _zone_of_a_mesh(
+    qs_base_2d: np.ndarray, a_lat: float, site_positions: np.ndarray | None, site_area_angstrom2: float | None
+) -> Tuple[float, np.ndarray, np.ndarray, float, float]:
+    """
+    What a uniform mesh of wave vectors in the plane [1/Angstrom] tells about a lattice that is not known: the area per site [Angstrom^2], two
+    reciprocal lattice vectors after which S(q) repeats itself, the area of q for each wave vector, and the largest step between them.
+    """
+    n_q_eff = len(qs_base_2d)
+    basis_2d = _infer_2d_lattice_basis(qs_base_2d)
+    if basis_2d is None:
+        if site_area_angstrom2 is None:
+            raise ValueError(
+                "Cannot infer 2D reciprocal basis and site_area_angstrom2 from the wave vectors of this result; "
+                "pass explicit site_area_angstrom2."
+            )
+        a_site = float(site_area_angstrom2)
+        g_step = 2.0 * math.pi / a_lat
+        g1_vec = np.array([g_step, 0.0], dtype=np.float64)
+        g2_vec = np.array([0.0, g_step], dtype=np.float64)
+        dq_cell = (4.0 * math.pi * math.pi) / (float(n_q_eff) * a_site)
+        dq_mesh_step = math.sqrt(max(1.0e-30, dq_cell))
+    else:
+        v1, v2, dq_cell = basis_2d
+        # Recover exact 2D Bravais reciprocal lattice vectors (G1, G2) from the mesh span,
+        # testing unimodular shears (v1, v2), (v1, v2 - v1), (v1, v2 + v1) for oblique (e.g. 120-deg) 1BZ tiles.
+        g1_vec = None
+        g2_vec = None
+        for u1_c, u2_c in ((v1, v2), (v1, v2 - v1), (v1, v2 + v1), (v1 - v2, v2), (v1 + v2, v2)):
+            v_mat = np.vstack([u1_c, u2_c])
+            if abs(float(np.linalg.det(v_mat))) <= 1.0e-22:
+                continue
+            coords = qs_base_2d @ np.linalg.inv(v_mat)
+            l1_cnt = max(1, int(round(float(np.ptp(coords[:, 0])))) + 1)
+            l2_cnt = max(1, int(round(float(np.ptp(coords[:, 1])))) + 1)
+            if abs(l1_cnt * l2_cnt - n_q_eff) <= max(1, n_q_eff // 10):
+                g1_vec = float(l1_cnt) * u1_c
+                g2_vec = float(l2_cnt) * u2_c
+                break
+        if g1_vec is None or g2_vec is None:
+            if site_area_angstrom2 is None:
+                raise ValueError(
+                    "Cannot infer site_area_angstrom2 and 2D Bravais reciprocal tiling vectors from "
+                    "a non-parallelogram (e.g. folded hexagonal) q-mesh; pass explicit site_area_angstrom2."
+                )
+            l_est = max(1, int(round(math.sqrt(float(n_q_eff)))))
+            g1_vec = float(l_est) * v1
+            g2_vec = float(l_est) * v2
+            bz_area = float(n_q_eff) * dq_cell
+        else:
+            bz_area = abs(float(g1_vec[0] * g2_vec[1] - g1_vec[1] * g2_vec[0]))
+
+        if site_area_angstrom2 is not None:
+            a_site = float(site_area_angstrom2)
+        else:
+            bz_area_dimless = bz_area * (a_lat * a_lat)
+            if bz_area_dimless < 10.0:
+                raise ValueError(
+                    f"The wave vectors of this result cover only a part of the Brillouin zone (area = {bz_area_dimless:.2f} / a^2); "
+                    "pass explicit site_area_angstrom2."
+                )
+            # Detect multi-sublattice 2D models (kagome, honeycomb) from _site_positions
+            inferred_area_dimless: float | None = None
+            bravais_vecs: List[np.ndarray] = []
+            if site_positions is not None:
+                sp2 = np.asarray(site_positions, dtype=np.float64)[:, :2]
+                if sp2.shape[0] >= 2:
+                    dmat = np.linalg.norm(sp2[:, None, :] - sp2[None, :, :], axis=-1)
+                    np.fill_diagonal(dmat, np.inf)
+                    d_nn = float(np.min(dmat))
+                    is_kagome = sp2.shape[0] >= 3 and abs(d_nn - 0.5) < 0.05
+                    is_honeycomb = False
+                    if is_kagome:
+                        # Kagome lattice: 3 sites per triangular unit cell of area sqrt(3)/2
+                        inferred_area_dimless = math.sqrt(3.0) / 6.0
+                        nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
+                        for i_p, j_p in nn_pairs:
+                            if i_p < j_p:
+                                bravais_vecs.append(2.0 * (sp2[j_p] - sp2[i_p]))
+                    elif abs(d_nn - 1.0) < 0.05 and sp2.shape[0] >= 4:
+                        # Distinguish bipartite honeycomb (zero NN triangles, 2 sites/cell, area/site = 3*sqrt(3)/4)
+                        # from triangular (has 60-deg NN triangles) and square lattices (X7M-1).
+                        nn_adj = np.abs(dmat - d_nn) < 0.05
+                        nn_counts = np.sum(nn_adj, axis=1)
+                        has_nn_triangle = bool(np.any((nn_adj.astype(np.int64) @ nn_adj.astype(np.int64)) & nn_adj))
+                        d_2nn = float(np.min(np.where(dmat > d_nn + 0.05, dmat, np.inf)))
+                        if (not has_nn_triangle) and abs(d_2nn - math.sqrt(3.0)) < 0.08 and int(np.max(nn_counts)) <= 3:
+                            is_honeycomb = True
+                            inferred_area_dimless = 0.75 * math.sqrt(3.0)
+                            n2_pairs = np.argwhere(np.abs(dmat - d_2nn) < 0.08)
+                            for i_p, j_p in n2_pairs:
+                                if i_p < j_p:
+                                    bravais_vecs.append(sp2[j_p] - sp2[i_p])
+                    if (not is_kagome) and (not is_honeycomb):
+                        nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
+                        for i_p, j_p in nn_pairs:
+                            if i_p < j_p:
+                                bravais_vecs.append(sp2[j_p] - sp2[i_p])
+
+            # Verify that the inferred reciprocal span (g1_vec, g2_vec) is commensurate with the
+            # real-space Bravais lattice translations (G . R / (2 pi) in Z), rejecting partial windows
+            # (e.g. 0.4, 0.7, 0.8, 0.95 zone widths) when site_area_angstrom2 is omitted (V18-74).
+            if bravais_vecs:
+                r_arr = np.asarray(bravais_vecs, dtype=np.float64)
+                g_dim = np.vstack([g1_vec * a_lat, g2_vec * a_lat]) / (2.0 * math.pi)
+                gr_vals = g_dim @ r_arr.T
+                max_gr_err = float(np.max(np.abs(gr_vals - np.round(gr_vals))))
+                if max_gr_err > 0.05:
+                    raise ValueError(
+                        f"The wave vectors of this result do not span a complete Brillouin zone of the lattice "
+                        f"(max non-integer G.R/(2*pi) residual = {max_gr_err:.3f}); "
+                        "pass explicit site_area_angstrom2."
+                    )
+
+            if inferred_area_dimless is not None:
+                a_site = inferred_area_dimless * (a_lat * a_lat)
+            else:
+                a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area))
+        # Use the coarser axis spacing max(|v1|, |v2|) rather than geometric mean for coarse-mesh warning (V16-250)
+        dq_mesh_step = max(float(np.linalg.norm(v1)), float(np.linalg.norm(v2)))
+    return a_site, g1_vec, g2_vec, dq_cell, dq_mesh_step
+
+
+def _kernels_of_a_mesh(
+    q_vectors: np.ndarray,
+    *,
+    lattice_constant_angstrom: float,
+    standoff_distance_angstrom: float,
+    nv_axis: Sequence[float],
+    site_area_angstrom2: float | None,
+) -> Tuple[np.ndarray, np.ndarray, float, List[str]]:
+    """
+    Kernels `(n_q, 3, 3)` of the rate [1/s] of a sensor, `sum_q Tr[K(q) S(q, w)]`, for a spectrum whose lattice is not known. S(q) is that of a
+    lattice with one site in its unit cell, `S(q + G) = S(q)`, and the wave vectors (in units of the inverse lattice constant) are its mesh.
+    Those on one line belong to independent chains side by side. Also the share of every wave vector in a mean over the zone, the largest step
+    between them [1/Angstrom], and remarks for the user.
+    """
+    a_lat, d_A, n_q = lattice_constant_angstrom, standoff_distance_angstrom, len(q_vectors)
+    remarks: List[str] = []
+    plane = np.pad(q_vectors[:, :2], ((0, 0), (0, 2 - q_vectors[:, :2].shape[1]))) / a_lat
+    apart = np.linalg.norm(plane - plane[0], axis=1)
+    along = (plane[int(np.argmax(apart))] - plane[0]) / np.max(apart) if np.max(apart) > 0.0 else np.array([1.0, 0.0])
+    across = np.array([-along[1], along[0]])
+    if float(np.max(np.abs((plane - plane[0]) @ across))) < 1.0e-6 / a_lat:
+        # Chains: the sum over the wave vectors along them, and the integral across them.
+        if q_vectors.shape[1] > 1:
+            remarks.append("The wave vectors of this result are on one line. The layer is taken as independent chains along it, side by side.")
+        a_site = float(a_lat * a_lat if site_area_angstrom2 is None else site_area_angstrom2)
+        turns = (plane @ along * a_lat / (2.0 * math.pi) + 0.5) % 1.0 - 0.5
+        points, member_of = np.unique(np.round(1.0e4 * turns) % 1.0e4, return_inverse=True)  # both ends of a zone are one point
+        members = [np.flatnonzero(np.ravel(member_of) == k) for k in range(len(points))]
+        gaps = np.diff(np.append(points, points[0] + 1.0e4)) * len(points) / 1.0e4
+        if len(points) == 1 or float(np.ptp(gaps)) > 0.05:
+            remarks.append("The wave vectors of this result do not cover the Brillouin zone evenly. Both rates are means over them.")
+        base = np.outer(2.0 * math.pi * turns[[x[0] for x in members]] / a_lat, along)
+        step = 2.0 * math.pi / (a_lat * len(points))
+        shells = max(1, min(8, int(math.ceil(10.0 / max(1.0, d_A) * a_lat / (2.0 * math.pi)))))
+        q_y = np.linspace(-11.0 / max(0.5, d_A), 11.0 / max(0.5, d_A), 65)
+        shifts = np.array([2.0 * math.pi * m / a_lat * along + y * across for y in q_y for m in range(-shells, shells + 1)])
+        dq_area = step * float(q_y[1] - q_y[0])
+    else:
+        members = [np.array([i]) for i in range(n_q)]  # the wave vectors of every point of the mesh, which share its weight
+        if q_vectors.shape[1] >= 3:  # the mean over q_z
+            _, member_of = np.unique(np.round(plane, 9), axis=0, return_inverse=True)
+            members = [np.flatnonzero(np.ravel(member_of) == k) for k in range(int(np.max(member_of)) + 1)]
+        base = np.array([np.mean(plane[x], axis=0) for x in members])
+        a_site, g1, g2, dq_area, step = _zone_of_a_mesh(base, a_lat, None, site_area_angstrom2)
+        shortest = min(float(np.linalg.norm(g1)), float(np.linalg.norm(g2)))
+        shells = max(1, min(8, int(math.ceil((10.0 / max(1.0, d_A)) / max(1.0e-12, shortest)))))
+        shifts = np.array([m * g1 + n * g2 for m in range(-shells, shells + 1) for n in range(-shells, shells + 1)])
+    tiled = (base[None, :, :] + shifts[:, None, :]).reshape(-1, 2)
+    field = nv_stray_field_t1_rate(
+        tiled,
+        np.broadcast_to(np.eye(3), (len(tiled), 3, 3)),
+        d_A,
+        nv_axis=nv_axis,
+        site_area_angstrom2=a_site,
+        dq_area_inv_angstrom2=dq_area,
+    )
+    dipolar = field["dipolar_kernel_T_per_A"]
+    kernel = np.einsum("qba,bc,qcd->qad", dipolar.conj(), _across(nv_axis, "nv_axis"), dipolar)
+    kernel *= field["rate_per_s"] / max(float(np.real(np.einsum("qaa->", kernel))), 1.0e-300)
+    of_points = np.sum(kernel.reshape(len(shifts), -1, 3, 3), axis=0)
+    out, share = np.zeros((n_q, 3, 3), dtype=np.complex128), np.zeros(n_q)
+    for k, x in enumerate(members):
+        out[x], share[x] = of_points[k] / len(x), 1.0 / (len(x) * len(members))
+    return out, share, step, remarks
+
+
+def _area_of_a_site(lattice: Any, positions: np.ndarray, q_vectors: np.ndarray, lattice_constant_angstrom: float) -> float:
+    """Area of a layer for each of its sites [Angstrom^2], removed sites and the sites of all layers included, if the user does not give it."""
+    a = lattice_constant_angstrom
+    if positions.shape[1] == 1:
+        return a * a  # a layer of chains side by side
+    spans = [] if lattice.spans is None else [v[:2] for v in lattice.spans if np.all(np.abs(v[2:]) < 1.0e-9 * float(np.linalg.norm(v)))]
+    if len(spans) == 2:
+        return _reciprocal_basis_2d(*spans)[2] * a * a / lattice.sites
+    if positions.shape[1] >= 3 and float(np.ptp(positions[:, 2])) > 1.0e-6:
+        raise ValueError(
+            "The sites of this lattice are in several layers, and its area is not known. Pass explicit site_area_angstrom2: the area of the "
+            "cluster in the plane divided by the number of all its sites. Or give its periods as metadata['periodic_vectors']."
+        )
+    plane = np.unique(np.round(q_vectors[:, :2] / a, 9), axis=0)
+    return _zone_of_a_mesh(plane, a, positions, None)[0]
+
+
+def _rates_of_a_sensor_and_a_nucleus(
+    dyn: Any,
+    *,
+    standoff_distance_angstrom: float,
+    nv_axis: Sequence[float],
+    omega_sensor_meV: float,
+    lattice_constant_angstrom: float,
+    site_area_angstrom2: float | None,
+    nmr_isotope: str,
+    hyperfine_bonds: Sequence[Tuple[Sequence[float], np.ndarray | float]] | None,
+    field_direction: Sequence[float],
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """
+    The relaxation rates [1/s] of a sensor above a layer and of a nucleus in it at the temperatures of a dynamics result, and the warnings.
+
+    A run knows the correlation functions of all pairs of its sites in space and time, or the levels of its ions. The rate of the sensor is
+    their sum with the weights of `_weights_of_a_sensor`, that of the nucleus is the 1 / T1 of `compute_nmr_t1`. A run that has kept only S(q, t)
+    or S(q, w) gives the same rate of the sensor if its wave vectors determine the correlations in space. A result that does not know its
+    sites is taken as the spectrum of a lattice with one site in its unit cell.
+    """
+    messages: List[str] = []
+
+    def tell(text: str) -> None:
+        messages.append(text)
+        warnings.warn(text, UserWarning, stacklevel=4)
+
+    a_lat, d = lattice_constant_angstrom, standoff_distance_angstrom
+    for name, length in (("standoff_distance_angstrom", d), ("lattice_constant_angstrom", a_lat)):
+        if not 0.0 < length < math.inf:
+            raise ValueError(f"{name} must be positive, got {length}")
+    if getattr(dyn, "temperatures_K", None) is None:
+        raise ValueError("The relaxation rates need a result at finite temperature, as from run_finite_t_spin_dynamics.")
+    missing = [c for c in ("x", "y", "z") if c not in tuple(getattr(dyn, "components", ("x", "y", "z")))]
+    if dyn.sqw_tensor is None and missing:
+        raise ValueError(
+            "The rates of the sensor and of the nucleus come from the fluctuations of all three spin components. This run has no "
+            f"{' and '.join(missing)}: repeat it without `components`."
+        )
+    q_vectors = np.asarray(dyn.q_vectors, dtype=np.float64)
+    q_vectors = q_vectors.reshape(len(q_vectors), -1)
+
+    # From the components of the run, on the axes of the spins, to the moments on the axes of the layer: m = turn^T g S
+    turn = getattr(dyn, "_lattice_to_spin_rotation", None)
+    turn = np.eye(3) if turn is None else np.asarray(turn, dtype=np.float64)
+    g = np.eye(3)
+    if read_observable(getattr(dyn, "observable", "magnetic_moment")) != "magnetic_moment":
+        given = getattr(dyn, "_resolved_g_tensor", None)
+        g = np.asarray(2.0 if given is None else given, dtype=np.float64)
+        g = g.reshape(3, 3) if g.size == 9 else g * np.eye(3)
+    to_run = g.T @ turn
+
+    share: np.ndarray | None = None  # of every wave vector in the mean over the zone
+    found: Tuple[np.ndarray, List[Any]] | None = None
+    positions, lattice = getattr(dyn, "_site_positions", None), getattr(dyn, "_lattice", None)
+    if positions is not None and lattice is not None:
+        positions = np.asarray(positions, dtype=np.float64)
+        sources = [int(x) for x in dyn._sources_of_the_rates]
+        area = _area_of_a_site(lattice, positions, q_vectors, a_lat) if site_area_angstrom2 is None else float(site_area_angstrom2)
+        weights, step, remarks = _weights_of_a_sensor(
+            positions,
+            lattice,
+            sources,
+            lattice_constant_angstrom=a_lat,
+            standoff_distance_angstrom=d,
+            nv_axis=nv_axis,
+            area_per_moment_angstrom2=area * lattice.sites / len(positions),  # a removed site has an area, but no moment
+        )
+        seen = turn @ np.mean([weights[:, :, j, k] for k, j in enumerate(sources)], axis=0) @ turn.T
+        weights = np.einsum("ac,cdjs,bd->abjs", to_run, weights, to_run)
+        found = dyn._rates_in_space(weights[None], (omega_sensor_meV,))
+        if found is None:
+            kernels, missed = _kernels_of_wave_vectors(q_vectors, positions, sources, weights)
+            if missed > 0.03:
+                remarks.append(
+                    "This result has no correlation functions in space, and its wave vectors do not determine them: in the rate of the sensor pairs "
+                    f"of sites count with errors of up to {100.0 * missed:.2g} % of a single site. Repeat the run with a complete mesh of wave vectors."
+                )
+    else:
+        kernels, share, step, remarks = _kernels_of_a_mesh(
+            q_vectors,
+            lattice_constant_angstrom=a_lat,
+            standoff_distance_angstrom=d,
+            nv_axis=nv_axis,
+            site_area_angstrom2=site_area_angstrom2,
+        )
+        seen = np.real(turn @ np.sum(kernels, axis=0) @ turn.T)
+        kernels = np.einsum("ac,qcd,bd->qab", to_run, kernels, to_run)
+    if step * d > 1.2:
+        tell(
+            f"Wavevector mesh step dq ~ {step:.4g} A^-1 is too coarse to resolve the evanescent stray-field filter peak q ~ 1/(2 d) = "
+            f"{0.5 / d:.4g} A^-1 at standoff d = {d:g} A (dq * d = {step * d:.2f} > 1.2). A larger periodic cluster has a finer mesh. Open "
+            "boundaries give the field of separate clusters."
+        )
+    for text in remarks:
+        tell(text)
+    if found is None and hasattr(dyn, "_rates_of_kernels"):
+        found = dyn._rates_of_kernels(kernels[None], (omega_sensor_meV,))
+
+    bonds = [(np.zeros(q_vectors.shape[1]), 1.5)] if hyperfine_bonds is None else hyperfine_bonds
+    nucleus = None
+    if hasattr(dyn, "_nmr_t1"):
+        which = {"hyperfine_T_per_muB": 1.5} if hyperfine_bonds is None else {"hyperfine_bonds": hyperfine_bonds}
+        nucleus = dyn._nmr_t1(nmr_isotope, field_direction=field_direction, **which)
+
+    # What the result has only as a spectrum: the value at the nearest frequency
+    from_spectrum = {}
+    if found is None:
+        from_spectrum["sensor"] = (omega_sensor_meV, kernels)
+    if nucleus is None:
+        nmr = moriya_t1_form_factor_rate(
+            q_vectors,
+            np.broadcast_to(np.eye(3), (len(q_vectors), 3, 3)),
+            bonds,
+            gamma_MHz_per_T=get_nuclear_isotope(nmr_isotope).gamma_MHz_per_T,
+            field_direction=field_direction,
+        )
+        of_nucleus = nmr["form_factor_matrix"] * (nmr["nmr_inv_t1_s_inv"] / max(float(np.mean(nmr["form_factor_perp"])), 1.0e-300))
+        of_nucleus = of_nucleus * (np.full(len(q_vectors), 1.0 / len(q_vectors)) if share is None else share)[:, None, None]
+        from_spectrum["nucleus"] = (0.0, np.einsum("ca,qcd,db->qab", g, of_nucleus, g))
+    rates: Dict[str, np.ndarray] = {}
+    if from_spectrum:
+        omegas = np.asarray(dyn.omegas_meV, dtype=np.float64)
+        if dyn.sqw_tensor is not None:
+            stored = np.asarray(dyn.sqw_tensor)
+        else:
+            stored = np.einsum("tqw,ab->tabqw", np.asarray(dyn.sqw_total), np.eye(3) / 3.0)
+        eta, far = getattr(dyn, "eta_broadening_meV", None), []
+        of_rates = None if eta is None else getattr(dyn, "_eta_of_the_rates", None)
+        if of_rates is not None and of_rates < 0.99 * eta:
+            tell(
+                f"This result has only a spectrum for the rate of the {' and of the '.join(from_spectrum)}, with a broadening of {eta:.3g} meV. Weaker "
+                f"couplings decide the rates, which need one of {of_rates:.3g} meV. Use the run with its correlation functions."
+            )
+        for name, (frequency, kernel) in from_spectrum.items():
+            nearest = int(np.argmin(np.abs(omegas - frequency)))
+            rates[name] = np.maximum(0.0, np.real(np.einsum("qba,tabq->t", kernel, stored[..., nearest])))
+            if eta is not None and abs(float(omegas[nearest]) - frequency) > float(eta):
+                far.append(f"{frequency:.4g} meV ({name})")
+        if far:
+            tell(
+                f"This result has only a spectrum, and no frequency near these: {', '.join(far)}. The rates are not reliable. Repeat the run with "
+                "these frequencies among omegas_meV."
+            )
+    if found is not None:
+        rates["sensor"] = found[0][0]
+    if nucleus is not None:
+        rates["nucleus"] = np.asarray(nucleus["inv_t1_s_inv"], dtype=np.float64)
+
+    if getattr(dyn, "_slow_couplings_meV", None) is not None:  # a default broadening
+        from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
+
+        # Also if the run has a 1 / T1 of its own: its warning is about its field direction and its hyperfine couplings. A nucleus with one bond
+        # sees the fluctuations of single sites, the sensor those of a source site together with all sites.
+        measured = [] if found is None else [("sensor", found[1][0], seen, None)]
+        if nucleus is not None:
+            alone = getattr(dyn, "_compact_source_sites", None) if hyperfine_bonds is None else None
+            measured.append(("nucleus", nucleus["resolution"], nucleus["form_factor_of_one_moment"], alone))
+        for name, resolution, components, sites in measured:
+            message = _warn_if_the_broadening_sets_the_rate(
+                resolution,
+                np.asarray(dyn.temperatures_K, dtype=np.float64).reshape(-1),
+                dyn._eta_of_the_rates,
+                dyn._slow_couplings_meV,
+                f"Relaxation of the {name}",
+                seen=components,
+                sites=sites,
+                stacklevel=4,
+            )
+            if message is not None:
+                messages.append(message)
+    return rates["sensor"], rates["nucleus"], messages
+
+
 def evaluate_defect_relaxometry_and_nmr_bridge(
     dynamics_or_spec: Any,
     *,
@@ -2766,17 +3249,31 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     `S_{ab}(q, omega; T)` (from `run_finite_t_spin_dynamics` / `exact_lehmann_dynamical_spin_correlations`
     or a `SpinModelSpec`) simultaneously to:
       1. **Defect-Sensor Stray-Field Relaxometry (`nv_stray_field_t1_rate`)**:
-         Contracts `S_{ab}(q, omega_sensor; T)` with the `3 x 3` magnetostatic dipolar kernel
-         `D_{ab}(q, d)` (expanding over Umklapp reciprocal shells `q + G` so finite-cluster BZ grids
-         preserve exact evanescent continuum scaling) to obtain single-transition `Gamma` (`sensor_stray_field_t1_rate_per_s`).
+         The single-transition `Gamma` (`sensor_stray_field_t1_rate_per_s`) from the noise of the field of the moments above the layer.
+         The correlation functions of all pairs of sites count with the magnetostatic dipolar kernel `D_{ab}(q, d)`, summed over all wave
+         vectors `q + G` that fit the periods of the cluster. Across open boundaries the layer is made of separate clusters.
       2. **Open-System `F14` Optical-Cycle Response (`OpticalCycleModel` + `F16` T1 protocol & CW ODMR)**:
          Adds `3 * Gamma` (for spin-1 defects, Tetienne et al. PRB 2013, where `t1_rate_per_us` is the
          `m_s = 0` population decay rate) to the defect's intrinsic ground-state `t1_rate_per_us` and
          computes both the time-domain `T_1` spin-polarization relaxation curve (recorded at the end
          of the dark wait interval prior to readout laser re-polarization) and the CW ODMR contrast
          change `Delta C` centered on the Zeeman-shifted resonance.
-      3. **Nuclear Spin-Lattice Relaxation (`moriya_t1_form_factor_rate`)**:
-         Evaluates `1 / T_1^{NMR}(T)` [`s^-1`] from the **identical** `S_{ab}(q, omega_0; T)` tensor.
+      3. **Nuclear Spin-Lattice Relaxation (`1 / T_1^{NMR}(T)`, [`s^-1`])**:
+         From the **identical** correlations, as `compute_nmr_t1` of the result with `hyperfine_bonds` (by default 1.5 T / mu_B of its own site).
+
+    Axes and lengths:
+      - `standoff_distance_angstrom` is the height above the topmost sites, along z. The layer is the (x, y) plane of the site positions, and
+        `nv_axis` is given on these axes.
+      - `field_direction` and the tensors in `hyperfine_bonds` are on the axes of the spins. For the Kitaev models these are the cubic axes of
+        their octahedra, not those of the layer. The displacements in `hyperfine_bonds` are those of the site positions.
+      - `b_ext_T` acts on the sensor alone, on its own axes (z along `nv_axis`).
+      - `lattice_constant_angstrom` is the length of one unit of the site positions: for honeycomb lattices the distance of neighbours.
+      - `site_area_angstrom2` is the area of the cluster in the plane divided by the number of its sites, where removed sites and the sites of
+        all layers count. Lattices of the package know it. A chain stands for a layer of independent chains, by default one lattice
+        constant apart.
+
+    The periods of a lattice that is given by its own site positions come from `metadata["periodic_vectors"]`. If a run was given wave vectors
+    that do not fit a period, its ends are free in this direction, as they are for S(q) at these wave vectors.
     """
     from .open_system import OpticalCycleModel
     from .pulsed_odmr import build_t1_relaxometry_protocol, run_pulsed_protocol
@@ -2823,305 +3320,19 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     # 1 GHz = 1e3 MHz -> in meV: f_MHz / MEV_TO_MHZ
     omega_sens_meV = (f_sens_ghz * 1.0e3) / MEV_TO_MHZ
 
-    a_lat = max(0.5, float(lattice_constant_angstrom))
-    d_A = float(standoff_distance_angstrom)
-    bridge_warnings: List[str] = []
-
-    # Convert dimensionless lattice wavevectors q_code [rad / lattice_step] -> physical [A^-1]
-    qs_code = np.asarray(dyn.q_vectors, dtype=np.float64)
-    if qs_code.ndim == 1:
-        qs_code = qs_code[:, None]
-    n_q0, q_dim = qs_code.shape
-
-    if q_dim == 1:
-        # 1D chain along x: tile q_x across 1D Umklapp shells and integrate transverse q_y continuously
-        a_site = float(a_lat * a_lat if site_area_angstrom2 is None else site_area_angstrom2)
-        qx_base = qs_code[:, 0] / a_lat
-        g_step = 2.0 * math.pi / a_lat
-        m_shell = max(1, min(8, int(math.ceil((10.0 / max(1.0, d_A)) / g_step))))
-        mx_shifts = np.arange(-m_shell, m_shell + 1, dtype=np.float64) * g_step
-        qx_tiled = (qx_base[None, :] + mx_shifts[:, None]).reshape(-1)  # (n_sh_x * n_q0,)
-        n_sh_x = int(mx_shifts.size)
-        q_lim_y = 11.0 / max(0.5, d_A)
-        n_qy = 65
-        qy_grid = np.linspace(-q_lim_y, +q_lim_y, n_qy, dtype=np.float64)
-        dq_x = g_step / float(max(1, n_q0))
-        dq_y = float(qy_grid[1] - qy_grid[0])
-        dq_bz_A2 = dq_x * dq_y
-        # Tile (qx_tiled, qy_grid): shape (n_qy * n_sh_x * n_q0, 2)
-        qs_tiled = np.column_stack(
-            [np.tile(qx_tiled, n_qy), np.repeat(qy_grid, qx_tiled.size)]
-        )
-        n_tile_repeat = n_qy * n_sh_x
-        dq_mesh_step = dq_x
-    else:
-        # Collapse identical (q_x, q_y) points across q_z if 3D q_vectors were supplied (V16-247)
-        qs_raw_2d = qs_code[:, :2] / a_lat
-        qz_collapse_groups: List[List[int]] | None = None
-        if q_dim >= 3:
-            scale_q = 1.0e9
-            g_map: Dict[Tuple[int, int], List[int]] = {}
-            for iq_c in range(n_q0):
-                k_xy = (
-                    int(round(float(qs_raw_2d[iq_c, 0]) * scale_q)),
-                    int(round(float(qs_raw_2d[iq_c, 1]) * scale_q)),
-                )
-                g_map.setdefault(k_xy, []).append(iq_c)
-            if len(g_map) < n_q0:
-                qz_collapse_groups = list(g_map.values())
-                qs_base_2d = np.array([np.mean(qs_raw_2d[idxs], axis=0) for idxs in qz_collapse_groups], dtype=np.float64)
-                n_q_eff = int(qs_base_2d.shape[0])
-            else:
-                qs_base_2d = qs_raw_2d
-                n_q_eff = n_q0
-        else:
-            qs_base_2d = qs_raw_2d
-            n_q_eff = n_q0
-
-        # Check site_positions for multi-layer / multi-sublattice geometry when site_area_angstrom2 is None (V16-246)
-        site_pos = getattr(dyn, "_site_positions", None)
-        if site_area_angstrom2 is None and site_pos is not None:
-            sp_arr = np.asarray(site_pos, dtype=np.float64)
-            if sp_arr.ndim == 2 and sp_arr.shape[1] >= 3 and float(np.ptp(sp_arr[:, 2])) > 1.0e-6:
-                raise ValueError(
-                    "Multi-layer 3D site_positions detected in evaluate_defect_relaxometry_and_nmr_bridge; "
-                    "pass explicit site_area_angstrom2."
-                )
-
-        basis_2d = _infer_2d_lattice_basis(qs_base_2d)
-        if basis_2d is None:
-            if site_area_angstrom2 is None:
-                raise ValueError(
-                    "Cannot infer 2D reciprocal basis and site_area_angstrom2 from supplied q_vectors; "
-                    "pass explicit site_area_angstrom2."
-                )
-            a_site = float(site_area_angstrom2)
-            g_step = 2.0 * math.pi / a_lat
-            g1_vec = np.array([g_step, 0.0], dtype=np.float64)
-            g2_vec = np.array([0.0, g_step], dtype=np.float64)
-            dq_bz_A2 = (4.0 * math.pi * math.pi) / (float(n_q_eff) * a_site)
-            dq_mesh_step = math.sqrt(max(1.0e-30, dq_bz_A2))
-        else:
-            v1, v2, dq_cell = basis_2d
-            # Recover exact 2D Bravais reciprocal lattice vectors (G1, G2) from the mesh span,
-            # testing unimodular shears (v1, v2), (v1, v2 - v1), (v1, v2 + v1) for oblique (e.g. 120-deg) 1BZ tiles.
-            g1_vec = None
-            g2_vec = None
-            for u1_c, u2_c in ((v1, v2), (v1, v2 - v1), (v1, v2 + v1), (v1 - v2, v2), (v1 + v2, v2)):
-                v_mat = np.vstack([u1_c, u2_c])
-                if abs(float(np.linalg.det(v_mat))) <= 1.0e-22:
-                    continue
-                coords = qs_base_2d @ np.linalg.inv(v_mat)
-                l1_cnt = max(1, int(round(float(np.ptp(coords[:, 0])))) + 1)
-                l2_cnt = max(1, int(round(float(np.ptp(coords[:, 1])))) + 1)
-                if abs(l1_cnt * l2_cnt - n_q_eff) <= max(1, n_q_eff // 10):
-                    g1_vec = float(l1_cnt) * u1_c
-                    g2_vec = float(l2_cnt) * u2_c
-                    break
-            if g1_vec is None or g2_vec is None:
-                if site_area_angstrom2 is None:
-                    raise ValueError(
-                        "Cannot infer site_area_angstrom2 and 2D Bravais reciprocal tiling vectors from "
-                        "a non-parallelogram (e.g. folded hexagonal) q-mesh; pass explicit site_area_angstrom2."
-                    )
-                l_est = max(1, int(round(math.sqrt(float(n_q_eff)))))
-                g1_vec = float(l_est) * v1
-                g2_vec = float(l_est) * v2
-                bz_area = float(n_q_eff) * dq_cell
-            else:
-                bz_area = abs(float(g1_vec[0] * g2_vec[1] - g1_vec[1] * g2_vec[0]))
-
-            if site_area_angstrom2 is not None:
-                a_site = float(site_area_angstrom2)
-            else:
-                bz_area_dimless = bz_area * (a_lat * a_lat)
-                if bz_area_dimless < 10.0:
-                    raise ValueError(
-                        f"Supplied q_vectors cover only a partial reciprocal-space window (area = {bz_area_dimless:.2f} / a^2); "
-                        "pass explicit site_area_angstrom2."
-                    )
-                # Detect multi-sublattice 2D models (kagome, honeycomb) from _site_positions
-                inferred_area_dimless: float | None = None
-                bravais_vecs: List[np.ndarray] = []
-                if site_pos is not None:
-                    sp2 = np.asarray(site_pos, dtype=np.float64)[:, :2]
-                    if sp2.shape[0] >= 2:
-                        dmat = np.linalg.norm(sp2[:, None, :] - sp2[None, :, :], axis=-1)
-                        np.fill_diagonal(dmat, np.inf)
-                        d_nn = float(np.min(dmat))
-                        is_kagome = sp2.shape[0] >= 3 and abs(d_nn - 0.5) < 0.05
-                        is_honeycomb = False
-                        if is_kagome:
-                            # Kagome lattice: 3 sites per triangular unit cell of area sqrt(3)/2
-                            inferred_area_dimless = math.sqrt(3.0) / 6.0
-                            nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
-                            for i_p, j_p in nn_pairs:
-                                if i_p < j_p:
-                                    bravais_vecs.append(2.0 * (sp2[j_p] - sp2[i_p]))
-                        elif abs(d_nn - 1.0) < 0.05 and sp2.shape[0] >= 4:
-                            # Distinguish bipartite honeycomb (zero NN triangles, 2 sites/cell, area/site = 3*sqrt(3)/4)
-                            # from triangular (has 60-deg NN triangles) and square lattices (X7M-1).
-                            nn_adj = np.abs(dmat - d_nn) < 0.05
-                            nn_counts = np.sum(nn_adj, axis=1)
-                            has_nn_triangle = bool(np.any((nn_adj.astype(np.int64) @ nn_adj.astype(np.int64)) & nn_adj))
-                            d_2nn = float(np.min(np.where(dmat > d_nn + 0.05, dmat, np.inf)))
-                            if (not has_nn_triangle) and abs(d_2nn - math.sqrt(3.0)) < 0.08 and int(np.max(nn_counts)) <= 3:
-                                is_honeycomb = True
-                                inferred_area_dimless = 0.75 * math.sqrt(3.0)
-                                n2_pairs = np.argwhere(np.abs(dmat - d_2nn) < 0.08)
-                                for i_p, j_p in n2_pairs:
-                                    if i_p < j_p:
-                                        bravais_vecs.append(sp2[j_p] - sp2[i_p])
-                        if (not is_kagome) and (not is_honeycomb):
-                            nn_pairs = np.argwhere(np.abs(dmat - d_nn) < 0.05)
-                            for i_p, j_p in nn_pairs:
-                                if i_p < j_p:
-                                    bravais_vecs.append(sp2[j_p] - sp2[i_p])
-
-                # Verify that the inferred reciprocal span (g1_vec, g2_vec) is commensurate with the
-                # real-space Bravais lattice translations (G . R / (2 pi) in Z), rejecting partial windows
-                # (e.g. 0.4, 0.7, 0.8, 0.95 zone widths) when site_area_angstrom2 is omitted (V18-74).
-                if bravais_vecs:
-                    r_arr = np.asarray(bravais_vecs, dtype=np.float64)
-                    g_dim = np.vstack([g1_vec * a_lat, g2_vec * a_lat]) / (2.0 * math.pi)
-                    gr_vals = g_dim @ r_arr.T
-                    max_gr_err = float(np.max(np.abs(gr_vals - np.round(gr_vals))))
-                    if max_gr_err > 0.05:
-                        raise ValueError(
-                            f"Supplied q_vectors do not span a complete Brillouin zone of the lattice "
-                            f"(max non-integer G.R/(2*pi) residual = {max_gr_err:.3f}); "
-                            "pass explicit site_area_angstrom2."
-                        )
-
-                if inferred_area_dimless is not None:
-                    a_site = inferred_area_dimless * (a_lat * a_lat)
-                else:
-                    a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area))
-            dq_bz_A2 = dq_cell
-            # Use the coarser axis spacing max(|v1|, |v2|) rather than geometric mean for coarse-mesh warning (V16-250)
-            dq_mesh_step = max(float(np.linalg.norm(v1)), float(np.linalg.norm(v2)))
-
-        g_min_norm = min(float(np.linalg.norm(g1_vec)), float(np.linalg.norm(g2_vec)))
-        m_shell = max(1, min(8, int(math.ceil((10.0 / max(1.0, d_A)) / max(1.0e-12, g_min_norm)))))
-        shifts_2d = np.array(
-            [m1 * g1_vec + m2 * g2_vec for m1 in range(-m_shell, m_shell + 1) for m2 in range(-m_shell, m_shell + 1)],
-            dtype=np.float64,
-        )  # (N_sh, 2)
-        n_sh = shifts_2d.shape[0]
-        qs_tiled = (qs_base_2d[None, :, :] + shifts_2d[:, None, :]).reshape(n_sh * n_q_eff, 2)
-        n_tile_repeat = n_sh
-
-    # Warn if user q-mesh under-resolves the evanescent stray-field filter peak q ~ 1 / (2 d)
-    if dq_mesh_step * d_A > 1.2:
-        coarse_msg = (
-            f"Wavevector mesh step dq ~ {dq_mesh_step:.4g} A^-1 is too coarse to resolve the "
-            f"evanescent stray-field filter peak q ~ 1/(2 d) = {0.5 / max(1e-9, d_A):.4g} A^-1 "
-            f"at standoff d = {d_A:g} A (dq * d = {dq_mesh_step * d_A:.2f} > 1.2)."
-        )
-        bridge_warnings.append(coarse_msg)
-        warnings.warn(coarse_msg, UserWarning, stacklevel=2)
-
-    is_mag_mom = read_observable(getattr(dyn, "observable", "magnetic_moment")) == "magnetic_moment"
-    g_res_raw = getattr(dyn, "_resolved_g_tensor", None)
-    g_res_mat: np.ndarray | None = None
-    if (not is_mag_mom) and g_res_raw is not None:
-        g_arr = np.asarray(g_res_raw, dtype=np.float64)
-        g_res_mat = (
-            float(g_arr) * np.eye(3, dtype=np.float64)
-            if g_arr.ndim == 0
-            else (np.diag(g_arr) if g_arr.shape == (3,) else g_arr.reshape(3, 3))
-        )
-
-    t_arr = np.asarray(dyn.temperatures_K, dtype=np.float64).reshape(-1)
-    n_t = t_arr.size
-
-    if hyperfine_bonds is None:
-        z_bond = np.zeros(q_dim, dtype=np.float64)
-        hf_bonds: Sequence[Tuple[Sequence[float], np.ndarray | float]] = [(z_bond, 1.5)]
-    else:
-        hf_bonds = hyperfine_bonds
-    iso_obj = get_nuclear_isotope(nmr_isotope)
-
-    # Both rates [1/s] are linear in the spectrum: sum_q Tr[K(q) S(q, w)], with K(q) from the two functions for S = 1.
-    in_moments = is_mag_mom or g_res_mat is not None
-    field = nv_stray_field_t1_rate(
-        qs_tiled,
-        np.broadcast_to(np.eye(3), (len(qs_tiled), 3, 3)),
-        standoff_distance_angstrom,
+    sensor_rates_per_s, nmr_rates_per_s, bridge_warnings = _rates_of_a_sensor_and_a_nucleus(
+        dyn,
+        standoff_distance_angstrom=float(standoff_distance_angstrom),
         nv_axis=resolved_nv_axis,
-        sqw_is_magnetic_moment_meV_inv=in_moments,
-        site_area_angstrom2=a_site,
-        dq_area_inv_angstrom2=dq_bz_A2,
-    )
-    sensor_axis = np.asarray(resolved_nv_axis, dtype=np.float64).reshape(3) / float(np.linalg.norm(resolved_nv_axis))
-    dipolar = field["dipolar_kernel_T_per_A"]
-    of_sensor = np.einsum("qba,bc,qcd->qad", dipolar.conj(), np.eye(3) - np.outer(sensor_axis, sensor_axis), dipolar)
-    of_sensor *= field["rate_per_s"] / max(float(np.real(np.einsum("qaa->", of_sensor))), 1.0e-300)
-    of_sensor = np.sum(of_sensor.reshape(n_tile_repeat, -1, 3, 3), axis=0)
-    if q_dim >= 2 and qz_collapse_groups is not None:  # the mean over q_z
-        group = np.empty(n_q0, dtype=np.int64)
-        for g_i, members in enumerate(qz_collapse_groups):
-            group[members] = g_i
-        of_sensor = of_sensor[group] / np.bincount(group)[group][:, None, None]
-    nmr = moriya_t1_form_factor_rate(
-        qs_code,
-        np.broadcast_to(np.eye(3), (n_q0, 3, 3)),
-        hf_bonds,
-        gamma_MHz_per_T=iso_obj.gamma_MHz_per_T,
+        omega_sensor_meV=omega_sens_meV,
+        lattice_constant_angstrom=float(lattice_constant_angstrom),
+        site_area_angstrom2=site_area_angstrom2,
+        nmr_isotope=nmr_isotope,
+        hyperfine_bonds=hyperfine_bonds,
         field_direction=field_direction,
-        sqw_is_magnetic_moment_meV_inv=in_moments,
     )
-    of_nucleus = nmr["form_factor_matrix"] * (nmr["nmr_inv_t1_s_inv"] / max(float(np.sum(nmr["form_factor_perp"])), 1.0e-300))
-    kernels = np.stack([of_sensor, of_nucleus])  # (2, n_q, 3, 3)
-    seen = np.real(np.sum(kernels, axis=1))  # the weights of the components of one moment
-    if (not is_mag_mom) and g_res_mat is not None:
-        kernels = np.einsum("ia,kqij,jb->kqab", g_res_mat, kernels, g_res_mat)
-
-    # S(q, w) at the frequencies of the sensor and of the nucleus (zero), with the broadening of the rates of the run. A result that has only
-    # its spectrum gives the value at the nearest frequency.
-    frequencies = (omega_sens_meV, 0.0)
-    from_the_run = dyn._rates_of_kernels(kernels, frequencies) if hasattr(dyn, "_rates_of_kernels") else None
-    if from_the_run is not None:
-        sensor_rates_per_s, nmr_rates_per_s = from_the_run[0]
-        if dyn._slow_couplings_meV is not None:  # a default broadening
-            from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
-
-            # Also if the run has a 1 / T1 of its own: its warning is about its field direction and its hyperfine couplings.
-            for name, resolution, weights in zip(("sensor", "nucleus"), from_the_run[1], seen):
-                message = _warn_if_the_broadening_sets_the_rate(
-                    resolution,
-                    t_arr,
-                    dyn._eta_of_the_rates,
-                    dyn._slow_couplings_meV,
-                    f"Relaxation of the {name}",
-                    seen=weights,
-                    # A nucleus with one bond sees the fluctuations of single sites, the others correlations of a source site with all sites.
-                    sites=getattr(dyn, "_compact_source_sites", None) if name == "nucleus" and hyperfine_bonds is None else None,
-                )
-                if message is not None:
-                    bridge_warnings.append(message)
-    else:
-        missing = [c for c in ("x", "y", "z") if c not in tuple(getattr(dyn, "components", ("x", "y", "z")))]
-        if dyn.sqw_tensor is None and missing:
-            raise ValueError(
-                "The rates of the sensor and of the nucleus come from the fluctuations of all three spin components. This run has no "
-                f"{' and '.join(missing)}: repeat it without `components`."
-            )
-        omegas = np.asarray(dyn.omegas_meV, dtype=np.float64)
-        if dyn.sqw_tensor is not None:
-            stored = np.asarray(dyn.sqw_tensor)
-        else:
-            stored = np.einsum("tqw,ab->tabqw", np.asarray(dyn.sqw_total), np.eye(3) / 3.0)
-        nearest = [int(np.argmin(np.abs(omegas - w))) for w in frequencies]
-        sensor_rates_per_s, nmr_rates_per_s = np.maximum(0.0, np.real(np.einsum("kqba,tabqk->kt", kernels, stored[..., nearest])))
-        eta = getattr(dyn, "eta_broadening_meV", None)
-        if eta is not None and any(abs(float(omegas[k]) - w) > float(eta) for k, w in zip(nearest, frequencies)):
-            message = (
-                f"This result has only a spectrum. The rates at {omega_sens_meV:.4g} meV (sensor) and 0 (nucleus) are not reliable, because "
-                "it has no frequency near these. Repeat the run with these two frequencies among omegas_meV."
-            )
-            bridge_warnings.append(message)
-            warnings.warn(message, UserWarning, stacklevel=2)
+    t_arr = np.asarray(dyn.temperatures_K, dtype=np.float64).reshape(-1)
+    iso_obj = get_nuclear_isotope(nmr_isotope)
 
     # Inject T=T_0 sensor stray-field 1/T_1 into F14 OpticalCycleModel:
     # For a spin-1 defect (NV^-, V_B^-), the m_s = 0 population decay rate is 3 * Gamma (Tetienne et al. 2013),

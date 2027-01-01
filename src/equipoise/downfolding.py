@@ -2396,6 +2396,16 @@ def _run_stage5_lattice_thermodynamics(
     )
 
 
+def _couplings_of_a_relaxing_nucleus(dynamics: Mapping[str, Any], nmr: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    The hyperfine couplings of 1 / T1 from the settings of the dynamics, else from those of the NMR. There `hyperfine_T_per_muB` also belongs to
+    the static internal field, and beside `hyperfine_bonds` only to it.
+    """
+    bonds = dynamics.get("hyperfine_bonds", nmr.get("hyperfine_bonds"))
+    of_own_site = dynamics.get("hyperfine_T_per_muB", nmr.get("hyperfine_T_per_muB") if bonds is None else None)
+    return {"hyperfine_bonds": bonds, "hyperfine_T_per_muB": of_own_site}
+
+
 def _execute_observe_stage(
     obs_cfg: Mapping[str, Any],
     *,
@@ -2626,8 +2636,7 @@ def _execute_observe_stage(
                 omegas_meV=dyn_cfg_lme.get("omegas_meV", None),
                 eta_broadening_meV=dyn_cfg_lme.get("eta_broadening_meV", None),
                 nmr_isotope=iso_lme,
-                hyperfine_bonds=dyn_cfg_lme.get("hyperfine_bonds", nmr_cfg_peek.get("hyperfine_bonds", None)),
-                hyperfine_T_per_muB=dyn_cfg_lme.get("hyperfine_T_per_muB", nmr_cfg_peek.get("hyperfine_T_per_muB", None)),
+                **_couplings_of_a_relaxing_nucleus(dyn_cfg_lme, nmr_cfg_peek),
                 field_direction=b_dir_lme,
                 larmor_freq_MHz=float(dyn_cfg_lme.get("larmor_freq_MHz", nmr_cfg_peek.get("larmor_freq_MHz", 0.0))),
                 use_off_diagonal_correlations=bool(dyn_cfg_lme.get("use_off_diagonal_correlations", True)),
@@ -3072,8 +3081,6 @@ def _execute_observe_stage(
             if (want_nmr_t1 or "nmr_isotope" in dyn_cfg or "nmr" in obs_out)
             else None
         )
-        hf_bonds_dyn = dyn_cfg.get("hyperfine_bonds", nmr_cfg_peek.get("hyperfine_bonds", None))
-        hf_ten_dyn = dyn_cfg.get("hyperfine_T_per_muB", nmr_cfg_peek.get("hyperfine_T_per_muB", None))
         b_dir_dyn = dyn_cfg.get("field_direction", nmr_cfg_peek.get("b_ext_T", (0.0, 0.0, 1.0)))
         b_dir_arr = np.asarray(b_dir_dyn, dtype=np.float64).reshape(3)
         if float(np.linalg.norm(b_dir_arr)) <= 1.0e-12:
@@ -3099,8 +3106,7 @@ def _execute_observe_stage(
             q_vectors=dyn_cfg.get("q_vectors", None),
             source_sites=dyn_cfg.get("source_sites", "auto"),
             nmr_isotope=iso_dyn,
-            hyperfine_bonds=hf_bonds_dyn,
-            hyperfine_T_per_muB=hf_ten_dyn,
+            **_couplings_of_a_relaxing_nucleus(dyn_cfg, nmr_cfg_peek),
             field_direction=b_dir_arr,
             larmor_freq_MHz=larmor_mhz,
             nv_standoff_angstrom=(float(nv_standoff) if nv_standoff is not None else None),
