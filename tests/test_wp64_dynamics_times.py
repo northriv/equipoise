@@ -841,6 +841,93 @@ class TestOtherSpectra(unittest.TestCase):
         with self.assertRaises(ValueError):
             small.dynamical_structure_factor([0.0, math.nan])
 
+    @staticmethod
+    def flux_quench(model):
+        """The Majorana matrices of a model without fluxes and with the gauge variable of its first z bond (a, b) reversed; a, b, this variable."""
+        a, b, bond = model.bonds_by_type["z"][0]
+        u = model.uniform_flux_bonds(model.lowest_physical_twist())
+        reversed_bond = np.where(np.arange(u.size) == bond, -u, u)
+        return model.majorana_matrix(u), model.majorana_matrix(reversed_bond), a, b, float(u[bond])
+
+    @staticmethod
+    def quench_by_hand(k0, k1, a, b, u):
+        """
+        The Majorana operators c_j as matrices of 2^(P / 2) states (Jordan-Wigner), and H = i / 2 sum_jl k_jl c_j c_l. Returns the levels of H1 above
+        the ground state M0 of H0, and their weights in L(t) = <M0| M0(t)>, <c_a c_a(t)> and -i u <c_a c_b(t)>, each a sum of exp(-i E t).
+        """
+        states = np.arange(1 << (len(k0) // 2))
+        operators = []
+        for site in range(len(k0) // 2):
+            bit = 1 << site
+            string = 1.0 - 2.0 * (np.bitwise_count(states & (bit - 1)) % 2)
+            operators += [(bit, string + 0.0j), (bit, string * np.where(states & bit, -1.0j, 1.0j))]
+        hamiltonians = [np.zeros((states.size, states.size), dtype=complex) for _ in range(2)]
+        for h, k in zip(hamiltonians, (k0, k1)):
+            for i, j in zip(*np.nonzero(k)):
+                (flip, sign), (other, factor) = operators[i], operators[j]
+                h[states ^ other ^ flip, states] += 0.5j * k[i, j] * factor * sign[states ^ other]
+        levels, vectors = np.linalg.eigh(hamiltonians[0])
+        assert levels[1] - levels[0] > 1.0e-3  # one ground state
+        ground = vectors[:, 0]
+        levels1, vectors1 = np.linalg.eigh(hamiltonians[1])
+        parts = [vectors1.conj().T @ ground]
+        for flip, sign in (operators[a], operators[b]):
+            moved = np.zeros(states.size, dtype=complex)
+            moved[states ^ flip] = sign * ground
+            parts.append(vectors1.conj().T @ moved)
+        return levels1 - levels[0], np.abs(parts[0]) ** 2, np.abs(parts[1]) ** 2, -1.0j * u * np.conj(parts[1]) * parts[2]
+
+    def test_sign_of_the_kitaev_correlations(self):
+        """
+        The overlap L(t) of the state after a flux quench is the root of a determinant. Where the times pass close to a zero of L, the phase of L^2
+        turns by 2 pi between two times; followed as no change, all later values had the other sign, in about 1 of 100 models.
+        """
+        times = np.linspace(0.0, 50.0, 400)
+        for size, couplings in (((3, 3), (0.564, 0.692, -1.0, 0.0)), ((3, 3), (-0.29, -0.594, 1.0, -0.543)), ((3, 2), (1.0, 0.8, 0.9, 0.1))):
+            jx, jy, jz, kappa = couplings
+            model = eq.KitaevHoneycombModel(*size, jx=jx, jy=jy, jz=jz, kappa=kappa)
+            k0, k1, a, b, u = self.flux_quench(model)
+            lines, *weights = self.quench_by_hand(k0, k1, a, b, u)
+            with self.subTest(couplings=couplings):
+                np.testing.assert_allclose([np.sum(weights[0]), np.sum(weights[1])], 1.0, rtol=1.0e-9)
+                for given in (times, np.array([31.0, 7.5, 7.5, 0.0, 49.0])):
+                    exact = np.exp(-1j * np.outer(given, lines))
+                    correlations = model.dynamical_spin_correlations(given)
+                    for found, weight in zip(correlations, (weights[1], weights[2], weights[0])):
+                        np.testing.assert_allclose(found, exact @ weight, atol=1.0e-9)
+                omegas = np.linspace(-1.0, 9.0, 401)
+                result = model.dynamical_structure_factor(omegas)
+                height = 0.08 / np.pi / ((omegas[:, None] - lines) ** 2 + 0.08**2)
+                for key, weight in (("s_local", weights[1]), ("s_q0", np.real(weights[1] + weights[2]))):
+                    # analytic: the cut of the time integral at t_max leaves exp(-eta t_max) = 1.8 % of every line
+                    left = 1.05 * math.exp(-4.0) * np.abs(weight).sum() / (0.08 * np.pi)
+                    np.testing.assert_allclose(result[key], height @ weight, atol=left)
+                if size == (3, 3):  # negative control: the phase of L^2, followed in steps of 0.025
+                    amplitude = np.exp(-1j * np.outer(np.linspace(0.0, 50.0, 2001), lines)) @ weights[0]
+                    followed = np.abs(amplitude) * np.exp(0.5j * np.unwrap(np.angle(amplitude**2)))
+                    self.assertLess(np.minimum(np.abs(followed - amplitude), np.abs(followed + amplitude)).max(), 1.0e-9)
+                    self.assertGreater(np.abs(followed - amplitude).max(), 1.0)
+
+    def test_sign_of_the_correlations_in_three_dimensions(self):
+        """The same for the hyperhoneycomb model, whose states are too many: L(t) is a smooth function, and its values do not depend on the list of times."""
+        model = eq.KitaevHyperhoneycomb3D(2, 2, 2, jx=0.354, jy=0.313, jz=-1.0)
+        k0, k1, *_ = self.flux_quench(model)
+        step = 0.025
+        fine = np.arange(401) * step
+        *correlations, amplitude = model.dynamical_spin_correlations(fine)
+        # analytic: |L''| <= <(H1 - H0)^2> = (2 J_z)^2 for a sum of exp(-i E t) with positive weights; a wrong sign would be a jump by 2 |L|
+        np.testing.assert_allclose(0.5 * np.abs(k1 - k0).sum(), 2.0, rtol=1.0e-12)
+        bend = np.abs(np.diff(amplitude, 2)) / step**2
+        self.assertAlmostEqual(amplitude[0], 1.0, places=12)
+        self.assertAlmostEqual(2.0 * (1.0 - amplitude[1].real) / step**2, 4.0, delta=0.02)
+        self.assertLess(bend.max(), 4.0 * (1.0 + 1.0e-6))
+        for found, right in zip(model.dynamical_spin_correlations(fine[::10]), (*correlations, amplitude)):
+            np.testing.assert_allclose(found, right[::10], atol=1.0e-9)
+        nearest = int(np.argmin(np.abs(amplitude)))  # negative control: the times pass a zero of L at a distance of a few hundredths
+        self.assertLess(np.abs(amplitude[nearest]), 0.05)
+        wrong = np.where(np.arange(fine.size) > nearest, -amplitude, amplitude)
+        self.assertGreater(np.abs(np.diff(wrong, 2)).max() / step**2, 5.0 * 4.0)
+
     def test_low_energy_weight_of_the_impurity(self):
         """It is the integral of the spectrum over the window, also where the lines are narrower than the steps of the printed frequencies."""
         for scale, sites in ((1.0, 5), (10.0, 6), (40.0, 6), (40.0, 5)):
@@ -882,6 +969,77 @@ class TestOtherSpectra(unittest.TestCase):
             self.assertLess(result["retarded_greens_max_abs_diff"], 1.0e-9)
             spectrum = eq.solve_finite_t_anderson_impurity(*called.call_args.args, **called.call_args.kwargs).spectral_A_f_per_meV[0]
             self.assertGreater(np.trapezoid(spectrum, grid), 0.95)  # analytic: the whole weight is 1
+
+
+class TestListsOfFrequencies(unittest.TestCase):
+    """Lists of frequencies that hold one value, and the default ones of ions."""
+
+    def setUp(self):
+        self.ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})  # four doublets up to 103 meV
+        doublet = [np.pad(m, (0, 2)) for m in ref.spin_matrices(1)]  # the lowest two of four levels
+        self.lattice = eq.LocalMultipletExpansion(
+            self.ion, d_keep=4, num_sites=2, bonds=[(0, 1, "nn")], bond_exchange_ops_meV={"nn": 0.5 * sum(np.kron(m, m) for m in doublet)}
+        )
+
+    def test_default_frequencies_of_ions(self):
+        """They lie at most 0.4 widths apart and reach beyond the highest level, for a lattice of ions as for a single one."""
+        for name, result, highest in (
+            ("lattice", self.lattice.solve([30.0], method="exact_lehmann", compute_dynamics=True, q_vectors=[[0.0]]), np.ptp(self.ion.energies_meV[:4])),
+            ("single ion", eq.single_ion_cef_lehmann_response(self.ion, 30.0), np.ptp(self.ion.energies_meV)),
+        ):
+            with self.subTest(name):
+                step = np.diff(result.omegas_meV)
+                self.assertLessEqual(step.max(), 0.4001 * result.eta_broadening_meV)  # definition: at most 0.4 widths apart
+                self.assertGreater(min(result.omegas_meV[-1], -result.omegas_meV[0]), 1.2 * highest)
+                self.assertGreater(np.ptp(result.omegas_meV) / 240.0, 0.5 * result.eta_broadening_meV)  # negative control: 241 would be too few
+
+    def test_a_single_frequency(self):
+        """
+        The value at one frequency is that of the same frequency in a longer list. There is no integral over it, so the error of a sum rule
+        is not a number. Several functions ended with an error, others called the sum rule exact.
+        """
+        ring = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=1.0)
+        sectors = eq.SectorDecomposition.from_u1_sz(ring)
+        lower = eq.InterSectorOperator.u1_spin_lowering_q(sectors, math.pi)
+        electrons = eq.SectorDecomposition.from_spec(SpinModelSpec("hubbard_1d", n_sites=3, t=1.0, U=2.0))
+
+        def ions(w):
+            result = self.lattice.solve([30.0], method="exact_lehmann", compute_dynamics=True, q_vectors=[[0.0]], omegas_meV=w, eta_broadening_meV=0.6)
+            return result.sqw_total[0, 0], None
+
+        def single_ion(w):
+            result = eq.single_ion_cef_lehmann_response(self.ion, 30.0, omegas_meV=w, eta_broadening_meV=0.6)
+            return result.sqw_total[0], None
+
+        def spins(method):
+            def run(w):
+                result = eq.SectorResolvedThermalSolver(sectors).solve([10.0], method=method, probe_operator_b=lower, omegas_meV=w)
+                return result.sqw_forward[0], result.zeroth_moment_sum_rule_rel_error
+
+            return run
+
+        def greens(method):
+            def run(w):
+                result = eq.SectorResolvedThermalSolver(electrons).solve_fermionic_greens([10.0], method=method, omegas_meV=w)
+                return result.spectral_density_diag[0].sum(axis=-1), result.quadrature_sum_rule_max_abs_error
+
+            return run
+
+        cases = [("ions", ions), ("single ion", single_ion)]
+        cases += [(f"{name}, {m}", kind(m)) for name, kind in (("spins", spins), ("electrons", greens)) for m in ("exact_sector_lehmann", "sector_ftlm")]
+        for name, run in cases:
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                (many, whole), (one, alone) = run([0.0, 0.5, 1.0]), run([0.5])
+                self.assertEqual(np.shape(one), (1,))
+                self.assertGreater(np.ptp(many), 1.0e-3 * np.max(many))
+                np.testing.assert_allclose(one[0], many[1], rtol=1.0e-9)
+                if whole is not None:
+                    self.assertTrue(math.isfinite(float(np.max(whole))))
+                    self.assertTrue(math.isnan(float(np.max(alone))))
+        torus = SpinModelSpec("kitaev_honeycomb", l1=3, l2=3, Kx=1.0, Ky=1.0, Kz=1.0, bc_x="periodic", bc_y="periodic")
+        with self.assertRaisesRegex(ValueError, "at least 2 frequency points"):  # its spectrum is a histogram over the list
+            eq.exact_kitaev_majorana_raman(torus, omegas_meV=[0.5])
 
 
 class TestMemoryOfTheSymmetryCheck(unittest.TestCase):

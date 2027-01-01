@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Sequence, Tuple
 
 import numpy as np
 
@@ -470,6 +470,84 @@ class KitaevToricCode:
             - s(tableau, reg_c + reg_a)
             + s(tableau, reg_a + reg_b + reg_c)
         )
+
+
+def _followed_root(
+    root: Callable[[float], Tuple[complex, Any]], times: Iterable[float], bend: float
+) -> Iterator[Tuple[complex, Any]]:
+    """
+    `L(t) = <M0| exp(i E0 t) exp(-i H1 t) |M0>`, `L(0) = 1`, at times in ascending order, from `root(t)`: one of the two square roots of
+    `L(t)^2`, and what else belongs to this time.
+
+    The phase of `L^2` does not give the sign of `L`: where the times pass close to a zero of `L` it turns by 2 pi, which looks like no change.
+    But `L` is a sum of `exp(-i e t)` with positive weights, so its second derivative is at most `bend`, an upper limit of
+    `<(H1 - E0)^2>`, and the straight line through two known values meets the next one within `bend (t - t1) (t - t0) / 2`. The sign is certain
+    where the root is larger than that. Near a zero the step is divided until it is.
+    """
+    longest = 0.3 / math.sqrt(bend) if bend > 0.0 else math.inf
+    t0, value0, t1, value1 = -1.0, None, 0.0, 1.0 + 0.0j
+    for time in times:
+        ahead = [float(time)]
+        while ahead:
+            t = min(ahead[-1], t1 + longest)
+            value, rest = root(t)
+            step = t - t1
+            if value0 is None:
+                expected, error = value1, math.sqrt(bend) * step
+            else:
+                expected, error = value1 + (value1 - value0) * (step / (t1 - t0)), 0.5 * bend * step * (t - t0)
+            if abs(value + expected) < abs(value - expected):
+                value = -value
+            if abs(value) <= error and step > 1.0e-8 * longest:
+                ahead.append(t1 + 0.5 * step)
+                continue
+            if step > 0.0:
+                t0, value0, t1, value1 = t1, value1, t, value
+            if t == ahead[-1]:
+                ahead.pop()
+        yield value, rest
+
+
+def _correlations_after_a_flux_quench(
+    k0: np.ndarray, k1: np.ndarray, times: np.ndarray, a: int, b: int, u_ab: float, caller_name: str
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    `(S_aa(t), S_ab(t), L(t))` of the two sites of a bond whose gauge variable `u_ab` is reversed between the Majorana Hamiltonians
+    `H = +-i/2 sum_jl k_jl c_j c_l` of `k0` and `k1`, in the vacuum `M0` of the first one. `L` is the Loschmidt amplitude.
+    """
+    half = len(k0) // 2
+    ev0, ec0 = np.linalg.eigh(1j * k0)
+    ev1, ec1 = np.linalg.eigh(1j * k1)
+    vacuum, w_pos = float(np.sum(ev0[half:])), ec0[:, half:]
+    ww_dag = w_pos @ w_pos.conj().T
+    s_aa, s_ab, losch = (np.zeros(len(times), dtype=np.complex128) for _ in range(3))
+
+    def root(t: float) -> Tuple[complex, Tuple[np.ndarray, np.ndarray]]:
+        rotation = np.real((ec1 * np.exp(2j * ev1 * t)) @ ec1.conj().T)
+        x = w_pos.conj().T @ rotation @ w_pos
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            sign, log_abs = np.linalg.slogdet(x)
+        size = math.exp(0.5 * float(log_abs)) if math.isfinite(log_abs) else 0.0
+        return size * np.exp(1j * (0.5 * np.angle(sign) - vacuum * t)), (rotation, x)
+
+    # (H1 - E0) |M0> = (H1 - H0) |M0>, and no product i c_j c_l is larger than 1.
+    bend = (0.5 * float(np.sum(np.abs(k1 - k0)))) ** 2
+    order = np.argsort(times, kind="stable")
+    warned = False
+    for i, (amplitude, (rotation, x)) in zip(order, _followed_root(root, times[order], bend)):
+        if abs(amplitude) < 1.0e-13 and not warned:
+            warned = True
+            warnings.warn(
+                f"{caller_name}: the Loschmidt amplitude vanishes at t = {float(times[i]):.6g}; the correlations at this time are ill-conditioned.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+        losch[i] = amplitude
+        f_mat = np.linalg.solve(x, w_pos.conj().T @ rotation @ np.conj(w_pos))
+        g_t = amplitude * (2.0 * (ww_dag - w_pos @ f_mat.T @ w_pos.T) @ rotation.T)
+        s_aa[i] = g_t[a, a]
+        s_ab[i] = -1j * u_ab * g_t[a, b]
+    return s_aa, s_ab, losch
 
 
 class KitaevHoneycombModel:
@@ -1011,8 +1089,7 @@ class KitaevHoneycombModel:
         via the Bogoliubov 2-vison flux-quench determinant between the vortex-free Majorana Hamiltonian
         `K(u_0)` and the two-pi-flux Hamiltonian `K(u_1)` with bond `e_0 = (a, b)_alpha` flipped.
 
-        Returns `(S_aa(t), S_ab(t), loschmidt_2vison(t))` as complex128 arrays over `times`
-        (monotonically non-decreasing `t >= 0` starting near `0` for continuous square-root branch tracking).
+        Returns `(S_aa(t), S_ab(t), loschmidt_2vison(t))` as complex128 arrays over `times` (`t >= 0`, in any order).
         All spin correlations beyond the single nearest-neighbor `alpha`-bond vanish identically (`S_{a,far}(t) == 0`).
         """
         if bond_type not in ("x", "y", "z"):
@@ -1029,97 +1106,7 @@ class KitaevHoneycombModel:
 
         k0 = self.majorana_matrix(u0)
         k1 = self.majorana_matrix(u1)
-        ev0, ec0 = np.linalg.eigh(1j * k0)
-        ev0_pos = ev0[self.P // 2 :]
-        w_pos = ec0[:, self.P // 2 :]
-        ev1, ec1 = np.linalg.eigh(1j * k1)
-
-        s_aa = np.zeros(len(t_arr), dtype=np.complex128)
-        s_ab = np.zeros(len(t_arr), dtype=np.complex128)
-        losch = np.zeros(len(t_arr), dtype=np.complex128)
-        ww_dag = w_pos @ w_pos.conj().T
-
-        # The phase is followed in steps of the inverse of the energies, so that all energies can be scaled together.
-        largest = max(abs(self.jx), abs(self.jy), abs(self.jz), abs(self.kappa)) or 1.0
-        spec_scale = max(
-            largest,
-            float(np.max(np.abs(ev1))) if ev1.size else 0.0,
-            float(np.max(np.abs(ev0_pos))) if ev0_pos.size else 0.0,
-        )
-        dt_phase = min(0.05 / largest, 0.25 / (2.0 * spec_scale))
-        nodal_warned = False
-
-        def _eval_x_det(t_val: float) -> Tuple[np.ndarray, np.ndarray, complex, float]:
-            r1_n = np.real((ec1 * np.exp(2j * ev1 * t_val)) @ ec1.conj().T)
-            xd = w_pos.conj().T @ r1_n @ w_pos
-            ph_h = np.exp(-1j * ev0_pos * t_val)
-            xt = (ph_h[:, None] * xd) * ph_h[None, :]
-            with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-                sd, lad = np.linalg.slogdet(xt)
-            return r1_n, xd, complex(sd), float(lad)
-
-        def _advance_phase(t_a: float, t_b: float, half_a: float, depth: int = 0) -> Tuple[float, float, np.ndarray, np.ndarray]:
-            nonlocal nodal_warned
-            if t_b <= t_a + 1.0e-15:
-                r1_n, xd, sd, lad = _eval_x_det(t_b)
-                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
-                    nodal_warned = True
-                    warnings.warn(
-                        "Kitaev dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
-                        "square-root phase branch is ill-conditioned.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                ang = math.atan2(sd.imag, sd.real)
-                diff = (ang - 2.0 * half_a + math.pi) % (2.0 * math.pi) - math.pi
-                return half_a + 0.5 * diff, lad, r1_n, xd
-
-            n_sub = max(1, int(math.ceil((t_b - t_a) / dt_phase))) if depth == 0 else 4
-            t_prev = t_a
-            h_cur = half_a
-            r1_last = np.empty((0, 0), dtype=np.float64)
-            xd_last = np.empty((0, 0), dtype=np.complex128)
-            lad_last = 0.0
-            for j_s in range(1, n_sub + 1):
-                t_s = t_a + (t_b - t_a) * (float(j_s) / float(n_sub))
-                r1_n, xd, sd, lad = _eval_x_det(t_s)
-                if (abs(sd) == 0.0 or not math.isfinite(lad) or lad < -60.0) and not nodal_warned:
-                    nodal_warned = True
-                    warnings.warn(
-                        "Kitaev dynamical_spin_correlations: Loschmidt determinant near nodal zero; "
-                        "square-root phase branch is ill-conditioned.",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                ang = math.atan2(sd.imag, sd.real)
-                diff = (ang - 2.0 * h_cur + math.pi) % (2.0 * math.pi) - math.pi
-                if abs(diff) > 0.5 * math.pi and depth < 5 and (t_s - t_prev) > 1.0e-6 / largest:
-                    h_cur, lad_last, r1_last, xd_last = _advance_phase(t_prev, t_s, h_cur, depth=depth + 1)
-                else:
-                    h_cur = h_cur + 0.5 * diff
-                    lad_last = lad
-                    r1_last = r1_n
-                    xd_last = xd
-                t_prev = t_s
-            return h_cur, lad_last, r1_last, xd_last
-
-        order = np.argsort(t_arr, kind="stable")
-        t_cur = 0.0
-        prev_half = 0.0
-        for idx_t in order:
-            t = float(t_arr[idx_t])
-            prev_half, logabsdet, r1_neg, x_dag = _advance_phase(t_cur, t, prev_half)
-            t_cur = t
-            c_amp = np.exp(1j * prev_half) * (math.exp(0.5 * logabsdet) if math.isfinite(logabsdet) else 0.0)
-            losch[idx_t] = c_amp
-
-            y_dag = w_pos.conj().T @ r1_neg @ np.conj(w_pos)
-            f_mat = np.linalg.solve(x_dag, y_dag)
-            g0 = 2.0 * (ww_dag - w_pos @ f_mat.T @ w_pos.T)
-            g_t = c_amp * (g0 @ r1_neg.T)
-            s_aa[idx_t] = g_t[a0, a0]
-            s_ab[idx_t] = -1j * u0[b_idx0] * g_t[a0, b0]
-        return s_aa, s_ab, losch
+        return _correlations_after_a_flux_quench(k0, k1, t_arr, a0, b0, float(u0[b_idx0]), "Kitaev dynamical_spin_correlations")
 
     def exact_spin_dynamical_correlation_check(
         self, times: Sequence[float] | np.ndarray, *, bond_type: str = "z"

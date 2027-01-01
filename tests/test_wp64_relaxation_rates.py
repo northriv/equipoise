@@ -137,6 +137,8 @@ class TestRelaxationRates(unittest.TestCase):
             (SpinModelSpec(**ising, hx=0.0002), 1.0, 1.0),  # less than a thousandth of the coupling is nothing
             (SpinModelSpec(**ising, hx=0.3), 0.3, 1.0),  # the field flips the spins
             (SpinModelSpec(**ising, hx=0.3, hz=5.0), 1.0, 1.0),  # unless a field along z, stronger than the exchange, splits their levels
+            (SpinModelSpec(**ising, hx=0.3, hz=1.5), 0.3, 1.0),  # the exchange fields of both neighbours together are 2 x 2.0 x 1 / 2
+            (SpinModelSpec(**ising, hx=0.3, hz=3.0), 1.0, 1.0),
             (SpinModelSpec(**{**ring, "Jx": 0.03, "Jy": 0.03, "Jz": 2.0}, hx=0.3), 0.3, 1.015),
             (SpinModelSpec(**{**ring, "Jx": 0.03, "Jy": 0.03, "Jz": 2.0}, hz=0.3), 0.03, 1.015),  # a field along z flips nothing
             (SpinModelSpec(**{**ring, "Jx": 0.001, "Jy": 0.001, "Jz": 2.0}), 1.0005, 1.0005),
@@ -157,8 +159,12 @@ class TestRelaxationRates(unittest.TestCase):
             (SpinModelSpec("tj_lattice", l1=4, l2=1, t=1.0, J=0.4), 1.0, 1.0),
             (SpinModelSpec("tj_lattice", l1=4, l2=1, t=0.2, J=0.5), 0.5, 0.5),  # of a bond of two terms, the stronger one
             (SpinModelSpec("tj_lattice", n_sites=4, custom_hoppings=[(0, 1, 1.0), (1, 2, 0.2), (2, 3, 1.0)], J=0.0), 0.2, 1.0),
+            # Products of four spins with the levels +-0.3 and +-0.5: what is in the strong ones changes only by the weak ones.
+            (SpinModelSpec("toric_code_2d", l1=2, l2=2, Je=0.3, Jm=0.5), 0.6, 1.0),
             (custom(2, []), 0.0, 0.0),
         )
+        # definition: 1.5 times the sum of the spans at one spin, which belongs to two products of each kind
+        self.assertAlmostEqual(scales_of(rows[-2][0]).highest, 1.5 * (2 * 0.6 + 2 * 1.0), places=9)
         for spec, slow, largest, *between in rows:
             with self.subTest(spec=spec.family, slow=slow, sites=spec.n_sites):
                 scales = scales_of(spec)
@@ -182,6 +188,13 @@ class TestRelaxationRates(unittest.TestCase):
         chain = dict(d_keep=4, num_sites=3, bonds=[(0, 1, "strong"), (1, 2, "weak")], bond_exchange_ops_meV={"strong": 10.0 * product, "weak": 0.5 * product})
         extracted = eq.LocalMultipletExpansion(quartet, **chain).to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
         self.assertAlmostEqual(thermo_dynamics._slow_couplings_of_low_levels(extracted)[0], 0.5, places=9)
+        # S_z S_z of two such quartets in a field of 1.2 along z, below the exchange field 3 / 2, and of 0.2 across it, which flips them.
+        x, _, z = ref.spin_matrices(3)
+        pair = dict(d_keep=4, num_sites=2, bonds=[(0, 1, "pair")], bond_exchange_ops_meV={"pair": np.kron(z, z)})
+        extracted = eq.LocalMultipletExpansion(quartet, **pair).to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
+        in_a_field = dataclasses.replace(extracted, onsite_ops_meV={site: 0.2 * x + 1.2 * z for site in range(2)})
+        self.assertAlmostEqual(thermo_dynamics._slow_couplings_of_low_levels(in_a_field)[0], 0.2, places=9)
+        self.assertEqual(thermo_dynamics._slow_couplings_of_low_levels(extracted)[2], 2)  # negative control: without the field nothing does
 
     def test_weakly_joined_groups(self):
         """
@@ -265,6 +278,9 @@ class TestRelaxationRates(unittest.TestCase):
             (0.5, (window, step, no_eta), {"rate": True, "span": 160.0}, (1000.0 * longer, longer, 13.0, 2.6 / (1000.0 * longer))),
             (2.0, (window, step, no_eta), {"rate": True, "span": 160.0}, (4.0, longer, 13.0, 2.6 / 4.0)),
             (2.0, (window, step, no_eta, [50.0, -150.0]), {"rate": True, "span": 160.0}, (4.0, 2.0 * math.pi / (160.0 + 150.0 + 130.0), 13.0, 0.65)),
+            # frequencies asked for make the step finer, but not the window of 1000 default steps shorter
+            (2.0, (window, step, no_eta), {"rate": True}, (2.0, 0.002, 13.0, 1.3)),
+            (2.0, (window, step, no_eta, [5000.0]), {"rate": True}, (2.0, 2.0 * math.pi / (120.0 + 5000.0 + 130.0), 13.0, 1.3)),
             (0.5, (window, 0.004, no_eta), {"rate": True, "span": 160.0}, (4.0, 0.004, 13.0, 0.65)),  # a given step stays
             (0.5, (0.3, step, no_eta), {"rate": True}, (0.3, 0.002, None, None)),  # a given window stays
             (0.5, (window, step, 20.0), {"rate": True}, (0.2, 0.002, 20.0, 20.0)),  # a given broadening stays
@@ -435,6 +451,11 @@ class TestRelaxationRates(unittest.TestCase):
         """
         ring, chain = (SpinModelSpec("heisenberg_xyz_chain", n_sites=n, J=1.0, boundary=b) for n, b in ((6, "periodic"), (4, "open")))
         self.assertEqual(scales_of(ring).between, 0.0)
+        hops = [(first + i, first + i + 1, 1.0) for first in (0, 9) for i in range(8)]
+        for joined, slow, between in (([(0, 9, 0.05)], 1.0, 0.05), ([], 1.0, 0.0)):  # two t-J chains of nine sites
+            scales = scales_of(SpinModelSpec("tj_lattice", n_sites=18, custom_hoppings=hops + joined, J=0.0))
+            self.assertAlmostEqual(scales.slow, slow, places=9)
+            self.assertAlmostEqual(scales.between, between, places=9)
         original = thermo_dynamics._slow_couplings_of_low_levels
         for between in (0.2, 0.4, 0.0):  # the broadening is 0.325 meV, with typical states 0.433 meV
             with mock.patch.object(thermo_dynamics, "_slow_couplings_of_low_levels", lambda ext, b=between: (original(ext)[0], b, 0, 20)):
@@ -459,6 +480,20 @@ class TestRelaxationRates(unittest.TestCase):
     def test_index_of_a_sensor(self):
         """The NV index is that of zero frequency, whether or not this frequency is listed, with the broadening of the rates."""
         lengths = {"lattice_vectors_angstrom": [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 9.0]]}
+
+        def by_hand(cluster, temperature, result):
+            """
+            For q along x the field of the moments is (q / 2) exp(-q d) (-i, 0, 1) (-i M_x + M_z). Its part across the axis z of the sensor, for
+            an isotropic S(q, 0) with the trace S: q^2 exp(-2 q d) 2 S / 3, as a mean over q and in units of (mu_0 / 2)^2.
+            """
+            total = 0.0
+            for q in (0.5, -0.5):
+                moments = [2.0 * sum(np.exp(-1j * q * j) * cluster.spin(j, a) for j in range(cluster.n)) / math.sqrt(cluster.n) for a in range(3)]
+                window = float(result.times_meV_inv[-1])
+                signal = spectrum(*cluster.eigh(), moments, temperature, window, result.nmr_eta_broadening_meV, np.zeros(1))[0]
+                total += 0.5 * (q / 4.0) ** 2 * math.exp(-2.0 * abs(q) / 4.0 * 50.0) * 2.0 * signal / 3.0
+            return total
+
         for route in ("exact", "symmetry", "gates"):
             common = dict(nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]], eta_broadening_meV=0.3)
             size = dict(n_sites=3) if route == "gates" else dict(n_sites=6, boundary="periodic")
@@ -473,6 +508,9 @@ class TestRelaxationRates(unittest.TestCase):
                 q = thermo_dynamics._scale_q_vectors_to_inv_angstrom(spec, listed.q_vectors)
                 want = eq.nv_stray_field_t1_rate(q, listed.sqw_total[0, :, 0], 50.0)["nv_relaxation_rate_index"]
                 self.assertAlmostEqual(listed.nv_relaxation_rate_index[0] / want, 1.0, places=9)
+                bonds = [(a, b, np.eye(3)) for a, b in ref.chain_bonds(size["n_sites"], "boundary" in size)]
+                want = by_hand(ref.SpinCluster(size["n_sites"], bonds), 60.0, listed)
+                self.assertAlmostEqual(listed.nv_relaxation_rate_index[0] / want, 1.0, delta=3.0e-3)
         for route, strong in (("exact", 40.0), ("symmetry", 40.0), ("gates", 3.0)):
             if route == "gates" and not HAS_CPP:
                 continue  # minutes in pure Python
@@ -480,6 +518,8 @@ class TestRelaxationRates(unittest.TestCase):
                 pairs = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(0, 1, 1.0), (2, 3, strong)], metadata=lengths)
                 result, seen = solve(route, pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]])
                 self.assertAlmostEqual(result.nmr_eta_broadening_meV, 2.6 / 8.0, delta=2.0e-3)  # of the weak pair
+                cluster = ref.SpinCluster(4, [(0, 1, np.eye(3)), (2, 3, strong * np.eye(3))])
+                self.assertAlmostEqual(result.nv_relaxation_rate_index[0] / by_hand(cluster, 20.0, result), 1.0, delta=3.0e-3)
                 self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)  # pairs have sharp levels
                 if route != "gates":  # with 1 / T1 in the same run the warning comes once
                     _, seen = solve(route, pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]], **NMR)
@@ -773,6 +813,58 @@ class TestTensorOfSpectra(unittest.TestCase):
             whole = np.trapezoid(2.0 * np.cos((omega - line) * times) * np.exp(-0.5 * (eta * times) ** 2), times)  # analytic
             self.assertGreater(whole, 0.0)
             np.testing.assert_allclose(got[0, :, :, 0, k], whole * a, rtol=0, atol=1.0e-12 * np.abs(a).max() * times[-1])
+
+    def test_a_window_cut_short_gives_no_negative_weight(self):
+        """
+        Two lines with matrices of rank one, and a window that ends long before the broadening does: the integral over the times has negative
+        eigenvalues between the lines. The spectrum is the nearest matrix without them.
+        """
+        rng = np.random.default_rng(6)
+        vectors = rng.normal(size=(2, 3)) + 1j * rng.normal(size=(2, 3))
+        times, omegas = np.linspace(0.0, 6.0, 121), np.linspace(-2.0, 4.0, 25)
+        parts = [np.outer(v, v.conj()) for v in vectors]
+        correlator = sum(np.exp(-1j * line * times)[:, None, None] * part for line, part in zip((0.4, 1.5), parts))
+        got = thermo_dynamics._tensor_spectrum(correlator.transpose(1, 2, 0)[None, :, :, None, :], times, omegas, 0.1)
+        lowest = 0.0
+        for k, omega in enumerate(omegas):
+            wave = lambda line: np.trapezoid(2.0 * np.cos((omega - line) * times) * np.exp(-0.5 * (0.1 * times) ** 2), times)  # noqa: E731
+            raw = sum(wave(line) * part for line, part in zip((0.4, 1.5), parts))
+            values, vectors = np.linalg.eigh(raw)
+            lowest = min(lowest, float(values[0]))
+            np.testing.assert_allclose(got[0, :, :, 0, k], (vectors * np.maximum(values, 0.0)) @ vectors.conj().T, atol=1.0e-10 * np.abs(raw).max())
+        self.assertLess(lowest, -1.0)  # negative control: the integral alone is no spectrum
+
+    def test_all_components_without_inversion(self):
+        """
+        S_ab(q, w) and chi''_ab(q, w) = [S_ab(q, w) - S_ba(-q, -w)] / 2 of three spins with an antisymmetric exchange in a field, where
+        neither q and -q nor ab and ba are the same, from the levels of an own matrix.
+        """
+        d = np.array([0.5, -0.4, 0.8])
+        turn = np.array([[0.0, d[2], -d[1]], [-d[2], 0.0, d[0]], [d[1], -d[0], 0.0]])  # d . (S_i x S_j)
+        bonds, field = [(0, 1, np.eye(3) + turn), (1, 2, 0.6 * np.eye(3) - 0.5 * turn)], (0.3, 0.2, 0.5)
+        cluster = ref.SpinCluster(3, bonds, fields=field)
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=bonds, site_positions=[[0.0], [1.0], [2.0]], B_cubic=field)
+        q, omegas, kt, eta = 1.1, np.linspace(-2.5, 2.5, 21), 0.7, 0.2
+        want = {sign: coupled_by_hand(cluster, [[0.0], [1.0], [2.0]], np.array([sign * q]), kt, eta, np.zeros((3, 3)), omegas) for sign in (1, -1)}
+        response = lambda chi: 0.5j * (np.swapaxes(chi.conj(), -1, -2) - chi)  # noqa: E731
+        self.assertGreater(np.abs(want[1][3] - want[-1][3]).max(), 0.1 * np.abs(want[1][3]).max())  # negative controls: q and -q, ab and ba
+        self.assertGreater(np.abs(want[1][3] - np.swapaxes(want[1][3], 1, 2)).max(), 0.1 * np.abs(want[1][3]).max())
+        for route in ("exact", "gates") if HAS_CPP else ("exact",):
+            for listed in ([[q], [-q]], [[q]]):  # with -q in the list, or found by the package itself
+                with self.subTest(route=route, q=listed):
+                    result, _ = solve(route, spec, kt / KB, q_vectors=listed, omegas_meV=omegas, eta_broadening_meV=eta, t_max_meV_inv=35.0, source_sites="all")
+                    for k, sign in enumerate((1, -1)[: len(listed)]):
+                        _, _, chi, s = want[sign]
+                        limit = 2.0e-3 if route == "exact" else 2.0e-2
+                        np.testing.assert_allclose(result.sqw_tensor[0, :, :, k], s.transpose(1, 2, 0), atol=limit * np.abs(s).max())
+                        np.testing.assert_allclose(result.chi_imag_tensor[0, :, :, k], response(chi).transpose(1, 2, 0), atol=limit * np.abs(chi).max())
+                    if route == "exact" and len(listed) == 2:  # C(-q, t) taken from the list, or given beside it
+                        times = {"times_meV_inv": result.times_meV_inv, "omegas_meV": omegas, "eta_meV": eta, "temperatures_K": result.temperatures_K}
+                        given = dict(times, wightman_tensor_qt=result.wightman_tensor_qt, q_vectors=np.array(listed), vv_tensor_emu_per_mol=np.zeros((3, 3)))
+                        spectra = thermo_dynamics._wightman_tensor_time_to_frequency_spectra
+                        alone, beside = spectra(**given), spectra(**given, wightman_tensor_neg_qt=result.wightman_tensor_qt[:, :, :, ::-1])
+                        for a, b in zip((*alone[:3], *alone[4]), (*beside[:3], *beside[4])):
+                            np.testing.assert_allclose(a, b, atol=1.0e-12 * np.nanmax(np.abs(b), initial=1.0))
 
 
 def dawson(x):
