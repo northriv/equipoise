@@ -329,15 +329,20 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
         return values, texts[1:]
 
     def test_complete_lists_of_wave_vectors(self):
-        """The default wave vectors determine the correlations of every model of the package with one site, or two in a layer, in its unit cell."""
+        """
+        The default wave vectors determine the correlations of every model of the package with one site, or two in a layer, in its unit cell. The
+        last lattice is a ring with its own list, where S_xz(q) and S_zx(q) differ: a Dzyaloshinskii-Moriya exchange turns its spins.
+        """
         frequencies = {"omegas_meV": [0.0, SENSOR_MEV, 1.0], "nmr_isotope": None}  # one broadening for the spectrum and the rates
-        for spec in (
-            SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic"),
-            SpinModelSpec("heisenberg_xyz_chain", n_sites=5, J=1.0, boundary="open"),
-            SpinModelSpec("kitaev_heisenberg", l1=2, l2=2, Jx=1.0, Jy=0.8, Jz=1.2, Kx=0.5, Ky=0.5, Kz=0.5, bc_x="open", bc_y="periodic"),
+        turning = [(j, (j + 1) % 6, [[1.0, 0.0, 0.8], [0.0, 1.0, 0.0], [-0.8, 0.0, 1.0]]) for j in range(6)]
+        for spec, mesh in (
+            (SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic"), None),
+            (SpinModelSpec("heisenberg_xyz_chain", n_sites=5, J=1.0, boundary="open"), None),
+            (SpinModelSpec("kitaev_heisenberg", l1=2, l2=2, Jx=1.0, Jy=0.8, Jz=1.2, Kx=0.5, Ky=0.5, Kz=0.5, bc_x="open", bc_y="periodic"), None),
+            (SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=turning, site_positions=np.arange(6.0)[:, None]), np.arange(6) * math.pi / 3.0),
         ):
             with self.subTest(family=spec.family, boundary=spec.bc_x):
-                (own, by_time, by_spectrum), texts = self.rates(solve(spec, 8.0, **frequencies), 5.0)
+                (own, by_time, by_spectrum), texts = self.rates(solve(spec, 8.0, q_vectors=mesh, **frequencies), 5.0)
                 self.assertAlmostEqual(by_time / own, 1.0, delta=1.0e-9)
                 self.assertAlmostEqual(by_spectrum / own, 1.0, delta=1.0e-2)
                 self.assertFalse(any(self.LACKING in text or self.WEAK in text for told in texts for text in told), texts)
@@ -487,6 +492,18 @@ class TestNuclei(unittest.TestCase):
         far = {"compute_dynamics": True, "nmr_isotope": "63Cu", "hyperfine_bonds": [((0.0,), 1.0), ((9.3,), 1.0)]}
         with self.assertRaisesRegex(ValueError, "No place in this lattice has an ion at the end of each of the hyperfine_bonds"):
             lattice.solve([temperature], method="exact_lehmann", **far)
+
+    def test_further_sites_of_a_run(self):
+        """
+        The symmetry solver also keeps the correlation functions of the second site that a nucleus of the run feels. They do not belong to the
+        rate of the sensor, which is that of the run without this nucleus.
+        """
+        spec, rates = SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic"), []
+        for bonds in (None, [((0.0,), 1.0), ((1.0,), 0.3)]):
+            run = SymmetryReducedSolver(spec).solve_dynamical_correlations([8.0], nmr_isotope="63Cu", hyperfine_bonds=bonds)
+            rates.append(bridge(run, 5.0, (0.2, 0.0, 1.0), 3.0)[0])
+        self.assertGreater(run.wightman_tensor_spacetime.shape[3], len(run._compact_source_sites))
+        self.assertAlmostEqual(rates[1] / rates[0], 1.0, delta=1.0e-9)
 
 
 class TestAxesOfKitaevModels(unittest.TestCase):
@@ -659,6 +676,13 @@ class TestRefusedInputs(unittest.TestCase):
         # Lengths below 0.5 angstrom are those that are given: the rate of independent moments on a fine mesh goes like 1 / (area distance^4).
         first, second = (bridge(run, 20.0 * x, (0.0, 0.0, 1.0), 4.0 * x)[0] for x in (1.0, 0.1))
         self.assertAlmostEqual(second / first, 1.0e6, delta=1.0)
+
+    def test_displacements_of_another_dimension(self):
+        """The displacement of a hyperfine bond has as many columns as the wave vectors."""
+        run = solve(self.spec, 10.0)
+        for columns, bonds in ((2, [((0.0, 0.0), 1.0)]), (3, [((0.0,), 1.0), ((1.0, 0.0, 0.0), 0.5)])):
+            with self.subTest(columns=columns), self.assertRaisesRegex(ValueError, f"Hyperfine bond displacement dim {columns} != q_vectors spatial dim 1"):
+                run.compute_nmr_t1("63Cu", hyperfine_bonds=bonds)
 
     def test_two_kinds_of_hyperfine_couplings(self):
         """`hyperfine_T_per_muB` beside `hyperfine_bonds` was dropped without a word."""
