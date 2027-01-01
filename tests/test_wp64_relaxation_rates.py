@@ -571,14 +571,54 @@ class TestStaticSusceptibility(unittest.TestCase):
             found, error = thermo_dynamics._static_susceptibility(constant, np.arange(11) * 0.08, np.array([t / KB]))
             self.assertAlmostEqual(found[0, 0] * t / 0.7, 1.0, places=9)
             self.assertLess(error[0, 0] * t, 1.0e-9)
-        # Times that end before the kernel exp(-pi t / beta): the estimate of the error has the size of the error.
+        # Times that end before the kernel exp(-pi t / beta): the estimate of the error is not far below the error and at most ten times it.
         times = np.arange(101) * 0.08
         for w in (0.3, 0.5, 0.9):
             exact = 2.0 * math.tanh(0.5 * w / 0.03) / w
             found, error = thermo_dynamics._static_susceptibility(np.cos(w * times).reshape(1, 1, -1), times, np.array([0.03 / KB]))
             self.assertGreater(abs(found[0, 0] / exact - 1.0), 0.05)
             self.assertLess(0.2, error[0, 0] / abs(found[0, 0] - exact))
-            self.assertLess(error[0, 0] / abs(found[0, 0] - exact), 5.0)
+            self.assertLess(error[0, 0] / abs(found[0, 0] - exact), 10.0)
+
+    def test_error_of_lines_slower_than_the_window(self):
+        """Where no error above 3 % is stated, there is none, also for lines that the window shows only in part (analytic susceptibility)."""
+        times, missed = np.linspace(0.0, 1.0, 101), 0
+        for phase in (0.05, 0.1, 0.2, 0.3, 0.5, 0.8, 1.2, 2.0, 3.0, 5.0, 2.0 * math.pi, 10.0):  # w times the window
+            for beta in (0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 100.0):
+                for fast in (0.0, 1.0):  # the weight of a second line, which the window shows well
+                    data = np.cos(phase * times) + fast * np.cos(25.0 * times)
+                    exact = sum(a * 2.0 * math.tanh(0.5 * beta * w) / w for a, w in ((1.0, phase), (fast, 25.0)))
+                    found, error = (x[0, 0] for x in thermo_dynamics._static_susceptibility(data.reshape(1, 1, -1), times, np.array([1.0 / (beta * KB)])))
+                    with self.subTest(phase=phase, beta=beta, fast=fast):
+                        self.assertTrue(abs(found / exact - 1.0) < 0.05 or error / abs(found) > 0.03, (found, exact, error))
+                    # Negative control: the root mean square of C around its mean, all that the window shows, says nothing about these lines.
+                    behind = beta - thermo_dynamics._static_susceptibility(np.r_[np.ones(100), np.zeros(1)].reshape(1, 1, -1), times, np.array([1.0 / (beta * KB)]))[0][0, 0]
+                    within_window = abs(behind) * math.sqrt(np.trapezoid((data - np.trapezoid(data, times)) ** 2, times))
+                    missed += abs(found / exact - 1.0) > 0.2 and within_window / abs(found) < 0.03
+        self.assertGreater(missed, 5)
+
+    def test_a_broadening_above_the_couplings(self):
+        """A given broadening of 4 J makes the window shorter than 1 / J: the error of chi is stated, and a longer window removes it."""
+        exchange, kt, q_points = 0.1 * np.diag([1.0, 0.4, 0.7]), 0.03, (0.0, math.pi)
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=[(0, 1, exchange), (1, 2, exchange)], site_positions=[[0.0], [1.0], [2.0]])
+        cluster = ref.SpinCluster(3, [(0, 1, exchange), (1, 2, exchange)])
+        moments = [[sum(2.0 * math.cos(q * i) * cluster.spin(i, a) for i in range(3)) for a in range(3)] for q in q_points]
+        own = np.array([[ref.kubo_susceptibility(cluster.eigh(), m, m, 1.0 / kt) / 3.0 for m in row] for row in moments])
+        for more, named in (({"eta_broadening_meV": 0.4}, True), ({"eta_broadening_meV": 0.4, "t_max_meV_inv": 120.0}, False)):
+            result, seen = solve("gates", spec, kt / KB, q_vectors=[[q] for q in q_points], omegas_meV=[0.0], **more)
+            chi, error = (np.einsum("aaq->qa", x[0]) for x in result._chi_static_tensor)
+            coupled = eq.cluster_perturbation_susceptibility(result, [([3.0], 1.0e-9), ([-3.0], 1.0e-9)], g_tensor=2.0, strict=False)
+            with self.subTest(**more):
+                self.assertEqual(any("are short for the temperature" in text for text in seen), named, seen)
+                self.assertEqual(any("are short for the temperature" in text for text in coupled.warnings), named, coupled.warnings)
+                for found, exact, stated in zip(chi, own, error):
+                    true = np.max(np.abs(found - exact))
+                    if named:
+                        self.assertGreater(true / exact.max(), 0.05)
+                        self.assertLess(0.3 * true, np.max(stated))
+                        self.assertLess(np.max(stated), 3.0 * true)
+                    else:
+                        self.assertLess(max(true, np.max(stated)) / exact.max(), 1.0e-3)
 
     def test_solvers(self):
         """Tensor networks and TPQ against the Kubo formula, for a conserved moment and for one that is not; with a broadening above the temperature."""

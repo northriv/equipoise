@@ -971,7 +971,8 @@ def _static_susceptibility(
     The fluctuation-dissipation theorem in time: `chi = int dt K(t) Re C(t)`, `K` being the transform of `2 tanh(beta w / 2) / w`. No
     broadening enters. The weights are exact for lines below pi / dt. `K(t)` falls off like `exp(-pi t / beta)`; if the times end before,
     `C` is continued with its mean, which is exact for a conserved moment (`C` constant in time). The error is estimated as the part of
-    the integral of `K` behind the last time, times the root mean square of `C` around its mean.
+    the integral of `K` behind the last time `W`, times the distance of `C` from this mean: its root mean square in the window or, for
+    lines slower than the window, the drift of `C` continued like `t^2` to the time `W + beta / pi` (at most the largest `|C|` from there).
     """
     n = int(times_meV_inv.size)
     values = np.real(correlator)
@@ -979,9 +980,17 @@ def _static_susceptibility(
         chi = values[..., 0] / (KB_MEV_PER_K * temperatures_K.reshape((-1,) + (1,) * (values.ndim - 2)))
         return chi, np.zeros_like(chi)
     dt = float(times_meV_inv[1] - times_meV_inv[0])
-    mean = np.full(n, 1.0 / (n - 1))
-    mean[[0, -1]] *= 0.5
-    spread = np.sqrt((values - (values @ mean)[..., None]) ** 2 @ mean)
+
+    def trapezoidal(points: int) -> np.ndarray:
+        weights = np.full(points, 1.0 / (points - 1))
+        weights[[0, -1]] *= 0.5
+        return weights
+
+    mean, part = trapezoidal(n), trapezoidal(n // 2 + 1)
+    average = values @ mean
+    spread = np.sqrt((values - average[..., None]) ** 2 @ mean)
+    drift = np.abs(values[..., n - part.size :] @ part - values[..., : part.size] @ part)  # c W^2 / 2 for C = C(0) + c t^2
+    farthest = np.max(np.abs(values), axis=-1) + np.abs(average)
     chi, error = np.empty(values.shape[:-1]), np.empty(values.shape[:-1])
     for ti, beta in enumerate(1.0 / (KB_MEV_PER_K * temperatures_K)):
         m = 2 ** math.ceil(math.log2(max(4 * n, min(20.0 * beta / dt, 2.0**20))))  # frequencies 0 ... pi / dt
@@ -990,7 +999,8 @@ def _static_susceptibility(
         weights[1:] *= 2.0
         behind = beta - float(np.sum(weights))  # all weights together are beta
         chi[ti] = values[ti] @ (weights + behind * mean)
-        error[ti] = abs(behind) * spread[ti]
+        later = 1.0 + beta / (math.pi * (n - 1) * dt)
+        error[ti] = abs(behind) * np.maximum(spread[ti], np.minimum(2.0 * (later**2 - 1.0 / 3.0) * drift[ti], farthest[ti]))
     return chi, error
 
 
@@ -1000,7 +1010,8 @@ def _warn_if_the_times_are_short_for_chi(
     """
     Warn where the estimated error of the static susceptibility (`_static_susceptibility`) is above 3 % of its largest component.
 
-    On 600 random clusters of two to four spins at T = 0.02 J to J the true error stayed below 11 % wherever this warning did not come.
+    On 2,000 random clusters of two to five spins (T = 0.02 J to 4 J, windows from 0.4 / J to 30 / J; half of them were not used to choose
+    the estimate) the true error stayed below 3 % wherever this warning did not come.
     """
     chi, error = _static_susceptibility(correlator, times_meV_inv, temperatures_K)
     components = tuple(range(1, chi.ndim))
