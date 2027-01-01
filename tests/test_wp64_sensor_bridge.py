@@ -232,10 +232,11 @@ class TestFieldAtTheSensor(unittest.TestCase):
         ring = [(i, (i + 1) % 6, 1.0) for i in range(6)]
         dimers = [(i, i + 1, 1.0 if i % 2 == 0 else 0.4) for i in range(5)]
         wide, uneven = [[1.3 * i] for i in range(6)], [[2.0 * (i // 2) + 0.8 * (i % 2)] for i in range(6)]
-        around = dimers + [(5, 0, 0.4)]
+        around, far = dimers + [(5, 0, 0.4)], [(i, j, -1.0 / (j - i) ** 3) for j in range(6) for i in range(j)]
         rows = (  # positions, bonds, what the specification says of the periods, and the periods
             ("ring of equal distances", wide, ring, {}, [[7.8, 0.0]]),
             ("open chain of pairs", uneven, dimers, {}, []),
+            ("open chain with a coupling of all pairs", [[float(i)] for i in range(6)], far, {}, []),
             ("ring of pairs", uneven, around, {"metadata": {"periodic_vectors": [[6.0]]}}, [[6.0, 0.0]]),
         )
         for name, sites, bonds, more, periods in rows:
