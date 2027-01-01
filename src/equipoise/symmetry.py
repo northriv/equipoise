@@ -4561,9 +4561,10 @@ class SymmetryReducedSolver:
         gw_loc_ten = np.mean(gw_ten_all[:, :, :, n_q_eval:, :], axis=3) if (need_local_t1 and n_loc_eff > 0) else None
 
         from .thermo_dynamics import (
-            _is_complete_reciprocal_mesh,
+            _field_at_a_nucleus,
             _is_translation_invariant_cluster,
             _lattice_of,
+            _refuse_a_mean_over_other_sites,
             _resolve_hyperfine_site_clusters,
             _rotation_to_spin_axes,
         )
@@ -4580,13 +4581,12 @@ class SymmetryReducedSolver:
             clusters_sym_pre = _resolve_hyperfine_site_clusters(
                 pos, auto_srcs, n_s, hyperfine_bonds, period_vecs_sym, g_spin_mat=g_spin_s_pre
             )
-            if clusters_sym_pre is not None:
-                seen_st = set(st_srcs)
-                for matched_s in clusters_sym_pre:
-                    for j_c, _ in matched_s:
-                        if int(j_c) not in seen_st:
-                            seen_st.add(int(j_c))
-                            st_srcs.append(int(j_c))
+            seen_st = set(st_srcs)
+            for matched_s in clusters_sym_pre:
+                for j_c, _ in matched_s:
+                    if int(j_c) not in seen_st:
+                        seen_st.add(int(j_c))
+                        st_srcs.append(int(j_c))
         n_src_sym = len(st_srcs)
         n_auto_srcs = len(auto_srcs)
         src_idx_arr = np.asarray(st_srcs, dtype=np.int64)
@@ -4798,37 +4798,10 @@ class SymmetryReducedSolver:
         if has_nmr_req:
             hf_field_sym: np.ndarray | None = None
             if hyperfine_bonds is not None:
-                if gw_ten_st is not None:
-                    src_to_idx_s = {int(s): i for i, s in enumerate(st_srcs)}
-                    clusters_sym = clusters_sym_pre
-                    if clusters_sym is not None:
-                        hf_acc_s = np.zeros((n_t, 3, 3, times.size), dtype=np.complex128)
-                        n_valid_s = 0
-                        for matched_s in clusters_sym:
-                            cl_ok = True
-                            cl_acc = np.zeros((n_t, 3, 3, times.size), dtype=np.complex128)
-                            for j_a, a_mat in matched_s:
-                                for j_b, b_mat in matched_s:
-                                    if j_b in src_to_idx_s:
-                                        c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[j_b], :, j_a]
-                                    elif is_ti_sym and 0 in src_to_idx_s and pos.shape[1] == 1:
-                                        c_jb_ja = gw_ten_st[:, :, :, src_to_idx_s[0], :, (j_a - j_b) % n_s]
-                                    else:
-                                        cl_ok = False
-                                        break
-                                    cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
-                                if not cl_ok:
-                                    break
-                            if cl_ok:
-                                hf_acc_s += cl_acc
-                                n_valid_s += 1
-                        if n_valid_s > 0:
-                            hf_field_sym = hf_acc_s / float(n_valid_s)
-                if hf_field_sym is None and (not _is_complete_reciprocal_mesh(qs, pos, n_s) or not is_ti_sym):
-                    raise ValueError(
-                        "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
-                        "incomplete q-vector list or multi-sublattice cluster without real-space correlators covering all coupled sites."
-                    )
+                if gw_ten_st is None:
+                    _refuse_a_mean_over_other_sites(qs, pos, n_s, lattice_sym, hyperfine_bonds, is_ti=is_ti_sym)
+                elif clusters_sym_pre is not None:
+                    hf_field_sym = _field_at_a_nucleus(clusters_sym_pre, gw_ten_st, pos, lattice_sym, st_srcs, is_ti=is_ti_sym)
             t1_d = _compute_si_moriya_nmr_t1(
                 temperatures_K=temps,
                 omegas_meV=omegas,

@@ -2386,7 +2386,6 @@ def run_tpq_dynamical_correlations(
     d_loc = ext.local_space.dim
 
     from .thermo_dynamics import (
-        _is_complete_reciprocal_mesh,
         _is_translation_invariant_cluster,
         _lattice_of,
         _read_q_vectors,
@@ -2410,9 +2409,6 @@ def run_tpq_dynamical_correlations(
         warn_non_ti_subset=(not has_nmr_req),
         q_vectors=qs,
     )
-    nmr_srcs_tpq = srcs
-    src_idx_map_tpq = {int(s): i for i, s in enumerate(srcs)}
-    nmr_src_idxs_tpq = [src_idx_map_tpq[int(s)] for s in nmr_srcs_tpq if int(s) in src_idx_map_tpq] or list(range(len(srcs)))
     lattice_tpq = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
     period_vecs_tpq = lattice_tpq.periods
     is_ti_tpq = _is_translation_invariant_cluster(sp, n_sites)
@@ -2459,25 +2455,19 @@ def run_tpq_dynamical_correlations(
     if has_nmr_req and hyperfine_bonds is not None:
         clusters_tpq = _resolve_hyperfine_site_clusters(
             pos,
-            nmr_srcs_tpq,
+            srcs,
             n_sites,
             hyperfine_bonds,
             period_vecs_tpq,
             g_spin_mat=g_spin_tpq,
             explicit_source_sites=explicit_src_tpq,
         )
-        if clusters_tpq is not None:
-            seen_c = set(calc_srcs_list)
-            for matched_c in clusters_tpq:
-                for j_m, _ in matched_c:
-                    if j_m not in seen_c:
-                        seen_c.add(j_m)
-                        calc_srcs_list.append(j_m)
-        elif not is_ti_tpq or not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_tpq):
-            raise ValueError(
-                "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an incomplete or non-commensurate q-vector list "
-                "without real-space correlators covering all coupled sites."
-            )
+        seen_c = set(calc_srcs_list)
+        for matched_c in clusters_tpq:
+            for j_m, _ in matched_c:
+                if j_m not in seen_c:
+                    seen_c.add(j_m)
+                    calc_srcs_list.append(j_m)
     calc_srcs = tuple(calc_srcs_list)
     n_calc_src = len(calc_srcs)
 
@@ -2655,11 +2645,11 @@ def run_tpq_dynamical_correlations(
     w3_full = np.stack([gw_ten_qt[:, a, a] for a in (0, 1, 2)], axis=1)
 
     gw_loc_ten = np.mean(
-        np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_tpq], axis=0),
+        np.stack([gw_ten_st[:, :, :, si, :, s] for si, s in enumerate(srcs)], axis=0),
         axis=0,
     )  # (n_T, 3, 3, n_steps + 1)
     gw_hf_field_tpq: np.ndarray | None = None
-    if has_nmr_req and hyperfine_bonds is not None and clusters_tpq is not None:
+    if clusters_tpq is not None:
         calc_src_to_idx = {int(s): i for i, s in enumerate(calc_srcs)}
         hf_acc_tpq = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
         for matched_s0 in clusters_tpq:

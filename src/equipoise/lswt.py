@@ -457,14 +457,12 @@ class LinearSpinWaveModel:
                         v3[: min(3, rv.size)] = float(shp[d_ax]) * rv[: min(3, rv.size)]
                         pvecs.append(v3)
             elif isinstance(meta, Mapping) and ("periodic_vectors" in meta or "lattice_vectors" in meta):
-                raw_pvs = meta.get("periodic_vectors", meta.get("lattice_vectors"))
-                if raw_pvs is not None:
-                    for rv_i in raw_pvs:
-                        v3 = np.zeros(3, dtype=np.float64)
-                        rv = np.asarray(rv_i, dtype=np.float64).reshape(-1)
-                        v3[: min(3, rv.size)] = rv[: min(3, rv.size)]
-                        if float(np.linalg.norm(v3)) > 1.0e-12:
-                            pvecs.append(v3)
+                from .thermo_dynamics import _read_periods
+
+                key = "periodic_vectors" if "periodic_vectors" in meta else "lattice_vectors"
+                if meta[key] is not None:
+                    sites = np.asarray(cl.site_positions, dtype=np.float64).reshape(cl.num_sites, -1)
+                    pvecs.extend(np.pad(v, (0, 3 - v.size)) for v in _read_periods(meta[key], sites, key))
             else:
                 if bool(meta.get("has_periodic_wrap_multiedges", False)) or str(sp.boundary).strip().lower() in (
                     "torus",

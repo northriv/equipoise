@@ -417,7 +417,7 @@ class TestRelaxationRates(unittest.TestCase):
             step = float(re.search("Use dt_meV_inv <=" + number, folded(20.0 / highest))[1])
             with self.subTest(highest=highest, omegas=omegas):
                 self.assertEqual(folded(step), "")
-                self.assertIn("Use dt_meV_inv <=", folded(1.12 * step))
+                self.assertIn("Use dt_meV_inv <=", folded(1.02 * step))
 
     def test_advice_of_the_warning(self):
         """What the warning says for the resolution of two rates, a broadening of 0.3 meV, two couplings and the size of the largest group."""

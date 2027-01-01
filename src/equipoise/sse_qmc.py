@@ -1289,6 +1289,7 @@ class SSEQMCResult:
     chi_perp_static_q: np.ndarray | None = None
     chi_perp_static_q_err: np.ndarray | None = None
     _complete_mesh: bool | None = None  # whether the mean over `q_vectors` leaves only the correlations of a site with itself
+    _sites_alike: bool | None = None  # whether translations lead from each site to every other one; None if it is not known
 
 
 @dataclass
@@ -1915,11 +1916,23 @@ def run_sse_thermodynamics(
     q_3d: np.ndarray | None = None
     q_phases: np.ndarray | None = None
     complete_mesh: bool | None = None
+    alike: bool | None = None
     if q_vectors is not None:
-        from .thermo_dynamics import _extract_lattice_geometry, _is_complete_reciprocal_mesh, _read_q_vectors
+        from .thermo_dynamics import (
+            _extract_lattice_geometry,
+            _is_complete_reciprocal_mesh,
+            _is_translation_invariant_cluster,
+            _lattice_of,
+            _read_q_vectors,
+            _sites_are_alike,
+        )
 
-        q_3d = _read_q_vectors(q_vectors, _extract_lattice_geometry(sp, lat.num_sites)[0].shape[1], 3)
+        places = _extract_lattice_geometry(sp, lat.num_sites)[0]
+        q_3d = _read_q_vectors(q_vectors, places.shape[1], 3)
         complete_mesh = _is_complete_reciprocal_mesh(q_3d, lat.site_positions, lat.num_sites)
+        alike = _sites_are_alike(places, _lattice_of(sp, lat.num_sites, places.shape[1], q_3d[:, : places.shape[1]]))
+        if sp.vacancy_sites or not (sp.is_custom_spin_lattice or _is_translation_invariant_cluster(sp, lat.num_sites)):
+            alike = False  # removed sites or fields of single sites
         q_phases = np.exp(-1j * (q_3d @ lat.site_positions.T))  # (N_q, N_sites)
     elif n_wm > 0:
         q_3d, complete_mesh = np.zeros((1, 3), dtype=np.float64), lat.num_sites == 1
@@ -2202,6 +2215,7 @@ def run_sse_thermodynamics(
         chi_perp_static_q=chi_pq_out,
         chi_perp_static_q_err=chi_pq_err,
         _complete_mesh=complete_mesh,
+        _sites_alike=alike,
     )
 
 
@@ -2223,7 +2237,8 @@ def continue_sse_dynamical_structure_factor(
     KMS-exact `S^{zz}(q, w; T)`, and optional `q`-filtered Moriya NMR `1 / T_1(T)`.
 
     `1 / T_1` is a mean over the wave vectors of the run. It is the rate of a nucleus only if they are a complete mesh of the cluster (for a ring
-    of N sites all of its N wave vectors, with both signs). For any other list a warning says so.
+    of N sites all of its N wave vectors, with both signs), and with `hyperfine_bonds` to several sites only if all sites of the cluster are
+    alike (one in each unit cell). Where this is known not to be so a warning says it.
     """
     t0 = time.perf_counter()
     if (
@@ -2355,8 +2370,12 @@ def continue_sse_dynamical_structure_factor(
     inv_t1_T: float | None = None
     inv_t1_note: str | None = None
     if nmr_isotope is not None:
+        from .thermo_dynamics import _bonds_to_several_sites
+
         iso = get_nuclear_isotope(str(nmr_isotope))
-        hf_b = list(hyperfine_bonds) if hyperfine_bonds is not None else [((0.0, 0.0, 0.0), 1.0)]
+        hf_b = [((0.0, 0.0, 0.0), 1.0)] if hyperfine_bonds is None else [
+            (np.pad(end, (0, max(0, 3 - end.size))), a) for end, a in ((np.ravel(np.asarray(x, dtype=np.float64)), a) for x, a in hyperfine_bonds)
+        ]
         f_dir = (0.0, 0.0, 1.0) if field_direction is None else field_direction
         f_vec = np.asarray(f_dir, dtype=np.float64).reshape(3)
         f_hat = f_vec / max(1.0e-15, float(np.linalg.norm(f_vec)))
@@ -2401,13 +2420,21 @@ def continue_sse_dynamical_structure_factor(
             )
             inv_t1 = float(m_res["nmr_inv_t1_s_inv"])
             inv_t1_T = inv_t1 / t_K
+            notes: List[str] = []
             if getattr(sse_result, "_complete_mesh", None) is False:
-                inv_t1_note = (
+                notes.append(
                     f"1/T1 is the mean over the {n_q} wave vectors of this run, which are not a complete mesh of its {sse_result.num_sites} sites. "
                     "Correlations between different sites enter it, and it is not the rate of a nucleus. Repeat run_sse_thermodynamics with all wave "
                     "vectors that fit the cluster, both q and -q."
                 )
-                warnings.warn(inv_t1_note, UserWarning, stacklevel=2)
+            if getattr(sse_result, "_sites_alike", None) is False and _bonds_to_several_sites(hf_b):
+                notes.append(
+                    "1/T1 of a nucleus with hyperfine_bonds to several sites comes from S(q), a mean over all sites of this cluster. They are not all "
+                    "alike (several in one unit cell, free ends, removed sites or fields of single sites), and it is not the rate of a nucleus."
+                )
+            for text in notes:
+                warnings.warn(text, UserWarning, stacklevel=2)
+            inv_t1_note = " ".join(notes) or None
 
     active_mask = c2_tgt > 1.0e-12
     sr_rel = (

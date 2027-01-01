@@ -606,8 +606,9 @@ class _Lattice(NamedTuple):
     sites: int  # removed ones included
     spans: np.ndarray | None = None  # one row for each direction: the vector from an end of the lattice to the other; None if they are not known
     periodic: Tuple[bool, ...] = ()  # whether the lattice repeats itself after this vector
-    joined_ends: bool = False  # bonds join the ends of a lattice whose periods are not known
+    remark: str = ""  # what the user should know about the periods of a lattice with own positions
     positions: np.ndarray | None = None  # those of all sites, removed ones included, of a lattice with own positions
+    cell: np.ndarray | None = None  # one row for each direction: the translations that keep every bond are sums of these; None if not known
 
     @property
     def periods(self) -> List[np.ndarray]:
@@ -621,8 +622,8 @@ def _is_periodic(boundary: Any) -> bool:
 def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None = None) -> _Lattice:
     """
     The lattice of a model. Lattices with own site positions have the periods of `metadata["unit_cell_info"]` (`CrystalSpinGraph.from_unit_cell`)
-    or `metadata["periodic_vectors"]`. Without these a ring of equal distances shows its period, and any other lattice may have that for which
-    `q_vectors` (only those that the user gave) is a complete mesh.
+    or `metadata["periodic_vectors"]` (an empty list: none). Without these a ring of equal distances shows its period, and any other lattice may
+    have that for which `q_vectors` (only those that the user gave) is a complete mesh.
     """
     fam = getattr(spec, "family", None)
     sites = int(spec.resolved_n_sites()) if isinstance(spec, SpinModelSpec) else num_sites
@@ -635,7 +636,7 @@ def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarr
         cells = [np.array([1.0, 0.0]), np.array([0.5, 0.5 * s3])]
         tilted = {12: [[2, 2], [-2, 4]], 21: [[4, 1], [-1, 5]]}.get(_cells_of_a_tilted_cluster(getattr(spec, "cluster_preset", None)))
         if tilted is not None:
-            return _Lattice(sites, np.array(tilted) @ np.array(cells), (True, True))
+            return _Lattice(sites, np.array(tilted) @ np.array(cells), (True, True), cell=np.array(cells))
     elif fam == "shastry_sutherland_2d":
         cells = [np.array([2.0, 0.0]), np.array([0.0, 2.0])]
     elif fam == "hyperhoneycomb_3d":
@@ -659,7 +660,7 @@ def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarr
         return _lattice_of_own_positions(spec, positions, _strengths_of_own_bonds(spec), q_vectors)
     else:
         return _Lattice(sites)
-    return _Lattice(sites, np.array([float(n) * cell for cell, n in zip(cells, counts)]), tuple(wraps[: len(cells)]))
+    return _Lattice(sites, np.array([float(n) * cell for cell, n in zip(cells, counts)]), tuple(wraps[: len(cells)]), cell=np.array(cells))
 
 
 def _cells_of_a_tilted_cluster(preset: str | None) -> int | None:
@@ -681,33 +682,92 @@ def _lattice_of_own_positions(
     unit = notes.get("unit_cell_info")
     if isinstance(unit, Mapping) and all(key in unit for key in ("bravais_vectors", "shape", "bc")):
         lengths = np.asarray(unit["shape"], dtype=np.float64)[:, None]
-        return _Lattice(sites, with_columns(unit["bravais_vectors"]) * lengths, tuple(_is_periodic(b) for b in unit["bc"]), positions=positions)
+        cell = with_columns(unit["bravais_vectors"])
+        return _Lattice(sites, cell * lengths, tuple(_is_periodic(b) for b in unit["bc"]), positions=positions, cell=cell)
+    ends, inner_lengths, weaker = _bonds_that_join_ends(positions, bonds)
     if notes.get("periodic_vectors") is not None:
-        spans = with_columns(notes["periodic_vectors"])
-        return _Lattice(sites, spans, (True,) * len(spans), positions=positions)
-    ends, inner_lengths = _bonds_that_join_ends(positions, bonds)
+        spans = _read_periods(notes["periodic_vectors"], positions)
+        return _Lattice(sites, spans, (True,) * len(spans), _doubt_about_periods(spans, positions, ends), positions)
     if not len(ends):
         return _Lattice(sites, positions=positions)
     along = ends[0] / np.linalg.norm(ends[0])
     x = np.sort(positions @ along)
     beside = positions - positions[0] - np.outer((positions - positions[0]) @ along, along)
     if float(np.ptp(np.diff(x))) < 1.0e-6 * float(np.ptp(x)) and float(np.max(np.abs(beside))) < 1.0e-6 * float(np.ptp(x)):
-        return _Lattice(sites, with_columns([(np.ptp(x) + x[1] - x[0]) * along]), (True,), positions=positions)  # a ring of equal distances
+        remark = (
+            "A bond joins the ends of this row of sites, which is taken as a ring, although this bond is weaker than all others between "
+            "neighbours. An empty list as metadata['periodic_vectors'] says that the ends are free."
+        )
+        ring = with_columns([(np.ptp(x) + x[1] - x[0]) * along])  # of equal distances
+        return _Lattice(sites, ring, (True,), remark if weaker else "", positions)
     spans = np.zeros((0, positions.shape[1])) if q_vectors is None else _periods_of_a_mesh(q_vectors, positions.shape[1])
     if len(spans):
-        images = np.array([np.array(n) @ spans for n in np.ndindex(*(3,) * len(spans))]) - np.sum(spans, axis=0)  # with factors -1, 0 and 1
-
-        def to_the_nearest_image(steps: np.ndarray) -> np.ndarray:
-            return np.min(np.linalg.norm(steps[:, None, :] - images[None], axis=2), axis=1)
-
-        pairs = np.array([positions[i] - positions[j] for i in range(sites) for j in range(i)])
-        apart = float(np.min(to_the_nearest_image(pairs))) > 0.5 * float(np.min(np.linalg.norm(pairs, axis=1)))
+        nearest, shortest = _distances_of_copies(positions, spans)
         # With the right periods a bond between two ends is as short as one inside.
-        short = to_the_nearest_image(ends)
+        short = _lengths_to_the_nearest_copy(ends, spans)
         as_inside = np.min(np.abs(short[:, None] / inner_lengths - 1.0), axis=1) < 0.05
-        if apart and bool(np.all(as_inside & (short < 0.7 * np.linalg.norm(ends, axis=1)))):
+        if nearest > 0.5 * shortest and bool(np.all(as_inside & (short < 0.7 * np.linalg.norm(ends, axis=1)))):
             return _Lattice(sites, with_columns(spans), (True,) * len(spans), positions=positions)
-    return _Lattice(sites, joined_ends=True, positions=positions)
+    remark = (
+        "Bonds join the ends of this cluster, and its periods are not known. The rate of the sensor is that of a cluster with free ends. "
+        "If they lead to the next copies of the cluster, give its periods as metadata['periodic_vectors'] (in the units of the site positions; an "
+        "empty list says that the ends are free), or the complete mesh of its wave vectors as q_vectors."
+    )
+    return _Lattice(sites, remark=remark, positions=positions)
+
+
+def _lengths_to_the_nearest_copy(steps: np.ndarray, periods: np.ndarray) -> np.ndarray:
+    """Length of each step between two sites of a cluster, or of a shorter one that differs from it by periods (one in each row)."""
+    near = steps - np.rint(steps @ np.linalg.pinv(periods)) @ periods
+    around = (np.array(list(np.ndindex(*(3,) * len(periods)))) - 1) @ periods
+    return np.min(np.linalg.norm(near[:, None] - around[None], axis=2), axis=1)
+
+
+def _distances_of_copies(positions: np.ndarray, periods: np.ndarray) -> Tuple[float, float]:
+    """The smallest distance between two places of a cluster and its copies by the periods, and that between two places of the cluster itself."""
+    around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ periods
+    nearest, shortest = float(np.min(np.linalg.norm(around, axis=1)[np.any(around != 0.0, axis=1)], initial=math.inf)), math.inf
+    for i in range(1, len(positions)):
+        steps = positions[:i] - positions[i]
+        lengths = np.linalg.norm(steps, axis=1)
+        steps, lengths = steps[lengths > 1.0e-9], lengths[lengths > 1.0e-9]  # two spins can have one place
+        if len(steps):
+            shortest = min(shortest, float(np.min(lengths)))
+            nearest = min(nearest, float(np.min(_lengths_to_the_nearest_copy(steps, periods))))
+    return nearest, shortest
+
+
+def _read_periods(vectors: Any, positions: np.ndarray, key: str = "periodic_vectors") -> np.ndarray:
+    """The periods that a user gives for a cluster with own site positions, one in each row, with the columns of these. Impossible ones are refused."""
+    name, columns = f"metadata[{key!r}]", positions.shape[1]
+    rows = [np.ravel(np.asarray(v, dtype=np.float64)) for v in vectors]
+    spans = np.array([np.pad(row, (0, max(0, 3 - row.size))) for row in rows if row.size <= 3]).reshape(-1, 3)
+    size = float(np.max(np.abs(spans), initial=0.0))
+    if len(spans) < len(rows) or not math.isfinite(size) or (len(spans) and np.linalg.matrix_rank(spans, tol=1.0e-9 * size) < len(spans)):
+        raise ValueError(f"{name} must be independent vectors with one to three finite components, got {[row.tolist() for row in rows]}.")
+    if np.any(np.abs(spans[:, columns:]) > 1.0e-9 * size):
+        raise ValueError(f"{name} has components that the site positions (with {columns}) do not have, got {[row.tolist() for row in rows]}.")
+    spans = spans[:, :columns]
+    if len(spans):
+        nearest, shortest = _distances_of_copies(positions, spans)
+        if nearest < 1.0e-6 * min(shortest, size):
+            raise ValueError(f"{name}: with these periods two sites of the cluster have the same place. Are they in the units of the site positions?")
+    return spans
+
+
+def _doubt_about_periods(periods: np.ndarray, positions: np.ndarray, ends: np.ndarray) -> str:
+    """A question to the user if the given periods make sites lie side by side, or leave the bonds between the `ends` of the cluster long."""
+    if not len(periods):
+        return ""
+    nearest, shortest = _distances_of_copies(positions, periods)
+    long = int(np.sum(_lengths_to_the_nearest_copy(ends, periods) > 0.99 * np.linalg.norm(ends, axis=1))) if len(ends) else 0
+    if nearest < 0.5 * shortest:
+        seen = f"copies of its sites are only {nearest:.3g} apart, those in the cluster at least {shortest:.3g}"
+    elif long:
+        seen = f"{long} of its bonds are as long as the cluster and do not lead to a nearer copy"
+    else:
+        return ""
+    return f"With the periods of this cluster in metadata['periodic_vectors'] {seen}. Are they in the units of the site positions?"
 
 
 def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:
@@ -725,11 +785,13 @@ def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:
     return [(int(u), int(v), float(np.linalg.norm(j))) for u, v, j, _ in map(parse_spin_bond_entry, getattr(spec, "custom_bonds", None) or ())]
 
 
-def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int, float]]) -> Tuple[np.ndarray, np.ndarray]:
+def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int, float]]) -> Tuple[np.ndarray, np.ndarray, bool]:
     """
-    Displacements of the bonds that join two ends of a cluster, one in each row, and the lengths of the others. Such a bond is as long as the
-    cluster or as its own row of sites, longer than others, and about as strong as the others or as the weakest of those that hold the cluster
-    together (pairs of spins in a ring). Of three sites in a row the first and the last can also have a weaker coupling of their own.
+    Displacements of the bonds that join two ends of a cluster, one in each row, the lengths of the others, and whether the first ones are all
+    weaker than every other bond between neighbours. Such a bond is as long as the cluster or as its own row of sites, longer than others, and
+    about as strong as the others or as the weakest of those that hold the cluster together (pairs of spins in a ring). Of three sites in a row
+    the first and the last can also have a weaker coupling of their own. In small crystals (2 x 2 x 2 cells of an fcc lattice) no bond is so long,
+    but where all sites are alike and some bonds are longer than others of the same strength, these lead to copies of the cluster.
     """
     steps = [(u, positions[v] - positions[u], strength) for u, v, strength in bonds if strength > 1.0e-12]
     steps = [(u, step, float(np.linalg.norm(step)), strength) for u, step, strength in steps if np.linalg.norm(step) > 1.0e-9]
@@ -742,14 +804,21 @@ def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int,
             if strength > 1.0e-12 and group[u] != group[v]:
                 group[group == group[v]], weakest = group[u], strength
         least = min(0.5 * typical, (1.0 - 1.0e-6) * weakest)
-    ends, others = [], []
+    ends, others, strongest = [], [], 0.0
     for u, step, length, strength in steps:
         along = (positions - positions[u]) @ step / length
         row = np.sort(along[np.linalg.norm(positions - positions[u] - np.outer(along, step / length), axis=1) < 0.1 * shortest])
         whole_row = len(row) > 2 and row[0] > -0.1 * shortest and row[-1] < length + 0.1 * shortest
         is_end = length >= 1.8 * shortest and strength >= least and (whole_row or length >= 0.9 * float(np.ptp(along)))
         (ends if is_end else others).append(step)
-    return np.array(ends).reshape(-1, positions.shape[1]), np.array([np.linalg.norm(x) for x in others])
+        strongest = max(strongest, strength) if is_end else strongest
+    if not ends and len(positions) > 4:
+        at_a_site = [sorted(round(strength / typical, 6) for u, v, strength in bonds if k in (u, v) and strength > 1.0e-12) for k in range(len(positions))]
+        if all(x == at_a_site[0] for x in at_a_site):
+            longer = [length > 1.25 * shortest and strength >= (1.0 - 1.0e-6) * typical for _, _, length, strength in steps]
+            ends, others = ([step for (_, step, _, _), is_long in zip(steps, longer) if is_long == x] for x in (True, False))
+    weaker = 0.0 < strongest < (1.0 - 1.0e-6) * min((strength for _, _, length, strength in steps if length <= 1.25 * shortest), default=0.0)
+    return np.array(ends).reshape(-1, positions.shape[1]), np.array([np.linalg.norm(x) for x in others]), weaker
 
 
 def _periods_of_a_mesh(q_vectors: np.ndarray, spatial_dim: int) -> np.ndarray:
@@ -799,18 +868,9 @@ def _match_hyperfine_bonds_to_sites(
     Maps real-space hyperfine bonds `(delta_k, A_k)` anchored at site `s0` to active site indices
     `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching.
     """
-    n_sites, s_dim = pos.shape
+    s_dim = pos.shape[1]
     r0 = pos[int(s0)]
-    shifts = [np.zeros(s_dim, dtype=np.float64)]
-    for pv in period_vecs:
-        pv_use = np.asarray(pv, dtype=np.float64).reshape(-1)[:s_dim]
-        if pv_use.size < s_dim:
-            pv_use = np.pad(pv_use, (0, s_dim - pv_use.size))
-        new_shifts: List[np.ndarray] = []
-        for sh in shifts:
-            for m in (-1, 0, 1):
-                new_shifts.append(sh + float(m) * pv_use)
-        shifts = new_shifts
+    periods = np.array([np.pad(np.ravel(v), (0, 3))[:s_dim] for v in period_vecs], dtype=np.float64).reshape(-1, s_dim)
 
     matched: Dict[int, np.ndarray] = {}
     all_matched = True
@@ -833,17 +893,9 @@ def _match_hyperfine_bonds_to_sites(
         if g_spin_mat is not None:
             a_mat = a_mat @ g_spin_mat
 
-        target = r0 + d_use
-        best_j = -1
-        best_dist = 1.0e-4
-        for j in range(n_sites):
-            diff = pos[j] - target
-            for sh in shifts:
-                dist = float(np.linalg.norm(diff - sh))
-                if dist < best_dist:
-                    best_dist = dist
-                    best_j = j
-        if best_j >= 0:
+        apart = _lengths_to_the_nearest_copy(pos - (r0 + d_use), periods)
+        best_j = int(np.argmin(apart))
+        if apart[best_j] < 1.0e-4:
             if best_j in matched:
                 matched[best_j] = matched[best_j] + a_mat
             else:
@@ -864,7 +916,7 @@ def _resolve_hyperfine_site_clusters(
     g_spin_mat: np.ndarray | None = None,
     *,
     explicit_source_sites: bool = False,
-) -> List[List[Tuple[int, np.ndarray]]] | None:
+) -> List[List[Tuple[int, np.ndarray]]]:
     """
     Resolves real-space hyperfine bond clusters `[(site_j, A_eff), ...]` for each nuclear anchor:
       1. Empty `hyperfine_bonds` -> `[[]]` (explicit zero hyperfine coupling).
@@ -875,7 +927,7 @@ def _resolve_hyperfine_site_clusters(
       4. Ligand/interstitial-anchored (`delta_k = r_{spin, k} - r_{ligand}`): subtracts `delta_0` in
          full coordinates so out-of-plane ligand offsets cancel identically and collects every site
          `j0` where all relative bonds match active spin sites.
-      5. Returns `None` if no real-space cluster matches so callers fall back to `q`-space filtering.
+      5. Refuses bonds that fit at no place of the cluster.
     """
     bonds_seq = list(hyperfine_bonds)
     if len(bonds_seq) == 0:
@@ -920,70 +972,92 @@ def _resolve_hyperfine_site_clusters(
         )
         if m_lig:
             lig_clusters.append(m_lig)
-    return lig_clusters if lig_clusters else None
+    if not lig_clusters:
+        raise ValueError(
+            "No place in this lattice has a site at the end of each of the hyperfine_bonds. Their displacements are in the units of the site positions."
+        )
+    return lig_clusters
 
 
 def _lookup_ti_spacetime_corr(
-    st_ten: np.ndarray,
-    pos: np.ndarray,
-    period_vecs: Sequence[np.ndarray],
-    src_to_idx: Mapping[int, int],
-    j_a: int,
-    j_b: int,
-    *,
-    is_ti: bool,
+    st_ten: np.ndarray, pos: np.ndarray, lattice: _Lattice | None, src_to_idx: Mapping[int, int], j_a: int, j_b: int, *, is_ti: bool
 ) -> np.ndarray | None:
     """
-    Looks up `C(r_{j_a}, t; r_{j_b}, 0)` from `st_ten` `(n_T, 3, 3, n_src, n_steps, n_sites)`.
-    For translation-invariant clusters (1D, 2D, 3D, including multi-sublattice lattices such as
-    honeycomb or kagome), maps `(j_a, j_b)` by a valid Bravais lattice translation `T` so that
-    `j_b + T = s_ref` for some stored source `s_ref in src_to_idx`.
+    Looks up `C(r_{j_a}, t; r_{j_b}, 0)` from `st_ten` `(n_T, 3, 3, n_src, n_steps, n_sites)`. In a translation-invariant cluster a stored
+    source stands for every site that differs from it by a translation of the lattice, which has to keep the bonds: the sites alone
+    do not show it (those of a Shastry-Sutherland lattice form a square lattice, its dimers do not). `None` if no source does.
     """
     if j_b in src_to_idx:
         return st_ten[:, :, :, src_to_idx[j_b], :, j_a]
-    if not is_ti or not src_to_idx:
+    if not is_ti or lattice is None or lattice.cell is None:
         return None
-    n_sites, s_dim = pos.shape
-    if s_dim == 1 and 0 in src_to_idx:
-        return st_ten[:, :, :, src_to_idx[0], :, (j_a - j_b) % n_sites]
+    sources = list(src_to_idx)
+    steps = pos[sources] - pos[j_b]
+    alike = np.flatnonzero(_lengths_to_the_nearest_copy(steps, lattice.cell) < 1.0e-4)
+    if not len(alike):
+        return None
+    moved = _lengths_to_the_nearest_copy(pos[j_a] + steps[alike[0]] - pos, np.array(lattice.periods))
+    return st_ten[:, :, :, src_to_idx[sources[alike[0]]], :, int(np.argmin(moved))]
 
-    shifts = [np.zeros(s_dim, dtype=np.float64)]
-    for pv in period_vecs:
-        pv_u = np.asarray(pv, dtype=np.float64).reshape(-1)[:s_dim]
-        if pv_u.size < s_dim:
-            pv_u = np.pad(pv_u, (0, s_dim - pv_u.size))
-        new_sh: List[np.ndarray] = []
-        for sh in shifts:
-            for m in (-1, 0, 1):
-                new_sh.append(sh + float(m) * pv_u)
-        shifts = new_sh
 
-    def _find_site(pt: np.ndarray) -> int:
-        best_idx = -1
-        best_d = 1.0e-4
-        for idx_k in range(n_sites):
-            diff_k = pos[idx_k] - pt
-            for sh in shifts:
-                d_k = float(np.linalg.norm(diff_k - sh))
-                if d_k < best_d:
-                    best_d = d_k
-                    best_idx = idx_k
-        return best_idx
+def _field_at_a_nucleus(
+    places: Sequence[Sequence[Tuple[int, np.ndarray]]],
+    st_ten: np.ndarray,
+    pos: np.ndarray,
+    lattice: _Lattice | None,
+    sources: Sequence[int],
+    *,
+    is_ti: bool,
+) -> np.ndarray:
+    """
+    Correlations `(n_T, 3, 3, n_steps)` of the hyperfine field at a nucleus, mean over its `places`, from those between the sites and the source
+    sites of a run.
+    """
+    number, total = {int(s): i for i, s in enumerate(sources)}, np.zeros((*st_ten.shape[:3], st_ten.shape[4]), dtype=np.complex128)
+    for place in places:
+        for j_a, a_mat in place:
+            for j_b, b_mat in place:
+                pair = _lookup_ti_spacetime_corr(st_ten, pos, lattice, number, j_a, j_b, is_ti=is_ti)
+                if pair is None:
+                    raise ValueError(
+                        "A nucleus with these hyperfine_bonds feels sites for which the source sites of this run do not stand. Repeat the run with "
+                        "source_sites='all'."
+                    )
+                total += np.einsum("pa,tabs,qb->tpqs", a_mat, pair, b_mat)
+    return total / float(len(places))
 
-    for s_ref, s_idx in src_to_idx.items():
-        delta = pos[int(s_ref)] - pos[int(j_b)]
-        j_a_new = _find_site(pos[int(j_a)] + delta)
-        if j_a_new < 0:
-            continue
-        # Verify delta is a true Bravais lattice translation preserving the entire cluster
-        valid_bravais = True
-        for k_chk in range(n_sites):
-            if _find_site(pos[k_chk] + delta) < 0:
-                valid_bravais = False
-                break
-        if valid_bravais:
-            return st_ten[:, :, :, s_idx, :, j_a_new]
-    return None
+
+def _sites_are_alike(positions: np.ndarray, lattice: _Lattice) -> bool | None:
+    """Whether translations lead from each site of a cluster without removed sites to every other one, or None if its unit cell is not known."""
+    if lattice.cell is None or lattice.spans is None:
+        return None
+    if any(not wraps and not np.allclose(span, step) for span, step, wraps in zip(lattice.spans, lattice.cell, lattice.periodic)):
+        return False  # free ends
+    return bool(np.all(_lengths_to_the_nearest_copy(positions - positions[0], lattice.cell) < 1.0e-4))
+
+
+def _bonds_to_several_sites(hyperfine_bonds: Sequence[Tuple[Any, Any]]) -> bool:
+    ends = [np.ravel(np.asarray(delta, dtype=np.float64)) for delta, _ in hyperfine_bonds]
+    return any(float(np.max(np.abs(end - ends[0]))) > 1.0e-6 for end in ends[1:])
+
+
+def _refuse_a_mean_over_other_sites(
+    q_vectors: np.ndarray, pos: np.ndarray | None, num_sites: int, lattice: _Lattice | None, hyperfine_bonds: Sequence[Tuple[Any, Any]], *, is_ti: bool
+) -> None:
+    """
+    `S(q)` is a mean over the sites. It gives the rate of a nucleus if the wave vectors are a complete mesh and the nucleus feels one site, or if
+    translations of the lattice lead from each site to every other one.
+    """
+    alike = pos is None or (lattice is not None and _sites_are_alike(pos, lattice))
+    if (
+        not is_ti
+        or not (alike or not _bonds_to_several_sites(hyperfine_bonds))
+        or not _is_complete_reciprocal_mesh(q_vectors, pos, num_sites, period_vecs=None if lattice is None else lattice.periods)
+    ):
+        raise ValueError(
+            "The rate of a nucleus with these hyperfine_bonds needs the correlations between the sites in space, which this result does not have. "
+            "S(q) is enough only on a complete mesh of wave vectors, and for a nucleus that feels several sites only if all sites are alike."
+        )
 
 
 def _is_complete_reciprocal_mesh(
@@ -1758,7 +1832,7 @@ def _warn_if_lines_are_folded(
     needed = 2.0 * math.pi / max(highest + (highest if omegas is None else asked + 3.0 * float(eta)), 1.0e-12)
     _warnings.warn(
         f"{caller_name}: with dt_meV_inv={float(dt):.3g} only frequencies up to pi / dt = {limit:.3g} meV are resolved, but {seen}. "
-        f"Use dt_meV_inv <= {_rounded(needed, 2, up=False):g}.",
+        f"Use dt_meV_inv <= {_rounded(needed, 3, up=False):g}.",
         UserWarning,
         stacklevel=stacklevel,
     )
@@ -2496,6 +2570,9 @@ def _nv_rates(
     return rates, _resolution_of_a_rate(np.einsum("q,tcqs->ts", weights, signal), times_meV_inv, eta_meV)
 
 
+_SAVED_WITHOUT_ITS_LATTICE = "This result knows its sites, but not where its lattice repeats itself: an older version has saved it. Repeat the run."
+
+
 @dataclass
 class FiniteTDynamicsResult:
     """
@@ -2718,65 +2795,24 @@ class FiniteTDynamicsResult:
 
         hf_field_33: np.ndarray | None = None
         if hyperfine_bonds is not None:
-            p_vecs = [] if self._lattice is None else self._lattice.periods
-            if self._site_positions is not None and self.wightman_tensor_spacetime is not None:
-                st_ten = self.wightman_tensor_spacetime  # (n_T, 3, 3, n_src, n_st, n_sites)
-                compact_srcs = (
-                    self._compact_source_sites
-                    if self._compact_source_sites is not None
-                    else self.source_sites
-                )
-                src_to_idx = {int(s): i for i, s in enumerate(compact_srcs)}
-                n_t_hf = int(self.temperatures_K.size)
-                n_st_hf = int(self.times_meV_inv.size)
-                clusters_hf = _resolve_hyperfine_site_clusters(
-                    self._site_positions,
-                    compact_srcs,
+            positions, lattice, is_ti = self._site_positions, self._lattice, bool(self._is_ti_cluster)
+            if positions is not None:
+                if lattice is None:
+                    raise ValueError(_SAVED_WITHOUT_ITS_LATTICE)
+                sources = self._sources_of_the_rates
+                places = _resolve_hyperfine_site_clusters(
+                    positions,
+                    sources,
                     int(self.num_sites),
                     hyperfine_bonds,
-                    p_vecs,
+                    lattice.periods,
                     g_spin_mat=g_spin,
-                    explicit_source_sites=(len(compact_srcs) == 1 and not self._is_ti_cluster),
+                    explicit_source_sites=(len(sources) == 1 and not is_ti),
                 )
-                if clusters_hf is not None:
-                    hf_acc = np.zeros((n_t_hf, 3, 3, n_st_hf), dtype=np.complex128)
-                    n_valid_cl = 0
-                    for matched_c in clusters_hf:
-                        cl_ok = True
-                        cl_acc = np.zeros((n_t_hf, 3, 3, n_st_hf), dtype=np.complex128)
-                        for j_a, a_mat in matched_c:
-                            for j_b, b_mat in matched_c:
-                                c_jb_ja = _lookup_ti_spacetime_corr(
-                                    st_ten,
-                                    self._site_positions,
-                                    p_vecs,
-                                    src_to_idx,
-                                    j_a,
-                                    j_b,
-                                    is_ti=bool(self._is_ti_cluster),
-                                )
-                                if c_jb_ja is None:
-                                    cl_ok = False
-                                    break
-                                cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
-                            if not cl_ok:
-                                break
-                        if cl_ok:
-                            hf_acc += cl_acc
-                            n_valid_cl += 1
-                    if n_valid_cl > 0:
-                        hf_field_33 = hf_acc / float(n_valid_cl)
-            if hf_field_33 is None and (
-                not _is_complete_reciprocal_mesh(
-                    self.q_vectors, self._site_positions, int(self.num_sites), period_vecs=p_vecs
-                )
-                or not self._is_ti_cluster
-            ):
-                raise ValueError(
-                    "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
-                    "incomplete or non-commensurate q-vector list without real-space spacetime correlators "
-                    "covering all coupled sites."
-                )
+                if self.wightman_tensor_spacetime is not None:
+                    hf_field_33 = _field_at_a_nucleus(places, self.wightman_tensor_spacetime, positions, lattice, sources, is_ti=is_ti)
+            if hf_field_33 is None:
+                _refuse_a_mean_over_other_sites(self.q_vectors, positions, int(self.num_sites), lattice, hyperfine_bonds, is_ti=is_ti)
         return _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
             omegas_meV=self.omegas_meV,
@@ -3303,9 +3339,6 @@ def exact_lehmann_dynamical_spin_correlations(
         warn_non_ti_subset=(not has_nmr_req_pre),
         q_vectors=qs,
     )
-    nmr_srcs_ex = srcs
-    src_idx_map_ex = {int(s): i for i, s in enumerate(srcs)}
-    nmr_src_idxs_ex = [src_idx_map_ex[int(s)] for s in nmr_srcs_ex if int(s) in src_idx_map_ex] or list(range(len(srcs)))
     lattice_ex = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
     period_vecs_ex = lattice_ex.periods
     is_ti_ex = _is_translation_invariant_cluster(sp, n_sites)
@@ -3449,7 +3482,7 @@ def exact_lehmann_dynamical_spin_correlations(
 
         for ax in active_axes:
             gw_loc_map[ax][ti] = np.mean(
-                np.stack([gw_spacetime_map[ax][ti, s_i, :, srcs[s_i]] for s_i in nmr_src_idxs_ex], axis=0),
+                np.stack([gw_spacetime_map[ax][ti, s_i, :, s] for s_i, s in enumerate(srcs)], axis=0),
                 axis=0,
             )
 
@@ -3532,7 +3565,7 @@ def exact_lehmann_dynamical_spin_correlations(
     g_resolved = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
     gw_loc_ten_ex = (
         np.mean(
-            np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_ex], axis=0),
+            np.stack([gw_ten_st[:, :, :, si, :, s] for si, s in enumerate(srcs)], axis=0),
             axis=0,
         )
         if gw_ten_st is not None
@@ -3543,40 +3576,32 @@ def exact_lehmann_dynamical_spin_correlations(
         g_spin_ex = g_resolved
         clusters_ex = _resolve_hyperfine_site_clusters(
             pos,
-            nmr_srcs_ex,
+            srcs,
             n_sites,
             hyperfine_bonds,
             period_vecs_ex,
             g_spin_mat=g_spin_ex,
             explicit_source_sites=explicit_src_ex,
         )
-        if clusters_ex is not None:
-            hf_acc = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
-            for matched_s0 in clusters_ex:
-                b_eig = [np.zeros((dim_full, dim_full), dtype=np.complex128) for _ in range(3)]
-                for j_m, a_mat in matched_s0:
-                    for p_ax in range(3):
-                        for q_ax in range(3):
-                            if abs(float(a_mat[p_ax, q_ax])) > 1.0e-15:
-                                b_eig[p_ax] = b_eig[p_ax] + float(a_mat[p_ax, q_ax]) * site_ops_eig[(q_ax, j_m)]
-                for ti, t_k in enumerate(temps):
-                    beta = 1.0 / (KB_MEV_PER_K * float(t_k))
-                    boltz = np.exp(-beta * e_rel)
-                    p_vec = boltz / float(np.sum(boltz))
-                    p_mat = p_vec[:, None]
-                    b_means = [float(np.real(np.dot(p_vec, np.diag(b_eig[p_ax])))) for p_ax in range(3)]
-                    for a_ax in range(3):
-                        for b_ax in range(3):
-                            ab_prod = p_mat * b_eig[a_ax] * b_eig[b_ax].T
-                            hf_acc[ti, a_ax, b_ax] += (
-                                _sum_over_levels(ab_prod, e_rel, e_rel, times) - b_means[a_ax] * b_means[b_ax]
-                            )
-            gw_hf_field_ex = hf_acc / float(len(clusters_ex))
-        elif not is_ti_ex or not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_ex):
-            raise ValueError(
-                "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
-                "incomplete or non-commensurate q-vector list without real-space correlators covering all coupled sites."
-            )
+        hf_acc = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
+        for matched_s0 in clusters_ex:
+            b_eig = [np.zeros((dim_full, dim_full), dtype=np.complex128) for _ in range(3)]
+            for j_m, a_mat in matched_s0:
+                for p_ax in range(3):
+                    for q_ax in range(3):
+                        if abs(float(a_mat[p_ax, q_ax])) > 1.0e-15:
+                            b_eig[p_ax] = b_eig[p_ax] + float(a_mat[p_ax, q_ax]) * site_ops_eig[(q_ax, j_m)]
+            for ti, t_k in enumerate(temps):
+                beta = 1.0 / (KB_MEV_PER_K * float(t_k))
+                boltz = np.exp(-beta * e_rel)
+                p_vec = boltz / float(np.sum(boltz))
+                p_mat = p_vec[:, None]
+                b_means = [float(np.real(np.dot(p_vec, np.diag(b_eig[p_ax])))) for p_ax in range(3)]
+                for a_ax in range(3):
+                    for b_ax in range(3):
+                        ab_prod = p_mat * b_eig[a_ax] * b_eig[b_ax].T
+                        hf_acc[ti, a_ax, b_ax] += _sum_over_levels(ab_prod, e_rel, e_rel, times) - b_means[a_ax] * b_means[b_ax]
+        gw_hf_field_ex = hf_acc / float(len(clusters_ex))
     told: str | None = None  # the warning about the broadening: one for 1 / T1 and the index
     if has_nmr_req and w3_full is not None:
         t1_d = _compute_si_moriya_nmr_t1(
@@ -3831,11 +3856,7 @@ def run_finite_t_spin_dynamics(
         q_vectors=qs,
     )
     # `srcs` is already the unit cell on a translation-invariant cluster and every site on any other one.
-    nmr_srcs_tfd = srcs
-    src_idx_map_tfd = {int(s): i for i, s in enumerate(srcs)}
-    nmr_src_idxs_tfd = [src_idx_map_tfd[int(s)] for s in nmr_srcs_tfd if int(s) in src_idx_map_tfd] or list(range(len(srcs)))
     lattice_tfd = _lattice_of(sp, n_sites, pos.shape[1], None if q_vectors is None else qs)
-    period_vecs_tfd = lattice_tfd.periods
     is_ti_tfd = _is_translation_invariant_cluster(sp, n_sites)
 
     comp_names, comp_idxs = _resolve_component_indices(components)
@@ -4178,61 +4199,18 @@ def run_finite_t_spin_dynamics(
             _warn_if_the_times_are_short_for_chi(gw_qt_sel[:, :, q0_tfd], times, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
         gw_loc_ten_tfd = (
             np.mean(
-                np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_tfd], axis=0),
+                np.stack([gw_ten_st[:, :, :, si, :, s] for si, s in enumerate(srcs)], axis=0),
                 axis=0,
             )
             if gw_ten_st is not None
             else None
         )
         gw_hf_field_tfd: np.ndarray | None = None
-        if has_nmr_req and hyperfine_bonds is not None:
-            g_spin_tfd = g_resolved_tfd
-            if gw_ten_st is not None:
-                clusters_tfd = _resolve_hyperfine_site_clusters(
-                    pos,
-                    nmr_srcs_tfd,
-                    n_sites,
-                    hyperfine_bonds,
-                    period_vecs_tfd,
-                    g_spin_mat=g_spin_tfd,
-                    explicit_source_sites=explicit_src_tfd,
-                )
-                if clusters_tfd is not None:
-                    hf_acc_tfd = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
-                    n_valid_tfd = 0
-                    for matched_tfd in clusters_tfd:
-                        cl_ok = True
-                        cl_acc = np.zeros((n_t, 3, 3, n_steps + 1), dtype=np.complex128)
-                        for j_a, a_mat in matched_tfd:
-                            for j_b, b_mat in matched_tfd:
-                                c_jb_ja = _lookup_ti_spacetime_corr(
-                                    gw_ten_st,
-                                    pos,
-                                    period_vecs_tfd,
-                                    src_idx_map_tfd,
-                                    j_a,
-                                    j_b,
-                                    is_ti=is_ti_tfd,
-                                )
-                                if c_jb_ja is None:
-                                    cl_ok = False
-                                    break
-                                cl_acc += np.einsum("pa,tabs,qb->tpqs", a_mat, c_jb_ja, b_mat)
-                            if not cl_ok:
-                                break
-                        if cl_ok:
-                            hf_acc_tfd += cl_acc
-                            n_valid_tfd += 1
-                    if n_valid_tfd > 0:
-                        gw_hf_field_tfd = hf_acc_tfd / float(n_valid_tfd)
-            if gw_hf_field_tfd is None and (
-                not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_tfd) or not is_ti_tfd
-            ):
-                raise ValueError(
-                    "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated in barthel_tfd "
-                    "from an incomplete or non-commensurate q-vector list without real-space spacetime "
-                    "correlators covering all coupled sites."
-                )
+        if has_nmr_req and hyperfine_bonds is not None and gw_ten_st is not None:
+            clusters_tfd = _resolve_hyperfine_site_clusters(
+                pos, srcs, n_sites, hyperfine_bonds, lattice_tfd.periods, g_spin_mat=g_resolved_tfd, explicit_source_sites=explicit_src_tfd
+            )
+            gw_hf_field_tfd = _field_at_a_nucleus(clusters_tfd, gw_ten_st, pos, lattice_tfd, srcs, is_ti=is_ti_tfd)
         told: str | None = None  # the warning about the broadening: one for 1 / T1 and the index
         if has_nmr_req and w3_full is not None:
             t1_d = _compute_si_moriya_nmr_t1(

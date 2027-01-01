@@ -1923,8 +1923,6 @@ class LocalMultipletExpansion:
         """
         bonds, across, seen = _read_hyperfine_couplings(hyperfine_bonds, hyperfine_T_per_muB, field_direction, self.site_positions.shape[1])
         places = _resolve_hyperfine_site_clusters(self.site_positions, range(self.num_sites), self.num_sites, bonds, lattice.periods)
-        if places is None:
-            raise ValueError("No place in this lattice has an ion at the end of each of the hyperfine_bonds.")
         return places, across, seen
 
     def _solve_exact_multilevel(
