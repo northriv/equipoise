@@ -1491,6 +1491,8 @@ def cluster_perturbation_susceptibility(
       - `FTLMResult`, `PurificationResult`, `METTSResult`, `SectorThermalResult`, `MultiLevelCEFLatticeResult`,
       - `FiniteTDynamicsResult` (dressing **both** static `q`-resolved susceptibility AND full 3x3
         frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!).
+        `q_vectors` are those of the run. The static part comes from the levels or times of the run, so it does not depend on the broadening
+        of the spectrum. Where this broadening alone crosses the ordering instability, no dynamical response is given.
     """
     # Resolve bare static (and optional dynamical) cluster susceptibility & cluster ion count N_cluster
     dyn_omegas: np.ndarray | None = None

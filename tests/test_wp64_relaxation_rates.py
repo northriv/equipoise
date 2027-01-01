@@ -421,6 +421,25 @@ class TestStaticSusceptibility(unittest.TestCase):
                     np.testing.assert_allclose(result.chi_kubo_sum_rule_emu_per_mol[0], np.diag(found) * ref.CHI_EMU, rtol=1.0e-9)
                     self.assertEqual(seen, [])
 
+    def test_van_vleck_part(self):
+        """A given Van Vleck susceptibility is added at q = 0, as a tensor; not to the part that an exchange between clusters acts on."""
+        added = np.array([[3.0e-3, 4.0e-4, -2.0e-4], [4.0e-4, 1.0e-3, 5.0e-4], [-2.0e-4, 5.0e-4, 2.0e-3]])  # emu / mol, as large as that of the spins
+        pair = dict(n_sites=3, custom_bonds=[(0, 1, 1.0), (1, 2, 0.5)])
+        temperature = 60.0
+        cluster = ref.SpinCluster(3, [(0, 1, np.eye(3)), (1, 2, 0.5 * np.eye(3))])
+        total = sum(2.0 * cluster.spin(i, 2) for i in range(3))
+        spins = ref.CHI_EMU * ref.kubo_susceptibility(cluster.eigh(), total, total, 1.0 / (KB * temperature)) / 3.0 * np.eye(3)
+        for route, limit in (("exact", 1.0e-9), ("symmetry", 1.0e-4), ("gates", 1.0e-3), ("tpq", 0.15)):
+            if route == "tpq" and not HAS_CPP:
+                continue  # minutes in pure Python
+            with self.subTest(route=route):
+                spec = SpinModelSpec("custom_spin_lattice", metadata={"operator_dictionary": {"van_vleck_chi_emu_per_mol": added.tolist()}}, **pair)
+                result, _ = solve(route, spec, temperature, q_vectors=[[0.0]], omegas_meV=[0.0], **({"n_samples": 400} if route == "tpq" else {}))
+                found = result.chi_kubo_sum_rule_tensor_emu_per_mol[0]
+                np.testing.assert_allclose(found, spins + added, atol=limit * spins.max())
+                np.testing.assert_allclose(result.chi_kubo_sum_rule_emu_per_mol[0], np.diag(found), rtol=1.0e-9)
+                np.testing.assert_allclose(ref.CHI_EMU * result._chi_static_tensor[0][0, :, :, 0], spins, atol=limit * spins.max())
+
     def test_every_wave_vector(self):
         """
         chi(q) of an open chain in a field, and the bare and dressed susceptibility of the cluster perturbation theory. Without inversion and
