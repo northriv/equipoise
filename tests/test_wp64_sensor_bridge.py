@@ -614,6 +614,16 @@ class TestLattices(unittest.TestCase):
                 np.testing.assert_allclose(np.reshape(lattice.periods, (-1, 2)), np.reshape(periods, (-1, 2)), atol=1.0e-12)
                 self.assertFalse(lattice.joined_ends)
 
+    def test_three_sites_in_a_row(self):
+        """The first and the last of three sites have a coupling of their own if it is weaker than the others, else they close a ring."""
+        for strength, periods in ((1.0, [3.0]), (-1.0, [3.0]), (0.7, []), (-0.7, [])):
+            with self.subTest(strength=strength):
+                bonds = [(0, 1, 1.0), (1, 2, 1.0), (0, 2, strength)]
+                spec = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=bonds, site_positions=[[0.0], [1.0], [2.0]])
+                lattice = thermo_dynamics._lattice_of(spec, 3, 1)
+                np.testing.assert_allclose(np.ravel(lattice.periods), periods, atol=1.0e-12)
+                self.assertFalse(lattice.joined_ends)
+
     def test_one_row(self):
         """A single row of two t-J layers does not repeat itself across, also with the default periodic boundary there: no bond joins its images."""
         for boundary, count in (("open", 0), ("periodic", 1)):
