@@ -4894,23 +4894,9 @@ class AbInitioMaterialModel:
         if g_sub and not all(np.allclose(gm, g_sub[0], atol=1.0e-12) for gm in g_sub[1:]):
             # Populate per-site g_tensors on ClassicalSpinLattice!
             cl.g_tensors = np.array([g_sub[int(g.sublattice_labels[i])] for i in range(g.num_sites)], dtype=np.float64)
-        box_l = tuple(
-            float(supercell[ax]) * float(np.linalg.norm(self.structure.lattice_vectors_angstrom[ax]))
-            if (bc[ax] if not isinstance(bc, str) else bc) == "periodic"
-            else 0.0
-            for ax in range(3)
-        )
-        # Only use orthogonal minimum_image_lengths when lattice vectors are orthogonal; otherwise unit supercell works directly
-        lat = self.structure.lattice_vectors_angstrom
-        is_orth = (
-            abs(float(np.dot(lat[0], lat[1]))) < 1e-9
-            and abs(float(np.dot(lat[0], lat[2]))) < 1e-9
-            and abs(float(np.dot(lat[1], lat[2]))) < 1e-9
-        )
-        return LinearSpinWaveModel.from_classical_lattice(
-            cl,
-            minimum_image_lengths=(box_l if is_orth else None),
-        )
+        cell = g.unit_cell_info
+        periods = [n * np.asarray(a) for n, a, b in zip(cell["shape"], cell["bravais_vectors"], cell["bc"]) if b == "periodic"]
+        return LinearSpinWaveModel.from_classical_lattice(cl, periodic_vectors=periods)
 
     def to_fermion_graph(
         self,

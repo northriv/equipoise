@@ -12,6 +12,7 @@ Independent references: the levels of `exact_reference.SpinCluster`, and sums ov
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import math
 import os
@@ -485,6 +486,48 @@ class TestFieldAtTheSensor(unittest.TestCase):
         longest = [np.max(np.linalg.norm(np.linalg.inv(p), axis=0)) for p in (periods, sums)]
         self.assertGreater(longest[1], 4.0 * longest[0])
 
+    def test_periods_with_few_digits(self):
+        """
+        A simple cubic crystal under a sensor on its (112) face, whose positions and periods have all digits or only a few: sums of its periods lie
+        in the plane except for the error of the last digit. Negative control: a crystal that is turned by any other angle has no such sums, and is
+        refused.
+        """
+        cells = np.array(list(np.ndindex(2, 2, 2)), dtype=float)
+        bonds = [(i, j, 2.0) for i in range(8) for j in range(i + 1, 8) if np.sum(np.abs(cells[i] - cells[j])) == 1.0]
+        normal, along = np.array([1.0, 1.0, 2.0]) / math.sqrt(6.0), np.array([1.0, -1.0, 0.0]) / math.sqrt(2.0)
+        axes = np.array([along, np.cross(normal, along), normal])
+
+        def crystal(turn, digits):
+            given = {"site_positions": np.round(cells @ turn.T, digits).tolist(), "metadata": {"periodic_vectors": np.round(2.0 * turn.T, digits).tolist()}}
+            return SpinModelSpec("custom_spin_lattice", n_sites=8, custom_bonds=bonds, **given)
+
+        run = solve(crystal(axes, 15), 10.0)
+
+        def rates(turn, digits):  # the correlation functions do not depend on the positions
+            spec, moved = crystal(turn, digits), copy.copy(run)
+            moved._site_positions, moved._lattice = np.array(spec.site_positions), thermo_dynamics._lattice_of(spec, 8, 3)
+            return [bridge(moved, distance, (0.0, 0.0, 1.0), 3.0)[0] for distance in (4.0, 7.0)]
+
+        right = rates(axes, 15)
+        # definition: the steps of the plane, and one layer of it after the other down to the next copy of a site
+        step, beside, down = 2.0 * np.array([-1.0, 1.0, 0.0]), 2.0 * np.array([-1.0, -1.0, 1.0]), np.array([2.0, 0.0, 0.0])
+        heights = cells @ normal
+        sites = (cells + np.outer(np.floor((np.max(heights) - heights) / (down @ normal) + 1.0e-9), down)) @ axes.T
+        in_plane = [(axes @ v)[:2] for v in (step, beside)]
+        area = abs(in_plane[0][0] * in_plane[1][1] - in_plane[0][1] * in_plane[1][0])
+        pairs = [(i, j, j_meV * np.eye(3)) for i, j, j_meV in bonds]
+        own = [rate_of_a_sensor(field_noise(3.0 * sites, d, (0.0, 0.0, 1.0), [3.0 * v for v in in_plane]), 9.0 * area, correlations(
+            ref.SpinCluster(8, pairs).eigh(), [2.0 * ref.SpinCluster(8, pairs).spin(j, a) for j in range(8) for a in range(3)], 10.0,
+            run.times_meV_inv[-1], run._eta_of_the_rates, SENSOR_MEV)) for d in (4.0, 7.0)]
+        np.testing.assert_allclose(right, own, rtol=2.0e-3)
+        for digits in (6, 4, 3):
+            np.testing.assert_allclose(rates(axes, digits), right, rtol=5.0e-3)
+        angle = 0.3
+        other = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(angle), -math.sin(angle)], [0.0, math.sin(angle), math.cos(angle)]]) @ axes
+        for digits in (15, 4):
+            with self.assertRaisesRegex(ValueError, "does not repeat itself in the plane"):
+                rates(other, digits)
+
     def test_a_crystal_with_free_ends(self):
         """
         Two layers of one row of sites, repeated along the row and downwards: the unit cell tells how far the next row would be (twice as far as the
@@ -721,6 +764,44 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
             _, found, told = bridge(SimpleNamespace(**source, observable="magnetic_moment"), 6.0, (0.0, 0.0, 1.0), 3.0, hyperfine_bonds=bonds)
             self.assertAlmostEqual(found / rate_of_a_nucleus([[(0, 1.0)]], np.eye(3)), strength, delta=1.0e-6)
             self.assertEqual(sum(words in text for text in told), count)
+
+    def test_parts_of_the_zone(self):
+        """A list that is only a part of the zone, or has no q = 0, gives other means than the whole one: that is said for the nucleus."""
+        line = 2.0 * math.pi * (np.arange(12) - 6) / 12.0
+        whole = np.array([[x, y] for x in line for y in line])
+        lengths = np.linalg.norm(whole, axis=1)
+        for name, kept, words in (
+            ("whole", lengths >= 0.0, None), ("part", lengths < 0.8 * math.pi, "only a part of the Brillouin zone"), ("no zero", lengths > 1.0e-9, "have no q = 0"),
+        ):
+            with self.subTest(name):
+                shape = 1.0 - 0.4 * np.cos(whole[kept, 0]) - 0.4 * np.cos(whole[kept, 1])  # analytic: the mean over the whole zone is 1
+                tensor = np.einsum("ab,q->abq", np.eye(3), shape)[None, ..., None]
+                source = {"q_vectors": whole[kept], "omegas_meV": np.zeros(1), "temperatures_K": np.array([5.0]), "sqw_tensor": tensor, "sqw_total": None}
+                _, found, told = bridge(SimpleNamespace(**source, observable="magnetic_moment"), 12.0, (0.0, 0.0, 1.0), 3.0, site_area_angstrom2=9.0)
+                other = abs(found / rate_of_a_nucleus([[(0, 1.5)]], np.eye(3)) - 1.0)
+                self.assertEqual(other > 1.0e-3, words is not None, other)
+                self.assertEqual([text for text in told if "too coarse" not in text] == [], words is None, told)
+                self.assertTrue(words is None or any(words in text for text in told), told)
+
+    def test_layers_that_differ(self):
+        """
+        Two rows of sites above each other, one with strong and one with weak couplings: without the functions in space a result only knows their mean. The
+        rate of the sensor is then another one, and the result says under which condition it is right. In one layer it is the same, without a word.
+        """
+        words = "only if the sites of all layers are alike"
+        mesh = [[2.0 * math.pi * i / 3.0, 0.0, math.pi * k] for i in range(3) for k in range(2)]
+        rows = [(3 * z + x, 3 * z + (x + 1) % 3, j) for z, j in ((0, 4.0), (1, 1.0)) for x in range(3)] + [(x, x + 3, 0.5) for x in range(3)]
+        for height, count in ((1.0, 1), (0.0, 0)):
+            sites = [[float(x), 0.0 if height else float(z), height * z] for z in range(2) for x in range(3)]
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=rows, site_positions=sites, metadata={"periodic_vectors": [[3.0, 0.0, 0.0]]})
+            waves = mesh if height else [[x, y, 0.0] for x, _, y in mesh]
+            run = solve(spec, 12.0, q_vectors=waves, eta_broadening_meV=0.4)
+            (right, _, told), (found, _, said) = (
+                bridge(x, 4.0, (0.0, 0.0, 1.0), 3.0, site_area_angstrom2=4.5) for x in (run, dataclasses.replace(run, wightman_tensor_spacetime=None))
+            )
+            self.assertEqual(sum(words in text for text in said), count, said)
+            self.assertFalse(any(words in text for text in told), told)
+            self.assertEqual(abs(found / right - 1.0) > 0.05, count == 1, found / right)
 
     def test_both_ends_of_the_zone(self):
         """
@@ -1252,6 +1333,10 @@ class TestLattices(unittest.TestCase):
         for columns in (np.ones(1), line, np.array([0.6, 0.8, 0.0])):
             known = thermo_dynamics._Lattice(4, (4.4 * columns,), (True,))
             self.assertAlmostEqual(resonance._area_of_a_site(known, np.outer(uneven, columns), np.zeros((1, len(columns))), 2.0), 4.84, places=9)
+        for spins in ((2, 2, 2, 2), (1, 2, 1, 2)):  # definition: every place has the same area, which its spins share
+            several = np.repeat(uneven, spins)[:, None]
+            known = thermo_dynamics._Lattice(len(several), (4.4 * np.ones(1),), (True,))._replace(positions=several)
+            self.assertAlmostEqual(resonance._area_of_a_site(known, several, np.zeros((1, 1)), 2.0), 4.84 * 4 / len(several), places=9)
         ladder = thermo_dynamics._Lattice(8, np.array([[4.0, 0.0]]), (True,))  # one period, but two rows
         self.assertAlmostEqual(resonance._area_of_a_site(ladder, piece((1.0, 0.0), (0.0, 1.5), shape=(4, 2)), np.zeros((1, 2)), 2.0), 6.0, places=9)
         # A corner of a square lattice: the distances of neighbours and the default wave vectors, which hold nine zones for positions in angstrom.
@@ -1374,6 +1459,13 @@ class TestRefusedInputs(unittest.TestCase):
         for columns, bonds in ((2, [((0.0, 0.0), 1.0)]), (3, [((0.0,), 1.0), ((1.0, 0.0, 0.0), 0.5)])):
             with self.subTest(columns=columns), self.assertRaisesRegex(ValueError, f"Hyperfine bond displacement dim {columns} != q_vectors spatial dim 1"):
                 run.compute_nmr_t1("63Cu", hyperfine_bonds=bonds)
+
+    def test_electron_models_in_the_sum_over_levels(self):
+        """A t-J model, as a specification or as an object, is refused by the exact method with the name of the one that has it (an AttributeError)."""
+        spec = SpinModelSpec("tj_lattice", l1=4, l2=1, n_elec=3)
+        for source in (spec, spec.to_tj_model()):
+            with self.assertRaisesRegex(ValueError, "no t-J models.*barthel_tfd"):
+                solve(source, 20.0)
 
     def test_two_kinds_of_hyperfine_couplings(self):
         """`hyperfine_T_per_muB` beside `hyperfine_bonds` was dropped without a word."""

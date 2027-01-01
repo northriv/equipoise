@@ -52,7 +52,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -101,6 +101,29 @@ def _dm_antisymmetric_matrix(dm_vec: Sequence[float]) -> np.ndarray:
     )
 
 
+def sums_over_pairs(bonds: Iterable[Sequence[Any]]) -> Dict[Tuple[int, int], np.ndarray]:
+    """
+    The sum of the couplings `S_u^T J S_v` between each two sites, as the matrix for `u < v`. Each bond is `(u, v, J, ...)`; those from a site
+    to its own copy are no part of a cluster.
+    """
+    sums: Dict[Tuple[int, int], np.ndarray] = {}
+    for bond in bonds:
+        u, v, j_mat = int(bond[0]), int(bond[1]), np.asarray(bond[2], dtype=np.float64).reshape(3, 3)
+        if u == v:
+            continue
+        pair, j_mat = ((u, v), j_mat) if u < v else ((v, u), j_mat.T)
+        sums[pair] = sums[pair] + j_mat if pair in sums else j_mat.copy()
+    return sums
+
+
+def add_up_to(single_bonds: Iterable[Sequence[Any]], bonds: Iterable[Sequence[Any]]) -> bool:
+    """Whether single bonds `(u, v, J, step)` are those of a lattice whose `bonds` have one sum for each two sites."""
+    one, other = sums_over_pairs(single_bonds), sums_over_pairs(bonds)
+    largest = float(np.max([np.max(np.abs(j)) for j in (*one.values(), *other.values())], initial=0.0))
+    nothing = np.zeros((3, 3))
+    return all(float(np.max(np.abs(one.get(pair, nothing) - other.get(pair, nothing)))) <= 1.0e-9 * largest for pair in {*one, *other})
+
+
 def _greedy_vertex_coloring(n_sites: int, edges: Sequence[Tuple[int, int]]) -> List[np.ndarray]:
     """Partitions `0 .. n_sites - 1` into independent color classes (zero intra-color edges)."""
     adj: List[set[int]] = [set() for _ in range(n_sites)]
@@ -145,7 +168,12 @@ class ClassicalSpinLattice:
           If both ``pinned_field_meV`` and ``uniform_field_meV`` are omitted and ``eff_field_meV`` varies
           across sites, its spatial mean is stored as ``uniform_field_meV`` and the zero-mean site-dependent
           deviation as ``pinned_field_meV``.
+
+    ``single_bonds`` are the bonds ``(u, v, J_meV, step)`` of the crystal with the displacement from ``u`` to ``v``, for spin waves. On a small
+    cluster several of them can join the same two sites, which ``bonds`` has as one sum, or lead from a site to its own copy. None: not known.
     """
+
+    single_bonds: List[Tuple[int, int, np.ndarray, np.ndarray]] | None = None  # also for objects that an older version has saved
 
     def __init__(
         self,
@@ -164,6 +192,7 @@ class ClassicalSpinLattice:
         family: str = "custom_classical_spin",
         energy_unit: str = "meV",
         energy_scale_meV: float = 1.0,
+        single_bonds: Sequence[Tuple[int, int, np.ndarray, np.ndarray]] | None = None,
     ) -> None:
         if int(num_sites) < 1:
             raise ValueError(f"num_sites must be >= 1, got {num_sites}")
@@ -175,25 +204,10 @@ class ClassicalSpinLattice:
         self.energy_unit = str(energy_unit)
         self.energy_scale_meV = float(energy_scale_meV)
 
-        # Merge duplicate (u, v) pairs preserving orientation u < v
-        merged: Dict[Tuple[int, int], np.ndarray] = {}
-        for u_raw, v_raw, j_raw in bonds:
-            u, v = int(u_raw), int(v_raw)
-            j_mat = np.asarray(j_raw, dtype=np.float64).reshape(3, 3)
-            if u == v:
-                continue
-            if u < v:
-                key, mat_add = (u, v), j_mat
-            else:
-                key, mat_add = (v, u), j_mat.T
-            if key in merged:
-                merged[key] = merged[key] + mat_add
-            else:
-                merged[key] = mat_add.copy()
-
         self.bonds: List[Tuple[int, int, np.ndarray]] = [
-            (u, v, mat) for (u, v), mat in sorted(merged.items()) if float(np.max(np.abs(mat))) > 1.0e-15
+            (u, v, mat) for (u, v), mat in sorted(sums_over_pairs(bonds).items()) if float(np.max(np.abs(mat))) > 1.0e-15
         ]
+        self.single_bonds = None if single_bonds is None else list(single_bonds)
 
         if onsite_anisotropy_meV is None:
             self.onsite_K_meV = np.zeros((self.num_sites, 3, 3), dtype=np.float64)
@@ -477,17 +491,16 @@ class ClassicalSpinLattice:
                     if int(fm2.three_color_labels[s_orig]) == int(fm2.pinning_sublattice):
                         h_pinned[idx_a, 2] += e_scale * fm2.pinning_field
             h_eff = h_uniform + h_pinned
-            for b in fm2.bonds:
+            single: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+            for b, step in fm2.single_bonds:
                 if b.u in s_map and b.v in s_map:
-                    if jx_ov is not None and jy_ov is not None and b.kind in ("nn", "dimer"):
-                        scale_b = (b.j_xy / fm2.J) if abs(fm2.J) > 1.0e-15 else 1.0
-                        j_mat = np.diag([jx_ov * scale_b, jy_ov * scale_b, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
-                    else:
-                        j_mat = np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
-                    bonds_mev.append((s_map[b.u], s_map[b.v], e_scale * j_mat))
+                    xy = (jx_ov, jy_ov) if jx_ov is not None and jy_ov is not None and b.kind in ("nn", "dimer") else (b.j_xy, b.j_xy)
+                    j_mat = np.diag([*xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec)
+                    single.append((s_map[b.u], s_map[b.v], e_scale * j_mat, np.append(step, 0.0)))
             return cls(
                 n_sites,
-                bonds_mev,
+                [bond[:3] for bond in single],
+                single_bonds=single,
                 spin_length=s_len,
                 eff_field_meV=h_eff,
                 pinned_field_meV=h_pinned,

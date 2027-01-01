@@ -4225,7 +4225,7 @@ def _run_twist_averaged_fermion_thermodynamics_impl(
     seed: int = 42,
 ) -> TwistAveragedThermodynamicsResult:
     from itertools import product
-    from .lattice_graph import FermionGraphModel
+    from .lattice_graph import FermionGraphModel, _are_periodic
 
     t0 = time.perf_counter()
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
@@ -4243,13 +4243,7 @@ def _run_twist_averaged_fermion_thermodynamics_impl(
         if len(tw_grid) != dim_in:
             raise ValueError(f"n_twist_grid {n_twist_grid!r} must match len(shape) == {dim_in}.")
 
-    if isinstance(bc, str):
-        p_flag = bc.strip().lower() in ("periodic", "torus", "pbc")
-        bc_flags = tuple(p_flag for _ in range(dim_in))
-    else:
-        bc_flags = tuple(str(b).strip().lower() in ("periodic", "torus", "pbc") for b in bc)
-        if len(bc_flags) != dim_in:
-            raise ValueError(f"bc {bc!r} must match len(shape) == {dim_in}.")
+    bc_flags = _are_periodic(bc, dim_in)
 
     need_obs = bool(
         compute_observables

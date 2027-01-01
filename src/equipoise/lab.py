@@ -532,6 +532,7 @@ _NAMES_OF_ONE_INPUT = (
     ("spectral_eta", "eta"), ("sz_target", "two_sz"),
 )  # fmt: skip
 _SECOND_NAMES = {second: first for first, second in _NAMES_OF_ONE_INPUT[:-1]}
+_WRITTEN_UNDER_ANOTHER_NAME = {*_SECOND_NAMES, "hx", "hz", "boundary"}  # by `SpinModelSpec.to_dict`
 
 # The families in which `vacancy_sites` can remove sites; the others refuse them
 _WITH_VACANCIES = (
@@ -1125,6 +1126,16 @@ class SpinModelSpec:
         else:  # during the construction, or not an input
             object.__setattr__(self, name, value)
 
+    def __setstate__(self, state: Any) -> None:
+        """Also reads the pickle files of older versions, which have only the names of the inputs that were given."""
+        if "_given" not in state:
+            metadata = dict(state.get("metadata") or {})
+            metadata.setdefault("explicit_keys", sorted({"family", *state.get("_init_explicit_keys", ())}))
+            names = {info.name for info in _spec_fields(type(self))} - _WRITTEN_UNDER_ANOTHER_NAME
+            entries = {name: value for name, value in state.items() if name in names}
+            state = vars(type(self).from_dict({**entries, "metadata": metadata}))
+        self.__dict__.update(state)
+
     def _effective_explicit_keys(self) -> set[str]:
         """Names of the inputs that were given, by the constructor, by a saved specification or by a copy with changes."""
         return {*self._given.inputs, *self._given.by_name} if self._given is not None else set()
@@ -1288,6 +1299,8 @@ class SpinModelSpec:
             has_periodic_wrap_multiedges=bool(meta.get("has_periodic_wrap_multiedges", False)),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_spin_lattice"),
         )
+        if isinstance(meta.get("unit_cell_info"), Mapping):
+            graph._take_unit_cell(meta["unit_cell_info"])
         return self._with_notes(graph)
 
     def to_fermion_graph(self) -> Any:
@@ -2223,9 +2236,10 @@ class SpinModelSpec:
         return self.resolved_g_tensor() if self._g_tensor_given() else 2.0 * np.eye(3, dtype=np.float64)
 
     def _with_notes(self, model: Any) -> Any:
-        """Hands a model object what its Hamiltonian does not show: the unit of the couplings and the data of the magnetic moments."""
+        """Hands a model object what its Hamiltonian does not show: the unit of the couplings, the data of the magnetic moments, and its periods."""
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
-        notes = {key: meta[key] for key in ("energy_unit", "operator_dictionary", "B_cubic_T") if meta.get(key) is not None}
+        names = ("energy_unit", "operator_dictionary", "B_cubic_T", "periodic_vectors", "lattice_vectors")
+        notes = {key: meta[key] for key in names if meta.get(key) is not None}
         noted = noted_g_tensors(meta)
         if noted is None or noted.ndim == 2:
             tensors = self.moment_g_tensor()
@@ -3178,8 +3192,7 @@ class SpinModelSpec:
     ) -> "_GivenInputs":
         """The record of the given inputs of a dictionary written by `to_dict`, as it was before any change by hand."""
         defaults = {f.name: f.default for f in _spec_fields(cls) if f.name not in ("metadata", "_given")}
-        only_read = {*_SECOND_NAMES, "hx", "hz", "boundary"}  # `to_dict` writes them under another name
-        before = _plain_value({name: value for name, value in data.items() if name in defaults and name not in only_read})
+        before = _plain_value({name: value for name, value in data.items() if name in defaults and name not in _WRITTEN_UNDER_ANOTHER_NAME})
         before.update({name: value for name, value in saved.items() if name in defaults})  # older versions saved some of the values only
         field = before.get("B_cubic") or (0.0, 0.0, 0.0)
         parts = {name: before.get(name) for name in ("bc_x", "bc_y")}
@@ -3215,7 +3228,7 @@ class SpinModelSpec:
         if name_in == "tj_1d" or ("family" not in saved and name_in != _canonical_family(name_in)):
             markers["tj_dim_hint"] = "1d"
         # nothing for the names that `to_dict` does not write: where they are in a file, they were added to it
-        values = {name: before.get(name, None if name in only_read else inputs.get(name)) for name in defaults}
+        values = {name: before.get(name, None if name in _WRITTEN_UNDER_ANOTHER_NAME else inputs.get(name)) for name in defaults}
         return _GivenInputs(inputs, values={**values, "family": _canonical_family(before["family"])}, markers=markers)
 
     def _metadata_without(self, name: str) -> Dict[str, Any]:
@@ -3384,6 +3397,10 @@ class _GivenInputs:
     by_name: Tuple[str, ...] = ()  # inputs that follow from the name of the family, as the layers of `bilayer_tj`
     values: Mapping[str, Any] | None = None
     markers: Mapping[str, Any] = field(default_factory=dict)  # what the constructor wrote into the metadata
+
+
+class _SpecMetadataDict(dict):
+    """The metadata of a specification in the pickle files of older versions. Only for reading them."""
 
 
 def _same_spec_field_value(a: Any, b: Any) -> bool:

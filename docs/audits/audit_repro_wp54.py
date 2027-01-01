@@ -570,11 +570,11 @@ def _():
     bad.append(not np.allclose([x for _, x in p], [x*g/2 for _, x in a], rtol=1e-6)); out.append(f"ratio of the fields with g = {g:.2f} to g = 2: {p[0][1]/a[0][1]:.3f} (right {g/2:.3f})"); bad.append(len(q) != len(right) or not np.allclose(q, right, atol=1e-6)); out.append(f"pinning field of the model used: {not bad[-1]}")
     return not any(bad), "; ".join(out)
 
-@check("V32-42", "own exact diagonalisation of 8 spins on the honeycomb lattice with bonds of equal length; the three M points of the isotropic model are equivalent")
+@check("V32-42", "own exact diagonalisation of 8 spins on the honeycomb lattice with neighbours at distance 1 (as in all solvers); the three M points of the isotropic model are equivalent")
 def _():
     import equipoise as eq
     from equipoise.sectors import SectorDecomposition as D, SectorResolvedThermalSolver as R, InterSectorOperator as I
-    rng = _rng(42); h = rng.uniform(.1, .5); d = D.from_spec(eq.SpinModelSpec(family="kitaev_heisenberg", l1=2, l2=2, boundary="torus", K=0., J=1., B_cubic=(0, 0, h))); a = np.array([[1, 0], [.5, .75**.5]]); B = 2*np.pi*np.linalg.inv(a).T; m = eq.KitaevHoneycombModel(2, 2); S = _spins(8); e, v = np.linalg.eigh(sum(S[x][k]@S[y][k] for x, y, *_ in m.bonds for k in range(3))-h*sum(s[2] for s in S)); T = 5.; p = np.exp(-(e-e[0])/KB/T); p /= p.sum(); pos = np.zeros((8, 2)); out = []; bad = []
+    rng = _rng(42); h = rng.uniform(.1, .5); d = D.from_spec(eq.SpinModelSpec(family="kitaev_heisenberg", l1=2, l2=2, boundary="torus", K=0., J=1., B_cubic=(0, 0, h))); a = np.array([[-.75**.5, -1.5], [.75**.5, -1.5]]); B = 2*np.pi*np.linalg.inv(a).T; m = eq.KitaevHoneycombModel(2, 2); S = _spins(8); e, v = np.linalg.eigh(sum(S[x][k]@S[y][k] for x, y, *_ in m.bonds for k in range(3))-h*sum(s[2] for s in S)); T = 5.; p = np.exp(-(e-e[0])/KB/T); p /= p.sum(); pos = np.zeros((8, 2)); out = []; bad = []
     for r in range(2):
         for s in range(2): pos[m.site_index(r, s, 0)] = r*a[0]+s*a[1]; pos[m.site_index(r, s, 1)] = r*a[0]+s*a[1]-(a[0]+a[1])/3
     for n, q in (("M1", B[0]/2), ("M2", B[1]/2), ("M3", (B[0]+B[1])/2)):

@@ -622,7 +622,7 @@ class TestWP54KitaevSpin1FramesPlateausAndSymmetry(unittest.TestCase):
 
         # V32-42: honeycomb M1/M2/M3 equivalence
         d_hc = SectorDecomposition.from_spec(SpinModelSpec(family="kitaev_heisenberg", l1=2, l2=2, boundary="torus", K=0.0, J=1.0, B_cubic=(0.0, 0.0, 0.25)))
-        a = np.array([[1.0, 0.0], [0.5, math.sqrt(0.75)]])
+        a = np.array([[-math.sqrt(0.75), -1.5], [math.sqrt(0.75), -1.5]])  # definition: the cell of the honeycomb families, neighbours at distance 1
         B = 2.0 * np.pi * np.linalg.inv(a).T
         s_ms = []
         for q in (B[0] / 2.0, B[1] / 2.0, (B[0] + B[1]) / 2.0):

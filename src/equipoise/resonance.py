@@ -3009,14 +3009,14 @@ def _zone_of_a_spectrum(wave_vectors: np.ndarray, lattice_constant: float, site_
                 zones = max(1, round(site_area / size))
                 unlike = [abs(size * zones / site_area - 1.0), zones, *unlike]
             points = np.unique(at % counts, axis=0, return_inverse=True)[1].reshape(-1)
-            forms.append((*np.round(unlike, 3).tolist(), len(forms), periods, points, cell, size))
+            forms.append((*np.round(unlike, 3).tolist(), len(forms), periods, points, cell, size, bool(without_zero)))
     largest_step = max(float(np.linalg.norm(v1)), float(np.linalg.norm(v2)))
     if forms and min(forms)[0] < (0.005 if site_area is None else 0.02):
-        *unlike, _, periods, points, cell, size = min(forms)
-        remark = ""
+        *unlike, _, periods, points, cell, size, no_zero = min(forms)
+        remark = "The wave vectors of this result have no q = 0, and both rates leave it out." if no_zero else ""
         if unlike[-1] > 0.005 and site_area < 1.5 * size:
             a, b = (f"({x[0]:.3g}, {x[1]:.3g})" for x in _shortest_pair(*cell) / np.float64(lattice_constant))
-            remark = (
+            remark += " " * bool(remark) + (
                 f"This result does not know its lattice. Its wave vectors are taken as those of a cluster with the cell vectors {a} and {b}, in lattice "
                 "constants, and without tilted periods. If that is not so, the rate of the sensor needs the result of a run that knows its sites."
             )
@@ -3042,7 +3042,8 @@ def _zone_of_a_spectrum(wave_vectors: np.ndarray, lattice_constant: float, site_
         in_the_list = np.zeros(len(mesh), dtype=bool)
         in_the_list[(at[inside] - first) @ np.array([width, 1])] = True
         missing = float(np.sum(seen[~in_the_list]) / np.sum(seen))
-    return _ZoneOfASpectrum(site_area, np.zeros((0, 2)), np.arange(number), missing, step_area, largest_step)
+    remark = "The wave vectors of this result are only a part of the Brillouin zone. The rate of the nucleus is the mean over this part."
+    return _ZoneOfASpectrum(site_area, np.zeros((0, 2)), np.arange(number), missing, step_area, largest_step, remark)
 
 
 def _kernels_of_a_mesh(
@@ -3129,26 +3130,36 @@ def _sorted_for_the_plane(positions: np.ndarray, lattice: Any) -> Tuple[np.ndarr
         return positions, lattice
     wraps = np.array(lattice.periodic, dtype=bool)
     spans = np.array(lattice.spans, dtype=np.float64)
-    periods = spans[wraps]
-    least = 1.0e-6 * float(np.max(np.abs(periods)))
+    periods, sums = spans[wraps], np.eye(int(np.sum(wraps)))  # the periods, and how many of the given ones each of them has
+    size = float(np.max(np.abs(periods)))
+    # Periods that were given with few decimals have an error, and so have their sums. Numbers with one decimal or none are meant to be exact.
+    decimals = next((k for k in range(7) if np.allclose(periods, np.round(periods, k), rtol=0.0, atol=1.0e-12 * size)), 0)
+    error = 0.5 * 10.0**-decimals if decimals > 1 else 0.0
     for _ in range(12):  # the algorithm of Euclid for the components across the plane
-        periods[np.abs(periods[:, 2]) <= least, 2] = 0.0
+        number, lengths = np.sum(np.abs(sums), axis=1), np.linalg.norm(periods, axis=1)
+        slope = np.where(number < 4, 3.0e-3 * lengths, np.minimum(error * number, 5.0e-3 * lengths))  # the plane may lean by 0.2 degrees
+        periods[np.abs(periods[:, 2]) <= np.maximum(1.0e-6 * size, slope), 2] = 0.0
         up = np.flatnonzero(periods[:, 2])
-        if len(up) < 2:
+        if len(up) < 2 or (error > 0.0 and np.max(number) > 15):
             break
         lowest = up[np.argmin(np.abs(periods[up, 2]))]
         others = up[up != lowest]
-        periods[others] -= np.outer(np.rint(periods[others, 2] / periods[lowest, 2]), periods[lowest])
-    else:
+        times = np.rint(periods[others, 2] / periods[lowest, 2])
+        periods[others] -= np.outer(times, periods[lowest])
+        sums[others] -= np.outer(times, sums[lowest])
+    apart = np.linalg.norm(positions[:, None] - positions[None], axis=2)
+    shortest = float(np.min(apart[apart > 1.0e-9], initial=size))
+    too_thin = len(up) == 1 and abs(float(periods[up[0], 2])) < 0.05 * shortest  # sums that lie in no plane of the crystal
+    if len(up) > 1 or too_thin or (error > 0.0 and np.max(number) > 15):
         raise ValueError(
             "The crystal does not repeat itself in the plane (x, y) under the sensor: its periods have no sums there. Turn the site positions and "
-            "the periods so that a plane of the lattice lies in this plane."
+            "the periods so that a plane of the lattice lies in this plane, and give them with all digits."
         )
     places, everywhere = positions, lattice.positions
     for period in periods[up]:
         top = float(np.max(positions[:, 2]))
         places, everywhere = (
-            None if x is None else x + np.outer(np.floor((top - x[:, 2]) / abs(period[2]) + 1.0e-6), period * np.sign(period[2]))
+            None if x is None else x + np.outer(np.floor((top + 0.02 * shortest - x[:, 2]) / abs(period[2])), period * np.sign(period[2]))
             for x in (positions, everywhere)
         )
     spans[wraps] = periods
@@ -3271,7 +3282,7 @@ def _rates_of_a_sensor_and_a_nucleus(
     or S(q, w) gives the same rate of the sensor if its wave vectors determine the correlations in space. A result that does not know its
     sites is taken as the spectrum of a lattice with one site in its unit cell.
     """
-    from .thermo_dynamics import _SAVED_WITHOUT_ITS_LATTICE, _bonds_to_several_sites, _warn_if_the_broadening_sets_the_rate
+    from .thermo_dynamics import _SAVED_WITHOUT_ITS_LATTICE, _bonds_to_several_sites, _sites_are_alike, _warn_if_the_broadening_sets_the_rate
 
     messages: List[str] = []
 
@@ -3351,6 +3362,11 @@ def _rates_of_a_sensor_and_a_nucleus(
                 remarks.append(
                     "This result has no correlation functions in space, and its wave vectors do not determine them: in the rate of the sensor pairs "
                     f"of sites count with errors of up to {100.0 * missed:.2g} % of a single site. Repeat the run with a complete mesh of wave vectors."
+                )
+            if float(np.max(depth)) > 1.0e-6 * d and not _sites_are_alike(of_the_run, dyn._lattice):
+                remarks.append(
+                    "This result has no correlation functions in space, only their mean over all sites. The rate of the sensor is right only if the "
+                    "sites of all layers are alike."
                 )
     else:
         kernels, share, step, missing, remarks = _kernels_of_a_mesh(

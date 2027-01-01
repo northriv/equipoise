@@ -52,7 +52,7 @@ from .camps import (
     CliffordAugmentedMPS,
     PauliSumTable,
 )
-from .classical_mc import ClassicalSpinLattice
+from .classical_mc import ClassicalSpinLattice, add_up_to
 from .fermion import fermion_monomial_hermitian_pauli_terms
 from .jkgamma import deduplicate_pauli_terms
 from .plateaus import FrustratedSpin2DModel, SpinBond2D, moment_g_tensor
@@ -305,6 +305,20 @@ def parse_spin_bond_entry(entry: Any) -> Tuple[int, int, np.ndarray, str]:
     raise ValueError(f"Unsupported spin bond entry format: {entry!r}")
 
 
+def _three_components(vectors: Any) -> np.ndarray:
+    """Vectors of a chain or a plane with zeros for the missing components."""
+    v = np.asarray(vectors, dtype=np.float64)
+    return np.pad(v, [(0, 0)] * (v.ndim - 1) + [(0, 3)])[..., :3]
+
+
+def _are_periodic(bc: Sequence[str] | str, directions: int) -> Tuple[bool, ...]:
+    """Whether a lattice is periodic in each of its directions, from one name for all of them or one for each."""
+    names = [str(b).strip().lower() for b in ([bc] * directions if isinstance(bc, str) else bc)]
+    if len(names) != directions or any(b not in ("periodic", "torus", "ring", "pbc", "open", "obc") for b in names):
+        raise ValueError(f"bc must be 'periodic' ('torus', 'ring', 'pbc') or 'open' ('obc'), or one of them for each of {directions} directions, got {bc!r}.")
+    return tuple(b not in ("open", "obc") for b in names)
+
+
 class CrystalSpinGraph(SpecificationNotes):
     r"""
     General lattice-agnostic bilinear Spin-1/2 crystal / cluster graph:
@@ -319,6 +333,8 @@ class CrystalSpinGraph(SpecificationNotes):
       - `LinearSpinWaveModel` (Colpa para-unitary LSWT), and
       - JSON-serializable `SpinModelSpec(family="custom_spin_lattice", ...)`.
     """
+
+    unit_cell_info: Dict[str, Any] | None = None  # what `from_unit_cell` notes about the crystal
 
     def __init__(
         self,
@@ -449,6 +465,38 @@ class CrystalSpinGraph(SpecificationNotes):
             for (u, v), (jm, kd) in sorted(merged.items())
             if float(np.max(np.abs(jm))) > 1.0e-15
         ]
+
+    @property
+    def single_bonds(self) -> List[Tuple[int, int, np.ndarray, np.ndarray]] | None:
+        """
+        The bonds `(u, v, J, step)` of the crystal, each with its displacement from `u` to `v` (three components). `bonds` has one sum for those that
+        join the same two sites of a small cluster, and leaves out those from a site to its own copy. None if they are not known: a lattice that was
+        given as a list of bonds, or whose bonds were changed afterwards.
+        """
+        info = self.unit_cell_info
+        if not isinstance(info, Mapping) or info.get("explicit_bonds") is None:
+            return None
+        found = [
+            (int(u), int(v), np.asarray(j, dtype=np.float64).reshape(3, 3), _three_components(step))
+            for u, v, j, step in (*info["explicit_bonds"], *(info.get("bonds_to_own_copies") or ()))
+            if int(u) not in self.vacancy_sites and int(v) not in self.vacancy_sites
+        ]
+        if len(info["cell_coords"]) != self.num_sites or not add_up_to(found, self.bonds):
+            return None
+        ideal = np.asarray(info["cell_coords"], dtype=np.float64) @ np.asarray(info["bravais_vectors"], dtype=np.float64)
+        ideal = ideal + np.asarray(info["sublattice_positions"], dtype=np.float64)[self.sublattice_labels]
+        moved = _three_components(self.site_positions) - _three_components(ideal)
+        if float(np.max(np.ptp(moved, axis=0))) > 1.0e-9:  # sites that were moved afterwards
+            found = [(u, v, j, step + moved[v] - moved[u]) for u, v, j, step in found]
+        return found
+
+    def _take_unit_cell(self, info: Mapping[str, Any]) -> None:
+        """Keeps what `from_unit_cell` noted about the crystal, with its numbers of the sites changed to those of this graph."""
+        new = {"cell_coords": [list(info["cell_coords"][int(k)]) for k in self.mps_to_orig]} if info.get("cell_coords") is not None else {}
+        for key in ("explicit_bonds", "bonds_to_own_copies"):
+            if info.get(key) is not None:
+                new[key] = [[int(self.orig_to_mps[int(u)]), int(self.orig_to_mps[int(v)]), j, step] for u, v, j, step in info[key]]
+        self.unit_cell_info = {**info, **new}
 
     @property
     def eff_field_uniform(self) -> np.ndarray:
@@ -898,9 +946,11 @@ class CrystalSpinGraph(SpecificationNotes):
             for u, v, jm, _ in self.bonds
             if u in s_map and v in s_map
         ]
+        single = self.single_bonds
         return ClassicalSpinLattice(
             n_act,
             c_bonds,
+            single_bonds=None if single is None else [(s_map[u], s_map[v], energy_scale_meV * jm, step) for u, v, jm, step in single],
             spin_length=spin_length,
             eff_field_meV=h_eff,
             g_tensor=g_phys,
@@ -949,7 +999,7 @@ class CrystalSpinGraph(SpecificationNotes):
                     "local_fields": self.local_fields.tolist() if float(np.max(np.abs(self.local_fields))) > 0.0 else None,
                     "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
                     "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
-                    "unit_cell_info": getattr(self, "unit_cell_info", None),
+                    "unit_cell_info": self.unit_cell_info,
                     **self.spec_metadata,
                 }
             ),
@@ -985,6 +1035,9 @@ class CrystalSpinGraph(SpecificationNotes):
 
         Each entry in `unit_cell_bonds` is `(sub_u, sub_v, cell_shift_tuple, j_coupling_or_3x3_or_dict)`
         representing the directed bond `(R, sub_u) -> (R + dR, sub_v)`.
+
+        Where the supercell is one cell wide, a periodic bond between equal sublattices leads from a site to its own copy. Such bonds are no part
+        of the cluster (they would be a constant for spins 1/2). Spin-wave theory, which has the cluster as its magnetic cell, takes them into account.
         """
         a_vecs = np.asarray(bravais_vectors, dtype=np.float64)
         if a_vecs.ndim == 1:
@@ -996,12 +1049,7 @@ class CrystalSpinGraph(SpecificationNotes):
         if len(shp) != dim_lat or any(L < 1 for L in shp):
             raise ValueError(f"shape {shp} must match number of Bravais vectors ({dim_lat}) with L_k >= 1.")
 
-        if isinstance(bc, str):
-            bc_norm = tuple("periodic" if bc.strip().lower() in ("periodic", "torus", "pbc") else "open" for _ in range(dim_lat))
-        else:
-            bc_norm = tuple("periodic" if str(b).strip().lower() in ("periodic", "torus", "pbc") else "open" for b in bc)
-            if len(bc_norm) != dim_lat:
-                raise ValueError(f"bc {bc} must have length {dim_lat}.")
+        bc_norm = tuple("periodic" if wraps else "open" for wraps in _are_periodic(bc, dim_lat))
 
         # Snake traversal on 2D/3D Bravais cells for locality before optional RCM refinement
         cells: List[Tuple[int, ...]] = []
@@ -1034,6 +1082,7 @@ class CrystalSpinGraph(SpecificationNotes):
 
         compiled_bonds: List[Any] = []
         raw_explicit_bonds: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+        to_own_copies: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
         for sub_u, sub_v, d_r, j_spec in unit_cell_bonds:
             su, sv = int(sub_u), int(sub_v)
             shift = tuple(int(x) for x in d_r)
@@ -1057,11 +1106,11 @@ class CrystalSpinGraph(SpecificationNotes):
                     continue
                 v_site = cell_map[tuple(target_r)] * m_sub + sv
                 if u_site == v_site:
+                    to_own_copies.append((u_site, v_site, j_mat, dr_vec))
                     continue
                 compiled_bonds.append({"u": u_site, "v": v_site, "J_tensor": j_mat, "kind": kind})
                 raw_explicit_bonds.append((u_site, v_site, j_mat, dr_vec))
 
-        raw_cell_coords = [list(r_tup) for r_tup in cells for _ in range(m_sub)]
         g_inst = cls(
             n_sites,
             compiled_bonds,
@@ -1076,17 +1125,17 @@ class CrystalSpinGraph(SpecificationNotes):
             optimize_1d_ordering=optimize_1d_ordering,
             label=label,
         )
-        g_inst.unit_cell_info = {
-            "bravais_vectors": a_vecs.tolist(),
-            "sublattice_positions": taus.tolist(),
-            "shape": list(shp),
-            "bc": list(bc_norm),
-            "cell_coords": [raw_cell_coords[int(orig)] for orig in g_inst.mps_to_orig],
-            "explicit_bonds": [
-                [int(g_inst.orig_to_mps[u_s]), int(g_inst.orig_to_mps[v_s]), jm.tolist(), dv.tolist()]
-                for u_s, v_s, jm, dv in raw_explicit_bonds
-            ],
-        }
+        g_inst._take_unit_cell(
+            {
+                "bravais_vectors": a_vecs.tolist(),
+                "sublattice_positions": taus.tolist(),
+                "shape": list(shp),
+                "bc": list(bc_norm),
+                "cell_coords": [list(r_tup) for r_tup in cells for _ in range(m_sub)],
+                "explicit_bonds": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in raw_explicit_bonds],
+                "bonds_to_own_copies": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in to_own_copies],
+            }
+        )
         return g_inst
 
     @classmethod
@@ -2674,17 +2723,7 @@ class FermionGraphModel(SpecificationNotes):
         dim_in = len(shp_raw)
         shp3 = shp_raw + (1,) * (3 - dim_in)
 
-        if isinstance(bc, str):
-            p_flag = bc.strip().lower() in ("periodic", "torus", "pbc")
-            bc3 = tuple(("periodic" if p_flag else "open") if ax < dim_in else "open" for ax in range(3))
-        else:
-            bc_seq = [str(b).strip().lower() for b in bc]
-            if len(bc_seq) != dim_in:
-                raise ValueError(f"bc {bc!r} must match len(shape) == {dim_in}")
-            bc3 = tuple(
-                ("periodic" if bc_seq[ax] in ("periodic", "torus", "pbc") else "open") if ax < dim_in else "open"
-                for ax in range(3)
-            )
+        bc3 = tuple("periodic" if wraps else "open" for wraps in (*_are_periodic(bc, dim_in), False, False)[:3])
 
         if twist_phases is None:
             phi3 = (0.0, 0.0, 0.0)

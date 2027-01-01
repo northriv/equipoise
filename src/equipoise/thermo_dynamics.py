@@ -737,6 +737,46 @@ def _lengths_to_the_nearest_copy(steps: np.ndarray, periods: np.ndarray) -> np.n
     return np.min(np.linalg.norm(near[:, None] - around[None], axis=2), axis=1)
 
 
+def _bonds_to_the_nearest_copies(
+    bonds: Sequence[Sequence[Any]], positions: np.ndarray, periods: np.ndarray
+) -> List[Tuple[int, int, np.ndarray, np.ndarray]]:
+    """
+    Bonds `(u, v, J, step)` with their displacements from `u` to `v`, from bonds `(u, v, J, ...)` that only name two sites of a cluster. Each leads
+    to the nearest copy of `v` by the periods (one in each row), and is shared equally between copies that are equally near.
+    """
+    if len(periods):
+        periods = _short_periods(periods)
+        inverse, around = np.linalg.pinv(periods), (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ periods
+    found: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
+    for bond in bonds:
+        u, v, j_mat = int(bond[0]), int(bond[1]), np.asarray(bond[2], dtype=np.float64)
+        step = positions[v] - positions[u]
+        copies = step - np.rint(step @ inverse) @ periods + around if len(periods) else step[None, :]
+        lengths = np.linalg.norm(copies, axis=1)
+        near = copies[lengths <= (1.0 + 1.0e-3) * np.min(lengths) + 1.0e-9]  # also if the positions are given with few digits
+        found += [(u, v, j_mat / len(near), copy) for copy in near]
+    return found
+
+
+def _periods_in_space(spec: Any) -> Tuple[np.ndarray, bool]:
+    """
+    The periods of a custom spin lattice, one in each row with three components, and whether its bonds show that there are others. Sites in a plane
+    or in a row can have a period across it, which no site position shows.
+    """
+    sites = int(spec.resolved_n_sites())
+    raw = np.asarray(np.arange(sites) if spec.site_positions is None else spec.site_positions, dtype=np.float64).reshape(sites, -1)
+    lattice = _lattice_of_own_positions(spec, np.pad(raw, ((0, 0), (0, 3)))[:, :3], _strengths_of_own_bonds(spec), None)
+    notes = spec.metadata if isinstance(spec.metadata, Mapping) else {}
+    said_to_be_periodic = _is_periodic(spec.boundary) or bool(notes.get("has_periodic_wrap_multiedges", False))
+    periods, columns = np.array(lattice.periods, dtype=np.float64).reshape(-1, 3), raw.shape[1]
+    counts = np.abs(periods) > 1.0e-9 * float(np.max(np.abs(periods), initial=0.0))
+    if np.any(np.any(counts[:, :columns], axis=1) & np.any(counts[:, columns:], axis=1)):
+        raise ValueError(
+            f"metadata['periodic_vectors'] has components that the site positions (with {columns}) do not have, got {periods.tolist()}."
+        )
+    return periods, lattice.spans is None and (bool(lattice.remark) or said_to_be_periodic)
+
+
 def _distances_of_copies(positions: np.ndarray, periods: np.ndarray) -> Tuple[float, float]:
     """The smallest distance between two places of a cluster and its copies by the periods, and that between two places of the cluster itself."""
     around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ _short_periods(periods)
@@ -3300,6 +3340,8 @@ def exact_lehmann_dynamical_spin_correlations(
     observable = read_observable(observable)
     is_custom_lme = hasattr(spec, "to_extracted_purification_hamiltonian")
     sp = spec if is_custom_lme else SpinModelSpec.of(spec)
+    if getattr(sp, "family", None) == "tj_lattice" or type(sp).__name__ == "TJLatticeModel":
+        raise ValueError("The sum over exact levels has no t-J models. Use run_finite_t_spin_dynamics(..., method='barthel_tfd').")
     temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
     if temps.size == 0 or np.any(temps <= 0.0):
         raise ValueError("temperatures_K must be a non-empty array of strictly positive temperatures [K].")

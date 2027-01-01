@@ -124,6 +124,30 @@ class SpinBond2D:
     kind: str = "nn"  # "nn", "dimer", "interdimer", "nnn"
 
 
+def _bond_with_its_step(
+    u: int, v: int, j_xy: float, j_z: float, dm: Sequence[float], kind: str, step: np.ndarray
+) -> Tuple[SpinBond2D, np.ndarray]:
+    """One bond from `u` to `v` (`dm` and the displacement `step` along it), written from the smaller site number to the larger one."""
+    sign = 1.0 if u < v else -1.0
+    return SpinBond2D(min(u, v), max(u, v), j_xy, j_z, (sign * dm[0], sign * dm[1], sign * dm[2]), kind), sign * np.asarray(step)
+
+
+def _sums_over_pairs(single_bonds: Sequence[Tuple[SpinBond2D, np.ndarray]]) -> Tuple[Tuple[SpinBond2D, ...], bool]:
+    """One bond for each pair of sites with the sum of its couplings, and whether several bonds other than second neighbours join a pair."""
+    joined: Dict[Tuple[int, int], SpinBond2D] = {}
+    several = False
+    for b, _ in single_bonds:
+        first = joined.get((b.u, b.v))
+        if first is not None:
+            several = several or b.kind != "nnn"
+            x, y = first.dm_vec, b.dm_vec
+            b = SpinBond2D(
+                b.u, b.v, first.j_xy + b.j_xy, first.j_z + b.j_z, (x[0] + y[0], x[1] + y[1], x[2] + y[2]), first.kind
+            )
+        joined[(b.u, b.v)] = b
+    return tuple(b for _, b in sorted(joined.items())), several
+
+
 def moment_g_tensor(g_tensor: np.ndarray, given: bool) -> np.ndarray:
     """The g tensor of magnetic moments: `g_tensor` if it is given (the unit matrix as well), else 2 as for a free electron spin."""
     if given or float(np.max(np.abs(g_tensor - np.eye(3)))) > 1.0e-15:
@@ -142,6 +166,8 @@ class FrustratedSpin2DModel(SpecificationNotes):
             - \sum_i h_{\mathrm{eff}} \cdot S_i
             - \sum_i h_{\mathrm{pin}, i} S_i^z
     """
+
+    single_bonds: Tuple[Tuple[SpinBond2D, np.ndarray], ...] | None = None  # also for objects that an older version has saved
 
     def __init__(
         self,
@@ -217,13 +243,13 @@ class FrustratedSpin2DModel(SpecificationNotes):
             self.site_positions,
             self.sublattice_labels,
             self.three_color_labels,
-            self.bonds,
+            self.single_bonds,
             self.dimer_pairs,
             self.hexagon_loops,
             self.hexagon_loop_colors,
-            self.has_periodic_wrap_multiedges,
             self.geometry_tag,
         ) = self._build_geometry()
+        self.bonds, self.has_periodic_wrap_multiedges = _sums_over_pairs(self.single_bonds)
 
         self.vacancy_sites = tuple(sorted({int(v) for v in vacancy_sites}))
         for v in self.vacancy_sites:
@@ -232,6 +258,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
         if self.vacancy_sites:
             vac_set = set(self.vacancy_sites)
             self.bonds = tuple(b for b in self.bonds if (b.u not in vac_set and b.v not in vac_set))
+            self.single_bonds = tuple(x for x in self.single_bonds if x[0].u not in vac_set and x[0].v not in vac_set)
 
         self.P = self.n_sites
         self.local_hz = np.zeros(self.n_sites, dtype=np.float64)
@@ -353,6 +380,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
             for (u, v), (jx, jz, dmv, kd) in sorted(merged.items())
             if (abs(jx) > 1.0e-15 or abs(jz) > 1.0e-15 or any(abs(d) > 1.0e-15 for d in dmv))
         )
+        obj.single_bonds = None  # the displacements of given bonds are not known
         obj.J = float(obj.bonds[0].j_xy) if obj.bonds else 1.0
         obj.Jz = float(obj.bonds[0].j_z) if obj.bonds else 1.0
         obj.J_prime = 0.0
@@ -491,15 +519,18 @@ class FrustratedSpin2DModel(SpecificationNotes):
         np.ndarray,
         np.ndarray,
         np.ndarray,
-        Tuple[SpinBond2D, ...],
+        Tuple[Tuple[SpinBond2D, np.ndarray], ...],
         Tuple[Tuple[int, int], ...],
         Tuple[Tuple[int, ...], ...],
         Tuple[int, ...],
-        bool,
         str,
     ]:
+        """Sites, labels, and every single bond with its displacement (on a small cluster several of them can join one pair of sites)."""
+        single: List[Tuple[SpinBond2D, np.ndarray]] = []
         a1 = np.array([1.0, 0.0], dtype=np.float64)
         a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
+        second_neighbours = abs(self.J_prime) > 1.0e-15 or abs(self.Jz_prime) > 1.0e-15
+        no_dm = (0.0, 0.0, 0.0)
 
         if self.family == "triangular_2d":
             if self.cluster_preset in ("bernu_12", "tilted_12", "bernu_21", "tilted_21"):
@@ -541,42 +572,19 @@ class FrustratedSpin2DModel(SpecificationNotes):
                     sub_lbl[idx] = c3
                     col_lbl[idx] = c3
 
-                bond_acc: Dict[Tuple[int, int], Tuple[float, float, Tuple[float, float, float], str]] = {}
-                multiedge = False
                 for idx, kk in enumerate(sorted_keys):
                     _, r1, r2 = best_rep[kk]
                     for dr1, dr2 in ((1, 0), (-1, 1), (0, -1)):
                         jdx = key_to_idx[key_fn(r1 + dr1, r2 + dr2)]
-                        if jdx == idx:
-                            continue
-                        dm_s = 1.0 if idx < jdx else -1.0
-                        dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
-                        pair = (min(idx, jdx), max(idx, jdx))
-                        if pair in bond_acc:
-                            multiedge = True
-                            ojx, ojz, odm, okind = bond_acc[pair]
-                            bond_acc[pair] = (
-                                ojx + self.J,
-                                ojz + self.Jz,
-                                (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
-                                okind,
-                            )
-                        else:
-                            bond_acc[pair] = (self.J, self.Jz, dm_v, "nn")
-                    if abs(self.J_prime) > 1.0e-15 or abs(self.Jz_prime) > 1.0e-15:
+                        if jdx != idx:
+                            single.append(_bond_with_its_step(idx, jdx, self.J, self.Jz, self.Dm, "nn", dr1 * a1 + dr2 * a2))
+                    if second_neighbours:
                         for dr1, dr2 in ((1, 1), (2, -1), (-1, 2)):
                             jdx = key_to_idx[key_fn(r1 + dr1, r2 + dr2)]
-                            if jdx == idx:
-                                continue
-                            pair = (min(idx, jdx), max(idx, jdx))
-                            ojx, ojz, odm, okind = bond_acc.get(pair, (0.0, 0.0, (0.0, 0.0, 0.0), "nnn"))
-                            bond_acc[pair] = (ojx + self.J_prime, ojz + self.Jz_prime, odm, okind)
-
-                bonds_l = [
-                    SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
-                    for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
-                ]
-                return n_det, pos, sub_lbl, col_lbl, tuple(bonds_l), (), (), (), multiedge, tag
+                            if jdx != idx:
+                                step = dr1 * a1 + dr2 * a2
+                                single.append(_bond_with_its_step(idx, jdx, self.J_prime, self.Jz_prime, no_dm, "nnn", step))
+                return n_det, pos, sub_lbl, col_lbl, tuple(single), (), (), (), tag
 
             if self.cluster_preset is not None:
                 raise ValueError(
@@ -598,63 +606,30 @@ class FrustratedSpin2DModel(SpecificationNotes):
                     col_lbl[idx] = (r1 - r2) % 3
                     idx += 1
 
-            bond_acc: Dict[Tuple[int, int], Tuple[float, float, Tuple[float, float, float], str]] = {}
-            multiedge = False
+            def site_at(r1: int, r2: int) -> int | None:
+                if not 0 <= r1 < self.l1 and (self.bc_x != "periodic" or self.l1 < 2):
+                    return None
+                if not 0 <= r2 < self.l2 and (self.bc_y != "periodic" or self.l2 < 2):
+                    return None
+                return grid_to_idx[(r1 % self.l1, r2 % self.l2)]
+
             for r1 in range(self.l1):
                 for r2 in range(self.l2):
                     u0 = grid_to_idx[(r1, r2)]
                     for dr1, dr2 in ((1, 0), (-1, 1), (0, -1)):
-                        nr1, nr2 = r1 + dr1, r2 + dr2
-                        if nr1 < 0 or nr1 >= self.l1:
-                            if self.bc_x != "periodic" or self.l1 < 2:
-                                continue
-                            nr1 %= self.l1
-                        if nr2 < 0 or nr2 >= self.l2:
-                            if self.bc_y != "periodic" or self.l2 < 2:
-                                continue
-                            nr2 %= self.l2
-                        v0 = grid_to_idx[(nr1, nr2)]
-                        if u0 == v0:
-                            continue
-                        dm_s = 1.0 if u0 < v0 else -1.0
-                        dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
-                        pair = (min(u0, v0), max(u0, v0))
-                        if pair in bond_acc:
-                            multiedge = True
-                            ojx, ojz, odm, okind = bond_acc[pair]
-                            bond_acc[pair] = (
-                                ojx + self.J,
-                                ojz + self.Jz,
-                                (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
-                                okind,
-                            )
-                        else:
-                            bond_acc[pair] = (self.J, self.Jz, dm_v, "nn")
-                    if abs(self.J_prime) > 1.0e-15 or abs(self.Jz_prime) > 1.0e-15:
+                        v0 = site_at(r1 + dr1, r2 + dr2)
+                        if v0 is not None and v0 != u0:
+                            single.append(_bond_with_its_step(u0, v0, self.J, self.Jz, self.Dm, "nn", dr1 * a1 + dr2 * a2))
+                    if second_neighbours:
                         for dr1, dr2 in ((1, 1), (-2, 1), (1, -2)):
-                            nr1, nr2 = r1 + dr1, r2 + dr2
-                            if nr1 < 0 or nr1 >= self.l1:
-                                if self.bc_x != "periodic" or self.l1 < 2:
-                                    continue
-                                nr1 %= self.l1
-                            if nr2 < 0 or nr2 >= self.l2:
-                                if self.bc_y != "periodic" or self.l2 < 2:
-                                    continue
-                                nr2 %= self.l2
-                            v0 = grid_to_idx[(nr1, nr2)]
-                            if u0 == v0:
-                                continue
-                            pair = (min(u0, v0), max(u0, v0))
-                            ojx, ojz, odm, okind = bond_acc.get(pair, (0.0, 0.0, (0.0, 0.0, 0.0), "nnn"))
-                            bond_acc[pair] = (ojx + self.J_prime, ojz + self.Jz_prime, odm, okind)
-            bonds_l = [
-                SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
-                for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
-            ]
-            return n, pos, col_lbl.copy(), col_lbl, tuple(bonds_l), (), (), (), multiedge, f"triangular_{self.l1}x{self.l2}"
+                            v0 = site_at(r1 + dr1, r2 + dr2)
+                            if v0 is not None and v0 != u0:
+                                step = dr1 * a1 + dr2 * a2
+                                single.append(_bond_with_its_step(u0, v0, self.J_prime, self.Jz_prime, no_dm, "nnn", step))
+            return n, pos, col_lbl.copy(), col_lbl, tuple(single), (), (), (), f"triangular_{self.l1}x{self.l2}"
 
         if self.family == "kagome_2d":
-            if abs(self.J_prime) > 1.0e-15 or abs(self.Jz_prime) > 1.0e-15:
+            if second_neighbours:
                 raise ValueError(
                     f"kagome_2d does not support next-nearest-neighbor J_prime/Jz_prime "
                     f"(got J_prime={self.J_prime}, Jz_prime={self.Jz_prime}); use CrystalSpinGraph for custom NNN kagome bonds."
@@ -706,39 +681,10 @@ class FrustratedSpin2DModel(SpecificationNotes):
                 def resolve_k36(rr1: int, rr2: int, ss: int) -> int:
                     return 3 * cell_to_idx[key_k36(rr1, rr2)] + ss
 
-                bond_acc = {}
-                multiedge = False
                 for kk in sorted_cells:
                     _, r1, r2 = best_rep_k36[kk]
-                    s0 = resolve_k36(r1, r2, 0)
-                    s1 = resolve_k36(r1, r2, 1)
-                    s2 = resolve_k36(r1, r2, 2)
-                    # Counter-clockwise orientation 0 -> 1 -> 2 -> 0 on both up- and down-triangles:
-                    cand_edges = [
-                        (s0, s1),
-                        (s1, s2),
-                        (s2, s0),
-                        (resolve_k36(r1 + 1, r2, 0), s1),
-                        (s2, resolve_k36(r1, r2 + 1, 0)),
-                        (resolve_k36(r1 - 1, r2 + 1, 1), s2),
-                    ]
-                    for u_raw, v_raw in cand_edges:
-                        if u_raw == v_raw:
-                            continue
-                        dm_s = 1.0 if u_raw < v_raw else -1.0
-                        dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
-                        pair = (min(u_raw, v_raw), max(u_raw, v_raw))
-                        if pair in bond_acc:
-                            multiedge = True
-                            ojx, ojz, odm, okind = bond_acc[pair]
-                            bond_acc[pair] = (
-                                ojx + self.J,
-                                ojz + self.Jz,
-                                (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
-                                okind,
-                            )
-                        else:
-                            bond_acc[pair] = (self.J, self.Jz, dm_v, "nn")
+                    single += self._kagome_bonds_of_a_cell(resolve_k36, r1, r2, taus)
+                pairs = {(b.u, b.v) for b, _ in single}
 
                 hex_loops_36: List[Tuple[int, ...]] = []
                 hex_cols_36: List[int] = []
@@ -753,26 +699,21 @@ class FrustratedSpin2DModel(SpecificationNotes):
                         resolve_k36(r1, r2, 2),
                     )
                     if len(set(v_ints)) == 6 and all(
-                        (min(v_ints[k], v_ints[(k + 1) % 6]), max(v_ints[k], v_ints[(k + 1) % 6])) in bond_acc
+                        (min(v_ints[k], v_ints[(k + 1) % 6]), max(v_ints[k], v_ints[(k + 1) % 6])) in pairs
                         for k in range(6)
                     ):
                         hex_loops_36.append(v_ints)
                         hex_cols_36.append(int((r1 - r2) % 3))
 
-                bonds_l = [
-                    SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
-                    for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
-                ]
                 return (
                     n,
                     pos,
                     sub_lbl,
                     col_lbl,
-                    tuple(bonds_l),
+                    tuple(single),
                     (),
                     tuple(hex_loops_36),
                     tuple(hex_cols_36),
-                    multiedge,
                     "kagome_36_tilted_d6_torus",
                 )
 
@@ -812,46 +753,10 @@ class FrustratedSpin2DModel(SpecificationNotes):
                     xr2 %= self.l2
                 return kag_idx[(xr1, xr2, ss)]
 
-            bond_acc = {}
-            multiedge = False
             for r1 in range(self.l1):
                 for r2 in range(self.l2):
-                    s0 = kag_idx[(r1, r2, 0)]
-                    s1 = kag_idx[(r1, r2, 1)]
-                    s2 = kag_idx[(r1, r2, 2)]
-                    # Counter-clockwise orientation 0 -> 1 -> 2 -> 0 on both up- and down-triangles:
-                    cand_edges = [
-                        (s0, s1),
-                        (s1, s2),
-                        (s2, s0),
-                    ]
-                    t_b0 = resolve_kag(r1 + 1, r2, 0)
-                    if t_b0 is not None:
-                        cand_edges.append((t_b0, s1))
-                    t_c0 = resolve_kag(r1, r2 + 1, 0)
-                    if t_c0 is not None:
-                        cand_edges.append((s2, t_c0))
-                    t_cb = resolve_kag(r1 - 1, r2 + 1, 1)
-                    if t_cb is not None:
-                        cand_edges.append((t_cb, s2))
-
-                    for u_raw, v_raw in cand_edges:
-                        if u_raw == v_raw:
-                            continue
-                        dm_s = 1.0 if u_raw < v_raw else -1.0
-                        dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
-                        pair = (min(u_raw, v_raw), max(u_raw, v_raw))
-                        if pair in bond_acc:
-                            multiedge = True
-                            ojx, ojz, odm, okind = bond_acc[pair]
-                            bond_acc[pair] = (
-                                ojx + self.J,
-                                ojz + self.Jz,
-                                (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
-                                okind,
-                            )
-                        else:
-                            bond_acc[pair] = (self.J, self.Jz, dm_v, "nn")
+                    single += self._kagome_bonds_of_a_cell(resolve_kag, r1, r2, taus)
+            pairs = {(b.u, b.v) for b, _ in single}
 
             # Complete 6-site hexagon loops for exact localized-magnon verification
             hex_loops: List[Tuple[int, ...]] = []
@@ -868,28 +773,23 @@ class FrustratedSpin2DModel(SpecificationNotes):
                     ]
                     if all(v is not None for v in verts) and len(set(verts)) == 6:
                         v_ints = tuple(int(v) for v in verts)  # type: ignore[arg-type]
-                        # Verify all 6 perimeter bonds exist in bond_acc
+                        # Verify that all 6 perimeter bonds exist
                         if all(
-                            (min(v_ints[k], v_ints[(k + 1) % 6]), max(v_ints[k], v_ints[(k + 1) % 6])) in bond_acc
+                            (min(v_ints[k], v_ints[(k + 1) % 6]), max(v_ints[k], v_ints[(k + 1) % 6])) in pairs
                             for k in range(6)
                         ):
                             hex_loops.append(v_ints)
                             hex_cols.append(int((r1 - r2) % 3))
 
-            bonds_l = [
-                SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
-                for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
-            ]
             return (
                 n,
                 pos,
                 sub_lbl,
                 col_lbl,
-                tuple(bonds_l),
+                tuple(single),
                 (),
                 tuple(hex_loops),
                 tuple(hex_cols),
-                multiedge,
                 f"kagome_{self.l1}x{self.l2}",
             )
 
@@ -905,8 +805,6 @@ class FrustratedSpin2DModel(SpecificationNotes):
         col_lbl = np.zeros(n, dtype=np.int64)  # dimer orientation 0 (A) vs 1 (B)
         xy_to_idx: Dict[Tuple[int, int], int] = {}
         dimers_l: List[Tuple[int, int]] = []
-        bond_acc = {}
-        multiedge = False
 
         idx = 0
         for u in range(self.l1):
@@ -924,7 +822,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
                 sub_lbl[s_a0], sub_lbl[s_a1] = 0, 1
                 col_lbl[s_a0], col_lbl[s_a1] = 0, 0
                 dimers_l.append((s_a0, s_a1))
-                bond_acc[(s_a0, s_a1)] = (self.J, self.Jz, self.Dm, "dimer")
+                single.append(_bond_with_its_step(s_a0, s_a1, self.J, self.Jz, self.Dm, "dimer", np.array([1.0, 1.0])))
 
                 # Dimer B(u, v): (2u + 1, 2v) <-> ((2u + 2) mod Lx, (2v - 1) mod Ly) ('\' orthogonal diagonal)
                 xb0, yb0 = 2 * u + 1, 2 * v
@@ -943,7 +841,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
                 )
                 if in_bounds_b:
                     dimers_l.append((s_b0, s_b1))
-                    bond_acc[(s_b0, s_b1)] = (self.J, self.Jz, self.Dm, "dimer")
+                    single.append(_bond_with_its_step(s_b0, s_b1, self.J, self.Jz, self.Dm, "dimer", np.array([1.0, -1.0])))
 
         assert len(xy_to_idx) == n
         # Interdimer square-lattice J' (J_prime) bonds
@@ -961,39 +859,40 @@ class FrustratedSpin2DModel(SpecificationNotes):
                             continue
                         ny_s %= ly
                     v_s = xy_to_idx[(nx_s, ny_s)]
-                    if u_s == v_s:
-                        continue
-                    dm_s = 1.0 if u_s < v_s else -1.0
-                    dm_v = (dm_s * self.Dm[0], dm_s * self.Dm[1], dm_s * self.Dm[2])
-                    pair = (min(u_s, v_s), max(u_s, v_s))
-                    if pair in bond_acc:
-                        multiedge = True
-                        ojx, ojz, odm, okind = bond_acc[pair]
-                        bond_acc[pair] = (
-                            ojx + self.J_prime,
-                            ojz + self.Jz_prime,
-                            (odm[0] + dm_v[0], odm[1] + dm_v[1], odm[2] + dm_v[2]),
-                            okind,
-                        )
-                    else:
-                        bond_acc[pair] = (self.J_prime, self.Jz_prime, dm_v, "interdimer")
-
-        bonds_l = [
-            SpinBond2D(u=u, v=v, j_xy=jx, j_z=jz, dm_vec=dmv, kind=kind)
-            for (u, v), (jx, jz, dmv, kind) in sorted(bond_acc.items())
-        ]
+                    if u_s != v_s:
+                        step = np.array([float(dx_s), float(dy_s)])
+                        single.append(_bond_with_its_step(u_s, v_s, self.J_prime, self.Jz_prime, self.Dm, "interdimer", step))
         return (
             n,
             pos,
             sub_lbl,
             col_lbl,
-            tuple(bonds_l),
+            tuple(single),
             tuple(dimers_l),
             (),
             (),
-            multiedge,
             f"shastry_sutherland_{self.l1}x{self.l2}_cells_{lx}x{ly}_sites",
         )
+
+    def _kagome_bonds_of_a_cell(
+        self, site: Callable[[int, int, int], int | None], r1: int, r2: int, taus: Sequence[np.ndarray]
+    ) -> List[Tuple[SpinBond2D, np.ndarray]]:
+        """The six bonds of a kagome cell, counter-clockwise (0 -> 1 -> 2 -> 0) on both up- and down-triangles."""
+        zero, one, two = (site(r1, r2, s) for s in (0, 1, 2))
+        half = (taus[1] - taus[0], taus[2] - taus[1], taus[0] - taus[2])  # the other triangle has the opposite steps
+        ends = (
+            (zero, one, half[0]),
+            (one, two, half[1]),
+            (two, zero, half[2]),
+            (site(r1 + 1, r2, 0), one, -half[0]),
+            (two, site(r1, r2 + 1, 0), -half[2]),
+            (site(r1 - 1, r2 + 1, 1), two, -half[1]),
+        )
+        return [
+            _bond_with_its_step(u, v, self.J, self.Jz, self.Dm, "nn", step)
+            for u, v, step in ends
+            if u is not None and v is not None and u != v
+        ]
 
     # ------------------------------------------------------------------
     # Pauli-String Hamiltonian (for analyze_model, CAMPS, DMRG, FTLM, sectors)

@@ -13,6 +13,8 @@ The references are `exact_reference` (no import from the package) and the closed
 from __future__ import annotations
 
 import argparse
+import base64
+import copy
 import dataclasses
 import itertools
 import json
@@ -25,6 +27,7 @@ import tempfile
 import tracemalloc
 import unittest
 import warnings
+import zlib
 
 import numpy as np
 
@@ -1658,6 +1661,26 @@ class TestFilesAndFlags(unittest.TestCase):
                     np.testing.assert_array_equal(found.moment_g_tensor(), want.moment_g_tensor())
                     energies = [run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"] for s in (found, want)]
                     self.assertAlmostEqual(*energies, places=11)
+
+    def test_pickle_files_of_older_versions(self) -> None:
+        """
+        The same models, as these versions pickle them: they ended with an AttributeError, since their metadata have a class of their own. The copies of a
+        specification of this version take the same way.
+        """
+        path = pathlib.Path(__file__).parent / "data" / "specifications_of_older_versions.json"
+        content = json.loads(path.read_text(encoding="utf-8"))
+        for version, text in content["pickled"].items():
+            for given, found in zip(content["given"], pickle.loads(zlib.decompress(base64.b85decode(text))), strict=True):
+                with self.subTest(version=version, given=given):
+                    want = SpinModelSpec(**given)
+                    self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
+                    self.assertEqual(found._unused_input_notes, want._unused_input_notes)
+                    energies = [run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"] for s in (found, want)]
+                    self.assertAlmostEqual(*energies, places=11)
+                    self.compare(dataclasses.replace(found, hz=0.25), **{**given, "hz": 0.25})
+        given = dict(family="triangular_2d", l1=3, l2=2, J=1.0, hz=0.2, metadata={"energy_unit": "K"})
+        for copied in (copy.copy, copy.deepcopy, lambda s: pickle.loads(pickle.dumps(s))):
+            self.compare(copied(SpinModelSpec(**given)), **given)
 
     def test_numbers_of_numpy(self) -> None:
         """`json.dumps` refused the dictionary of a specification that was made with numbers of NumPy."""

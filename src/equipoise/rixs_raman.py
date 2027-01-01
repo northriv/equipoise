@@ -55,11 +55,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
+import warnings
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
 from .camps import CliffordAugmentedMPS, PauliSumTable
+from .classical_mc import _dm_antisymmetric_matrix
 from .jkgamma import JKGammaJ3Honeycomb, deduplicate_pauli_terms
 from .kitaev import KitaevHoneycombModel
 from .kitaev3d import KitaevHyperhoneycomb3D
@@ -76,7 +78,7 @@ from .mps_dynamics import (
 )
 from .plateaus import FrustratedSpin2DModel
 from .stm import _cpp, scoped_solver_run
-from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
+from .thermo_dynamics import _bonds_to_the_nearest_copies, _extract_lattice_geometry, _periods_in_space, _read_q_vectors
 from .units import KB_MEV_PER_K, coupling_unit, energy_to_mev
 
 
@@ -275,78 +277,6 @@ def resolve_raman_polarization_channel(
     return presets[ch]
 
 
-def _minimum_image_displacement(
-    delta_raw: np.ndarray,
-    periodic_supercell_vecs: Sequence[np.ndarray],
-) -> np.ndarray:
-    """Finds the shortest periodic image of `delta_raw` across `{-1, 0, +1}^D` supercell shifts."""
-    if not periodic_supercell_vecs:
-        return delta_raw
-    best = delta_raw.copy()
-    best_n2 = float(np.dot(best, best))
-    n_v = len(periodic_supercell_vecs)
-    shifts = (-1.0, 0.0, 1.0)
-    if n_v == 1:
-        v0 = periodic_supercell_vecs[0]
-        for s0 in shifts:
-            cand = delta_raw + s0 * v0
-            n2 = float(np.dot(cand, cand))
-            if n2 < best_n2 - 1.0e-12:
-                best, best_n2 = cand, n2
-    elif n_v == 2:
-        v0, v1 = periodic_supercell_vecs[0], periodic_supercell_vecs[1]
-        for s0 in shifts:
-            for s1 in shifts:
-                cand = delta_raw + s0 * v0 + s1 * v1
-                n2 = float(np.dot(cand, cand))
-                if n2 < best_n2 - 1.0e-12:
-                    best, best_n2 = cand, n2
-    else:
-        v0, v1, v2 = periodic_supercell_vecs[0], periodic_supercell_vecs[1], periodic_supercell_vecs[2]
-        for s0 in shifts:
-            for s1 in shifts:
-                for s2 in shifts:
-                    cand = delta_raw + s0 * v0 + s1 * v1 + s2 * v2
-                    n2 = float(np.dot(cand, cand))
-                    if n2 < best_n2 - 1.0e-12:
-                        best, best_n2 = cand, n2
-    return best
-
-
-def _all_minimum_image_displacements(
-    delta_raw: np.ndarray,
-    periodic_supercell_vecs: Sequence[np.ndarray],
-) -> List[np.ndarray]:
-    """Returns all shortest periodic images of `delta_raw` within `1e-9` of the minimum length."""
-    if not periodic_supercell_vecs:
-        return [delta_raw.copy()]
-    n_v = len(periodic_supercell_vecs)
-    shifts = (-1.0, 0.0, 1.0)
-    cands: List[Tuple[float, np.ndarray]] = []
-    if n_v == 1:
-        v0 = periodic_supercell_vecs[0]
-        for s0 in shifts:
-            cand = delta_raw + s0 * v0
-            cands.append((float(np.dot(cand, cand)), cand))
-    elif n_v == 2:
-        v0, v1 = periodic_supercell_vecs[0], periodic_supercell_vecs[1]
-        for s0 in shifts:
-            for s1 in shifts:
-                cand = delta_raw + s0 * v0 + s1 * v1
-                cands.append((float(np.dot(cand, cand)), cand))
-    else:
-        v0, v1, v2 = periodic_supercell_vecs[0], periodic_supercell_vecs[1], periodic_supercell_vecs[2]
-        for s0 in shifts:
-            for s1 in shifts:
-                for s2 in shifts:
-                    cand = delta_raw + s0 * v0 + s1 * v1 + s2 * v2
-                    cands.append((float(np.dot(cand, cand)), cand))
-    best_n2 = min(c[0] for c in cands)
-    tol = max(1.0e-9, 1.0e-9 * best_n2)
-    out = [c[1] for c in cands if c[0] <= best_n2 + tol]
-    return out if out else [delta_raw.copy()]
-
-
 def _compact_pauli_table_vacancies(
     tab: PauliSumTable,
     vac_sites: Sequence[int],
@@ -382,7 +312,7 @@ def _compact_pauli_table_vacancies(
 class _ExtractedBondTerm:
     u: int
     v: int
-    unit_d_vec3: np.ndarray  # (3,) float64 unit vector `(R_v - R_u) / |R_v - R_u|`
+    unit_d_vec3: np.ndarray  # (3,) direction from `u` to `v`, zero for two spins at one place
     pauli_terms_meV: List[Tuple[float, List[Tuple[int, str]]]]  # terms of `H_{uv}` in `meV`
 
 
@@ -390,11 +320,13 @@ def _extract_spin_half_bonds_and_positions(
     model: Any,
     *,
     energy_unit: str | None = None,
+    for_directions: bool = False,
 ) -> Tuple[SpinModelSpec, int, float, np.ndarray, List[_ExtractedBondTerm]]:
     """
-    Extracts `(spec, P, e_scale_meV, site_positions_3d, bond_terms)` with minimum-image bond vectors
+    Extracts `(spec, P, e_scale_meV, site_positions_3d, bond_terms)`, with one term for each bond of the crystal and its direction,
     for Loudon-Fleury Raman and Kramers-Heisenberg core-hole bond perturbation `V_c^{(j)}`.
     Deterministically refuses non-bilinear / 4-spin / fermionic / bosonic models via `SolverRefusalError`.
+    `for_directions`: whether the caller needs the directions, so that a warning says when they may be wrong.
     """
     raw_has_expl_site_pos = getattr(model, "_has_explicit_site_positions", None)
     sp = _coerce_spin_half_spec(model)
@@ -430,19 +362,8 @@ def _extract_spin_half_bonds_and_positions(
     e_unit = coupling_unit(sp, energy_unit)
     e_scale = float(energy_to_mev(1.0, e_unit))
 
-    axes_ch = ("x", "y", "z")
-
-    def _jmat_to_pauli_terms(u: int, v: int, j_mat_meV: np.ndarray) -> List[Tuple[float, List[Tuple[int, str]]]]:
-        # `S_u^T J S_v = (1/4) sum_{a, b} J_{ab} sigma_u^a sigma_v^b`
-        out_t: List[Tuple[float, List[Tuple[int, str]]]] = []
-        for a in range(3):
-            for b in range(3):
-                w = 0.25 * float(j_mat_meV[a, b])
-                if abs(w) > 1.0e-15:
-                    out_t.append((w, [(u, axes_ch[a]), (v, axes_ch[b])]))
-        return out_t
-
-    # 1. Honeycomb Kitaev / Kitaev-Heisenberg / J-K-Gamma-J3: exact C_3 unit bond vectors!
+    removed = {int(v) for v in (getattr(sp, "vacancy_sites", ()) or ())}
+    single: List[Tuple[int, int, np.ndarray, np.ndarray]]  # the bonds `(u, v, J, step)` of the crystal with their displacements
     if sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
         kx, ky, kz = sp.resolved_kitaev_couplings()
         j_iso = 0.0 if sp.family == "kitaev_honeycomb" else float(sp.J)
@@ -451,111 +372,38 @@ def _extract_spin_half_bonds_and_positions(
         hc = JKGammaJ3Honeycomb(
             sp.l1, sp.l2, J=j_iso, K=kx, Gamma=gam, J3=j3, bc_x=sp.bc_x, bc_y=sp.bc_y
         )
-        p_full = int(hc.P)
-        vac_set = {int(v) for v in (getattr(sp, "vacancy_sites", ()) or ()) if 0 <= int(v) < p_full}
-        act = [i for i in range(p_full) if i not in vac_set]
-        s_map = {orig: idx for idx, orig in enumerate(act)}
-        p = len(act)
-        pos3_full = np.zeros((p_full, 3), dtype=np.float64)
-        pos3_full[:, :2] = hc.positions
-        pos3 = pos3_full[act]
-
+        pos3_full = np.pad(hc.positions, ((0, 0), (0, 1)))
         d_nn = {
-            "z": np.array([0.0, 1.0, 0.0], dtype=np.float64),
             "x": np.array([-0.5 * math.sqrt(3.0), -0.5, 0.0], dtype=np.float64),
             "y": np.array([+0.5 * math.sqrt(3.0), -0.5, 0.0], dtype=np.float64),
+            "z": np.array([0.0, 1.0, 0.0], dtype=np.float64),
         }
-        k_map = {"x": kx, "y": ky, "z": kz}
-        off_map = {"x": (1, 2), "y": (2, 0), "z": (0, 1)}
-        ax_idx = {"x": 0, "y": 1, "z": 2}
-        bonds_out: List[_ExtractedBondTerm] = []
-        for u_raw, v_raw, ch in hc.nn_bonds:
-            u_i, v_i = int(u_raw), int(v_raw)
-            if u_i in vac_set or v_i in vac_set:
-                continue
-            u_c, v_c = s_map[u_i], s_map[v_i]
-            jm = j_iso * np.eye(3, dtype=np.float64)
-            jm[ax_idx[ch], ax_idx[ch]] += k_map[ch]
-            ai, bi = off_map[ch]
-            jm[ai, bi] += gam
-            jm[bi, ai] += gam
-            pt = _jmat_to_pauli_terms(u_c, v_c, e_scale * jm)
-            if pt:
-                bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_nn[ch].copy(), pt))
-
-        if abs(j3) > 1.0e-15:
-            sup_vecs: List[np.ndarray] = []
-            if sp.bc_x == "periodic":
-                sup_vecs.append(np.array([sp.l1 * hc.A1_VEC[0], sp.l1 * hc.A1_VEC[1], 0.0]))
-            if sp.bc_y == "periodic":
-                sup_vecs.append(np.array([sp.l2 * hc.A2_VEC[0], sp.l2 * hc.A2_VEC[1], 0.0]))
-            pair_occ: Dict[Tuple[int, int], int] = {}
-            for u_raw, v_raw in hc.j3_bonds:
-                u_i, v_i = int(u_raw), int(v_raw)
-                if u_i in vac_set or v_i in vac_set:
-                    continue
-                u_c, v_c = s_map[u_i], s_map[v_i]
-                key_uv = (min(u_i, v_i), max(u_i, v_i))
-                occ_k = pair_occ.get(key_uv, 0)
-                pair_occ[key_uv] = occ_k + 1
-                imgs = _all_minimum_image_displacements(pos3_full[v_i] - pos3_full[u_i], sup_vecs)
-                dv = imgs[occ_k % len(imgs)]
-                dn = float(np.linalg.norm(dv))
-                d_hat = dv / dn if dn > 1.0e-12 else np.array([1.0, 0.0, 0.0])
-                pt = _jmat_to_pauli_terms(u_c, v_c, (e_scale * j3) * np.eye(3, dtype=np.float64))
-                if pt:
-                    bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_hat, pt))
-        return sp, p, e_scale, pos3, bonds_out
-
-    # 2. 3D Hyperhoneycomb `(10, 3)b`
-    if sp.family == "hyperhoneycomb_3d":
+        j_nn: Dict[str, np.ndarray] = {}
+        for axis, (ch, k_ch) in enumerate(zip("xyz", (kx, ky, kz))):
+            j_nn[ch] = j_iso * np.eye(3, dtype=np.float64)
+            j_nn[ch][axis, axis] += k_ch
+            a, b = (axis + 1) % 3, (axis + 2) % 3
+            j_nn[ch][a, b] += gam
+            j_nn[ch][b, a] += gam
+        single = [(u, v, j_nn[ch], d_nn[ch]) for u, v, ch in hc.nn_bonds]
+        cells = ((sp.l1, hc.A1_VEC, sp.bc_x), (sp.l2, hc.A2_VEC, sp.bc_y))
+        periods = np.array([[n * a[0], n * a[1], 0.0] for n, a, bc in cells if bc == "periodic"])
+        single += _bonds_to_the_nearest_copies([(u, v, j3 * np.eye(3)) for u, v in hc.j3_bonds], pos3_full, periods)
+    elif sp.family == "hyperhoneycomb_3d":
         kx, ky, kz = sp.resolved_kitaev_couplings()
         hh = KitaevHyperhoneycomb3D(
             sp.l1, sp.l2, sp.l3, jx=-0.25 * kx, jy=-0.25 * ky, jz=-0.25 * kz
         )
-        vac_hh = {int(v) for v in (sp.vacancy_sites or ())}
-        act_hh = [i for i in range(int(hh.P)) if i not in vac_hh]
-        map_hh = {orig: idx for idx, orig in enumerate(act_hh)}
-        p = len(act_hh)
-        pos_all = np.asarray(hh.positions, dtype=np.float64)
-        pos3 = pos_all[act_hh].copy()
+        pos3_full = np.asarray(hh.positions, dtype=np.float64)
         s3 = math.sqrt(3.0)
-        sup_vecs_hh = [
-            float(sp.l1) * np.array([s3, 0.0, 0.0], dtype=np.float64),
-            float(sp.l2) * np.array([0.0, s3, 0.0], dtype=np.float64),
-            float(sp.l3) * np.array([-0.5 * s3, -0.5 * s3, 3.0], dtype=np.float64),
-        ]
-        k_map = {"x": kx, "y": ky, "z": kz}
-        bonds_out = []
-        for u, v, ch, _ in hh.bonds:
-            kv = k_map[ch]
-            if abs(kv) > 1.0e-15 and int(u) in map_hh and int(v) in map_hh:
-                dv = _minimum_image_displacement(pos_all[int(v)] - pos_all[int(u)], sup_vecs_hh)
-                u_c, v_c = map_hh[int(u)], map_hh[int(v)]
-                dn = float(np.linalg.norm(dv))
-                d_hat = dv / dn if dn > 1.0e-12 else np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                bonds_out.append(
-                    _ExtractedBondTerm(u_c, v_c, d_hat, [(0.25 * e_scale * kv, [(u_c, ch), (v_c, ch)])])
-                )
-        return sp, p, e_scale, pos3, bonds_out
-
-    # 3. Custom Spin Graph (`CrystalSpinGraph`)
-    if sp.family == "custom_spin_lattice":
+        periods = np.array([[sp.l1 * s3, 0.0, 0.0], [0.0, sp.l2 * s3, 0.0], [-0.5 * sp.l3 * s3, -0.5 * sp.l3 * s3, 3.0 * sp.l3]])
+        j_of = {"x": np.diag([kx, 0.0, 0.0]), "y": np.diag([0.0, ky, 0.0]), "z": np.diag([0.0, 0.0, kz])}
+        single = _bonds_to_the_nearest_copies([(u, v, j_of[ch]) for u, v, ch, _ in hh.bonds], pos3_full, periods)
+    elif sp.family == "custom_spin_lattice":
         cg: CrystalSpinGraph = sp.to_spin_graph()
-        p_full = int(cg.num_sites)
-        vac_set = {
-            int(v)
-            for v in (getattr(cg, "vacancy_sites", ()) or getattr(sp, "vacancy_sites", ()) or ())
-            if 0 <= int(v) < p_full
-        }
-        act = [i for i in range(p_full) if i not in vac_set]
-        s_map = {orig: idx for idx, orig in enumerate(act)}
-        p = len(act)
+        removed = {int(v) for v in cg.vacancy_sites}
         pos_raw = np.asarray(cg.site_positions, dtype=np.float64)
-        pos3_full = np.zeros((p_full, 3), dtype=np.float64)
-        pos3_full[:, : min(3, pos_raw.shape[1])] = pos_raw[:, : min(3, pos_raw.shape[1])]
-        pos3 = pos3_full[act]
-
+        pos3_full = np.pad(pos_raw, ((0, 0), (0, 3)))[:, :3]
         has_expl_attr = (
             raw_has_expl_site_pos
             if raw_has_expl_site_pos is not None
@@ -565,158 +413,65 @@ def _extract_spin_half_bonds_and_positions(
                 else getattr(cg, "_has_explicit_site_positions", None)
             )
         )
-        has_bond_disp = any(
-            (not isinstance(b, tuple)) and getattr(b, "displacement", None) is not None
-            for b in cg.bonds
-        )
-        is_default_1d_pos = (
-            pos_raw.shape[0] == p_full
-            and np.allclose(pos_raw[:, 0], np.arange(p_full, dtype=np.float64))
-            and (pos_raw.shape[1] < 2 or np.allclose(pos_raw[:, 1:], 0.0))
-        )
-        has_non_1d_bond = any(
-            1 < abs((int(b[0]) if isinstance(b, tuple) else int(b.u)) - (int(b[1]) if isinstance(b, tuple) else int(b.v))) < (p_full - 1)
-            for b in cg.bonds
-        )
-        if has_expl_attr is False or (
-            has_expl_attr is None and is_default_1d_pos and has_non_1d_bond and not has_bond_disp
-        ):
-            import warnings as _warnings
-            _warnings.warn(
+        is_default_1d_pos = np.allclose(pos_raw[:, 0], np.arange(len(pos_raw))) and np.allclose(pos_raw[:, 1:], 0.0)
+        has_non_1d_bond = any(1 < abs(int(b[0]) - int(b[1])) < len(pos_raw) - 1 for b in cg.bonds)
+        if has_expl_attr is False or (has_expl_attr is None and is_default_1d_pos and has_non_1d_bond):
+            warnings.warn(
                 "CrystalSpinGraph lacks explicit site_positions (using default 1D collinear positions); "
                 "bond directions and polarization-dependent Raman / q-dependent RIXS intensities require "
                 "explicit site_positions.",
                 UserWarning,
                 stacklevel=3,
             )
-
-        sup_vecs = []
-        uci = getattr(cg, "unit_cell_info", None)
-        if uci is None and isinstance(sp.metadata, Mapping):
-            uci = sp.metadata.get("unit_cell_info")
-        if isinstance(uci, Mapping) and uci.get("bravais_vectors") is not None and uci.get("shape") is not None:
-            bv = np.asarray(uci["bravais_vectors"], dtype=np.float64)
-            shp = list(uci["shape"])
-            bcs = list(uci.get("bc", ["periodic"] * len(shp)))
-            for ax_i in range(min(len(shp), bv.shape[0])):
-                if str(bcs[ax_i]).strip().lower() in ("periodic", "torus", "pbc"):
-                    v3 = np.zeros(3, dtype=np.float64)
-                    v3[: min(3, bv.shape[1])] = float(shp[ax_i]) * bv[ax_i, : min(3, bv.shape[1])]
-                    if float(np.linalg.norm(v3)) > 1.0e-10:
-                        sup_vecs.append(v3)
-        bonds_out = []
-        for b in cg.bonds:
-            if isinstance(b, tuple):
-                u_i, v_i, j_mat = int(b[0]), int(b[1]), np.asarray(b[2], dtype=np.float64)
-                disp_b = None
-            else:
-                u_i, v_i = int(b.u), int(b.v)
-                j_mat = np.asarray(b.j_matrix, dtype=np.float64)
-                disp_b = getattr(b, "displacement", None)
-            if u_i in vac_set or v_i in vac_set:
-                continue
-            u_c, v_c = s_map[u_i], s_map[v_i]
-            if disp_b is not None:
-                dv = np.zeros(3, dtype=np.float64)
-                dr = np.asarray(disp_b, dtype=np.float64).reshape(-1)
-                dv[: min(3, dr.size)] = dr[: min(3, dr.size)]
-            else:
-                dv = _minimum_image_displacement(pos3_full[v_i] - pos3_full[u_i], sup_vecs)
-            dn = float(np.linalg.norm(dv))
-            d_hat = dv / dn if dn > 1.0e-12 else np.array([1.0, 0.0, 0.0])
-            pt = _jmat_to_pauli_terms(u_c, v_c, e_scale * j_mat)
-            if pt:
-                bonds_out.append(_ExtractedBondTerm(u_c, v_c, d_hat, pt))
-        return sp, p, e_scale, pos3, bonds_out
-
-    # 4. Frustrated 2D Spin Models (`triangular_2d`, `kagome_2d`, `shastry_sutherland_2d`)
-    if sp.is_frustrated_2d_spin:
+        known = cg.single_bonds
+        if known is None:
+            periods, unknown = _periods_in_space(sp)
+            known = _bonds_to_the_nearest_copies(cg.bonds, pos3_full, periods)
+            if unknown and for_directions:
+                warnings.warn(
+                    "Bonds join the ends of this lattice, and its periods are not known. Such a bond gets the direction from one end to the other "
+                    "instead of that to the next copy of the site, so that the intensities of the polarizations are wrong. Make the lattice with "
+                    "CrystalSpinGraph.from_unit_cell, or give its periods as metadata['periodic_vectors'] (an empty list: free ends).",
+                    UserWarning,
+                    stacklevel=4,
+                )
+        single = known
+    elif sp.is_frustrated_2d_spin:
         fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
-        vac_set = set(fm2.vacancy_sites)
-        act = [i for i in range(fm2.n_sites) if i not in vac_set]
-        s_map = {orig: idx for idx, orig in enumerate(act)}
-        p = len(act)
-        pos3 = np.zeros((p, 3), dtype=np.float64)
-        pos3[:, :2] = fm2.site_positions[act]
-        sup_vecs = []
-        if hasattr(fm2, "supercell_vectors"):
-            sv2 = np.asarray(fm2.supercell_vectors, dtype=np.float64)
-            if sp.bc_x == "periodic" and sv2.shape[0] >= 1:
-                sup_vecs.append(np.array([sv2[0, 0], sv2[0, 1], 0.0]))
-            if sp.bc_y == "periodic" and sv2.shape[0] >= 2:
-                sup_vecs.append(np.array([sv2[1, 0], sv2[1, 1], 0.0]))
-        elif fm2.family in ("triangular_2d", "kagome_2d"):
-            a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-            a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
-            if fm2.cluster_preset in ("bernu_12", "tilted_12", "kagome_36", "tilted_36", "leung_36", "pw_36"):
-                sup_vecs.append(2.0 * a1 + 2.0 * a2)
-                sup_vecs.append(-2.0 * a1 + 4.0 * a2)
-            elif fm2.cluster_preset in ("bernu_21", "tilted_21"):
-                sup_vecs.append(4.0 * a1 + 1.0 * a2)
-                sup_vecs.append(-1.0 * a1 + 5.0 * a2)
-            else:
-                if sp.bc_x == "periodic":
-                    sup_vecs.append(float(fm2.l1) * a1)
-                if sp.bc_y == "periodic":
-                    sup_vecs.append(float(fm2.l2) * a2)
-        elif fm2.family == "shastry_sutherland_2d":
-            if sp.bc_x == "periodic":
-                sup_vecs.append(np.array([2.0 * float(fm2.l1), 0.0, 0.0], dtype=np.float64))
-            if sp.bc_y == "periodic":
-                sup_vecs.append(np.array([0.0, 2.0 * float(fm2.l2), 0.0], dtype=np.float64))
-        bonds_out = []
-        for b in fm2.bonds:
-            if b.u not in s_map or b.v not in s_map:
-                continue
-            u, v = s_map[b.u], s_map[b.v]
-            if getattr(b, "bond_vector", None) is not None:
-                bv = np.asarray(b.bond_vector, dtype=np.float64).reshape(-1)
-                dv = np.zeros(3, dtype=np.float64)
-                dv[: min(3, bv.size)] = bv[: min(3, bv.size)]
-            else:
-                dv = _minimum_image_displacement(pos3[v] - pos3[u], sup_vecs)
-            dn = float(np.linalg.norm(dv))
-            d_hat = dv / dn if dn > 1.0e-12 else np.array([1.0, 0.0, 0.0])
-            dx, dy, dz = (float(b.dm_vec[0]), float(b.dm_vec[1]), float(b.dm_vec[2]))
-            dm_mat = np.array([[0.0, dz, -dy], [-dz, 0.0, dx], [dy, -dx, 0.0]], dtype=np.float64)
-            jm = np.diag([float(b.j_xy), float(b.j_xy), float(b.j_z)]) + dm_mat
-            pt = _jmat_to_pauli_terms(u, v, e_scale * jm)
-            if pt:
-                bonds_out.append(_ExtractedBondTerm(u, v, d_hat, pt))
-        return sp, p, e_scale, pos3, bonds_out
-
-    # 5. 1D Heisenberg XYZ + DM chain (remapping active sites cleanly when vacancy_sites is non-empty)
-    if sp.family == "heisenberg_xyz_chain":
+        removed = set(fm2.vacancy_sites)
+        pos3_full = np.pad(np.asarray(fm2.site_positions, dtype=np.float64), ((0, 0), (0, 1)))
+        single = [
+            (b.u, b.v, np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec), np.append(step, 0.0)) for b, step in fm2.single_bonds
+        ]
+    elif sp.family == "heisenberg_xyz_chain":
         p_full = int(sp.resolved_n_sites())
-        vac_set = set(int(v) for v in (sp.vacancy_sites or ()))
-        act_sites = [i for i in range(p_full) if i not in vac_set]
-        s_map = {orig: idx for idx, orig in enumerate(act_sites)}
-        p = len(act_sites)
-        pos3 = np.zeros((p, 3), dtype=np.float64)
-        pos3[:, 0] = np.asarray(act_sites, dtype=np.float64)
-        jx = float(sp.J if sp.Jx is None else sp.Jx)
-        jy = float(sp.J if sp.Jy is None else sp.Jy)
-        jz = float(sp.J if sp.Jz is None else sp.Jz)
-        dx, dy, dz = (float(sp.Dm[0]), float(sp.Dm[1]), float(sp.Dm[2])) if sp.Dm is not None else (0.0, 0.0, 0.0)
-        dm_mat = np.array([[0.0, dz, -dy], [-dz, 0.0, dx], [dy, -dx, 0.0]], dtype=np.float64)
-        jm = np.diag([jx, jy, jz]) + dm_mat
+        pos3_full = np.zeros((p_full, 3), dtype=np.float64)
+        pos3_full[:, 0] = np.arange(p_full)
+        j_nn_1d = np.diag([float(sp.J if j is None else j) for j in (sp.Jx, sp.Jy, sp.Jz)])
+        if sp.Dm is not None:
+            j_nn_1d = j_nn_1d + _dm_antisymmetric_matrix(sp.Dm)
         n_b = p_full if (sp.bc_x == "periodic" and p_full > 2) else (p_full - 1)
-        bonds_out = []
-        d_x = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        for i_orig in range(n_b):
-            j_orig = (i_orig + 1) % p_full
-            if i_orig not in s_map or j_orig not in s_map:
-                continue
-            i, j = s_map[i_orig], s_map[j_orig]
-            pt = _jmat_to_pauli_terms(i, j, e_scale * jm)
-            if pt:
-                bonds_out.append(_ExtractedBondTerm(i, j, d_x.copy(), pt))
-        return sp, p, e_scale, pos3, bonds_out
+        single = [(i, (i + 1) % p_full, j_nn_1d, np.array([1.0, 0.0, 0.0])) for i in range(n_b)]
+    else:
+        raise SolverRefusalError(
+            f"Unsupported model family {sp.family!r} for Spin-1/2 Raman/RIXS extraction.",
+            {"solver": "rixs_raman", "eligible": False, "family": sp.family},
+        )
 
-    raise SolverRefusalError(
-        f"Unsupported model family {sp.family!r} for Spin-1/2 Raman/RIXS extraction.",
-        {"solver": "rixs_raman", "eligible": False, "family": sp.family},
-    )
+    act = [i for i in range(len(pos3_full)) if i not in removed]
+    number = {site: k for k, site in enumerate(act)}
+    bonds_out: List[_ExtractedBondTerm] = []
+    for u_full, v_full, j_mat, step in single:
+        if u_full == v_full or u_full not in number or v_full not in number:
+            continue
+        u, v = number[u_full], number[v_full]
+        # `S_u^T J S_v = (1/4) sum_{a, b} J_{ab} sigma_u^a sigma_v^b`
+        weights = 0.25 * e_scale * j_mat
+        terms = [(float(weights[a, b]), [(u, "xyz"[a]), (v, "xyz"[b])]) for a in range(3) for b in range(3) if abs(weights[a, b]) > 1.0e-15]
+        length = float(np.linalg.norm(step))
+        if terms:
+            bonds_out.append(_ExtractedBondTerm(u, v, step / length if length > 1.0e-12 else np.zeros(3), terms))
+    return sp, len(act), e_scale, pos3_full[act], bonds_out
 
 
 def _build_loudon_fleury_raman_re_im(
@@ -731,8 +486,7 @@ def _build_loudon_fleury_raman_re_im(
     Constructs the real and imaginary Hermitian parts `(R_re, R_im)` of the Loudon-Fleury magnetic
     Raman operator `R = R_re + i * R_im` (in `meV`), preserving circular cross-polarization weights.
     """
-    sp, p, _, _, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)
-    _ = sp
+    _, p, _, _, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit, for_directions=True)
     lbl, pol_terms = resolve_raman_polarization_channel(channel, e_in=e_in, e_out=e_out)
     e_in_rep = pol_terms[0][1].copy()
     e_out_rep = pol_terms[0][2].copy()

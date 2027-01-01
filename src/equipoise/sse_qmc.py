@@ -48,12 +48,14 @@ import numpy as np
 from .analytic_continuation import continue_matsubara, continue_maxent
 from .jkgamma import JKGammaJ3Honeycomb
 from .lab import SolverRefusalError, SpinModelSpec, _spec_active_local_fields
+from .lattice_graph import _three_components
 from .plateaus import FrustratedSpin2DModel
 from .resonance import get_nuclear_isotope, moriya_t1_form_factor_rate
 from .stm import (
     scoped_solver_run,
     stm_check_stopped,
 )
+from .thermo_dynamics import _bonds_to_the_nearest_copies, _periods_in_space
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
@@ -165,6 +167,45 @@ def _orthonormal_frame_from_axis(n_hat: np.ndarray) -> np.ndarray:
     e1 /= float(np.linalg.norm(e1))
     e2 = np.cross(n, e1)
     return np.vstack([e1, e2, n])
+
+
+def _bonds_of_the_pairs(
+    bonds: Sequence[Tuple[int, int, np.ndarray, np.ndarray]],
+) -> Dict[Tuple[int, int], List[Tuple[np.ndarray, np.ndarray]]]:
+    """
+    The exchange matrices and steps of the bonds that join each pair of sites `(u, v)`, written from u to v. In a small cluster several bonds
+    lead from a site to the same other one, in different ways around the cluster.
+    """
+    pairs: Dict[Tuple[int, int], Dict[Tuple[float, ...], Tuple[np.ndarray, np.ndarray]]] = {}
+    for u, v, jm, step in bonds:
+        if (v, u) in pairs:
+            u, v, jm, step = v, u, jm.T, -step
+        ways = pairs.setdefault((u, v), {})
+        way = tuple((np.round(step, 6) + 0.0).tolist())
+        ways[way] = (ways[way][0] + jm if way in ways else jm, step)
+    return {pair: list(ways.values()) for pair, ways in pairs.items()}
+
+
+def _operators_of_the_pairs(
+    bonds: Sequence[Tuple[int, int, np.ndarray, np.ndarray]], rot: np.ndarray
+) -> Tuple[List[Tuple[int, int, float, float, np.ndarray]], bool]:
+    """
+    The operators `(u, v, |J_xy|, J_z, step)` of the bonds in the frame `rot`, and whether their steps give the current of the spins. Every
+    bond is an operator of its own, except where the bonds of a pair move the spins with different signs (or phases: DM exchange): then only
+    their sum has positive weights, and it has no step.
+    """
+    operators: List[Tuple[int, int, float, float, np.ndarray]] = []
+    steps_known = True
+    for (u, v), members in _bonds_of_the_pairs(bonds).items():
+        turned = [(rot @ jm @ rot.T, step) for jm, step in members]
+        total = sum(jr for jr, _ in turned)
+        hops = np.array([0.5 * (jr[0, 0] + jr[1, 1]) for jr, _ in turned])
+        others = [jr - np.diag([hop, hop, jr[2, 2]]) for hop, (jr, _) in zip(hops, turned)]
+        small = 1.0e-10 * max(1.0, float(np.max(np.abs([jr for jr, _ in turned]))))
+        if len(turned) > 1 and (float(np.min(hops)) < -small < small < float(np.max(hops)) or float(np.max(np.abs(others))) > small):
+            turned, steps_known = [(total, np.zeros(3, dtype=np.float64))], False
+        operators += [(int(u), int(v), abs(0.5 * float(jr[0, 0] + jr[1, 1])), float(jr[2, 2]), step.copy()) for jr, step in turned]
+    return operators, steps_known
 
 
 def _detect_u1_quantization_axis(
@@ -579,9 +620,8 @@ def _extract_raw_uniform_field_bonds_and_geometry(
         act = [i for i in range(g_sp.num_sites) if i not in vac_set]
         s_map = {orig: idx for idx, orig in enumerate(act)}
         n_sites = len(act)
-        raw_pos = np.asarray(g_sp.site_positions[act], dtype=np.float64)
-        pos3 = np.zeros((n_sites, 3), dtype=np.float64)
-        pos3[:, : min(3, raw_pos.shape[1])] = raw_pos[:, : min(3, raw_pos.shape[1])]
+        pos_all = _three_components(g_sp.site_positions)
+        pos3 = pos_all[act]
 
         if field_tesla is not None:
             h_u = MUB_MEV_PER_T * (np.asarray(field_tesla, dtype=np.float64).reshape(3) @ g_phys)
@@ -593,132 +633,33 @@ def _extract_raw_uniform_field_bonds_and_geometry(
             if abs(g_sp.pinning_field) > 1.0e-15 and int(g_sp.three_color_labels[orig_i]) == g_sp.pinning_sublattice:
                 site_h[idx_a, 2] += e_scale * g_sp.pinning_field
 
-        uci = sp.metadata.get("unit_cell_info") if isinstance(sp.metadata, Mapping) else None
-        if isinstance(uci, Mapping) and "bravais_vectors" in uci and "cell_coords" in uci:
-            a_raw = np.asarray(uci["bravais_vectors"], dtype=np.float64)
-            dim_lat, dim_sp = a_raw.shape
-            a_3 = np.zeros((dim_lat, 3), dtype=np.float64)
-            a_3[:, : min(3, dim_sp)] = a_raw[:, : min(3, dim_sp)]
-            taus_raw = np.asarray(uci["sublattice_positions"], dtype=np.float64)
-            taus_3 = np.zeros((taus_raw.shape[0], 3), dtype=np.float64)
-            taus_3[:, : min(3, taus_raw.shape[1])] = taus_raw[:, : min(3, taus_raw.shape[1])]
-            shp = [int(x) for x in uci["shape"]]
-            bc_list = [str(x) for x in uci["bc"]]
-            cell_coords = uci["cell_coords"]
-            p_idx = [ax for ax in range(dim_lat) if bc_list[ax] == "periodic"]
-            explicit_bonds = uci.get("explicit_bonds")
-            use_explicit = False
-            if explicit_bonds is not None:
-                # Verify cached `explicit_bonds` matches current `g_sp.bonds` (detects `dataclasses.replace(sp, custom_bonds=...)`)
-                exp_map: Dict[Tuple[int, int], np.ndarray] = {}
-                max_j_ref = 1.0
-                for u_orig, v_orig, jm_raw, _dv_raw in explicit_bonds:
-                    u_i, v_i = int(u_orig), int(v_orig)
-                    jm = np.asarray(jm_raw, dtype=np.float64).reshape(3, 3)
-                    max_j_ref = max(max_j_ref, float(np.max(np.abs(jm))))
-                    if u_i <= v_i:
-                        key, jm_ord = (u_i, v_i), jm
-                    else:
-                        key, jm_ord = (v_i, u_i), jm.T
-                    exp_map[key] = exp_map[key] + jm_ord if key in exp_map else jm_ord.copy()
-                gsp_map: Dict[Tuple[int, int], np.ndarray] = {}
-                for u_orig, v_orig, jm_g, _ in g_sp.bonds:
-                    u_i, v_i = int(u_orig), int(v_orig)
-                    jm = np.asarray(jm_g, dtype=np.float64).reshape(3, 3)
-                    max_j_ref = max(max_j_ref, float(np.max(np.abs(jm))))
-                    if u_i <= v_i:
-                        key, jm_ord = (u_i, v_i), jm
-                    else:
-                        key, jm_ord = (v_i, u_i), jm.T
-                    gsp_map[key] = gsp_map[key] + jm_ord if key in gsp_map else jm_ord.copy()
-                if set(exp_map.keys()) == set(gsp_map.keys()):
-                    use_explicit = all(
-                        float(np.max(np.abs(exp_map[k] - gsp_map[k]))) <= 1.0e-11 * max_j_ref
-                        for k in exp_map
-                    )
-            a_pinv = np.linalg.pinv(a_3)  # (3, dim_lat)
-            axis_has_cell_crossing = [False] * dim_lat
-            if use_explicit and explicit_bonds is not None:
-                for u_orig, v_orig, jm_raw, dv_raw in explicit_bonds:
-                    u_i, v_i = int(u_orig), int(v_orig)
-                    if u_i not in s_map or v_i not in s_map:
-                        continue
-                    jm = np.asarray(jm_raw, dtype=np.float64).reshape(3, 3)
-                    dv_a = np.asarray(dv_raw, dtype=np.float64).reshape(-1)
-                    dr_3 = np.zeros(3, dtype=np.float64)
-                    dr_3[: min(3, dv_a.size)] = dv_a[: min(3, dv_a.size)]
-                    bonds_out.append((s_map[u_i], s_map[v_i], e_scale * jm, dr_3))
-                    if float(np.max(np.abs(jm))) > 1.0e-15:
-                        su = int(g_sp.sublattice_labels[u_i])
-                        sv = int(g_sp.sublattice_labels[v_i])
-                        dc_f = (dr_3 - (taus_3[sv] - taus_3[su])) @ a_pinv
-                        for ax in range(dim_lat):
-                            if abs(float(dc_f[ax])) > 1.0e-6:
-                                axis_has_cell_crossing[ax] = True
-            else:
-                for u_orig, v_orig, jm, _ in g_sp.bonds:
-                    if u_orig not in s_map or v_orig not in s_map:
-                        continue
-                    cu = np.asarray(cell_coords[u_orig], dtype=np.int64)
-                    cv = np.asarray(cell_coords[v_orig], dtype=np.int64)
-                    su = int(g_sp.sublattice_labels[u_orig])
-                    sv = int(g_sp.sublattice_labels[v_orig])
-                    dc_choices: List[List[int]] = []
-                    for ax in range(dim_lat):
-                        raw_dc = int(cv[ax] - cu[ax])
-                        if bc_list[ax] == "periodic":
-                            Lk = shp[ax]
-                            if Lk == 2 and abs(raw_dc) == 1 and bool(g_sp.has_periodic_wrap_multiedges):
-                                dc_choices.append([+1, -1])
-                            else:
-                                dc_min = ((raw_dc + (Lk // 2)) % Lk) - (Lk // 2)
-                                dc_choices.append([int(dc_min)])
-                        else:
-                            dc_choices.append([raw_dc])
-                    combos: List[List[int]] = [[]]
-                    for ch_ax in dc_choices:
-                        combos = [prev + [val] for prev in combos for val in ch_ax]
-                    w_split = 1.0 / float(len(combos))
-                    has_j = float(np.max(np.abs(jm))) > 1.0e-15
-                    for dc_vec in combos:
-                        dr_3 = np.asarray(dc_vec, dtype=np.float64) @ a_3 + (taus_3[sv] - taus_3[su])
-                        bonds_out.append((s_map[u_orig], s_map[v_orig], (e_scale * w_split) * jm, dr_3))
-                        if has_j:
-                            for ax in range(dim_lat):
-                                if dc_vec[ax] != 0:
-                                    axis_has_cell_crossing[ax] = True
-
-            # Only count periodic axes that actually have bonds crossing unit-cell boundaries along them
-            # (intra-cell buckling or bilayer rungs have zero cell offset and carry no winding along stacking).
-            p_idx_active = [ax for ax in p_idx if axis_has_cell_crossing[ax]]
-            p_axes = (
-                0 in p_idx_active,
-                1 in p_idx_active,
-                2 in p_idx_active,
-            )
-            if len(p_idx_active) == 2:
-                ax0, ax1 = p_idx_active[0], p_idx_active[1]
-                area_2d = float(shp[ax0] * shp[ax1]) * float(np.linalg.norm(np.cross(a_3[ax0], a_3[ax1])))
-            elif len(p_idx_active) == 1:
-                ax0 = p_idx_active[0]
-                area_2d = float(shp[ax0]) * float(np.linalg.norm(a_3[ax0]))
-            elif len(p_idx_active) == 3:
-                area_2d = float("nan")  # a stiffness per layer does not exist for a crystal periodic in three directions
-            elif dim_lat == 2:
-                area_2d = float(shp[0] * shp[1]) * float(np.linalg.norm(np.cross(a_3[0], a_3[1])))
-            elif dim_lat == 1:
-                area_2d = float(shp[0]) * float(np.linalg.norm(a_3[0]))
-            else:
-                area_2d = float(n_sites)
-            stiff_basis, k_per = _orthonormal_periodic_basis([a_3[ax] for ax in p_idx_active])
+        unit_cell, unknown = g_sp.unit_cell_info, False
+        if unit_cell is None:
+            spans, unknown = _periods_in_space(sp)
+            wraps = np.ones(len(spans), dtype=bool)
         else:
-            area_2d = float(n_sites)
-            p_axes = (False, False, False)
-            stiff_basis, k_per = np.eye(3, dtype=np.float64), 0
-            for u_orig, v_orig, jm, _ in g_sp.bonds:
-                if u_orig in s_map and v_orig in s_map:
-                    dr_3 = pos3[s_map[v_orig]] - pos3[s_map[u_orig]]
-                    bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, dr_3))
+            spans = np.asarray(unit_cell["shape"], dtype=np.float64)[:, None] * _three_components(unit_cell["bravais_vectors"])
+            wraps = np.array([b == "periodic" for b in unit_cell["bc"]])
+        single = g_sp.single_bonds
+        if single is None:
+            single = _bonds_to_the_nearest_copies(g_sp.bonds, pos_all, spans[wraps])
+        # A direction without bonds to the next copy carries no winding (layers or chains that are not coupled along it).
+        winds, inverse = np.zeros(len(spans), dtype=bool), np.linalg.pinv(spans) if len(spans) else np.zeros((3, 0))
+        for u_orig, v_orig, jm, step in single:
+            if u_orig == v_orig or u_orig not in s_map or v_orig not in s_map:
+                continue
+            bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, step))
+            if float(np.max(np.abs(jm))) > 1.0e-15:
+                winds |= wraps & (np.rint((step - (pos_all[v_orig] - pos_all[u_orig])) @ inverse) != 0.0)
+        p_axes = (*(bool(w) for w in winds), False, False, False)[:3]
+        stiff_basis, k_per = _orthonormal_periodic_basis(list(spans[winds]))
+        across = spans[winds] if k_per else spans
+        if unknown or k_per == 3:
+            area_2d = float("nan")  # the periods are not known, or a stiffness per layer does not exist: a crystal periodic in three directions
+        elif len(across) == 2:
+            area_2d = float(np.linalg.norm(np.cross(across[0], across[1])))
+        else:
+            area_2d = float(np.linalg.norm(across[0])) if len(across) == 1 else float(n_sites)
 
         return n_sites, bonds_out, site_h, pos3, g_phys, (area_2d if math.isnan(area_2d) else max(1.0e-12, area_2d)), p_axes, u_str, stiff_basis, k_per, b_hat
 
@@ -760,39 +701,10 @@ def _extract_raw_uniform_field_bonds_and_geometry(
         area_2d_f = abs(float(np.linalg.det(b_box_f)))
         p_vecs_f = [v for v, flag in ((l1_vec_f, p_x_f), (l2_vec_f, p_y_f)) if flag]
         stiff_basis_f, k_per_f = _orthonormal_periodic_basis(p_vecs_f)
-        for b in fm2.bonds:
+        for b, step in sorted(fm2.single_bonds, key=lambda bond: (bond[0].u, bond[0].v)):
             if b.u in s_map and b.v in s_map:
                 j_mat = e_scale * (np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec))
-                dr_raw = pos3[s_map[b.v]] - pos3[s_map[b.u]]
-                # Split equal-length tied minimum-image periodic displacements evenly (exact for L <= 2 tori!)
-                imgs_f: List[np.ndarray] = []
-                if p_vecs_f:
-                    v_mat_f = np.stack(p_vecs_f, axis=0)
-                    c_f, _, _, _ = np.linalg.lstsq(v_mat_f.T, dr_raw, rcond=None)
-                    n0_f = np.rint(c_f).astype(np.int64)
-                    cands_f: List[np.ndarray] = []
-                    n2_f: List[float] = []
-                    if len(p_vecs_f) == 1:
-                        for d0 in (-2, -1, 0, 1, 2):
-                            cv = dr_raw - float(n0_f[0] + d0) * v_mat_f[0]
-                            cands_f.append(cv)
-                            n2_f.append(float(np.dot(cv, cv)))
-                    else:
-                        for d0 in (-2, -1, 0, 1, 2):
-                            for d1 in (-2, -1, 0, 1, 2):
-                                cv = dr_raw - float(n0_f[0] + d0) * v_mat_f[0] - float(n0_f[1] + d1) * v_mat_f[1]
-                                cands_f.append(cv)
-                                n2_f.append(float(np.dot(cv, cv)))
-                    min_n2_f = min(n2_f)
-                    thr_f = min_n2_f + 1.0e-9 * max(1.0, min_n2_f)
-                    for cv, nv in zip(cands_f, n2_f):
-                        if nv <= thr_f and not any(float(np.linalg.norm(cv - pr)) <= 1.0e-9 for pr in imgs_f):
-                            imgs_f.append(cv)
-                if not imgs_f:
-                    imgs_f = [dr_raw]
-                w_sp = 1.0 / float(len(imgs_f))
-                for dr_img in imgs_f:
-                    bonds_out.append((s_map[b.u], s_map[b.v], w_sp * j_mat, dr_img.copy()))
+                bonds_out.append((s_map[b.u], s_map[b.v], j_mat, np.append(step, 0.0)))
         return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d_f), (p_x_f, p_y_f, False), u_str, stiff_basis_f, k_per_f, b_hat
 
     if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
@@ -943,7 +855,8 @@ def audit_sse_sign_problem(
         )
 
     n_pref = (b_hat @ g_phys) if b_hat is not None else None
-    ok_u1, n_hat, is_iso, reason_u1 = _detect_u1_quantization_axis(bonds_raw, site_h, preferred_axis=n_pref)
+    sums = [(u, v, sum(jm for jm, _ in members), members[0][1]) for (u, v), members in _bonds_of_the_pairs(bonds_raw).items()]
+    ok_u1, n_hat, is_iso, reason_u1 = _detect_u1_quantization_axis(sums, site_h, preferred_axis=n_pref)
     if not ok_u1:
         return SSESignAudit(
             eligible=False,
@@ -960,7 +873,7 @@ def audit_sse_sign_problem(
     rot = _orthonormal_frame_from_axis(n_hat)
     # Build signed XY adjacency graph: `J_xy > 0` requires `tau_u * tau_v == -1`, `J_xy < 0` requires `tau_u * tau_v == +1`
     adj: List[List[Tuple[int, int]]] = [[] for _ in range(n_sites)]
-    for u, v, jm, _ in bonds_raw:
+    for u, v, jm, _ in sums:
         jr = rot @ jm @ rot.T
         j_xy = 0.5 * float(jr[0, 0] + jr[1, 1])
         if abs(j_xy) > 1.0e-13:
@@ -1064,6 +977,7 @@ class SSECompiledLattice:
     num_periodic_axes: int = 0
     stagger_zz_signs: np.ndarray = field(default_factory=lambda: np.ones(0, dtype=np.int64))
     g_perp: float = 0.0
+    steps_known: bool = True    # False: some operators are sums of bonds with different steps, so that the winding is not known
 
     @classmethod
     def from_spec(
@@ -1108,15 +1022,11 @@ class SSECompiledLattice:
         hz_sites = site_h @ n_hat
 
         # Ensure every site has degree >= 1 when `n_sites >= 2` by pairing any isolated site with a zero-coupling bond
+        bond_list, steps_known = _operators_of_the_pairs(bonds_raw, rot)
         deg = np.zeros(n_sites, dtype=np.int64)
-        bond_list: List[Tuple[int, int, float, float, np.ndarray]] = []
-        for u, v, jm, dr_3 in bonds_raw:
-            jr = rot @ jm @ rot.T
-            j_xy_abs = abs(0.5 * float(jr[0, 0] + jr[1, 1]))
-            j_z = float(jr[2, 2])
-            bond_list.append((int(u), int(v), j_xy_abs, j_z, dr_3.copy()))
-            deg[int(u)] += 1
-            deg[int(v)] += 1
+        for u, v, *_ in bond_list:
+            deg[u] += 1
+            deg[v] += 1
 
         if n_sites >= 2:
             for i in range(n_sites):
@@ -1163,12 +1073,14 @@ class SSECompiledLattice:
         jz_tol = max(1.0e-12, 1.0e-12 * max_jz)
         adj_zz: List[List[Tuple[int, int]]] = [[] for _ in range(n_sites)]
         has_jz = False
-        for ib in range(n_b):
-            jv = float(b_jz[ib])
+        jz_of_the_pairs: Dict[Tuple[int, int], float] = {}
+        for u_i, v_i, jv in zip(b_u.tolist(), b_v.tolist(), b_jz.tolist()):
+            pair = (u_i, v_i) if (v_i, u_i) not in jz_of_the_pairs else (v_i, u_i)
+            jz_of_the_pairs[pair] = jz_of_the_pairs.get(pair, 0.0) + jv
+        for (u_i, v_i), jv in jz_of_the_pairs.items():
             if abs(jv) > jz_tol:
                 has_jz = True
                 rel = -1 if jv > 0.0 else 1
-                u_i, v_i = int(b_u[ib]), int(b_v[ib])
                 adj_zz[u_i].append((v_i, rel))
                 adj_zz[v_i].append((u_i, rel))
         stag_zz = np.zeros(n_sites, dtype=np.int64)
@@ -1241,6 +1153,7 @@ class SSECompiledLattice:
             num_periodic_axes=int(k_per),
             stagger_zz_signs=stag_zz,
             g_perp=g_perp,
+            steps_known=steps_known,
         )
 
 
@@ -2172,6 +2085,18 @@ def run_sse_thermodynamics(
                     backend=backend,
                 )
 
+    why = ""
+    if lat.num_periodic_axes and not lat.steps_known:
+        why = "bonds of different signs (or with a DM exchange) join the same two sites in different ways around this small cluster. Take a larger one."
+    elif math.isnan(lat.area_2d) and not lat.num_periodic_axes:
+        why = (
+            "bonds join its ends, and its periods are not known. Make the lattice with CrystalSpinGraph.from_unit_cell, or give its periods as "
+            "metadata['periodic_vectors'] (an empty list: free ends)."
+        )
+    if why:
+        for values in (rho_2d, rho_2d_err, rho_axes, rho_axes_err):
+            values[:] = float("nan")
+        warnings.warn(f"The spin stiffness of this lattice is not known (NaN): {why}", UserWarning, stacklevel=2)
     bkt_thresh = (2.0 / math.pi) * (KB_MEV_PER_K * temps)
     return SSEQMCResult(
         temperatures_K=temps.copy(),
