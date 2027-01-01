@@ -980,6 +980,7 @@ class TestStaticSusceptibility(unittest.TestCase):
             (0.05, 2.5, 0.325, 0.9, 6.0), (1.0, 2.5, None, 0.3, 2.6), (0.2, 3.1, None, 0.95, 2.6), (0.2, 3.1, None, 0.999, 2.6), (0.02, 2.0, None, 0.6, 2.6),
             (1.0e-6, 2.5, None, 0.8, 2.6), (40.0, 1.0, None, 0.5, 2.6),
             (0.45 / (2.0 * math.pi), 2.0, 0.15, 0.5, 6.0),  # a pole of the thermal factor lies at the height of the contour
+            (0.001, 2.0, 0.325, 0.8, 6.0),  # the thermal factor is a narrow step
         )  # fmt: skip
         for t, q, given, part, window in rows:
             eta = given or 0.325
