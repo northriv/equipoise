@@ -171,9 +171,10 @@ class TestSpinWaves(unittest.TestCase):
             material = AbInitioMaterialModel(name, CrystalStructure(np.array(cell), sites), exchange_bonds=exchange)
             for shape in ((1, 1, 1), (2, 2, 1), (3, 1, 1)):
                 with self.subTest(name, shape=shape):
-                    right = magnons(cell, places, bonds, waves, shape)
+                    right, model = magnons(cell, places, bonds, waves, shape), material.to_lswt(supercell=shape)
                     self.assertGreater(np.min(right[:, -1]), 0.5)
-                    np.testing.assert_allclose(spin_waves(material.to_lswt(supercell=shape), waves)[0], right, atol=1.0e-9)
+                    np.testing.assert_allclose(spin_waves(model, waves)[0], right, atol=1.0e-9)
+                    np.testing.assert_allclose(model.lattice_vectors, np.array(shape)[:, None] * np.array(cell), atol=1.0e-12)
 
     def test_periods_of_a_list_of_bonds(self):
         """
@@ -200,6 +201,68 @@ class TestSpinWaves(unittest.TestCase):
         found, told = spin_waves(lattice(), [[0.0, 0.0]])
         np.testing.assert_allclose(found, magnons(np.eye(2), [[0.0, 0.0]], own, [[0.0, 0.0]], (4, 3)), atol=1.0e-9)
         self.assertEqual(told, [])
+
+    def test_copies_that_are_equally_near(self):
+        """
+        A bond that only names two sites is shared by the copies that are equally near, also if the periods are long sums of short ones, or the positions
+        are given with four decimals. Negative control: one of the copies alone gives other energies.
+        """
+        square, triangular = with_coupling([(0, 0, (1, 0)), (0, 0, (0, 1))], -1.0), with_coupling(NEXT, -1.0)
+        for name, cell, bonds, shape, sums, digits in (
+            ("square", np.eye(2), square, (3, 2), [[1, 0], [0, 1]], 12), ("long periods", np.eye(2), square, (3, 2), [[1, 0], [13, 1]], 12),
+            ("triangular", np.array(TRIANGULAR), triangular, (4, 2), [[1, 0], [0, 1]], 12), ("rounded", np.array(TRIANGULAR), triangular, (4, 2), [[1, 0], [0, 1]], 4),
+        ):
+            n, own = cluster_of(cell, [[0.0, 0.0]], [(a, b, shift, (j, j)) for a, b, shift, j in bonds], shape)
+            listed, periods = {}, np.array(sums) @ (np.array(shape)[:, None] * cell)
+            for u, v, j, _, _ in own:
+                listed[min(u, v), max(u, v)] = listed.get((min(u, v), max(u, v)), 0.0) + j
+            sites = np.round(np.array(list(np.ndindex(*shape))) @ cell, digits)
+            spec = SpinModelSpec(
+                "custom_spin_lattice", n_sites=n, custom_bonds=[(*pair, j) for pair, j in listed.items()], site_positions=sites.tolist(),
+                metadata={"periodic_vectors": np.round(periods, digits).tolist()},
+            )  # fmt: skip
+            right = magnons(cell, [[0.0, 0.0]], bonds, self.WAVES, shape)
+            with self.subTest(name):
+                found, told = spin_waves(spec, self.WAVES)
+                np.testing.assert_allclose(found, right, atol=1.0e-9 if digits > 4 else 5.0e-4)
+                self.assertEqual(told, [])
+        ladder = [(0, 0, (1, 0), -1.0), (1, 1, (1, 0), -1.0), (0, 1, (0, 0), -2.0)]  # both bonds between the two rows as one
+        one_sided = magnons([[1.0, 0.0], [0.0, 2.0]], [[0.0, 0.0], [0.0, 1.0]], ladder, self.WAVES, (3, 1))
+        self.assertGreater(np.max(np.abs(one_sided - magnons(np.eye(2), [[0.0, 0.0]], square, self.WAVES, (3, 2)))), 0.1)
+
+    def test_remarks_about_lattices_that_do_not_say_everything(self):
+        """
+        A DM exchange between two sites whose copies are equally near cancels, a file of an older version lacks the bonds from a site to its own copy, and a
+        lattice is said to be periodic without its periods: each of these results says so.
+        """
+        dm = [[-1.0, 0.3, 0.0], [-0.3, -1.0, 0.0], [0.0, 0.0, -1.0]]
+        pair = dict(family="custom_spin_lattice", n_sites=2, site_positions=[[0.0], [1.0]])
+        saved = json.loads(json.dumps(unit_cells([[1.0]], [[0.0]], [(0, 0, (1,), -1.0), (0, 0, (2,), -0.5)], (2,)).to_spec().to_dict()))
+        alone = json.loads(json.dumps(unit_cells(np.eye(2), [[0.0, 0.0]], with_coupling([(0, 0, (1, 0)), (0, 0, (0, 1))], -1.0), (1, 3)).to_spec().to_dict()))
+        whole = copy.deepcopy(alone)
+        del saved["metadata"]["unit_cell_info"]["bonds_to_own_copies"], alone["metadata"]["unit_cell_info"]["bonds_to_own_copies"]
+        for source, remark in (
+            (SpinModelSpec(custom_bonds=[(0, 1, dm)], metadata={"periodic_vectors": [[2.0]]}, **pair), "the Dzyaloshinskii-Moriya part of the exchange cancels"),
+            (SpinModelSpec(custom_bonds=[(0, 1, -1.0)], metadata={"periodic_vectors": [[2.0]]}, **pair), None),
+            (SpinModelSpec(custom_bonds=[(0, 1, dm)], **pair), None),
+            (SpinModelSpec.from_dict(alone), "left out the bonds from a site to its own copy"), (SpinModelSpec.from_dict(whole), None),
+            (SpinModelSpec.from_dict(saved), None),  # no cell count of one: nothing is known to be missing
+            (SpinModelSpec(custom_bonds=[(0, 1, -1.0)], boundary="periodic", **pair), "Periodic supercell vectors are unknown"),
+            (SpinModelSpec(custom_bonds=[(0, 1, -1.0)], **pair), None),
+        ):
+            told = [text for text in spin_waves(source, [[0.3, 0.2]])[1] if "magnon instability" not in text]  # with a DM exchange the moments turn
+            self.assertEqual(len(told), int(remark is not None), (remark, told))
+            self.assertTrue(remark is None or remark in told[0], told)
+
+    def test_bonds_that_were_changed_afterwards(self):
+        """A lattice for the classical Monte Carlo keeps the single bonds of its crystal. If its `bonds` are changed, these count."""
+        lattice = unit_cells(TRIANGULAR, [[0.0, 0.0]], with_coupling(NEXT, -1.0), (3, 3)).to_classical_spin_lattice()
+        periods = 3.0 * np.array(TRIANGULAR)
+        right = magnons(TRIANGULAR, [[0.0, 0.0]], with_coupling(NEXT, -1.0), self.WAVES, (3, 3))
+        for factor in (1.0, 2.0):
+            lattice.bonds = [(u, v, factor * j) for u, v, j in lattice.bonds]
+            found, _ = spin_waves(eq.LinearSpinWaveModel.from_classical_lattice(lattice, periodic_vectors=periods), self.WAVES)
+            np.testing.assert_allclose(found, factor * right, atol=1.0e-9)
 
     def test_models_without_a_bond_to_the_next_copy(self):
         """Models that by definition have no bond across a boundary with one or two sites say at which wave vectors this counts."""

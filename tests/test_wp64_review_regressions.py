@@ -1700,6 +1700,8 @@ class TestFilesAndFlags(unittest.TestCase):
                     want = SpinModelSpec(**given)
                     self.assertEqual(found.rendered_hamiltonian_formula(), want.rendered_hamiltonian_formula())
                     self.assertEqual(found._unused_input_notes, want._unused_input_notes)
+                    recorded, now = (set(s.to_dict()["metadata"]["explicit_keys"]) for s in (found, want))
+                    self.assertLessEqual(recorded ^ now, {"n_layers", "Jz_prime", "Jz_inter"})  # set by the family; two names of one coupling
                     energies = [run_experiment(s, solver="ed", compute_gap=False)["observables"]["energy"] for s in (found, want)]
                     self.assertAlmostEqual(*energies, places=11)
                     self.compare(dataclasses.replace(found, hz=0.25), **{**given, "hz": 0.25})

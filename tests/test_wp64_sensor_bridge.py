@@ -520,7 +520,7 @@ class TestFieldAtTheSensor(unittest.TestCase):
             ref.SpinCluster(8, pairs).eigh(), [2.0 * ref.SpinCluster(8, pairs).spin(j, a) for j in range(8) for a in range(3)], 10.0,
             run.times_meV_inv[-1], run._eta_of_the_rates, SENSOR_MEV)) for d in (4.0, 7.0)]
         np.testing.assert_allclose(right, own, rtol=2.0e-3)
-        for digits in (6, 4, 3):
+        for digits in (6, 5, 4, 3):  # with 5 digits two steps down are a little more than the height of the crystal
             np.testing.assert_allclose(rates(axes, digits), right, rtol=5.0e-3)
         angle = 0.3
         other = np.array([[1.0, 0.0, 0.0], [0.0, math.cos(angle), -math.sin(angle)], [0.0, math.sin(angle), math.cos(angle)]]) @ axes
