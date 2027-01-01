@@ -1784,7 +1784,7 @@ def _():
     from equipoise import classical_mc as c
     out = {}
     for f in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
-        s = c.ClassicalSpinLattice.from_spec(eq.SpinModelSpec(family=f, l1=3, l2=3, boundary="open", J=1., K=1.)); p = np.asarray(s.site_positions)
+        s = c.ClassicalSpinLattice.from_spec(eq.SpinModelSpec(family=f, l1=3, l2=3, boundary="open", K=1., **({} if f == "kitaev_honeycomb" else {"J": 1.}))); p = np.asarray(s.site_positions)  # kitaev_honeycomb refuses J since WP60
         out[f] = [np.linalg.norm(p[b[0]] - p[b[1]]) for b in s.bonds]
     return all(max(d) - min(d) < 1e-6 for d in out.values()), "; ".join(f"{k}: {min(d):.3f} to {max(d):.3f}" for k, d in out.items())
 
@@ -1959,7 +1959,7 @@ def _():
     import numpy as np, equipoise as eq
     from equipoise.resonance import get_nuclear_isotope
     s = _S3(7, [(i, i+1, 2*np.eye(3), [1.]) for i in range(6)]); C = .5*(2e6*math.pi*get_nuclear_isotope("63Cu").gamma_MHz_per_T)**2*6.582119569e-13*4*(2*math.pi)**.5/.5; ref = C*_t1(s, 2., (3,), [np.eye(3).tolist()], .5)
-    r = eq.run_finite_t_spin_dynamics(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=7, boundary="open", Jx=2., Jy=2., Jz=2.), [2.], method="barthel_tfd", chi_cool=32, chi_dyn=48, nmr_isotope="63Cu", hyperfine_T_per_muB=1., t_max_meV_inv=8., dt_meV_inv=.1, eta_broadening_meV=.5, g_tensor=2*np.eye(3))
+    r = eq.run_finite_t_spin_dynamics(eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=7, boundary="open", Jx=2., Jy=2., Jz=2.), [2.], method="barthel_tfd", chi_cool=32, chi_dyn=48, nmr_isotope="63Cu", hyperfine_T_per_muB=1., t_max_meV_inv=8., dt_meV_inv=.1, eta_broadening_meV=.5, g_tensor=2*np.eye(3), source_sites=[3])  # the default averages over all sites since V16-80
     x = float(r.nmr_inv_t1_s_inv[0]); return abs(x/ref - 1) < .03, f"1/T1 = {x:.0f} 1/s with source sites {tuple(r.source_sites)} (exact {ref:.0f})"
 
 @check("DY-10", "1/T1 asked from a result that holds only the z component (field along z): not available, so no number")
