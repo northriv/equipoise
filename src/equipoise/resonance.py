@@ -3118,7 +3118,6 @@ def _rates_of_a_sensor_and_a_nucleus(
             nv_axis=nv_axis,
             area_per_moment_angstrom2=area * lattice.sites / len(positions),  # a removed site has an area, but no moment
         )
-        seen = turn @ np.mean([weights[:, :, j, k] for k, j in enumerate(sources)], axis=0) @ turn.T
         weights = np.einsum("ac,cdjs,bd->abjs", to_run, weights, to_run)
         found = dyn._rates_in_space(weights[None], (omega_sensor_meV,))
         if found is None:
@@ -3136,7 +3135,6 @@ def _rates_of_a_sensor_and_a_nucleus(
             nv_axis=nv_axis,
             site_area_angstrom2=site_area_angstrom2,
         )
-        seen = np.real(turn @ np.sum(kernels, axis=0) @ turn.T)
         kernels = np.einsum("ac,qcd,bd->qab", to_run, kernels, to_run)
     if step * d > 1.2:
         tell(
@@ -3203,8 +3201,8 @@ def _rates_of_a_sensor_and_a_nucleus(
         from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
 
         # Also if the run has a 1 / T1 of its own: its warning is about its field direction and its hyperfine couplings. A nucleus with one bond
-        # sees the fluctuations of single sites, the sensor those of a source site together with all sites.
-        measured = [] if found is None else [("sensor", found[1][0], seen, None)]
+        # sees the fluctuations of single sites, the sensor those of a source site together with all sites, and every component of a moment.
+        measured = [] if found is None else [("sensor", found[1][0], None, None)]
         if nucleus is not None:
             alone = getattr(dyn, "_compact_source_sites", None) if hyperfine_bonds is None else None
             measured.append(("nucleus", nucleus["resolution"], nucleus["form_factor_of_one_moment"], alone))

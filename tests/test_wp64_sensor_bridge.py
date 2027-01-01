@@ -138,6 +138,14 @@ def honeycomb(l1, l2, tensors, periodic=(True, True)):
     return sites, [b for b in bonds if b[1] is not None], periods, at
 
 
+def triangular_strip(periodic):
+    """Positions of two rows of three sites (the site i * 3 + j at i a + j b), the pairs of neighbours, and the lattice vectors a and b."""
+    cells = np.array([[1.0, 0.0], [0.5, 0.5 * S3]])
+    sites = [i * cells[0] + j * cells[1] for i, j in np.ndindex(2, 3)]
+    ends = [(i, j, i + di, j + dj) for i, j in np.ndindex(2, 3) for di, dj in ((0, 1), (1, 0), (1, -1))]
+    return sites, [(3 * i + j, 3 * k + m % 3) for i, j, k, m in ends if k < 2 and (periodic or 0 <= m < 3)], cells
+
+
 def jkgamma_tensors(j, k, gamma):
     """Exchange tensors of the x, y and z bonds in cubic components."""
     out = []
@@ -204,18 +212,12 @@ class TestFieldAtTheSensor(unittest.TestCase):
         Across open boundaries the layer consists of separate clusters. Negative control: for a cluster that repeats itself in both directions the
         field is another one, far smaller at a larger distance.
         """
-        s, temperature = np.array([[1.0, 0.0], [0.5, 0.5 * S3]]), 6.0
-        sites = [i * s[0] + j * s[1] for i in range(2) for j in range(3)]
-        steps = ((0, 1), (1, 0), (1, -1))
+        temperature = 6.0
         for boundary in (("open", "periodic"), ("open", "open")):
-            bonds = []
-            for i, j in np.ndindex(2, 3):
-                for di, dj in steps:
-                    k, m = i + di, j + dj
-                    if k < 2 and (boundary[1] == "periodic" or 0 <= m < 3):
-                        bonds.append((3 * i + j, 3 * k + m % 3, np.eye(3)))
-            cluster, run = ref.SpinCluster(6, bonds), solve(SpinModelSpec("triangular_2d", l1=2, l2=3, J=1.0, bc_x="open", bc_y=boundary[1]), temperature)
-            whole = [2 * s[0], 3 * s[1]]
+            sites, pairs, cells = triangular_strip(boundary[1] == "periodic")
+            cluster = ref.SpinCluster(6, [(*b, np.eye(3)) for b in pairs])
+            run = solve(SpinModelSpec("triangular_2d", l1=2, l2=3, J=1.0, bc_x="open", bc_y=boundary[1]), temperature)
+            whole = [2 * cells[0], 3 * cells[1]]
             for distance in (5.0, 9.0):
                 with self.subTest(boundary=boundary, distance=distance):
                     given = (run, cluster, sites, 6 * 0.5 * S3, distance, (1.0, 0.0, 0.5), temperature, whole[1:] if boundary[1] == "periodic" else [], whole)
@@ -245,25 +247,36 @@ class TestFieldAtTheSensor(unittest.TestCase):
                 self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
                 self.assertGreater(abs(other / own - 1.0), 0.05)  # negative control
                 self.assertFalse(any("periods are not known" in text for text in told), told)
-        # The ends of the last one are free if its periods are not given (this is told), or for given wave vectors that do not fit them.
+        # The ends of the last one are free if its periods are not given (this is told), or for given wave vectors that do not fit them. One with
+        # three decimals fits. A complete mesh of wave vectors also gives the period, if it makes the bond between the ends one like the others.
         free = self.own(run, cluster, sites, 6.0, distance, axis, temperature, [])[0]
-        unknown = solve(SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=sites), temperature)
-        between = solve(SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=sites, **more), temperature, q_vectors=[[0.3]])
-        for source, count in ((unknown, 1), (between, 0)):
+        given = dict(n_sites=6, custom_bonds=bonds, site_positions=sites)
+        unknown = solve(SpinModelSpec("custom_spin_lattice", **given), temperature)
+        between, rounded = (solve(SpinModelSpec("custom_spin_lattice", **given, **more), temperature, q_vectors=[[q]]) for q in (0.3, 1.047))
+        meshes = ([[2.0 * math.pi * k / n] for k in range(n)] for n in (6, 7))
+        right, wrong = (solve(SpinModelSpec("custom_spin_lattice", **given), temperature, q_vectors=mesh) for mesh in meshes)
+        for source, expected, count in ((unknown, free, 1), (between, free, 0), (rounded, own, 0), (right, own, 0), (wrong, free, 1)):
             found, _, told = bridge(source, distance, axis, self.SIDE)
-            self.assertAlmostEqual(found / free, 1.0, delta=2.0e-3)
+            self.assertAlmostEqual(found / expected, 1.0, delta=2.0e-3)
             self.assertEqual(sum("periods are not known" in text for text in told), count, told)
 
     def test_removed_sites(self):
         """A removed site takes its moment away, not its area. Negative control: the rate for the area of the other sites."""
         temperature, axis, distance = 8.0, (0.0, 0.0, 1.0), 5.0
-        run = solve(SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic", vacancy_sites=[2]), temperature)
-        sites = [[float(i)] for i in (0, 1, 3, 4, 5)]
-        cluster = ref.SpinCluster(5, [(i, j, np.eye(3)) for i, j in ((0, 1), (2, 3), (3, 4), (4, 0))])
-        own = self.own(run, cluster, sites, 6.0, distance, axis, temperature, [[6.0, 0.0]])[0]
-        found = bridge(run, distance, axis, self.SIDE)[0]
-        self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
-        self.assertGreater(abs(found / (own * 6.0 / 5.0) - 1.0), 0.1)
+        ring = [[float(i)] for i in range(6)], [(i, (i + 1) % 6) for i in range(6)], 1.0, [[6.0, 0.0]]
+        sites, pairs, cells = triangular_strip(True)
+        for family, gone, options, (sites, pairs, area, periods) in (
+            ("heisenberg_xyz_chain", 2, {"n_sites": 6, "boundary": "periodic"}, ring),
+            ("triangular_2d", 4, {"l1": 2, "l2": 3, "bc_x": "open", "bc_y": "periodic"}, (sites, pairs, 0.5 * S3, [3 * cells[1]])),
+        ):
+            with self.subTest(family):
+                run = solve(SpinModelSpec(family, J=1.0, vacancy_sites=[gone], **options), temperature)
+                left = [i for i in range(6) if i != gone]
+                cluster = ref.SpinCluster(5, [(left.index(i), left.index(j), np.eye(3)) for i, j in pairs if gone not in (i, j)])
+                own = self.own(run, cluster, [sites[i] for i in left], 6.0 * area, distance, axis, temperature, periods)[0]
+                found = bridge(run, distance, axis, self.SIDE)[0]
+                self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
+                self.assertGreater(abs(found / (own * 6.0 / 5.0) - 1.0), 0.1)
 
     def test_layers(self):
         """
@@ -379,6 +392,23 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
                     found, _, told = bridge(SimpleNamespace(**source, observable="magnetic_moment"), distance, axis, side)
                     self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
                     self.assertEqual(sum("are on one line" in text for text in told), int(name.startswith("along")), told)
+
+    def test_both_ends_of_the_zone(self):
+        """
+        A list of wave vectors (with four decimals) that has both ends of the zone counts them once, for the sensor and for the nucleus. Neighbours
+        along the chain have a quarter of the correlation of a site with itself: S(q) = 1 + cos(q) / 2. Negative control: the mean over the list.
+        """
+        side, distance, axis, q = 3.0, 5.0, (0.3, 0.0, 1.0), np.linspace(-math.pi, math.pi, 13)
+        level, shape, ring = np.array([0.7, 0.4, 0.2]), 1.0 + 0.5 * np.cos(q), np.eye(12)
+        pairs = np.kron(ring + 0.25 * (np.roll(ring, 1, axis=0) + np.roll(ring, -1, axis=0)), np.diag(level))  # analytic: S(q) back in space
+        tensor = np.einsum("a,ab,q->abq", level, np.eye(3), shape)[None, ..., None]
+        source = {"q_vectors": np.round(q, 4)[:, None], "omegas_meV": np.zeros(1), "temperatures_K": np.array([5.0]), "sqw_tensor": tensor, "sqw_total": None}
+        sensor, nucleus, _ = bridge(SimpleNamespace(**source, observable="magnetic_moment"), distance, axis, side)
+        sites = side * np.outer(np.arange(12), [1.0, 0.0, 0.0])
+        own = rate_of_a_sensor(field_noise(sites, distance, axis, [[12.0 * side, 0.0]]), 12.0 * side**2, pairs)
+        self.assertAlmostEqual(sensor / own, 1.0, delta=2.0e-3)
+        self.assertAlmostEqual(nucleus / rate_of_a_nucleus([[(0, 1.5)]], pairs), 1.0, delta=1.0e-5)  # definition: 1.5 T / mu_B without bonds
+        self.assertGreater(abs(np.mean(shape) - 1.0), 0.03)
 
 
 class TestNuclei(unittest.TestCase):
@@ -552,12 +582,14 @@ class TestLattices(unittest.TestCase):
         rows += [("triangular_2d", {"cluster_preset": name}) for name in ("bernu_12", "tilted_21")]
         rows += [("kagome_2d", {"cluster_preset": name}) for name in ("kagome_36", "pw_36")]
         rows += [("tj_lattice", {"l1": 3, "l2": 2, "l3": 2, "bc_x": x, "bc_y": y, "n_elec": 4}) for x in ("open", "periodic") for y in ("open", "periodic")]
+        rows += [("tj_lattice", {"l1": 3, "l2": 2, "l3": 2, "bc_x": "periodic", "n_elec": 4, "vacancy_sites": (1, 6)})]
         for family, options in rows:
             with self.subTest(family=family, **options):
                 spec = SpinModelSpec(family, **options)
                 hamiltonian = thermo_dynamics._extract_purification_hamiltonian(spec, energy_scale_meV=1.0, compress_mpo=False)
                 positions, wave_vectors, _ = thermo_dynamics._extract_lattice_geometry(spec, hamiltonian.num_sites)
                 lattice = thermo_dynamics._lattice_of(spec, hamiltonian.num_sites, positions.shape[1])
+                self.assertEqual(lattice.sites, hamiltonian.num_sites + len(options.get("vacancy_sites", ())))
                 pairs = [b[:2] for b in spec.to_tj_model().hop_bonds] if family == "tj_lattice" else hamiltonian.two_site_ops_meV
                 steps = np.array([positions[j] - positions[i] for i, j in pairs])
                 images = np.zeros((1, positions.shape[1]))
@@ -569,6 +601,26 @@ class TestLattices(unittest.TestCase):
                     self.assertGreater(float(np.max(np.linalg.norm(steps, axis=1))), longest + 0.4)
                 turns = np.reshape([wave_vectors @ v / (2.0 * math.pi) for v in lattice.periods], -1)
                 np.testing.assert_allclose(turns, np.round(turns), atol=1.0e-9)  # the default wave vectors fit the periods
+
+    def test_crystal_graph(self):
+        """The supercells of `CrystalSpinGraph.from_unit_cell` state which of their ends are joined, and by which vector."""
+        cells = np.array([[1.0, 0.0], [0.3, 1.1]])
+        bonds = [(0, 0, (1, 0), 1.0), (0, 0, (0, 1), 0.6)]
+        for boundary, periods in (("periodic", [3.0 * cells[0], 2.0 * cells[1]]), (("open", "periodic"), [2.0 * cells[1]]), ("open", [])):
+            with self.subTest(boundary=boundary):
+                spec = eq.CrystalSpinGraph.from_unit_cell(cells, [[0.0, 0.0]], bonds, shape=(3, 2), bc=boundary).to_spec()
+                lattice = thermo_dynamics._lattice_of(spec, 6, 2)
+                np.testing.assert_allclose(np.reshape(lattice.periods, (-1, 2)), np.reshape(periods, (-1, 2)), atol=1.0e-12)
+                self.assertFalse(lattice.joined_ends)
+
+    def test_one_row(self):
+        """A single row of two t-J layers does not repeat itself across, also with the default periodic boundary there: no bond joins its images."""
+        for boundary, count in (("open", 0), ("periodic", 1)):
+            spec = SpinModelSpec("tj_lattice", l1=3, l2=1, l3=2, bc_x=boundary, n_elec=3)
+            self.assertEqual(spec.bc_y, "periodic")
+            positions = thermo_dynamics._extract_lattice_geometry(spec, 6)[0]
+            self.assertEqual(positions.shape, (6, 3))
+            self.assertEqual(len(thermo_dynamics._lattice_of(spec, 6, 3).periods), count)
 
 
 class TestRefusedInputs(unittest.TestCase):
