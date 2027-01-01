@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
 
 import equipoise as eq  # noqa: E402
-from equipoise import SpinModelSpec, thermo_dynamics  # noqa: E402
+from equipoise import SpinModelSpec, effective_models, thermo_dynamics  # noqa: E402
 from equipoise.lab import HAS_CPP  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver  # noqa: E402
 from test_wp64_dynamics_times import GAMMA_CU63, HBAR, spectrum  # noqa: E402
@@ -604,6 +604,52 @@ class TestTensorOfSpectra(unittest.TestCase):
             np.testing.assert_allclose(got[0, :, :, 0, k], whole * a, rtol=0, atol=1.0e-12 * np.abs(a).max() * times[-1])
 
 
+def dawson(x):
+    """Dawson function exp(-x^2) int_0^x exp(y^2) dy, the real part of a Gaussian line, to double precision (G. B. Rybicki, Comput. Phys. 3, 85 (1989))."""
+    x = np.asarray(x, dtype=float)
+    even = 2.0 * np.round(x / 0.4)
+    odd = np.arange(-41.0, 42.0, 2.0)
+    return np.sum(np.exp(-((x[..., None] - 0.2 * (even[..., None] + odd)) ** 2)) / (even[..., None] + odd), axis=-1) / math.sqrt(math.pi)
+
+
+def coupled_by_hand(cluster, positions, q, t, eta, exchange, frequencies):
+    """
+    Static chi_0(q), its part without the elastic line, and chi(q, w) and S(q, w) (n_w, 3, 3) of clusters coupled by J(q) = `exchange`, from the
+    levels of one cluster, in units of mu_B^2. With chi_0(w) = V^dag (G - w)^-1 s V for its lines at the gaps G (s is their sign), the response
+    of the coupled clusters is V^dag (G + s V J V^dag - w)^-1 s V: the eigenvalues of this matrix are their lines, Gaussians of the width eta.
+    """
+    levels, states = cluster.eigh()
+    p = np.exp(-(levels - levels[0]) / t)
+    p /= np.sum(p)
+    phases = np.exp(-1j * np.asarray(positions, dtype=float).reshape(cluster.n, -1) @ np.atleast_1d(q))
+    moments = [2.0 * sum(x * cluster.spin(i, a) for i, x in enumerate(phases)) / math.sqrt(cluster.n) for a in range(3)]
+    moments = np.array([states.conj().T @ m @ states for m in moments])
+    moments -= np.einsum("ann,n->a", moments, p)[:, None, None] * np.eye(levels.size)
+    gaps, drops = levels[None] - levels[:, None], p[:, None] - p[None]
+    moving = np.abs(gaps) > 1.0e-9
+    rest = np.einsum("anm,bnm,nm->ab", moments, moments.conj(), p[:, None] * ~moving)
+    moving &= np.abs(drops) > 1.0e-300
+    gap, sign = gaps[moving], np.sign(drops[moving])
+    v = (np.sqrt(np.abs(drops)) * moments)[:, moving].conj().T
+    lines, modes = np.linalg.eig(np.diag(gap) + sign[:, None] * (v @ exchange @ v.conj().T))
+    assert np.max(np.abs(lines.imag)) < 1.0e-6 and np.min(np.abs(lines.real)) > 1.0e-9  # not beyond the order
+    lines, parts = lines.real, np.einsum("am,mb->mab", v.conj().T @ modes, np.linalg.inv(modes) @ (sign[:, None] * v))
+    slow = np.einsum("la,lb,l->ab", v.conj(), v, sign / gap)
+    static = slow + rest / t
+    dressed = [np.linalg.solve(np.eye(3) + x @ exchange, x) for x in (static, slow)]
+    bell = lambda y: math.sqrt(2.0 * math.pi) / eta * np.exp(-0.5 * (y / eta) ** 2)  # noqa: E731
+    w, width = np.asarray(frequencies)[:, None], math.sqrt(2.0) * eta
+    chi = np.einsum("wm,mab->wab", 2.0 / width * dawson((lines - w) / width) + 0.5j * bell(w - lines), parts)
+    spectrum = np.einsum("wm,mab->wab", bell(w - lines) / -np.expm1(-np.maximum(lines / t, -700.0)), parts)
+    return static, slow, chi, spectrum + t * (dressed[0] - dressed[1]) * bell(w)[:, :, None]
+
+
+def stated_doubt(warnings):
+    """The error of S(q, w) of coupled clusters at low temperature that a warning states, as a part of the largest value; 0 without one."""
+    texts = [text for text in warnings if "next to w = 0, S(q, w) of the coupled clusters may be wrong" in text]
+    return max((float(text.split(" % of its largest value")[0].split()[-1]) / 100.0 for text in texts), default=0.0)
+
+
 class TestStaticSusceptibility(unittest.TestCase):
     """`chi_kubo_sum_rule_emu_per_mol` of the solvers that know only the correlations in time."""
 
@@ -662,7 +708,7 @@ class TestStaticSusceptibility(unittest.TestCase):
         own = np.array([[ref.kubo_susceptibility(cluster.eigh(), m, m, 1.0 / kt) / 3.0 for m in row] for row in moments])
         for more, named in (({"eta_broadening_meV": 0.4}, True), ({"eta_broadening_meV": 0.4, "t_max_meV_inv": 120.0}, False)):
             result, seen = solve("gates", spec, kt / KB, q_vectors=[[q] for q in q_points], omegas_meV=[0.0], **more)
-            chi, error = (np.einsum("aaq->qa", x[0]) for x in result._chi_static_tensor)
+            chi, error, _ = (np.einsum("aaq->qa", x[0]) for x in result._chi_static_tensor)
             coupled = eq.cluster_perturbation_susceptibility(result, [([3.0], 1.0e-9), ([-3.0], 1.0e-9)], g_tensor=2.0, strict=False)
             with self.subTest(**more):
                 self.assertEqual(any("are short for the temperature" in text for text in seen), named, seen)
@@ -758,10 +804,10 @@ class TestStaticSusceptibility(unittest.TestCase):
                         if route in ("exact", "symmetry"):  # one component alone is calculated in another way
                             single, _ = solve(route, spec, t * scale / KB, q_vectors=mesh, components=("z",), **more)
                             np.testing.assert_allclose(single.chi_kubo_sum_rule_emu_per_mol[0] / ref.CHI_EMU, [own[0, 2, 2].real], atol=limit * largest)
-        # From the broadened spectrum (a result that has only that), chi at q = pi is more than 10 % too large: negative control.
-        result._chi_static_tensor = None
-        former = eq.cluster_perturbation_susceptibility(result, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0).chi_bare_emu_per_mol[0] / ref.CHI_EMU
-        self.assertGreater(np.max(np.abs(former - own.real)), 0.05 * largest)
+        # Negative control: with the broadening of the spectrum, chi(w = 0) at q = pi is more than 5 % too large.
+        alone = eq.cluster_perturbation_susceptibility(result, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0)
+        broadened = alone.chi_dyn_cpt_ion_muB2_per_meV[0, ..., int(np.argmin(np.abs(result.omegas_meV)))]
+        self.assertGreater(np.max(np.abs(np.moveaxis(broadened, 2, 0).real - own.real)), 0.05 * largest)
         # Times that end too early for the temperature are named.
         short, _ = solve("symmetry", spec, 0.04 * scale / KB, q_vectors=mesh)
         coupled = eq.cluster_perturbation_susceptibility(short, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0, strict=False)
@@ -844,62 +890,161 @@ class TestStaticSusceptibility(unittest.TestCase):
         imaginary antisymmetric part, which brings the dimers closer to their order. Static and dynamical response against own matrices.
         """
         vector = lambda j, d: np.array([[j, d, 0.0], [-d, j, 0.0], [0.0, 0.0, j]])  # J S_i.S_j + D (S_i x S_j)_z
-        mesh, t, eta = np.array([-2.0, -0.9, 0.0, 0.9, 2.0]), 0.5, 0.15
-        frequencies = np.linspace(-7.0, 7.0, 701)
-        half = np.linspace(0.0, 7.0, 351)
-        u = np.linspace(0.0, 14.0, 1401)
-        gauss = np.exp(-u * u / 4.0) * np.where(u == 0.0, 0.5, 1.0) * 0.01
+        mesh, t, eta = np.array([-2.0, -0.9, 0.0, 0.9, 2.0]), 0.5, 0.03  # every level apart
+        lists = {
+            "all lines": (mesh, np.linspace(-7.0, 7.0, 281)),
+            "no negative ones": (mesh, np.linspace(0.0, 7.0, 141)),
+            "nor -q": (mesh[3:4], np.linspace(0.0, 7.0, 141)),
+            "a few": (mesh, np.array([1.2, 0.0, -0.3, 0.9])),
+            "one": (mesh, np.array([0.0])),
+        }
         for field in (0.0, 0.4):
             spec = SpinModelSpec(
-                "custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, vector(1.0, 0.5))], hz=field, site_positions=[[0.0], [1.0]]
+                "custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, vector(1.0, 1.0))], hz=field, site_positions=[[0.0], [1.0]]
             )  # fmt: skip
-            cluster = ref.SpinCluster(2, [(0, 1, vector(1.0, 0.5))], fields=(0.0, 0.0, field))
-            e, v = cluster.eigh()
-            p = np.exp(-e / t) / np.sum(np.exp(-e / t))
-            far = np.abs(e[None, :] - e[:, None]) > 1.0e-9
-            static, dynamical = np.zeros((5, 3, 3), dtype=complex), np.zeros((5, 3, 3, 701), dtype=complex)
-            for k, q in enumerate(mesh):
-                at_q = np.array([2.0 * v.conj().T @ (cluster.spin(0, a) + np.exp(-1j * q) * cluster.spin(1, a)) @ v for a in range(3)]) / math.sqrt(2.0)
-                pairs = np.einsum("anm,bnm->abnm", at_q, at_q.conj())
-                gaps = (e[None, :] - e[:, None])[far]
-                moved = pairs[:, :, far] * (p[:, None] - p[None, :])[far]
-                means = np.einsum("ann,n->a", at_q, p)
-                static[k] = np.sum(moved / gaps, axis=-1) + np.sum(pairs[:, :, ~far] * np.broadcast_to(p[:, None], far.shape)[~far], axis=-1) / t
-                static[k] -= np.outer(means, means.conj()) / t
-                x = (gaps[:, None] - frequencies[None, :]) / (math.sqrt(2.0) * eta)
-                principal = math.sqrt(2.0) / eta * 0.5 * (np.sin(x[..., None] * u) @ gauss)  # Dawson function: a Gaussian line
-                dynamical[k] = moved @ (principal + 1j * math.sqrt(0.5 * math.pi) / eta * np.exp(-(x**2)))
-            whole, _ = solve("exact", spec, t / KB, q_vectors=mesh[:, None], omegas_meV=frequencies, eta_broadening_meV=eta, t_max_meV_inv=60.0)
-            part, _ = solve("exact", spec, t / KB, q_vectors=mesh[:, None], omegas_meV=half, eta_broadening_meV=eta, t_max_meV_inv=60.0)
-            lonely, _ = solve("exact", spec, t / KB, q_vectors=mesh[3:4, None], omegas_meV=half, eta_broadening_meV=eta, t_max_meV_inv=60.0)
-            values = []
+            cluster = ref.SpinCluster(2, [(0, 1, vector(1.0, 1.0))], fields=(0.0, 0.0, field))
+            more = {"eta_broadening_meV": eta, "t_max_meV_inv": 200.0}
+            runs = {name: solve("exact", spec, t / KB, q_vectors=x[:, None], omegas_meV=w, **more)[0] for name, (x, w) in lists.items()}
             for j, d in ((1.0, 0.0), (0.8, 0.4), (0.8, -0.4)):
-                with self.subTest(field=field, j=j, d=d):
-                    between = [([2.0], vector(j, d)), ([-2.0], vector(j, d).T)]
-                    at_q = [(vector(j, d) * np.exp(1j * q) + vector(j, d).T * np.exp(-1j * q)) / 8.0 for q in mesh]  # bonds of length 1, for each spin
-                    roots = [(w * np.sqrt(s)) @ w.conj().T for s, w in (np.linalg.eigh(x) for x in static)]
-                    own = [np.max(np.linalg.eigvalsh(-r @ x @ r)) for r, x in zip(roots, at_q)]
-                    found = eq.cluster_perturbation_susceptibility(whole, between, g_tensor=2.0)
-                    self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], max(own), places=8)
-                    self.assertEqual(found.ordering_q_index_vs_T[0], int(np.argmax(own)))
-                    values.append(max(own))
-                    dressed = [np.linalg.solve(np.eye(3) + x @ y, x) for x, y in zip(static, at_q)]
-                    np.testing.assert_allclose(found.chi_cpt_emu_per_mol[0] / ref.CHI_EMU, np.real(dressed), atol=1.0e-8)
-                    exact = np.stack([[np.linalg.solve(np.eye(3) + x[..., w] @ y, x[..., w]) for w in range(701)] for x, y in zip(dynamical, at_q)])
-                    size = np.max(np.abs(exact))
-                    spectrum = lambda r: np.moveaxis(r.chi_dyn_cpt_ion_muB2_per_meV[0], 2, 0).transpose(0, 3, 1, 2)
-                    np.testing.assert_allclose(spectrum(found), exact, atol=2.0e-3 * size)
-                    # Without negative frequencies, chi''(q, -w) comes from -q.
-                    found = eq.cluster_perturbation_susceptibility(part, between, g_tensor=2.0)
-                    np.testing.assert_allclose(spectrum(found), exact[:, 350:], atol=2.0e-3 * size)
-                    self.assertFalse(any("inversion center" in text for text in found.warnings), found.warnings)
-                    # It is not known if the run has no -q: a warning.
-                    found = eq.cluster_perturbation_susceptibility(lonely, between, g_tensor=2.0)
-                    self.assertGreater(np.max(np.abs(spectrum(found)[0] - exact[3, 350:])), 0.05 * np.max(np.abs(exact[3, 350:])))
-                    self.assertTrue(any("inversion center" in text for text in found.warnings), found.warnings)
-            # Negative control: with the real part only, the coupled dimers look further away from their order.
-            real = max(float(np.max(np.linalg.eigvalsh(-x.real * math.cos(q) / 4.0))) for q, x in zip(mesh, static))
-            self.assertGreater(values[0], 1.02 * real)
+                between = [([2.0], vector(j, d)), ([-2.0], vector(j, d).T)]
+                for name, (points, frequencies) in lists.items():
+                    with self.subTest(field=field, j=j, d=d, frequencies=name):
+                        at_q = [(vector(j, d) * np.exp(1j * q) + vector(j, d).T * np.exp(-1j * q)) / 8.0 for q in points]  # bonds of length 1, for each spin
+                        own = [coupled_by_hand(cluster, [0.0, 1.0], q, t, eta, x, frequencies) for q, x in zip(points, at_q)]
+                        roots = [(w * np.sqrt(x)) @ w.conj().T for x, w in (np.linalg.eigh(x[0]) for x in own)]
+                        values = [np.max(np.linalg.eigvalsh(-r @ x @ r)) for r, x in zip(roots, at_q)]
+                        found = eq.cluster_perturbation_susceptibility(runs[name], between, g_tensor=2.0)
+                        self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], max(values), places=8)
+                        self.assertEqual(found.ordering_q_index_vs_T[0], int(np.argmax(values)))
+                        dressed = [np.linalg.solve(np.eye(3) + x[0] @ y, x[0]) for x, y in zip(own, at_q)]
+                        np.testing.assert_allclose(found.chi_cpt_emu_per_mol[0] / ref.CHI_EMU, np.real(dressed), atol=1.0e-8)
+                        for k, values_of_the_run in ((2, found.chi_dyn_cpt_ion_muB2_per_meV), (3, found.sqw_cpt_tensor_muB2_per_meV)):
+                            exact = np.array([x[k] for x in own])
+                            np.testing.assert_allclose(values_of_the_run[0].transpose(2, 3, 0, 1), exact, atol=1.0e-4 * np.max(np.abs(exact)))
+                        # Negative control: with the real part only, the coupled dimers look further away from their order.
+                        if name == "all lines" and d == 0.0:
+                            real = max(float(np.max(np.linalg.eigvalsh(-x[0].real * math.cos(q) / 4.0))) for q, x in zip(points, own))
+                            self.assertGreater(max(values), 1.02 * real)
+
+    def test_random_coupled_clusters(self):
+        """
+        Two or three spins with any exchange, in a line or a plane, with and without a field, coupled by any exchange between two named sites, far
+        from and close to their order, at high and low temperature: against the lines of the coupled clusters from own levels.
+        """
+        rng = np.random.default_rng(5)
+        for case in range(12):
+            n, size = 2 + case % 2, 1 + case // 2 % 2
+            field = 0.0 if case % 8 < 4 else 0.5
+            bonds = [(i, i + 1, 0.25 * rng.normal(size=(3, 3)) + np.diag(rng.uniform(0.5, 1.5, size=3))) for i in range(n - 1)]
+            cluster = ref.SpinCluster(n, bonds, fields=(0.0, 0.0, field))
+            eta, q = rng.uniform(0.05, 0.35), rng.uniform(-3.0, 3.0, size=size)
+            t = rng.uniform(0.1, 2.0) if case < 8 else rng.uniform(0.001, 0.05)
+            places = np.array([[i + 0.1 * (i == 1), 0.3 * (i == 1)][:size] for i in range(n)])
+            a, b = (int(i) for i in rng.integers(0, n, size=2))
+            step, j = np.array([float(n), 0.0][:size]), rng.normal(size=(3, 3))
+            at_q = j * np.exp(1j * (step + places[b] - places[a]) @ q) / (4.0 * n)
+            at_q = at_q + at_q.conj().T
+            values, vectors = np.linalg.eigh(coupled_by_hand(cluster, places, q, t, eta, 0.0 * at_q, [0.0])[0])
+            root = (vectors * np.sqrt(np.maximum(values, 0.0))) @ vectors.conj().T
+            share = rng.uniform(0.2, 0.9)  # of the coupling that orders the clusters
+            strength = share / np.max(np.linalg.eigvalsh(-root @ at_q @ root))
+            frequencies = rng.permutation(np.concatenate([[0.0], rng.uniform(-eta, eta, size=4), rng.uniform(-3.0, 3.0, size=25)]))
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=n, custom_bonds=bonds, hz=field, site_positions=places.tolist())
+            static, slow, chi, lines = coupled_by_hand(cluster, places, q, t, eta, strength * at_q, frequencies)
+            for window in (6.0, 2.6):  # the default one is 2.6 / eta
+                result, _ = solve("exact", spec, t / KB, q_vectors=[q], omegas_meV=frequencies, eta_broadening_meV=eta, t_max_meV_inv=window / eta)
+                found = eq.cluster_perturbation_susceptibility(result, [(step, strength * j, a, b), (-step, strength * j.T, b, a)], g_tensor=2.0)
+                with self.subTest(case=case, window=window, eta=eta, t=t, q=q, sites=(a, b), share=share):
+                    self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], share, places=8)
+                    np.testing.assert_allclose(result._chi_static_tensor[0][0, :, :, 0], static, atol=1.0e-9 * np.max(np.abs(static)))
+                    np.testing.assert_allclose(result._chi_static_tensor[2][0, :, :, 0], slow, atol=1.0e-9 * np.max(np.abs(static)))
+                    # The end of the window leaves exp(-(eta t_max)^2 / 2) of a line, 3 % for the default one. At low temperature, the thermal
+                    # factor of lines next to w = 0 needs longer times: an error above 5 % is stated.
+                    limit, doubt = 1.0e-4 if window > 3.0 else 0.03, stated_doubt(found.warnings)
+                    self.assertTrue(t < 0.06 or doubt == 0.0, found.warnings)
+                    low = max(0.05, 1.1 * doubt) if t < 0.06 else limit
+                    for values, own, allowed in ((found.chi_dyn_cpt_ion_muB2_per_meV, chi, limit), (found.sqw_cpt_tensor_muB2_per_meV, lines, low)):
+                        np.testing.assert_allclose(np.moveaxis(values[0, :, :, 0], -1, 0), own, atol=allowed * np.max(np.abs(own)))
+
+    def test_spectrum_of_coupled_clusters(self):
+        """
+        Dimers side by side, at a q between 0 and pi, where both the triplets at rest and the gap of 1 meV contribute. chi_0(w) = 2 A / (1 - w^2)
+        gives the coupled dimers one line at E = sqrt(1 + 2 A J(q)) with the weight A / E, the width of the run and its own thermal factor, and an
+        elastic line with the weight T [chi - chi(w -> 0)]. Every frequency has the same value on any list.
+        """
+        dimer = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0, 0.0], [1.0, 0.0]])
+        wide = np.linspace(-4.0, 4.0, 801)
+        lists = {"all": wide, "no negative ones": wide[400:], "without the lines": wide[420:450], "any order": wide[::-7], "one": wide[400:401]}
+        rows = (  # temperature, q, broadening, part of the coupling that orders the dimers, eta * t_max; None: the default of 2.6 and 0.325 meV
+            (1.0, 1.5, 0.05, 0.3, 6.0), (1.0, 1.5, 0.05, 0.95, 6.0), (0.5, 2.0, 0.15, 0.6, 6.0), (1.0, 2.5, 0.15, -2.0, 6.0), (1.0, 1.5, 0.325, 0.5, 6.0),
+            (0.05, 2.5, 0.325, 0.9, 6.0), (1.0, 2.5, None, 0.3, 2.6), (0.2, 3.1, None, 0.95, 2.6), (0.2, 3.1, None, 0.999, 2.6), (0.02, 2.0, None, 0.6, 2.6),
+            (1.0e-6, 2.5, None, 0.8, 2.6), (40.0, 1.0, None, 0.5, 2.6),
+            (0.45 / (2.0 * math.pi), 2.0, 0.15, 0.5, 6.0),  # a pole of the thermal factor lies at the height of the contour
+        )  # fmt: skip
+        for t, q, given, part, window in rows:
+            eta = given or 0.325
+            x = math.exp(-1.0 / t)
+            states = 1.0 + 3.0 * x
+            at_rest, strength = 2.0 * (1.0 + math.cos(q)) * x / states, (1.0 - math.cos(q)) * (1.0 - x) / states  # analytic, mu_B^2
+            static = 2.0 * strength + at_rest / t
+            exchange = -part / static  # J(q) for each spin and mu_B^2: two neighbours side by side at q_y = pi
+            energy = math.sqrt(1.0 + 2.0 * strength * exchange)
+            weight = t * (static / (1.0 + static * exchange) - 2.0 * strength / (1.0 + 2.0 * strength * exchange))
+            bell = lambda w: math.sqrt(2.0 * math.pi) / eta * np.exp(-0.5 * (w / eta) ** 2)  # noqa: E731
+            thermal = lambda e: 0.0 if e < -700.0 * t else -1.0 / math.expm1(-e / t)  # noqa: E731
+            spectrum = lambda w: strength / energy * (bell(w - energy) * thermal(energy) - bell(w + energy) * thermal(-energy)) + weight * bell(w)  # noqa: E731
+            dissipation = lambda w: 0.5 * strength / energy * (bell(w - energy) - bell(w + energy))  # noqa: E731
+            most, limit = np.max(spectrum(wide)), 1.0e-4 if window > 3.0 else 0.03
+            if (t, part) == (1.0, 0.3) and given:  # negative controls: the thermal factor of the old line, and only one factor of the elastic line
+                self.assertGreater(abs(thermal(1.0) / thermal(energy) - 1.0), 0.05)
+                self.assertGreater(abs(at_rest / (1.0 + static * exchange) / weight - 1.0), 0.05)
+            options = {} if given is None else {"eta_broadening_meV": eta, "t_max_meV_inv": window / eta}
+            between = -4.0 * exchange  # for each dimer: two neighbours, four spins and moments of 2 mu_B
+            for name, frequencies in lists.items():
+                with self.subTest(t=t, q=q, eta=eta, part=part, frequencies=name):
+                    result, _ = solve("exact", dimer, t / KB, q_vectors=[[q, math.pi]], omegas_meV=frequencies, **options)
+                    found = eq.cluster_perturbation_susceptibility(result, [([0.0, 1.0], between), ([0.0, -1.0], between)], g_tensor=2.0)
+                    self.assertAlmostEqual(result.eta_broadening_meV, eta, places=9)
+                    self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], part, places=6)
+                    doubt = stated_doubt(found.warnings)  # only at low temperature
+                    self.assertTrue(t < 0.06 or doubt == 0.0, found.warnings)
+                    self.assertEqual(len(found.warnings), 1 + (doubt > 0.0))  # the one on the sites of the cluster comes always
+                    low = max(0.05, 1.1 * doubt) if t < 0.06 else limit
+                    for own, values, allowed in (
+                        (spectrum, found.sqw_cpt_tensor_muB2_per_meV, low), (dissipation, found.chi_dyn_cpt_ion_muB2_per_meV.imag, limit),
+                    ):  # fmt: skip
+                        np.testing.assert_allclose(values[0, :, :, 0], own(frequencies) * np.eye(3)[:, :, None], atol=allowed * most)
+        # Without a coupling, S(q, w) is that of the run.
+        ring = SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic")
+        for frequencies in (None, np.linspace(0.0, 5.0, 101), np.concatenate([np.linspace(-3.0, 0.0, 61), np.linspace(0.02, 3.0, 150)])):
+            result, _ = solve("exact", ring, 0.5 / KB, q_vectors=[[math.pi / 3.0], [math.pi]], omegas_meV=frequencies)
+            self.assertLess(np.min(np.abs(result.omegas_meV)), 1.0e-12)
+            found = eq.cluster_perturbation_susceptibility(result, [([6.0], 1.0e-10), ([-6.0], 1.0e-10)], g_tensor=2.0)
+            np.testing.assert_allclose(found.sqw_cpt_tensor_muB2_per_meV, result.sqw_tensor, atol=1.0e-8 * np.max(np.abs(result.sqw_tensor)))
+
+    def test_spectrum_of_coupled_clusters_from_times_alone(self):
+        """
+        The other solvers know chi(w -> 0) only from their times: it is right to a few per cent, never above the static susceptibility, and the
+        spectrum of the coupled clusters is as good as that of the run.
+        """
+        vector = np.array([[1.0, 0.4, 0.0], [-0.4, 1.0, 0.0], [0.0, 0.0, 1.0]])
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, vector)], hz=0.3, site_positions=[[0.0], [1.0]])
+        cluster = ref.SpinCluster(2, [(0, 1, vector)], fields=(0.0, 0.0, 0.3))
+        q, eta = 2.0, 0.325
+        for t in (0.5, 2.0):
+            at_q = -0.5 * np.eye(3) * math.cos(q) / -4.0  # J' = 0.5 meV from end to end, 2 J' cos(q) / 2 spins / g^2
+            own = coupled_by_hand(cluster, [0.0, 1.0], q, t, eta, at_q, np.linspace(-4.0, 4.0, 81))
+            for route, more in (("symmetry", {}), ("gates", {"source_sites": "all"})) if HAS_CPP else (("symmetry", {}),):
+                with self.subTest(route=route, t=t):
+                    options = {"omegas_meV": np.linspace(-4.0, 4.0, 81), "eta_broadening_meV": eta, "t_max_meV_inv": 4.0 / eta}
+                    result, _ = solve(route, spec, t / KB, q_vectors=[[q]], **options, **more)
+                    static, _, slow = (x[0, :, :, 0] for x in result._chi_static_tensor)
+                    np.testing.assert_allclose(static, own[0], atol=1.0e-3 * np.max(np.abs(own[0])))
+                    np.testing.assert_allclose(slow, own[1], atol=0.05 * np.max(np.abs(own[1])))
+                    self.assertGreaterEqual(np.min(np.linalg.eigvalsh(static - slow)), -1.0e-9)
+                    found = eq.cluster_perturbation_susceptibility(result, [([2.0], 0.5), ([-2.0], 0.5)], g_tensor=2.0)
+                    for values, exact in ((found.chi_dyn_cpt_ion_muB2_per_meV, own[2]), (found.sqw_cpt_tensor_muB2_per_meV, own[3])):
+                        np.testing.assert_allclose(np.moveaxis(values[0, :, :, 0], -1, 0), exact, atol=2.0e-3 * np.max(np.abs(exact)))
 
     def test_cluster_perturbation_theory_knows_only_the_q_points_of_the_run(self):
         """chi_0 of a dimer at q = pi is not that at q = 0."""
@@ -907,41 +1052,16 @@ class TestStaticSusceptibility(unittest.TestCase):
         bonds = [([2.0], 0.1), ([-2.0], 0.1)]
         x = math.exp(-1.0)  # J = k_B T
         staggered, uniform = 4.0 * (1.0 - x) / (1.0 + 3.0 * x), 4.0 * x / (1.0 + 3.0 * x)  # analytic, mu_B^2 / meV for each spin
-        for omegas in (None, [0.0]):  # the static part needs no frequencies
+        for omegas in (None, [0.0]):
             with self.subTest(omegas=omegas):
                 result, _ = solve("exact", dimer, 1.0 / KB, q_vectors=[[0.0], [math.pi]], omegas_meV=omegas)
                 planar = [([x, 0.0], j) for (x,), j in bonds]
                 found = eq.cluster_perturbation_susceptibility(result, planar, g_tensor=2.0, q_vectors=[[0.0, 0.0], [math.pi, 0.0]])
                 np.testing.assert_allclose(found.chi_bare_emu_per_mol[0, :, 2, 2] / ref.CHI_EMU, [uniform, staggered], rtol=1.0e-9)
-                self.assertEqual(found.chi_dyn_cpt_ion_muB2_per_meV is None, omegas is not None)
+                self.assertEqual(found.chi_dyn_cpt_ion_muB2_per_meV.shape, (1, 3, 3, 2, 241 if omegas is None else 1))
         for others in ([[0.0]], [[0.0], [1.0]], [[math.pi], [0.0]], [[0.0], [1.0], [math.pi]]):
             with self.subTest(others=others), self.assertRaisesRegex(ValueError, "differ from those of the dynamics run"):
                 eq.cluster_perturbation_susceptibility(result, bonds, g_tensor=2.0, q_vectors=others)
-
-    def test_dynamics_close_to_the_ordering_of_coupled_clusters(self):
-        """
-        Dimers with J = 1 meV, coupled almost up to their order: the default broadening alone crosses the instability, and no dynamical
-        response is given. With a narrow one its value at zero frequency is the static susceptibility.
-        """
-        dimer = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0], [1.0]])
-        t = 0.2
-        x = math.exp(-1.0 / t)
-        chi = 4.0 * (1.0 - x) / (1.0 + 3.0 * x)  # at q = pi, analytic
-        for share, narrow in ((0.6, False), (0.95, False), (0.95, True)):
-            with self.subTest(share=share, narrow=narrow):
-                more = {"eta_broadening_meV": 0.05, "t_max_meV_inv": 100.0, "omegas_meV": np.linspace(-3.0, 3.0, 601)} if narrow else {}
-                result, _ = solve("exact", dimer, t / KB, q_vectors=[[0.0], [math.pi]], **more)
-                strength = share / chi * 4.0  # J(pi) = -2 J' / 2 spins / g^2 = -share / chi
-                found = eq.cluster_perturbation_susceptibility(result, [([2.0], strength), ([-2.0], strength)], g_tensor=2.0)
-                self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], share, places=9)
-                self.assertTrue(found.is_paramagnetic_stable)
-                given = found.chi_dyn_cpt_ion_muB2_per_meV is not None
-                self.assertEqual(given, share < 0.9 or narrow)
-                self.assertEqual(any("No dynamical response" in text for text in found.warnings), not given, found.warnings)
-                if narrow:
-                    at_zero = found.chi_dyn_cpt_ion_muB2_per_meV[0, 2, 2, 1, 300].real  # at frequency zero and q = pi
-                    raised = 1.0 + (0.05 / 1.0) ** 2  # a Gaussian line at 1 meV: 1 + (eta / E)^2 + ...
-                    self.assertAlmostEqual(at_zero / (chi * raised / (1.0 - share * raised)), 1.0, delta=2.0e-3)
 
     def test_chosen_source_sites(self):
         """

@@ -91,7 +91,7 @@
 ## 6. 有効模型の実測収束監査（`LimitCertificate`）とイオンあたり規格化 CPT/RPA
 
 - **実測収束次数の監査（`EffectiveModel` / `LimitCertificate`）**：有限個の小クラスタ ED 残差から対数回帰指数 $p_{\mathrm{emp}}$ と演算子引き戻し誤差を評価する機構は、数学的な意味での収束証明ではなく**検証した有限サイズ・有限パラメータ範囲における経験的収束検証（実測収束次数の監査）**です（例：周期 Anderson $\to$ 近藤格子で $U_f / t = 48$ でも約 $10\%$ 残る近藤相関残差を明示警告）。
-- **イオンあたり規格化 CPT / RPA（`cluster_perturbation_susceptibility`）**：1 イオンあたりのモル帯磁率 $\boldsymbol{\chi}_0^{\mathrm{ion}}$ と整合するよう、クラスタ間結合行列 $\mathbf{J}_{\mathrm{cluster}}(\mathbf{q})$ をクラスタ内磁性イオン数 $N_{\mathrm{cluster}}$（`result.num_sites` から自動取得）で割る規格化（`bonds_normalization="per_cluster"`）を標準とし（8 サイト周期交替二量体鎖 ED と $10\text{–}60\text{ K}$ で相対誤差 $\le 0.12\%$ で一致）、Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を `ProjectionRefusalError` で拒否します。
+- **イオンあたり規格化 CPT / RPA（`cluster_perturbation_susceptibility`）**：1 イオンあたりのモル帯磁率 $\boldsymbol{\chi}_0^{\mathrm{ion}}$ と整合するよう、クラスタ間結合行列 $\mathbf{J}_{\mathrm{cluster}}(\mathbf{q})$ をクラスタ内磁性イオン数 $N_{\mathrm{cluster}}$（`result.num_sites` から自動取得）で割る規格化（`bonds_normalization="per_cluster"`）を標準とし（8 サイト周期交替二量体鎖 ED と $10\text{–}60\text{ K}$ で相対誤差 $\le 0.12\%$ で一致）、Stoner 不安定 $\lambda_{\max}(T) \ge 1$ を `ProjectionRefusalError` で拒否します。動的な計算の結果を渡すと、広げる前の応答に結合を入れ、つながったクラスターの線を、それぞれのエネルギーで、渡した計算の線幅と熱因子を使って広げます。2 スピンと 3 スピンの無作為なクラスターの $\chi(\mathbf{q},\omega)$ と $S(\mathbf{q},\omega)$ は、つながった系の固有値から求めた値と、最大値の $10^{-4}$ 以内で一致します（$\eta\,t_{\max} = 6$ のとき。既定の時間では 3 % 以内）。$T \approx 0.05\,J$ より低温で秩序に近いときは、$\omega = 0$ のまわりの $S$ に長い時間の幅が要ります。誤差が 5 % を超えうるときは警告します。
 
 ---
 

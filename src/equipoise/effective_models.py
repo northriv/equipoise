@@ -71,6 +71,7 @@ from .single_ion import (
     project_low_energy_multiplet,
     solve_single_ion,
 )
+from .thermo_dynamics import _project_hermitian_3x3_psd, _response_in_time, _steps_of_the_times
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
@@ -1356,75 +1357,84 @@ class ClusterPerturbationResult:
         }
 
 
-def _kramers_kronig_real_from_imag_grid(
-    omegas: np.ndarray, chi_imag_w: np.ndarray, chi_imag_at_minus_w: np.ndarray | None = None
-) -> np.ndarray:
-    """
-    Hilbert / Kramers-Kronig principal-value transform on a uniform or general `omegas` grid:
-        `chi'(w_i) = (1 / pi) P int dw' chi''(w') / (w' - w_i)`
-    evaluated via singularity-subtracted trapezoidal quadrature (`[chi''(w') - chi''(w_i)] / (w' - w_i)`).
-    When `omegas` covers `w >= 0` or has a shorter negative tail than positive tail (`w_min > -w_max`), the missing part is taken from
-    the positive side: from `chi_imag_at_minus_w`, the values of `chi''(-w)` at the points `omegas`, or without them as
-    `chi''(-w) = -conj(chi''(w))`, which holds for a real `chi''` and, at a single q, for a cluster with an inversion center.
-    """
-    orig_shape = chi_imag_w.shape
-    n_w_orig = int(omegas.size)
-    mirrored = False
-    w_min_orig = float(omegas[0]) if n_w_orig > 0 else 0.0
-    w_max_orig = float(omegas[-1]) if n_w_orig > 0 else 0.0
-    if n_w_orig >= 2 and w_max_orig > 1.0e-12 and w_min_orig > -w_max_orig + 1.0e-6 * w_max_orig:
-        nonneg_mask = omegas >= -1.0e-12
-        pos_mask = omegas > 1.0e-12
-        if np.any(pos_mask) and np.any(nonneg_mask):
-            # Only the part that is missing is mirrored
-            at_minus_w = -np.conj(chi_imag_w) if chi_imag_at_minus_w is None else chi_imag_at_minus_w
-            step_min = float(np.min(np.diff(omegas)))
-            tail = pos_mask & (-omegas < w_min_orig - 0.5 * step_min)
-            omegas_use = np.concatenate([-omegas[tail][::-1], omegas])
-            chi_use = np.concatenate([at_minus_w[..., tail][..., ::-1], chi_imag_w], axis=-1)
-            mirrored = True
-        else:
-            omegas_use = omegas
-            chi_use = chi_imag_w
-    else:
-        omegas_use = omegas
-        chi_use = chi_imag_w
+def _panels(start: float, end: float, size: float, largest: float) -> Tuple[np.ndarray, np.ndarray]:
+    """Gauss-Legendre nodes and weights on [start, end], in panels whose size doubles from `size` up to `largest`."""
+    edges = [start]
+    while edges[-1] < end:
+        edges.append(min(edges[-1] + min(size, largest), end))
+        size *= 2.0
+    x, w = np.polynomial.legendre.leggauss(10)
+    middle, half = 0.5 * np.add(edges[1:], edges[:-1])[:, None], 0.5 * np.diff(edges)[:, None]
+    return (middle + half * x).ravel(), (half * w).ravel()
 
-    n_w = int(omegas_use.size)
-    dw = np.gradient(omegas_use)
-    flat = chi_use.reshape(-1, n_w)
-    out = np.zeros_like(flat)
-    w_min, w_max = float(omegas_use[0]), float(omegas_use[-1])
-    slope = np.gradient(flat, omegas_use, axis=-1) if n_w >= 2 else np.zeros_like(flat)
-    for i in range(n_w):
-        wi = float(omegas_use[i])
-        diff_w = omegas_use - wi
-        safe = np.abs(diff_w) > 1.0e-12
-        num = flat - flat[:, i : i + 1]
-        quot = np.zeros_like(flat)
-        quot[:, safe] = num[:, safe] / diff_w[None, safe]
-        quot[:, i] = slope[:, i]  # limit of the quotient at w' = w_i
-        integral = quot @ dw
-        # Principal-value boundary log term: chi''(w_i) * ln |(w_max - w_i) / (w_i - w_min)|
-        d_hi = abs(w_max - wi)
-        d_lo = abs(wi - w_min)
-        if d_hi > 1.0e-12 and d_lo > 1.0e-12:
-            integral = integral + flat[:, i] * math.log(d_hi / d_lo)
-        out[:, i] = integral / math.pi
-    if mirrored:
-        if w_min_orig >= -1.0e-12:
-            out = out[:, -n_w_orig:]
-        else:
-            out_orig = np.empty((flat.shape[0], n_w_orig), dtype=out.dtype)
-            for row_i in range(flat.shape[0]):
-                if np.iscomplexobj(out):
-                    out_orig[row_i] = np.interp(omegas, omegas_use, out[row_i].real) + 1j * np.interp(
-                        omegas, omegas_use, out[row_i].imag
-                    )
-                else:
-                    out_orig[row_i] = np.interp(omegas, omegas_use, out[row_i])
-            out = out_orig
-    return out.reshape(orig_shape)
+
+def _dynamics_of_coupled_clusters(run: Any, exchange: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    `chi(q, w; T)` and `S(q, w; T)` of coupled clusters, both of shape `(n_T, 3, 3, n_q, n_omega)`, from a dynamics run of one cluster and
+    `exchange`, `J(q)` of shape (n_q, 3, 3), and the doubt about `S` at each temperature, as a part of its largest value. Every value depends
+    on its own frequency alone.
+
+    The coupling moves the lines of the response without broadening, `D(z) = [1 + chi_0(z) J]^-1 chi_0(z)`. Each of them then gets the
+    Gaussian width `eta` of the run at its new place, and in `S = -i (D - D^dag) / (1 - exp(-w / T))` its own thermal factor. (With the
+    broadened `chi_0` in this formula, a line that leaves its old width becomes arbitrarily narrow.) As `D` is analytic above the real axis,
+    the integral over the frequencies of the lines is taken along `Im z = height`. The times of the run give `chi_0(z)` there, and the height
+    `eta^2 t_max` makes the error of their end smallest. `S` is the sum of `F = i [D(0) - D(z)] / (1 - exp(-z / T))`, of its Hermitian
+    conjugate, and of the elastic line, whose weight is `T [D_static - D(0)]`. The integral of F passes the poles `z = 2 pi i n T` below the
+    height. The change of `S` by the coupling is added to the spectrum of the run.
+
+    At low temperature, poles lie so low that `chi_0(z)` needs what comes after the last time. It is known to the second order in `z`; twice
+    the size of this second term in `S` is the doubt. On 900 random coupled clusters that were not used to choose this (T = 1e-4 J to 3 J, up
+    to 0.97 of the coupling that orders them, eta * t_max = 2.6 and 4) the error of `S` was below 5 % wherever the doubt was below 3 %, and
+    else below 1.1 times the doubt.
+    """
+    times, omegas, eta, one = run.times_meV_inv, run.omegas_meV, float(run.eta_broadening_meV), np.eye(3)
+    last = float(times[-1])
+    static, moving = (np.moveaxis(run._chi_static_tensor[k], 3, 1) for k in (0, 2))  # chi_static and chi(w -> 0), (n_T, n_q, 3, 3)
+    static_change, moving_change = (np.linalg.solve(one + x @ exchange, x) - x for x in (static, moving))
+    response = _response_in_time(run.wightman_tensor_qt, run._wightman_tensor_neg_qt) * _steps_of_the_times(times)
+    # The times after the last one add exp(-y t_max) [B - y int_(t_max)^inf B dt + ...] at z = i y, with B(t) = int_t^inf X ds. The integral of
+    # B over all times, int_0^inf t X dt, has no Hermitian part.
+    first_moment, smooth = (np.moveaxis(np.sum(response * times * f, axis=-1), 3, 1) for f in (1.0, np.cos(0.5 * math.pi * times / last) ** 2))
+    behind = moving - np.moveaxis(np.sum(response, axis=-1), 3, 1)
+    later = 0.5 * (smooth - np.swapaxes(smooth.conj(), -1, -2)) - last * behind - first_moment
+    chi, spectrum = np.zeros((*static.shape[:2], omegas.size, 3, 3), dtype=np.complex128), run.sqw_tensor.transpose(0, 3, 4, 1, 2).copy()
+    doubt = np.zeros(static.shape[0])
+    for ti, t in enumerate(KB_MEV_PER_K * run.temperatures_K):
+        first = 2.0 * math.pi * float(t)
+        best = eta * min(max(eta * last, 0.5), 3.0)
+        n = int(best / first)
+        height = min(max(best, (n + 0.25) * first if n else 0.0), (n + 0.75) * first)
+        poles, residues = first * np.arange(1, min(n, 400) + 1), np.full(min(n, 400), first)
+        if n > 400:  # the sum over the others as an integral
+            far, sizes = _panels(400.5 * first, (n + 0.5) * first, 100.0 * first, 0.5 * eta)
+            poles, residues = np.concatenate([poles, far]), np.concatenate([residues, sizes])
+        nodes, weights = _panels(0.0, float(np.max(np.abs(omegas))) + 9.0 * eta, float(t), 1.5 * eta)
+        nodes, weights = np.concatenate([-nodes[::-1], nodes]), np.concatenate([weights[::-1], weights])
+        for part in np.array_split(np.argsort(omegas), math.ceil(omegas.size / 128)):
+            w = omegas[part]
+            near = (nodes > w[0] - 9.0 * eta) & (nodes < w[-1] + 9.0 * eta)
+            x = nodes[near]
+            z = np.concatenate([x + 1.0j * height, 1.0j * poles])
+            bare = np.moveaxis(response[ti] @ np.exp(1.0j * np.outer(times, z)), (2, 3), (0, 1))  # (n_q, n_z, 3, 3)
+            bare[:, x.size :] += np.exp(-poles * last)[:, None, None] * behind[ti][:, None]
+            rough = bare[:, x.size :].copy()
+            rough = np.linalg.solve(one + rough @ exchange[:, None], rough) - rough
+            bare[:, x.size :] -= (poles * np.exp(-poles * last) / (1.0 + poles * last))[:, None, None] * later[ti][:, None]
+            dressed = np.linalg.solve(one + bare @ exchange[:, None], bare)
+            line = np.exp(-0.5 * ((w[:, None] - z) / eta) ** 2) / (math.sqrt(2.0 * math.pi) * eta)
+            line[:, : x.size] *= weights[near]
+            chi[ti][:, part] = np.moveaxis(np.tensordot(line[:, : x.size], dressed[:, : x.size], axes=(1, 1)), 0, 1)
+            empty = -x / t > 700.0
+            factor = np.where(empty, 0.0, -1.0j / np.expm1(np.where(empty, 1.0, -z[: x.size] / t)))
+            line *= np.concatenate([factor, -residues])
+            half = np.moveaxis(np.tensordot(line, moving_change[ti][:, None] - (dressed - bare), axes=(1, 1)), 0, 1)
+            elastic = math.sqrt(2.0 * math.pi) / eta * np.exp(-0.5 * (w / eta) ** 2) * float(t)
+            at_rest = elastic[:, None, None] * (static_change - moving_change)[ti][:, None]
+            spectrum[ti][:, part] += half + np.swapaxes(half.conj(), -1, -2) + at_rest
+            second = np.tensordot(line[:, x.size :], rough - (dressed - bare)[:, x.size :], axes=(1, 1))
+            doubt[ti] = max(doubt[ti], 4.0 * float(np.max(np.abs(second))))  # S holds it and its conjugate
+    doubt /= np.maximum(np.max(np.abs(spectrum), axis=(1, 2, 3, 4)), 1.0e-300)
+    return chi.transpose(0, 3, 4, 1, 2), _project_hermitian_3x3_psd(spectrum).transpose(0, 3, 4, 1, 2), doubt
 
 
 def _same_points(given: Any, known: Any) -> bool:
@@ -1526,17 +1536,16 @@ def cluster_perturbation_susceptibility(
       - `FiniteTDynamicsResult` (dressing **both** static `q`-resolved susceptibility AND full 3x3
         frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!).
         `q_vectors` are those of the run. The static part comes from the levels or times of the run, so it does not depend on the broadening
-        of the spectrum. Where this broadening alone crosses the ordering instability, no dynamical response is given.
+        of the spectrum. For the dynamical part, the formula above is used without broadening; each line of the coupled clusters then has
+        the width `eta_broadening_meV` of the run at its own energy, and in `S` its own thermal factor. The values at one frequency do not
+        depend on the other frequencies of the run. At low temperature and close to the ordering, `S` next to `w = 0` needs a long
+        `t_max_meV_inv`; a warning says so where it may be wrong by more than 5 %.
 
     The susceptibilities of the result (`chi_bare_emu_per_mol`, `chi_cpt_emu_per_mol`) are the real symmetric parts; the imaginary
     antisymmetric part of `chi_0(q)` enters the dressed response, the largest eigenvalue and the ordering temperature.
     """
-    # Resolve bare static (and optional dynamical) cluster susceptibility & cluster ion count N_cluster
-    dyn_omegas: np.ndarray | None = None
-    chi_im_33_tqw: np.ndarray | None = None
-    sqw_33_tqw: np.ndarray | None = None
-    dyn_eta: float = 0.1
-    static_of_the_run: Tuple[np.ndarray, np.ndarray] | None = None
+    # Resolve the bare static cluster susceptibility & cluster ion count N_cluster
+    run: Any = None  # a dynamics run, which gives the dynamical chi_0(q, w; T) too
     inferred_n_sites = int(getattr(cluster_chi_or_result, "num_sites", 1) or 1)
     n_cluster = int(cluster_num_sites) if cluster_num_sites is not None else max(1, inferred_n_sites)
     if n_cluster < 1:
@@ -1594,26 +1603,27 @@ def cluster_perturbation_susceptibility(
                         "anisotropic, or finite-field dimers without a full site-resolved chi_ab tensor."
                     )
                 dimer_staggered_delta_meV = e_sz_p2 - e_sz0
-    elif hasattr(cluster_chi_or_result, "chi_kubo_sum_rule_tensor_emu_per_mol") and (
-        cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol is not None
-    ):
-        temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
+    elif hasattr(cluster_chi_or_result, "chi_kubo_sum_rule_tensor_emu_per_mol"):
+        run = cluster_chi_or_result
+        if run._wightman_tensor_neg_qt is None:
+            raise ValueError(f"chi_0(q) has all three spin components, but the dynamics run has only {', '.join(run.components)}. Repeat it with all.")
+        temps = np.asarray(run.temperatures_K, dtype=np.float64).reshape(-1)
         if q_vectors is None:
-            q_vectors = cluster_chi_or_result.q_vectors
-        elif inferred_n_sites > 1 and not _same_points(q_vectors, cluster_chi_or_result.q_vectors):
+            q_vectors = run.q_vectors
+        elif not _same_points(q_vectors, run.q_vectors):
             raise ValueError(
                 "q_vectors differ from those of the dynamics run, and chi_0(q) of its cluster is known only there. "
                 "Leave q_vectors out, or repeat the run with these q_vectors."
             )
-        dyn_omegas = np.asarray(cluster_chi_or_result.omegas_meV, dtype=np.float64).reshape(-1)
-        dyn_eta = float(getattr(cluster_chi_or_result, "eta_broadening_meV", 0.1) or 0.1)
-        if cluster_chi_or_result.chi_imag_tensor is not None:
-            chi_im_33_tqw = np.asarray(cluster_chi_or_result.chi_imag_tensor, dtype=np.complex128)
-        if getattr(cluster_chi_or_result, "sqw_tensor", None) is not None:
-            sqw_33_tqw = np.asarray(cluster_chi_or_result.sqw_tensor, dtype=np.complex128)
-        static_of_the_run = getattr(cluster_chi_or_result, "_chi_static_tensor", None)
-        chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol, dtype=np.float64)
-        chi_bare_tq_mol = chi_q0_mol[:, None, :, :]
+        static, error, _ = run._chi_static_tensor  # from the levels or times of the run, without the broadening of its spectrum
+        chi_bare_tq_mol = CHI_ION_MEV_TO_EMU_PER_MOL * np.moveaxis(static, 3, 1)
+        relative = np.max(error, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(static), axis=(1, 2, 3)), 1.0e-300)
+        worst = int(np.argmax(relative))
+        if relative[worst] > 0.03:
+            warnings.append(
+                f"The times of the dynamics run are short for the temperature {float(temps[worst]):.4g} K: the static chi_0(q) may be wrong by "
+                f"{100.0 * float(relative[worst]):.0f} %. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
+            )
     else:
         if temperatures_K is None:
             raise ValueError("temperatures_K is required when passing a raw susceptibility ndarray.")
@@ -1707,7 +1717,7 @@ def cluster_perturbation_susceptibility(
 
     # Resolve intra-cluster site positions (N_cluster, sp_dim) before processing inter-cluster bonds
     raw_pos = getattr(cluster_chi_or_result, "site_positions", None)
-    if raw_pos is None and dyn_omegas is not None:
+    if raw_pos is None and run is not None:
         raw_pos = getattr(cluster_chi_or_result, "_site_positions", None)  # those of chi_0(q) of the run
     if (
         site_chi_arr is not None
@@ -1731,7 +1741,7 @@ def cluster_perturbation_susceptibility(
         pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
 
     pos_scale = max(float(np.max(np.linalg.norm(pos_mat, axis=1))), 1.0)
-    knows_q = dyn_omegas is not None and not use_sublattice_rpa and np.shape(raw_pos)[:1] == (n_cluster,)  # chi_0(q) of a dynamics run
+    knows_q = run is not None and not use_sublattice_rpa and np.shape(raw_pos)[:1] == (n_cluster,)  # chi_0(q) of a dynamics run
     if n_cluster > 1 and not (use_sublattice_rpa or knows_q) and any(len(bond) >= 4 for bond in inter_cluster_bonds):
         warnings.append(
             "The sites named in the bonds are not used: the cluster result has no site-resolved susceptibility. Each displacement is taken "
@@ -1776,98 +1786,6 @@ def cluster_perturbation_susceptibility(
     if j_tilde_sub_q is not None:
         j_tilde_sub_q = 0.5 * (j_tilde_sub_q + np.swapaxes(j_tilde_sub_q.conj(), -1, -2))
 
-    # A dynamics run knows its static q-resolved bare chi_0^{ion}(q; T), from its levels or times (used below). For a result that has only
-    # spectra it is reconstructed from chi''(q, w) via Kramers-Kronig (inelastic) + elastic/Curie weight from S(q, w) - S_inel(q, w) (NO q=0
-    # shift!), which is less exact: the broadening raises the part of lines at a few times its width.
-    chi_dyn_0_tqw: np.ndarray | None = None
-    sqw_elastic_tqw: np.ndarray | None = None
-    chi_static_ion: np.ndarray | None = None  # Hermitian in ab
-    chi_static_ion_from_kk: np.ndarray | None = None
-    if chi_im_33_tqw is not None and dyn_omegas is not None and dyn_omegas.size >= 2 and chi_im_33_tqw.shape[3] == n_q:
-        dw_med = float(np.median(np.abs(np.diff(dyn_omegas))))
-        if dw_med > 1.0 * dyn_eta:
-            warnings.append(
-                f"Coarse frequency grid (median step dw={dw_med:.4g} meV > eta={dyn_eta:.4g} meV): "
-                f"reconstructed {'static' if static_of_the_run is None else 'dynamical'} chi_0(q) may have quadrature error."
-            )
-        # Frequencies that the run does not have: chi''_ab(q, -w) = -chi''_ba(-q, w). Where -q is missing too, this is taken at q, as for a
-        # cluster with an inversion center.
-        partner = np.array([int(np.argmin(np.linalg.norm(qs + q, axis=1))) for q in qs])
-        has_partner = np.linalg.norm(qs[partner] + qs, axis=1) <= 1.0e-6
-        at_minus_w = -np.swapaxes(chi_im_33_tqw, 1, 2)[:, :, :, np.where(has_partner, partner, np.arange(n_q)), :]
-        alone = chi_im_33_tqw[:, :, :, ~has_partner][..., (dyn_omegas > 0.0) & (dyn_omegas > -dyn_omegas[0] + 1.0e-9)]
-        odd = float(np.max(np.abs(np.imag(alone - np.swapaxes(alone, 1, 2))), initial=0.0))
-        if odd > 0.02 * float(np.max(np.abs(chi_im_33_tqw))):
-            warnings.append(
-                f"The dynamics run has no frequencies below {float(dyn_omegas[0]):.4g} meV, and -q is not among its q_vectors. If the cluster has no "
-                "inversion center (for instance with a Dzyaloshinskii-Moriya exchange), the dynamical response is wrong. Repeat the run "
-                "with negative omegas_meV, or with -q among the q_vectors."
-            )
-        chi_re_tqw = _kramers_kronig_real_from_imag_grid(dyn_omegas, chi_im_33_tqw, at_minus_w)
-        chi_dyn_0_tqw = chi_re_tqw + 1.0j * chi_im_33_tqw
-        w0_idx = int(np.argmin(np.abs(dyn_omegas)))
-        chi_static_ion_from_kk = 0.5 * (chi_re_tqw[:, :, :, :, w0_idx] + np.swapaxes(chi_re_tqw[:, :, :, :, w0_idx].conj(), 1, 2))
-
-        # Extract per-q elastic/Curie weight directly from S(q, w) - S_inel(q, w)
-        chi_elastic_ion = np.zeros((n_t, 3, 3, n_q), dtype=np.complex128)
-        if sqw_33_tqw is not None and sqw_33_tqw.shape == chi_im_33_tqw.shape:
-            sqw_elastic_tqw = np.zeros_like(sqw_33_tqw)
-            dw = np.gradient(dyn_omegas)
-            w_el_cut = max(5.0 * dyn_eta, 2.5 * float(abs(dw[w0_idx])) if dw.size > 0 else 0.5)
-            el_mask = np.abs(dyn_omegas) <= w_el_cut
-            for ti in range(n_t):
-                beta = 1.0 / (KB_MEV_PER_K * float(temps[ti]))
-                bw = beta * dyn_omegas
-                # Compute inelastic S_inel(q, w) = 2 chi''(q, w) / (1 - exp(-beta w)) smoothly across w = 0
-                s_in = np.zeros_like(chi_im_33_tqw[ti])
-                for iw in range(dyn_omegas.size):
-                    bwi = float(bw[iw])
-                    if abs(bwi) <= 1.0e-6:
-                        continue
-                    elif bwi > 60.0:
-                        s_in[:, :, :, iw] = 2.0 * chi_im_33_tqw[ti, :, :, :, iw]
-                    elif bwi < -60.0:
-                        s_in[:, :, :, iw] = 0.0
-                    else:
-                        s_in[:, :, :, iw] = (2.0 / (1.0 - math.exp(-bwi))) * chi_im_33_tqw[ti, :, :, :, iw]
-                # Interpolate smooth inelastic background across w = 0
-                if abs(float(bw[w0_idx])) <= 1.0e-6:
-                    if 0 < w0_idx < dyn_omegas.size - 1:
-                        s_in[:, :, :, w0_idx] = 0.5 * (s_in[:, :, :, w0_idx - 1] + s_in[:, :, :, w0_idx + 1])
-                    elif w0_idx == 0 and dyn_omegas.size > 1:
-                        s_in[:, :, :, 0] = s_in[:, :, :, 1]
-                s_el_ti = sqw_33_tqw[ti] - s_in
-                sqw_elastic_tqw[ti] = s_el_ti
-                # Integrate elastic peak over |w| <= w_el_cut: chi_Curie = beta * int S_el(q, w) dw / (2 pi).
-                # When the negative grid does not reach -w_el_cut, mirror the symmetric w >= 0 half.
-                if (
-                    dyn_omegas.size >= 2
-                    and float(dyn_omegas[0]) > -w_el_cut + 1.0e-9
-                    and float(dyn_omegas[-1]) >= w_el_cut - 1.0e-9
-                ):
-                    pos_el = (dyn_omegas >= -1.0e-12) & (dyn_omegas <= w_el_cut)
-                    s_el_int = 2.0 * np.trapezoid(s_el_ti[:, :, :, pos_el], dyn_omegas[pos_el], axis=-1)
-                else:
-                    s_el_int = np.trapezoid(s_el_ti[:, :, :, el_mask], dyn_omegas[el_mask], axis=-1)
-                chi_el_ti = (beta / (2.0 * math.pi)) * 0.5 * (s_el_int + np.swapaxes(s_el_int.conj(), 0, 1))
-                # Clip tiny numerical negatives from inelastic tail subtraction
-                for iq in range(n_q):
-                    ew_e, ev_e = np.linalg.eigh(chi_el_ti[:, :, iq])
-                    chi_elastic_ion[ti, :, :, iq] = (ev_e * np.maximum(0.0, ew_e)[None, :]) @ ev_e.conj().T
-
-        chi_static_ion = chi_static_ion_from_kk + chi_elastic_ion
-
-    if static_of_the_run is not None and static_of_the_run[0].shape[3] == n_q:
-        chi_static_ion, error = static_of_the_run
-        relative = np.max(error, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(chi_static_ion), axis=(1, 2, 3)), 1.0e-300)
-        worst = int(np.argmax(relative))
-        if relative[worst] > 0.03:
-            warnings.append(
-                f"The times of the dynamics run are short for the temperature {float(temps[worst]):.4g} K: the static chi_0(q) may be wrong by "
-                f"{100.0 * float(relative[worst]):.0f} %. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
-            )
-    if chi_static_ion is not None:
-        chi_bare_tq_mol = CHI_ION_MEV_TO_EMU_PER_MOL * np.moveaxis(chi_static_ion, 3, 1)
     chi_0_ion = np.asarray(chi_bare_tq_mol, dtype=np.complex128) / CHI_ION_MEV_TO_EMU_PER_MOL
     chi_0_ion = 0.5 * (chi_0_ion + np.swapaxes(chi_0_ion.conj(), -1, -2))  # Hermitian: (n_T, n_q, 3, 3)
     chi_bare_tq_mol = np.array(np.real(chi_bare_tq_mol))
@@ -1999,56 +1917,17 @@ def cluster_perturbation_susceptibility(
         if strict:
             raise ProjectionRefusalError(msg)
 
-    # The broadening raises the dynamical chi_0 at low frequency, by up to 28 % for lines at about twice the broadening. Near the instability
-    # that alone would be enough to cross it, and the dressed spectrum would be wrong.
-    if stable and chi_dyn_0_tqw is not None and chi_static_ion_from_kk is not None:
-        broadened = np.array([max(_stoner_eigenvalue(chi_static_ion_from_kk[ti, :, :, iq], j_tilde_q[iq]) for iq in range(n_q)) for ti in range(n_t)])
-        worst = int(np.argmax(broadened))
-        if broadened[worst] >= 0.999999:
-            chi_dyn_0_tqw = None
-            warnings.append(
-                f"No dynamical response: at T = {float(temps[worst]):.4g} K, close to the ordering instability (lambda_max = {stoner_max[worst]:.3f}), "
-                f"the broadening of {dyn_eta:.3g} meV alone raises lambda_max to {broadened[worst]:.3f}. Repeat the run with a smaller "
-                "eta_broadening_meV and t_max_meV_inv >= 3 / eta_broadening_meV."
-            )
-
-    # Optional full 3x3 frequency-dependent CPT dressing & FDT S_{ab}^{CPT}(q, omega; T)
     chi_dyn_cpt: np.ndarray | None = None
     sqw_cpt: np.ndarray | None = None
-    if stable and chi_dyn_0_tqw is not None and dyn_omegas is not None:
-        n_w = int(dyn_omegas.size)
-        chi_dyn_cpt = np.zeros_like(chi_dyn_0_tqw)
-        sqw_cpt = np.zeros_like(chi_dyn_0_tqw)
-        betas = 1.0 / (KB_MEV_PER_K * temps)
-        for ti in range(n_t):
-            beta = float(betas[ti])
-            for iq in range(n_q):
-                jt = j_tilde_q[iq]
-                denom_stat = eye3 + chi_0_ion[ti, iq] @ jt
-                for iw in range(n_w):
-                    c0_w = chi_dyn_0_tqw[ti, :, :, iq, iw]
-                    c_cpt_w = np.linalg.solve(eye3 + c0_w @ jt, c0_w)
-                    chi_dyn_cpt[ti, :, :, iq, iw] = c_cpt_w
-                    # Dissipative Hermitian part: chi''_{CPT} = (1 / 2i) (chi_CPT - chi_CPT^dag)
-                    chi_im_w = -0.5j * (c_cpt_w - c_cpt_w.conj().T)
-                    wv = float(dyn_omegas[iw])
-                    bw = beta * wv
-                    if abs(bw) <= 1.0e-6:
-                        s_inel_w = np.zeros((3, 3), dtype=np.complex128)
-                    elif bw > 60.0:
-                        s_inel_w = 2.0 * chi_im_w
-                    elif bw < -60.0:
-                        s_inel_w = np.zeros((3, 3), dtype=np.complex128)
-                    else:
-                        s_inel_w = (2.0 / (1.0 - math.exp(-bw))) * chi_im_w
-                    # Preserve dressed elastic/quasielastic weight S_el^{CPT}(q, w) = [I + chi_0(q,0) J(q)]^{-1} S_el(q, w)
-                    if sqw_elastic_tqw is not None:
-                        s_el_dr = np.linalg.solve(denom_stat, sqw_elastic_tqw[ti, :, :, iq, iw])
-                        s_mat = s_inel_w + s_el_dr
-                    else:
-                        s_mat = s_inel_w
-                    ew_s, ev_s = np.linalg.eigh(0.5 * (s_mat + s_mat.conj().T))
-                    sqw_cpt[ti, :, :, iq, iw] = (ev_s * np.maximum(0.0, ew_s)[None, :]) @ ev_s.conj().T
+    if run is not None and stable:
+        chi_dyn_cpt, sqw_cpt, doubt = _dynamics_of_coupled_clusters(run, j_tilde_q)
+        worst = int(np.argmax(doubt))
+        if doubt[worst] > 0.03:
+            warnings.append(
+                f"The times of the dynamics run up to {float(run.times_meV_inv[-1]):.3g} meV^-1 are short for the temperature {float(temps[worst]):.4g} K: "
+                f"next to w = 0, S(q, w) of the coupled clusters may be wrong by {100.0 * float(doubt[worst]):.0f} % of its largest value. Use a "
+                "longer t_max_meV_inv."
+            )
 
     q0_idx = int(np.argmin(np.linalg.norm(qs, axis=1)))
     chi_q0 = chi_cpt_tq_mol[:, q0_idx, :, :]
@@ -2067,7 +1946,7 @@ def cluster_perturbation_susceptibility(
         ordering_q_index_vs_T=ord_q_idx,
         estimated_neel_temperature_K=t_neel,
         is_paramagnetic_stable=stable,
-        omegas_meV=dyn_omegas,
+        omegas_meV=(None if run is None else run.omegas_meV),
         chi_dyn_cpt_ion_muB2_per_meV=chi_dyn_cpt,
         sqw_cpt_tensor_muB2_per_meV=sqw_cpt,
         warnings=tuple(warnings),

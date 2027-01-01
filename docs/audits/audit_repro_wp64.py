@@ -683,6 +683,12 @@ def v42_15():
     r = run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, inner)], site_positions=[[0.], [1.]]), [T], method="exact_lehmann", source_sites="all", q_vectors=[[q], [-q]])
     d = abs(cluster_perturbation_susceptibility(r, [([2.], outer), ([-2.], outer.T)], g_tensor=2., strict=False).chi_cpt_emu_per_mol[0, 0]-want).max()/abs(want).max()
     if not d < 1e-6: bad.append(f"cluster perturbation theory, dimers with a DM exchange coupled end to end, J = {J:.2f} meV at T = {T:.1f} K: chi(q) differs by {100*d:.0f} %")
+    # The same dimers side by side at q = pi: weight of the elastic line of S(q, w) = T (chi of the static problem - chi at w -> 0), both of the coupled dimers
+    n += 1; jq = -2*f(.3, .5)*J*np.eye(3)/4; free = np.array([[np.sum(np.where(same, 0, kernel)*a*b.conj()) for b in m] for a in m]); w = np.linspace(-.3*J, .3*J, 121)
+    want = (KB*T*(np.linalg.solve(np.eye(3)+chi@jq, chi)-np.linalg.solve(np.eye(3)+free@jq, free)))[2, 2].real; w = np.concatenate([np.linspace(-4*J, -.31*J, 370), w, np.linspace(.31*J, 4*J, 370)])
+    r = run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, inner)], site_positions=[[0., 0.], [1., 0.]]), [T], method="exact_lehmann", source_sites="all", q_vectors=[[q, np.pi], [-q, -np.pi]], omegas_meV=w, eta_broadening_meV=.04*J, t_max_meV_inv=100./J)
+    near = abs(w) < .3*J; d = np.trapezoid(cluster_perturbation_susceptibility(r, [([0., 1.], -4*jq), ([0., -1.], -4*jq)], g_tensor=2., strict=False).sqw_cpt_tensor_muB2_per_meV[0, 2, 2, 0, near].real, w[near])/(2*np.pi)/want
+    if not abs(d-1) < .01: bad.append(f"cluster perturbation theory, dimers with a DM exchange side by side, J = {J:.2f} meV at T = {T:.1f} K: the elastic line has {d:.2f} of its weight")
     # chi of one chosen source site in fields of several directions: the times give <S_i(t) S_0> only, the Kubo formula needs <S_0(t) S_i> as well
     n += 1; J = f(.5, 2.); T = f(.4, .6)*J/KB; j = J*np.array([1.9, -.8]); h = J*np.array([[2.7, -2.2, -2.1], [1.2, 0., 1.7], [.9, -2.4, -.3]])*rng.uniform(.9, 1.1, (3, 3)); at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(2-i)))
     e, v = np.linalg.eigh(sum(j[i]*at(i, a)@at(i+1, a) for i in range(2) for a in S2)-sum(h[i, a]*at(i, S2[a]) for i in range(3) for a in range(3))); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()

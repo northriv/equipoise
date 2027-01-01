@@ -2725,6 +2725,7 @@ def run_tpq_dynamical_correlations(
         _period_vecs=period_vecs_tpq,
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
+        _wightman_tensor_neg_qt=gw_ten_neg_qt,
         _is_ti_cluster=is_ti_tpq,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

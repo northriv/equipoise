@@ -2272,9 +2272,11 @@ class FiniteTDynamicsResult:
     # Broadening of 1 / T1 and of the NV index. It is narrower than that of the spectrum where weak couplings decide the rate.
     nmr_eta_broadening_meV: float | None = None
     # With a default broadening: the weak couplings that matter for the relaxation rates (`_EnergyScales`), for the warning of `compute_nmr_t1`
-    _slow_couplings_meV: Tuple[float, float] | None = None
-    # Static susceptibility at every q (Hermitian in ab, without the Van Vleck part) and its estimated error, (n_T, 3, 3, n_q)
-    _chi_static_tensor: Tuple[np.ndarray, np.ndarray] | None = None
+    _slow_couplings_meV: Tuple[float, float, int] | None = None
+    # Static susceptibility at every q (Hermitian in ab, without the Van Vleck part), its estimated error, and its part without the elastic
+    # line (the limit w -> 0 of the response), each (n_T, 3, 3, n_q)
+    _chi_static_tensor: Tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    _wightman_tensor_neg_qt: np.ndarray | None = None  # C_{ab}(-q, t; T) in the shape of `wightman_tensor_qt`, for `_response_in_time`
 
     @property
     def _eta_of_the_rates(self) -> float:
@@ -2684,6 +2686,25 @@ def _tensor_spectrum(wightman_tensor_qt: np.ndarray, times_meV_inv: np.ndarray, 
     return _project_hermitian_3x3_psd(one_sided + np.swapaxes(one_sided.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
 
 
+def _steps_of_the_times(times_meV_inv: np.ndarray) -> np.ndarray:
+    """Weights of an integral from zero to the last time: trapezoids with Gregory's corrections at the ends (error of the order step^4)."""
+    n = int(times_meV_inv.size)
+    steps = np.full(n, float(times_meV_inv[1] - times_meV_inv[0]) if n > 1 else 0.5, dtype=np.float64)
+    if n > 6:
+        steps[[0, 1, 2, -3, -2, -1]] *= [3.0 / 8.0, 7.0 / 6.0, 23.0 / 24.0, 23.0 / 24.0, 7.0 / 6.0, 3.0 / 8.0]
+    elif n > 1:
+        steps[[0, -1]] *= 0.5
+    return steps
+
+
+def _response_in_time(wightman_tensor_qt: np.ndarray, wightman_tensor_neg_qt: np.ndarray) -> np.ndarray:
+    """
+    Response without broadening `X_{ab}(q, t; T) = i [C_{ab}(q, t) - C_{ab}(-q, t)^*]`, from `C(q, t)` and `C(-q, t)` of shape
+    `(n_T, 3, 3, n_q, n_times)`: `chi_{ab}(q, z) = int_0^inf dt exp(i z t) X_{ab}(q, t)` for `Im z > 0`.
+    """
+    return 1.0j * (wightman_tensor_qt - np.conj(wightman_tensor_neg_qt))
+
+
 def _wightman_tensor_time_to_frequency_spectra(
     *,
     wightman_tensor_qt: np.ndarray,  # (n_T, 3, 3, n_q, n_steps + 1) complex128
@@ -2694,7 +2715,7 @@ def _wightman_tensor_time_to_frequency_spectra(
     eta_meV: float,
     vv_tensor_emu_per_mol: np.ndarray,  # (3, 3) float64
     wightman_tensor_neg_qt: np.ndarray | None = None,  # optional exact C_{ab}(-q, t; T)
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, Tuple[np.ndarray, np.ndarray]]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
     Transforms the full 3x3 real-time physical greater correlation tensor
         `C_{ab}(q, t >= 0; T) = (1 / Z) Tr[e^{-beta H} dO_{q, a}(t) dO_{q, b}^dag(0)]`
@@ -2707,10 +2728,10 @@ def _wightman_tensor_time_to_frequency_spectra(
     half-endpoint trapezoidal Fourier integral — strictly Hermitian at every `(T, q, w)` and
     projected onto 3x3 Hermitian positive-semidefinite matrices `S(q, w; T) >= 0`!
 
-    `chi_static` holds the static susceptibility at every q, a Hermitian matrix in ab, and its estimated error, both `(n_T, 3, 3, n_q)`, in
-    the unit of the correlations per meV and without the Van Vleck part. Its imaginary part is not zero for clusters without inversion, for
-    instance with a Dzyaloshinskii-Moriya exchange. It comes from the times (`_static_susceptibility`), because the broadening of the
-    spectrum raises the part of lines at a few times its width, by up to 28 %.
+    `chi_static` holds the static susceptibility at every q, a Hermitian matrix in ab, its estimated error, and its part without the elastic
+    line, each `(n_T, 3, 3, n_q)`, in the unit of the correlations per meV and without the Van Vleck part. Its imaginary part is not zero
+    for clusters without inversion, for instance with a Dzyaloshinskii-Moriya exchange. It comes from the times (`_static_susceptibility`),
+    because the broadening of the spectrum raises the part of lines at a few times its width, by up to 28 %.
     """
     n_t, _, _, n_q, _ = wightman_tensor_qt.shape
 
@@ -2759,6 +2780,13 @@ def _wightman_tensor_time_to_frequency_spectra(
     chi_odd, error_odd = _static_susceptibility(0.25 * (odd - np.swapaxes(odd, 1, 2)), times_meV_inv, temperatures_K)
     chi_static, chi_static_error = chi_even + 1.0j * chi_odd, np.hypot(error_even, error_odd)
 
+    # Its part without the elastic line: the mean of int_0^t X over the window, with an elastic line that is not negative
+    neg_qt = wightman_tensor_qt[:, :, :, neg_q_idx, :] if wightman_tensor_neg_qt is None else wightman_tensor_neg_qt
+    fall = np.cos(0.5 * math.pi * np.linspace(0.0, 1.0, int(times_meV_inv.size))) ** 2
+    moving = _response_in_time(wightman_tensor_qt, neg_qt) @ (fall * _steps_of_the_times(times_meV_inv))
+    elastic = np.moveaxis(chi_static - 0.5 * (moving + np.swapaxes(moving.conj(), 1, 2)), 3, 1)
+    chi_moving = chi_static - np.moveaxis(_project_hermitian_3x3_psd(elastic), 1, 3)
+
     # The same at q = 0, with the Van Vleck part
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
@@ -2771,7 +2799,7 @@ def _wightman_tensor_time_to_frequency_spectra(
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
     fdt_ten_err = _broadened_kms_residual(diag_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
 
-    return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err, (chi_static, chi_static_error)
+    return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err, (chi_static, chi_static_error, chi_moving)
 
 
 # ============================================================================
@@ -2976,7 +3004,9 @@ def exact_lehmann_dynamical_spin_correlations(
         ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
     }
     gw_ten_neg_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128) if need_all3 else None
-    static_st = np.zeros((n_t, 3, 3, n_src, n_sites), dtype=np.complex128)  # static susceptibility of every site with every source
+    # Static susceptibility of every site with every source: the whole, and the part of the pairs of levels that are not equal
+    static_st, moving_st = (np.zeros((n_t, 3, 3, n_src, n_sites), dtype=np.complex128) for _ in range(2))
+    unequal = np.abs(e_rel[None, :] - e_rel[:, None]) > 1.0e-9 * float(np.max(e_rel))
 
     for ti, t_k in enumerate(temps):
         stm_check_stopped()
@@ -3000,9 +3030,11 @@ def exact_lehmann_dynamical_spin_correlations(
                     b_mat = site_ops_eig[(b_ax, r0)]
                     c_nm = p_mat * b_mat.T  # p_n * <m | B_{r0, b} | n>
                     k_nm = (kubo * b_mat.T).reshape(-1)
+                    k_moving = k_nm * unequal.reshape(-1)
                     for a_ax in (0, 1, 2):
                         disc_vec = exp_vals_ax[a_ax] * exp_vals_ax[b_ax][r0]
                         static_st[ti, a_ax, b_ax, s_i] = [site_ops_eig[(a_ax, j)].reshape(-1) @ k_nm for j in range(n_sites)] - beta * disc_vec
+                        moving_st[ti, a_ax, b_ax, s_i] = [site_ops_eig[(a_ax, j)].reshape(-1) @ k_moving for j in range(n_sites)]
                         vals_tj = (
                             np.stack([_sum_over_levels(site_ops_eig[(a_ax, j)] * c_nm, e_rel, e_rel, times) for j in range(n_sites)], axis=1)
                             - disc_vec[None, :]
@@ -3080,7 +3112,7 @@ def exact_lehmann_dynamical_spin_correlations(
     chi_im_ten_out: np.ndarray | None = None
     chi_sum_ten_out: np.ndarray | None = None
     ten_kms_err: float | None = None
-    chi_static: Tuple[np.ndarray, np.ndarray] | None = None
+    chi_static: Tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     if need_all3 and gw_ten_qt is not None:
         sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
             wightman_tensor_qt=gw_ten_qt,
@@ -3094,9 +3126,10 @@ def exact_lehmann_dynamical_spin_correlations(
         )
 
     # The static susceptibility directly from the levels, so that neither the window nor the broadening enters
-    static_q = np.einsum("sqj,tabsj->tabq", phases_pos_arr, static_st) / float(n_src)
+    static_q, moving_q = (np.einsum("sqj,tabsj->tabq", phases_pos_arr, x) / float(n_src) for x in (static_st, moving_st))
     if chi_static is not None:
-        chi_static = (0.5 * (static_q + np.swapaxes(static_q.conj(), 1, 2)), np.zeros((n_t, 3, 3, n_q)))
+        static_hermitian, moving_hermitian = (0.5 * (x + np.swapaxes(x.conj(), 1, 2)) for x in (static_q, moving_q))
+        chi_static = (static_hermitian, np.zeros((n_t, 3, 3, n_q)), moving_hermitian)
     q_norms_ex = np.linalg.norm(qs, axis=1)
     q0_idx_ex = int(np.argmin(q_norms_ex))
     if q_norms_ex[q0_idx_ex] <= 1.0e-7:
@@ -3252,6 +3285,7 @@ def exact_lehmann_dynamical_spin_correlations(
         _period_vecs=period_vecs_ex,
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
+        _wightman_tensor_neg_qt=gw_ten_neg_qt,
         _is_ti_cluster=is_ti_ex,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
@@ -3731,7 +3765,7 @@ def run_finite_t_spin_dynamics(
         chi_im_ten_out: np.ndarray | None = None
         chi_sum_ten_out: np.ndarray | None = None
         ten_kms_err: float | None = None
-        chi_static: Tuple[np.ndarray, np.ndarray] | None = None
+        chi_static: Tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         if need_all3 and gw_ten_qt is not None:
             sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
                 wightman_tensor_qt=gw_ten_qt,
@@ -3933,6 +3967,7 @@ def run_finite_t_spin_dynamics(
         _period_vecs=period_vecs_tfd,
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
+        _wightman_tensor_neg_qt=gw_ten_neg_qt,
         _is_ti_cluster=is_ti_tfd,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

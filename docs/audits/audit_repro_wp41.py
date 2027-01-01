@@ -78,20 +78,18 @@ def _():
 
 # ==================== response functions, Monte Carlo
 
-@check("V20-4", "own response of coupled dimers in a field: Lehmann sum of the dimer with Gaussian lines and its exact Kramers-Kronig partner (Dawson function), then the 3x3 RPA of the coupling between the dimers (two bonds per dimer, one per ion, each between neighbouring spins; exact at q = 0 and pi); the result at a frequency does not depend on how far the frequency window goes to the negative side (5 % of the largest value; refusal or a warning about the window ok); control: the full window")
+@check("V20-4", "own response of coupled dimers in a field: lines of the dimer, moved by the 3x3 RPA of the coupling between the dimers (two bonds per dimer, one per ion, each between neighbouring spins; exact at q = 0 and pi), each a Gaussian with its exact Kramers-Kronig partner (Dawson function); the result at a frequency does not depend on how far the frequency window goes to the negative side (5 % of the largest value; refusal or a warning about the window ok); control: the full window")
 def _():
     import equipoise as eq
     rng = _rng(4); J, h, Jp, T, eta = _u(rng, 1.3, 1.7), _u(rng, .7, 1.), _u(rng, .3, .4), 6., .1; X, Y, Z = W._vfitp_spin(.5); I = np.eye(2); A, B = [np.kron(a, I) for a in (X, Y, Z)], [np.kron(I, a) for a in (X, Y, Z)]; qs = [0., np.pi]; ok = True; out = []; kt = 1e3*KB*T
     u = np.linspace(0, 14, 1401); g = np.exp(-u*u/4); g[0] *= .5; daw = lambda x: .5*np.sin(np.multiply.outer(x, u))@g*.01     # Dawson function from its sine integral
     def own(w, s, jp):
-        """chi(q, w) per ion in muB^2/meV, first index a, second index b; s is the sign convention of the field term"""
+        """chi(q, w) per ion in muB^2/meV, first index a, second index b; s is the sign convention of the field term. The response without broadening is m^+ f (gaps + J(q) m m^+ f - w)^-1 m"""
         e, v = np.linalg.eigh(J*sum(a@b for a, b in zip(A, B))+s*h*(A[2]+B[2])); p = np.exp(-(e-e[0])/kt); p /= p.sum(); r = []
         for q in qs:
-            m = [2*v.conj().T@(a+np.exp(1j*q)*b)@v/2**.5 for a, b in zip(A, B)]; c = np.zeros((3, 3, w.size), complex)
-            for n in range(4):
-                for k in range(4):
-                    if abs(e[k]-e[n]) > 1e-9: x = (e[k]-e[n]-w)/(2**.5*eta); c += np.array([[m[a][k, n].conj()*m[b][k, n] for b in range(3)] for a in range(3)])[..., None]*(p[n]-p[k])*(2**.5/eta*daw(x)+1j*np.pi*np.exp(-x*x)/eta/math.sqrt(2*np.pi))
-            r.append(np.stack([np.linalg.solve(np.eye(3)+jp*math.cos(q)/4*c[..., i], c[..., i]) for i in range(w.size)], 2))
+            m = np.array([2*v.conj().T@(a+np.exp(1j*q)*b)@v/2**.5 for a, b in zip(A, B)]); gap = e[:, None]-e[None]; k = abs(gap) > 1e-9; m = m[:, k].T; left = m.conj().T*(p[None]-p[:, None])[k]
+            lines, modes = np.linalg.eig(np.diag(gap[k])+jp*math.cos(q)/4*m@left); left, right = left@modes, np.linalg.solve(modes, m); x = (lines.real[:, None]-w)/(2**.5*eta)
+            r.append(np.einsum("al,lb,lw->abw", left, right, 2**.5/eta*daw(x)+1j*np.pi*np.exp(-x*x)/eta/math.sqrt(2*np.pi)))
         return np.stack(r, 2)
     for lo in (-8, -3, 0):
         w = np.linspace(lo, 8, (8-lo)*100+1); k = w >= 0; sp = eq.SpinModelSpec(family="heisenberg_xyz_chain", l1=2, bc_x="open", J=J, hz=h, metadata={"energy_unit": "meV"}); nm = f"{lo}..8{' (control)' if lo == -8 else ''}"
