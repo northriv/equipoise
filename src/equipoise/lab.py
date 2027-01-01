@@ -908,6 +908,19 @@ class SpinModelSpec:
                 extra_input_notes.append(bc_note)
                 warnings.warn(bc_note, UserWarning, stacklevel=2)
             self.bc_x, self.bc_y = "periodic", "periodic"
+        unit_cell = self.metadata.get("unit_cell_info") if self.is_custom_spin_lattice and self.site_positions is not None else None
+        if isinstance(unit_cell, Mapping) and unit_cell.get("explicit_bonds") and len(unit_cell.get("cell_coords") or ()) == len(self.site_positions):
+            from .lattice_graph import noted_bonds
+
+            if noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(np.max(np.abs(unit_cell["bravais_vectors"]))):
+                import warnings
+
+                place_note = (
+                    "The site positions are not those of the unit cell (metadata['unit_cell_info']), whose periods are kept. If all sites were turned "
+                    "or are in another unit, make the lattice again with CrystalSpinGraph.from_unit_cell."
+                )
+                extra_input_notes.append(place_note)
+                warnings.warn(place_note, UserWarning, stacklevel=2)
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "toric_code_2d", "hyperhoneycomb_3d"):
             for k_n in ("n_sites", "num_spins"):
                 if getattr(self, k_n) is not None and int(getattr(self, k_n)) != self.P:

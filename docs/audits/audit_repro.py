@@ -576,12 +576,12 @@ def _qmc(sp, T, seeds=4, **k):
 _AF, _A2 = (1., 1., 1.), [.5, .75**.5]
 _warned = lambda wl: any(issubclass(w.category, (UserWarning, RuntimeWarning)) for w in wl)
 
-@check("QM-1", "built-in honeycomb family, 2x2 torus: S(q) at the three M points is equal by C3 symmetry, 0.1449 from my own diagonalisation")
+@check("QM-1", "built-in honeycomb family, 2x2 torus, neighbours at distance 1 (as in all solvers): S(q) at the three M points is equal by C3 symmetry, 0.1449 from my own diagonalisation")
 def _():
     import numpy as np, equipoise as eq
-    d = [np.array([0, 3**-.5]), np.array([-.5, -.5/3**.5]), np.array([.5, -.5/3**.5])]; c = [d[1]-d[0], d[2]-d[0]]; ix = lambda i, j, s: 2*(2*(i % 2) + j % 2) + s
+    d = [np.array([0, 1.]), np.array([-.75**.5, -.5]), np.array([.75**.5, -.5])]; c = [d[1]-d[0], d[2]-d[0]]; ix = lambda i, j, s: 2*(2*(i % 2) + j % 2) + s
     pos = [i*c[0] + j*c[1] + s*d[0] for i in (0, 1) for j in (0, 1) for s in (0, 1)]; ed = _SpinED(8, [(ix(i, j, 0), ix(i+a, j+b, 1), _AF) for i in (0, 1) for j in (0, 1) for a, b in ((0,0), (1,0), (0,1))])
-    b1, b2 = 2*math.pi*np.array([1, -3**-.5]), 2*math.pi*np.array([0, 2/3**.5]); Q = [b1/2, b2/2, (b1+b2)/2]; ref = [ed.sq(np.exp(1j*np.array(pos)@q), 3.) for q in Q]
+    b1, b2 = 2*math.pi*np.array([3**-.5, -1/3]), 2*math.pi*np.array([0, 2/3]); Q = [b1/2, b2/2, (b1+b2)/2]; ref = [ed.sq(np.exp(1j*np.array(pos)@q), 3.) for q in Q]
     s, e = _qmc(eq.SpinModelSpec(family="kitaev_heisenberg", l1=2, l2=2, boundary="torus", J=1., K=0.), 3., q_vectors=[list(q) + [0.] for q in Q], n_sweeps=8000)("equal_time_sq_zz")
     return all(abs(a - b) < .01 for a, b in zip(s, ref)), "M1, M2, M3: " + ", ".join(f"{x:.4f}" for x in s) + f" (exact {ref[0]:.4f} for all)"
 

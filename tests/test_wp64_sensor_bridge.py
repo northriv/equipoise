@@ -6,6 +6,8 @@
 * 1 / T1 of a nucleus that feels several sites of a honeycomb cluster with one open direction took the other lattice vector as its period, and
   that of a nucleus between ions was a mean over wave vectors that do not fit the ring of ions (also in main).
 * `compute_ins_unpolarized_cross_section` and `evaluate_lswt_stray_field_t1_rate` took the spins of Kitaev models on the axes of the layer.
+* `evaluate_lswt_stray_field_t1_rate` took the first two periods of a crystal for those of its layer, and only the spin waves with q_z = 0: the rate
+  was up to 30 times too large, and another one for other basis vectors of the same lattice (also in main).
 
 Independent references: the levels of `exact_reference.SpinCluster`, and sums over the dipole fields of its moments in real space.
 """
@@ -766,18 +768,31 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
             self.assertEqual(sum(words in text for text in told), count)
 
     def test_parts_of_the_zone(self):
-        """A list that is only a part of the zone, or has no q = 0, gives other means than the whole one: that is said for the nucleus."""
+        """
+        A list that is only a part of the zone, or has no q = 0, gives other means than the whole one: that is said for the nucleus. The wave vectors of
+        6 x 4 cells in the hexagonal zone are a whole one, in a form that no parallelogram has.
+        """
         line = 2.0 * math.pi * (np.arange(12) - 6) / 12.0
         whole = np.array([[x, y] for x in line for y in line])
         lengths = np.linalg.norm(whole, axis=1)
-        for name, kept, words in (
-            ("whole", lengths >= 0.0, None), ("part", lengths < 0.8 * math.pi, "only a part of the Brillouin zone"), ("no zero", lengths > 1.0e-9, "have no q = 0"),
+        triangular = np.array([[1.0, 0.0], [0.5, 0.5 * math.sqrt(3.0)]])
+        back = 2.0 * math.pi * np.linalg.inv(triangular).T
+        copies = np.array([(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)]) @ back
+        hexagon = np.array([min(copies + np.array([i / 6.0, j / 4.0]) @ back, key=lambda q: round(float(q @ q), 9)) for i in range(6) for j in range(4)])
+        outside = np.linalg.norm(hexagon, axis=1) > 3.0
+        partly = "do not cover whole Brillouin zones"
+        for name, q, cell, words in (
+            ("whole", whole, np.eye(2), None), ("part", whole[lengths < 0.8 * math.pi], np.eye(2), partly),
+            ("no zero", whole[lengths > 1.0e-9], np.eye(2), "have no q = 0"),
+            ("hexagon", hexagon, triangular, None), ("part of a hexagon", hexagon[~outside], triangular, partly),
         ):
             with self.subTest(name):
-                shape = 1.0 - 0.4 * np.cos(whole[kept, 0]) - 0.4 * np.cos(whole[kept, 1])  # analytic: the mean over the whole zone is 1
+                steps = cell if cell is not triangular else np.array([*cell, cell[1] - cell[0]])
+                shape = 1.0 - 0.8 / len(steps) * np.sum(np.cos(q @ steps.T), axis=1)  # analytic: the mean over the whole zone is 1
                 tensor = np.einsum("ab,q->abq", np.eye(3), shape)[None, ..., None]
-                source = {"q_vectors": whole[kept], "omegas_meV": np.zeros(1), "temperatures_K": np.array([5.0]), "sqw_tensor": tensor, "sqw_total": None}
-                _, found, told = bridge(SimpleNamespace(**source, observable="magnetic_moment"), 12.0, (0.0, 0.0, 1.0), 3.0, site_area_angstrom2=9.0)
+                source = {"q_vectors": q, "omegas_meV": np.zeros(1), "temperatures_K": np.array([5.0]), "sqw_tensor": tensor, "sqw_total": None}
+                area = 9.0 * abs(float(np.linalg.det(cell)))
+                _, found, told = bridge(SimpleNamespace(**source, observable="magnetic_moment"), 12.0, (0.0, 0.0, 1.0), 3.0, site_area_angstrom2=area)
                 other = abs(found / rate_of_a_nucleus([[(0, 1.5)]], np.eye(3)) - 1.0)
                 self.assertEqual(other > 1.0e-3, words is not None, other)
                 self.assertEqual([text for text in told if "too coarse" not in text] == [], words is None, told)
@@ -1206,6 +1221,139 @@ class TestAxesOfKitaevModels(unittest.TestCase):
             expected = rate(layer, direction)
             self.assertAlmostEqual(rate(kitaev, cubic_axes_of_the_layer() @ direction) / expected, 1.0, delta=1.0e-6)
             self.assertGreater(abs(rate(kitaev, direction) / expected - 1.0), 0.05)
+
+
+class TestSpinWavesAboveACrystal(unittest.TestCase):
+    """`evaluate_lswt_stray_field_t1_rate` for crystals: one period below the sensor counts, with the correlations of the whole crystal."""
+
+    DISTANCE, AXIS, MOMENTS, FIELD = 5.0, np.array([0.3, -0.2, 1.0]), np.array([0.4, 0.7, 1.0]), 0.3
+    OPTIONS = {"lattice_scale_angstrom": 5.0, "temperature_K": 20.0, "probe_omega_meV": 0.2, "sigma_magnon_meV": 0.5}
+
+    def own(self, plane, across, places, bonds, axis=AXIS, moments=MOMENTS, sizes=(8, 11)):
+        """
+        The rate for a ferromagnet of spins 1/2 with the moments along `moments`, for `bonds` `(a, b, (i, j, k), J)` with the numbers of the cells along
+        the two periods in the `plane` and the one `across` it: states with one flipped spin of periodic clusters, the fields of the sites of the
+        topmost period in real space, and the limit of large clusters (the noise ~ q^2 exp(-2 q d) makes an error ~ 1 / size^5).
+        """
+        scale, sigma, temperature = (self.OPTIONS[k] for k in ("lattice_scale_angstrom", "sigma_magnon_meV", "temperature_K"))
+        places, rates = np.array(places, dtype=float), []
+        for size in sizes:
+            cells = {c: k for k, c in enumerate(np.ndindex(size, size, 6))}
+            energy = self.FIELD * np.eye(len(cells) * len(places))
+            for cell, k in cells.items():
+                for a, b, shift, j in bonds:
+                    u, v = k * len(places) + a, cells[tuple((np.array(cell) + shift) % (size, size, 6))] * len(places) + b
+                    energy[[u, v, u, v], [u, v, v, u]] += 0.5 * j * np.array([-1.0, -1.0, 1.0, 1.0])
+            levels, states = np.linalg.eigh(energy)
+            top = [(cells[i, j, 0] * len(places) + a, i * np.append(plane[0], 0.0) + j * np.append(plane[1], 0.0) + places[a]) for i, j in np.ndindex(size, size) for a in range(len(places))]
+            states = states[[u for u, _ in top]]
+            first = np.cross(moments, [1.0, 0.0, 0.0])
+            second = np.cross(moments, first)
+            up = 2.0 * 0.5 * (first / np.linalg.norm(first) + 1j * second / np.linalg.norm(second))  # g sqrt(S / 2) (e1 + i e2) a + its conjugate a^+
+            number = 1.0 / np.expm1(levels / (KB * temperature))
+            correlations = np.zeros((len(top), 3, len(top), 3), dtype=complex)
+            for lines, moved in ((1.0 + number, up), (number, up.conj())):
+                away = self.OPTIONS["probe_omega_meV"] - levels * (1.0 if moved is up else -1.0)
+                weights = lines * math.sqrt(2.0 * math.pi) / sigma * np.exp(-0.5 * (away / sigma) ** 2)
+                correlations += np.einsum("ij,a,b->iajb", (states * weights) @ states.T, moved, moved.conj())
+            sides = [size * scale * np.array(v, dtype=float) for v in plane]
+            noise = field_noise(scale * np.array([r for _, r in top]), self.DISTANCE, axis, sides)
+            rates.append(rate_of_a_sensor(noise, abs(np.linalg.det(np.array(sides))), correlations.reshape(3 * len(top), -1)))
+        return rates[1] + (rates[1] - rates[0]) / ((sizes[1] / sizes[0]) ** 5 - 1.0)
+
+    def rate(self, model, axis=AXIS, moments=MOMENTS, **options):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if not isinstance(model, eq.LinearSpinWaveModel):
+                cell, places, bonds, shape = model
+                field = tuple(self.FIELD * moments / np.linalg.norm(moments))
+                model = eq.CrystalSpinGraph.from_unit_cell(cell, places, bonds, shape=shape, bc="periodic", B_field=field).to_spec()
+                model = eq.LinearSpinWaveModel.from_spec(model)
+            return resonance.evaluate_lswt_stray_field_t1_rate(
+                model, np.tile(moments, (model.num_sublattices, 1)), self.DISTANCE, nv_axis=axis, **self.OPTIONS, **options
+            )
+
+    def test_basis_vectors(self):
+        """
+        A face-centred cubic ferromagnet, for three ways to choose its basis vectors and for a larger magnetic cell. Negative control: the spin waves with
+        q_z = 0 alone, which counted before, give another rate.
+        """
+        j, in_plane, across = -0.12, [[0.5, 0.5], [0.5, -0.5]], [0.5, 0.0, 0.5]
+        neighbours = [np.array(v) for v in ([0.5, 0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.0, 0.5], [0.5, 0.0, -0.5], [0.0, 0.5, 0.5], [0.0, 0.5, -0.5])]
+
+        def bonds(cell):
+            return [(0, 0, tuple(int(i) for i in np.rint(v @ np.linalg.inv(cell))), j) for v in neighbours]
+
+        right = self.own(in_plane, across, [[0.0] * 3], bonds([[*in_plane[0], 0.0], [*in_plane[1], 0.0], across]), sizes=(11, 15))
+        area = 0.5 * self.OPTIONS["lattice_scale_angstrom"] ** 2  # analytic: a square layer with the distance a / sqrt(2)
+        for cell, shape in (
+            ([[0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [0.5, 0.5, 0.0]], (1, 1, 1)), ([[0.5, 0.5, 0.0], [0.5, -0.5, 0.0], across], (1, 1, 1)),
+            ([[0.0, 0.0, 1.0], [0.5, 0.5, 0.0], across], (1, 1, 1)), ([[0.5, 0.5, 0.0], [0.5, -0.5, 0.0], across], (2, 1, 1)),
+        ):
+            with self.subTest(cell=cell, shape=shape):
+                found = self.rate((cell, [[0.0] * 3], bonds(cell), shape))
+                self.assertAlmostEqual(found["rate_per_s"] / right, 1.0, delta=2.0e-3)
+                self.assertGreater(found["n_qz_effective"], 1)
+                self.assertAlmostEqual(found["cell_area_angstrom2"] / (shape[0] * shape[1]), area, delta=1.0e-9 * area)
+        flat = [(0, 0, v * [1.0, 1.0, 0.0], j * np.eye(3)) for v in neighbours]
+        field = self.FIELD * self.MOMENTS / np.linalg.norm(self.MOMENTS)
+        layer = eq.LinearSpinWaveModel(1, flat, sublattice_positions=np.zeros((1, 3)), lattice_vectors=np.array(in_plane), eff_field_meV=field)
+        self.assertGreater(abs(self.rate(layer, q_cutoff_factor=4.0)["rate_per_s"] / right - 1.0), 0.3)
+
+    def test_layers_at_two_heights(self):
+        """
+        Two layers in each period, the sensor above and below the crystal. Its distance counts from the nearest layer, wherever the sites are. Negative
+        control: for the sensor on the other side the rate is another one.
+        """
+        plane, across, places = np.eye(2).tolist(), [0.0, 0.0, 1.3], np.array([[0.0, 0.0, 0.0], [0.5, 0.5, -0.4]])
+        layers = [(0, 0, -0.15), (1, 1, -0.1)]
+        bonds = [(a, b, shift, j) for a, b, j in layers for shift in ((1, 0, 0), (0, 1, 0))] + [(0, 1, (0, 0, 0), -0.2), (1, 0, (0, 0, 1), -0.3)]
+        cell, turn = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], across], np.array([1.0, -1.0, -1.0])  # by 180 degrees around x
+        above = self.own(plane, across, places, bonds)
+        turned = [(a, b, tuple(int(i) for i in turn * shift), j) for a, b, shift, j in bonds]
+        below = self.own(plane, across, places * turn, turned, self.AXIS * turn, self.MOMENTS * turn)
+        self.assertGreater(abs(above / below - 1.0), 0.05)
+        for height in (0.0, 7.3):
+            for side, right in ((1, above), (-1, below)):
+                with self.subTest(height=height, side=side):
+                    found = self.rate((cell, (places + [0.0, 0.0, height]).tolist(), bonds, (1, 1, 1)), surface_side=side)
+                    self.assertAlmostEqual(found["rate_per_s"] / right, 1.0, delta=2.0e-3)
+
+    def test_antiferromagnet(self):
+        """
+        Many wave vectors at once give the modes that `LinearSpinWaveModel.solve_spectrum` finds one by one: sublattices that differ in height by almost
+        nothing have the rate of a flat layer. Negative control: a lower sublattice counts less. Modes that are not stable are told.
+        """
+        up = np.array([0.0, 0.0, 1.0])
+        bonds = [(0, 1, np.array(d), np.diag([1.0, 1.0, 1.2])) for d in ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0])]
+
+        def found(height, states=(up, -up)):
+            places = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, -height]])
+            cell = np.array([[1.0, 1.0], [1.0, -1.0]])
+            steps = [(u, v, d - [0.0, 0.0, height], j) for u, v, d, j in bonds]
+            model = eq.LinearSpinWaveModel(2, steps, sublattice_positions=places, lattice_vectors=cell, g_tensors=np.array([np.diag([2.0, 2.1, 2.2]), 1.9 * np.eye(3)]))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                options = {**self.OPTIONS, "probe_omega_meV": 1.2, "q_cutoff_factor": 4.0}
+                return resonance.evaluate_lswt_stray_field_t1_rate(model, np.array(states), self.DISTANCE, nv_axis=self.AXIS, **options)
+
+        flat = found(0.0)
+        self.assertAlmostEqual(found(1.0e-7)["rate_per_s"] / flat["rate_per_s"], 1.0, delta=1.0e-5)
+        self.assertGreater(abs(found(0.3)["rate_per_s"] / flat["rate_per_s"] - 1.0), 0.05)
+        for height in (0.0, 0.3):
+            wrong = found(height, (up, up))
+            self.assertFalse(wrong["dynamically_stable"])
+            self.assertTrue(any("instability" in w for w in wrong["warnings"]), wrong["warnings"])
+
+    def test_crystals_without_a_layer(self):
+        """A layer needs two periods in the plane under the sensor, and a crystal the period across it."""
+        bond = [(0, 0, np.array(d, dtype=float), -np.eye(3)) for d in ([1, 0, 0], [0, 1, 0], [0, 0, 1])]
+        for periods, text in (
+            (np.eye(3)[:2], "lead across its plane"), ([[1.0, 0.0, 0.0], [0.0, 1.0, 1.0]], "no two periods in the plane"),
+            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.3], [0.0, 0.2, math.sqrt(2.0)]], "does not repeat itself in the plane"),
+        ):
+            with self.subTest(text), self.assertRaisesRegex(ValueError, text):
+                self.rate(eq.LinearSpinWaveModel(1, bond, sublattice_positions=np.zeros((1, 3)), lattice_vectors=np.array(periods), eff_field_meV=self.MOMENTS))
 
 
 class TestLattices(unittest.TestCase):

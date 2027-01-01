@@ -11,11 +11,13 @@ references are sums over the bonds of the endless crystal, written out here, and
 from __future__ import annotations
 
 import copy
+import dataclasses
 import itertools
 import json
 import math
 import os
 import sys
+import time
 import unittest
 import warnings
 
@@ -25,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exact_reference as ref  # noqa: E402
 
 import equipoise as eq  # noqa: E402
-from equipoise import SpinModelSpec  # noqa: E402
+from equipoise import SpinModelSpec, thermo_dynamics  # noqa: E402
 from equipoise.abinitio import AbInitioMaterialModel, CrystalSite, CrystalStructure, ExchangeBond3D  # noqa: E402
 from equipoise.lattice_graph import CrystalSpinGraph, FermionGraphModel  # noqa: E402
 from equipoise.plateaus import FrustratedSpin2DModel  # noqa: E402
@@ -230,12 +232,34 @@ class TestSpinWaves(unittest.TestCase):
         one_sided = magnons([[1.0, 0.0], [0.0, 2.0]], [[0.0, 0.0], [0.0, 1.0]], ladder, self.WAVES, (3, 1))
         self.assertGreater(np.max(np.abs(one_sided - magnons(np.eye(2), [[0.0, 0.0]], square, self.WAVES, (3, 2)))), 0.1)
 
+    @staticmethod
+    def ring(periods, last=1.0):
+        """Six spins at a distance of 1, whose ends are joined by a bond."""
+        bonds = [(k, (k + 1) % 6, -1.0 if k < 5 else -last) for k in range(6)]
+        notes = {} if periods is None else {"periodic_vectors": periods}
+        return SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=[[float(k)] for k in range(6)], metadata=notes)
+
+    @staticmethod
+    def strip(lattice, closed):
+        """Three by two cells as a list of bonds without periods, with or without the bonds that close it along the first side."""
+        cell, places, bonds = lattice
+        sites = [(np.array(c) @ np.array(cell) + p).tolist() for c in np.ndindex(3, 2) for p in np.array(places)]
+        number, listed = {c: len(places) * k for k, c in enumerate(np.ndindex(3, 2))}, []
+        for x, y in number:
+            for a, b, (i, j) in bonds:
+                if (x + i) % 3 == x + i or closed:
+                    if 0 <= y + j < 2:
+                        listed.append((number[x, y] + a, number[(x + i) % 3, y + j] + b, -1.0))
+        return SpinModelSpec("custom_spin_lattice", n_sites=len(sites), custom_bonds=listed, site_positions=sites)
+
     def test_remarks_about_lattices_that_do_not_say_everything(self):
         """
         A DM exchange between two sites whose copies are equally near cancels, a file of an older version lacks the bonds from a site to its own copy, and a
-        lattice is said to be periodic without its periods: each of these results says so.
+        lattice is said to be periodic without its periods: each of these results says so. Periods in another unit than the positions are questioned.
         """
         dm = [[-1.0, 0.3, 0.0], [-0.3, -1.0, 0.0], [0.0, 0.0, -1.0]]
+        honeycomb = ([[S3, 0.0], [0.5 * S3, 1.5]], [[0.0, 0.0], [0.5 * S3, 0.5]], [(0, 1, (0, 0)), (1, 0, (1, 0)), (1, 0, (0, 1))])
+        crossed = [(0, 0, (1, 0)), (0, 0, (0, 1)), (0, 0, (1, 1)), (0, 0, (1, -1))]  # all of one strength: two rows of squares with their diagonals
         pair = dict(family="custom_spin_lattice", n_sites=2, site_positions=[[0.0], [1.0]])
         saved = json.loads(json.dumps(unit_cells([[1.0]], [[0.0]], [(0, 0, (1,), -1.0), (0, 0, (2,), -0.5)], (2,)).to_spec().to_dict()))
         alone = json.loads(json.dumps(unit_cells(np.eye(2), [[0.0, 0.0]], with_coupling([(0, 0, (1, 0)), (0, 0, (0, 1))], -1.0), (1, 3)).to_spec().to_dict()))
@@ -249,10 +273,84 @@ class TestSpinWaves(unittest.TestCase):
             (SpinModelSpec.from_dict(saved), None),  # no cell count of one: nothing is known to be missing
             (SpinModelSpec(custom_bonds=[(0, 1, -1.0)], boundary="periodic", **pair), "Periodic supercell vectors are unknown"),
             (SpinModelSpec(custom_bonds=[(0, 1, -1.0)], **pair), None),
+            (self.ring([[6.0]]), None), (self.ring([[18.0]]), "Are they in the units of the site positions?"), (self.ring([[2.3]]), "Are they in the units"),
+            (self.ring(None, 0.5), "although this bond is weaker"), (self.ring(None), None),
+            (self.strip(honeycomb, True), "Periodic supercell vectors are unknown"), (self.strip(honeycomb, False), None),
+            (self.strip((np.eye(2), [[0.0, 0.0]], crossed), False), None),
         ):
             told = [text for text in spin_waves(source, [[0.3, 0.2]])[1] if "magnon instability" not in text]  # with a DM exchange the moments turn
             self.assertEqual(len(told), int(remark is not None), (remark, told))
             self.assertTrue(remark is None or remark in told[0], told)
+
+    def test_classical_ground_states(self):
+        """
+        The exchange of a site with its own copies is an anisotropy of this one spin, no field that it follows. The state that is found is as low as the
+        best of many own searches. Negative control: along the axis with the largest exchange, where the spin had been sent, the energy is higher.
+        """
+        rng = np.random.default_rng(6)
+
+        def random_bond(a, b, shift):
+            j = rng.uniform(-1.0, 1.0, (3, 3))
+            return a, b, shift, 0.5 * (j + j.T) + rng.uniform(-1.0, 1.0) * np.eye(3)
+
+        easy = np.diag([-0.5, 1.0, 1.0])
+        cases = [([[1.0]], [[0.0]], [(0, 0, (1,), easy)], (1,), (0.0, 0.1, 0.0))]
+        cases += [(np.eye(2), [[0.0, 0.0]], [random_bond(0, 0, (1, 0)), random_bond(0, 0, (0, 1))], (1, 1), rng.normal(size=3) * 0.3 * (k % 2)) for k in range(8)]
+        cases += [([[2.0]], [[0.0], [1.0]], [random_bond(0, 1, (0,)), random_bond(0, 0, (1,))], (1 + k % 2,), rng.normal(size=3) * 0.3) for k in range(6)]
+        for cell, places, bonds, shape, field in cases:
+            graph = CrystalSpinGraph.from_unit_cell(cell, places, bonds, shape=shape, bc="periodic", B_field=tuple(field))
+            found = eq.LinearSpinWaveModel.from_spec(graph.to_spec()).find_classical_ground_state()
+            energy = lowest_energy(cell, places, bonds, shape, field)
+            self.assertAlmostEqual(found["energy_per_cell_meV"], energy, delta=1.0e-7)
+            self.assertLess(found["max_torque_norm_meV"], 1.0e-7)
+            if bonds[0][3] is easy:
+                self.assertAlmostEqual(energy, -0.125 - 1.0 / 600.0, delta=1.0e-9)  # analytic: -1/8 + 3 s^2/8 - s/20 at s = 1/15, a spin 1/2 near x
+                self.assertGreater(0.25 * easy[1, 1] - 0.5 * field[1], energy + 0.3)  # analytic: along y
+
+    def test_gap_and_width_of_the_band(self):
+        """
+        `run_lswt_experiment` finds the lowest and the highest energy of the whole zone for every family (the path for the kagome lattice ended half-way),
+        and for site positions in any unit. The path of a family reaches the corner of its zone. Negative control: on a path for another unit the highest
+        energy is a lower one.
+        """
+        kagome = (TRIANGULAR, [[0.0, 0.0], [0.5, 0.0], [0.25, 0.25 * S3]])
+        sides = [(0, 1, (0, 0)), (1, 0, (1, 0)), (0, 2, (0, 0)), (2, 0, (0, 1)), (1, 2, (0, 0)), (2, 1, (-1, 1))]
+        second = with_coupling(NEXT, -1.0) + with_coupling([(0, 0, (2, 0)), (0, 0, (0, 2)), (0, 0, (2, -2))], 0.2)
+        corner, of_one_site = 4.0 * math.pi / 3.0, math.sqrt(2.0) * math.pi  # analytic: of the zones with one cell, and with one site of the square lattice
+        for name, source, crystal, places_in, reach in (
+            ("kagome", SpinModelSpec("kagome_2d", l1=2, l2=2, boundary="torus", J=-1.0, hz=0.3), (*kagome, with_coupling(sides, -1.0)), 1.0, corner),
+            (
+                "Shastry-Sutherland", SpinModelSpec("shastry_sutherland_2d", l1=2, l2=2, boundary="torus", J=-1.0, J_prime=-0.4, hz=0.3),
+                ([[2.0, 0.0], [0.0, 2.0]], SQUARE_SITES, with_coupling(DIMERS, -1.0) + with_coupling(SQUARE, -0.4)), 1.0, of_one_site,
+            ),
+            ("positions in nm", None, (TRIANGULAR, [[0.0, 0.0]], second), 0.4, None),
+        ):
+            with self.subTest(name):
+                if source is None:
+                    cell = (places_in * np.array(crystal[0])).tolist()
+                    bonds = [(a, b, s, j * np.eye(3)) for a, b, s, j in crystal[2]]
+                    source = CrystalSpinGraph.from_unit_cell(cell, crystal[1], bonds, shape=(1, 1), bc="periodic", B_field=(0.0, 0.0, 0.3)).to_spec()
+                waves = np.array(list(np.ndindex(25, 25))) / 25.0 @ (2.0 * np.pi * np.linalg.inv(np.array(crystal[0])).T)
+                own = magnons(*crystal, waves, (1, 1)) + 0.3
+                found = eq.run_lswt_experiment(source)
+                self.assertAlmostEqual(found["magnon_bandwidth_meV"] / np.max(own), 1.0, delta=0.01)
+                self.assertAlmostEqual(found["gap"] / 0.3, 1.0, delta=1.0e-6)
+                if reach is None:
+                    self.assertLess(np.max(found["lswt_spectrum"]["omegas_meV"]), 0.9 * np.max(own))
+                else:
+                    self.assertAlmostEqual(np.max(np.linalg.norm(found["lswt_spectrum"]["q_points"], axis=1)), reach, delta=1.0e-9)
+
+    def test_moments_at_a_temperature(self):
+        """The ordered moment of a triangular ferromagnet in a field as a mean over the zone, with the occupation numbers of its spin waves."""
+        model = eq.LinearSpinWaveModel.from_spec(unit_cells(TRIANGULAR, [[0.0, 0.0]], with_coupling(NEXT, -1.0), (1, 1)).to_spec(B_cubic=(0.0, 0.0, 1.0)))
+        waves = (np.array(list(np.ndindex(36, 36))) + 0.5) / 36.0 @ (2.0 * np.pi * np.linalg.inv(np.array(TRIANGULAR)).T)
+        energies = magnons(TRIANGULAR, [[0.0, 0.0]], with_coupling(NEXT, -1.0), waves, (1, 1)) + 1.0
+        for temperature in (4.0, 15.0):
+            own = 0.5 - np.mean(1.0 / np.expm1(energies / (ref.KB_MEV_PER_K * temperature)))
+            found = model.compute_brillouin_zone_ground_state(np.array([[0.0, 0.0, 1.0]]), temperature_K=temperature)
+            self.assertAlmostEqual(found["ordered_spin_length_T"][0], own, delta=1.0e-9)
+            self.assertAlmostEqual(found["ordered_spin_length_t0"][0], 0.5, delta=1.0e-12)
+            self.assertLess(own, 0.5 - 1.0e-3)
 
     def test_bonds_that_were_changed_afterwards(self):
         """A lattice for the classical Monte Carlo keeps the single bonds of its crystal. If its `bonds` are changed, these count."""
@@ -271,6 +369,24 @@ class TestSpinWaves(unittest.TestCase):
             self.assertEqual(len(told), 1, given)
             self.assertIn("no bond across a boundary", told[0])
             self.assertEqual(spin_waves(SpinModelSpec(**given), [[0.0, 0.0]])[1], [])
+
+
+def lowest_energy(cell, places, bonds, shape, field):
+    """Lowest classical energy [meV] of spins 1/2 on a periodic cluster with bonds `(a, b, shift, 3 x 3)`, from 40 random states that go downhill."""
+    numbers, count = {c: i for i, c in enumerate(np.ndindex(*shape))}, len(places)
+    form = np.zeros((3 * count * len(numbers),) * 2)
+    for at, i in numbers.items():
+        for a, b, shift, j in bonds:
+            u, v = count * i + a, count * numbers[tuple((x + s) % n for x, s, n in zip(at, shift, shape))] + b
+            form[3 * u:3 * u + 3, 3 * v:3 * v + 3] += 0.25 * j
+    form, pull = form + form.T, 0.5 * np.tile(np.asarray(field), count * len(numbers))
+    spins = np.random.default_rng(1).normal(size=(40, count * len(numbers), 3))
+    reach = 1.05 * np.linalg.norm(form, 2) + np.linalg.norm(pull)
+    for _ in range(4000):  # analytic: no step goes uphill if `reach` is above every eigenvalue
+        spins /= np.linalg.norm(spins, axis=2, keepdims=True)
+        spins = reach * spins - (spins.reshape(40, -1) @ form - pull).reshape(spins.shape)
+    flat = (spins / np.linalg.norm(spins, axis=2, keepdims=True)).reshape(40, -1)
+    return float(np.min(0.5 * np.sum((flat @ form) * flat, axis=1) - flat @ pull))
 
 
 def twist_stiffness(cluster, area, directions, temperature):
@@ -387,6 +503,60 @@ class TestStiffnessOfTheMonteCarlo(unittest.TestCase):
         with self.assertRaisesRegex(eq.SolverRefusalError, "frustration"):  # also for the sum: three sites with an antiferromagnetic bond
             monte_carlo(SpinModelSpec(l1=4, l2=4, **given), self.TEMPERATURE, 100)
 
+    def test_second_moment_of_the_spectrum(self):
+        """
+        `f_sum_c2_zz` belongs to the operators of `chi_zz_matsubara`, also where bonds of different signs join two sites (it was 0 there, and the continued
+        spectrum with it) and for wave vectors that do not fit the cluster. Reference: a sum over the levels.
+        """
+        bonds = {"triangular": (TRIANGULAR, with_coupling(NEXT, (-5.0, -5.0)) + with_coupling(SECOND, (1.0, 1.0)), (2, 2))}
+        bonds["ring"] = ([[1.0]], [(0, 0, (1,), (-5.0, -5.0)), (0, 0, (3,), (-3.0, -3.0)), (0, 0, (5,), (1.0, 1.0))], (6,))
+        for name, (cell, crystal, shape) in bonds.items():
+            n, listed = cluster_of(cell, [[0.0] * len(cell)], crystal, shape)
+            own = ref.SpinCluster(n, [(u, v, j * np.eye(3)) for u, v, j, _, _ in listed])
+            levels, states = own.eigh()
+            weights = np.exp(-(levels - levels[0]) / (ref.KB_MEV_PER_K * self.TEMPERATURE))
+            source = unit_cells_of_two_couplings(cell, [[0.0] * len(cell)], crystal, shape)
+            waves = np.array([[1.0 / k for k in shape], [0.11] * len(cell)]) @ (2.0 * np.pi * np.linalg.inv(np.array(cell)).T)
+            places = np.array([np.array(c) @ np.array(cell) for c in np.ndindex(*shape)])
+            right = []
+            for q in waves:
+                moment = states.conj().T @ sum(np.exp(-1j * q @ r) * own.spin(i, 2) for i, r in enumerate(places)) @ states
+                right.append(2.0 * np.sum(np.abs(moment) ** 2 * (levels[:, None] - levels[None]) * weights[None]) / np.sum(weights) / n)
+            values = []
+            for seed in range(1, 7):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    result = eq.run_sse_thermodynamics(source, [self.TEMPERATURE], n_therm=500, n_sweeps=4000, seed=seed, q_vectors=waves, n_matsubara=6)
+                values.append(result.f_sum_c2_zz[0])
+            mean, error = np.mean(values, axis=0), np.std(values, axis=0, ddof=1) / math.sqrt(len(values))
+            with self.subTest(name):
+                self.assertLess(np.max(np.abs(mean - right) / error), 6.0, (mean, right, error))
+                self.assertLess(np.max(error / np.array(right)), 0.02)
+                spectrum = eq.continue_sse_dynamical_structure_factor(result, method="pade")
+                self.assertGreater(np.min(np.max(spectrum.sqw_zz_per_meV, axis=1)), 0.0)
+
+    def test_temperatures_from_an_unknown_stiffness(self):
+        """A stiffness that is not known (NaN) gives no ordering temperature: it was taken for none at all (0 K)."""
+        bonds = [(2 * x + y, 2 * ((x + 1) % 3) + y, np.diag([-5.0, -5.0, 0.0])) for x in range(3) for y in range(2)]
+        bonds += [(2 * x, 2 * x + 1, np.diag([-5.0, -5.0, 0.0])) for x in range(3)]
+        sites = [[float(x), float(y)] for x in range(3) for y in range(2)]
+        results = []
+        for notes in ({"periodic_vectors": [[3.0, 0.0], [0.0, 2.0]]}, {}):
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=sites, metadata=notes)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                results.append(eq.run_sse_thermodynamics(spec, [10.0, 20.0, 40.0], n_therm=200, n_sweeps=1000, seed=3))
+        known, unknown = results
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            self.assertGreater(eq.estimate_quasi2d_neel_temperature(known, 0.05).bkt_temperature_2d_K, 1.0)
+            self.assertEqual(eq.estimate_quasi2d_neel_temperature(unknown, 0.05, t_bkt_K=12.0).bkt_temperature_2d_K, 12.0)
+            for strength in (0.0, 0.05):
+                with self.assertRaisesRegex(ValueError, "not known for this lattice"):
+                    eq.estimate_quasi2d_neel_temperature(unknown, strength)
+            with self.assertRaisesRegex(ValueError, "not known for this lattice"):
+                eq.estimate_3d_sse_winding_crossing(known, 2, unknown, 3)
+
     def test_lattices_from_a_list_of_bonds(self):
         """Periods that are known give a stiffness, free ends give none, and unknown periods give NaN and a warning (all three gave 0)."""
         ring = [(i, (i + 1) % 6, -5.0) for i in range(6)]
@@ -407,6 +577,103 @@ class TestStiffnessOfTheMonteCarlo(unittest.TestCase):
                 else:
                     self.assertEqual(told, [])
                     self.assertEqual(found, 0.0) if name == "free ends" else self.assertLess(abs(found - right) / error, 4.0, (found, right, error))
+        _, told = monte_carlo(TestSpinWaves.ring([[18.0]]), self.TEMPERATURE, 100)
+        self.assertTrue(len(told) == 1 and "Are they in the units of the site positions?" in told[0], told)
+        honeycomb = ([[S3, 0.0], [0.5 * S3, 1.5]], [[0.0, 0.0], [0.5 * S3, 0.5]], [(0, 1, (0, 0)), (1, 0, (1, 0)), (1, 0, (0, 1))])
+        for closed in (True, False):
+            result, told = monte_carlo(TestSpinWaves.strip(honeycomb, closed), self.TEMPERATURE, 100)
+            self.assertEqual(math.isnan(result.spin_stiffness_2d_meV[0]), closed)
+            self.assertEqual(len(told), int(closed), told)
+
+    def test_ways_of_writing_the_periods(self):
+        """
+        Only closed ways along the bonds carry a winding: one direction for a ladder or a row, two for layers that are not coupled. The value is the same for
+        every way of writing the periods and every copy of a site. It is that of an own cluster, for the area of two periods, of one layer, or the length.
+        """
+        sites = [[float(x), float(y)] for x in range(3) for y in range(2)]
+        along = [(2 * x + y, 2 * ((x + 1) % 3) + y, -5.0) for x in range(3) for y in range(2)]
+        rungs = [(2 * x, 2 * x + 1, -4.0) for x in range(3)]  # with a period of two rows these are two bonds of -2, one to either side
+        ring = cluster_of([[1.0]], [[0.0]], [(0, 0, (1,), (-5.0, -5.0))], (3,))
+        ladder = cluster_of([[1.0]], [[0.0], [0.0]], [(0, 0, (1,), (-5.0,) * 2), (1, 1, (1,), (-5.0,) * 2), (0, 1, (0,), (-4.0,) * 2)], (3,))
+        square = cluster_of(np.eye(2), [[0.0, 0.0]], [(0, 0, (1, 0), (-5.0, -5.0)), (0, 0, (0, 1), (-2.0, -2.0))], (3, 2))
+        layers = [[*site, z] for z in (0.0, 5.0) for site in sites]
+        twice = [(u + k, v + k, j) for k in (0, 6) for u, v, j in along + rungs]
+        other_copy = [[0.0, 31.0] if k == 1 else site for k, site in enumerate(sites)]
+        length, line = (twist_stiffness(cluster, 1.0, [[1.0]], self.TEMPERATURE) for cluster in (ladder, ring))
+        layer = twist_stiffness(square, 1.0, np.eye(2), self.TEMPERATURE)
+        for name, places, bonds, writings, right in (
+            ("ladder", sites, along + rungs, ([[3.0, 0.0]], [[-3.0, 0.0]]), length / 3.0),
+            ("ladders side by side", sites, along + rungs, ([[3.0, 0.0], [0.0, 30.0]], [[3.0, 30.0], [3.0, 60.0]], [[6.0, 30.0], [3.0, 0.0]]), length / 90.0),
+            ("another copy of a site", other_copy, along + rungs, ([[3.0, 0.0], [0.0, 30.0]], [[3.0, 30.0], [3.0, 60.0]]), length / 90.0),
+            ("rows without coupling", sites, along, ([[3.0, 0.0], [0.0, 2.0]], [[3.0, 2.0], [3.0, 4.0]]), 2.0 * line / 6.0),
+            (
+                "rows of a crystal", [[*site, 0.0] for site in sites], along,
+                ([[3.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 5.0]], [[3.0, 4.0, 0.0], [0.0, 4.0, 5.0], [3.0, 4.0, 5.0]]), 2.0 * line / 3.0,
+            ),
+            (
+                "layers without coupling", layers, twice,
+                ([[3.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 10.0]], [[3.0, 0.0, 10.0], [0.0, 2.0, 10.0], [3.0, 2.0, 10.0]]), 2.0 * layer / 6.0,
+            ),
+        ):
+            first = None
+            for periods in writings:
+                with self.subTest(name, periods=periods):
+                    notes = {"periodic_vectors": periods}
+                    spec = SpinModelSpec("custom_spin_lattice", n_sites=len(places), custom_bonds=bonds, site_positions=places, metadata=notes)
+                    result, told = monte_carlo(spec, self.TEMPERATURE, 1500)
+                    found, error = float(result.spin_stiffness_2d_meV[0]), float(result.spin_stiffness_2d_err_meV[0])
+                    first = found if first is None else first
+                    self.assertLess(abs(found - right) / error, 4.0, (found, right, error))
+                    self.assertAlmostEqual(found / first, 1.0, delta=1.0e-9)
+                    self.assertEqual(told, [])
+
+    def test_ways_that_close_after_two_turns(self):
+        """
+        Bonds to the second neighbours alone lead twice around a row of three sites before they close. The value is still that for the length of the row, or
+        for the area of one layer. A loose spin, and bonds without a coupling that close another way, change nothing.
+        """
+        far, across = (0, 0, (2, 0, 0), (-5.0, -5.0)), (0, 0, (0, 1, 0), (-2.0, -2.0))
+        row = ([[1.0]], [[0.0]], [(0, 0, (2,), (-5.0, -5.0))], (3,))
+        layer = (np.diag([1.0, 1.0, 5.0]), [[0.0, 0.0, 0.0]], [far, across], (3, 2, 1))
+        line = twist_stiffness(cluster_of([[1.0]], [[0.0]], [(0, 0, (1,), (-5.0, -5.0))], (3,)), 1.0, [[1.0]], self.TEMPERATURE)
+        rows = (np.eye(2), [[0.0, 0.0]], [(0, 0, (1, 0), (-5.0, -5.0)), (0, 0, (0, 1), (0.0, 0.0))], (3, 2))
+        loose = SpinModelSpec(
+            "custom_spin_lattice", n_sites=4, custom_bonds=[(1, 2, -5.0), (2, 3, -5.0), (3, 1, -5.0)],
+            site_positions=[[1.0, 4.0], [0.0, 0.0], [1.0, 0.0], [2.0, 0.0]], metadata={"periodic_vectors": [[3.0, 0.0]]},
+        )
+        for name, source, right in (
+            ("row", unit_cells_of_two_couplings(*row), twist_stiffness(cluster_of(*row), 3.0, [[1.0]], self.TEMPERATURE)),
+            ("layer", unit_cells_of_two_couplings(*layer), twist_stiffness(cluster_of(*layer), 6.0, np.eye(3)[:2], self.TEMPERATURE)),
+            ("loose spin", loose, line / 3.0), ("no coupling", unit_cells_of_two_couplings(*rows), 2.0 * line / 6.0),
+        ):
+            with self.subTest(name):
+                result, told = monte_carlo(source, self.TEMPERATURE, 4000)
+                found, error = float(result.spin_stiffness_2d_meV[0]), float(result.spin_stiffness_2d_err_meV[0])
+                self.assertLess(abs(found - right) / error, 4.0, (found, right, error))
+                self.assertLess(error, 0.06 * right)
+                self.assertEqual(told, [])
+
+    def test_strips(self):
+        """
+        A strip that is open on two sides has an area as well: the value is the same for a model and for a lattice from its unit cell. Negative control:
+        for its length it is another one.
+        """
+        couplings = dict(J=-5.0, Jz=-2.5)
+        bonds = [(0, 0, (1,)), (1, 1, (1,)), (0, 1, (0,)), (0, 1, (-1,))]  # definition: of two rows of the triangular lattice, to the right and upwards
+        strip = cluster_of([[1.0, 0.0]], [[0.0, 0.0], [0.5, 0.5 * S3]], with_coupling(bonds, (-5.0, -2.5)), (3,))
+        whole = twist_stiffness(strip, 1.0, [[1.0, 0.0]], self.TEMPERATURE)
+        area, length = 3.0 * S3, 3.0  # analytic: six cells with the area sqrt(3) / 2, three steps along the strip
+        tensors = with_coupling(NEXT, np.diag([-5.0, -5.0, -2.5]))
+        for source in (
+            SpinModelSpec("triangular_2d", l1=3, l2=2, bc_x="periodic", bc_y="open", **couplings),
+            CrystalSpinGraph.from_unit_cell(TRIANGULAR, [[0.0, 0.0]], tensors, shape=(3, 2), bc=("periodic", "open")).to_spec(),
+        ):
+            with self.subTest(source.family):
+                result, told = monte_carlo(source, self.TEMPERATURE)
+                found, error = float(result.spin_stiffness_2d_meV[0]), float(result.spin_stiffness_2d_err_meV[0])
+                self.assertLess(abs(found - whole / area) / error, 4.0, (found, whole / area, error))
+                self.assertGreater(abs(found - whole / length) / error, 5.0)
+                self.assertEqual(told, [])
 
 
 def raman(source, e_in, e_out):
@@ -480,6 +747,89 @@ class TestRaman(unittest.TestCase):
                 self.assertEqual(len(told), int(periods is None), told)
                 self.assertTrue(periods is not None or "its periods are not known" in told[0], told)
                 self.assertAlmostEqual(found / right, 1.0, delta=1.0e-6)
+        notes = {"periodic_vectors": [[12.0, 0.0]]}  # in another unit
+        _, told = raman(SpinModelSpec("custom_spin_lattice", n_sites=n, custom_bonds=listed, site_positions=sites, metadata=notes), *light)
+        self.assertTrue(len(told) == 1 and "Are they in the units of the site positions?" in told[0], told)
+
+    def test_remarks_about_lattices_without_periods(self):
+        """
+        In a row all bonds have the same direction, and nothing has to be known about its ends, also if the distances differ. A strip of hexagons that is
+        closed by bonds says that its periods are not known. An open one says nothing, nor does a piece of a triangular lattice with long bonds.
+        """
+        places = [[0.0, 0.0], [1.0, 0.0], [2.3, 0.0], [3.1, 0.0], [4.0, 0.0], [5.0, 0.0]]
+        ring = [(k, (k + 1) % 6, 1.0) for k in range(6)]
+        n, bonds = cluster_of([[1.0, 0.0]], [[0.0, 0.0]], [(0, 0, (1,), (1.0, 1.0))], (6,))
+        twice = [(u, v, (1.0 if k % 2 else 0.6) * np.eye(3)) for k, (u, v, _) in enumerate(ring)]
+        found, told = raman(SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=twice, site_positions=places), self.X, self.X)
+        own = raman_weight(n, [(u, v, j[0, 0], j[0, 0], np.array([1.0, 0.0])) for u, v, j in twice], self.X, self.X)
+        self.assertEqual(told, [])
+        self.assertAlmostEqual(found, own, delta=1.0e-9)
+        honeycomb = ([[S3, 0.0], [0.5 * S3, 1.5]], [[0.0, 0.0], [0.5 * S3, 0.5]], [(0, 1, (0, 0)), (1, 0, (1, 0)), (1, 0, (0, 1))])
+        for closed in (True, False):
+            _, told = raman(TestSpinWaves.strip(honeycomb, closed), self.X, self.X)
+            self.assertEqual(["its periods are not known" in text for text in told if "degenerate" not in text], [True] * closed, told)
+        piece = (TRIANGULAR, [[0.0, 0.0]], [*NEXT, *SECOND])  # with free ends, and couplings of one strength at two distances
+        _, told = raman(TestSpinWaves.strip(piece, False), self.X, self.X)
+        self.assertEqual([text for text in told if "degenerate" not in text], [])
+
+
+class TestCoreHole(unittest.TestCase):
+    """The potential of a core hole acts on every bond of its site."""
+
+    HOLE, DAMPING, LINE, LOSSES = 2.0, 5.0, 0.3, np.linspace(0.5, 9.0, 18)
+
+    def spin_flip(self, n, bonds, sites, q, doubled=False):
+        """
+        Spin-flip intensity of light from x to y by the formula of Kramers and Heisenberg: while the core hole is at a site, each bond `(u, v, J)` of this
+        site has -HOLE S_u . S_v more. `doubled`: twice as much for the bonds weaker than 1.
+        """
+        cluster = ref.SpinCluster(n, [(u, v, j * np.eye(3)) for u, v, j in bonds])
+        h = np.asarray(cluster.hamiltonian())
+        energies, states = np.linalg.eigh(h)
+        ground = states[:, energies - energies[0] < 1.0e-9]
+        change = np.zeros(ground.shape, dtype=complex)
+        for site in range(n):
+            at_site = [(u, v, -self.HOLE * (2.0 if doubled and j < 1.0 else 1.0) * np.eye(3)) for u, v, j in bonds if site in (u, v)]
+            hole = np.asarray(ref.SpinCluster(n, at_site).hamiltonian())
+            between = np.linalg.inv((energies[0] + 1j * self.DAMPING) * np.eye(len(h)) - h - hole)
+            turn = np.asarray(cluster.spin(site, 2))
+            change += np.exp(-1j * np.dot(q, sites[site])) / math.sqrt(n) * 0.5 * (turn @ between + between @ turn) @ ground
+        weights = np.mean(np.abs(states.conj().T @ change) ** 2, axis=1)
+        excited = energies - energies[0] > 1.0e-8
+        lines = self.LINE / math.pi / ((self.LOSSES[:, None] - energies[excited] + energies[0]) ** 2 + self.LINE**2)
+        return lines @ weights[excited]
+
+    def test_bonds_to_several_copies(self):
+        """
+        A bond to a site whose copies are equally near is one bond, and several bonds to one site are several. Negative control: with twice the potential on
+        the weaker bonds the intensities are others.
+        """
+        ring = [(k, (k + 1) % 6, 1.0) for k in range(6)] + [(k, k + 3, 0.6) for k in range(3)]
+        in_a_row = [[float(k), 0.0] for k in range(6)]
+        honey_cell, honey = [[-0.5 * S3, -1.5], [0.5 * S3, -1.5]], [[0.0, 0.0], [0.0, 1.0]]
+        third = [(0, 1, (1, 1)), (0, 1, (-1, 1)), (0, 1, (1, -1))]
+        of_honey = with_coupling([(0, 1, (1, 0)), (0, 1, (0, 1)), (0, 1, (0, 0))], (1.0, 1.0)) + with_coupling(third, (0.6, 0.6))
+        of_triangles = with_coupling(NEXT, (1.0, 1.0)) + with_coupling(SECOND, (0.3, 0.3))
+        for name, crystal, shape, sources in (
+            ("ring", None, None, [SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=ring, site_positions=in_a_row, metadata={"periodic_vectors": [[6.0, 0.0]]})]),
+            ("honeycomb", (honey_cell, honey, of_honey), (2, 2), [SpinModelSpec("jkgamma_j3", l1=2, l2=2, J=1.0, K=0.0, Gamma=0.0, J3=0.6, boundary="torus")]),
+            ("triangular", (TRIANGULAR, [[0.0, 0.0]], of_triangles), (3, 2), [SpinModelSpec("triangular_2d", l1=3, l2=2, J=1.0, J_prime=0.3, boundary="torus")]),
+        ):
+            sites, bonds = in_a_row, ring
+            if crystal is not None:
+                sites = [np.array(c) @ np.array(crystal[0]) + p for c in np.ndindex(*shape) for p in np.array(crystal[1])]
+                bonds = [b[:3] for b in cluster_of(*crystal, shape)[1]]
+                sources = [*sources, unit_cells_of_two_couplings(*crystal, shape)]
+            for q in ([0.9, 0.4], [1.7, -0.6]):
+                right, other = (self.spin_flip(len(sites), bonds, sites, q, doubled) for doubled in (False, True))
+                self.assertGreater(float(np.max(np.abs(other - right))), 0.02 * float(np.max(right)))
+                for source in sources:
+                    with self.subTest(name, family=source.family, q=q):
+                        found = eq.compute_rixs_spectrum(
+                            source, q_vectors=[q], omega_in_meV=[0.0], omega_loss_meV=self.LOSSES, gamma_core_meV=self.DAMPING,
+                            eta_broadening_meV=self.LINE, core_hole_potential_meV=self.HOLE, method="kramers_heisenberg",
+                        ).rixs_spin_flip_per_meV[0, 0]
+                        np.testing.assert_allclose(found, right, rtol=0.0, atol=1.0e-6 * float(np.max(right)))
 
 
 class TestLatticeObjects(unittest.TestCase):
@@ -566,6 +916,47 @@ class TestLatticeObjects(unittest.TestCase):
                 self.assertTrue(all(abs(sums[b.u, b.v] - b.j_z) < 1.0e-12 for b in model.bonds))
         self.assertIsNone(FrustratedSpin2DModel.from_bonds(2, [(0, 1, 1.0, 1.0)]).single_bonds)
 
+    def test_labels_and_places_that_were_changed(self):
+        """
+        The labels of the sublattices are free (a magnetic order has others), and a site can be written in any of its copies. Neither changes the steps of
+        the bonds, the weight of the Raman lines or the stiffness. Sites that are really moved take the steps with them, and the specification says that the
+        periods stay.
+        """
+        crystal = ([[S3, 0.0], [0.5 * S3, 1.5]], [[0.0, 0.0], [0.0, 1.0]])
+        bonds, shape = [(0, 1, (0, 0)), (0, 1, (0, -1)), (0, 1, (1, -1))], (3, 1)
+        spec, magnet = (unit_cells_of_two_couplings(*crystal, with_coupling(bonds, (j, j)), shape) for j in (1.0, -5.0))
+        light = (TestRaman.TILTED, TestRaman.Y)
+        weight = raman_weight(*cluster_of(*crystal, with_coupling(bonds, (1.0, 1.0)), shape), *light)
+        stiffness = monte_carlo(magnet, 20.0, 1000)[0].spin_stiffness_2d_meV
+        places = np.array(spec.site_positions)
+        copies = places + np.outer([0, 0, 1, 0, -2, 0], 3.0 * np.array(crystal[0][0]))
+        for name, change in (
+            ("stripes", {"sublattice_labels": [0, 1, 1, 0, 0, 1]}), ("one label", {"sublattice_labels": [0] * 6}),
+            ("other names", {"sublattice_labels": [1, 0] * 3}), ("six labels", {"sublattice_labels": [*range(6)]}),
+            ("other copies", {"site_positions": copies.tolist()}), ("one step for all", {"site_positions": (places + [7.0, 0.3]).tolist()}),
+        ):
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                changed, other = (dataclasses.replace(x, **change) for x in (spec, magnet))
+                steps = [[step for *_, step in x.to_spin_graph().single_bonds] for x in (spec, changed)]
+                np.testing.assert_allclose(*steps, atol=1.0e-12)
+                self.assertAlmostEqual(raman(changed, *light)[0] / weight, 1.0, delta=1.0e-6)
+                np.testing.assert_allclose(monte_carlo(other, 20.0, 1000)[0].spin_stiffness_2d_meV, stiffness, rtol=1.0e-9)
+        turned = places @ np.array([[0.6, 0.8], [-0.8, 0.6]])
+        one_moved = places + np.outer([0, 0, 0, 1, 0, 0], [0.1, 0.0])
+        for name, moved in (("another unit", 3.0 * places), ("turned", turned), ("one site moved", one_moved)):
+            with self.subTest(name):
+                with self.assertWarnsRegex(UserWarning, "whose periods are kept"):
+                    changed = dataclasses.replace(spec, site_positions=moved.tolist(), sublattice_labels=[0] * 6)
+                if name == "one site moved":
+                    for (u, v, _, before), (*_, now) in zip(spec.to_spin_graph().single_bonds, changed.to_spin_graph().single_bonds):
+                        np.testing.assert_allclose(now, before + np.array([0.1, 0.0, 0.0]) * ((v == 3) - (u == 3)), atol=1.0e-12)
+        row = CrystalSpinGraph.from_unit_cell([[1.0]], [[0.0]], [(0, 0, (1,), 1.0)], shape=(4,), bc="open").to_spec()
+        with self.assertWarnsRegex(UserWarning, "whose periods are kept"):
+            longer = dataclasses.replace(row, site_positions=[[0.0], [1.0], [2.0], [7.0]])  # the last site by the length of the row, which is no period
+        distances = [1.0, 1.0, 5.0]  # analytic: those of the sites
+        np.testing.assert_allclose([step[0] for *_, step in longer.to_spin_graph().single_bonds], distances, atol=1.0e-12)
+
     def test_periods_survive_conversions(self):
         """The periods that a user gives with a list of bonds are also those of the lattice object and of the specification made from it."""
         ring = [(i, (i + 1) % 4, -1.0) for i in range(4)]
@@ -578,6 +969,13 @@ class TestLatticeObjects(unittest.TestCase):
             first, second = (spin_waves(x, [[0.3], [1.0]]) for x in (spec, again))
             np.testing.assert_allclose(first[0], second[0], atol=1.0e-12)
             self.assertEqual(first[1], second[1])
+        bonds = with_coupling(NEXT, -1.0) + with_coupling(SECOND, -0.3)
+        graph, waves = unit_cells(TRIANGULAR, [[0.0, 0.0]], bonds, (3, 2)), TestSpinWaves.WAVES
+        for source in (graph.to_frustrated_2d_model(), graph.to_frustrated_2d_model().to_spec(), graph.to_classical_spin_lattice()):  # the steps as well
+            source = eq.LinearSpinWaveModel.from_classical_lattice(source) if isinstance(source, eq.ClassicalSpinLattice) else source
+            found, told = spin_waves(source, waves)
+            np.testing.assert_allclose(found, magnons(TRIANGULAR, [[0.0, 0.0]], bonds, waves, (3, 2)), atol=1.0e-9)
+            self.assertEqual(told, [])
 
     def test_names_of_the_boundaries(self):
         """A ring is periodic (it was open, without a word), and a name that is not known is refused, by all functions that make a lattice from its cells."""
@@ -605,6 +1003,76 @@ class TestLatticeObjects(unittest.TestCase):
         for make in (electrons, averaged):
             with self.assertRaisesRegex(ValueError, "bc must be"):
                 make("rign")
+
+    def test_names_of_the_boundary_of_a_specification(self):
+        """
+        Every name for a periodic boundary says that a list of bonds is periodic ("pbc" did not): without periods this is told. Names for free ends say
+        nothing, and a name that is not known is refused.
+        """
+        def told(**given):
+            pair = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, -1.0)], site_positions=[[0.0], [1.0]], **given)
+            return any("Periodic supercell vectors are unknown" in text for text in spin_waves(pair, [[0.3]])[1])
+
+        for name, periodic in (
+            ("periodic", True), ("torus", True), ("ring", True), ("pbc", True), ("PBC", True), ("cylinder", True), ("open", False), ("obc", False), (None, False),
+        ):
+            with self.subTest(name):
+                self.assertEqual(told(boundary=name), periodic)
+        with self.assertRaises(ValueError):
+            told(boundary="rign")
+
+    def test_notes_of_the_user_join_those_of_the_lattice(self):
+        """`to_spec(metadata=...)` keeps the fields, g tensors and periods of the lattice object: a note of the user removed them without a word."""
+        n, field, g, staggered = 4, 0.5, np.diag([1.0, 1.0, 2.0]), [0.3, -0.3, 0.3, -0.3]
+        own = ref.SpinCluster(n, [(i, (i + 1) % n, np.eye(3)) for i in range(n)], [[0.0, 0.0, -(g[2, 2] * field + h)] for h in staggered])
+        right = float(own.eigh()[0][0])
+        graph = CrystalSpinGraph.from_unit_cell([[1.0]], [[0.0]], [(0, 0, (1,), 1.0)], shape=(n,), bc="periodic", B_field=(0.0, 0.0, field), g_tensor=g)
+        graph.local_fields = np.array([[0.0, 0.0, staggered[int(round(x))]] for x, *_ in graph.site_positions])  # the graph has its own order of sites
+        for notes in (None, {}, {"sample": "A"}):
+            spec = graph.to_spec() if notes is None else graph.to_spec(metadata=notes)
+            found = eq.run_experiment(spec, solver="ed")["observables"]["energy"]
+            self.assertAlmostEqual(found, right, delta=1.0e-9, msg=str(notes))
+            self.assertEqual(spec.metadata.get("sample"), "A" if notes else None)
+            self.assertIn("unit_cell_info", spec.metadata)
+        electrons = FermionGraphModel.from_wannier_cluster(
+            eq.WannierTightBinding(1, [[1, 0, 0], [-1, 0, 0]], [1, 1], -np.ones((2, 1, 1)), [0], ["s"]), shape=(4,), bc="periodic", n_up=2, n_down=2
+        )
+        plain, noted = electrons.to_spec(), electrons.to_spec(metadata={"sample": "A"})
+        self.assertEqual({**plain.metadata, "sample": "A"}.keys(), noted.metadata.keys())
+
+    def test_distances_of_the_copies(self):
+        """
+        The smallest distance between two sites of a cluster and its copies, as a sum over many copies: for sites written in any copy, several spins at one
+        place, and periods written as long sums. Large lists do not take long (they took minutes).
+        """
+        rng = np.random.default_rng(5)
+        for case in range(200):
+            columns = int(rng.integers(1, 4))
+            count, sites = int(rng.integers(1, columns + 1)), int(rng.integers(1, 9))
+            while True:  # periods that are neither short nor nearly parallel: then the copies within six periods are enough for the own sum
+                periods = rng.uniform(-4.0, 4.0, (count, columns))
+                lengths = np.linalg.norm(periods, axis=1)
+                if np.min(lengths) > 2.5 and np.sqrt(np.linalg.det(periods @ periods.T)) > 0.6 * np.prod(lengths):
+                    break
+            places = rng.uniform(-2.0, 2.0, (sites, columns))
+            if sites > 2:
+                places[1] = places[0]  # two spins at one place
+            moves = (np.array(list(np.ndindex(*(13,) * count))) - 6) @ periods
+            apart = np.linalg.norm(places[:, None] - places[None], axis=2)
+            away = np.linalg.norm(places[:, None, None] - places[None, :, None] - moves[None, None], axis=3)
+            inside = float(np.min(apart[apart > 1.0e-9], initial=np.inf))
+            own = float(np.min(away[(apart[:, :, None] > 1.0e-9) | (np.eye(sites, dtype=bool)[:, :, None] & np.any(moves != 0.0, axis=1)[None, None])], initial=np.inf))
+            turned = np.eye(count) + np.triu(rng.integers(-4, 5, (count, count)), 1)
+            written = places + rng.integers(-3, 4, (sites, count)) @ periods if case % 2 and sites < 3 else places
+            nearest, shortest = thermo_dynamics._distances_of_copies(written, turned @ periods)
+            self.assertAlmostEqual(nearest, own, delta=1.0e-9, msg=str(case))
+            if written is places:
+                self.assertTrue(shortest == inside or abs(shortest - inside) < 1.0e-9, (case, shortest, inside))
+        large = np.array(list(np.ndindex(70, 70)), dtype=float)
+        start = time.process_time()
+        nearest, shortest = thermo_dynamics._distances_of_copies(large, np.array([[70.0, 0.0], [0.0, 70.0]]))
+        self.assertLess(time.process_time() - start, 20.0)  # takes about 0.1 s
+        self.assertEqual([round(nearest, 9), round(shortest, 9)], [1.0, 1.0])
 
 
 if __name__ == "__main__":

@@ -61,7 +61,7 @@ import numpy as np
 
 from .ftlm import _build_spin1_operators, _build_spin_half_operators
 from .jkgamma import CRYST_TO_CUBIC_MATRIX, JKGammaJ3Honeycomb
-from .lab import SpinModelSpec, _DefaultFloat, _spec_active_local_fields
+from .lab import SpinModelSpec, _DefaultFloat, _boundary_parts, _spec_active_local_fields
 from .spin1 import LocalOperatorMPO
 from .purification import (
     _ExtractedPhysicalHamiltonian,
@@ -439,10 +439,10 @@ def _is_translation_invariant_cluster(spec: Any, num_sites: int) -> bool:
     bc_x = str(getattr(spec, "bc_x", "open")).strip().lower()
     bc_y = str(getattr(spec, "bc_y", "open")).strip().lower()
     if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg", "triangular_2d", "kagome_2d", "shastry_sutherland_2d"):
-        return bc_x in ("periodic", "ring", "torus") and bc_y in ("periodic", "ring", "torus")
+        return _is_periodic(bc_x) and _is_periodic(bc_y)
     if fam == "hyperhoneycomb_3d":
         return True
-    return bc_x in ("periodic", "ring", "torus")
+    return _is_periodic(bc_x)
 
 
 def _all_q_commensurate_with_periods(
@@ -616,7 +616,7 @@ class _Lattice(NamedTuple):
 
 
 def _is_periodic(boundary: Any) -> bool:
-    return str(boundary).strip().lower() in ("periodic", "ring", "torus")
+    return str(boundary).strip().lower() in ("periodic", "pbc", "ring", "torus")
 
 
 def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None = None) -> _Lattice:
@@ -709,7 +709,7 @@ def _lattice_of_own_positions(
         if nearest > 0.5 * shortest and bool(np.all(as_inside & (short < 0.7 * np.linalg.norm(ends, axis=1)))):
             return _Lattice(sites, with_columns(spans), (True,) * len(spans), positions=positions)
     remark = (
-        "Bonds join the ends of this cluster, and its periods are not known. The rate of the sensor is that of a cluster with free ends. "
+        "Bonds seem to join the ends of this cluster, and its periods are not known. The rate of the sensor is that of a cluster with free ends. "
         "If they lead to the next copies of the cluster, give its periods as metadata['periodic_vectors'] (in the units of the site positions; an "
         "empty list says that the ends are free), or the complete mesh of its wave vectors as q_vectors."
     )
@@ -758,37 +758,66 @@ def _bonds_to_the_nearest_copies(
     return found
 
 
-def _periods_in_space(spec: Any) -> Tuple[np.ndarray, bool]:
+def _periods_in_space(spec: Any) -> Tuple[np.ndarray, bool, str]:
     """
-    The periods of a custom spin lattice, one in each row with three components, and whether its bonds show that there are others. Sites in a plane
-    or in a row can have a period across it, which no site position shows.
+    The periods of a custom spin lattice, one in each row with three components, whether its bonds show that there are others, and a question to the
+    user if the periods do not seem to fit the site positions. Sites in a plane or in a row can have a period across it, which no site position shows.
     """
     sites = int(spec.resolved_n_sites())
     raw = np.asarray(np.arange(sites) if spec.site_positions is None else spec.site_positions, dtype=np.float64).reshape(sites, -1)
     lattice = _lattice_of_own_positions(spec, np.pad(raw, ((0, 0), (0, 3)))[:, :3], _strengths_of_own_bonds(spec), None)
     notes = spec.metadata if isinstance(spec.metadata, Mapping) else {}
-    said_to_be_periodic = _is_periodic(spec.boundary) or bool(notes.get("has_periodic_wrap_multiedges", False))
+    said_to_be_periodic = spec.boundary is not None and "periodic" in _boundary_parts(spec.boundary).values()
+    said_to_be_periodic = said_to_be_periodic or bool(notes.get("has_periodic_wrap_multiedges", False))
     periods, columns = np.array(lattice.periods, dtype=np.float64).reshape(-1, 3), raw.shape[1]
     counts = np.abs(periods) > 1.0e-9 * float(np.max(np.abs(periods), initial=0.0))
     if np.any(np.any(counts[:, :columns], axis=1) & np.any(counts[:, columns:], axis=1)):
         raise ValueError(
             f"metadata['periodic_vectors'] has components that the site positions (with {columns}) do not have, got {periods.tolist()}."
         )
-    return periods, lattice.spans is None and (bool(lattice.remark) or said_to_be_periodic)
+    known = lattice.spans is not None
+    return periods, not known and (bool(lattice.remark) or said_to_be_periodic), lattice.remark if known else ""
+
+
+def _smallest_distance(positions: np.ndarray, places: np.ndarray, copies: np.ndarray, sites: np.ndarray, known: float) -> float:
+    """
+    The smallest distance between one of the `places` (of all sites) and one of the `copies` (of the `sites`), or the `known` one if none is smaller.
+    Sites with one and the same position (several spins at one place) are not compared. Only places in neighbouring cubes are.
+    """
+    corner = np.min(copies, axis=0) - known
+    cubes, own = (np.floor((x - corner) / known).astype(np.int64) for x in (copies, places))  # with edges as long as the known distance
+    number = np.append(1, np.cumprod(np.maximum(np.max(cubes, axis=0), np.max(own, axis=0))[:-1] + 2))
+    order = np.argsort(cubes @ number)
+    filled, smallest = (cubes @ number)[order], known
+    for step in np.ndindex(*(3,) * len(corner)):
+        wanted = (own + np.array(step) - 1) @ number
+        first = np.searchsorted(filled, wanted)
+        count = np.searchsorted(filled, wanted, side="right") - first
+        place, copy = np.repeat(np.arange(len(places)), count), order[np.repeat(first - np.cumsum(count) + count, count) + np.arange(np.sum(count))]
+        others = np.linalg.norm(positions[sites[copy]] - positions[place], axis=1) > 1.0e-9
+        smallest = float(np.min(np.linalg.norm(copies[copy] - places[place], axis=1)[others], initial=smallest))
+    return smallest
 
 
 def _distances_of_copies(positions: np.ndarray, periods: np.ndarray) -> Tuple[float, float]:
     """The smallest distance between two places of a cluster and its copies by the periods, and that between two places of the cluster itself."""
-    around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ _short_periods(periods)
-    nearest, shortest = float(np.min(np.linalg.norm(around, axis=1)[np.any(around != 0.0, axis=1)], initial=math.inf)), math.inf
-    for i in range(1, len(positions)):
-        steps = positions[:i] - positions[i]
-        lengths = np.linalg.norm(steps, axis=1)
-        steps, lengths = steps[lengths > 1.0e-9], lengths[lengths > 1.0e-9]  # two spins can have one place
-        if len(steps):
-            shortest = min(shortest, float(np.min(lengths)))
-            nearest = min(nearest, float(np.min(_lengths_to_the_nearest_copy(steps, periods))))
-    return nearest, shortest
+    some = positions[:: max(1, len(positions) // 30)]
+    lengths = np.linalg.norm(some[:, None] - positions[None], axis=2)
+    shortest = float(np.min(lengths[lengths > 1.0e-9], initial=math.inf))
+    if math.isfinite(shortest):
+        shortest = _smallest_distance(positions, positions, positions, np.arange(len(positions)), shortest)
+    if not len(periods):
+        return shortest, shortest
+    periods = _short_periods(periods)
+    inverse = np.linalg.pinv(periods)
+    around = (np.array(list(np.ndindex(*(5,) * len(periods)))) - 2) @ periods
+    nearest = min(shortest, float(np.min(np.linalg.norm(around, axis=1)[np.any(around != 0.0, axis=1)])))
+    home = positions - np.floor(positions @ inverse) @ periods
+    reach = nearest * np.linalg.norm(inverse, axis=0) + 1.0e-9  # of a neighbour beyond the first cell, in periods
+    moves = np.array(list(np.ndindex(*(2 * int(x) + 3 for x in reach)))) - np.array([int(x) + 1 for x in reach])
+    copies = (home[:, None] + (moves @ periods)[None]).reshape(-1, positions.shape[1])
+    near = np.flatnonzero(np.all(np.abs(copies @ inverse - 0.5) <= 0.5 + reach, axis=1))
+    return _smallest_distance(positions, home, copies[near], near // len(moves), nearest), shortest
 
 
 def _read_periods(vectors: Any, positions: np.ndarray, key: str = "periodic_vectors") -> np.ndarray:
@@ -839,13 +868,44 @@ def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:
     return [(int(u), int(v), float(np.linalg.norm(j))) for u, v, j, _ in map(parse_spin_bond_entry, getattr(spec, "custom_bonds", None) or ())]
 
 
+def _bonds_shortened_by_periods(positions: np.ndarray, steps: Sequence[np.ndarray], kinds: Sequence[float]) -> List[bool]:
+    """
+    Which of these displacements of bonds are longer than others of the same kind, if periods make each of them as short: translations that bring no
+    site near another one, every one for two bonds or more. None if there are no such periods.
+    """
+    bonds, (different, kind_of) = np.asarray(steps), np.unique(kinds, return_inverse=True)
+    lengths = np.linalg.norm(bonds, axis=1)
+    shortest = np.full(len(different), np.inf)  # of each kind
+    np.minimum.at(shortest, kind_of, lengths)
+    usual = shortest[kind_of]
+    longer = lengths > 1.25 * usual
+    left, periods = np.flatnonzero(longer), np.zeros((0, positions.shape[1]))
+    if not len(left):
+        return [False] * len(bonds)
+    apart = 0.9 * min(float(np.min(lengths)), _distances_of_copies(positions, periods)[1])
+    while len(left) and len(periods) < positions.shape[1]:
+        alike = bonds[(kind_of == kind_of[left[0]]) & ~longer]
+        most, best = np.zeros(len(left), dtype=bool), None
+        for period in np.unique(np.round(np.concatenate((alike, -alike)) - bonds[left[0]], 9), axis=0):
+            moved = np.minimum(*(np.linalg.norm(bonds[left] + sign * period, axis=1) for sign in (1.0, -1.0)))
+            shortened, together = moved < 1.25 * usual[left], np.vstack((periods, period))
+            if np.sum(shortened) > max(1, np.sum(most)) and np.linalg.svd(together, compute_uv=False)[-1] > 1.0e-3 * apart:
+                if _distances_of_copies(positions, together)[0] >= apart:
+                    most, best = shortened, together
+        if best is None:
+            break
+        left, periods = left[~most], best
+    return [bool(x) and not len(left) for x in longer]
+
+
 def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int, float]]) -> Tuple[np.ndarray, np.ndarray, bool]:
     """
     Displacements of the bonds that join two ends of a cluster, one in each row, the lengths of the others, and whether the first ones are all
     weaker than every other bond between neighbours. Such a bond is as long as the cluster or as its own row of sites, longer than others, and
     about as strong as the others or as the weakest of those that hold the cluster together (pairs of spins in a ring). Of three sites in a row
     the first and the last can also have a weaker coupling of their own. In small crystals (2 x 2 x 2 cells of an fcc lattice) no bond is so long,
-    but where all sites are alike and some bonds are longer than others of the same strength, these lead to copies of the cluster.
+    but where all sites are alike and some bonds are longer than others of the same strength, these lead to copies of the cluster. So they do if
+    periods make them as short as the others (strips of a honeycomb lattice, whose rows are not straight).
     """
     steps = [(u, positions[v] - positions[u], strength) for u, v, strength in bonds if strength > 1.0e-12]
     steps = [(u, step, float(np.linalg.norm(step)), strength) for u, step, strength in steps if np.linalg.norm(step) > 1.0e-9]
@@ -860,17 +920,24 @@ def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int,
         least = min(0.5 * typical, (1.0 - 1.0e-6) * weakest)
     ends, others, strongest = [], [], 0.0
     for u, step, length, strength in steps:
-        along = (positions - positions[u]) @ step / length
-        row = np.sort(along[np.linalg.norm(positions - positions[u] - np.outer(along, step / length), axis=1) < 0.1 * shortest])
-        whole_row = len(row) > 2 and row[0] > -0.1 * shortest and row[-1] < length + 0.1 * shortest
-        is_end = length >= 1.8 * shortest and strength >= least and (whole_row or length >= 0.9 * float(np.ptp(along)))
+        is_end = length >= 1.8 * shortest and strength >= least
+        if is_end:
+            along = (positions - positions[u]) @ step / length
+            row = np.sort(along[np.linalg.norm(positions - positions[u] - np.outer(along, step / length), axis=1) < 0.1 * shortest])
+            whole_row = len(row) > 2 and row[0] > -0.1 * shortest and row[-1] < length + 0.1 * shortest
+            is_end = whole_row or length >= 0.9 * float(np.ptp(along))
         (ends if is_end else others).append(step)
         strongest = max(strongest, strength) if is_end else strongest
     if steps and not ends and len(positions) > 4:
-        at_a_site = [sorted(round(strength / typical, 6) for u, v, strength in bonds if k in (u, v) and strength > 1.0e-12) for k in range(len(positions))]
-        if all(x == at_a_site[0] for x in at_a_site):
+        at_a_site: List[List[float]] = [[] for _ in positions]
+        for u, v, strength in bonds:
+            for k in {u, v} if strength > 1.0e-12 else ():
+                at_a_site[k].append(round(strength / typical, 6))
+        if all(sorted(x) == sorted(at_a_site[0]) for x in at_a_site):
             longer = [length > 1.25 * shortest and strength >= (1.0 - 1.0e-6) * typical for _, _, length, strength in steps]
-            ends, others = ([step for (_, step, _, _), is_long in zip(steps, longer) if is_long == x] for x in (True, False))
+        else:
+            longer = _bonds_shortened_by_periods(positions, [step for _, step, _, _ in steps], [round(strength / typical, 6) for *_, strength in steps])
+        ends, others = ([step for (_, step, _, _), is_long in zip(steps, longer) if is_long == x] for x in (True, False))
     weaker = 0.0 < strongest < (1.0 - 1.0e-6) * min((strength for _, _, length, strength in steps if length <= 1.25 * shortest), default=0.0)
     return np.array(ends).reshape(-1, positions.shape[1]), np.array([np.linalg.norm(x) for x in others]), weaker
 

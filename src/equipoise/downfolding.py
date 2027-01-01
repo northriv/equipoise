@@ -3334,7 +3334,7 @@ def run_downfolding_pipeline(
             else:
                 default_lbl = next(iter(ex_cfg.get("bonds", {"b": None}).keys())) if (ex_cfg and ex_cfg.get("bonds")) else "b"
                 bonds_lme = [(i, i + 1, default_lbl) for i in range(max(0, n_sites_lme - 1))]
-                if bc_lme in ("periodic", "ring", "torus") and n_sites_lme > 2:
+                if bc_lme in ("periodic", "pbc", "ring", "torus") and n_sites_lme > 2:
                     bonds_lme.append((n_sites_lme - 1, 0, default_lbl))
 
             if ex_cfg is not None and ex_cfg.get("bonds") and isinstance(ion_res.model, TransitionMetalIonCEF):

@@ -278,8 +278,8 @@ class LinearSpinWaveModel:
             shares = Counter((u, v) for u, v, _, _ in single)
             if any(shares[(u, v)] > 1 and float(np.max(np.abs(j - j.T))) > 1.0e-12 for u, v, j, _ in single):
                 remarks.append(
-                    "This torus is so small (L = 2) that a bond and its periodic image have the same length: the "
-                    "Dzyaloshinskii-Moriya part of the exchange cancels at momenta off the cluster mesh. Use L >= 3."
+                    "This cluster is so small that a bond and its periodic image have the same length: the "
+                    "Dzyaloshinskii-Moriya part of the exchange cancels at momenta off the cluster mesh. Take a larger one."
                 )
             if given is None and not periodic_vectors_unknown:
                 strengths = [(u, v, float(np.linalg.norm(j))) for u, v, j in lattice.bonds]
@@ -345,20 +345,22 @@ class LinearSpinWaveModel:
 
         notes = sp.metadata if isinstance(sp.metadata, Mapping) else {}
         cell = notes.get("unit_cell_info")
-        unknown = False
+        unknown, question = False, ""
         if sp.family != "custom_spin_lattice":
             periods = _lattice_of(sp, cl.num_sites, 3).periods
         elif cell is None and notes.get("periodic_vectors") is None and notes.get("lattice_vectors") is not None:
             sites = np.pad(np.asarray(cl.site_positions, dtype=np.float64).reshape(cl.num_sites, -1), ((0, 0), (0, 3)))[:, :3]
             periods = _read_periods(notes["lattice_vectors"], sites, "lattice_vectors")
         else:
-            periods, unknown = _periods_in_space(sp)
+            periods, unknown, question = _periods_in_space(sp)
         inst = cls.from_classical_lattice(
             cl,
             single_ion_renormalization=single_ion_renormalization,
             periodic_vectors=periods,
             periodic_vectors_unknown=unknown,
         )
+        if question:
+            inst.remarks.append(question)
         if isinstance(cell, Mapping) and cl.single_bonds is None:
             inst.remarks.append(
                 "The bonds of this lattice are not those of its unit cell any more. Each one is taken to the nearest copy of its site, which can be "
@@ -545,6 +547,14 @@ class LinearSpinWaveModel:
             quad[3 * u : 3 * u + 3, 3 * u : 3 * u + 3] += float(self.spin_lengths[u]) ** 2 * (k_u + k_u.T)
 
         grad_scale = max(1.0e-300, float(np.max(np.abs(quad))), float(np.max(np.abs(lin))))
+        # The exchange of a site with its own copies is a quadratic form of this spin alone, as a single-ion anisotropy is: no field that the spin follows.
+        onsite = np.array(self.onsite_K_eff_meV, dtype=np.float64)
+        for b in self.bonds:
+            if b.u == b.v:
+                own = 0.5 * (b.j_meV + b.j_meV.T)
+                own = own - np.trace(own) / 3.0 * np.eye(3)  # the same in all directions: a constant
+                onsite[b.u] += own if float(np.max(np.abs(own))) > 1.0e-12 * float(np.max(np.abs(b.j_meV))) else 0.0
+        between = [b for b in self.bonds if b.u != b.v]
 
         def _newton(n_u: np.ndarray) -> np.ndarray:
             """
@@ -595,12 +605,12 @@ class LinearSpinWaveModel:
                 for u in range(m_sub):
                     # Recompute exact local field on site u
                     h_u = self.eff_field_meV[u].copy()
-                    for b in self.bonds:
+                    for b in between:
                         if b.u == u:
                             h_u -= b.j_meV @ (self.spin_lengths[b.v] * n_cur[b.v])
                         elif b.v == u:
                             h_u -= b.j_meV.T @ (self.spin_lengths[b.u] * n_cur[b.u])
-                    k_eff_u = self.onsite_K_eff_meV[u]
+                    k_eff_u = onsite[u]
                     if float(np.max(np.abs(k_eff_u))) > 1.0e-15:
                         # Minimize S_u^2 n^T K_eff n - S_u h_u . n via projected gradient steps
                         for _ in range(6):
@@ -656,14 +666,14 @@ class LinearSpinWaveModel:
                 e_cur = e_next
                 g_cur = g_next
             # Final sequential local polish if zero-onsite-K
-            if float(np.max(np.abs(self.onsite_K_eff_meV))) <= 1.0e-15:
+            if float(np.max(np.abs(onsite))) <= 1.0e-15:
                 for _ in range(25):
                     _, _, tq2 = self.coherent_state_energy_and_molecular_field(n_opt)
                     if float(np.max(np.linalg.norm(tq2, axis=1))) < max(1.0e-13, 1.0e-14 * grad_scale):
                         break
                     for u in range(m_sub):
                         h_u = self.eff_field_meV[u].copy()
-                        for b in self.bonds:
+                        for b in between:
                             if b.u == u:
                                 h_u -= b.j_meV @ (self.spin_lengths[b.v] * n_opt[b.v])
                             elif b.v == u:
@@ -1196,7 +1206,7 @@ class LinearSpinWaveModel:
         """
         Computes accurate Brillouin-zone-averaged LSWT ground-state energy, zero-point energy shift,
         and `1/S` ordered magnetic moment on a uniform shifted Monkhorst-Pack mesh (default `shift=0.5`,
-        avoiding gapless Goldstone singularities at high-symmetry points).
+        avoiding gapless Goldstone singularities at high-symmetry points). `temperature_K` acts on `ordered_spin_length_T` only.
         """
         if self.lattice_vectors is None or self.lattice_vectors.shape[0] == 0:
             raise ValueError(
@@ -1236,9 +1246,11 @@ class LinearSpinWaveModel:
             "lswt_ground_energy_per_spin_meV": spec["lswt_ground_energy_per_spin_meV"],
             "ordered_spin_length_t0": None if has_flat_zero_band else spec["ordered_spin_length_t0"],
             "ordered_spin_length_t0_mean": ord_mean,
+            "ordered_spin_length_T": None if has_flat_zero_band else spec["ordered_spin_length_T"],
             "has_flat_zero_band": has_flat_zero_band,
             "one_over_s_order_valid": (False if has_flat_zero_band else spec["one_over_s_order_valid"]),
             "dynamically_stable": spec["dynamically_stable"],
+            "omega_range_meV": [float(np.min(omegas)), bw] if omegas.size > 0 else [],
             "warnings": spec["warnings"],
         }
 
@@ -1826,6 +1838,7 @@ def run_lswt_experiment(
     stationarity (`SolverRefusalError` if non-stationary), diagonalizes `D(q)` via Colpa's
     para-unitary algorithm across a reciprocal-space path, and returns ground-state ZPE,
     spin contraction `Delta S`, magnon gap, INS intensities, and `q = 0` ESR/AFMR modes.
+    `gap` and `magnon_bandwidth_meV` are the lowest and the highest energy on the path and on the mesh of the Brillouin zone.
 
     `energy`, `energy_per_spin`, `classical_energy_per_spin`, `zero_point_energy_per_spin` and `gap` are in the unit of the
     couplings of `spec`, as for the other solvers of `run_experiment`; an energy with a unit in its name is in that unit.
@@ -1854,11 +1867,11 @@ def run_lswt_experiment(
                 s3 = math.sqrt(3.0)
                 k_pt = np.array([4.0 * math.pi / (3.0 * s3), 0.0, 0.0])
                 m_pt = np.array([math.pi / s3, math.pi / 3.0, 0.0])
-            elif sp.family == "kagome_2d":
-                # Kagome with d_NN = 1, |a1| = |a2| = 2
-                k_pt = np.array([2.0 * math.pi / 3.0, 0.0, 0.0])
-                m_pt = np.array([0.5 * math.pi, 0.5 * math.pi / math.sqrt(3.0), 0.0])
-            else:
+            elif sp.family == "shastry_sutherland_2d":
+                # Square lattice with d_NN = 1 and four sites in a cell: Gamma -> X -> M -> Gamma of one site in a cell
+                k_pt = np.array([math.pi, 0.0, 0.0])
+                m_pt = np.array([math.pi, math.pi, 0.0])
+            else:  # triangular and kagome with |a1| = |a2| = 1
                 k_pt = np.array([4.0 * math.pi / 3.0, 0.0, 0.0])
                 m_pt = np.array([math.pi, math.pi / math.sqrt(3.0), 0.0])
             seg1 = np.linspace(g_pt, k_pt, n1, endpoint=False)
@@ -1903,8 +1916,10 @@ def run_lswt_experiment(
     n_sub = float(model.num_sublattices)
     esr_res = model.solve_esr_afmr_modes(spin_dirs=n_dirs)
     omegas_arr = np.asarray(spec_res["omegas_meV"], dtype=np.float64)
-    min_gap = float(np.min(omegas_arr)) if omegas_arr.size > 0 else 0.0
-    max_bw = float(np.max(omegas_arr)) if omegas_arr.size > 0 else 0.0
+    # The mesh tells what the wave vectors of the spectrum do not reach.
+    seen = [omegas_arr.ravel(), *(np.ravel(avg[k]) for k in ("omegas_meV", "omega_range_meV") if k in avg)]
+    min_gap = float(np.min(np.concatenate(seen), initial=np.inf if any(x.size for x in seen) else 0.0))
+    max_bw = float(np.max(np.concatenate(seen), initial=0.0))
     unit = model.energy_scale_meV
 
     return {

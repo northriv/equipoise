@@ -2305,6 +2305,65 @@ def evaluate_uncorrelated_2d_sheet_t1_rate(
     }
 
 
+def _noise_of_spin_waves(
+    model: Any, spin_dirs: np.ndarray, waves: np.ndarray, weights: np.ndarray, frequency: float, sigma: float, temperature_K: float
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """
+    The correlations `(q, 3, 3)` [mu_B^2 / meV per site] of the moments of spin waves at one frequency [meV], if each sublattice counts with its own
+    weight `(q, sublattice)`, for lines of the width `sigma`. Also the energies `(q, mode)`, how many wave vectors are unstable (they do not count),
+    and the largest error of a transformation. `LinearSpinWaveModel.solve_spectrum` does the same for one wave vector after the other.
+    """
+    from .units import KB_MEV_PER_K
+
+    compiled, m = model._compile_local_bond_coefficients(spin_dirs), int(model.num_sublattices)
+    signs = np.repeat([1.0, -1.0], m)
+    matrices = np.zeros((len(waves), 2 * m, 2 * m), dtype=np.complex128)
+    matrices[:, np.arange(2 * m), np.arange(2 * m)] = np.tile(compiled["diag_a"], 2)
+    matrices[:, np.arange(m), m + np.arange(m)] = compiled["diag_b"]
+    phases = np.exp(1.0j * (waves @ compiled["b_delta"].T))
+    for k, (u, v) in enumerate(zip(compiled["b_u"], compiled["b_v"])):  # D(q) = [[A(q), B(q)], [B(q)^+, A(-q)^T]], the lower left part later
+        there, back = phases[:, k], phases[:, k].conj()
+        hop = compiled["hop_uv"][k]
+        matrices[:, u, v] += hop * there
+        matrices[:, v, u] += np.conj(hop) * back
+        matrices[:, m + v, m + u] += hop * back
+        matrices[:, m + u, m + v] += np.conj(hop) * there
+        matrices[:, u, m + v] += compiled["pair_uv"][k] * there
+        matrices[:, v, m + u] += compiled["pair_vu"][k] * back
+    matrices[:, m:, :m] = np.swapaxes(matrices[:, :m, m:], 1, 2).conj()
+    matrices = 0.5 * (matrices + np.swapaxes(matrices, 1, 2).conj())
+
+    levels = np.linalg.eigvalsh(matrices)
+    clear = levels[:, 0] > 1.0e-9 * np.maximum(1.0, levels[:, -1])
+    plus, minus, usable = np.zeros((len(waves), m)), np.zeros((len(waves), m)), np.ones(len(waves), dtype=bool)
+    modes, residual = np.zeros_like(matrices), 0.0
+    if np.any(clear):  # the transformation of Colpa: D = K^+ K, K sigma_z K^+ = Q L Q^+, T = K^-1 Q |L|^(1/2)
+        upper = np.swapaxes(np.linalg.cholesky(matrices[clear]), 1, 2).conj()
+        energies, vectors = np.linalg.eigh((upper * signs) @ np.swapaxes(upper, 1, 2).conj())
+        order = np.concatenate([np.arange(m, 2 * m), np.arange(m)[::-1]])  # the positive ones, then the negative ones
+        energies, vectors = np.abs(energies[:, order]), vectors[:, :, order]
+        modes[clear] = np.linalg.solve(upper, vectors * np.sqrt(energies)[:, None, :])
+        plus[clear], minus[clear] = energies[:, :m], energies[:, m:]
+        residual = float(np.max(np.abs((modes[clear] * signs) @ np.swapaxes(modes[clear], 1, 2).conj() - np.diag(signs))))
+    for k in np.flatnonzero(~clear):  # modes without an energy, and unstable ones
+        one = model.colpa_diagonalize(matrices[k])
+        plus[k], minus[k], usable[k] = one["omega_plus_meV"], one["omega_minus_meV"], one["dynamically_stable"]
+        if usable[k]:
+            modes[k], residual = one["T_paraunitary"], max(residual, float(one["paraunitary_residual"]))
+
+    noise = np.zeros((len(waves), 3, 3), dtype=np.complex128)
+    up = np.sqrt(model.spin_lengths)[:, None] * np.einsum("uab,ub->ua", model.g_tensors, compiled["u_c"])
+    down = np.sqrt(model.spin_lengths)[:, None] * np.einsum("uab,ub->ua", model.g_tensors, compiled["u_conj"])
+    for energies, part, made in ((plus, slice(0, m), True), (minus, slice(m, None), False)):
+        occupied = np.zeros_like(energies)
+        if temperature_K > 0.0:
+            occupied = np.where(energies > 1.0e-9, 1.0 / np.expm1(np.clip(energies / (KB_MEV_PER_K * temperature_K), 1.0e-300, 700.0)), 0.0)
+        lines = (1.0 + occupied if made else occupied) * np.exp(-0.5 * ((frequency - energies if made else frequency + energies) / sigma) ** 2)
+        moments = np.einsum("qu,quk,ua->qka", weights, modes[:, :m, part], up) + np.einsum("qu,quk,ua->qka", weights, modes[:, m:, part], down)
+        noise += np.einsum("qk,qka,qkb->qab", lines * usable[:, None], moments, moments.conj())
+    return noise / (2.0 * m * math.sqrt(2.0 * math.pi) * sigma), plus, int(np.sum(~usable)), residual
+
+
 def evaluate_lswt_stray_field_t1_rate(
     lswt_model: Any,
     spin_dirs: np.ndarray,
@@ -2332,16 +2391,37 @@ def evaluate_lswt_stray_field_t1_rate(
       4. Both magnon creation (`+omegas_meV`, `moment_structure_weights_plus_muB2`) and
          annihilation (`-omegas_minus_meV`, `moment_structure_weights_minus_muB2`) branches.
     `nv_axis` is given on the axes of the layer, with z as its normal. `spin_dirs` are on the axes of the spins (`lattice_to_spin_rotation`).
+
+    `standoff_distance_angstrom` is the height above the topmost sites (`surface_side=-1`: below the lowest ones). The layer is the (x, y) plane of
+    the site positions. Of a crystal with a third period one period below the sensor counts, as in `evaluate_defect_relaxometry_and_nmr_bridge`:
+    the correlations between its sites are the mean over q_z (`n_qz_effective` values) if bonds join it to the next period. Any basis vectors of the
+    lattice give the same rate. More layers count in a model with a larger magnetic cell across the plane.
     """
     d_A = _above_zero(standoff_distance_angstrom, "standoff_distance_angstrom")
     a_scale = _above_zero(lattice_scale_angstrom, "lattice_scale_angstrom")
     lv = getattr(lswt_model, "lattice_vectors", None)
     if lv is None or np.asarray(lv).shape[0] < 2:
         raise ValueError("lswt_model must define 2D lattice_vectors of shape (>= 2, >= 2).")
-    lv_arr = np.asarray(lv, dtype=np.float64)
-    a1_A, a2_A = _shortest_pair(a_scale * lv_arr[0, :2], a_scale * lv_arr[1, :2])  # the given ones can be sums of these
+    from .thermo_dynamics import _Lattice
+
+    m_sub, sz = int(lswt_model.num_sublattices), _validate_surface_side(surface_side)
+    # The periods in the plane, which can be sums of the given ones, and one across it at most. Below the layer the crystal is turned upside down.
+    upright = np.array([1.0, 1.0, float(sz)])
+    places, crystal = _sorted_for_the_plane(
+        np.asarray(lswt_model.sublattice_positions, dtype=np.float64) * upright,
+        _Lattice(m_sub, np.asarray(lv, dtype=np.float64) * upright, (True,) * len(lv)),
+    )
+    flat = crystal.spans[:, 2] == 0.0
+    if int(np.sum(flat)) != 2:
+        raise ValueError(f"The lattice_vectors of the model have no two periods in the plane (x, y) under the sensor, got {np.asarray(lv).tolist()}.")
+    a1_A, a2_A = _shortest_pair(*(a_scale * crystal.spans[flat, :2]))
     b1_A, b2_A, cell_area_A2 = _reciprocal_basis_2d(a1_A, a2_A)
-    m_sub = int(lswt_model.num_sublattices)
+    places, depth = places * upright, float(np.max(places[:, 2])) - places[:, 2]  # below the topmost sites, in the unit of the model
+    thickness = float(abs(crystal.spans[~flat][0, 2])) if len(lv) > 2 else 0.0
+    least = 0.5 * thickness if thickness else 1.0e-2 * float(np.linalg.norm(a1_A)) / a_scale
+    across = [b for b in lswt_model.bonds if abs(float(b.delta_pos[2] - places[b.v, 2] + places[b.u, 2])) > least]  # from one period to the next one
+    if across and not thickness:
+        raise ValueError("Bonds of the model lead across its plane: give their period across it in `lattice_vectors`, and the heights of all sites.")
 
     q_target_A = float(q_cutoff_factor) / max(0.5, d_A)
     g_min_A = min(float(np.linalg.norm(b1_A)), float(np.linalg.norm(b2_A)))
@@ -2397,13 +2477,9 @@ def evaluate_lswt_stray_field_t1_rate(
     fwhm_m = 2.0 * math.sqrt(2.0 * math.log(2.0)) * sig_m
     om = float(probe_omega_meV)
     norm_g = 1.0 / (math.sqrt(2.0 * math.pi) * sig_m)
-    sz = _validate_surface_side(surface_side)
+    n_qz = 1
 
-    sub_pos = np.asarray(getattr(lswt_model, "sublattice_positions", np.zeros((m_sub, 3))), dtype=np.float64)
-    z_sub_A = a_scale * sub_pos[:, 2] if sub_pos.shape[1] >= 3 else np.zeros(m_sub, dtype=np.float64)
-    has_z_heights = bool(np.max(np.abs(z_sub_A)) > 1.0e-12)
-
-    if not has_z_heights:
+    if not across and float(np.max(depth)) <= 1.0e-12:
         spec = lswt_model.solve_spectrum(
             q_model_3d,
             spin_dirs=spin_dirs,
@@ -2422,58 +2498,42 @@ def evaluate_lswt_stray_field_t1_rate(
         dyn_stable = bool(spec["dynamically_stable"])
         lswt_warns = list(spec["warnings"])
     else:
-        # Sublattice-height-weighted LSWT evanescent moment structure factor:
-        # sublattice mu at height z_mu carries evanescent factor exp(surface_side * |q| * z_mu)
-        from .units import KB_MEV_PER_K as _KB_LSWT
+        def at_the_sensor(waves: np.ndarray, number: int) -> Tuple[np.ndarray, np.ndarray, int, float]:
+            """Mean over `number` values of q_z, with each sublattice at its depth, for some wave vectors in the plane: see `_noise_of_spin_waves`."""
+            q_z = (np.arange(number) + 0.5) * (2.0 * math.pi / (number * thickness)) if number > 1 else np.zeros(1)
+            total, lowest, unstable, residual = np.zeros((len(waves), 3, 3), dtype=np.complex128), [], 0, 0.0
+            for part in np.array_split(np.arange(len(waves) * number), max(1, len(waves) * number * m_sub**2 // 200000)):
+                plane, along = waves[part // number], q_z[part % number]
+                weights = np.exp(-np.outer(np.linalg.norm(plane, axis=1), depth) + 1.0j * np.outer(along, places[:, 2]))
+                noise, energies, bad, worst_residual = _noise_of_spin_waves(
+                    lswt_model, n_dirs, np.column_stack([plane, along]), weights, om, sig_m, float(temperature_K)
+                )
+                np.add.at(total, part // number, noise / number)
+                lowest.append(energies)
+                unstable, residual = unstable + bad, max(residual, worst_residual)
+            return total, np.concatenate(lowest), unstable, residual
 
         n_dirs = np.asarray(spin_dirs, dtype=np.float64).reshape(m_sub, 3)
         n_dirs = n_dirs / np.maximum(1.0e-15, np.linalg.norm(n_dirs, axis=1, keepdims=True))
-        comp = lswt_model._compile_local_bond_coefficients(n_dirs)
-        sqrt_s = np.sqrt(lswt_model.spin_lengths)
-        u_c = comp["u_c"]
-        u_conj = comp["u_conj"]
-        pref_w = 1.0 / math.sqrt(2.0 * float(m_sub))
-        beta = float("inf") if float(temperature_K) <= 0.0 else 1.0 / (_KB_LSWT * float(temperature_K))
-        n_qk = q_model_3d.shape[0]
-        omegas_p = np.zeros((n_qk, m_sub), dtype=np.float64)
-        omegas_m = np.zeros((n_qk, m_sub), dtype=np.float64)
-        sqw_m_q33 = np.zeros((n_qk, 3, 3), dtype=np.complex128)
-        max_para_res = 0.0
-        dyn_stable = True
-        lswt_warns = []
-        for iq in range(n_qk):
-            d_mat, _, _ = lswt_model.build_dynamical_matrix(q_model_3d[iq], n_dirs, compiled=comp)
-            col = lswt_model.colpa_diagonalize(d_mat)
-            omegas_p[iq] = col["omega_plus_meV"]
-            omegas_m[iq] = col["omega_minus_meV"]
-            if not col["dynamically_stable"]:
-                dyn_stable = False
-                continue
-            max_para_res = max(max_para_res, float(col["paraunitary_residual"]))
-            t_mat = col["T_paraunitary"]
-            u_blk = t_mat[:m_sub, :m_sub]
-            v_blk = t_mat[:m_sub, m_sub:]
-            vt_blk = t_mat[m_sub:, :m_sub]
-            ut_blk = t_mat[m_sub:, m_sub:]
-            z_wt = np.exp(np.clip(float(sz) * float(q_mag_keep[iq]) * z_sub_A, -50.0, 50.0))
-            for nu in range(m_sub):
-                wp = float(omegas_p[iq, nu])
-                wm = float(omegas_m[iq, nu])
-                nb_p = (1.0 / math.expm1(min(700.0, beta * wp))) if (math.isfinite(beta) and wp > 1.0e-9) else 0.0
-                nb_m = (1.0 / math.expm1(min(700.0, beta * wm))) if (math.isfinite(beta) and wm > 1.0e-9) else 0.0
-                amp_p = np.zeros(3, dtype=np.complex128)
-                amp_m = np.zeros(3, dtype=np.complex128)
-                for mu in range(m_sub):
-                    cp = sqrt_s[mu] * (u_c[mu] * u_blk[mu, nu] + u_conj[mu] * vt_blk[mu, nu])
-                    cm = sqrt_s[mu] * (u_c[mu] * v_blk[mu, nu] + u_conj[mu] * ut_blk[mu, nu])
-                    amp_p += z_wt[mu] * (lswt_model.g_tensors[mu] @ cp)
-                    amp_m += z_wt[mu] * (lswt_model.g_tensors[mu] @ cm)
-                amp_p *= pref_w
-                amp_m *= pref_w
-                gp = norm_g * math.exp(-0.5 * (((om - wp) / sig_m) ** 2))
-                gm = norm_g * math.exp(-0.5 * (((om + wm) / sig_m) ** 2))
-                sqw_m_q33[iq] += (1.0 + nb_p) * gp * np.outer(amp_p, np.conj(amp_p))
-                sqw_m_q33[iq] += nb_m * gm * np.outer(amp_m, np.conj(amp_m))
+        lswt_model.audit_stationarity(n_dirs, torque_tol_meV=torque_tol_meV, strict=True)
+        waves, lswt_warns = q_model_3d[:, :2], list(lswt_model.remarks)
+        if across:  # as many values of q_z as the mean needs, tried at some wave vectors in the plane that count
+            order = np.argsort(q_mag_keep)
+            share = np.cumsum(q_mag_keep[order] ** 2 * np.exp(-2.0 * q_mag_keep[order] * d_A))
+            some = waves[order[np.searchsorted(share, (np.arange(8) + 0.5) / 8.0 * share[-1])]]
+            band = 4.0 * float(np.max(lswt_model.spin_lengths)) * sum(float(np.linalg.norm(b.j_meV, 2)) for b in across)  # at most as wide along q_z
+            n_qz = 4 + int(min(1000.0, band / sig_m))
+            coarse, change = at_the_sensor(some, n_qz)[0], 1.0
+            while change > 1.0e-3 and n_qz < 4000:
+                finer = at_the_sensor(some, 2 * n_qz)[0]
+                change = float(np.max(np.abs(finer - coarse))) / max(1.0e-300, float(np.max(np.abs(finer))))
+                n_qz, coarse = (2 * n_qz, finer) if change > 1.0e-3 else (n_qz, coarse)
+            if change > 1.0e-3:
+                lswt_warns.append(f"The mean over q_z is not converged with {n_qz} values. Use a larger sigma_magnon_meV.")
+        sqw_m_q33, omegas_p, unstable, max_para_res = at_the_sensor(waves, n_qz)
+        dyn_stable = unstable == 0
+        if unstable:
+            lswt_warns.append(f"Dynamical magnon instability detected at {unstable}/{len(omegas_p)} q-points, which the rate leaves out.")
 
     min_magnon_gap_meV = float(np.min(omegas_p)) if omegas_p.size > 0 else 0.0
     if min_magnon_gap_meV > abs(om) + 1.0e-6:
@@ -2507,6 +2567,7 @@ def evaluate_lswt_stray_field_t1_rate(
             "cell_area_angstrom2": cell_area_A2,
             "n_umklapp_shells": m_shell,
             "n_q_1bz_effective": nq_side,
+            "n_qz_effective": n_qz,
             "n_q_evaluated": int(q_par_keep.shape[0]),
             "min_magnon_gap_meV": min_magnon_gap_meV,
             "max_paraunitary_residual": max_para_res,
@@ -3042,7 +3103,9 @@ def _zone_of_a_spectrum(wave_vectors: np.ndarray, lattice_constant: float, site_
         in_the_list = np.zeros(len(mesh), dtype=bool)
         in_the_list[(at[inside] - first) @ np.array([width, 1])] = True
         missing = float(np.sum(seen[~in_the_list]) / np.sum(seen))
-    remark = "The wave vectors of this result are only a part of the Brillouin zone. The rate of the nucleus is the mean over this part."
+    zones = number * step_area * site_area / (4.0 * math.pi * math.pi)  # that the list covers, whatever its form
+    whole = abs(zones - max(1, round(zones))) < 0.02 * zones
+    remark = "" if whole else "The wave vectors of this result do not cover whole Brillouin zones. The rate of the nucleus is the mean over them."
     return _ZoneOfASpectrum(site_area, np.zeros((0, 2)), np.arange(number), missing, step_area, largest_step, remark)
 
 

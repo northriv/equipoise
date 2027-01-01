@@ -319,6 +319,24 @@ def _are_periodic(bc: Sequence[str] | str, directions: int) -> Tuple[bool, ...]:
     return tuple(b not in ("open", "obc") for b in names)
 
 
+def noted_bonds(info: Mapping[str, Any], positions: Any) -> Tuple[List[Tuple[int, int, np.ndarray, np.ndarray]], float]:
+    """
+    The bonds `(u, v, J, step)` in the `unit_cell_info` of a lattice, those to own copies last, and the largest change of a step since then: the steps
+    follow sites that were moved. A site can be written in any of its copies. The labels of the sublattices, which a user can change, play no part.
+    """
+    noted = [*info["explicit_bonds"], *(info.get("bonds_to_own_copies") or ())]
+    if not noted:
+        return [], 0.0
+    sides = np.asarray(info["shape"], dtype=np.float64)[:, None] * _three_components(info["bravais_vectors"])
+    periods, places = sides[[b == "periodic" for b in info["bc"]]], _three_components(positions)
+    steps = _three_components([bond[3] for bond in noted])
+    between = np.array([places[int(bond[1])] - places[int(bond[0])] for bond in noted])
+    now = between + (np.rint((steps - between) @ np.linalg.pinv(periods)) @ periods if len(periods) else 0.0)
+    change = float(np.max(np.abs(now - steps)))
+    tensors = (np.asarray(bond[2], dtype=np.float64).reshape(3, 3) for bond in noted)
+    return [(int(b[0]), int(b[1]), j, step) for b, j, step in zip(noted, tensors, now if change > 1.0e-9 else steps)], change
+
+
 class CrystalSpinGraph(SpecificationNotes):
     r"""
     General lattice-agnostic bilinear Spin-1/2 crystal / cluster graph:
@@ -476,19 +494,11 @@ class CrystalSpinGraph(SpecificationNotes):
         info = self.unit_cell_info
         if not isinstance(info, Mapping) or info.get("explicit_bonds") is None:
             return None
-        found = [
-            (int(u), int(v), np.asarray(j, dtype=np.float64).reshape(3, 3), _three_components(step))
-            for u, v, j, step in (*info["explicit_bonds"], *(info.get("bonds_to_own_copies") or ()))
-            if int(u) not in self.vacancy_sites and int(v) not in self.vacancy_sites
-        ]
-        if len(info["cell_coords"]) != self.num_sites or not add_up_to(found, self.bonds):
+        if len(info["cell_coords"]) != self.num_sites:
             return None
-        ideal = np.asarray(info["cell_coords"], dtype=np.float64) @ np.asarray(info["bravais_vectors"], dtype=np.float64)
-        ideal = ideal + np.asarray(info["sublattice_positions"], dtype=np.float64)[self.sublattice_labels]
-        moved = _three_components(self.site_positions) - _three_components(ideal)
-        if float(np.max(np.ptp(moved, axis=0))) > 1.0e-9:  # sites that were moved afterwards
-            found = [(u, v, j, step + moved[v] - moved[u]) for u, v, j, step in found]
-        return found
+        gone = {*self.vacancy_sites}
+        left = [bond for bond in noted_bonds(info, self.site_positions)[0] if bond[0] not in gone and bond[1] not in gone]
+        return left if add_up_to(left, self.bonds) else None
 
     def _take_unit_cell(self, info: Mapping[str, Any]) -> None:
         """Keeps what `from_unit_cell` noted about the crystal, with its numbers of the sites changed to those of this graph."""
@@ -888,6 +898,8 @@ class CrystalSpinGraph(SpecificationNotes):
             geometry_tag=self.label,
         )
         model.spec_metadata = self.spec_metadata
+        if self.unit_cell_info is not None and not np.any(self.site_positions[:, 2:]):  # the model has no heights of its sites
+            model.spec_metadata = {**self.spec_metadata, "unit_cell_info": self.unit_cell_info}
         return model
 
     def to_classical_spin_lattice(
@@ -1004,6 +1016,8 @@ class CrystalSpinGraph(SpecificationNotes):
                 }
             ),
         }
+        if "metadata" in overrides:  # notes of the user join those of the lattice
+            overrides["metadata"] = {**base["metadata"], **(overrides["metadata"] or {})}
         base.update(overrides)
         return SpinModelSpec.from_dict(base)
 
@@ -1036,7 +1050,7 @@ class CrystalSpinGraph(SpecificationNotes):
         Each entry in `unit_cell_bonds` is `(sub_u, sub_v, cell_shift_tuple, j_coupling_or_3x3_or_dict)`
         representing the directed bond `(R, sub_u) -> (R + dR, sub_v)`.
 
-        Where the supercell is one cell wide, a periodic bond between equal sublattices leads from a site to its own copy. Such bonds are no part
+        A periodic bond between equal sublattices whose shift is a multiple of the supercell leads from a site to its own copy. Such bonds are no part
         of the cluster (they would be a constant for spins 1/2). Spin-wave theory, which has the cluster as its magnetic cell, takes them into account.
         """
         a_vecs = np.asarray(bravais_vectors, dtype=np.float64)
@@ -3085,6 +3099,8 @@ class FermionGraphModel(SpecificationNotes):
                 **self.spec_metadata,
             },
         }
+        if "metadata" in overrides:  # notes of the user join those of the lattice
+            overrides["metadata"] = {**base["metadata"], **(overrides["metadata"] or {})}
         base.update(overrides)
         return SpinModelSpec.from_dict(base)
 

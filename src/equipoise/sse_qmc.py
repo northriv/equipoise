@@ -498,6 +498,7 @@ def _extract_raw_spin_half_bonds_and_geometry(
     np.ndarray,
     int,
     np.ndarray | None,
+    str,
 ]:
     """
     Like `_extract_raw_uniform_field_bonds_and_geometry`, plus the per-site fields of `metadata["local_fields"]`
@@ -525,6 +526,54 @@ def _extract_raw_spin_half_bonds_and_geometry(
     return out[:2] + (site_h,) + out[3:]
 
 
+def _ways_around(bonds: Sequence[Tuple[int, int, np.ndarray, np.ndarray]], positions: np.ndarray, periods: np.ndarray) -> np.ndarray:
+    """
+    Independent closed ways along the bonds `(u, v, J, step)` that end at another copy of their first site, each as its numbers of periods (one in each
+    row). A single bond to another copy does not tell: a site can be written in any of its copies.
+    """
+    inverse, ways = np.linalg.pinv(periods) if len(periods) else np.zeros((3, 0)), np.zeros((0, len(periods)), dtype=np.int64)
+    neighbours: List[List[Tuple[int, np.ndarray]]] = [[] for _ in positions]
+    for u, v, jm, step in bonds:
+        if float(np.max(np.abs(jm))) > 1.0e-15:
+            turns = np.rint((step - (positions[v] - positions[u])) @ inverse).astype(np.int64)
+            neighbours[u].append((v, turns))
+            neighbours[v].append((u, -turns))
+    at: Dict[int, np.ndarray] = {}
+    for first in range(len(positions)):
+        if first in at:
+            continue
+        at[first], open_ends = np.zeros(len(periods), dtype=np.int64), [first]
+        while open_ends and len(ways) < len(periods):
+            u = open_ends.pop()
+            for v, turns in neighbours[u]:
+                there = at[u] + turns
+                if v not in at:
+                    at[v] = there
+                    open_ends.append(v)
+                elif np.any(there != at[v]) and np.linalg.matrix_rank(np.vstack([ways, there - at[v]])) > len(ways):
+                    ways = np.vstack([ways, there - at[v]])
+    return ways
+
+
+def _directions_of_the_windings(ways: np.ndarray, periods: np.ndarray) -> Tuple[np.ndarray, int]:
+    """Three orthonormal axes, of which the first ones span the ways around the lattice: along the given periods, as far as these are such ways."""
+    chosen = np.zeros((0, len(periods)), dtype=np.int64)
+    for row in (*np.eye(len(periods), dtype=np.int64), *ways):
+        if np.linalg.matrix_rank(np.vstack([ways, row])) == len(ways) and np.linalg.matrix_rank(np.vstack([chosen, row])) > len(chosen):
+            chosen = np.vstack([chosen, row])
+    return _orthonormal_periodic_basis(list(chosen @ periods))
+
+
+def _area_of_a_layer(ways: np.ndarray, periods: np.ndarray) -> float:
+    """Of a crystal whose bonds lead around it in two directions: the area between the shortest copies in their plane. In one direction: this length."""
+    if len(ways) == 1:
+        return float(np.linalg.norm(ways[0] // np.gcd.reduce(ways[0]) @ periods))
+    if len(periods) == 2:
+        return float(np.linalg.norm(np.cross(*periods)))
+    plane = np.cross(*ways)
+    return abs(float(np.linalg.det(periods))) * float(np.linalg.norm(np.linalg.inv(periods) @ (plane // np.gcd.reduce(plane))))
+
+
 def _extract_raw_uniform_field_bonds_and_geometry(
     sp: SpinModelSpec,
     *,
@@ -544,6 +593,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
     np.ndarray,
     int,
     np.ndarray | None,
+    str,
 ]:
     """
     Extracts `(num_sites, bonds[(u, v, J_3x3_meV, dr_3d)], site_fields_meV[(N, 3)], site_pos_3d[(N, 3)],
@@ -633,35 +683,33 @@ def _extract_raw_uniform_field_bonds_and_geometry(
             if abs(g_sp.pinning_field) > 1.0e-15 and int(g_sp.three_color_labels[orig_i]) == g_sp.pinning_sublattice:
                 site_h[idx_a, 2] += e_scale * g_sp.pinning_field
 
-        unit_cell, unknown = g_sp.unit_cell_info, False
+        unit_cell, unknown, question = g_sp.unit_cell_info, False, ""
         if unit_cell is None:
-            spans, unknown = _periods_in_space(sp)
-            wraps = np.ones(len(spans), dtype=bool)
+            periods, unknown, question = _periods_in_space(sp)
+            sides = periods
         else:
-            spans = np.asarray(unit_cell["shape"], dtype=np.float64)[:, None] * _three_components(unit_cell["bravais_vectors"])
-            wraps = np.array([b == "periodic" for b in unit_cell["bc"]])
+            sides = np.asarray(unit_cell["shape"], dtype=np.float64)[:, None] * _three_components(unit_cell["bravais_vectors"])
+            periods = sides[[b == "periodic" for b in unit_cell["bc"]]]
         single = g_sp.single_bonds
         if single is None:
-            single = _bonds_to_the_nearest_copies(g_sp.bonds, pos_all, spans[wraps])
-        # A direction without bonds to the next copy carries no winding (layers or chains that are not coupled along it).
-        winds, inverse = np.zeros(len(spans), dtype=bool), np.linalg.pinv(spans) if len(spans) else np.zeros((3, 0))
-        for u_orig, v_orig, jm, step in single:
-            if u_orig == v_orig or u_orig not in s_map or v_orig not in s_map:
-                continue
-            bonds_out.append((s_map[u_orig], s_map[v_orig], e_scale * jm, step))
-            if float(np.max(np.abs(jm))) > 1.0e-15:
-                winds |= wraps & (np.rint((step - (pos_all[v_orig] - pos_all[u_orig])) @ inverse) != 0.0)
-        p_axes = (*(bool(w) for w in winds), False, False, False)[:3]
-        stiff_basis, k_per = _orthonormal_periodic_basis(list(spans[winds]))
-        across = spans[winds] if k_per else spans
+            single = _bonds_to_the_nearest_copies(g_sp.bonds, pos_all, periods)
+        single = [(s_map[u], s_map[v], e_scale * jm, step) for u, v, jm, step in single if u != v and u in s_map and v in s_map]
+        bonds_out.extend(single)
+        # A direction in which no bonds lead around the lattice carries no winding (layers or chains that are not coupled along it).
+        ways = _ways_around(single, pos3, periods)
+        stiff_basis, k_per = _directions_of_the_windings(ways, periods)
+        p_axes = (k_per > 0, k_per > 1, k_per > 2)
         if unknown or k_per == 3:
             area_2d = float("nan")  # the periods are not known, or a stiffness per layer does not exist: a crystal periodic in three directions
-        elif len(across) == 2:
-            area_2d = float(np.linalg.norm(np.cross(across[0], across[1])))
+        elif len(sides) == 2:
+            area_2d = float(np.linalg.norm(np.cross(*sides)))  # as for the families, also for a strip and for rows that are not coupled
+        elif k_per:
+            area_2d = _area_of_a_layer(ways, periods)
         else:
-            area_2d = float(np.linalg.norm(across[0])) if len(across) == 1 else float(n_sites)
+            area_2d = float(np.linalg.norm(sides[0])) if len(sides) == 1 else float(n_sites)
 
-        return n_sites, bonds_out, site_h, pos3, g_phys, (area_2d if math.isnan(area_2d) else max(1.0e-12, area_2d)), p_axes, u_str, stiff_basis, k_per, b_hat
+        area_2d = area_2d if math.isnan(area_2d) else max(1.0e-12, area_2d)
+        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, p_axes, u_str, stiff_basis, k_per, b_hat, question
 
     if sp.is_frustrated_2d_spin:
         fm2: FrustratedSpin2DModel = sp.to_frustrated_2d_model()
@@ -705,7 +753,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
             if b.u in s_map and b.v in s_map:
                 j_mat = e_scale * (np.diag([b.j_xy, b.j_xy, b.j_z]) + _dm_antisymmetric_matrix(b.dm_vec))
                 bonds_out.append((s_map[b.u], s_map[b.v], j_mat, np.append(step, 0.0)))
-        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d_f), (p_x_f, p_y_f, False), u_str, stiff_basis_f, k_per_f, b_hat
+        return n_sites, bonds_out, site_h, pos3, g_phys, max(1.0e-12, area_2d_f), (p_x_f, p_y_f, False), u_str, stiff_basis_f, k_per_f, b_hat, ""
 
     if sp.family in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
         kx, ky, kz = sp.resolved_kitaev_couplings()
@@ -791,7 +839,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
         area_2d = float(sp.l1 * sp.l2) * float(np.linalg.norm(np.cross(a1, a2)))
         p_vecs_hc = [v for v, flag in ((a1, sp.bc_x == "periodic"), (a2, sp.bc_y == "periodic")) if flag]
         stiff_basis_hc, k_per_hc = _orthonormal_periodic_basis(p_vecs_hc)
-        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str, stiff_basis_hc, k_per_hc, b_hat
+        return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str, stiff_basis_hc, k_per_hc, b_hat, ""
 
     if sp.family == "heisenberg_xyz_chain":
         vac_set = set(sp.vacancy_sites or ())
@@ -813,7 +861,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
                 bonds_out.append((s_map[i], s_map[j], j_mat.copy(), np.array([1.0, 0.0, 0.0], dtype=np.float64)))
         site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
         stiff_basis_ch, k_per_ch = _orthonormal_periodic_basis([np.array([1.0, 0.0, 0.0])] if is_p else [])
-        return n_sites, bonds_out, site_h, pos3, g_phys, float(p_full), (is_p, False, False), u_str, stiff_basis_ch, k_per_ch, b_hat
+        return n_sites, bonds_out, site_h, pos3, g_phys, float(p_full), (is_p, False, False), u_str, stiff_basis_ch, k_per_ch, b_hat, ""
 
     msg = f"Family {sp.family!r} is not supported by Directed-Loop SSE QMC."
     raise SolverRefusalError(msg, {"solver": "sse_qmc", "eligible": False, "family": sp.family, "reason": msg})
@@ -834,7 +882,7 @@ def audit_sse_sign_problem(
     """
     sp = SpinModelSpec.of(spec)
     try:
-        n_sites, bonds_raw, site_h, _pos, g_phys, _area, _p_ax, _u, _sb, _kp, b_hat = _extract_raw_spin_half_bonds_and_geometry(
+        n_sites, bonds_raw, site_h, _pos, g_phys, _area, _p_ax, _u, _sb, _kp, b_hat, _ = _extract_raw_spin_half_bonds_and_geometry(
             sp,
             energy_unit=energy_unit,
             field_tesla=field_tesla,
@@ -978,6 +1026,7 @@ class SSECompiledLattice:
     stagger_zz_signs: np.ndarray = field(default_factory=lambda: np.ones(0, dtype=np.int64))
     g_perp: float = 0.0
     steps_known: bool = True    # False: some operators are sums of bonds with different steps, so that the winding is not known
+    question: str = ""          # to the user, if the given periods do not seem to fit the site positions
 
     @classmethod
     def from_spec(
@@ -1010,7 +1059,7 @@ class SSECompiledLattice:
                 },
             )
 
-        n_sites, bonds_raw, site_h, pos3, g_phys, area_2d, p_axes, u_str, stiff_basis, k_per, b_hat = _extract_raw_spin_half_bonds_and_geometry(
+        n_sites, bonds_raw, site_h, pos3, g_phys, area_2d, p_axes, u_str, stiff_basis, k_per, b_hat, question = _extract_raw_spin_half_bonds_and_geometry(
             sp,
             energy_unit=energy_unit,
             field_tesla=field_tesla,
@@ -1154,6 +1203,7 @@ class SSECompiledLattice:
             stagger_zz_signs=stag_zz,
             g_perp=g_perp,
             steps_known=steps_known,
+            question=question,
         )
 
 
@@ -1174,10 +1224,14 @@ class SSEQMCResult:
     staggered_structure_factor_err: np.ndarray
     staggered_susceptibility_zz_per_meV: np.ndarray
     staggered_susceptibility_err_per_meV: np.ndarray
+    # The mean over the directions in which bonds lead around the lattice, per area of the lattice, also for a strip with two open sides and for rows
+    # that are not coupled. Chains, ladders and other lattices with one period: per length. Layers of a crystal: their sum per area of one layer, and
+    # NaN if the layers are coupled.
     spin_stiffness_2d_meV: np.ndarray
     spin_stiffness_2d_err_meV: np.ndarray
     spin_stiffness_over_bkt_threshold: np.ndarray  # `rho_s^{2D} / ((2 / pi) k_B T)` (`>= 1` in 2D superfluid/quasi-LRO)
-    spin_stiffness_axes_per_site_meV: np.ndarray   # (N_T, 3) `<J_alpha^2> / (beta * N)`
+    # (N_T, 3) `<J_alpha^2> / (beta * N)` along orthonormal axes: the first one along the first period, the next ones at right angles to it
+    spin_stiffness_axes_per_site_meV: np.ndarray
     spin_stiffness_axes_err_meV: np.ndarray        # (N_T, 3)
     mean_expansion_order: np.ndarray
     cutoff_L: np.ndarray
@@ -2053,7 +2107,8 @@ def run_sse_thermodynamics(
                     b_chi = raw["bin_chi_iw"]      # (nb, n_q, n_wm)
                     b_mq = raw["bin_mq_mean"]      # (nb, n_q) complex128
                     b_noff = np.mean(raw["bin_noff_bond"], axis=0)  # (N_b,)
-                    cos_qdr = np.cos(q_3d @ lat.bond_dr.T)  # (N_q, N_b)
+                    # of the same operators as chi_zz: those of the site positions, whatever way a bond leads around the cluster
+                    cos_qdr = np.cos(q_3d @ (lat.site_positions[lat.bond_v] - lat.site_positions[lat.bond_u]).T)  # (N_q, N_b)
                     c2_out[ti] = (2.0 * (1.0 - cos_qdr) @ b_noff) / (beta_v * n_s_f)
 
                     for iq in range(n_q):
@@ -2085,12 +2140,14 @@ def run_sse_thermodynamics(
                     backend=backend,
                 )
 
+    if lat.question:
+        warnings.warn(lat.question, UserWarning, stacklevel=2)
     why = ""
     if lat.num_periodic_axes and not lat.steps_known:
         why = "bonds of different signs (or with a DM exchange) join the same two sites in different ways around this small cluster. Take a larger one."
     elif math.isnan(lat.area_2d) and not lat.num_periodic_axes:
         why = (
-            "bonds join its ends, and its periods are not known. Make the lattice with CrystalSpinGraph.from_unit_cell, or give its periods as "
+            "bonds seem to join its ends, and its periods are not known. Make the lattice with CrystalSpinGraph.from_unit_cell, or give its periods as "
             "metadata['periodic_vectors'] (an empty list: free ends)."
         )
     if why:
@@ -2472,6 +2529,15 @@ def build_stacked_honeycomb_3d_graph(
     )
 
 
+def _refuse_an_unknown_stiffness(values: np.ndarray, temperature: str, instead: str = "") -> None:
+    """A stiffness that is not known (NaN) gives no temperature; compared with a number it would look like none at all."""
+    if np.any(np.isnan(values)):
+        raise ValueError(
+            f"{temperature} follows from the spin stiffness, which is not known for this lattice (NaN; the run has told why). Repeat the run with "
+            f"its periods in metadata['periodic_vectors'], or with a larger cluster{instead}."
+        )
+
+
 def estimate_3d_sse_winding_crossing(
     sse_small: SSEQMCResult,
     L_small: float,
@@ -2499,6 +2565,7 @@ def estimate_3d_sse_winding_crossing(
     lzl = float(L_large if L_z_large is None else L_z_large)
     rs = sse_small.spin_stiffness_axes_per_site_meV[ord_s]
     rl = sse_large.spin_stiffness_axes_per_site_meV[ord_l]
+    _refuse_an_unknown_stiffness(np.concatenate([rs, rl]), "The crossing of the winding numbers")
     rs_e = sse_small.spin_stiffness_axes_err_meV[ord_s]
     rl_e = sse_large.spin_stiffness_axes_err_meV[ord_l]
 
@@ -2651,6 +2718,8 @@ def estimate_quasi2d_neel_temperature(
     chi_err = np.asarray(sse_2d_large.transverse_staggered_susceptibility_err_per_meV[order], dtype=np.float64)
     rho_bkt = np.asarray(sse_2d_large.spin_stiffness_over_bkt_threshold[order], dtype=np.float64)
     is_su2 = bool(sse_2d_large.sign_audit.get("is_su2_isotropic", False))
+    if t_bkt_K is None and not is_su2:
+        _refuse_an_unknown_stiffness(rho_bkt, "T_BKT", ", or give t_bkt_K")
 
     tbkt = (
         max(0.0, float(t_bkt_K))

@@ -314,6 +314,7 @@ class _ExtractedBondTerm:
     v: int
     unit_d_vec3: np.ndarray  # (3,) direction from `u` to `v`, zero for two spins at one place
     pauli_terms_meV: List[Tuple[float, List[Tuple[int, str]]]]  # terms of `H_{uv}` in `meV`
+    parts: int = 1  # a bond that leads to several copies of `v` equally near is given as so many equal parts, one for each direction
 
 
 def _extract_spin_half_bonds_and_positions(
@@ -363,7 +364,12 @@ def _extract_spin_half_bonds_and_positions(
     e_scale = float(energy_to_mev(1.0, e_unit))
 
     removed = {int(v) for v in (getattr(sp, "vacancy_sites", ()) or ())}
-    single: List[Tuple[int, int, np.ndarray, np.ndarray]]  # the bonds `(u, v, J, step)` of the crystal with their displacements
+    single: List[Tuple[Any, ...]]  # the bonds `(u, v, J, step)` of the crystal with their displacements, or a part of one: `(u, v, J, step, parts)`
+
+    def to_the_nearest_copies(bonds: Sequence[Sequence[Any]], positions: np.ndarray, periods: np.ndarray) -> List[Tuple[Any, ...]]:
+        parts = [_bonds_to_the_nearest_copies([bond], positions, periods) for bond in bonds]
+        return [(*part, len(bond)) for bond in parts for part in bond]
+
     if sp.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3"):
         kx, ky, kz = sp.resolved_kitaev_couplings()
         j_iso = 0.0 if sp.family == "kitaev_honeycomb" else float(sp.J)
@@ -388,7 +394,7 @@ def _extract_spin_half_bonds_and_positions(
         single = [(u, v, j_nn[ch], d_nn[ch]) for u, v, ch in hc.nn_bonds]
         cells = ((sp.l1, hc.A1_VEC, sp.bc_x), (sp.l2, hc.A2_VEC, sp.bc_y))
         periods = np.array([[n * a[0], n * a[1], 0.0] for n, a, bc in cells if bc == "periodic"])
-        single += _bonds_to_the_nearest_copies([(u, v, j3 * np.eye(3)) for u, v in hc.j3_bonds], pos3_full, periods)
+        single += to_the_nearest_copies([(u, v, j3 * np.eye(3)) for u, v in hc.j3_bonds], pos3_full, periods)
     elif sp.family == "hyperhoneycomb_3d":
         kx, ky, kz = sp.resolved_kitaev_couplings()
         hh = KitaevHyperhoneycomb3D(
@@ -398,7 +404,7 @@ def _extract_spin_half_bonds_and_positions(
         s3 = math.sqrt(3.0)
         periods = np.array([[sp.l1 * s3, 0.0, 0.0], [0.0, sp.l2 * s3, 0.0], [-0.5 * sp.l3 * s3, -0.5 * sp.l3 * s3, 3.0 * sp.l3]])
         j_of = {"x": np.diag([kx, 0.0, 0.0]), "y": np.diag([0.0, ky, 0.0]), "z": np.diag([0.0, 0.0, kz])}
-        single = _bonds_to_the_nearest_copies([(u, v, j_of[ch]) for u, v, ch, _ in hh.bonds], pos3_full, periods)
+        single = to_the_nearest_copies([(u, v, j_of[ch]) for u, v, ch, _ in hh.bonds], pos3_full, periods)
     elif sp.family == "custom_spin_lattice":
         cg: CrystalSpinGraph = sp.to_spin_graph()
         removed = {int(v) for v in cg.vacancy_sites}
@@ -425,13 +431,17 @@ def _extract_spin_half_bonds_and_positions(
             )
         known = cg.single_bonds
         if known is None:
-            periods, unknown = _periods_in_space(sp)
-            known = _bonds_to_the_nearest_copies(cg.bonds, pos3_full, periods)
+            periods, unknown, question = _periods_in_space(sp)
+            known = to_the_nearest_copies(cg.bonds, pos3_full, periods)
+            in_a_row = np.linalg.matrix_rank(pos3_full - pos3_full[0], tol=1.0e-6 * max(1.0, float(np.ptp(pos3_full)))) < 2
+            for_directions = for_directions and not in_a_row  # there all bonds have the same direction
+            if question and for_directions:
+                warnings.warn(question, UserWarning, stacklevel=4)
             if unknown and for_directions:
                 warnings.warn(
-                    "Bonds join the ends of this lattice, and its periods are not known. Such a bond gets the direction from one end to the other "
-                    "instead of that to the next copy of the site, so that the intensities of the polarizations are wrong. Make the lattice with "
-                    "CrystalSpinGraph.from_unit_cell, or give its periods as metadata['periodic_vectors'] (an empty list: free ends).",
+                    "Bonds seem to join the ends of this lattice, and its periods are not known. If they do, such a bond gets the direction from one end "
+                    "to the other instead of that to the next copy of the site, and the intensities of the polarizations are wrong. Make the lattice "
+                    "with CrystalSpinGraph.from_unit_cell, or give its periods as metadata['periodic_vectors'] (an empty list: free ends).",
                     UserWarning,
                     stacklevel=4,
                 )
@@ -461,7 +471,7 @@ def _extract_spin_half_bonds_and_positions(
     act = [i for i in range(len(pos3_full)) if i not in removed]
     number = {site: k for k, site in enumerate(act)}
     bonds_out: List[_ExtractedBondTerm] = []
-    for u_full, v_full, j_mat, step in single:
+    for u_full, v_full, j_mat, step, *parts in single:
         if u_full == v_full or u_full not in number or v_full not in number:
             continue
         u, v = number[u_full], number[v_full]
@@ -470,7 +480,7 @@ def _extract_spin_half_bonds_and_positions(
         terms = [(float(weights[a, b]), [(u, "xyz"[a]), (v, "xyz"[b])]) for a in range(3) for b in range(3) if abs(weights[a, b]) > 1.0e-15]
         length = float(np.linalg.norm(step))
         if terms:
-            bonds_out.append(_ExtractedBondTerm(u, v, step / length if length > 1.0e-12 else np.zeros(3), terms))
+            bonds_out.append(_ExtractedBondTerm(u, v, step / length if length > 1.0e-12 else np.zeros(3), terms, *parts))
     return sp, len(act), e_scale, pos3_full[act], bonds_out
 
 
@@ -2186,7 +2196,7 @@ def compute_rixs_spectrum(
             j_scale_b = (4.0 / math.sqrt(3.0)) * math.sqrt(sum(w_p * w_p for w_p, _ in bt.pauli_terms_meV))
             if j_scale_b <= 1.0e-15:
                 continue
-            scale_bt = -pot_meV_val / j_scale_b
+            scale_bt = -pot_meV_val / (j_scale_b * bt.parts)  # the potential belongs to the whole bond
         else:
             if abs(alpha_c) <= 1.0e-15:
                 continue
