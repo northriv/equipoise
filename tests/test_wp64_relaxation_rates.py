@@ -477,6 +477,10 @@ class TestStaticSusceptibility(unittest.TestCase):
                         dressed = np.array([np.linalg.solve(np.eye(3) + x * j, x) for x, j in zip(own, between)])
                         np.testing.assert_allclose(coupled.chi_cpt_emu_per_mol[0] / ref.CHI_EMU, dressed, atol=2.0 * limit * own.max())
                         self.assertFalse(any("are short for the temperature" in text for text in coupled.warnings))
+                        np.testing.assert_allclose(result.chi_kubo_sum_rule_tensor_emu_per_mol[0] / ref.CHI_EMU, own[0], atol=limit * own.max())
+                        if route in ("exact", "symmetry"):  # one component alone is calculated in another way
+                            single, _ = solve(route, spec, t * scale / KB, q_vectors=mesh, components=("z",), **more)
+                            np.testing.assert_allclose(single.chi_kubo_sum_rule_emu_per_mol[0] / ref.CHI_EMU, [own[0, 2, 2]], atol=limit * own.max())
         # From the broadened spectrum (a result that has only that), chi at q = pi is more than 10 % too large: negative control.
         result._chi_static_tensor = None
         former = eq.cluster_perturbation_susceptibility(result, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0).chi_bare_emu_per_mol[0] / ref.CHI_EMU
@@ -533,12 +537,13 @@ class TestStaticSusceptibility(unittest.TestCase):
         anisotropic = [(0, 1, np.diag([1.0, 0.2, 0.1])), (1, 2, np.diag([0.2, 1.0, 0.1]))]
         conserved = [(0, 1, 1.0), (1, 2, 1.0)]
         for bonds, temperature, count in ((anisotropic, 40.0, 0), (anisotropic, 0.5, 1), (conserved, 0.5, 0)):
-            with self.subTest(temperature=temperature, conserved=bonds is conserved):
-                spec = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=bonds)
-                result, seen = solve("gates", spec, temperature, q_vectors=[[0.0]], omegas_meV=[0.0], t_max_meV_inv=4.0)
-                self.assertEqual(len(seen), count)
-                if count:
-                    self.assertIn("Use a longer t_max_meV_inv", seen[0])
+            for route in ("gates", "tpq") if HAS_CPP else ("gates",):
+                with self.subTest(route=route, temperature=temperature, conserved=bonds is conserved):
+                    spec = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=bonds)
+                    result, seen = solve(route, spec, temperature, q_vectors=[[0.0]], omegas_meV=[0.0], t_max_meV_inv=4.0)
+                    self.assertEqual(len(seen), count)
+                    if count:
+                        self.assertIn("Use a longer t_max_meV_inv", seen[0])
         elsewhere, seen = solve("gates", SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=anisotropic), 0.5, q_vectors=[[1.0], [-1.0]], omegas_meV=[0.0])
         self.assertTrue(np.all(np.isnan(elsewhere.chi_kubo_sum_rule_emu_per_mol)))
         self.assertEqual(seen, [])
