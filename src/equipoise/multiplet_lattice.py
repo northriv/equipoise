@@ -47,7 +47,7 @@ in `equipoise.sectors`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
@@ -89,7 +89,8 @@ from .thermo_dynamics import (
     _EnergyScales,
     _compute_si_moriya_nmr_t1,
     _default_frequencies,
-    _log_slope,
+    _Resolution,
+    _resolution_of_lines,
     _project_hermitian_3x3_psd,
     _slow_couplings_of_low_levels,
     _warn_if_the_broadening_sets_the_rate,
@@ -454,8 +455,7 @@ def single_ion_cef_lehmann_response(
         raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
     if omegas_meV is None:
         w_lim = max(5.0, 1.30 * bandwidth + 5.0 * eta)
-        n_grid = min(4001, max(321, int(math.ceil(2.0 * w_lim / (0.4 * eta))) | 1))
-        omegas = np.linspace(-w_lim, +w_lim, n_grid, dtype=np.float64)
+        omegas = _default_frequencies(w_lim, eta, math.inf, "single_ion_cef_lehmann_response", at_least=321)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
     n_w = int(omegas.size)
@@ -564,7 +564,7 @@ def single_ion_cef_lehmann_response(
                     }
                 )
 
-    dw = np.gradient(omegas)
+    dw = np.gradient(omegas) if omegas.size > 1 else np.array([math.nan])  # one frequency: no integral, no sum rule
     num_m0 = np.sum(sqw_comp * dw[None, None, :], axis=2) / (2.0 * math.pi)
     sum_rule_err = float(np.max(np.abs(num_m0 - exact_m0) / np.maximum(1.0e-12, exact_m0)))
     kms_err = kms_num / max(1.0e-15, kms_den)
@@ -602,6 +602,38 @@ def single_ion_cef_lehmann_response(
 # ============================================================================
 # 3. Step 4: `LocalMultipletExpansion` (Multi-Level CEF + Exchange Lattice)
 # ============================================================================
+
+
+_BROADENINGS = np.array([1.0, 1.25, 1.0 / 3.0])  # relative to that of a rate: what `_resolution_of_lines` compares
+
+
+def _spectrum_of_the_levels(
+    levels_meV: np.ndarray,
+    of_sites: Mapping[Tuple[int, int], np.ndarray],
+    weights: np.ndarray,
+    temperatures_K: np.ndarray,
+    omegas_meV: Sequence[float],
+    etas_meV: np.ndarray,
+) -> np.ndarray:
+    """
+    `S_{ab}(w; T)` at a few frequencies, for several Gaussian broadenings, of the sums over the sites `A_a = sum_j weights[q, j] m_{j, a}` with
+    the matrices `of_sites[a, j]` between the levels. Shape `(n_eta, n_T, 3, 3, n_q, n_omega)`.
+    """
+    distance = levels_meV[:, None] - levels_meV[None, :]  # of the final level (row) from the initial one (column)
+    lines = np.array([[math.sqrt(2.0 * math.pi) / x * np.exp(-0.5 * ((w - distance) / x) ** 2) for w in omegas_meV] for x in etas_meV])
+    out = np.zeros((len(etas_meV), len(temperatures_K), 3, 3, len(weights), len(omegas_meV)), dtype=np.complex128)
+    for q, of_site in enumerate(weights):
+        sums = [sum(x * of_sites[a, j] for j, x in enumerate(of_site) if x != 0.0) for a in range(3)]
+        for t, temperature in enumerate(temperatures_K):
+            p = np.exp(-(levels_meV - levels_meV[0]) / (KB_MEV_PER_K * temperature))
+            p /= np.sum(p)
+            fluctuation = [(x - np.sum(p * np.diag(x)) * np.eye(p.size)).T for x in sums]  # <initial| A_a - <A_a> |final>
+            for a in range(3):
+                for b in range(a, 3):
+                    strength = fluctuation[a] * np.conj(fluctuation[b]) * p
+                    out[:, t, a, b, q] = np.einsum("mn,ewmn->ew", strength, lines)
+                    out[:, t, b, a, q] = np.conj(out[:, t, a, b, q])
+    return out
 
 
 @dataclass
@@ -666,6 +698,24 @@ class MultiLevelCEFLatticeResult:
     converged: bool = True
     warnings: Tuple[str, ...] = ()
     _eta_of_the_rates: float | None = None  # broadening that relaxation rates need, also in a run without a rate (exact_lehmann)
+    _slow_couplings_meV: Tuple[float, float, int, int] | None = None  # only with a default broadening, as in FiniteTDynamicsResult
+    _source: Any = field(default=None, repr=False, compare=False)  # has the spectrum at other frequencies: the lattice, or its dynamics run
+
+    def _rates_of_kernels(self, kernels: np.ndarray, omegas_meV: Sequence[float]) -> Tuple[np.ndarray, List[_Resolution]] | None:
+        """
+        Relaxation rates and their resolution, as in `FiniteTDynamicsResult`. Without time functions (exact_lehmann) the lattice is diagonalized
+        once more, because this result has the spectrum only at its own frequencies and with its own broadening.
+        """
+        if self._source is None or self._eta_of_the_rates is None:
+            return None
+        if not isinstance(self._source, LocalMultipletExpansion):
+            return self._source._rates_of_kernels(kernels, omegas_meV)
+        lattice = self._source
+        levels, of_sites, _ = lattice._moments_between_the_levels()
+        weights = np.exp(-1j * (self.q_vectors @ lattice.site_positions.T)) / math.sqrt(float(lattice.num_sites))
+        spectra = _spectrum_of_the_levels(levels, of_sites, weights, self.temperatures_K, omegas_meV, _BROADENINGS * self._eta_of_the_rates)
+        rates = np.maximum(0.0, np.real(np.einsum("kqba,etabqk->kte", kernels, spectra)))
+        return rates[..., 0], [_resolution_of_lines(*x.T) for x in rates]
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -1764,6 +1814,27 @@ class LocalMultipletExpansion:
 
         return f_out, u_out, c_out, s_out, vv_pq, chi_qq, chi_tot, True
 
+    def _moments_between_the_levels(
+        self, *, keep_sites: bool = True
+    ) -> Tuple[np.ndarray, Dict[Tuple[int, int], np.ndarray], List[np.ndarray]]:
+        """The levels [meV], and the matrices between them [mu_B] of the moment of every site `(component, site)` and of the total moment."""
+        dim, n_sites, dk = self.lattice_hilbert_dim, self.num_sites, self.d_keep
+        h_d = self.build_dense_hamiltonian_meV()
+        stm_check_stopped()
+        mean_d = float(np.real(np.trace(h_d))) / float(dim)
+        w_c, v_eig = np.linalg.eigh(h_d - mean_d * np.eye(dim, dtype=np.complex128))
+        of_sites: Dict[Tuple[int, int], np.ndarray] = {}
+        total: List[np.ndarray] = [np.zeros((dim, dim), dtype=np.complex128) for _ in range(3)]
+        for a in range(3):
+            for j in range(n_sites):
+                v_r = v_eig.reshape(dk**j, dk, dk ** (n_sites - 1 - j), dim)
+                ov = np.einsum("pq,lqrn->lprn", self.moment_ops_keep_muB[a], v_r).reshape(dim, dim)
+                mj_eig = v_eig.conj().T @ ov
+                if keep_sites:
+                    of_sites[(a, j)] = mj_eig
+                total[a] += mj_eig
+        return np.asarray(w_c + mean_d, dtype=np.float64), of_sites, total
+
     def _solve_exact_multilevel(
         self,
         temps: np.ndarray,
@@ -1804,29 +1875,10 @@ class LocalMultipletExpansion:
                     phase="exact_multilevel_diag",
                     backend="python",
                 )
-            h_d = self.build_dense_hamiltonian_meV()
-            stm_check_stopped()
-            mean_d = float(np.real(np.trace(h_d))) / float(dim)
-            w_c, v_eig = np.linalg.eigh(h_d - mean_d * np.eye(dim, dtype=np.complex128))
-            e_raw = np.asarray(w_c + mean_d, dtype=np.float64)
+            e_raw, site_m_eig, m_tot_eig = self._moments_between_the_levels(keep_sites=want_dyn)
             e0 = float(e_raw[0])
             e_rel = e_raw - e0
             span = float(e_rel[-1] - e_rel[0])
-
-            # Site-resolved moment matrices M_{j, alpha} in lattice eigenbasis (needed for dynamics; sum gives M_tot)
-            site_m_eig: Dict[Tuple[int, int], np.ndarray] = {}
-            m_tot_eig: List[np.ndarray] = [np.zeros((dim, dim), dtype=np.complex128) for _ in range(3)]
-            for a in range(3):
-                op_loc = self.moment_ops_keep_muB[a]
-                for j in range(n_sites):
-                    dl = dk ** j
-                    dr = dk ** (n_sites - 1 - j)
-                    v_r = v_eig.reshape(dl, dk, dr, dim)
-                    ov = np.einsum("pq,lqrn->lprn", op_loc, v_r).reshape(dim, dim)
-                    mj_eig = v_eig.conj().T @ ov
-                    if want_dyn:
-                        site_m_eig[(a, j)] = mj_eig
-                    m_tot_eig[a] += mj_eig
 
             f_site = np.zeros(n_t, dtype=np.float64)
             u_site = np.zeros(n_t, dtype=np.float64)
@@ -1894,10 +1946,10 @@ class LocalMultipletExpansion:
             # Default broadening: 0.2 J for the largest coupling J between the ions. The spectrum needs a frequency grid that reaches to the
             # crystal-field levels and keeps at least 0.8 % of this range. 1 / T1 is a sum over the levels at a single frequency: 0.2 J for
             # the coupling that decides the relaxation.
-            slow, alone, factor = 0.0, 0, 1.0
+            slow, alone, group, factor = 0.0, 0, 1, 1.0
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                slow, _, alone = _slow_couplings_of_low_levels(ext)
+                slow, _, alone, group = _slow_couplings_of_low_levels(ext)
                 slow, factor = min(_coupling_of_low_levels(ext), slow), _EnergyScales.of(ext).factor
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
@@ -1925,7 +1977,7 @@ class LocalMultipletExpansion:
 
                 if omegas_meV is None:
                     w_lim = max(5.0 * factor, 1.30 * span + 5.0 * eta)
-                    omegas_out = _default_frequencies(w_lim, eta)
+                    omegas_out = _default_frequencies(w_lim, eta, math.inf, "LocalMultipletExpansion.solve")
                 else:
                     omegas_out = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
                 n_w = int(omegas_out.size)
@@ -1940,15 +1992,6 @@ class LocalMultipletExpansion:
 
                 need_t1 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
                 omega0_meV = abs(float(larmor_freq_MHz)) / MEV_TO_MHZ
-                # The second broadening tells how much 1 / T1 depends on it.
-                etas_rate = (eta_rate, 1.25 * eta_rate)
-                g_w0_mat = (
-                    np.stack([math.sqrt(2.0 * math.pi) / x * np.exp(-0.5 * (((omega0_meV - de_mat) / x) ** 2)) for x in etas_rate])
-                    if need_t1
-                    else None
-                )
-                sqw_w0_33 = np.zeros((2, n_t, 3, 3, n_q), dtype=np.complex128) if need_t1 else None
-                sqw_w0_3 = np.zeros((2, n_t, 3, n_q), dtype=np.float64) if need_t1 else None
                 sqw_comp_neg_w = np.zeros_like(sqw_comp)
                 sqw_ten_neg_w = np.zeros_like(sqw_ten)
 
@@ -2011,11 +2054,6 @@ class LocalMultipletExpansion:
                                 sqw_comp_neg_w[ti, a, iq] = s_aa_neg
                                 sqw_ten_neg_w[ti, a, a, iq] = s_aa_neg
 
-                            if sqw_w0_3 is not None and sqw_w0_33 is not None and g_w0_mat is not None:
-                                v_aa_0 = np.einsum("mn,kmn->k", w_poles, g_w0_mat)
-                                sqw_w0_3[:, ti, a, iq] = v_aa_0
-                                sqw_w0_33[:, ti, a, a, iq] = v_aa_0
-
                         for a in range(3):
                             for b in range(a + 1, 3):
                                 # W_{ab}[m_f, n_i] = p_{n_i} <n_i | dM_{q, a} | m_f> <m_f | dM_{q, b}^dag | n_i>
@@ -2041,10 +2079,6 @@ class LocalMultipletExpansion:
                                     s_ab_neg = wf_ab_neg @ g_ab_neg
                                     sqw_ten_neg_w[ti, a, b, iq] = s_ab_neg
                                     sqw_ten_neg_w[ti, b, a, iq] = np.conj(s_ab_neg)
-                                if sqw_w0_33 is not None and g_w0_mat is not None:
-                                    v_ab_0 = np.einsum("mn,kmn->k", w_ab, g_w0_mat)
-                                    sqw_w0_33[:, ti, a, b, iq] = v_ab_0
-                                    sqw_w0_33[:, ti, b, a, iq] = np.conj(v_ab_0)
 
                 sqw_ten = _project_hermitian_3x3_psd(sqw_ten.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_ten_neg_w = _project_hermitian_3x3_psd(sqw_ten_neg_w.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
@@ -2053,61 +2087,36 @@ class LocalMultipletExpansion:
                 sqw_ba_neg = np.swapaxes(sqw_ten_neg_w, 1, 2)
                 chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg)
 
-                dw = np.gradient(omegas_out)
+                dw = np.gradient(omegas_out) if n_w > 1 else np.array([math.nan])  # one frequency: no integral, no sum rule
                 num_m0 = np.sum(sqw_comp * dw[None, None, None, :], axis=3) / (2.0 * math.pi)
                 sum_rule_err = float(np.max(np.abs(num_m0 - exact_m0_q) / np.maximum(1.0e-12, exact_m0_q)))
                 kms_err = kms_num / max(1.0e-15, kms_den)
 
-                if need_t1 and sqw_w0_3 is not None and sqw_w0_33 is not None:
+                if need_t1:
                     nmr_iso_out = str(nmr_isotope or "63Cu")
                     if hyperfine_bonds is None:
-                        # Compute exact on-site dynamical moment correlator directly in real space
-                        # (site-averaged across all sites) so 1/T1 is exact for arbitrary 1D/2D/3D positions
-                        # regardless of whether q_vectors covers the full Brillouin zone.
-                        sqw_loc_w0_3 = np.zeros((2, n_t, 3, 1), dtype=np.float64)
-                        sqw_loc_w0_33 = np.zeros((2, n_t, 3, 3, 1), dtype=np.complex128)
-                        inv_n = 1.0 / float(n_sites)
-                        for ti, beta in enumerate(betas):
-                            bol = np.exp(-beta * e_rel)
-                            p_n = bol / float(np.sum(bol))
-                            for j in range(n_sites):
-                                mj_tr_3: List[np.ndarray] = []
-                                for a in range(3):
-                                    m_mat = site_m_eig[(a, j)]
-                                    m_mean = np.sum(p_n * np.diag(m_mat))
-                                    m_conn = m_mat - np.diag(np.full(dim, m_mean, dtype=np.complex128))
-                                    mj_tr_3.append(m_conn.T)
-                                for a in range(3):
-                                    mod_sq_j = (mj_tr_3[a].real ** 2) + (mj_tr_3[a].imag ** 2)
-                                    v_aa_j = np.einsum("mn,kmn->k", mod_sq_j * p_n[None, :], g_w0_mat) * inv_n
-                                    sqw_loc_w0_3[:, ti, a, 0] += v_aa_j
-                                    sqw_loc_w0_33[:, ti, a, a, 0] += v_aa_j
-                                for a in range(3):
-                                    for b in range(a + 1, 3):
-                                        w_ab_j = (mj_tr_3[a] * np.conj(mj_tr_3[b])) * p_n[None, :]
-                                        v_ab_j = np.einsum("mn,kmn->k", w_ab_j, g_w0_mat) * inv_n
-                                        sqw_loc_w0_33[:, ti, a, b, 0] += v_ab_j
-                                        sqw_loc_w0_33[:, ti, b, a, 0] += np.conj(v_ab_j)
-                        t1_q = np.zeros((1, self.site_positions.shape[1]), dtype=np.float64)
-                        t1_sqw_3 = sqw_loc_w0_3
-                        t1_sqw_33 = sqw_loc_w0_33
+                        # The mean over the sites of their own correlations: exact for all positions, whether or not q_vectors covers the
+                        # Brillouin zone.
+                        t1_q, weights = np.zeros((1, self.site_positions.shape[1]), dtype=np.float64), np.eye(n_sites)
                     else:
                         if q_vectors is None and self.site_positions.shape[1] > 1:
                             raise ValueError(
                                 "Non-local hyperfine_bonds with 2D/3D site_positions requires an explicit "
                                 "complete q_vectors mesh to compute 1/T1."
                             )
-                        t1_q = qs_out
-                        t1_sqw_3 = sqw_w0_3
-                        t1_sqw_33 = sqw_w0_33
-                    t1_d, t1_broader = (
+                        t1_q, weights = qs_out, np.exp(-1j * (qs_out @ self.site_positions.T)) / math.sqrt(float(n_sites))
+                    # The other two broadenings tell how much 1 / T1 depends on it.
+                    etas_rate = _BROADENINGS * eta_rate
+                    t1_sqw_33 = _spectrum_of_the_levels(e_rel, site_m_eig, weights, temps, [omega0_meV], etas_rate)[..., 0]
+                    if hyperfine_bonds is None:
+                        t1_sqw_33 = np.mean(t1_sqw_33, axis=-1, keepdims=True)
+                    t1_d, broader, finer = (
                         _compute_si_moriya_nmr_t1(
                             temperatures_K=temps,
                             omegas_meV=omegas_out,
                             q_vectors=t1_q,
                             components=("x", "y", "z"),
                             wightman_qt_3=None,
-                            sqw_3_at_w0=t1_sqw_3[k],
                             sqw_tensor_33_at_w0=t1_sqw_33[k],
                             use_off_diagonal_correlations=use_off_diagonal_correlations,
                             times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
@@ -2122,10 +2131,10 @@ class LocalMultipletExpansion:
                     )
                     if eta_broadening_meV is None:
                         _warn_if_the_broadening_sets_the_rate(
-                            _log_slope(t1_d["inv_t1_s_inv"], t1_broader["inv_t1_s_inv"], 1.25),
+                            _resolution_of_lines(*(x["inv_t1_s_inv"] for x in (t1_d, broader, finer))),
                             temps,
                             eta_rate,
-                            (slow, 0.0, alone),
+                            (slow, 0.0, alone, group),
                             "LocalMultipletExpansion.solve (exact_lehmann)",
                         )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)
@@ -2192,6 +2201,8 @@ class LocalMultipletExpansion:
             nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
             nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None else None),
             _eta_of_the_rates=(eta_rate if want_dyn else None),
+            _slow_couplings_meV=((slow, 0.0, alone, group) if want_dyn and eta_broadening_meV is None else None),
+            _source=(self if want_dyn else None),
             dynamics_method_used=("exact_multilevel_lehmann" if want_dyn else None),
             backend_used="python_exact_ed",
             elapsed_s=time.perf_counter() - t0,
@@ -2468,6 +2479,8 @@ class LocalMultipletExpansion:
         base_res.nmr_off_diagonal_t1_contribution_s_inv = dyn_out.nmr_off_diagonal_t1_contribution_s_inv
         base_res.nmr_eta_broadening_meV = dyn_out.nmr_eta_broadening_meV
         base_res._eta_of_the_rates = dyn_out._eta_of_the_rates
+        base_res._slow_couplings_meV = dyn_out._slow_couplings_meV
+        base_res._source = dyn_out
         base_res.dynamics_method_used = dyn_out.method_used
         base_res.elapsed_s = time.perf_counter() - t0
         return base_res

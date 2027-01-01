@@ -168,7 +168,7 @@ def _cpp_greens_dict_to_result(
         occupancies=np.asarray(d_cpp["occupancies"], dtype=np.float64),
         double_occupancies=np.asarray(d_cpp["double_occupancies"], dtype=np.float64),
         pole_sum_rule_max_abs_error=float(d_cpp["pole_sum_rule_max_abs_error"]),
-        quadrature_sum_rule_max_abs_error=float(d_cpp["quadrature_sum_rule_max_abs_error"]),
+        quadrature_sum_rule_max_abs_error=float(d_cpp["quadrature_sum_rule_max_abs_error"]) if spec_diag.shape[1] > 1 else math.nan,
         kms_tau_boundary_max_abs_error=float(d_cpp["kms_tau_boundary_max_abs_error"]),
         matsubara_high_freq_tail_error=float(d_cpp["matsubara_high_freq_tail_error"]),
         greens_matsubara_err=np.asarray(d_cpp["greens_matsubara_err"], dtype=np.float64),

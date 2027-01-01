@@ -5129,7 +5129,7 @@ class AbInitioMaterialModel:
         chi_max: int = 24,
         sigma_ref_ppm: float | None = None,
         compute_moriya_t1: bool = False,
-        t_max_meV_inv: float = _DefaultFloat(4.0),
+        t_max_meV_inv: float = _DefaultFloat(8.0),
         eta_broadening_meV: float = _DefaultFloat(0.35),
         fwhm_MHz: float = 0.15,
         seed: int = 42,

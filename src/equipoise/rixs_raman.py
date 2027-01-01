@@ -835,6 +835,8 @@ def exact_kitaev_majorana_raman(
     p = int(kh.P)
     n_cell = p // 2
     w_grid = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+    if w_grid.size < 2:
+        raise ValueError(f"omegas_meV must contain at least 2 frequency points, got {w_grid.size}.")
     dw = np.gradient(w_grid)
     eta = max(1.0e-5, float(eta_broadening_meV))
     temp_K = max(0.0, float(temperature_K))

@@ -2920,7 +2920,7 @@ class SectorResolvedThermalSolver:
                 chi_im_out = 0.5 * (sqw_fwd - sqw_bwd_neg_w)
 
                 # Audit 0th-moment sum rule: int (dw / 2pi) S_{B^dag B}(w; T) == <dB^dag dB>_T
-                dw = np.gradient(omegas_out)
+                dw = np.gradient(omegas_out) if omegas_out.size > 1 else np.array([math.nan])  # one frequency: no integral, no sum rule
                 num_m0 = np.sum(sqw_fwd * dw[None, :], axis=1) / (2.0 * math.pi)
                 denom_m0 = np.maximum(1.0e-12, exact_m0_fwd)
                 sum_rule_err = float(np.max(np.abs(num_m0 - exact_m0_fwd) / denom_m0))
@@ -3550,7 +3550,7 @@ class SectorResolvedThermalSolver:
                     sqw_jk[s_i] = sf_loo / np.maximum(1.0e-300, z_loo[:, None])
                 sqw_err = jk_pref * np.std(sqw_jk, axis=0, ddof=0)
 
-                dw = np.gradient(omegas_out)
+                dw = np.gradient(omegas_out) if omegas_out.size > 1 else np.array([math.nan])  # one frequency: no integral, no sum rule
                 num_m0 = np.sum(sqw_fwd * dw[None, :], axis=1) / (2.0 * math.pi)
                 sum_rule_err = float(np.max(np.abs(num_m0 - m0_expect) / np.maximum(1.0e-12, np.abs(m0_expect))))
 
@@ -3906,7 +3906,7 @@ class SectorResolvedThermalSolver:
             quad_sr = np.sum(spec_diag * dw[None, :, None], axis=1)
             quad_sr_err = float(np.max(np.abs(quad_sr - 1.0)))
         else:
-            quad_sr_err = 0.0
+            quad_sr_err = math.nan  # one frequency: no integral
 
         # KMS imaginary-time boundary check: -G(0^+) - G(beta^-) == I, and -G_{aa}(beta^-) == <n_a>_T
         kms_tau_err = 0.0
@@ -4259,7 +4259,7 @@ class SectorResolvedThermalSolver:
             dw = np.gradient(w_grid)
             quad_sr_err = float(np.max(np.abs(np.sum(spec_diag * dw[None, :, None], axis=1) - 1.0)))
         else:
-            quad_sr_err = 0.0
+            quad_sr_err = math.nan  # one frequency: no integral
         kms_tau_err = 0.0
         if u_tau.size >= 2 and abs(float(u_tau[0])) <= 1.0e-12 and abs(float(u_tau[-1]) - 1.0) <= 1.0e-12:
             kms_tau_err = float(np.max(np.abs(-(g_tau[:, 0, :, :] + g_tau[:, -1, :, :]) - eye_sel[None, :, :])))

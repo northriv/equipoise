@@ -29,6 +29,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 import time
+import warnings
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
 
 import numpy as np
@@ -1066,6 +1067,9 @@ def compare_dynamical_solvers(
     shifts the phase of `C(t)` at late times, which `wightman_tol` does not forgive while the spectra are right to 1 % with 0.6 / D.
     `t1_rel_tol` is the largest relative difference of the rates; rates below a thousandth of what the whole weight would give at zero
     frequency are compared on that scale.
+
+    The rates are for the comparison: these times are short. For the rate of a material use `run_finite_t_spin_dynamics`, whose default
+    times are longer and which tells when the broadening sets the rate.
     """
     t0 = time.perf_counter()
     sp = spec if hasattr(spec, "to_extracted_purification_hamiltonian") else SpinModelSpec.of(spec)
@@ -1084,8 +1088,13 @@ def compare_dynamical_solvers(
         use_off_diagonal_correlations=True,
         use_cpp=bool(use_cpp),
     )
-    res_bt = run_finite_t_spin_dynamics(spec, temperatures_K, method="barthel_tfd", **common_kw)
-    res_ex = run_finite_t_spin_dynamics(spec, temperatures_K, method="exact_lehmann", omegas_meV=res_bt.omegas_meV, **common_kw)
+    with warnings.catch_warnings():
+        if isinstance(t_max_meV_inv, _DefaultFloat) and isinstance(eta_broadening_meV, _DefaultFloat):  # not about our own times
+            warnings.filterwarnings("ignore", message=r"finite-T spin dynamics: eta_broadening_meV \* t_max_meV_inv", category=UserWarning)
+        res_bt = run_finite_t_spin_dynamics(spec, temperatures_K, method="barthel_tfd", **common_kw)
+        res_ex = run_finite_t_spin_dynamics(
+            spec, temperatures_K, method="exact_lehmann", omegas_meV=res_bt.omegas_meV, **common_kw
+        )
 
     if res_ex.wightman_tensor_qt is not None and res_bt.wightman_tensor_qt is not None:
         w_diff = float(np.max(np.abs(res_bt.wightman_tensor_qt - res_ex.wightman_tensor_qt)))

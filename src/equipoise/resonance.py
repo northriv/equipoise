@@ -1802,6 +1802,9 @@ def _normalize_sqw_3x3_per_q(sqw_in: Any, n_q: int) -> Tuple[np.ndarray, bool]:
     """
     Normalizes scalar `(n_q,)` or tensor `(3, 3, n_q)` / `(n_q, 3, 3)` dynamical structure factors
     into complex128 shape `(n_q, 3, 3)`. Returns `(sqw_q33, was_scalar)`.
+
+    With three wave vectors both tensor shapes are `(3, 3, 3)`. S_ab(q, w) is Hermitian in a and b, which only the right reading shows (an
+    array that is Hermitian in both readings is the same in both).
     """
     arr = np.asarray(sqw_in)
     if arr.ndim == 1:
@@ -1811,10 +1814,13 @@ def _normalize_sqw_3x3_per_q(sqw_in: Any, n_q: int) -> Tuple[np.ndarray, bool]:
         # callers passing per-component isotropic S0 use scalar_is_trace=False (handled by caller scaling).
         return v[:, None, None] * eye3[None, :, :], True
     if arr.ndim == 3:
-        if arr.shape == (n_q, 3, 3):
-            return np.asarray(arr, dtype=np.complex128), False
-        if arr.shape == (3, 3, n_q):
-            return np.asarray(arr, dtype=np.complex128).transpose(2, 0, 1), False
+        readings = [
+            np.asarray(x, dtype=np.complex128)
+            for x, shape in ((arr, (n_q, 3, 3)), (np.moveaxis(arr, -1, 0), (3, 3, n_q)))
+            if arr.shape == shape
+        ]  # fmt: skip
+        if readings:
+            return min(readings, key=lambda x: float(np.max(np.abs(x - np.swapaxes(x.conj(), 1, 2)), initial=0.0))), False
     raise ValueError(f"Expected sqw shape ({n_q},), ({n_q}, 3, 3), or (3, 3, {n_q}), got {arr.shape}.")
 
 
@@ -1883,6 +1889,7 @@ def moriya_t1_form_factor_rate(
     nmr_inv_t1_s_inv = 0.5 * (gam_rad_per_s_T ** 2) * _HBAR_MEV_S_SI * g_mult * float(np.mean(asa_q))
     return {
         "form_factor_perp": f_perp,
+        "form_factor_matrix": np.einsum("qba,bc,qcd->qad", a_q.conj(), p_perp, a_q),  # A(q)^dag P_perp A(q)
         "mean_form_factor_perp": float(np.mean(f_perp)),
         "filtered_relaxation_rate": rate_index,
         "nmr_inv_t1_s_inv": nmr_inv_t1_s_inv,
@@ -3035,76 +3042,76 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         hf_bonds = hyperfine_bonds
     iso_obj = get_nuclear_isotope(nmr_isotope)
 
-    def rates_from(s_sensor: np.ndarray, s_nucleus: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Rates [1/s] of the sensor and of the nucleus for every temperature, from S(q, w) at their frequencies: 3 x 3 tensors
-        `(n_T, 3, 3, n_q)`, or the sum over the components `(n_T, n_q)`.
-        """
-        in_moments = is_mag_mom
-        if (not is_mag_mom) and g_res_mat is not None:
-            in_moments = True
-            if s_sensor.ndim == 4:
-                s_sensor, s_nucleus = (np.einsum("ai,tijq,bj->tabq", g_res_mat, x, g_res_mat) for x in (s_sensor, s_nucleus))
-            else:
-                g2_iso = float(np.trace(g_res_mat @ g_res_mat.T)) / 3.0
-                s_sensor, s_nucleus = g2_iso * s_sensor, g2_iso * s_nucleus
-        sensor, nucleus = np.zeros(n_t, dtype=np.float64), np.zeros(n_t, dtype=np.float64)
-        for ti in range(n_t):
-            s_q = np.moveaxis(s_sensor[ti], -1, 0)
-            if q_dim >= 2 and qz_collapse_groups is not None:
-                s_q = np.array([np.mean(s_q[idxs], axis=0) for idxs in qz_collapse_groups])
-            sensor[ti] = nv_stray_field_t1_rate(
-                qs_tiled,
-                np.concatenate([s_q] * n_tile_repeat),
-                standoff_distance_angstrom,
-                nv_axis=resolved_nv_axis,
-                sqw_is_magnetic_moment_meV_inv=in_moments,
-                site_area_angstrom2=a_site,
-                dq_area_inv_angstrom2=dq_bz_A2,
-            )["rate_per_s"]
-            nucleus[ti] = moriya_t1_form_factor_rate(
-                qs_code,
-                s_nucleus[ti],
-                hf_bonds,
-                gamma_MHz_per_T=iso_obj.gamma_MHz_per_T,
-                field_direction=field_direction,
-                sqw_is_magnetic_moment_meV_inv=in_moments,
-            )["nmr_inv_t1_s_inv"]
-        return sensor, nucleus
+    # Both rates [1/s] are linear in the spectrum: sum_q Tr[K(q) S(q, w)], with K(q) from the two functions for S = 1.
+    in_moments = is_mag_mom or g_res_mat is not None
+    field = nv_stray_field_t1_rate(
+        qs_tiled,
+        np.broadcast_to(np.eye(3), (len(qs_tiled), 3, 3)),
+        standoff_distance_angstrom,
+        nv_axis=resolved_nv_axis,
+        sqw_is_magnetic_moment_meV_inv=in_moments,
+        site_area_angstrom2=a_site,
+        dq_area_inv_angstrom2=dq_bz_A2,
+    )
+    sensor_axis = np.asarray(resolved_nv_axis, dtype=np.float64).reshape(3) / float(np.linalg.norm(resolved_nv_axis))
+    dipolar = field["dipolar_kernel_T_per_A"]
+    of_sensor = np.einsum("qba,bc,qcd->qad", dipolar.conj(), np.eye(3) - np.outer(sensor_axis, sensor_axis), dipolar)
+    of_sensor *= field["rate_per_s"] / max(float(np.real(np.einsum("qaa->", of_sensor))), 1.0e-300)
+    of_sensor = np.sum(of_sensor.reshape(n_tile_repeat, -1, 3, 3), axis=0)
+    if q_dim >= 2 and qz_collapse_groups is not None:  # the mean over q_z
+        group = np.empty(n_q0, dtype=np.int64)
+        for g_i, members in enumerate(qz_collapse_groups):
+            group[members] = g_i
+        of_sensor = of_sensor[group] / np.bincount(group)[group][:, None, None]
+    nmr = moriya_t1_form_factor_rate(
+        qs_code,
+        np.broadcast_to(np.eye(3), (n_q0, 3, 3)),
+        hf_bonds,
+        gamma_MHz_per_T=iso_obj.gamma_MHz_per_T,
+        field_direction=field_direction,
+        sqw_is_magnetic_moment_meV_inv=in_moments,
+    )
+    of_nucleus = nmr["form_factor_matrix"] * (nmr["nmr_inv_t1_s_inv"] / max(float(np.sum(nmr["form_factor_perp"])), 1.0e-300))
+    kernels = np.stack([of_sensor, of_nucleus])  # (2, n_q, 3, 3)
+    if (not is_mag_mom) and g_res_mat is not None:
+        kernels = np.einsum("ia,kqij,jb->kqab", g_res_mat, kernels, g_res_mat)
 
-    # S(q, w) at the frequencies of the sensor and of the nucleus (zero), with the broadening of the rates of the run. A result without the
-    # 3 x 3 time functions has only its spectrum: the value at the nearest frequency.
+    # S(q, w) at the frequencies of the sensor and of the nucleus (zero), with the broadening of the rates of the run. A result that has only
+    # its spectrum gives the value at the nearest frequency.
     frequencies = (omega_sens_meV, 0.0)
-    spectrum = dyn._tensor_spectrum_of_the_rates(frequencies) if hasattr(dyn, "_tensor_spectrum_of_the_rates") else None
-    if spectrum is not None:
-        sensor_rates_per_s, nmr_rates_per_s = rates_from(spectrum[..., 0], spectrum[..., 1])
+    from_the_run = dyn._rates_of_kernels(kernels, frequencies) if hasattr(dyn, "_rates_of_kernels") else None
+    if from_the_run is not None:
+        sensor_rates_per_s, nmr_rates_per_s = from_the_run[0]
         if dyn._slow_couplings_meV is not None:  # a default broadening
-            from .thermo_dynamics import _log_slope, _warn_if_the_broadening_sets_the_rate
+            from .thermo_dynamics import _warn_if_the_broadening_sets_the_rate
 
-            broader = rates_from(*np.moveaxis(dyn._tensor_spectrum_of_the_rates(frequencies, 1.25), -1, 0))
-            exponents = {"sensor": _log_slope(sensor_rates_per_s, broader[0], 1.25)}
-            if hyperfine_bonds is not None or dyn.nmr_inv_t1_s_inv is None:  # else the run itself has warned
-                exponents["nucleus"] = _log_slope(nmr_rates_per_s, broader[1], 1.25)
-            for name, exponent in exponents.items():
+            for name, resolution in zip(("sensor", "nucleus"), from_the_run[1]):
+                if name == "nucleus" and hyperfine_bonds is None and dyn.nmr_inv_t1_s_inv is not None:
+                    continue  # the run itself has warned
                 message = _warn_if_the_broadening_sets_the_rate(
-                    exponent, t_arr, dyn._eta_of_the_rates, dyn._slow_couplings_meV, f"Relaxation of the {name}"
+                    resolution, t_arr, dyn._eta_of_the_rates, dyn._slow_couplings_meV, f"Relaxation of the {name}"
                 )
                 if message is not None:
                     bridge_warnings.append(message)
     else:
+        missing = [c for c in ("x", "y", "z") if c not in tuple(getattr(dyn, "components", ("x", "y", "z")))]
+        if dyn.sqw_tensor is None and missing:
+            raise ValueError(
+                "The rates of the sensor and of the nucleus come from the fluctuations of all three spin components. This run has no "
+                f"{' and '.join(missing)}: repeat it without `components`."
+            )
         omegas = np.asarray(dyn.omegas_meV, dtype=np.float64)
-        stored = np.asarray(dyn.sqw_tensor if dyn.sqw_tensor is not None else dyn.sqw_total)
+        if dyn.sqw_tensor is not None:
+            stored = np.asarray(dyn.sqw_tensor)
+        else:
+            stored = np.einsum("tqw,ab->tabqw", np.asarray(dyn.sqw_total), np.eye(3) / 3.0)
         nearest = [int(np.argmin(np.abs(omegas - w))) for w in frequencies]
-        sensor_rates_per_s, nmr_rates_per_s = rates_from(stored[..., nearest[0]], stored[..., nearest[1]])
-        eta, eta_rate = getattr(dyn, "eta_broadening_meV", None), getattr(dyn, "_eta_of_the_rates", None)
-        too_broad = eta is not None and eta_rate is not None and 2.0 * float(eta_rate) < float(eta)
-        too_far = eta is not None and any(abs(float(omegas[k]) - w) > float(eta) for k, w in zip(nearest, frequencies))
-        if too_broad or too_far:
-            reason = f"its broadening is {float(eta):.3g} meV and rates need {float(eta_rate):.3g} meV" if too_broad else "it has no frequency near these"
-            repeat = f"eta_broadening_meV = {float(eta_rate):.3g} and with " if too_broad else ""
+        sensor_rates_per_s, nmr_rates_per_s = np.maximum(0.0, np.real(np.einsum("kqba,tabqk->kt", kernels, stored[..., nearest])))
+        eta = getattr(dyn, "eta_broadening_meV", None)
+        if eta is not None and any(abs(float(omegas[k]) - w) > float(eta) for k, w in zip(nearest, frequencies)):
             message = (
                 f"This result has only a spectrum. The rates at {omega_sens_meV:.4g} meV (sensor) and 0 (nucleus) are not reliable, because "
-                f"{reason}. Repeat the run with {repeat}these two frequencies among omegas_meV."
+                "it has no frequency near these. Repeat the run with these two frequencies among omegas_meV."
             )
             bridge_warnings.append(message)
             warnings.warn(message, UserWarning, stacklevel=2)

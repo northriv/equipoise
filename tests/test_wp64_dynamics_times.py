@@ -292,12 +292,24 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                     error = np.abs(result.sqw_total[0, 0] - np.maximum(own, 0.0)).max() * result.eta_broadening_meV  # a line has the height 2.5 / eta
                     self.assertGreater(error, 0.1) if count else self.assertLess(error, 0.01)  # the cut at the end of the times leaves 0.004
 
+    def test_lines_folded_to_zero_frequency(self):
+        """Only the frequency 0 is asked for: lines between pi / dt and 2 pi / dt appear at other frequencies, and there is nothing to warn about."""
+        given, cluster, x = model("ring", 1.0)
+        for route in ("exact", "symmetry", "tpq") if HAS_CPP else ("exact", "symmetry"):
+            for step, count in ((1.3, 0), (2.6, 1)):  # lines up to about 2.5 meV; pi / dt = 2.4 and 1.2 meV
+                with self.subTest(route=route, step=step):
+                    result, folded = dynamics(route, SpinModelSpec(**given), 20.0, [0.0], dt_meV_inv=step)
+                    self.assertEqual(len(folded), count, folded)
+                    error = largest_error(result, cluster, x, 20.0, np.zeros(1))
+                    self.assertGreater(error, 0.2) if count else self.assertLess(error, 0.05 if route == "tpq" else 0.01)
+
     def test_no_warning_about_the_times_of_the_package(self):
         """The product of broadening and window is 2.6 by default; a warning about it (below 3) comes only for given numbers."""
         bonds = [(0, 1, 1.0), (1, 2, 0.95), (2, 3, 1.0), (3, 4, 0.95), (4, 5, 1.0)]  # for a rate the window follows the weaker ones
         spec, rate = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds), {"nmr_isotope": "63Cu", "q_vectors": [[0.0]]}
         for method in ("exact_lehmann", "barthel_tfd") if HAS_CPP else ("exact_lehmann",):
-            for given, count in (({}, 0), ({"t_max_meV_inv": 2.0, "eta_broadening_meV": 1.0}, 1)):
+            # For a given broadening the package takes the window 3 / eta, in whole steps: between 2.98 and 3.02 in all.
+            for given, count in (({}, 0), ({"eta_broadening_meV": 0.453}, 0), ({"t_max_meV_inv": 2.0, "eta_broadening_meV": 1.0}, 1)):
                 with self.subTest(method=method, given=given), warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
                     result = eq.run_finite_t_spin_dynamics(spec, [20.0], method=method, chi_cool=16, chi_dyn=16, source_sites=[0], **rate, **given)
@@ -419,17 +431,48 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                         few = np.linspace(-1.35 * np.ptp(e), 1.35 * np.ptp(e), 241)
                         former, _ = dynamics(route, spec, 10.0, few, q_vectors=[[0.0]])
                         self.assertGreater(abs(np.sum(former.sqw_total[0, 0]) * (few[1] - few[0]) / (2.0 * math.pi * weight) - 1.0), 0.3)
-        # Number and range: 241, more where the lines are narrow, and at most 4001, which then cover the lines or 800 widths.
-        for given, size, end in (
-            ((6.0, 0.325), 241, 6.0),
-            ((6.0, 0.05), 601, 6.0),
-            ((60.0, 0.1), 3001, 60.0),
-            ((100.0, 0.05, 50.0), 4001, 67.5),
-            ((100.0, 0.05, 10.0), 4001, 40.0),
-            ((100.0, 0.05), 4001, 100.0),
+        # Number and range: 241, more where the lines are narrow, and at most 4001, which then cover the lines or 800 widths. From a distance
+        # of 1.5 widths on a warning says that lines fall between them: the sum over a line is wrong by 1 % at 1.9 widths, by 50 % at 4.
+        for (reach, eta, highest), size, end, told in (
+            ((6.0, 0.325, math.inf), 241, 6.0, False),
+            ((6.0, 0.05, math.inf), 601, 6.0, False),
+            ((60.0, 0.1, math.inf), 3001, 60.0, False),
+            ((100.0, 0.05, 50.0), 4001, 67.5, False),
+            ((100.0, 0.05, 10.0), 4001, 40.0, False),
+            ((100.0, 0.05, math.inf), 4001, 100.0, False),
+            ((100.0, 0.034, math.inf), 4001, 100.0, False),
+            ((100.0, 0.033, math.inf), 4001, 100.0, True),
+            ((100.0, 0.0125, 70.0), 4001, 94.5, True),
         ):
-            omegas = thermo_dynamics._default_frequencies(*given)
-            self.assertEqual((omegas.size, omegas[-1], omegas[0], omegas[omegas.size // 2]), (size, end, -end, 0.0))
+            with self.subTest(reach=reach, eta=eta, highest=highest), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                omegas = thermo_dynamics._default_frequencies(reach, eta, highest, "caller")
+                self.assertEqual((omegas.size, omegas[-1], omegas[0], omegas[omegas.size // 2]), (size, end, -end, 0.0))
+                self.assertEqual([str(w.message).startswith("caller: the 4001 default frequencies up to ") for w in seen], [True] * told)
+                sums = [(omegas[1] - omegas[0]) * np.sum(np.exp(-0.5 * ((omegas - x * omegas[1] + x * omegas[0]) / eta) ** 2)) for x in (0.0, 0.5)]
+                wrong = np.abs(np.array(sums) / (eta * math.sqrt(2.0 * math.pi)) - 1.0).max()
+                self.assertGreater(wrong, 3.0e-4) if told else self.assertLess(wrong, 3.0e-4)
+
+    def test_default_frequencies_with_many_neighbours(self):
+        """
+        A spin with six neighbours, ferromagnetic and mostly along z, in a field: its highest line lies at the sum of the bonds and the field,
+        3.5 meV, where the largest coupling is 0.55 meV. The range of the TPQ and the tensor-network solver, 6 times this before, missed it.
+        """
+        bond, field = np.diag([-0.1, -0.1, -1.0]), (0.0, 0.0, 0.5)
+        star = ref.SpinCluster(7, [(0, i, bond) for i in range(1, 7)], field)
+        e, v = star.eigh()
+        p = np.exp(-(e - e[0]) / (KB * 5.0))
+        weights = np.abs(v.conj().T @ (2.0 * star.spin(0, 0)) @ v) ** 2 * p[:, None] / p.sum()
+        highest = np.abs(np.subtract.outer(e, e))[weights > 0.01 * weights.sum()].max()
+        self.assertAlmostEqual(highest, 3.5, delta=0.02)
+        given = dict(n_sites=7, custom_bonds=[(0, i, bond) for i in range(1, 7)], hz=0.5, site_positions=[[float(i)] for i in range(7)])
+        spec = SpinModelSpec("custom_spin_lattice", **given)
+        self.assertLess(6.0 * 0.55, highest)  # negative control: the former range
+        for route, options in (("tpq", {"n_samples": 1}), ("gates", {})) if HAS_CPP else (("tpq", {"n_samples": 1}),):
+            with self.subTest(route=route):
+                omegas = dynamics(route, spec, 5.0, None, t_max_meV_inv=0.2, dt_meV_inv=0.1, **options)[0].omegas_meV
+                self.assertGreater(omegas[-1], highest)
+                self.assertLess(omegas[-1], 2.0 * highest)
 
     def test_frequencies_far_above_the_lines(self):
         """The default step keeps the copies of the lines away from the frequencies that are asked for; with a given step a warning names them."""
@@ -546,7 +589,10 @@ class TestTimesOfTheDynamics(unittest.TestCase):
             with self.subTest(name=name), mock.patch.object(cross_check, "run_finite_t_spin_dynamics", run), warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 kept.clear()
-                report = eq.compare_dynamical_solvers(spec, **({"temperatures_K": [2.838]} if name == "no weight at zero" else {}))
+                with warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    report = eq.compare_dynamical_solvers(spec, **({"temperatures_K": [2.838]} if name == "no weight at zero" else {}))
+                self.assertFalse(any("eta_broadening_meV * t_max_meV_inv" in str(w.message) for w in seen))  # its own times: 1.7 < 3 by choice
                 self.assertTrue(report.passed)
                 self.assertLess(report.sqw_total_rel_l2_diff, 2.0e-3)
                 first, second = kept
@@ -661,7 +707,7 @@ class TestTimesOfTheDynamics(unittest.TestCase):
         )  # fmt: skip
         with recorded_grids() as used:
             found = model.simulate_many_body_nmr(2, [300.0], supercell=(1, 1, 1), bc="open", compute_moriya_t1=True)
-        np.testing.assert_allclose(used, [(0.2, 0.004, 7.0)] * len(used))
+        np.testing.assert_allclose(used, [(0.4, 0.004, 7.0)] * len(used))  # with the product 2.8 of the two the warning about 1/T1 can be given
         self.assertGreater(found["moriya_t1"]["inv_t1_s_inv"][0], 0.0)
 
     def test_crystal_field_levels(self):

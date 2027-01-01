@@ -701,6 +701,9 @@ class SpinModelSpec:
         elif fam_key == "hubbard_2leg" and 2 not in (self.l1, self.l2):
             raise ValueError(f"family={self.family!r} has two legs, but l1={self.l1} and l2={self.l2} are given.")
         self.family = MODEL_ALIASES[fam_key]
+        for name in _LONG_LISTS:
+            if isinstance(getattr(self, name), np.ndarray):
+                setattr(self, name, getattr(self, name).tolist())  # everywhere else these are lists, which are true if they have entries
         for name in ("custom_bonds", "custom_hoppings"):
             entries = getattr(self, name)
             if any(isinstance(b, Mapping) and any(v is None for v in b.values()) for b in entries or ()):

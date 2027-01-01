@@ -434,6 +434,30 @@ class TestInputsOfASpecification(unittest.TestCase):
         spec = SpinModelSpec(**layers, layer_potentials=map(float, "0 2".split()))
         self.assertAlmostEqual(energy(dataclasses.replace(spec)), energy(SpinModelSpec(**layers, layer_potentials=(0.0, 2.0))), delta=1e-10)
 
+    def test_lists_given_as_arrays(self) -> None:
+        """Bonds, hoppings and positions as NumPy arrays mean the same as lists, in every solver and in a file (the dynamics raised an error)."""
+        bonds, places = [[0, 1, 1.0], [1, 2, 0.5], [2, 3, 0.7]], [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [2.0, 1.0]]
+        spins = [
+            SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=form(bonds), site_positions=form(places), sublattice_labels=form([0, 1, 0, 1]))
+            for form in (list, np.array)
+        ]
+        electrons = [
+            SpinModelSpec("custom_fermion_lattice", n_sites=4, custom_hoppings=form(bonds), site_positions=form(places), metadata={"spinful": True})
+            for form in (list, np.array)
+        ]
+        self.assertIs(type(spins[1].site_positions), list)
+        for given, as_array in (spins, electrons):
+            energies = [quiet(run_experiment, s, solver="ed")["observables"]["energy"] for s in (given, as_array)]
+            self.assertAlmostEqual(energies[0], energies[1], delta=1.0e-10)
+            back = SpinModelSpec.from_dict(json.loads(json.dumps(as_array.to_dict())))
+            self.assertEqual((back.site_positions, back.to_dict()), (given.site_positions, as_array.to_dict()))
+        options = dict(method="exact_lehmann", q_vectors=[[0.3, 0.1]], omegas_meV=[0.0, 1.0], source_sites="all")
+        lists, arrays = (quiet(eq.run_finite_t_spin_dynamics, s, [10.0], **options).sqw_total for s in spins)
+        np.testing.assert_allclose(arrays, lists, rtol=1.0e-12)
+        straight = [[float(i), 0.0] for i in range(4)]  # negative control: the positions count
+        other = quiet(eq.run_finite_t_spin_dynamics, dataclasses.replace(spins[1], site_positions=np.array(straight)), [10.0], **options)
+        self.assertGreater(np.abs(other.sqw_total / lists - 1.0).max(), 0.01)
+
     def test_inputs_set_afterwards(self) -> None:
         """`spec.hz = 3.0` changed the attribute and not the model, or the model and not the record of its inputs."""
         for given, name, value in (

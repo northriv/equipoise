@@ -93,6 +93,7 @@ from .thermo_dynamics import (
     _resolve_component_indices,
     _sum_over_levels,
     _warn_if_lines_are_folded,
+    _NV_INDEX,
     _warn_if_the_broadening_sets_the_rate,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -4005,7 +4006,7 @@ class SymmetryReducedSolver:
         )
         if omegas_meV is None:
             w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
-            omegas = _default_frequencies(w_lim, eta_val, scales.highest)
+            omegas = _default_frequencies(w_lim, eta_val, scales.highest, "solve_dynamical_correlations")
         else:
             omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
             if not np.all(np.isfinite(omegas)):
@@ -4784,6 +4785,7 @@ class SymmetryReducedSolver:
         nmr_t1t: np.ndarray | None = None
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
+        told: str | None = None  # the warning about the broadening: one for 1 / T1 and the index
         if has_nmr_req:
             hf_field_sym: np.ndarray | None = None
             if hyperfine_bonds is not None:
@@ -4838,8 +4840,8 @@ class SymmetryReducedSolver:
                 g_tensor_for_spin_obs=(None if is_mag_obs else g_base_unaligned),
             )
             if default_eta:
-                _warn_if_the_broadening_sets_the_rate(
-                    t1_d["broadening_exponent"], temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations"
+                told = _warn_if_the_broadening_sets_the_rate(
+                    t1_d["resolution"], temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations"
                 )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
@@ -4850,9 +4852,11 @@ class SymmetryReducedSolver:
 
         nv_rates: np.ndarray | None = None
         if nv_standoff_angstrom is not None:
-            nv_rates, nv_exponent = _nv_rates(dyn_dec.original_spec, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
-            if default_eta and not has_nmr_req:
-                _warn_if_the_broadening_sets_the_rate(nv_exponent, temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations")
+            nv_rates, nv_resolution = _nv_rates(dyn_dec.original_spec, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
+            if default_eta and told is None:
+                _warn_if_the_broadening_sets_the_rate(
+                    nv_resolution, temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations", quantity=_NV_INDEX
+                )
 
         rot_ls = None
         if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
