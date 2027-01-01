@@ -419,6 +419,117 @@ class TestDownfoldedModels(unittest.TestCase):
             np.testing.assert_allclose(moment(without), 0.0, atol=1e-9)
 
 
+class TestUnitOfTheWaveVectors(unittest.TestCase):
+    """One wave vector is the same momentum in every solver: all take the same positions of the sites for a family."""
+
+    def test_positions(self) -> None:
+        from equipoise.classical_mc import ClassicalSpinLattice
+        from equipoise.sectors import SectorDecomposition
+        from equipoise.sse_qmc import SSECompiledLattice
+        from equipoise.thermo_dynamics import _extract_lattice_geometry
+
+        torus = {"bc_x": "periodic", "bc_y": "periodic"}
+        a1, a2 = np.array([-math.sqrt(0.75), -1.5]), np.array([math.sqrt(0.75), -1.5])
+        honeycomb, small = ([a * a1 + b * a2 + (0.0, s) for a in range(n) for b in range(2) for s in (0, 1)] for n in (3, 2))  # neighbours at distance 1
+        snake = [(0, 0), (0, 1), (1, 1), (1, 0), (2, 0), (2, 1)]  # the order of the sites of a triangular lattice
+        layer = {"l1": 3, "l2": 2, **torus}
+        models = {
+            "Heisenberg honeycomb": (SpinModelSpec("kitaev_heisenberg", J=1.0, K=0.0, **layer), honeycomb, True),
+            "J-K-Gamma honeycomb": (SpinModelSpec("jkgamma_j3", J=1.0, K=0.0, Gamma=0.0, J3=0.2, **layer), honeycomb, True),
+            "honeycomb with a hole": (SpinModelSpec("kitaev_heisenberg", J=1.0, K=0.0, vacancy_sites=(5,), **layer), honeycomb[:5] + honeycomb[6:], True),
+            "Kitaev": (SpinModelSpec("kitaev_honeycomb", Kx=1.0, Ky=1.0, Kz=1.0, l1=2, l2=2, **torus), small, False),
+            "triangular": (SpinModelSpec("triangular_2d", l1=3, l2=2, J=1.0), [(a + b / 2, b * math.sqrt(0.75)) for a, b in snake], False),
+            "chain": (SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0), [[float(i)] for i in range(6)], True),
+        }
+        for name, (spec, want, monte_carlo) in models.items():
+            want = np.pad(np.array(want), ((0, 0), (0, 3 - len(want[0]))))
+            found = {
+                "dynamics": _extract_lattice_geometry(spec, len(want))[0],
+                "sectors": SectorDecomposition.from_spec(spec).site_positions,
+                "classical Monte Carlo": ClassicalSpinLattice.from_spec(spec).site_positions,
+            }
+            if monte_carlo:
+                found["Monte Carlo"] = SSECompiledLattice.from_spec(spec).site_positions
+            for solver, positions in found.items():
+                with self.subTest(name, solver=solver):
+                    positions = np.pad(np.asarray(positions, dtype=float), ((0, 0), (0, 3 - np.shape(positions)[1])))
+                    np.testing.assert_allclose(positions - positions[0], want - want[0], atol=1.0e-12)
+
+    def test_structure_factor_of_a_honeycomb_torus(self) -> None:
+        """`S^z(q)` against levels of an own matrix. Monte Carlo and the sectors had the length of a cell as unit of length, and other axes."""
+        from equipoise.sectors import InterSectorOperator, SectorDecomposition
+
+        temperature, q = 10.0, np.array([1.3, 0.7])
+
+        def site(a, b):
+            return 2 * (2 * (a % 2) + b % 2)
+
+        a1, a2 = np.array([-math.sqrt(0.75), -1.5]), np.array([math.sqrt(0.75), -1.5])
+        cells = [(a, b) for a in range(2) for b in range(2)]
+        bonds = [(site(a, b), site(*other) + 1, np.eye(3)) for a, b in cells for other in ((a, b), (a + 1, b), (a, b + 1))]
+        places = np.array([a * a1 + b * a2 + (0.0, s) for a, b in cells for s in (0, 1)])
+        cluster = ref.SpinCluster(8, bonds)
+        levels, beta = cluster.eigh(), 1.0 / (KB * temperature)
+
+        def own(positions):
+            phases = np.exp(-1.0j * (positions @ q)) / math.sqrt(8.0)
+            operator = sum(phase * cluster.spin(i, 2) for i, phase in enumerate(phases))
+            return float(ref.thermal_average(levels, operator.conj().T @ operator, beta).real)
+
+        want = own(places)
+        cell = np.array([[1.0, 0.0], [0.5, math.sqrt(0.75)]])  # the former unit: cell vectors of length 1
+        before = own(np.array([a * cell[0] + b * cell[1] - s * (cell[0] + cell[1]) / 3.0 for a, b in cells for s in (0, 1)]))
+        self.assertGreater(abs(before / want - 1.0), 0.1)
+
+        spec = SpinModelSpec("kitaev_heisenberg", l1=2, l2=2, J=1.0, K=0.0, bc_x="periodic", bc_y="periodic")
+        sectors = SectorDecomposition.from_spec(spec)
+        operator = InterSectorOperator.u1_spin_z_q(sectors, q)
+        blocks = [np.linalg.eigh(sector.build_dense_h_meV()) for sector in sectors.sectors]
+        lowest = min(energies[0] for energies, _ in blocks)
+        weights = [np.exp(-beta * (energies - lowest)) for energies, _ in blocks]
+        elements = [(block.src_index, np.abs(block.build_dense_block() @ blocks[block.src_index][1]) ** 2) for block in operator.blocks]
+        found = sum(float(values.sum(axis=0) @ weights[k]) for k, values in elements) / sum(float(w.sum()) for w in weights)
+        self.assertAlmostEqual(found, want, places=10)
+
+        times = {"t_max_meV_inv": 0.02, "dt_meV_inv": 0.02, "omegas_meV": np.linspace(-6.0, 6.0, 7)}
+        run = quiet(eq.run_finite_t_spin_dynamics, spec, [temperature], q_vectors=[q], method="exact_lehmann", observable="spin", **times)
+        self.assertAlmostEqual(float(np.asarray(run.wightman_tensor_qt)[0, 2, 2, 0, 0].real), want, places=9)
+
+        run = eq.run_sse_thermodynamics(spec, [temperature], q_vectors=[q], n_therm=1000, n_sweeps=8000, n_bins=20, seed=5)
+        error = float(run.equal_time_sq_zz_err[0, 0])
+        self.assertLess(error, 0.02 * want)
+        self.assertLess(abs(float(run.equal_time_sq_zz[0, 0]) - want), 4.0 * error)
+        self.assertGreater(abs(float(run.equal_time_sq_zz[0, 0]) - before), 6.0 * error)
+
+    def test_stiffness_of_a_honeycomb_torus(self) -> None:
+        """The stiffness of a layer is the second derivative of the free energy with respect to a twist per length, divided by the area."""
+        temperature = 8.0
+        a1, a2, up = np.array([-math.sqrt(0.75), -1.5]), np.array([math.sqrt(0.75), -1.5]), np.array([0.0, 1.0])
+        bonds = []
+        for a in range(2):
+            for b in range(2):
+                for (c, d), step in (((a, b), up), ((a + 1, b), up + a1), ((a, b + 1), up + a2)):
+                    bonds.append((2 * (2 * a + b), 2 * (2 * (c % 2) + d % 2) + 1, step))
+
+        def free_energy(twist):
+            tensors = []
+            for i, j, step in bonds:
+                c, s = math.cos(twist @ step), math.sin(twist @ step)
+                tensors.append((i, j, np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])))
+            energies = ref.SpinCluster(8, tensors).eigh()[0]
+            return energies[0] - KB * temperature * math.log(np.exp(-(energies - energies[0]) / (KB * temperature)).sum())
+
+        h, area = 0.02, 4 * 1.5 * math.sqrt(3.0)  # four cells
+        want = [(free_energy(h * e) + free_energy(-h * e) - 2.0 * free_energy(0.0 * e)) / h**2 / area for e in np.eye(2)]
+        self.assertAlmostEqual(want[0] / want[1], 1.0, places=6)  # the torus keeps the threefold axis
+        spec = SpinModelSpec("kitaev_heisenberg", l1=2, l2=2, J=1.0, K=0.0, bc_x="periodic", bc_y="periodic")
+        run = eq.run_sse_thermodynamics(spec, [temperature], n_therm=1000, n_sweeps=8000, n_bins=20, seed=5)
+        error = float(run.spin_stiffness_2d_err_meV[0])
+        self.assertLess(error, 0.05 * want[0])
+        self.assertLess(abs(float(run.spin_stiffness_2d_meV[0]) - want[0]), 4.0 * error)
+        self.assertGreater(abs(float(run.spin_stiffness_2d_meV[0]) - 3.0 * want[0]), 6.0 * error)  # control: cells of length 1 in the area only
+
+
 class TestNamesAndUnits(unittest.TestCase):
     def test_names_of_the_observable(self) -> None:
         """`moment`, `dipole` and `mu_b` meant the bare spins in some functions, i.e. a susceptibility four times too small."""

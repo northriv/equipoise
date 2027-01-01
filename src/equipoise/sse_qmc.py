@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 import math
 import time
 from typing import Any, Dict, List, Mapping, Sequence, Tuple
+import warnings
 
 import numpy as np
 
@@ -809,10 +810,8 @@ def _extract_raw_uniform_field_bonds_and_geometry(
         act = [i for i in range(hc.P) if i not in vac_set]
         s_map = {orig: idx for idx, orig in enumerate(act)}
         n_sites = len(act)
-        a1 = np.array([1.0, 0.0, 0.0], dtype=np.float64)
-        a2 = np.array([0.5, 0.5 * math.sqrt(3.0), 0.0], dtype=np.float64)
-        # Exact sublattice offset matching JKGammaJ3Honeycomb: x=(r1+1,r2), y=(r1,r2+1), z=(r1,r2)
-        tau = -(a1 + a2) / 3.0
+        # The positions of `JKGammaJ3Honeycomb`, as in all other solvers: neighbours at distance 1, x=(r1+1,r2), y=(r1,r2+1), z=(r1,r2)
+        a1, a2, tau = (np.append(vec, 0.0) for vec in (hc.A1_VEC, hc.A2_VEC, hc.DELTA_Z_VEC))
         delta_map = {
             "z": tau,
             "x": a1 + tau,
@@ -877,7 +876,7 @@ def _extract_raw_uniform_field_bonds_and_geometry(
                 for dr_img in imgs_j3:
                     bonds_out.append((s_map[u_i], s_map[v_i], (w_sp * e_scale * j3) * np.eye(3, dtype=np.float64), dr_img.copy()))
         site_h = np.broadcast_to(h_base[None, :], (n_sites, 3)).copy()
-        area_2d = float(sp.l1 * sp.l2) * (0.5 * math.sqrt(3.0))
+        area_2d = float(sp.l1 * sp.l2) * float(np.linalg.norm(np.cross(a1, a2)))
         p_vecs_hc = [v for v, flag in ((a1, sp.bc_x == "periodic"), (a2, sp.bc_y == "periodic")) if flag]
         stiff_basis_hc, k_per_hc = _orthonormal_periodic_basis(p_vecs_hc)
         return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, (sp.bc_x == "periodic", sp.bc_y == "periodic", False), u_str, stiff_basis_hc, k_per_hc, b_hat
@@ -1289,6 +1288,7 @@ class SSEQMCResult:
     transverse_uniform_susceptibility_err_per_meV: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float64))
     chi_perp_static_q: np.ndarray | None = None
     chi_perp_static_q_err: np.ndarray | None = None
+    _complete_mesh: bool | None = None  # whether the mean over `q_vectors` leaves only the correlations of a site with itself
 
 
 @dataclass
@@ -1890,6 +1890,8 @@ def run_sse_thermodynamics(
     Runs sign-problem-free Syljuåsen-Sandvik Directed-Loop Stochastic Series Expansion (`SSE`) QMC
     across `temperatures_K`, returning exact quantum thermodynamics, winding-number spin stiffness
     `rho_s(T, H)`, and optional momentum-resolved Matsubara susceptibilities `chi^{zz}(q, i*Omega_m)`.
+
+    `q_vectors` are in the unit of the site positions, which are those of all other solvers (see `SpinModelSpec`).
     """
     t0 = time.perf_counter()
     sp = SpinModelSpec.of(spec)
@@ -1912,13 +1914,15 @@ def run_sse_thermodynamics(
 
     q_3d: np.ndarray | None = None
     q_phases: np.ndarray | None = None
+    complete_mesh: bool | None = None
     if q_vectors is not None:
-        from .thermo_dynamics import _extract_lattice_geometry, _read_q_vectors
+        from .thermo_dynamics import _extract_lattice_geometry, _is_complete_reciprocal_mesh, _read_q_vectors
 
         q_3d = _read_q_vectors(q_vectors, _extract_lattice_geometry(sp, lat.num_sites)[0].shape[1], 3)
+        complete_mesh = _is_complete_reciprocal_mesh(q_3d, lat.site_positions, lat.num_sites)
         q_phases = np.exp(-1j * (q_3d @ lat.site_positions.T))  # (N_q, N_sites)
     elif n_wm > 0:
-        q_3d = np.zeros((1, 3), dtype=np.float64)
+        q_3d, complete_mesh = np.zeros((1, 3), dtype=np.float64), lat.num_sites == 1
         q_phases = np.ones((1, lat.num_sites), dtype=np.complex128)
 
     n_q = 0 if q_3d is None else int(q_3d.shape[0])
@@ -2197,6 +2201,7 @@ def run_sse_thermodynamics(
         transverse_uniform_susceptibility_err_per_meV=p_un_chi_err,
         chi_perp_static_q=chi_pq_out,
         chi_perp_static_q_err=chi_pq_err,
+        _complete_mesh=complete_mesh,
     )
 
 
@@ -2216,6 +2221,9 @@ def continue_sse_dynamical_structure_factor(
     via Bryan SVD `MaxEnt` (`method="maxent"`), 80-digit `Nevanlinna` (`method="nevanlinna"`), or
     80-digit Thiele `Padé` (`method="pade"`), reconstructing causal real-frequency `chi''_{zz}(q, w)`,
     KMS-exact `S^{zz}(q, w; T)`, and optional `q`-filtered Moriya NMR `1 / T_1(T)`.
+
+    `1 / T_1` is a mean over the wave vectors of the run. It is the rate of a nucleus only if they are a complete mesh of the cluster (for a ring
+    of N sites all of its N wave vectors, with both signs). For any other list a warning says so.
     """
     t0 = time.perf_counter()
     if (
@@ -2393,6 +2401,13 @@ def continue_sse_dynamical_structure_factor(
             )
             inv_t1 = float(m_res["nmr_inv_t1_s_inv"])
             inv_t1_T = inv_t1 / t_K
+            if getattr(sse_result, "_complete_mesh", None) is False:
+                inv_t1_note = (
+                    f"1/T1 is the mean over the {n_q} wave vectors of this run, which are not a complete mesh of its {sse_result.num_sites} sites. "
+                    "Correlations between different sites enter it, and it is not the rate of a nucleus. Repeat run_sse_thermodynamics with all wave "
+                    "vectors that fit the cluster, both q and -q."
+                )
+                warnings.warn(inv_t1_note, UserWarning, stacklevel=2)
 
     active_mask = c2_tgt > 1.0e-12
     sr_rel = (

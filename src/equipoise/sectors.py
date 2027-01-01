@@ -108,17 +108,10 @@ def _resolve_g_And_vv(
 
 
 def _honeycomb_positions(l1: int, l2: int) -> np.ndarray:
-    """Positions of all sites of the honeycomb cluster, in units of the cell vector."""
-    hc = KitaevHoneycombModel(l1, l2)
-    a1 = np.array([1.0, 0.0], dtype=np.float64)
-    a2 = np.array([0.5, 0.5 * math.sqrt(3.0)], dtype=np.float64)
-    tau = -(a1 + a2) / 3.0  # the B site of the cell: z bond (r, r), x bond to r + a1, y bond to r + a2
-    pos = np.zeros((2 * l1 * l2, 2), dtype=np.float64)
-    for r1 in range(l1):
-        for r2 in range(l2):
-            pos[hc.site_index(r1, r2, 0)] = r1 * a1 + r2 * a2
-            pos[hc.site_index(r1, r2, 1)] = r1 * a1 + r2 * a2 + tau
-    return pos
+    """Positions of all sites of the honeycomb cluster, as in all other solvers: neighbours are at distance 1."""
+    from .jkgamma import JKGammaJ3Honeycomb
+
+    return JKGammaJ3Honeycomb(l1, l2).positions.copy()
 
 
 def _positions_of_kept_sites(pos: np.ndarray, sp: SpinModelSpec, n_kept: int) -> np.ndarray:
@@ -178,7 +171,7 @@ class SectorDecomposition:
     energy_unit: str
     commutator_leakage_norm: float
     sectors: Tuple[ConservedSectorBlock, ...]
-    site_positions: np.ndarray  # (num_sites, spatial_dim)
+    site_positions: np.ndarray  # (num_sites, spatial_dim), the unit of length of the wave vectors (see `SpinModelSpec`)
     g_tensor: np.ndarray  # (3, 3)
     van_vleck_chi_emu_per_mol: np.ndarray  # (3, 3) external unkept-level VV only (NOT yet added to bare spin chi!)
     metadata: Dict[str, Any]

@@ -3055,9 +3055,9 @@ def _copies_by_translation(positions: np.ndarray, periods: Sequence[np.ndarray])
 def _area_from_the_positions(positions: np.ndarray) -> float | None:
     """
     Area of the plane for each site of a cluster (its layers together), in the units of the positions, or None if they do not show it: the
-    smallest cell of a lattice that fits, divided by the number of sites in it. The translations of such a lattice bring every site to another
-    one or out of the cluster, and each of its two basis vectors joins a third of the sites. For a row of sites it is the square of their mean
-    distance: rows side by side, as far apart as their sites.
+    smallest cell of a lattice that fits, times the number of cells in the largest layer. The translations of such a lattice bring every site to
+    another one or out of the cluster, and each of its two basis vectors joins a third of the sites. For a row of sites it is the square of
+    their mean distance: rows side by side, as far apart as their sites.
     """
     sites = np.pad(positions, ((0, 0), (0, 3 - positions.shape[1])))
     apart = np.linalg.norm(sites[:, None] - sites[None], axis=2)
@@ -3098,7 +3098,8 @@ def _area_from_the_positions(positions: np.ndarray) -> float | None:
         shifts = np.array([(m, n) for m in range(-far, far + 1) for n in range(-far, far + 1)]) @ basis
         inside = [np.sum(np.all((plane[k] + shifts) @ normals.T <= reach[k], axis=1)) for k in first]
         if np.array_equal(inside, np.sum(same, axis=1)[first]):
-            return cell / len(first)
+            cells = float(np.max(np.sum(same_height[first], axis=1) / np.sum(same_height[first][:, first], axis=1)))  # in the largest layer
+            return cell * cells / len(sites)
     return None
 
 

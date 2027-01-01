@@ -46,6 +46,7 @@ from equipoise.bec_qcp import (
     exact_honeycomb_cluster_thermodynamics,
     solve_ybcl3_single_ion_cef,
 )
+from equipoise.jkgamma import JKGammaJ3Honeycomb
 from equipoise.lab import SpinModelSpec
 from equipoise.sse_qmc import (
     audit_sse_sign_problem,
@@ -163,6 +164,12 @@ def _estimate_bkt_crossing_K(temps_K: np.ndarray, rho_over_bkt: np.ndarray) -> f
     if float(rho_over_bkt[0]) < 1.0:
         return 0.0
     return float(temps_K[-1])
+
+
+def _reciprocal_vectors_of_the_honeycomb() -> np.ndarray:
+    """Reciprocal vectors (rows, 3 columns) to the cell vectors of the package, whose neighbouring sites are at distance 1."""
+    cell = np.stack([JKGammaJ3Honeycomb.A1_VEC, JKGammaJ3Honeycomb.A2_VEC])
+    return np.pad(2.0 * math.pi * np.linalg.inv(cell).T, ((0, 0), (0, 1)))
 
 
 def _build_bz_path_gamma_k_m_gamma(n_seg: int = 24) -> np.ndarray:
@@ -509,8 +516,7 @@ def main() -> None:
     a_ten = np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
     hf_bonds = [((0.0, 0.0, 0.0), a_ten)]
 
-    b1_rec = np.array([2.0 * math.pi, -2.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
-    b2_rec = np.array([0.0, 4.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
+    b1_rec, b2_rec = _reciprocal_vectors_of_the_honeycomb()
     q_stars = np.array(
         [
             (1.0 / 6.0) * b1_rec,
@@ -899,8 +905,7 @@ def update_sse_nmr_only() -> None:
     a_ten = np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
     hf_bonds = [((0.0, 0.0, 0.0), a_ten)]
 
-    b1_rec = np.array([2.0 * math.pi, -2.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
-    b2_rec = np.array([0.0, 4.0 * math.pi / math.sqrt(3.0), 0.0], dtype=np.float64)
+    b1_rec, b2_rec = _reciprocal_vectors_of_the_honeycomb()
     q_stars = np.array(
         [
             (1.0 / 6.0) * b1_rec,

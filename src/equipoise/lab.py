@@ -566,6 +566,11 @@ class SpinModelSpec:
     All exchange couplings (`J`, `K`, `Kx`, `Ky`, `Kz`, `Gamma`, `J3`, `Jx`, `Jy`, `Jz`, `Dm`) use
     spin-1/2 operators `S^alpha = sigma^alpha / 2` (except `toric_code_2d` stabilizer couplings
     `Je, Jm, hx, hz` and `kitaev_honeycomb` 3-spin `kappa`, which act directly on Pauli `sigma`).
+
+    Wave vectors (`q_vectors`) are Cartesian in every solver, in the inverse unit of length of the site positions: neighbours are at distance 1
+    in chains and in the square, honeycomb, Shastry-Sutherland and hyperhoneycomb lattices; the cells of the triangular and kagome lattices
+    have the vectors (1, 0) and (1/2, sqrt(3)/2); custom lattices have their `site_positions`. The cells of the honeycomb lattice have the vectors
+    (-sqrt(3)/2, -3/2) and (sqrt(3)/2, -3/2), its z bonds are along y; its points K are at the distance 4 pi / (3 sqrt(3)) from the center.
     """
 
     family: str = "jkgamma_j3"

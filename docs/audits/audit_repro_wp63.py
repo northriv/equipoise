@@ -206,7 +206,7 @@ def _():
 
 def _honeycomb(l1, l2, K, J, ring):
     """own cluster: A(r) = 2 (r1 l2 + r2), B(r) = A(r) + 1; z bond in the cell, x bond to B(r + a1), y bond to B(r + a2)"""
-    A = lambda a, b: 2*((a % l1)*l2+b % l2); B = []; a1, a2 = np.array([1., 0.]), np.array([.5, .75**.5]); pos = np.zeros((2*l1*l2, 2))
+    A = lambda a, b: 2*((a % l1)*l2+b % l2); B = []; a1, a2 = np.array([-.75**.5, -1.5]), np.array([.75**.5, -1.5]); pos = np.zeros((2*l1*l2, 2))   # neighbours at distance 1, as in all solvers
     for a in range(l1):
         for b in range(l2):
             pos[A(a, b)] = a*a1+b*a2; pos[A(a, b)+1] = a*a1+b*a2-(a1+a2)/3

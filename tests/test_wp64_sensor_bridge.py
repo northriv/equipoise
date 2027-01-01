@@ -348,6 +348,9 @@ class TestFieldAtTheSensor(unittest.TestCase):
             with self.subTest(removed=gone):
                 self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
                 self.assertGreater(abs(free / own - 1.0), 0.05)
+        given["custom_bonds"] = given["custom_bonds"][:1]  # a bond that has only a hopping joins the ends as well
+        lattice = thermo_dynamics._lattice_of(SpinModelSpec("tj_lattice", site_positions=places.tolist(), **given), 3, 1)
+        np.testing.assert_allclose(lattice.periods, [[4.5]], atol=1.0e-12)
 
     def test_layers(self):
         """
@@ -663,6 +666,23 @@ class TestNuclei(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "hyperfine_bonds"):
                             run(spec).compute_nmr_t1("63Cu", hyperfine_bonds=couplings)
 
+    def test_monte_carlo_with_a_part_of_the_wave_vectors(self):
+        """1 / T1 from quantum Monte Carlo is a mean over the wave vectors of the run: a list that is no complete mesh of the cluster is named."""
+        spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=1.0, boundary="periodic")
+        whole = [[math.pi * k / 3.0] for k in range(6)]
+        twice = [[2.0 * q for q in x] for x in whole]  # as many as the sites, but each of them twice
+        lists = (("whole ring", whole, 0), ("half of it", whole[:4], 1), ("one", whole[3:4], 1), ("none", None, 1), ("every second one", twice, 1))
+        for name, wave_vectors, count in lists:
+            with self.subTest(name), warnings.catch_warnings(record=True) as told:
+                warnings.simplefilter("always")
+                options = {"n_therm": 20, "n_sweeps": 80, "n_bins": 4, "n_matsubara": 4}
+                run = eq.run_sse_thermodynamics(spec, [20.0], q_vectors=wave_vectors, **options)
+                out = eq.continue_sse_dynamical_structure_factor(run, nmr_isotope="63Cu", method="pade")
+                self.assertEqual(sum("are not a complete mesh of its 6 sites" in str(w.message) for w in told), count)
+                self.assertEqual("nmr_inv_t1_note" in out.audit, bool(count))
+                eq.continue_sse_dynamical_structure_factor(run, method="pade")  # without a nucleus there is nothing to say
+                self.assertEqual(sum("are not a complete mesh of its 6 sites" in str(w.message) for w in told), count)
+
     def test_further_sites_of_a_run(self):
         """
         The symmetry solver also keeps the correlation functions of the second site that a nucleus of the run feels. They do not belong to the
@@ -845,17 +865,28 @@ class TestLattices(unittest.TestCase):
                 np.testing.assert_allclose(found, [area, 3.8**2 * area, area], rtol=2.0e-3)
         layers = np.array([[x + 0.5 * z, y + 0.5 * z, 0.6 * z] for z in range(2) for x in range(3) for y in range(2)])
         self.assertAlmostEqual(resonance._area_from_the_positions(layers), 0.5, places=9)
-        without_order = np.array([[0.0, 0.0], [1.0, 0.1], [0.3, 1.2], [2.1, 1.0], [1.6, 2.4]])
-        for name, sites in (("upright", layers[np.isin(layers[:, 1], (0.0, 0.5))]), ("without an order", without_order)):
+        terrace = layers[(layers[:, 2] == 0.0) | (layers[:, 0] < 2.0)]  # 6 sites below 4
+        self.assertAlmostEqual(resonance._area_from_the_positions(terrace - 0.5 * np.sign(terrace[:, 2:])), 0.6, places=9)
+        upright, without_order = layers[layers[:, 1] == 0.0], np.array([[0.0, 0.0], [1.0, 0.1], [0.3, 1.2], [2.1, 1.0], [1.6, 2.4]])
+        for name, sites in (("upright", np.concatenate([upright, upright + [0.0, 0.0, 0.6]])), ("without an order", without_order)):
             self.assertIsNone(resonance._area_from_the_positions(sites), name)
         # A t-J lattice from a list of hoppings: a removed site has its place and its area.
-        square = 3.0 * piece((1.0, 0.0), (0.0, 1.0), shape=(2, 2))
-        hops = {"custom_hoppings": [(0, 1, 1.0), (1, 3, 1.0), (2, 3, 1.0), (0, 2, 1.0)], "custom_bonds": [(0, 1, 0.4)]}
-        for gone in ((), (3,)):
-            spec = SpinModelSpec("tj_lattice", n_sites=4, site_positions=square.tolist(), vacancy_sites=gone, **hops)
-            lattice, left = thermo_dynamics._lattice_of(spec, 4 - len(gone), 3), [i for i in range(4) if i not in gone]
-            self.assertEqual(lattice.sites, 4)
-            self.assertAlmostEqual(resonance._area_of_a_site(lattice, square[left], np.zeros((1, 2)), 2.0), 36.0, places=9)
+        square = 3.0 * piece((1.0, 0.0), (0.0, 1.0))
+        hops = {"custom_hoppings": [(0, 1, 1.0), (1, 3, 1.0), (2, 3, 1.0), (0, 2, 1.0), (2, 4, 1.0), (3, 5, 1.0), (4, 5, 1.0)]}
+        for gone in ((), (2,)):
+            spec = SpinModelSpec("tj_lattice", n_sites=6, site_positions=square.tolist(), vacancy_sites=gone, **hops)
+            left, model = [i for i in range(6) if i not in gone], spec.to_tj_model()
+            self.assertEqual(model.lattice.n_sites, len(left))  # its own results are those of the sites that are left
+            for source in (spec, model, model.permuted_sites(range(len(left))[::-1])):
+                lattice = thermo_dynamics._lattice_of(source, len(left), 3)
+                self.assertEqual(lattice.sites, 6)
+                self.assertAlmostEqual(resonance._area_of_a_site(lattice, square[left], np.zeros((1, 2)), 2.0), 36.0, places=9)
+        pairs, places = [(i, i + 1, 1.0) for i in range(5)], [[2.0 * (i // 2) + 0.8 * (i % 2)] for i in range(6)]
+        for bonds, joined in ((pairs, False), (pairs + [(5, 0, 1.0)], True)):  # also spins, with and without free ends
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=places, vacancy_sites=[1])
+            lattice = thermo_dynamics._lattice_of(spec, 5, 1)
+            self.assertEqual(lattice.joined_ends, joined)
+            self.assertAlmostEqual(resonance._area_of_a_site(lattice, np.array(places[:1] + places[2:]), np.zeros((1, 1)), 2.0), 4.0, places=9)
         # A ring without an order, whose length is known, with one and with two columns
         uneven, line = np.array([0.0, 1.0, 2.3, 2.9]), np.array([0.6, 0.8])
         for columns in (np.ones(1), line, np.array([0.6, 0.8, 0.0])):
