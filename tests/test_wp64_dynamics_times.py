@@ -822,13 +822,20 @@ class TestOtherSpectra(unittest.TestCase):
         self.assertGreater(wide["exact_zero_moment"], 0.95)
         self.assertTrue(wide["resolves_model_change"]["nevanlinna"] and wide["resolves_model_change"]["pade"])
         self.assertLess(eq.benchmark_analytic_continuation_on_impurity(U_f_meV=20.0, eps_f_meV=-10.0, w_max_meV=6.0)["exact_zero_moment"], 0.1)
-        for kw, reach in (({}, 5.0), (dict(U_f_meV=160.0, t_bath_meV=40.0, V_hyb_meV=18.0, low_temperature_K=2.0), 80.0)):
+        for kw, reach in (
+            ({}, 5.0),
+            (dict(U_f_meV=160.0, t_bath_meV=40.0, V_hyb_meV=18.0, low_temperature_K=2.0), 80.0),
+            (dict(U_f_meV=4.0, V_hyb_meV=12.0), 15.0),  # the lines of the impurity lie at about +-V
+            (dict(U_f_meV=4.0, t_bath_meV=6.0, V_hyb_meV=9.0), 15.0),
+        ):
             with mock.patch.object(eq.dmft, "solve_finite_t_anderson_impurity", wraps=eq.dmft.solve_finite_t_anderson_impurity) as called:
                 result = eq.compare_finite_t_impurity_with_zero_t_lanczos(**kw)
             grid = called.call_args.kwargs["omegas_meV"]
             self.assertLessEqual(max(grid[0], -grid[-1]), -reach)
             self.assertLessEqual(np.max(np.diff(grid)), 0.05 + 1.0e-9)
             self.assertLess(result["retarded_greens_max_abs_diff"], 1.0e-9)
+            spectrum = eq.solve_finite_t_anderson_impurity(*called.call_args.args, **called.call_args.kwargs).spectral_A_f_per_meV[0]
+            self.assertGreater(np.trapezoid(spectrum, grid), 0.95)  # analytic: the whole weight is 1
 
 
 class TestMemoryOfTheSymmetryCheck(unittest.TestCase):

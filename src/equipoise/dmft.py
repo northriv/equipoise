@@ -1395,12 +1395,13 @@ def compare_finite_t_impurity_with_zero_t_lanczos(
     the independent zero-temperature canonical continued-fraction Lanczos solver
     (:meth:`SingleImpurityAndersonChain.exact_sector_ed`).
 
-    The Green's functions are compared from ``w_min_meV`` to ``w_max_meV``. The default window reaches 3 meV beyond the levels of the
-    impurity and the edges of the bath, at least from -5 to 5 meV, in steps of 0.05 meV or of the broadening if that is smaller.
+    The Green's functions are compared from ``w_min_meV`` to ``w_max_meV``. The default window reaches 2.5 meV plus the
+    hybridization (by which the levels repel each other) beyond the levels of the impurity and the edges of the bath, at least from -5 to
+    5 meV, in steps of 0.05 meV or of the broadening if that is smaller.
     """
     L = int(n_sites)
     ef = (-0.5 * float(U_f_meV)) if eps_f_meV is None else float(eps_f_meV)
-    reach = max(5.0, max(abs(ef), abs(ef + float(U_f_meV)), 2.0 * abs(float(t_bath_meV))) + 3.0)
+    reach = max(5.0, max(abs(ef), abs(ef + float(U_f_meV)), 2.0 * abs(float(t_bath_meV))) + abs(float(V_hyb_meV)) + 2.5)
     w_lo = -reach if w_min_meV is None else float(w_min_meV)
     w_hi = reach if w_max_meV is None else float(w_max_meV)
     if num_omega is None:

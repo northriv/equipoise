@@ -107,6 +107,14 @@ class TestRelaxationRates(unittest.TestCase):
         self.assertAlmostEqual(result.eta_broadening_meV, 0.2 * 25.0, places=6)  # the spectrum: of the largest coupling
         wide = lattice.solve([temperature], method="exact_lehmann", compute_dynamics=True, eta_broadening_meV=result.eta_broadening_meV, **NMR)
         self.assertLess(wide.nmr_inv_t1_s_inv[0], 0.1 * rates[1])  # negative control: the broadening of the spectrum
+        # The dynamics beside another thermal method: from the functions of time, whose default window 6 / J belongs to a broadening of 2.6 J / 6.
+        other = lattice.solve([temperature], method="ftlm", compute_dynamics=True, dynamics_method="exact_lehmann", **NMR)
+        self.assertAlmostEqual(other.nmr_eta_broadening_meV, 2.6 / 6.0 * 0.5, places=6)
+        self.assertAlmostEqual(other.eta_broadening_meV, 2.6 / 6.0 * 25.0, places=6)
+        eta = other.nmr_eta_broadening_meV
+        same = lattice.solve([temperature], method="exact_lehmann", compute_dynamics=True, eta_broadening_meV=eta, **NMR)
+        cut = math.exp(-0.5 * 2.6**2)  # analytic: what is left of the Gaussian at the end of the window, 3 %
+        self.assertAlmostEqual(other.nmr_inv_t1_s_inv[0] / same.nmr_inv_t1_s_inv[0], 1.0, delta=cut)
 
     def test_couplings_that_decide_the_rate(self):
         """
