@@ -534,6 +534,20 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         self.assertTrue(np.all(rates[1] < 0.3 * rates[0]), rates)  # too small, as the warning says
 
 
+class TestTensorOfSpectra(unittest.TestCase):
+    def test_one_line(self):
+        """One level with the matrix A of its moments: A times the integral of the damped wave over the window, by the trapezoidal rule."""
+        rng = np.random.default_rng(5)
+        m = rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3))
+        a, line, eta = m @ m.conj().T, 0.9, 0.4  # a positive matrix; meV
+        times, omegas = np.linspace(0.0, 4.0, 41), np.array([0.6, 0.9, 1.3])  # eta t = 1.6 at the end: the last time counts
+        got = thermo_dynamics._tensor_spectrum(np.exp(-1j * line * times) * a[None, :, :, None, None], times, omegas, eta)
+        for k, omega in enumerate(omegas):
+            whole = np.trapezoid(2.0 * np.cos((omega - line) * times) * np.exp(-0.5 * (eta * times) ** 2), times)  # analytic
+            self.assertGreater(whole, 0.0)
+            np.testing.assert_allclose(got[0, :, :, 0, k], whole * a, rtol=0, atol=1.0e-12 * np.abs(a).max() * times[-1])
+
+
 class TestStaticSusceptibility(unittest.TestCase):
     """`chi_kubo_sum_rule_emu_per_mol` of the solvers that know only the correlations in time."""
 

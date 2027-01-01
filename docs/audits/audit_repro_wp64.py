@@ -604,8 +604,9 @@ def v42_14():
         H = sum((E.hop(i, i+1, -t)+J*(E.dot(i, i+1)-N[i]@N[i+1]/4) for i in range(L-1)), np.zeros((4**L, 4**L), complex))+sum(u[i]*E.N[2*i]@E.N[2*i+1]+eps[i]*N[i] for i in range(L))
         return lowest(H, [np.diag(sum(E.N[k::2])).real for k in (0, 1)], None if double else sum(both) < .5)
     def judge(what, pieces, want, **k):
-        nonlocal n; n += 1; exact = together(pieces, want); r = run_experiment(_spec(**k), solver="mps", compute_gap=False); e = r["observables"]["energy"]
-        if not abs(e-exact) <= 1e-6*max(1., abs(exact)): bad.append(f"{what}: energy {e:.5f}, called {r['certificate']['eigenstate_quality'].split(' ')[0]}, right {exact:.5f}")
+        nonlocal n; n += 1; exact = together(pieces, want); r = run_experiment(_spec(**k), solver="mps", compute_gap=False); e = r["observables"]["energy"]; label = r["certificate"]["eigenstate_quality"].split(" ")[0]
+        if not abs(e-exact) <= 1e-6*max(1., abs(exact)): bad.append(f"{what}: energy {e:.5f}, called {label}, right {exact:.5f}")
+        elif label != "high": bad.append(f"{what}: right energy {e:.5f}, called {label}")
     # Known cases in which the sweeps stopped in the lowest state of a wrong distribution; a random common factor of all energies
     s = f(.6, 1.8); judge("t-J chain in three pieces", [chain(1), chain(1), chain(3, s, J=1.579*s, double=False)], (4, 0), family="tj_lattice", l1=7, l2=1, t=s, J=1.579*s, n_up=4, n_down=0, vacancy_sites=(1, 3), **two)
     s = f(.6, 1.8); judge("t-J chain in two pieces", [chain(2, s, J=.193*s, double=False), chain(3, s, J=.193*s, double=False)], (2, 2), family="tj_lattice", l1=7, l2=1, t=s, J=.193*s, n_up=2, n_down=2, vacancy_sites=(2, 3), **two)
@@ -614,6 +615,9 @@ def v42_14():
     s = f(.6, 1.8); many = lambda ops, N: __import__("functools").reduce(np.kron, [ops.get(i, np.eye(3)) for i in range(N)])
     ring = lambda N: lowest(sum((-s*many({i: a, i+1: a}, N) for i in range(N-1) for a in S3), np.zeros((3**N, 3**N), complex))-.5*s*sum(many({i: S3[2]@S3[2]}, N) for i in range(N)), [np.diag(sum(many({i: S3[2]}, N) for i in range(N))).real])
     judge("spin-1 chain in two pieces", [ring(1), ring(4)], (3,), family="spin1_haldane_chain", n_sites=7, J=-s, D_aniso=-.5*s, sz_target=3, bc_x="open", vacancy_sites=(1, 2))
+    for up, dn in ((1, 0), (2, 1)):   # a list of hoppings in one piece: with these electrons, not with the number that has the lowest energy of all
+        t, u, eps = f(.5, 1.5), f(2., 6.), [f(-1., .5) for _ in range(4)]
+        judge(f"list of hoppings with {up}+{dn} electrons", [chain(4, t, [u]*4, eps)], (up, dn), family="custom_fermion_lattice", n_sites=4, custom_hoppings=[(i, i+1, t) for i in range(3)], U=u, n_up=up, n_down=dn, metadata={"spinful": True, "onsite_potentials": eps})
     for _ in range(4):   # Hubbard layers without hopping between them, drawn at random
         t, u, eps = f(.5, 1.5), f(-4., 8.), [f(-.6, .6) for _ in range(2)]; up, dn = _pick(rng, (1, 3), (1, 2), (2, 1), (1, 0), (2, 3), (1, 1))
         judge(f"two separate Hubbard layers with {up}+{dn} electrons", [chain(2, t, [u, u], [x, x]) for x in eps], (up, dn), family="multilayer_hubbard_2d", l1=2, l2=1, n_layers=2, t=t, t_perp=0., U=u, layer_potentials=eps, n_up=up, n_down=dn, **two)
