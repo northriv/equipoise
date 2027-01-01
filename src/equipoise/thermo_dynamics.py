@@ -2095,6 +2095,8 @@ class FiniteTDynamicsResult:
     nmr_eta_broadening_meV: float | None = None
     # With a default broadening: the weak coupling that decides the relaxation rates (`_EnergyScales.slow`), for the warning of `compute_nmr_t1`.
     _slow_coupling_meV: float | None = None
+    # Static susceptibility at every q (real symmetric part, without the Van Vleck part) and its estimated error, (n_T, 3, 3, n_q)
+    _chi_static_tensor: Tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def _eta_of_the_rates(self) -> float:
@@ -2513,11 +2515,11 @@ def _wightman_tensor_time_to_frequency_spectra(
     eta_meV: float,
     vv_tensor_emu_per_mol: np.ndarray,  # (3, 3) float64
     wightman_tensor_neg_qt: np.ndarray | None = None,  # optional exact C_{ab}(-q, t; T)
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, Tuple[np.ndarray, np.ndarray]]:
     """
     Transforms the full 3x3 real-time physical greater correlation tensor
         `C_{ab}(q, t >= 0; T) = (1 / Z) Tr[e^{-beta H} dO_{q, a}(t) dO_{q, b}^dag(0)]`
-    into `(sqw_tensor, chi_imag_tensor, chi_kubo_sum_rule_tensor_emu_per_mol, tensor_kms_antisym_error)`
+    into `(sqw_tensor, chi_imag_tensor, chi_kubo_sum_rule_tensor_emu_per_mol, tensor_kms_antisym_error, chi_static)`
     using the exact off-diagonal conjugate-transpose time-reversal identity:
         `C_{ab}(+q, -t; T) == (C_{ba}(+q, +t; T))^*`!
 
@@ -2525,6 +2527,10 @@ def _wightman_tensor_time_to_frequency_spectra(
     equals `F_{ab}(q, w; T) + (F_{ba}(q, w; T))^*` where `F_{ab}` is the one-sided `[0, t_max]`
     half-endpoint trapezoidal Fourier integral — strictly Hermitian at every `(T, q, w)` and
     projected onto 3x3 Hermitian positive-semidefinite matrices `S(q, w; T) >= 0`!
+
+    `chi_static` holds the real symmetric part of the static susceptibility at every q and its estimated error, both `(n_T, 3, 3, n_q)`, in
+    the unit of the correlations per meV and without the Van Vleck part. It comes from the times (`_static_susceptibility`), because the
+    broadening of the spectrum raises the part of lines at a few times its width, by up to 28 %.
     """
     n_t, _, _, n_q, _ = wightman_tensor_qt.shape
 
@@ -2559,26 +2565,43 @@ def _wightman_tensor_time_to_frequency_spectra(
         sqw_neg = _tensor_spectrum(wightman_tensor_qt, times_meV_inv, -omegas_meV, eta_meV)[:, :, :, neg_q_idx, :]
     chi_im_ten = 0.5 * (sqw_ten - np.swapaxes(sqw_neg, 1, 2))
 
-    # Real symmetric 3x3 static isothermal Kubo susceptibility tensor at q = 0
+    # Static isothermal susceptibility. With detailed balance, S_{ba}(-q, -w) = exp(-beta w) S_{ab}(q, w), it is the integral of
+    # [S_{ab}(q, w) + S_{ba}(-q, -w)] tanh(beta w / 2) / w, and in time the second term is the conjugate of C_{ab}(-q, t). The real symmetric
+    # part is therefore the mean over q and -q and over ab and ba.
+    static = _static_susceptibility(wightman_tensor_qt, times_meV_inv, temperatures_K)
+    if wightman_tensor_neg_qt is not None:
+        static_neg = _static_susceptibility(wightman_tensor_neg_qt, times_meV_inv, temperatures_K)
+    else:
+        static_neg = (static[0][..., neg_q_idx], static[1][..., neg_q_idx])
+    chi_static, chi_static_error = (0.25 * (x + y + np.swapaxes(x + y, 1, 2)) for x, y in zip(static, static_neg))
+
+    # The same at q = 0, with the Van Vleck part
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
     chi_ten_emu = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
-        chi_ion, _ = _static_susceptibility(wightman_tensor_qt[:, :, :, q0_idx, :], times_meV_inv, temperatures_K)
-        chi_ten_emu = 0.5 * CHI_ION_MEV_TO_EMU_PER_MOL * (chi_ion + np.swapaxes(chi_ion, 1, 2)) + np.asarray(
-            vv_tensor_emu_per_mol, dtype=np.float64
-        ).reshape(3, 3)
+        vv_33 = np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(3, 3)
+        chi_ten_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_static[..., q0_idx] + vv_33
 
     # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
     fdt_ten_err = _broadened_kms_residual(diag_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
 
-    return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err
+    return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err, (chi_static, chi_static_error)
 
 
 # ============================================================================
 # 5. Exact Full-Spectrum Lehmann Solver (`dim <= 1,024`)
 # ============================================================================
+
+
+def _kubo_kernel(levels: np.ndarray, beta: float) -> np.ndarray:
+    """`(p_n - p_m) / (E_m - E_n)`, `beta (p_n + p_m) / 2` for equal levels: with it, `sum_nm K_nm A_nm B_mn` is a static susceptibility."""
+    weights = np.exp(-beta * (levels - levels.min()))
+    p = weights / np.sum(weights)
+    distance = levels[None, :] - levels[:, None]
+    near = np.abs(distance) * beta < 1.0e-7
+    return np.where(near, 0.5 * beta * (p[:, None] + p[None, :]), (p[:, None] - p[None, :]) / np.where(near, 1.0, distance))
 
 
 def _sum_over_levels(weights: np.ndarray, levels_n: np.ndarray, levels_m: np.ndarray, times: np.ndarray) -> np.ndarray:
@@ -2768,6 +2791,7 @@ def exact_lehmann_dynamical_spin_correlations(
         ax: np.zeros((n_t, n_q, n_steps + 1), dtype=np.complex128) for ax in active_axes
     }
     gw_ten_neg_qt = np.zeros((n_t, 3, 3, n_q, n_steps + 1), dtype=np.complex128) if need_all3 else None
+    static_st = np.zeros((n_t, 3, 3, n_src, n_sites), dtype=np.complex128)  # static susceptibility of every site with every source
 
     for ti, t_k in enumerate(temps):
         stm_check_stopped()
@@ -2775,6 +2799,7 @@ def exact_lehmann_dynamical_spin_correlations(
         boltz = np.exp(-beta * e_rel)
         p_n = boltz / float(np.sum(boltz))
         p_mat = p_n[:, None]  # (dim, 1)
+        kubo = _kubo_kernel(e_rel, beta)
 
         exp_vals_ax: Dict[int, np.ndarray] = {
             ax: np.array(
@@ -2789,8 +2814,10 @@ def exact_lehmann_dynamical_spin_correlations(
                 for s_i, r0 in enumerate(srcs):
                     b_mat = site_ops_eig[(b_ax, r0)]
                     c_nm = p_mat * b_mat.T  # p_n * <m | B_{r0, b} | n>
+                    k_nm = (kubo * b_mat.T).reshape(-1)
                     for a_ax in (0, 1, 2):
                         disc_vec = exp_vals_ax[a_ax] * exp_vals_ax[b_ax][r0]
+                        static_st[ti, a_ax, b_ax, s_i] = [site_ops_eig[(a_ax, j)].reshape(-1) @ k_nm for j in range(n_sites)] - beta * disc_vec
                         vals_tj = (
                             np.stack([_sum_over_levels(site_ops_eig[(a_ax, j)] * c_nm, e_rel, e_rel, times) for j in range(n_sites)], axis=1)
                             - disc_vec[None, :]
@@ -2811,6 +2838,8 @@ def exact_lehmann_dynamical_spin_correlations(
                     b_mat = site_ops_eig[(ax, r0)]
                     c_nm = p_mat * b_mat.T
                     disc_vec = exp_vals * exp_vals[r0]
+                    k_nm = (kubo * b_mat.T).reshape(-1)
+                    static_st[ti, ax, ax, s_i] = [site_ops_eig[(ax, j)].reshape(-1) @ k_nm for j in range(n_sites)] - beta * disc_vec
                     gw_spacetime_map[ax][ti, s_i] = (
                         np.stack([_sum_over_levels(site_ops_eig[(ax, j)] * c_nm, e_rel, e_rel, times) for j in range(n_sites)], axis=1)
                         - disc_vec[None, :]
@@ -2864,8 +2893,9 @@ def exact_lehmann_dynamical_spin_correlations(
     chi_im_ten_out: np.ndarray | None = None
     chi_sum_ten_out: np.ndarray | None = None
     ten_kms_err: float | None = None
+    chi_static: Tuple[np.ndarray, np.ndarray] | None = None
     if need_all3 and gw_ten_qt is not None:
-        sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
+        sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
             wightman_tensor_qt=gw_ten_qt,
             temperatures_K=temps,
             times_meV_inv=times,
@@ -2876,37 +2906,18 @@ def exact_lehmann_dynamical_spin_correlations(
             wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
-    # Exact Kubo static susceptibility from eigenstates when q = 0 is present (free of finite-t_max / eta bias!)
+    # The static susceptibility directly from the levels, so that neither the window nor the broadening enters
+    static_q = np.einsum("sqj,tabsj->tabq", phases_pos_arr, static_st) / float(n_src)
+    if chi_static is not None:
+        chi_static = (0.5 * np.real(static_q + np.swapaxes(static_q, 1, 2)), np.zeros((n_t, 3, 3, n_q)))
     q_norms_ex = np.linalg.norm(qs, axis=1)
     q0_idx_ex = int(np.argmin(q_norms_ex))
     if q_norms_ex[q0_idx_ex] <= 1.0e-7:
-        tot_ops_eig = {ax: sum(site_ops_eig[(ax, j)] for j in range(n_sites)) for ax in active_axes}
-        src_ops_eig = {ax: sum(site_ops_eig[(ax, r0)] for r0 in srcs) / float(n_src) for ax in active_axes}
-        d_nm_ex = e_rel[None, :] - e_rel[:, None]
-        small_d = np.abs(d_nm_ex) < 1.0e-12
-        d_safe = np.where(small_d, 1.0, d_nm_ex)
-        for ti, t_k in enumerate(temps):
-            beta = 1.0 / (KB_MEV_PER_K * float(t_k))
-            boltz = np.exp(-beta * e_rel)
-            p_vec = boltz / float(np.sum(boltz))
-            kubo_w = np.where(small_d, beta * p_vec[:, None], (p_vec[:, None] - p_vec[None, :]) / d_safe)
-            dtot = {}
-            dsrc = {}
-            for ax in active_axes:
-                m_t = tot_ops_eig[ax].copy()
-                m_t[np.arange(dim_full), np.arange(dim_full)] -= float(np.real(np.dot(p_vec, np.diag(m_t))))
-                dtot[ax] = m_t
-                m_s = src_ops_eig[ax].copy()
-                m_s[np.arange(dim_full), np.arange(dim_full)] -= float(np.real(np.dot(p_vec, np.diag(m_s))))
-                dsrc[ax] = m_s
-            for ci, ax in enumerate(comp_idxs):
-                val_c = float(np.real(np.sum(kubo_w * dtot[ax] * dsrc[ax].T)))
-                chi_sum[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * val_c + float(vv_diag[ci])
-            if chi_sum_ten_out is not None and need_all3:
-                for a_ax in (0, 1, 2):
-                    for b_ax in (0, 1, 2):
-                        val_ab = float(np.real(np.sum(kubo_w * dtot[a_ax] * dsrc[b_ax].T)))
-                        chi_sum_ten_out[ti, a_ax, b_ax] = CHI_ION_MEV_TO_EMU_PER_MOL * val_ab + float(vv_full33[a_ax, b_ax])
+        chi_q0 = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(static_q[..., q0_idx_ex]) + vv_full33
+        for ci, ax in enumerate(comp_idxs):
+            chi_sum[:, ci] = chi_q0[:, ax, ax]
+        if chi_sum_ten_out is not None:
+            chi_sum_ten_out = chi_q0
 
     w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None
     has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
@@ -3051,6 +3062,7 @@ def exact_lehmann_dynamical_spin_correlations(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_ex,
         _slow_coupling_meV=(scales.slow if default_eta else None),
+        _chi_static_tensor=chi_static,
         _is_ti_cluster=is_ti_ex,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
@@ -3527,8 +3539,9 @@ def run_finite_t_spin_dynamics(
         chi_im_ten_out: np.ndarray | None = None
         chi_sum_ten_out: np.ndarray | None = None
         ten_kms_err: float | None = None
+        chi_static: Tuple[np.ndarray, np.ndarray] | None = None
         if need_all3 and gw_ten_qt is not None:
-            sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
+            sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
                 wightman_tensor_qt=gw_ten_qt,
                 temperatures_K=temps_in,
                 times_meV_inv=times,
@@ -3725,6 +3738,7 @@ def run_finite_t_spin_dynamics(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tfd,
         _slow_coupling_meV=(scales.slow if default_eta else None),
+        _chi_static_tensor=chi_static,
         _is_ti_cluster=is_ti_tfd,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

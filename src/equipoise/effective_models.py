@@ -1426,6 +1426,25 @@ def _kramers_kronig_real_from_imag_grid(omegas: np.ndarray, chi_imag_w: np.ndarr
     return out.reshape(orig_shape)
 
 
+def _same_points(given: Any, known: Any) -> bool:
+    """Whether two lists of q points are the same; missing components count as zero."""
+    a, b = (np.asarray(x, dtype=np.float64) for x in (given, known))
+    a, b = (x[:, None] if x.ndim == 1 else x for x in (a, b))
+    if a.shape[0] != b.shape[0]:
+        return False
+    width = max(a.shape[1], b.shape[1])
+    a, b = (np.pad(x, ((0, 0), (0, width - x.shape[1]))) for x in (a, b))
+    return bool(np.allclose(a, b, rtol=0.0, atol=1.0e-6))
+
+
+def _stoner_eigenvalue(chi: np.ndarray, j_tilde: np.ndarray) -> float:
+    """Largest eigenvalue of `-chi^(1/2) J chi^(1/2)` for a static 3 x 3 `chi` and the exchange `J(q)`: from 1 on, the coupled clusters order."""
+    values, vectors = np.linalg.eigh(chi)
+    root = (vectors * np.sqrt(np.maximum(0.0, values))[None, :]) @ vectors.T
+    stoner = -root @ j_tilde @ root
+    return float(np.max(np.linalg.eigvalsh(0.5 * (stoner + stoner.conj().T))))
+
+
 def cluster_perturbation_susceptibility(
     cluster_chi_or_result: Any,
     inter_cluster_bonds: Sequence[Tuple[Any, ...]],
@@ -1478,6 +1497,7 @@ def cluster_perturbation_susceptibility(
     chi_im_33_tqw: np.ndarray | None = None
     sqw_33_tqw: np.ndarray | None = None
     dyn_eta: float = 0.1
+    static_of_the_run: Tuple[np.ndarray, np.ndarray] | None = None
     inferred_n_sites = int(getattr(cluster_chi_or_result, "num_sites", 1) or 1)
     n_cluster = int(cluster_num_sites) if cluster_num_sites is not None else max(1, inferred_n_sites)
     if n_cluster < 1:
@@ -1541,12 +1561,18 @@ def cluster_perturbation_susceptibility(
         temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
         if q_vectors is None:
             q_vectors = cluster_chi_or_result.q_vectors
+        elif inferred_n_sites > 1 and not _same_points(q_vectors, cluster_chi_or_result.q_vectors):
+            raise ValueError(
+                "q_vectors differ from those of the dynamics run, and chi_0(q) of its cluster is known only there. "
+                "Leave q_vectors out, or repeat the run with these q_vectors."
+            )
         dyn_omegas = np.asarray(cluster_chi_or_result.omegas_meV, dtype=np.float64).reshape(-1)
         dyn_eta = float(getattr(cluster_chi_or_result, "eta_broadening_meV", 0.1) or 0.1)
         if cluster_chi_or_result.chi_imag_tensor is not None:
             chi_im_33_tqw = np.asarray(cluster_chi_or_result.chi_imag_tensor, dtype=np.complex128)
         if getattr(cluster_chi_or_result, "sqw_tensor", None) is not None:
             sqw_33_tqw = np.asarray(cluster_chi_or_result.sqw_tensor, dtype=np.complex128)
+        static_of_the_run = getattr(cluster_chi_or_result, "_chi_static_tensor", None)
         chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_sum_rule_tensor_emu_per_mol, dtype=np.float64)
         chi_bare_tq_mol = chi_q0_mol[:, None, :, :]
     else:
@@ -1722,18 +1748,20 @@ def cluster_perturbation_susceptibility(
     if j_tilde_sub_q is not None:
         j_tilde_sub_q = 0.5 * (j_tilde_sub_q + np.swapaxes(j_tilde_sub_q.conj(), -1, -2))
 
-    # If dynamical chi''(q, w) is available, reconstruct static q-resolved bare Kubo chi_0^{ion}(q, w=0; T)
-    # via Kramers-Kronig (inelastic) + elastic/Curie weight from S(q, w) - S_inel(q, w) (NO q=0 shift!).
+    # A dynamics run knows its static q-resolved bare chi_0^{ion}(q; T), from its levels or times (used below). For a result that has only
+    # spectra it is reconstructed from chi''(q, w) via Kramers-Kronig (inelastic) + elastic/Curie weight from S(q, w) - S_inel(q, w) (NO q=0
+    # shift!), which is less exact: the broadening raises the part of lines at a few times its width.
     chi_dyn_0_tqw: np.ndarray | None = None
     sqw_elastic_tqw: np.ndarray | None = None
-    if chi_im_33_tqw is not None and dyn_omegas is not None and chi_im_33_tqw.shape[3] == n_q:
-        if dyn_omegas.size >= 2:
-            dw_med = float(np.median(np.abs(np.diff(dyn_omegas))))
-            if dw_med > 1.0 * dyn_eta:
-                warnings.append(
-                    f"Coarse frequency grid (median step dw={dw_med:.4g} meV > eta={dyn_eta:.4g} meV): "
-                    "reconstructed static chi_0(q) may have quadrature error."
-                )
+    chi_static_ion: np.ndarray | None = None
+    chi_static_ion_from_kk: np.ndarray | None = None
+    if chi_im_33_tqw is not None and dyn_omegas is not None and dyn_omegas.size >= 2 and chi_im_33_tqw.shape[3] == n_q:
+        dw_med = float(np.median(np.abs(np.diff(dyn_omegas))))
+        if dw_med > 1.0 * dyn_eta:
+            warnings.append(
+                f"Coarse frequency grid (median step dw={dw_med:.4g} meV > eta={dyn_eta:.4g} meV): "
+                f"reconstructed {'static' if static_of_the_run is None else 'dynamical'} chi_0(q) may have quadrature error."
+            )
         chi_re_tqw = _kramers_kronig_real_from_imag_grid(dyn_omegas, chi_im_33_tqw)
         chi_dyn_0_tqw = chi_re_tqw + 1.0j * chi_im_33_tqw
         w0_idx = int(np.argmin(np.abs(dyn_omegas)))
@@ -1788,10 +1816,19 @@ def cluster_perturbation_susceptibility(
                     ew_e, ev_e = np.linalg.eigh(chi_el_ti[:, :, iq])
                     chi_elastic_ion[ti, :, :, iq] = (ev_e * np.maximum(0.0, ew_e)[None, :]) @ ev_e.T
 
-        for iq in range(n_q):
-            chi_bare_tq_mol[:, iq, :, :] = CHI_ION_MEV_TO_EMU_PER_MOL * (
-                chi_static_ion_from_kk[:, :, :, iq] + chi_elastic_ion[:, :, :, iq]
+        chi_static_ion = chi_static_ion_from_kk + chi_elastic_ion
+
+    if static_of_the_run is not None and static_of_the_run[0].shape[3] == n_q:
+        chi_static_ion, error = static_of_the_run
+        relative = np.max(error, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(chi_static_ion), axis=(1, 2, 3)), 1.0e-300)
+        worst = int(np.argmax(relative))
+        if relative[worst] > 0.03:
+            warnings.append(
+                f"The times of the dynamics run are short for the temperature {float(temps[worst]):.4g} K: the static chi_0(q) may be wrong by "
+                f"{100.0 * float(relative[worst]):.0f} %. Use a longer t_max_meV_inv, or exact_lehmann_dynamical_spin_correlations."
             )
+    if chi_static_ion is not None:
+        chi_bare_tq_mol = CHI_ION_MEV_TO_EMU_PER_MOL * np.moveaxis(chi_static_ion, 3, 1)
 
     eye3 = np.eye(3, dtype=np.complex128)
     eye_sub = np.eye(sub_dim, dtype=np.complex128)
@@ -1865,12 +1902,7 @@ def cluster_perturbation_susceptibility(
             best_iq = 0
             for iq in range(n_q):
                 c0_ion = 0.5 * (chi_bare_tq_mol[ti, iq] + chi_bare_tq_mol[ti, iq].T) / CHI_ION_MEV_TO_EMU_PER_MOL
-                ew0, ev0 = np.linalg.eigh(c0_ion)
-                ew0_pos = np.maximum(0.0, ew0)
-                c0_sqrt = (ev0 * np.sqrt(ew0_pos)[None, :]) @ ev0.T
-                m_stoner = -c0_sqrt @ j_tilde_q[iq] @ c0_sqrt
-                m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
-                lam_q = float(np.max(np.linalg.eigvalsh(m_stoner)))
+                lam_q = _stoner_eigenvalue(c0_ion, j_tilde_q[iq])
                 if lam_q > best_lam:
                     best_lam = lam_q
                     best_iq = iq
@@ -1923,6 +1955,19 @@ def cluster_perturbation_susceptibility(
         warnings.append(msg)
         if strict:
             raise ProjectionRefusalError(msg)
+
+    # The broadening raises the dynamical chi_0 at low frequency, by up to 28 % for lines at about twice the broadening. Near the instability
+    # that alone would be enough to cross it, and the dressed spectrum would be wrong.
+    if stable and chi_dyn_0_tqw is not None and chi_static_ion_from_kk is not None:
+        broadened = np.array([max(_stoner_eigenvalue(chi_static_ion_from_kk[ti, :, :, iq], j_tilde_q[iq]) for iq in range(n_q)) for ti in range(n_t)])
+        worst = int(np.argmax(broadened))
+        if broadened[worst] >= 0.999999:
+            chi_dyn_0_tqw = None
+            warnings.append(
+                f"No dynamical response: at T = {float(temps[worst]):.4g} K, close to the ordering instability (lambda_max = {stoner_max[worst]:.3f}), "
+                f"the broadening of {dyn_eta:.3g} meV alone raises lambda_max to {broadened[worst]:.3f}. Repeat the run with a smaller "
+                "eta_broadening_meV and t_max_meV_inv >= 3 / eta_broadening_meV."
+            )
 
     # Optional full 3x3 frequency-dependent CPT dressing & FDT S_{ab}^{CPT}(q, omega; T)
     chi_dyn_cpt: np.ndarray | None = None

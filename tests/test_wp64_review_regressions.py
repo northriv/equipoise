@@ -1043,13 +1043,17 @@ class TestOneFamilyOnly(unittest.TestCase):
         spec = SpinModelSpec(family="tj_lattice", l1=1, l2=1, n_layers=2, t_perp=1.0, J_perp=0.4, n_elec=1, metadata={"layer_fields": (0.3, -0.1)})
         back = spec.to_tj_model().to_spec()  # the fields of the layers had been lost here
         self.assertEqual(back.to_tj_model().site_hz.tolist(), [0.3, -0.1])
-        # Two of four sites are left in the upper layer and one in the lower: no specification holds these three fields
+        # Two of four sites are left in the upper layer and one in the lower: the complete lattice with a removed site holds these fields
         gone = SpinModelSpec(
             family="tj_lattice", l1=2, l2=1, n_layers=2, t_perp=1.0, n_elec=1, vacancy_sites=(0,), metadata={"layer_fields": (0.3, -0.1)}
         ).to_tj_model()  # fmt: skip
         self.assertIsInstance(gone, TJLatticeModel)
+        back = gone.to_spec()
+        self.assertEqual((back.l1, back.l2, back.n_layers, back.vacancy_sites), (2, 1, 2, (0,)))
+        self.assertEqual(back.to_tj_model().site_hz.tolist(), [-0.1, 0.3, -0.1])
+        # In another order the three sites are a list of sites, and for that a specification has only one field
         with self.assertRaisesRegex(ValueError, "differ from site to site"):
-            gone.to_spec()
+            gone.permuted_sites([1, 0, 2]).to_spec()
 
 
 class TestFieldScans(unittest.TestCase):

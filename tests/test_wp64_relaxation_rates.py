@@ -242,10 +242,14 @@ class TestRelaxationRates(unittest.TestCase):
                 q = thermo_dynamics._scale_q_vectors_to_inv_angstrom(spec, listed.q_vectors)
                 want = eq.nv_stray_field_t1_rate(q, listed.sqw_total[0, :, 0], 50.0)["nv_relaxation_rate_index"]
                 self.assertAlmostEqual(listed.nv_relaxation_rate_index[0] / want, 1.0, places=9)
-        pairs = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(0, 1, 1.0), (2, 3, 40.0)], metadata=lengths)
-        result, seen = solve("exact", pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]])
-        self.assertAlmostEqual(result.nmr_eta_broadening_meV, 2.6 / 8.0, delta=2.0e-3)
-        self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)  # pairs have sharp levels
+        for route, strong in (("exact", 40.0), ("symmetry", 40.0), ("gates", 3.0)):
+            if route == "gates" and not HAS_CPP:
+                continue  # minutes in pure Python
+            with self.subTest(route=route):
+                pairs = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(0, 1, 1.0), (2, 3, strong)], metadata=lengths)
+                result, seen = solve(route, pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]])
+                self.assertAlmostEqual(result.nmr_eta_broadening_meV, 2.6 / 8.0, delta=2.0e-3)  # of the weak pair
+                self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)  # pairs have sharp levels
 
 
 class TestBridgeOfASensorAndANucleus(unittest.TestCase):
@@ -259,7 +263,11 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
             warnings.simplefilter("always")
             out = eq.evaluate_defect_relaxometry_and_nmr_bridge(source, **{**quick, **more, **options})
         rates = np.array([out["sensor_stray_field_t1_rate_per_s"][0], out["nmr_inv_t1_per_s"][0]])
-        self.assertAlmostEqual(1.0e6 * out["sensor_stray_field_t1_rate_per_us"][0] / rates[0], 1.0, places=12)
+        self.assertAlmostEqual(1.0e6 * out["sensor_stray_field_t1_rate_per_us"][0], rates[0], delta=1.0e-12 * rates[0])
+        # The state m_s = 0 of the spin-1 sensor leaves to two others, and the three populations relax with three times the rate of one way.
+        curve = out["t1_relaxometry_curve"]
+        added = curve["total_t1_rate_per_us"] - curve["intrinsic_t1_rate_per_us"]
+        self.assertAlmostEqual(added, 3.0e-6 * rates[0], delta=1.0e-9 * curve["total_t1_rate_per_us"])
         return rates, out["warnings"], [str(w.message) for w in seen]
 
     def test_a_locked_pair_only_dilutes_the_rates(self):
@@ -291,6 +299,29 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         one, ten = (self.bridge(SpinModelSpec(**ring, J=j), 20.0 * j, sensor_freq_GHz=2.87 * j)[0] for j in (1.0, 10.0))
         np.testing.assert_allclose(10.0 * ten, one, rtol=1.0e-6)
 
+    def test_each_rate_at_its_own_frequency(self):
+        """
+        Free spins in a field along z, levels 1 meV apart. The stray field counts the moment along q and that along z equally, so the sensor
+        sees (relative to zero field and zero frequency) p_up / 2 on the line of a flip, p_down / 2 at the opposite frequency, and at zero the
+        fluctuations of S_z, 2 p_up p_down. The nucleus is at zero, where the moments across z have no weight.
+        """
+        ghz = 241.7989242  # of 1 meV  # ref: CODATA 2018, e / h
+        mesh = [[2.0 * math.pi * k / 4, 0.0, 0.0] for k in range(-2, 3)]
+        common = dict(n_sites=2, custom_bonds=[(0, 1, 1.0e-9)], site_positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
+        options = {"q_vectors": mesh, "eta_broadening_meV": 0.1, "t_max_meV_inv": 50.0, **NMR}
+        free, split = (
+            solve("exact", SpinModelSpec("custom_spin_lattice", **common, **field), 20.0, **options)[0]
+            for field in ({}, {"B_cubic": (0.0, 0.0, 1.0)})
+        )
+        area = {"site_area_angstrom2": 14.44}
+        reference = self.bridge(free, sensor_freq_GHz=0.0, **area)[0]
+        up = 1.0 / (1.0 + math.exp(-1.0 / (20.0 * KB)))  # the lower level: the field term is -B.S
+        for w, expected in ((1.0, 0.5 * up), (1.1, 0.5 * up * math.exp(-0.5)), (-1.0, 0.5 * (1.0 - up)), (0.0, 2.0 * up * (1.0 - up)), (0.5, 0.0)):
+            with self.subTest(frequency=w):
+                sensor, nucleus = self.bridge(split, sensor_freq_GHz=ghz * w, **area)[0] / reference
+                self.assertAlmostEqual(sensor, expected, delta=1.0e-5)
+                self.assertLess(nucleus, 1.0e-12)
+
     def test_warning_is_measured(self):
         """Far above a small cluster only its conserved total spin counts: a sharp line, whose height is that of the broadening."""
         ring = SpinModelSpec("heisenberg_xyz_chain", n_sites=8, boundary="periodic", J=1.0)
@@ -301,6 +332,15 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
             self.assertFalse(any("Relaxation of the nucleus" in text for text in named), named)
         given = solve("exact", ring, 2.0 / KB, eta_broadening_meV=0.3, **NMR)[0]
         self.assertFalse(any(SET_BY_ETA in text for text in self.bridge(given, standoff_distance_angstrom=25.0)[1]))
+        # A ring of four has too few levels for the rate of the nucleus. A run that gives 1 / T1 itself has said so, one without does not.
+        small = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, boundary="periodic", J=1.0)
+        for more, count in ((NMR, 0), ({}, 1)):
+            result, run = solve("exact", small, 2.0 / KB, q_vectors=[[0.5 * math.pi * k] for k in range(-2, 3)], **more)
+            named = self.bridge(result)[1]
+            self.assertEqual((len(run), sum("Relaxation of the nucleus" in text for text in named)), (1 - count, count))
+        couplings = [((0.0,), 1.5)]  # other hyperfine couplings than those of the run: its warning is about another rate
+        result = solve("exact", small, 2.0 / KB, q_vectors=[[0.5 * math.pi * k] for k in range(-2, 3)], **NMR)[0]
+        self.assertTrue(any("Relaxation of the nucleus" in text for text in self.bridge(result, hyperfine_bonds=couplings)[1]))
 
     def test_a_result_with_a_spectrum_only(self):
         """A lattice of ions keeps no time functions. The broadening of its spectrum follows the crystal-field levels."""
@@ -380,6 +420,88 @@ class TestStaticSusceptibility(unittest.TestCase):
                     np.testing.assert_allclose(found, exact, atol=limit * exact.max())
                     np.testing.assert_allclose(result.chi_kubo_sum_rule_emu_per_mol[0], np.diag(found) * ref.CHI_EMU, rtol=1.0e-9)
                     self.assertEqual(seen, [])
+
+    def test_every_wave_vector(self):
+        """chi(q) of an open chain without inversion symmetry, and the bare and dressed susceptibility of the cluster perturbation theory."""
+        shape = np.diag([1.0, 0.6, 0.8]) + np.array([[0.0, 0.5, 0.0], [-0.5, 0.0, 0.2], [0.0, -0.2, 0.0]])  # XYZ and DM
+        mesh = np.array([0.0, 0.7, math.pi / 2, math.pi])[:, None]  # without the partners -q
+        bonds = [(i, i + 1, shape * f) for i, f in enumerate((1.0, 0.4, 1.3))]
+        cluster = ref.SpinCluster(4, bonds)
+        moments = [[2.0 * cluster.spin(i, a) for i in range(4)] for a in range(3)]
+        for scale in (0.1, 10.0):
+            spec = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(i, j, x * scale) for i, j, x in bonds], site_positions=[[float(i)] for i in range(4)])
+            for t in (0.04, 0.4, 2.0):  # in units of the couplings
+                own = np.empty((4, 3, 3))  # the real symmetric part, mu_B^2 / meV for each spin
+                for k, (q,) in enumerate(mesh):
+                    at_q = [sum(np.exp(1j * q * i) * m for i, m in enumerate(row)) for row in moments]
+                    full = np.array([[ref.kubo_susceptibility(cluster.eigh(), a, b.conj().T, 1.0 / t) for b in at_q] for a in at_q]) / (4.0 * scale)
+                    own[k] = 0.5 * np.real(full + full.T)
+                routes = [("exact", {"source_sites": "all"}, 1.0e-9)]  # from the levels
+                if t > 0.1:  # from the times, whose default window is short at the lowest temperature
+                    routes.append(("symmetry", {}, 5.0e-4))
+                if HAS_CPP and t == 2.0:
+                    routes += [("gates", {}, 1.0e-3), ("tpq", {"n_samples": 400}, 0.15)]
+                for route, more, limit in routes:
+                    with self.subTest(route=route, scale=scale, t=t):
+                        result, _ = solve(route, spec, t * scale / KB, q_vectors=mesh, **more)
+                        found = np.moveaxis(result._chi_static_tensor[0][0], 2, 0)
+                        np.testing.assert_allclose(found, own, atol=limit * own.max())
+                        coupled = eq.cluster_perturbation_susceptibility(result, [([4.0], 0.1 * scale), ([-4.0], 0.1 * scale)], g_tensor=2.0)
+                        np.testing.assert_allclose(coupled.chi_bare_emu_per_mol[0] / ref.CHI_EMU, own, atol=limit * own.max())
+                        between = 2.0 * 0.1 * scale * np.cos(4.0 * mesh[:, 0]) / 4.0 / 2.0**2  # J(q) of the chains, for each spin and mu_B^2
+                        dressed = np.array([np.linalg.solve(np.eye(3) + x * j, x) for x, j in zip(own, between)])
+                        np.testing.assert_allclose(coupled.chi_cpt_emu_per_mol[0] / ref.CHI_EMU, dressed, atol=2.0 * limit * own.max())
+                        self.assertFalse(any("are short for the temperature" in text for text in coupled.warnings))
+        # From the broadened spectrum (a result that has only that), chi at q = pi is more than 10 % too large: negative control.
+        result._chi_static_tensor = None
+        former = eq.cluster_perturbation_susceptibility(result, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0).chi_bare_emu_per_mol[0] / ref.CHI_EMU
+        self.assertGreater(np.max(np.abs(former - own)), 0.05 * own.max())
+        # Times that end too early for the temperature are named.
+        short, _ = solve("symmetry", spec, 0.04 * scale / KB, q_vectors=mesh)
+        coupled = eq.cluster_perturbation_susceptibility(short, [([4.0], 1.0e-9), ([-4.0], 1.0e-9)], g_tensor=2.0, strict=False)
+        self.assertTrue(any("are short for the temperature" in text for text in coupled.warnings), coupled.warnings)
+
+    def test_cluster_perturbation_theory_knows_only_the_q_points_of_the_run(self):
+        """chi_0 of a dimer at q = pi is not that at q = 0."""
+        dimer = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0], [1.0]])
+        bonds = [([2.0], 0.1), ([-2.0], 0.1)]
+        x = math.exp(-1.0)  # J = k_B T
+        staggered, uniform = 4.0 * (1.0 - x) / (1.0 + 3.0 * x), 4.0 * x / (1.0 + 3.0 * x)  # analytic, mu_B^2 / meV for each spin
+        for omegas in (None, [0.0]):  # the static part needs no frequencies
+            with self.subTest(omegas=omegas):
+                result, _ = solve("exact", dimer, 1.0 / KB, q_vectors=[[0.0], [math.pi]], omegas_meV=omegas)
+                planar = [([x, 0.0], j) for (x,), j in bonds]
+                found = eq.cluster_perturbation_susceptibility(result, planar, g_tensor=2.0, q_vectors=[[0.0, 0.0], [math.pi, 0.0]])
+                np.testing.assert_allclose(found.chi_bare_emu_per_mol[0, :, 2, 2] / ref.CHI_EMU, [uniform, staggered], rtol=1.0e-9)
+                self.assertEqual(found.chi_dyn_cpt_ion_muB2_per_meV is None, omegas is not None)
+        for others in ([[0.0]], [[0.0], [1.0]], [[math.pi], [0.0]], [[0.0], [1.0], [math.pi]]):
+            with self.subTest(others=others), self.assertRaisesRegex(ValueError, "differ from those of the dynamics run"):
+                eq.cluster_perturbation_susceptibility(result, bonds, g_tensor=2.0, q_vectors=others)
+
+    def test_dynamics_close_to_the_ordering_of_coupled_clusters(self):
+        """
+        Dimers with J = 1 meV, coupled almost up to their order: the default broadening alone crosses the instability, and no dynamical
+        response is given. With a narrow one its value at zero frequency is the static susceptibility.
+        """
+        dimer = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0], [1.0]])
+        t = 0.2
+        x = math.exp(-1.0 / t)
+        chi = 4.0 * (1.0 - x) / (1.0 + 3.0 * x)  # at q = pi, analytic
+        for share, narrow in ((0.6, False), (0.95, False), (0.95, True)):
+            with self.subTest(share=share, narrow=narrow):
+                more = {"eta_broadening_meV": 0.05, "t_max_meV_inv": 100.0, "omegas_meV": np.linspace(-3.0, 3.0, 601)} if narrow else {}
+                result, _ = solve("exact", dimer, t / KB, q_vectors=[[0.0], [math.pi]], **more)
+                strength = -share / chi * 4.0  # J(pi) = 2 J' / 2 spins / g^2 = -share / chi
+                found = eq.cluster_perturbation_susceptibility(result, [([2.0], strength), ([-2.0], strength)], g_tensor=2.0)
+                self.assertAlmostEqual(found.stoner_max_eigenvalue_vs_T[0], share, places=9)
+                self.assertTrue(found.is_paramagnetic_stable)
+                given = found.chi_dyn_cpt_ion_muB2_per_meV is not None
+                self.assertEqual(given, share < 0.9 or narrow)
+                self.assertEqual(any("No dynamical response" in text for text in found.warnings), not given, found.warnings)
+                if narrow:
+                    at_zero = found.chi_dyn_cpt_ion_muB2_per_meV[0, 2, 2, 1, 300].real  # at frequency zero and q = pi
+                    raised = 1.0 + (0.05 / 1.0) ** 2  # a Gaussian line at 1 meV: 1 + (eta / E)^2 + ...
+                    self.assertAlmostEqual(at_zero / (chi * raised / (1.0 - share * raised)), 1.0, delta=2.0e-3)
 
     def test_times_too_short_for_the_temperature(self):
         """A warning comes where the times end too early for the temperature, and not for a conserved moment."""

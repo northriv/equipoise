@@ -2611,7 +2611,7 @@ def run_tpq_dynamical_correlations(
         wightman_neg_qt=gw_qt_neg_sel,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
-    sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err = _wightman_tensor_time_to_frequency_spectra(
+    sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
         wightman_tensor_qt=gw_ten_qt,
         temperatures_K=temps,
         times_meV_inv=times,
@@ -2717,6 +2717,7 @@ def run_tpq_dynamical_correlations(
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tpq,
         _slow_coupling_meV=(scales.slow if default_eta else None),
+        _chi_static_tensor=chi_static,
         _is_ti_cluster=is_ti_tpq,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

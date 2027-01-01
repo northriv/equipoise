@@ -619,7 +619,7 @@ def v42_14():
         judge(f"two separate Hubbard layers with {up}+{dn} electrons", [chain(2, t, [u, u], [x, x]) for x in eps], (up, dn), family="multilayer_hubbard_2d", l1=2, l2=1, n_layers=2, t=t, t_perp=0., U=u, layer_potentials=eps, n_up=up, n_down=dn, **two)
     return _report(bad, n)
 
-@check("V42-15", "S(q, w) from a sum over the levels of own matrices, with the time window and the broadening that the result states")
+@check("V42-15", "S(q, w) and static susceptibilities from sums over the levels of own matrices, S(q, w) with the window and the broadening that the result states; rates that follow from scaling all energies")
 def v42_15():
     from equipoise import run_finite_t_spin_dynamics
     from equipoise.symmetry import SymmetryReducedSolver
@@ -651,11 +651,26 @@ def v42_15():
     def rate(L, bonds): return run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=L, custom_bonds=bonds), [T*J/KB], method="exact_lehmann", source_sites="all", nmr_isotope="63Cu").nmr_inv_t1_s_inv[0]
     part = rate(6, chain+[(4, 5, 60*J)])/rate(4, chain)*1.5
     if not abs(part-1) < .01: bad.append(f"chain with J = {J:.2f} meV beside a pair with {60*J:.0f} meV, default times: 1/T1 is {part:.2f} of the right value")
-    # Static susceptibility of the tensor networks for a small coupling, from the Kubo formula with own levels
-    n += 1; J = f(.02, .1); T = f(.8, 1.5)*J/KB; at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(3-i))); e, v = np.linalg.eigh(J*sum(at(i, a)@at(i+1, a) for i in range(3) for a in S2)); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
-    m = abs(v.conj().T@sum(2*at(i, S2[2]) for i in range(4))@v)**2; de = e[:, None]-e; same = abs(de) < 1e-9*J; kubo = np.sum(m*np.where(same, p/(KB*T), (p-p[:, None])/np.where(same, 1, de)))/4*9.2740100783e-21**2*6.02214076e23/1.602176634e-15
-    part = run("barthel_tfd", J, 4, .5, T, 0., [0.])[0].chi_kubo_sum_rule_emu_per_mol[0, 0]/kubo
+    # Both rates of the bridge between a defect sensor and a nucleus, for the same scaling (also of the frequency of the sensor)
+    from equipoise import cluster_perturbation_susceptibility, evaluate_defect_relaxometry_and_nmr_bridge
+    n += 1; J, T = f(.02, .1), f(2., 6.)
+    def rates(J):
+        r = evaluate_defect_relaxometry_and_nmr_bridge(_spec(family="heisenberg_xyz_chain", n_sites=6, J=J, boundary="periodic"), temperatures_K=(T*J/KB,), sensor_freq_GHz=2.87*J, standoff_distance_angstrom=5., wait_times_us=[0., 1.], cw_freqs_MHz=[2870.])
+        return J*np.array([r["sensor_stray_field_t1_rate_per_s"][0], r["nmr_inv_t1_per_s"][0]])
+    part = rates(J)/rates(1.)
+    if not abs(part-1).max() < .01: bad.append(f"J = {J:.3f} meV with default times: the rates of a defect sensor and of a nucleus beside it are {part[0]:.2f} and {part[1]:.2f} of what follows from J = 1 meV")
+    # Static susceptibility for the moment sum_i sign^i 2 S_i^z of a chain of four, in emu per mole of spins, from the Kubo formula with own levels
+    def kubo(J, T, sign):
+        at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(3-i))); e, v = np.linalg.eigh(J*sum(at(i, a)@at(i+1, a) for i in range(3) for a in S2)); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
+        m = abs(v.conj().T@sum(sign**i*2*at(i, S2[2]) for i in range(4))@v)**2; de = e[:, None]-e; same = abs(de) < 1e-9*J
+        return np.sum(m*np.where(same, p/(KB*T), (p-p[:, None])/np.where(same, 1, de)))/4*9.2740100783e-21**2*6.02214076e23/1.602176634e-15
+    n += 1; J = f(.02, .1); T = f(.8, 1.5)*J/KB; part = run("barthel_tfd", J, 4, .5, T, 0., [0.])[0].chi_kubo_sum_rule_emu_per_mol[0, 0]/kubo(J, T, 1)
     if not abs(part-1) < .01: bad.append(f"barthel_tfd, J = {J:.3f} meV at T = {T:.2f} K with default times: the static susceptibility is {part:.2f} times the right value")
+    for route in ("exact_lehmann", "symmetry"):   # at q = pi, as the cluster perturbation theory takes it from a dynamics run
+        n += 1; J = f(.5, 2.); T = f(.3, .6)*J/KB; spec = _spec(family="heisenberg_xyz_chain", n_sites=4, J=J); q = [[0.], [np.pi]]
+        r = SymmetryReducedSolver(spec).solve_dynamical_correlations([T], q_vectors=q) if route == "symmetry" else run_finite_t_spin_dynamics(spec, [T], method=route, source_sites="all", q_vectors=q)
+        part = cluster_perturbation_susceptibility(r, [([4.], 1e-9), ([-4.], 1e-9)], g_tensor=2., strict=False).chi_bare_emu_per_mol[0, 1, 2, 2]/kubo(J, T, -1)
+        if not abs(part-1) < .01: bad.append(f"cluster perturbation theory with a run of {route}, J = {J:.2f} meV at T = {T:.1f} K: chi_0(pi) is {part:.2f} times the right value")
     # Kitaev model of 8 spins with the three-spin term (unique ground state without fluxes): lines from the ground state with |<n|s^z_0|0>|^2
     from equipoise import KitaevHoneycombModel
     n += 1; J = f(15., 45.); jx, jy, jz, kappa = c = J*np.array([1., .85, 1.15, .23])*rng.uniform(.95, 1.05, 4); nb = {}
