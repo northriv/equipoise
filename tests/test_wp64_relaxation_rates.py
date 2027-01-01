@@ -403,11 +403,14 @@ class TestRelaxationRates(unittest.TestCase):
             resolution = thermo_dynamics._Resolution(*map(np.array, ((-0.5,), (0.5,), (1.0,))))
             text = told(thermo_dynamics._warn_if_the_broadening_sets_the_rate, resolution, np.array([5.0]), 2.0 * coupling, (coupling, 0.0, (), 8), "caller")
             width, window = (float(re.search(words + number, text)[1]) for words in ("broadening_meV of about", "t_max_meV_inv of at least"))
-            short = thermo_dynamics._warn_if_the_times_are_short_for_eta
+
+            def short(end):
+                return told(thermo_dynamics._warn_if_the_times_are_short_for_eta, width, np.linspace(0.0, end, 100001), "caller")
+
             with self.subTest(coupling=coupling):
-                self.assertEqual(told(short, width, np.linspace(0.0, window, 1001), "caller"), "")
-                recommended = float(re.search("recommend t_max_meV_inv >=" + number, told(short, width, np.linspace(0.0, 0.9 * window, 1001), "caller"))[1])
-                self.assertEqual(told(short, width, np.linspace(0.0, recommended, 100001), "caller"), "")
+                self.assertEqual(short(window), "")
+                recommended = float(re.search("recommend t_max_meV_inv >=" + number, short(0.9 * window))[1])
+                self.assertEqual(short(recommended), "")
                 self.assertLess(width * max(recommended / 1.01, window / 1.1), 3.0)  # definition: two and three significant digits
         for highest, eta, omegas in ((7.3, 0.325, None), (31.0, 1.3, None), (64.0, 0.325, [0.0, 11.0]), (0.83, 0.05, [-2.0, 2.0])):
             folded = lambda dt: told(thermo_dynamics._warn_if_lines_are_folded, dt, highest, "caller", eta=eta, omegas=omegas)  # noqa: E731
