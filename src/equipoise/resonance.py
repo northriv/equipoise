@@ -2779,7 +2779,8 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     else:
         from .thermo_dynamics import run_finite_t_spin_dynamics
 
-        dyn = run_finite_t_spin_dynamics(dynamics_or_spec, temperatures_K)
+        # The run is asked for 1 / T1, so that its default times follow the couplings that decide the relaxation.
+        dyn = run_finite_t_spin_dynamics(dynamics_or_spec, temperatures_K, nmr_isotope=nmr_isotope)
 
     sp_key = str(sensor_preset).strip().lower().replace("-", "_")
     if optical_cycle is not None:
@@ -2814,9 +2815,6 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         f_sens_ghz = float(sensor_freq_GHz)
     # 1 GHz = 1e3 MHz -> in meV: f_MHz / MEV_TO_MHZ
     omega_sens_meV = (f_sens_ghz * 1.0e3) / MEV_TO_MHZ
-    omegas = np.asarray(dyn.omegas_meV, dtype=np.float64)
-    w_sens_idx = int(np.argmin(np.abs(omegas - omega_sens_meV)))
-    w_nmr_idx = int(np.argmin(np.abs(omegas)))
 
     a_lat = max(0.5, float(lattice_constant_angstrom))
     d_A = float(standoff_distance_angstrom)
@@ -3037,62 +3035,85 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         hf_bonds = hyperfine_bonds
     iso_obj = get_nuclear_isotope(nmr_isotope)
 
-    sensor_rates_per_s = np.zeros(n_t, dtype=np.float64)
-    sensor_rates_per_us = np.zeros(n_t, dtype=np.float64)
-    nmr_rates_per_s = np.zeros(n_t, dtype=np.float64)
-
-    for ti in range(n_t):
-        eff_is_mag_mom = is_mag_mom
-        if dyn.sqw_tensor is not None:
-            s_sens_33q = np.asarray(dyn.sqw_tensor[ti, :, :, :, w_sens_idx], dtype=np.complex128)  # (3, 3, n_q0)
-            s_nmr_33q = np.asarray(dyn.sqw_tensor[ti, :, :, :, w_nmr_idx], dtype=np.complex128)
-            if (not is_mag_mom) and g_res_mat is not None:
-                s_sens_33q = np.einsum("ai,ijq,bj->abq", g_res_mat, s_sens_33q, g_res_mat)
-                s_nmr_33q = np.einsum("ai,ijq,bj->abq", g_res_mat, s_nmr_33q, g_res_mat)
-                eff_is_mag_mom = True
-            s_sens_q33 = s_sens_33q.transpose(2, 0, 1)
-            if q_dim >= 2 and qz_collapse_groups is not None:
-                s_sens_q33 = np.array([np.mean(s_sens_q33[idxs], axis=0) for idxs in qz_collapse_groups], dtype=np.complex128)
-            s_sens_tiled = np.tile(s_sens_q33, (n_tile_repeat, 1, 1))
-        else:
-            s_sens_1d = np.asarray(dyn.sqw_total[ti, :, w_sens_idx], dtype=np.float64)
-            s_nmr_33q = np.asarray(dyn.sqw_total[ti, :, w_nmr_idx], dtype=np.float64)
-            if (not is_mag_mom) and g_res_mat is not None:
+    def rates_from(s_sensor: np.ndarray, s_nucleus: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Rates [1/s] of the sensor and of the nucleus for every temperature, from S(q, w) at their frequencies: 3 x 3 tensors
+        `(n_T, 3, 3, n_q)`, or the sum over the components `(n_T, n_q)`.
+        """
+        in_moments = is_mag_mom
+        if (not is_mag_mom) and g_res_mat is not None:
+            in_moments = True
+            if s_sensor.ndim == 4:
+                s_sensor, s_nucleus = (np.einsum("ai,tijq,bj->tabq", g_res_mat, x, g_res_mat) for x in (s_sensor, s_nucleus))
+            else:
                 g2_iso = float(np.trace(g_res_mat @ g_res_mat.T)) / 3.0
-                s_sens_1d = g2_iso * s_sens_1d
-                s_nmr_33q = g2_iso * s_nmr_33q
-                eff_is_mag_mom = True
+                s_sensor, s_nucleus = g2_iso * s_sensor, g2_iso * s_nucleus
+        sensor, nucleus = np.zeros(n_t, dtype=np.float64), np.zeros(n_t, dtype=np.float64)
+        for ti in range(n_t):
+            s_q = np.moveaxis(s_sensor[ti], -1, 0)
             if q_dim >= 2 and qz_collapse_groups is not None:
-                s_sens_1d = np.array([float(np.mean(s_sens_1d[idxs])) for idxs in qz_collapse_groups], dtype=np.float64)
-            s_sens_tiled = np.tile(s_sens_1d, n_tile_repeat)
+                s_q = np.array([np.mean(s_q[idxs], axis=0) for idxs in qz_collapse_groups])
+            sensor[ti] = nv_stray_field_t1_rate(
+                qs_tiled,
+                np.concatenate([s_q] * n_tile_repeat),
+                standoff_distance_angstrom,
+                nv_axis=resolved_nv_axis,
+                sqw_is_magnetic_moment_meV_inv=in_moments,
+                site_area_angstrom2=a_site,
+                dq_area_inv_angstrom2=dq_bz_A2,
+            )["rate_per_s"]
+            nucleus[ti] = moriya_t1_form_factor_rate(
+                qs_code,
+                s_nucleus[ti],
+                hf_bonds,
+                gamma_MHz_per_T=iso_obj.gamma_MHz_per_T,
+                field_direction=field_direction,
+                sqw_is_magnetic_moment_meV_inv=in_moments,
+            )["nmr_inv_t1_s_inv"]
+        return sensor, nucleus
 
-        nv_rt = nv_stray_field_t1_rate(
-            qs_tiled,
-            s_sens_tiled,
-            standoff_distance_angstrom,
-            nv_axis=resolved_nv_axis,
-            sqw_is_magnetic_moment_meV_inv=eff_is_mag_mom,
-            site_area_angstrom2=a_site,
-            dq_area_inv_angstrom2=dq_bz_A2,
-        )
-        sensor_rates_per_s[ti] = nv_rt["rate_per_s"]
-        sensor_rates_per_us[ti] = nv_rt["rate_per_us"]
+    # S(q, w) at the frequencies of the sensor and of the nucleus (zero), with the broadening of the rates of the run. A result without the
+    # 3 x 3 time functions has only its spectrum: the value at the nearest frequency.
+    frequencies = (omega_sens_meV, 0.0)
+    spectrum = dyn._tensor_spectrum_of_the_rates(frequencies) if hasattr(dyn, "_tensor_spectrum_of_the_rates") else None
+    if spectrum is not None:
+        sensor_rates_per_s, nmr_rates_per_s = rates_from(spectrum[..., 0], spectrum[..., 1])
+        if dyn._slow_coupling_meV is not None:  # a default broadening
+            from .thermo_dynamics import _log_slope, _warn_if_the_broadening_sets_the_rate
 
-        nmr_rt = moriya_t1_form_factor_rate(
-            qs_code,
-            s_nmr_33q,
-            hf_bonds,
-            gamma_MHz_per_T=iso_obj.gamma_MHz_per_T,
-            field_direction=field_direction,
-            sqw_is_magnetic_moment_meV_inv=eff_is_mag_mom,
-        )
-        nmr_rates_per_s[ti] = nmr_rt["nmr_inv_t1_per_s"] if "nmr_inv_t1_per_s" in nmr_rt else nmr_rt["nmr_inv_t1_s_inv"]
+            broader = rates_from(*np.moveaxis(dyn._tensor_spectrum_of_the_rates(frequencies, 1.25), -1, 0))
+            exponents = {"sensor": _log_slope(sensor_rates_per_s, broader[0], 1.25)}
+            if hyperfine_bonds is not None or dyn.nmr_inv_t1_s_inv is None:  # else the run itself has warned
+                exponents["nucleus"] = _log_slope(nmr_rates_per_s, broader[1], 1.25)
+            for name, exponent in exponents.items():
+                message = _warn_if_the_broadening_sets_the_rate(
+                    exponent, t_arr, dyn._eta_of_the_rates, dyn._slow_coupling_meV, f"Relaxation of the {name}"
+                )
+                if message is not None:
+                    bridge_warnings.append(message)
+    else:
+        omegas = np.asarray(dyn.omegas_meV, dtype=np.float64)
+        stored = np.asarray(dyn.sqw_tensor if dyn.sqw_tensor is not None else dyn.sqw_total)
+        nearest = [int(np.argmin(np.abs(omegas - w))) for w in frequencies]
+        sensor_rates_per_s, nmr_rates_per_s = rates_from(stored[..., nearest[0]], stored[..., nearest[1]])
+        eta, eta_rate = getattr(dyn, "eta_broadening_meV", None), getattr(dyn, "_eta_of_the_rates", None)
+        too_broad = eta is not None and eta_rate is not None and 2.0 * float(eta_rate) < float(eta)
+        too_far = eta is not None and any(abs(float(omegas[k]) - w) > float(eta) for k, w in zip(nearest, frequencies))
+        if too_broad or too_far:
+            reason = f"its broadening is {float(eta):.3g} meV and rates need {float(eta_rate):.3g} meV" if too_broad else "it has no frequency near these"
+            repeat = f"eta_broadening_meV = {float(eta_rate):.3g} and with " if too_broad else ""
+            message = (
+                f"This result has only a spectrum. The rates at {omega_sens_meV:.4g} meV (sensor) and 0 (nucleus) are not reliable, because "
+                f"{reason}. Repeat the run with {repeat}these two frequencies among omegas_meV."
+            )
+            bridge_warnings.append(message)
+            warnings.warn(message, UserWarning, stacklevel=2)
 
     # Inject T=T_0 sensor stray-field 1/T_1 into F14 OpticalCycleModel:
     # For a spin-1 defect (NV^-, V_B^-), the m_s = 0 population decay rate is 3 * Gamma (Tetienne et al. 2013),
     # matching OpticalCycleModel's `t1_rate_per_us` convention.
     spin1_mult = 3.0 if int(round(2.0 * float(getattr(gnd_man, "spin", 1.0)))) == 2 else 1.0
-    delta_t1_us = spin1_mult * float(sensor_rates_per_us[0])
+    delta_t1_us = spin1_mult * 1.0e-6 * float(sensor_rates_per_s[0])
     base_t1_us = float(base_cycle.relaxation_cfg.get("t1_rate_per_us", 1.0e-3))
     total_t1_us = base_t1_us + delta_t1_us
 
@@ -3216,7 +3237,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
         "nv_axis": tuple(float(x) for x in resolved_nv_axis),
         "sensor_freq_GHz": f_sens_ghz,
         "sensor_stray_field_t1_rate_per_s": sensor_rates_per_s,
-        "sensor_stray_field_t1_rate_per_us": sensor_rates_per_us,
+        "sensor_stray_field_t1_rate_per_us": 1.0e-6 * sensor_rates_per_s,
         "nmr_isotope": iso_obj.symbol,
         "nmr_inv_t1_per_s": nmr_rates_per_s,
         "sensor_to_nmr_t1_rate_ratio": sensor_rates_per_s / np.maximum(1.0e-30, nmr_rates_per_s),

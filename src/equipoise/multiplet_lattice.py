@@ -664,6 +664,7 @@ class MultiLevelCEFLatticeResult:
     elapsed_s: float = 0.0
     converged: bool = True
     warnings: Tuple[str, ...] = ()
+    _eta_of_the_rates: float | None = None  # broadening that relaxation rates need, also in a run without a rate (exact_lehmann)
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -2189,6 +2190,7 @@ class LocalMultipletExpansion:
             nmr_inv_t1_diagonal_only_s_inv=nmr_t1_diag,
             nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
             nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None else None),
+            _eta_of_the_rates=(eta_rate if want_dyn else None),
             dynamics_method_used=("exact_multilevel_lehmann" if want_dyn else None),
             backend_used="python_exact_ed",
             elapsed_s=time.perf_counter() - t0,
@@ -2464,6 +2466,7 @@ class LocalMultipletExpansion:
         base_res.nmr_inv_t1_diagonal_only_s_inv = dyn_out.nmr_inv_t1_diagonal_only_s_inv
         base_res.nmr_off_diagonal_t1_contribution_s_inv = dyn_out.nmr_off_diagonal_t1_contribution_s_inv
         base_res.nmr_eta_broadening_meV = dyn_out.nmr_eta_broadening_meV
+        base_res._eta_of_the_rates = dyn_out._eta_of_the_rates
         base_res.dynamics_method_used = dyn_out.method_used
         base_res.elapsed_s = time.perf_counter() - t0
         return base_res

@@ -1208,9 +1208,10 @@ class _EnergyScales:
 
 def _warn_if_the_broadening_sets_the_rate(
     exponent: np.ndarray, temperatures_K: np.ndarray, eta: float, slow: float, caller_name: str, *, stacklevel: int = 3
-) -> None:
+) -> str | None:
     """
-    Warn that 1 / T1 with a default broadening `eta` [meV] is a property of the broadening: it changes like `eta ** exponent`.
+    Warn that 1 / T1 with a default broadening `eta` [meV] is a property of the broadening: it changes like `eta ** exponent`. Returns the
+    text of the warning, or None.
 
     The exponent is measured (`_compute_si_moriya_nmr_t1`), one for every temperature. It is 0 where the broadening does not matter and
     -1 for a sharp line at zero frequency. For chains of four spins or more and rings of six or more at T >= J it is -0.1 to -0.55, for
@@ -1223,7 +1224,7 @@ def _warn_if_the_broadening_sets_the_rate(
     worst = int(np.argmax(size))
     unresolved = 0.0 < slow < float(eta)
     if size[worst] <= 0.7 and not unresolved:
-        return
+        return None
     import warnings as _warnings
 
     if unresolved or exponent[worst] < 0.0 < slow < 2.0 * float(eta):
@@ -1232,12 +1233,12 @@ def _warn_if_the_broadening_sets_the_rate(
         advice = "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
     else:
         advice = "The rate is that of the tails of lines at higher frequencies. Compare several smaller values of eta_broadening_meV."
-    _warnings.warn(
+    text = (
         f"{caller_name}: the relaxation rate 1 / T1 is set by the default broadening eta = {float(eta):.3g} meV, not by the model: at "
-        f"T = {float(temperatures_K[worst]):.4g} K it changes like eta^({float(exponent[worst]):.2g}). {advice}",
-        UserWarning,
-        stacklevel=stacklevel,
+        f"T = {float(temperatures_K[worst]):.4g} K it changes like eta^({float(exponent[worst]):.2g}). {advice}"
     )
+    _warnings.warn(text, UserWarning, stacklevel=stacklevel)
+    return text
 
 
 def _largest_frequency(omegas: Any) -> float:
@@ -2095,6 +2096,21 @@ class FiniteTDynamicsResult:
     # With a default broadening: the weak coupling that decides the relaxation rates (`_EnergyScales.slow`), for the warning of `compute_nmr_t1`.
     _slow_coupling_meV: float | None = None
 
+    @property
+    def _eta_of_the_rates(self) -> float:
+        """Broadening [meV] of the rates of the run, or that of the spectrum if the run was made without a rate."""
+        return float(self.eta_broadening_meV if self.nmr_eta_broadening_meV is None else self.nmr_eta_broadening_meV)
+
+    def _tensor_spectrum_of_the_rates(self, omegas_meV: Sequence[float], ratio: float = 1.0) -> np.ndarray | None:
+        """
+        `S_{ab}(q, w; T)` at the given frequencies with `ratio` times the broadening of the rates, shape `(n_T, 3, 3, n_q, n_omega)`; None if
+        the run has no 3 x 3 time functions. The broadening is that of `compute_nmr_t1`.
+        """
+        if self.wightman_tensor_qt is None:
+            return None
+        eta = ratio * self._eta_of_the_rates
+        return _tensor_spectrum(self.wightman_tensor_qt, self.times_meV_inv, np.asarray(omegas_meV, dtype=np.float64), eta)
+
     def compute_nmr_t1(
         self,
         isotope: str = "63Cu",
@@ -2224,7 +2240,7 @@ class FiniteTDynamicsResult:
                     "incomplete or non-commensurate q-vector list without real-space spacetime correlators "
                     "covering all coupled sites."
                 )
-        eta = self.eta_broadening_meV if self.nmr_eta_broadening_meV is None else self.nmr_eta_broadening_meV
+        eta = self._eta_of_the_rates
         out = _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
             omegas_meV=self.omegas_meV,
@@ -2473,6 +2489,20 @@ def _wightman_time_to_frequency_spectra(
     return gw_sym, sqw_comp, chi_im, chi_sum_emu, kms_err
 
 
+def _tensor_spectrum(wightman_tensor_qt: np.ndarray, times_meV_inv: np.ndarray, omegas_meV: np.ndarray, eta_meV: float) -> np.ndarray:
+    """
+    `S_{ab}(q, w; T)` of shape `(n_T, 3, 3, n_q, n_omega)`, Hermitian and positive semidefinite, from `C_{ab}(q, t >= 0; T)` of shape
+    `(n_T, 3, 3, n_q, n_times)` with the Gaussian broadening `eta_meV`.
+    """
+    n_st = int(times_meV_inv.size)
+    step = np.full(n_st, float(times_meV_inv[1] - times_meV_inv[0]) if n_st > 1 else 0.5, dtype=np.float64)
+    if n_st > 1:
+        step[[0, -1]] *= 0.5
+    window = np.exp(-0.5 * (eta_meV * times_meV_inv) ** 2) * step
+    one_sided = np.einsum("tabqs,sw->tqwab", wightman_tensor_qt * window, np.exp(1j * np.outer(times_meV_inv, omegas_meV)))
+    return _project_hermitian_3x3_psd(one_sided + np.swapaxes(one_sided.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
+
+
 def _wightman_tensor_time_to_frequency_spectra(
     *,
     wightman_tensor_qt: np.ndarray,  # (n_T, 3, 3, n_q, n_steps + 1) complex128
@@ -2496,7 +2526,7 @@ def _wightman_tensor_time_to_frequency_spectra(
     half-endpoint trapezoidal Fourier integral — strictly Hermitian at every `(T, q, w)` and
     projected onto 3x3 Hermitian positive-semidefinite matrices `S(q, w; T) >= 0`!
     """
-    n_t, _, _, n_q, n_st = wightman_tensor_qt.shape
+    n_t, _, _, n_q, _ = wightman_tensor_qt.shape
 
     neg_q_idx = np.arange(n_q, dtype=np.int64)
     found_neg_q = np.zeros(n_q, dtype=bool)
@@ -2519,34 +2549,15 @@ def _wightman_tensor_time_to_frequency_spectra(
             "and wightman_tensor_neg_qt was not provided."
         )
 
-    win = np.exp(-0.5 * ((eta_meV * times_meV_inv) ** 2))
-    dt = float(times_meV_inv[1] - times_meV_inv[0]) if n_st > 1 else 1.0
-    trap_w = np.full(n_st, 2.0 * dt, dtype=np.float64)
-    trap_w[0] = dt
-    if n_st > 1:
-        trap_w[-1] = dt
-    w_one = 0.5 * win * trap_w  # (n_st,)
-
-    exp_pos = np.exp(+1j * np.outer(times_meV_inv, omegas_meV))  # (n_st, n_w)
-    exp_neg = np.conj(exp_pos)
-    wt_win = wightman_tensor_qt * w_one[None, None, None, None, :]
-    f_ab = np.einsum("tabqs,sw->tqwab", wt_win, exp_pos)
-    s_raw_tqw33 = f_ab + np.swapaxes(f_ab.conj(), -1, -2)
-    s_psd_tqw33 = _project_hermitian_3x3_psd(s_raw_tqw33)
-    sqw_ten = s_psd_tqw33.transpose(0, 3, 4, 1, 2)  # (n_T, 3, 3, n_q, n_w)
+    sqw_ten = _tensor_spectrum(wightman_tensor_qt, times_meV_inv, omegas_meV, eta_meV)
 
     # Full 3x3 dissipative susceptibility tensor:
     # chi''_{ab}(q, +w; T) = 0.5 * [S_{ab}(q, +w; T) - S_{ba}(-q, -w; T)]
     if wightman_tensor_neg_qt is not None:
-        wt_neg_win = wightman_tensor_neg_qt * w_one[None, None, None, None, :]
-        f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_neg_win, exp_neg)
-        s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
-        sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)
+        sqw_neg = _tensor_spectrum(wightman_tensor_neg_qt, times_meV_inv, -omegas_meV, eta_meV)
     else:
-        f_ab_neg = np.einsum("tabqs,sw->tqwab", wt_win, exp_neg)
-        s_psd_neg = _project_hermitian_3x3_psd(f_ab_neg + np.swapaxes(f_ab_neg.conj(), -1, -2)).transpose(0, 3, 4, 1, 2)
-        sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)[:, :, :, neg_q_idx, :]
-    chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg_qw)
+        sqw_neg = _tensor_spectrum(wightman_tensor_qt, times_meV_inv, -omegas_meV, eta_meV)[:, :, :, neg_q_idx, :]
+    chi_im_ten = 0.5 * (sqw_ten - np.swapaxes(sqw_neg, 1, 2))
 
     # Real symmetric 3x3 static isothermal Kubo susceptibility tensor at q = 0
     q_norms = np.linalg.norm(q_vectors, axis=1)

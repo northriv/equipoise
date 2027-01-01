@@ -123,6 +123,7 @@ class TestRelaxationRates(unittest.TestCase):
             (custom(5, leg(0) + [(3, 4, 0.1)]), 0.1, 2.0),  # but not the fifth spin
             (custom(6, leg(0) + [(4, 5, 2.0), (3, 4, 0.1)]), 0.1, 2.0),  # nor a pair of spins beside them
             (SpinModelSpec("tj_lattice", l1=4, l2=1, t=1.0, J=0.4), 1.0, 1.0),
+            (SpinModelSpec("tj_lattice", l1=4, l2=1, t=0.2, J=0.5), 0.5, 0.5),  # of a bond of two terms, the stronger one
             (SpinModelSpec("tj_lattice", n_sites=4, custom_hoppings=[(0, 1, 1.0), (1, 2, 0.2), (2, 3, 1.0)], J=0.0), 0.2, 1.0),
             (custom(2, []), 0.0, 0.0),
         )
@@ -134,6 +135,20 @@ class TestRelaxationRates(unittest.TestCase):
         turned = np.array([[2.0, 1.0, 2.0], [-2.0, 2.0, 1.0], [-1.0, -2.0, 2.0]]) / 3.0  # a rotation of the axes of spin 0 only
         bond = turned @ np.diag([0.3, 0.3, 2.0])
         self.assertAlmostEqual(scales_of(custom(3, [(0, 1, bond), (1, 2, np.diag([0.3, 0.3, 2.0]))])).slow, 0.3, places=9)
+        # An exchange of ions may contain a field of one ion on the other: it is no coupling. XX with 1 meV, ZZ with 0.3 meV, and such a field.
+        x, _, z = ref.spin_matrices(1)
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        shifted = np.kron(x, x) + 0.3 * np.kron(z + np.eye(2), z + np.eye(2))
+        lattice = eq.LocalMultipletExpansion(ion, d_keep=2, num_sites=2, bonds=[(0, 1, "pair")], bond_exchange_ops_meV={"pair": shifted})
+        extracted = lattice.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
+        self.assertAlmostEqual(thermo_dynamics._slow_coupling_of_low_levels(extracted), 0.3, places=9)
+        # Four low levels: J is that of J S_i.S_j for the spin 3/2. The quartet of Ce3+ in a cubic field, as such a spin.
+        quartet = eq.solve_single_ion({"shell": "4f1", "crystal_field": {"B40": -0.5, "B44": -2.5}})
+        self.assertLess(np.ptp(quartet.energies_meV[:4]), 1.0e-9)
+        product = sum(np.kron(a, a) for a in ref.spin_matrices(3))
+        chain = dict(d_keep=4, num_sites=3, bonds=[(0, 1, "strong"), (1, 2, "weak")], bond_exchange_ops_meV={"strong": 10.0 * product, "weak": 0.5 * product})
+        extracted = eq.LocalMultipletExpansion(quartet, **chain).to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
+        self.assertAlmostEqual(thermo_dynamics._slow_coupling_of_low_levels(extracted), 0.5, places=9)
 
     def test_grid_for_a_rate(self):
         """Window, step and broadenings for a largest coupling of 40 meV and a weak one."""
@@ -231,6 +246,87 @@ class TestRelaxationRates(unittest.TestCase):
         result, seen = solve("exact", pairs, 20.0, nv_standoff_angstrom=50.0, q_vectors=[[0.5], [-0.5]])
         self.assertAlmostEqual(result.nmr_eta_broadening_meV, 2.6 / 8.0, delta=2.0e-3)
         self.assertEqual(sum(SET_BY_ETA in text for text in seen), 1)  # pairs have sharp levels
+
+
+class TestBridgeOfASensorAndANucleus(unittest.TestCase):
+    """`evaluate_defect_relaxometry_and_nmr_bridge`: both rates from S(q, w) at their frequencies, with the broadening that rates need."""
+
+    def bridge(self, source, temperature=None, **options):
+        """Rates of the sensor and of the nucleus [1/s], the warnings of the result, and all warnings."""
+        more = {} if temperature is None else {"temperatures_K": (temperature,)}
+        quick = dict(wait_times_us=[0.0, 1.0], cw_freqs_MHz=[2870.0], standoff_distance_angstrom=5.0)
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            out = eq.evaluate_defect_relaxometry_and_nmr_bridge(source, **{**quick, **more, **options})
+        rates = np.array([out["sensor_stray_field_t1_rate_per_s"][0], out["nmr_inv_t1_per_s"][0]])
+        self.assertAlmostEqual(1.0e6 * out["sensor_stray_field_t1_rate_per_us"][0] / rates[0], 1.0, places=12)
+        return rates, out["warnings"], [str(w.message) for w in seen]
+
+    def test_a_locked_pair_only_dilutes_the_rates(self):
+        """A chain of four with J = 1 meV, alone and beside a pair that 60 meV lock into a singlet: 4 / 6 of the rates."""
+        sites = [[float(i), 0.0, 0.0] for i in range(6)]
+        bonds = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)]
+        alone = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=bonds, site_positions=sites[:4])
+        both = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds + [(4, 5, 60.0)], site_positions=sites)
+        mesh = [[2.0 * math.pi * k / 8, 0.0, 0.0] for k in range(-4, 5)]
+        area = {"site_area_angstrom2": 14.44}
+        stored = [solve("exact", spec, 20.0, q_vectors=mesh, **NMR)[0] for spec in (alone, both)]
+        rates = [self.bridge(result, **area)[0] for result in stored]
+        np.testing.assert_allclose(rates[1], rates[0] * 4.0 / 6.0, rtol=2.0e-3)
+        # The frequencies that were asked for do not matter (but for the step, which follows them): zero and that of the sensor are far away.
+        far = solve("exact", both, 20.0, q_vectors=mesh, omegas_meV=[5.0, 6.0], **NMR)[0]
+        np.testing.assert_allclose(self.bridge(far, **area)[0], rates[1], rtol=1.0e-3)
+        # A specification gives the rates of its own run.
+        np.testing.assert_allclose(self.bridge(both, 20.0, **area)[0], self.bridge(solve("exact", both, 20.0, **NMR)[0], **area)[0], rtol=1.0e-9)
+        # Negative control: with the broadening of the spectrum, which follows the strong pair, both rates are far too small, and are named.
+        without_a_rate = solve("exact", both, 20.0, q_vectors=mesh)[0]
+        wide, named, _ = self.bridge(without_a_rate, **area)
+        self.assertTrue(np.all(wide < 0.1 * rates[1]), wide / rates[1])
+        for name in ("sensor", "nucleus"):
+            self.assertTrue(any(f"Relaxation of the {name}" in text and SET_BY_ETA in text for text in named), named)
+
+    def test_the_rates_scale_with_the_couplings(self):
+        """All energies times 10 (also k_B T and the frequency of the sensor): the rates are 10 times smaller."""
+        ring = dict(family="heisenberg_xyz_chain", n_sites=6, boundary="periodic")
+        one, ten = (self.bridge(SpinModelSpec(**ring, J=j), 20.0 * j, sensor_freq_GHz=2.87 * j)[0] for j in (1.0, 10.0))
+        np.testing.assert_allclose(10.0 * ten, one, rtol=1.0e-6)
+
+    def test_warning_is_measured(self):
+        """Far above a small cluster only its conserved total spin counts: a sharp line, whose height is that of the broadening."""
+        ring = SpinModelSpec("heisenberg_xyz_chain", n_sites=8, boundary="periodic", J=1.0)
+        for distance, warned in ((25.0, True), (5.0, False)):
+            _, named, seen = self.bridge(ring, 2.0 / KB, standoff_distance_angstrom=distance)
+            self.assertEqual(any("Relaxation of the sensor" in text for text in named), warned, named)
+            self.assertEqual(any("Relaxation of the sensor" in text for text in seen), warned, seen)
+            self.assertFalse(any("Relaxation of the nucleus" in text for text in named), named)
+        given = solve("exact", ring, 2.0 / KB, eta_broadening_meV=0.3, **NMR)[0]
+        self.assertFalse(any(SET_BY_ETA in text for text in self.bridge(given, standoff_distance_angstrom=25.0)[1]))
+
+    def test_a_result_with_a_spectrum_only(self):
+        """A lattice of ions keeps no time functions. The broadening of its spectrum follows the crystal-field levels."""
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        doublet = [np.pad(m, (0, 2)) for m in ref.spin_matrices(1)]  # the lowest two of four levels
+        lattice = eq.LocalMultipletExpansion(
+            ion,
+            d_keep=4,
+            num_sites=3,
+            bonds=[(0, 1, "nn"), (1, 2, "nn")],
+            bond_exchange_ops_meV={"nn": 0.5 * sum(np.kron(m, m) for m in doublet)},
+            site_positions=np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]),
+        )
+        common = dict(method="exact_lehmann", compute_dynamics=True, q_vectors=[[0.0, 0.0], [math.pi, 0.0], [-math.pi, 0.0]])
+        rates = []
+        for options, reason in (
+            ({"eta_broadening_meV": 0.1, "omegas_meV": [0.0, 0.0119]}, None),
+            ({"omegas_meV": [0.0, 0.0119]}, "its broadening is"),
+            ({"eta_broadening_meV": 0.1, "omegas_meV": [1.0, 2.0]}, "no frequency near these"),
+        ):
+            result = lattice.solve([10.0], **common, **options)
+            values, named, _ = self.bridge(result, site_area_angstrom2=14.44)
+            rates.append(values)
+            self.assertEqual(any("has only a spectrum" in text for text in named), reason is not None, named)
+            self.assertTrue(reason is None or any(reason in text for text in named), named)
+        self.assertTrue(np.all(rates[1] < 0.3 * rates[0]), rates)  # too small, as the warning says
 
 
 class TestStaticSusceptibility(unittest.TestCase):
