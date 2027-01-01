@@ -121,6 +121,7 @@ class TestRelaxationRates(unittest.TestCase):
             (custom(6, [(0, 1, 30.0), (1, 2, 30.0), (3, 4, 30.0), (4, 5, 30.0), (2, 3, 1.5)]), 1.5, 30.0),  # two groups of three
             (custom(8, leg(0) + leg(4) + rungs), 2.0, 2.0),  # two chains of four relax by themselves
             (custom(5, leg(0) + [(3, 4, 0.1)]), 0.1, 2.0),  # but not the fifth spin
+            (custom(6, leg(0) + [(4, 5, 2.0), (3, 4, 0.1)]), 0.1, 2.0),  # nor a pair of spins beside them
             (SpinModelSpec("tj_lattice", l1=4, l2=1, t=1.0, J=0.4), 1.0, 1.0),
             (SpinModelSpec("tj_lattice", n_sites=4, custom_hoppings=[(0, 1, 1.0), (1, 2, 0.2), (2, 3, 1.0)], J=0.0), 0.2, 1.0),
             (custom(2, []), 0.0, 0.0),
@@ -166,6 +167,7 @@ class TestRelaxationRates(unittest.TestCase):
         """The warning gives the exponent of the rate in the broadening, and comes only if the rate nearly follows the broadening."""
         cases = (  # number of spins, temperature [J], periodic, words of the warning
             (2, 5.0, False, "sharp levels of a small group"),
+            (3, 5.0, True, "sharp levels of a small group"),
             (4, 5.0, False, None),
             (8, 5.0, True, None),
             (6, 1.0, True, None),
@@ -175,10 +177,11 @@ class TestRelaxationRates(unittest.TestCase):
             spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=n, J=1.0, boundary="periodic" if periodic else "open")
             cluster = ref.SpinCluster(n, [(a, b, np.eye(3)) for a, b in ref.chain_bonds(n, periodic)])
             operators = [cluster.spin(i, a) for i in range(n) for a in range(2)]
-            narrow, broad = (spectrum(*cluster.eigh(), operators, t / KB, 8.0, eta, np.zeros(1))[0] for eta in (2.6 / 8.0, 1.25 * 2.6 / 8.0))
-            exponent = math.log(broad / narrow) / math.log(1.25)
-            self.assertEqual(abs(exponent) > 0.7, words is not None)
-            for route in ("exact", "symmetry", "gates") if n == 2 else ("exact", "symmetry"):
+            for route in ("exact", "symmetry") + (("gates",) if n == 2 else ()) + (("tpq",) if n == 3 and HAS_CPP else ()):
+                window = 6.0 if route == "tpq" else 8.0  # definition: the default windows for J = 1 meV; the broadening is 2.6 / window
+                narrow, broad = (spectrum(*cluster.eigh(), operators, t / KB, window, eta, np.zeros(1))[0] for eta in (2.6 / window, 3.25 / window))
+                exponent = math.log(broad / narrow) / math.log(1.25)
+                self.assertEqual(abs(exponent) > 0.7, words is not None)
                 with self.subTest(n=n, T=t, route=route):
                     sites = {"source_sites": "all"} if route == "exact" else {}
                     seen = [text for text in solve(route, spec, t / KB, **sites, **NMR)[1] if SET_BY_ETA in text]
