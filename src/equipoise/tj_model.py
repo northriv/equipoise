@@ -385,7 +385,7 @@ class TJLatticeModel(SpecificationNotes):
         from .lab import SolverRefusalError
 
         self.custom_mode = custom_hop_bonds is not None or custom_exchange_bonds is not None
-        self._complete_lattice: TJLatticeModel | None = None  # if this is what is left of it (`_mark_as_left`)
+        self._complete_lattice: TJLatticeModel | None = None  # the lattice or list of bonds that this is what is left of (`_mark_as_left`)
         if self.custom_mode:
             if n_sites_override is not None:
                 ns = int(n_sites_override)
@@ -740,8 +740,9 @@ class TJLatticeModel(SpecificationNotes):
 
     @property
     def lattice(self) -> "TJLatticeModel":
-        """The complete lattice if sites were removed from it, otherwise the model itself."""
-        return self._complete_lattice or self
+        """The complete lattice if sites were removed from it, otherwise the model itself, also if it is what is left of a list of bonds."""
+        of = self._complete_lattice
+        return self if of is None or of.custom_mode else of
 
     def _stated_couplings(self) -> Dict[str, float | None]:
         """The couplings of the (complete) lattice, those of the rungs of a ladder as they act. `None` for a list of bonds, which has them on each bond."""
@@ -762,7 +763,7 @@ class TJLatticeModel(SpecificationNotes):
     def sites_of_layers(self) -> List[List[int]]:
         """The sites of each layer, without removed ones."""
         n_layers = self.lattice.n_layers
-        sites = range(self.n_sites) if self._complete_lattice is None else self._orig_site_indices
+        sites = range(self.n_sites) if self.lattice is self else self._orig_site_indices
         return [[k for k, site in enumerate(sites) if site % n_layers == layer] for layer in range(n_layers)]
 
     def _density_of_layers(self, density: np.ndarray) -> Tuple[List[float | None], Dict[str, float | None]]:
@@ -785,7 +786,7 @@ class TJLatticeModel(SpecificationNotes):
 
     def intralayer_nn_bonds(self) -> List[Tuple[int, int, int, str]]:
         """Returns `(s_a, s_b, layer, direction in {'x', 'y'})` for structured lattices, also if sites were removed from them."""
-        if self._complete_lattice is not None:
+        if self.lattice is not self:
             return self._bonds_left(self.lattice.intralayer_nn_bonds())
         if self.custom_mode:
             return [(u, v, 0, "bond") for u, v, _ in self.hop_bonds]
@@ -831,7 +832,7 @@ class TJLatticeModel(SpecificationNotes):
           - For 1D chains (`ly == 1`): range-2 along `x` (`x -> x + 2`).
           - For 2D planes (`ly >= 2`): plaquette diagonals `(x +- 1, y + 1)`.
         """
-        if self._complete_lattice is not None:
+        if self.lattice is not self:
             return self._bonds_left(self.lattice.intralayer_nnn_bonds())
         if self.custom_mode:
             return []
@@ -880,7 +881,7 @@ class TJLatticeModel(SpecificationNotes):
 
     def interlayer_vertical_rungs(self) -> List[Tuple[int, int, int, int, int]]:
         """Returns `(s_low, s_high, x, y, low_layer)` for adjacent layers `(l, l + 1)`."""
-        if self._complete_lattice is not None:
+        if self.lattice is not self:
             return self._bonds_left(self.lattice.interlayer_vertical_rungs())
         if self.custom_mode or self.n_layers < 2:
             return []
@@ -991,8 +992,8 @@ class TJLatticeModel(SpecificationNotes):
         from .lab import SpinModelSpec
 
         of, sites = self, list(range(self.n_sites))  # the lattice, and which of its sites are here
-        if self._complete_lattice is not None and self._orig_site_indices == sorted(self._orig_site_indices):
-            of, sites = self._complete_lattice, self._orig_site_indices
+        if self.lattice is not self and self._orig_site_indices == sorted(self._orig_site_indices):
+            of, sites = self.lattice, self._orig_site_indices
         meta: Dict[str, Any] = dict(self.spec_metadata)
         if of._raw_site_potentials is not None:
             meta["onsite_potentials"] = list(of._raw_site_potentials)
@@ -1326,7 +1327,7 @@ class TJLatticeModel(SpecificationNotes):
             label=f"{self.label}_rcm",
         )
         perm_mod._has_explicit_positions = self._has_explicit_positions or not self.custom_mode
-        perm_mod._complete_lattice = None if self.lattice.custom_mode else self.lattice
+        perm_mod._complete_lattice = self._complete_lattice if self.custom_mode else self
         perm_mod._orig_site_indices = [self._orig_site_indices[old_i] for old_i in m2o]
         perm_mod.site_hz = np.asarray([float(self.site_hz[m2o[new_i]]) for new_i in range(n)], dtype=np.float64)
         perm_mod.dm_left_out, perm_mod.spin_frame = self.dm_left_out, self.spin_frame

@@ -1634,9 +1634,7 @@ class SpinModelSpec:
             )
             compacted_tj._has_explicit_positions = placed
             compacted_tj.site_hz = np.asarray(base_m.site_hz, dtype=np.float64)[act_sites].copy()
-            compacted_tj._orig_site_indices = list(act_sites)
-            if not was_custom:
-                compacted_tj._mark_as_left(base_m, act_sites)
+            compacted_tj._mark_as_left(base_m, act_sites)
             return compacted_tj
 
         custom_tj = bool(meta.get("custom_tj_mode", False)) or self.custom_hoppings is not None or self.custom_bonds is not None

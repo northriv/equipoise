@@ -2386,6 +2386,7 @@ def run_tpq_dynamical_correlations(
     d_loc = ext.local_space.dim
 
     from .thermo_dynamics import (
+        _is_complete_reciprocal_mesh,
         _is_translation_invariant_cluster,
         _lattice_of,
         _read_q_vectors,
@@ -2472,6 +2473,11 @@ def run_tpq_dynamical_correlations(
                     if j_m not in seen_c:
                         seen_c.add(j_m)
                         calc_srcs_list.append(j_m)
+        elif not is_ti_tpq or not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_tpq):
+            raise ValueError(
+                "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an incomplete or non-commensurate q-vector list "
+                "without real-space correlators covering all coupled sites."
+            )
     calc_srcs = tuple(calc_srcs_list)
     n_calc_src = len(calc_srcs)
 

@@ -27,7 +27,7 @@ import exact_reference as ref  # noqa: E402
 
 import equipoise as eq  # noqa: E402
 from equipoise import SpinModelSpec, downfolding, resonance, thermo_dynamics  # noqa: E402
-from equipoise.lab import HAS_CPP  # noqa: E402
+from equipoise.lab import HAS_CPP, KitaevHyperhoneycomb3D  # noqa: E402
 from equipoise.symmetry import SymmetryReducedSolver, compute_ins_unpolarized_cross_section  # noqa: E402
 from test_wp64_dynamics_times import GAMMA_CU63, HBAR, KB  # noqa: E402
 
@@ -113,14 +113,15 @@ def rate_of_a_sensor(noise, area, moments_in_time):
 
 def rate_of_a_nucleus(places, moments_in_time, strength=1.0):
     """
-    1 / T1 [1/s] for a field along z: the mean over the `places` of a nucleus, each a list of `(site, A)` with a scalar coupling [T / mu_B] to the
-    moment of a site. `moments_in_time` is that of `rate_of_a_sensor`, in the axes of the field.
+    1 / T1 [1/s] for a field along z: the mean over the `places` of a nucleus, each a list of `(site, A)` with the coupling [T / mu_B] to the
+    moment of a site, a number or a tensor (field, moment). `moments_in_time` is that of `rate_of_a_sensor`, in the axes of the field.
     """
     rate = 0.0
     for place in places:
-        for i, a_i in place:
-            for j, a_j in place:
-                rate += a_i * a_j * sum(np.real(moments_in_time[3 * i + c, 3 * j + c]) for c in (0, 1)) / len(places)
+        across = [(i, (a * np.eye(3))[:2] if np.ndim(a) == 0 else np.asarray(a)[:2]) for i, a in place]
+        for i, a_i in across:
+            for j, a_j in across:
+                rate += float(np.sum((a_i.T @ a_j) * np.real(moments_in_time[3 * i : 3 * i + 3, 3 * j : 3 * j + 3]))) / len(places)
     return 0.5 * (GAMMA_CU63 * strength) ** 2 * HBAR * rate
 
 
@@ -233,33 +234,75 @@ class TestFieldAtTheSensor(unittest.TestCase):
         dimers = [(i, i + 1, 1.0 if i % 2 == 0 else 0.4) for i in range(5)]
         wide, uneven = [[1.3 * i] for i in range(6)], [[2.0 * (i // 2) + 0.8 * (i % 2)] for i in range(6)]
         around, far = dimers + [(5, 0, 0.4)], [(i, j, -1.0 / (j - i) ** 3) for j in range(6) for i in range(j)]
-        rows = (  # positions, bonds, what the specification says of the periods, and the periods
-            ("ring of equal distances", wide, ring, {}, [[7.8, 0.0]]),
-            ("open chain of pairs", uneven, dimers, {}, []),
-            ("open chain with a coupling of all pairs", [[float(i)] for i in range(6)], far, {}, []),
-            ("ring of pairs", uneven, around, {"metadata": {"periodic_vectors": [[6.0]]}}, [[6.0, 0.0]]),
+        rows = (  # positions, bonds, what the specification says of the periods, the periods, and the mean distance of the sites and of the chains
+            ("ring of equal distances", wide, ring, {}, [[7.8, 0.0]], 1.3),
+            ("open chain of pairs", uneven, dimers, {}, [], 1.0),
+            ("open chain with a coupling of all pairs", [[float(i)] for i in range(6)], far, {}, [], 1.0),
+            ("ring of pairs", uneven, around, {"metadata": {"periodic_vectors": [[6.0]]}}, [[6.0, 0.0]], 1.0),
         )
-        for name, sites, bonds, more, periods in rows:
+        for name, sites, bonds, more, periods, apart in rows:
             with self.subTest(name):
                 run = solve(SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds, site_positions=sites, **more), temperature)
                 cluster = ref.SpinCluster(6, [pair(*b) for b in bonds])
-                own, other = self.own(run, cluster, sites, 6.0, distance, axis, temperature, periods, [] if periods else [[6.0, 0.0]])
+                own, other = self.own(run, cluster, sites, 6.0 * apart**2, distance, axis, temperature, periods, [] if periods else [[6.0, 0.0]])
                 found, _, told = bridge(run, distance, axis, self.SIDE)
                 self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
                 self.assertGreater(abs(other / own - 1.0), 0.05)  # negative control
                 self.assertFalse(any("periods are not known" in text for text in told), told)
-        # The ends of the last one are free if its periods are not given (this is told), or for given wave vectors that do not fit them. One with
-        # three decimals fits. A complete mesh of wave vectors also gives the period, if it makes the bond between the ends one like the others.
+        # The ends of the last one are free if its periods are not given (this is told). A complete mesh of wave vectors also gives the period, if it
+        # makes the bond between the ends one like the others.
         free = self.own(run, cluster, sites, 6.0, distance, axis, temperature, [])[0]
         given = dict(n_sites=6, custom_bonds=bonds, site_positions=sites)
         unknown = solve(SpinModelSpec("custom_spin_lattice", **given), temperature)
-        between, rounded = (solve(SpinModelSpec("custom_spin_lattice", **given, **more), temperature, q_vectors=[[q]]) for q in (0.3, 1.047))
         meshes = ([[2.0 * math.pi * k / n] for k in range(n)] for n in (6, 7))
         right, wrong = (solve(SpinModelSpec("custom_spin_lattice", **given), temperature, q_vectors=mesh) for mesh in meshes)
-        for source, expected, count in ((unknown, free, 1), (between, free, 0), (rounded, own, 0), (right, own, 0), (wrong, free, 1)):
+        for source, expected, count in ((unknown, free, 1), (right, own, 0), (wrong, free, 1)):
             found, _, told = bridge(source, distance, axis, self.SIDE)
             self.assertAlmostEqual(found / expected, 1.0, delta=2.0e-3)
             self.assertEqual(sum("periods are not known" in text for text in told), count, told)
+
+    def test_wave_vectors_of_a_plot(self):
+        """
+        The wave vectors that a run is asked for do not change the field of its moments: those of a path between the corners of the zone do not fit
+        the periods of the cluster. Negative control: with free ends the rate is another one.
+        """
+        corners = np.array([[0.0, 0.0], [2.0 * math.pi, 2.0 * math.pi / S3], [8.0 * math.pi / 3.0, 0.0], [0.0, 0.0]]) / 2.0
+        path = np.concatenate([a + (b - a) * np.arange(5)[:, None] / 5.0 for a, b in zip(corners, corners[1:])])
+        ring = {"n_sites": 6, "J": 1.0, "metadata": {"periodic_vectors": [[6.0]]}}
+        ring |= {"custom_bonds": [(i, (i + 1) % 6, 1.0) for i in range(6)], "site_positions": [[2.0 * (i // 2) + 0.8 * (i % 2)] for i in range(6)]}
+        for spec, lists, distance in (
+            (SpinModelSpec("triangular_2d", l1=3, l2=2, J=1.0, bc_x="periodic", bc_y="periodic"), (path, path[:1], path[3:4]), 8.0),
+            (SpinModelSpec("custom_spin_lattice", **ring), (np.linspace(0.0, math.pi, 9)[:, None], [[0.3]], [[1.047]]), 20.0),
+        ):
+            run = solve(spec, 8.0)
+            expected = bridge(run, distance, (0.0, 0.3, 1.0), self.SIDE)
+            for chosen in lists:
+                with self.subTest(family=spec.family, wave_vectors=len(chosen)):
+                    found = bridge(solve(spec, 8.0, q_vectors=chosen), distance, (0.0, 0.3, 1.0), self.SIDE)
+                    self.assertAlmostEqual(found[0] / expected[0], 1.0, delta=1.0e-9)
+                    self.assertEqual(sum("too coarse" in text for text in found[2]), 1)  # the periods of the cluster are short, whatever the list
+            free = dataclasses.replace(run, _lattice=run._lattice._replace(periodic=(False, False)))
+            self.assertGreater(abs(bridge(free, distance, (0.0, 0.3, 1.0), self.SIDE)[0] / expected[0] - 1.0), 0.2)
+
+    def test_units_of_the_positions(self):
+        """
+        Site positions in angstrom with the lattice constant 1, and the same ones in units of their distance: one layer, one rate. Its area comes
+        from the positions, not from the default wave vectors, which know nothing about their unit.
+        """
+        pairs = [(i, j) for i in range(6) for j in range(i) if abs(i // 2 - j // 2) + abs(i % 2 - j % 2) == 1]
+        square, chain = [[float(i // 2), float(i % 2)] for i in range(6)], [[float(i)] for i in range(6)]
+        for name, sites, bonds in (("square", square, pairs), ("chain", chain, [(i, i + 1) for i in range(5)])):
+            rates = []
+            for unit in (1.0, 3.0, 3.8):
+                shown = (np.array(sites) * unit).tolist()
+                spec = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=[(*b, 1.0) for b in bonds], site_positions=shown)
+                rates.append(bridge(solve(spec, 8.0), 5.0, (0.2, -0.5, 0.7), 3.8 / unit)[0])
+            with self.subTest(name):
+                np.testing.assert_allclose(rates, rates[0], rtol=1.0e-9)
+                cluster = ref.SpinCluster(6, [(*b, np.eye(3)) for b in bonds])
+                sites = np.array(sites) * 3.8 / self.SIDE
+                given = (6.0 * (3.8 / self.SIDE) ** 2, 5.0, (0.2, -0.5, 0.7), 8.0, [])
+                self.assertAlmostEqual(rates[0] / self.own(solve(spec, 8.0), cluster, sites, *given)[0], 1.0, delta=2.0e-3)
 
     def test_removed_sites(self):
         """A removed site takes its moment away, not its area. Negative control: the rate for the area of the other sites."""
@@ -279,6 +322,33 @@ class TestFieldAtTheSensor(unittest.TestCase):
                 self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
                 self.assertGreater(abs(found / (own * 6.0 / 5.0) - 1.0), 0.1)
 
+    def test_hoppings_from_a_list(self):
+        """
+        A ring of t-J sites that is given as a list of bonds, whole and with a removed site: its ends are joined, and the removed site keeps its area.
+        Negative controls: free ends, and the area of the sites that are left.
+        """
+        ring, distance, axis, temperature = [(i, (i + 1) % 3) for i in range(3)], 10.0, (0.3, 0.0, 1.0), 12.0
+        given = {"n_sites": 3, "custom_hoppings": [(*b, 0.8) for b in ring], "custom_bonds": [(*b, 0.5) for b in ring], "mu": 0.3}
+        places = 1.5 * np.arange(3.0)[:, None]
+        for gone in ((), (1,)):
+            left = [i for i in range(3) if i not in gone]
+            modes, terms = {i: (2 * k, 2 * k + 1) for k, i in enumerate(left)}, []
+            for i, j in (b for b in ring if not set(b) & set(gone)):
+                terms += [term for s in (0, 1) for term in ref.hop(modes[i][s], modes[j][s], -0.8)]
+                terms += ref.exchange(modes[i], modes[j], 0.5) + ref.density_density(modes[i], modes[j], -0.125)
+            terms += [(-0.3, ref.number(m)) for i in left for m in modes[i]]
+            fock = ref.FockModel(2 * len(left), terms, lambda n: all(n[2 * k] + n[2 * k + 1] < 2 for k in range(len(n) // 2)))
+            cluster = SimpleNamespace(eigh=fock.eigh, spin=lambda k, a: fock.operator(ref.fermion_spin(*modes[left[k]], a)))
+            spec = SpinModelSpec("tj_lattice", site_positions=places.tolist(), vacancy_sites=gone, **given)
+            options = {"chi_cool": 9, "chi_dyn": 9, "eta_broadening_meV": 0.6, "t_max_meV_inv": 5.0, "dt_meV_inv": 0.25}
+            run = solve(spec, temperature, method="barthel_tfd", **options)
+            shapes = (3 * 1.5**2, distance, axis, temperature, [[4.5, 0.0]], [])
+            own, free = self.own(run, cluster, places[left], *shapes)
+            found = bridge(run, distance, axis, self.SIDE)[0]
+            with self.subTest(removed=gone):
+                self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
+                self.assertGreater(abs(free / own - 1.0), 0.05)
+
     def test_layers(self):
         """
         Two coupled layers, the upper one at the standoff distance: the field of the lower one is that at its own distance, and the correlations
@@ -291,11 +361,16 @@ class TestFieldAtTheSensor(unittest.TestCase):
         spec = SpinModelSpec("custom_spin_lattice", n_sites=8, custom_bonds=[(*b, 1.0) for b in pairs], site_positions=sites.tolist())
         run, cluster = solve(spec, temperature), ref.SpinCluster(8, [(*b, np.eye(3)) for b in pairs])
         found = bridge(run, distance, axis, self.SIDE, site_area_angstrom2=0.5 * self.SIDE**2)[0]  # a plane of 4 a^2 for 8 sites
+        self.assertAlmostEqual(bridge(run, distance, axis, self.SIDE)[0] / found, 1.0, delta=1.0e-9)
         given = (4.0, distance, axis, temperature, [])
         self.assertAlmostEqual(found / self.own(run, cluster, sites, *given)[0], 1.0, delta=2.0e-3)
         self.assertGreater(abs(found / self.own(run, cluster, sites * [1.0, 1.0, 0.0], *given)[0] - 1.0), 0.1)
+        # Sources in one of the layers alone do not stand for the other one.
+        _, _, told = bridge(solve(spec, temperature, source_sites=[4, 5, 6, 7]), distance, axis, self.SIDE)
+        self.assertEqual(sum("Repeat the run with source_sites='all'" in text for text in told), 1, told)
+        upright = {"custom_bonds": [(0, 1, 1.0), (2, 3, 1.0), (0, 2, 1.0), (1, 3, 1.0)], "site_positions": sites[[0, 1, 4, 5]].tolist()}
         with self.assertRaisesRegex(ValueError, "several layers, and its area is not known. Pass explicit site_area_angstrom2"):
-            bridge(run, distance, axis, self.SIDE)
+            bridge(solve(SpinModelSpec("custom_spin_lattice", n_sites=4, **upright), temperature), distance, axis, self.SIDE)
 
     def test_a_crystal(self):
         """Of a cluster that repeats itself across the plane the rate counts one period, and a warning says so."""
@@ -312,6 +387,13 @@ class TestFieldAtTheSensor(unittest.TestCase):
             own = self.own(run, cluster, sites, 3.0, distance, axis, temperature, [v[:2] for v in periods[:2]])[0]
             self.assertAlmostEqual(found / own, 1.0, delta=2.0e-3)
             self.assertEqual(sum("one period of this cluster across the plane" in text for text in told), count - 2, told)
+        # In a model that knows its translations one source site stands for its copies, in the upper and in the lower layer.
+        for source in (0, 4):
+            single = solve(spec, temperature, source_sites=[source])
+            for translations in (True, False):
+                found, _, told = bridge(dataclasses.replace(single, _is_ti_cluster=translations), distance, axis, self.SIDE)
+                self.assertEqual(abs(found / own - 1.0) < 2.0e-3, translations)
+                self.assertEqual(sum("Repeat the run with source_sites='all'" in text for text in told), int(not translations), told)
 
 
 class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
@@ -362,6 +444,32 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
         # Very close to the layer the rate is the sum over single sites. Every second wave vector has only the mean of S(r) and S(r + 3).
         told = self.rates(solve(spec, 8.0, q_vectors=mesh[::2]), 0.4)[1][0]
         self.assertTrue(any("errors of up to 50 % of a single site" in text for text in told), told)
+
+    def test_default_wave_vectors_of_ions(self):
+        """
+        The mean of S(q) cos(q r) over the default wave vectors is the sum of the correlations of the ions r apart, in a ring also of those next
+        to the bond that closes it. Negative control: the eight wave vectors of a row for a ring, and the five of a ring for a row.
+        """
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        exchange, temperature, eta, spins = 0.4 * np.eye(3), 1.5, 0.1, ref.spin_matrices(1)
+        given = {"d_keep": 2, "num_sites": 5, "bond_exchange_ops_meV": {"near": sum(0.4 * np.kron(x, x) for x in spins)}}
+        apart = np.subtract.outer(np.arange(5), np.arange(5))
+        for ring in (True, False):
+            bonds = [(i, (i + 1) % 5) for i in range(5 if ring else 4)]
+            lattice = eq.LocalMultipletExpansion(ion, bonds=[(*b, "near") for b in bonds], **given)
+            moment = np.real([[np.trace(m @ x) * 2.0 for x in spins] for m in lattice.moment_ops_keep_muB])  # of a doublet: m = moment . s
+            cluster = ref.SpinCluster(5, [(*b, exchange) for b in bonds])
+            moments = [sum(moment[a, b] * cluster.spin(j, b) for b in range(3)) for j in range(5) for a in range(3)]
+            own = np.real(correlations(cluster.eigh(), moments, temperature, 10.0 / eta, eta, 0.0)).reshape(5, 3, 5, 3)
+            own = np.array([np.sum(np.einsum("iaja->ij", own)[(apart % 5 if ring else apart) == r]) for r in range(3)]) / 5
+            other = {"q_vectors": 2.0 * math.pi / (8 if ring else 5) * np.arange(8 if ring else 5)[:, None]}
+            for options, fits in (({}, True), (other, False)):
+                with self.subTest(ring=ring, default=fits), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    options |= {"omegas_meV": [0.0, 1.0], "eta_broadening_meV": eta}
+                    run = lattice.solve([temperature], method="exact_lehmann", compute_dynamics=True, **options)
+                    found = np.cos(np.outer(np.arange(3), run.q_vectors[:, 0])) @ run.sqw_total[0, :, 0] / len(run.q_vectors)
+                    self.assertEqual(np.max(np.abs(found - own)) < 1.0e-6 * own[0], fits, (found, own))
 
     def test_broadening_of_a_spectrum(self):
         """A spectrum has the broadening of the largest coupling. Where weaker ones decide the rate this is told."""
@@ -458,32 +566,37 @@ class TestNuclei(unittest.TestCase):
 
     def test_ions(self):
         """
-        Rows and rings of ions, from their levels: a nucleus between two of them, and the field at a sensor. Negative control: the same nucleus
-        with one ion more at the free end of a row, or one less where a ring closes.
+        Rows and rings of ions, from their levels: a nucleus between two of them with two kinds of coupling, and the field at a sensor. One of the
+        rings consists of pairs in a magnetic field, whose mean moment relaxes nothing. Negative controls: the same nucleus with one ion more at
+        the free end of a row, or one less where a ring closes; the transposed coupling; no nucleus where the ring of pairs closes.
         """
         ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
         exchange, temperature, eta, side = np.diag([0.5, 0.3, 0.4]), 10.0, 0.3, 3.0
         spins = ref.spin_matrices(1)
         pair = sum(exchange[a, a] * np.kron(spins[a], spins[a]) for a in range(3))
-        between = [((-0.5,), 1.0), ((0.5,), 0.6)]
-        for n, ring in ((4, False), (4, True), (5, True)):
-            with self.subTest(ions=n, ring=ring):
+        tensor = np.array([[0.6, 0.0, 0.0], [0.4, 0.8, 0.0], [1.5, 0.3, 1.2]])
+        between = [((-0.5,), tensor), ((0.5,), 0.6)]
+        for n, ring, second, field in ((4, False, 1.0, (0.0, 0.0, 0.0)), (4, True, 3.0, (0.5, -1.0, 1.0)), (5, True, 1.0, (0.0, 0.0, 0.0))):
+            with self.subTest(ions=n, ring=ring, field=field):
                 bonds = [(i, (i + 1) % n) for i in range(n if ring else n - 1)]
-                given = {"d_keep": 2, "num_sites": n, "bonds": [(*b, "near") for b in bonds], "bond_exchange_ops_meV": {"near": pair}}
-                lattice = eq.LocalMultipletExpansion(ion, **given)
-                moment = np.array([[np.trace(m @ x) * 2.0 for x in spins] for m in lattice.moment_ops_keep_muB])  # of a doublet: m = moment . s
-                cluster = ref.SpinCluster(n, [(*b, exchange) for b in bonds])
+                given = {"d_keep": 2, "num_sites": n, "bonds": [(*b, ("one", "two")[b[0] % 2]) for b in bonds]}
+                given["bond_exchange_ops_meV"] = {"one": pair, "two": second * pair}
+                lattice = eq.LocalMultipletExpansion(ion, applied_field_cubic_T=field, **given)
+                moment = np.real([[np.trace(m @ x) * 2.0 for x in spins] for m in lattice.moment_ops_keep_muB])  # of a doublet: m = moment . s
+                strengths = [(*b, (1.0, second)[b[0] % 2] * exchange) for b in bonds]
+                cluster = ref.SpinCluster(n, strengths, ref.MU_B_MEV_PER_T * np.array(field) @ moment)
                 moments = [sum(moment[a, b] * cluster.spin(j, b) for b in range(3)) for j in range(n) for a in range(3)]
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     options = {"compute_dynamics": True, "nmr_isotope": "63Cu", "hyperfine_bonds": between, "eta_broadening_meV": eta}
                     run = lattice.solve([temperature], method="exact_lehmann", **options)
                 slow, fast = (correlations(cluster.eigh(), moments, temperature, 10.0 / eta, eta, w) for w in (0.0, SENSOR_MEV))
-                places = [[(i, 1.0), (j, 0.6)] for i, j in bonds]
+                places = [[(i, tensor), (j, 0.6)] for i, j in bonds]
                 own = rate_of_a_nucleus(places, slow)
-                wrong = rate_of_a_nucleus(places[:-1] + [places[-1][:1]] if ring else places + [[(n - 1, 1.0)]], slow)
                 self.assertAlmostEqual(run.nmr_inv_t1_s_inv[0] / own, 1.0, delta=1.0e-6)
-                self.assertGreater(abs(wrong / own - 1.0), 0.02)
+                end = places[:-1] if second != 1.0 else places[:-1] + [places[-1][:1]] if ring else places + [[(n - 1, tensor)]]
+                for wrong in (end, [[(i, tensor.T), (j, 0.6)] for i, j in bonds]):
+                    self.assertGreater(abs(rate_of_a_nucleus(wrong, slow) / own - 1.0), 0.02)
                 sensor, nucleus, _ = bridge(run, 6.0, (0.0, 0.2, 1.0), side, hyperfine_bonds=between)
                 self.assertAlmostEqual(nucleus / own, 1.0, delta=1.0e-6)
                 sites = side * np.array([[float(j), 0.0, 0.0] for j in range(n)])
@@ -492,6 +605,63 @@ class TestNuclei(unittest.TestCase):
         far = {"compute_dynamics": True, "nmr_isotope": "63Cu", "hyperfine_bonds": [((0.0,), 1.0), ((9.3,), 1.0)]}
         with self.assertRaisesRegex(ValueError, "No place in this lattice has an ion at the end of each of the hyperfine_bonds"):
             lattice.solve([temperature], method="exact_lehmann", **far)
+
+    def test_sensor_above_an_uneven_ring_of_ions(self):
+        """
+        Pairs of ions with an antisymmetric part of their exchange. A complete mesh of given wave vectors shows the period of the ring, otherwise its
+        ends are free, and this is told. Negative control: the sense of rotation of the moments reversed.
+        """
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        exchange, temperature, eta, side = np.array([[0.5, 0.0, 1.2], [0.0, 0.3, 0.0], [-1.2, 0.0, 0.4]]), 4.0, 0.3, 3.0
+        spins, places = ref.spin_matrices(1), [[0.0], [0.8], [2.0], [2.8]]
+        pair = sum(exchange[a, b] * np.kron(spins[a], spins[b]) for a in range(3) for b in range(3))
+        bonds = [(i, (i + 1) % 4) for i in range(4)]
+        given = {"d_keep": 2, "num_sites": 4, "bonds": [(*b, "one") for b in bonds], "bond_exchange_ops_meV": {"one": pair}}
+        lattice = eq.LocalMultipletExpansion(ion, site_positions=places, **given)
+        moment = np.real([[np.trace(m @ x) * 2.0 for x in spins] for m in lattice.moment_ops_keep_muB])  # of a doublet: m = moment . s
+        sites = side * np.pad(np.array(places), ((0, 0), (0, 2)))
+        rates = []
+        for tensor, periods in ((exchange, [np.array([4.0 * side, 0.0])]), (exchange, []), (exchange.T, [np.array([4.0 * side, 0.0])])):
+            cluster = ref.SpinCluster(4, [(*b, tensor) for b in bonds])
+            moments = [sum(moment[a, b] * cluster.spin(j, b) for b in range(3)) for j in range(4) for a in range(3)]
+            noise = field_noise(sites, 4.0, (1.0, 0.0, 1.0), periods)
+            rates.append(rate_of_a_sensor(noise, 4.0 * side**2, correlations(cluster.eigh(), moments, temperature, 10.0 / eta, eta, SENSOR_MEV)))
+        options = {"compute_dynamics": True, "nmr_isotope": "63Cu", "eta_broadening_meV": eta}
+        for mesh, own in (({"q_vectors": [[0.5 * math.pi * k] for k in range(4)]}, rates[0]), ({}, rates[1])):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                run = lattice.solve([temperature], method="exact_lehmann", **options, **mesh)
+            sensor, _, told = bridge(run, 4.0, (1.0, 0.0, 1.0), side)
+            self.assertAlmostEqual(sensor / own, 1.0, delta=2.0e-3)
+            self.assertEqual(sum("Bonds join the ends of this cluster" in text for text in told), int(not mesh), told)
+        for wrong in rates[1:]:
+            self.assertGreater(abs(wrong / rates[0] - 1.0), 0.05)
+
+    def test_no_place(self):
+        """
+        A nucleus with sites at distances that no place of an open chain has is refused by every route; two of them took a mean over wave vectors,
+        as if the chain were a ring. Control: in a longer chain it has places.
+        """
+        couplings = [((0.0,), 1.0), *(((float(x),), 0.5) for x in (-2, -1, 1, 2))]
+        routes = {
+            "exact": lambda spec, **options: solve(spec, 10.0, **options),
+            "times": lambda spec, **options: solve(spec, 10.0, method="barthel_tfd", chi_cool=8, chi_dyn=8, **options),
+            "TPQ": lambda spec, **options: eq.run_tpq_dynamical_correlations(spec, [10.0], n_samples=2, **options),
+            "sectors": lambda spec, **options: SymmetryReducedSolver(spec).solve_dynamical_correlations([10.0], **options),
+        }
+        for n in (4, 5):
+            spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=n, J=1.0, boundary="open")
+            for route, run in routes.items():
+                with self.subTest(route, sites=n), warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    if n == 5:
+                        self.assertGreater(run(spec, nmr_isotope="63Cu", hyperfine_bonds=couplings).nmr_inv_t1_s_inv[0], 0.0)
+                        continue
+                    with self.assertRaisesRegex(ValueError, "hyperfine_bonds"):
+                        run(spec, nmr_isotope="63Cu", hyperfine_bonds=couplings)
+                    if route == "exact":
+                        with self.assertRaisesRegex(ValueError, "hyperfine_bonds"):
+                            run(spec).compute_nmr_t1("63Cu", hyperfine_bonds=couplings)
 
     def test_further_sites_of_a_run(self):
         """
@@ -631,6 +801,75 @@ class TestLattices(unittest.TestCase):
                 np.testing.assert_allclose(np.reshape(lattice.periods, (-1, 2)), np.reshape(periods, (-1, 2)), atol=1.0e-12)
                 self.assertFalse(lattice.joined_ends)
 
+    def test_translations(self):
+        """The translations of the hyperhoneycomb lattice bring every bond to one of its kind, and the source sites of a run to all sites."""
+        for shape in ((2, 2, 2), (3, 2, 2)):
+            with self.subTest(shape=shape):
+                model, count = KitaevHyperhoneycomb3D(*shape), 4 * math.prod(shape)
+                spec = SpinModelSpec("hyperhoneycomb_3d", l1=shape[0], l2=shape[1], l3=shape[2])
+                positions, _, sources = thermo_dynamics._extract_lattice_geometry(spec, count)
+                copies = resonance._copies_by_translation(positions, thermo_dynamics._lattice_of(spec, count, 3).periods)
+                self.assertEqual(len(copies), math.prod(shape))
+                self.assertEqual(sorted(copies[:, list(sources)].ravel()), list(range(count)))
+                bonds = {(frozenset(b[:2]), b[2]) for b in model.bonds}
+                for copy in copies:
+                    self.assertEqual({(frozenset(int(copy[i]) for i in pair), kind) for pair, kind in bonds}, bonds)
+
+    def test_area_of_a_site(self):
+        """
+        The area for each site of pieces of lattices, in any unit, turned, with three decimals or with two layers, against that of their cell. Pieces
+        that do not show a lattice give none. Negative control: for the area of the default wave vectors all of them would have the area 1.
+        """
+
+        def piece(a, b, basis=((0.0, 0.0),), shape=(3, 2)):
+            return np.array([m * np.array(a) + n * np.array(b) + np.array(x) for m in range(shape[0]) for n in range(shape[1]) for x in basis])
+
+        triangular, honeycomb = ((1.0, 0.0), (0.5, 0.5 * S3)), ((S3, 0.0), (0.5 * S3, 1.5))
+        kagome, angle = ((0.0, 0.0), (0.5, 0.0), (0.25, 0.25 * S3)), 0.3
+        turn = np.array([[math.cos(angle), -math.sin(angle)], [math.sin(angle), math.cos(angle)]])
+        flat = (  # analytic: the area of the cell divided by its sites
+            ("square", piece((1.0, 0.0), (0.0, 1.0)), 1.0),
+            ("four sites", piece((1.0, 0.0), (0.0, 1.0), shape=(2, 2)), 1.0),
+            ("rectangular", piece((1.0, 0.0), (0.0, 2.0)), 2.0),
+            ("pairs", piece((2.0, 0.0), (0.0, 1.0), ((0.0, 0.0), (0.8, 0.0))), 1.0),
+            ("triangular", piece(*triangular), 0.5 * S3),
+            ("honeycomb", piece(*honeycomb, ((0.0, 0.0), (0.0, 1.0)), (2, 2)), 0.75 * S3),
+            ("kagome", piece(*triangular, kagome, (2, 2)), S3 / 6.0),
+            ("row", piece((1.3, 0.0), (0.0, 1.0), shape=(5, 1)), 1.69),
+            ("row of pairs", piece((2.0, 0.0), (0.0, 1.0), ((0.0, 0.0), (0.8, 0.0)), (3, 1)), 1.0),
+            ("row without an order", np.array([[0.0, 0.0], [1.0, 0.0], [2.3, 0.0], [2.9, 0.0], [4.4, 0.0]]), 1.21),
+        )
+        for name, sites, area in flat:
+            with self.subTest(name):
+                found = [resonance._area_from_the_positions(x) for x in (sites, np.round(3.8 * sites @ turn.T, 3), sites[::-1])]
+                np.testing.assert_allclose(found, [area, 3.8**2 * area, area], rtol=2.0e-3)
+        layers = np.array([[x + 0.5 * z, y + 0.5 * z, 0.6 * z] for z in range(2) for x in range(3) for y in range(2)])
+        self.assertAlmostEqual(resonance._area_from_the_positions(layers), 0.5, places=9)
+        without_order = np.array([[0.0, 0.0], [1.0, 0.1], [0.3, 1.2], [2.1, 1.0], [1.6, 2.4]])
+        for name, sites in (("upright", layers[np.isin(layers[:, 1], (0.0, 0.5))]), ("without an order", without_order)):
+            self.assertIsNone(resonance._area_from_the_positions(sites), name)
+        # A t-J lattice from a list of hoppings: a removed site has its place and its area.
+        square = 3.0 * piece((1.0, 0.0), (0.0, 1.0), shape=(2, 2))
+        hops = {"custom_hoppings": [(0, 1, 1.0), (1, 3, 1.0), (2, 3, 1.0), (0, 2, 1.0)], "custom_bonds": [(0, 1, 0.4)]}
+        for gone in ((), (3,)):
+            spec = SpinModelSpec("tj_lattice", n_sites=4, site_positions=square.tolist(), vacancy_sites=gone, **hops)
+            lattice, left = thermo_dynamics._lattice_of(spec, 4 - len(gone), 3), [i for i in range(4) if i not in gone]
+            self.assertEqual(lattice.sites, 4)
+            self.assertAlmostEqual(resonance._area_of_a_site(lattice, square[left], np.zeros((1, 2)), 2.0), 36.0, places=9)
+        # A ring without an order, whose length is known, with one and with two columns
+        uneven, line = np.array([0.0, 1.0, 2.3, 2.9]), np.array([0.6, 0.8])
+        for columns in (np.ones(1), line, np.array([0.6, 0.8, 0.0])):
+            known = thermo_dynamics._Lattice(4, (4.4 * columns,), (True,))
+            self.assertAlmostEqual(resonance._area_of_a_site(known, np.outer(uneven, columns), np.zeros((1, len(columns))), 2.0), 4.84, places=9)
+        ladder = thermo_dynamics._Lattice(8, np.array([[4.0, 0.0]]), (True,))  # one period, but two rows
+        self.assertAlmostEqual(resonance._area_of_a_site(ladder, piece((1.0, 0.0), (0.0, 1.5), shape=(4, 2)), np.zeros((1, 2)), 2.0), 6.0, places=9)
+        # A corner of a square lattice: the distances of neighbours and the default wave vectors, which hold nine zones for positions in angstrom.
+        corner, mesh = np.array([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0], [0.0, 2.0]]), 0.5 * math.pi * piece((1.0, 0.0), (0.0, 1.0), shape=(4, 4))
+        for unit in (1.0, 3.0):
+            self.assertAlmostEqual(resonance._area_of_a_site(thermo_dynamics._Lattice(5), unit * corner, mesh, 2.0), 4.0 * unit**2, places=9)
+        with self.assertRaisesRegex(ValueError, "pass explicit site_area_angstrom2"):
+            resonance._area_of_a_site(thermo_dynamics._Lattice(5), corner * [1.0, 2.3], mesh, 2.0)
+
     def test_three_sites_in_a_row(self):
         """The first and the last of three sites have a coupling of their own if it is weaker than the others, else they close a ring."""
         for strength, periods in ((1.0, [3.0]), (-1.0, [3.0]), (0.7, []), (-0.7, [])):
@@ -695,6 +934,11 @@ class TestRefusedInputs(unittest.TestCase):
             SymmetryReducedSolver(self.spec).solve_dynamical_correlations([10.0], **given)
         with self.assertRaisesRegex(ValueError, "not both"):
             run.compute_nmr_t1("63Cu", **both)
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        ions = eq.LocalMultipletExpansion(ion, d_keep=2, num_sites=2, bonds=[(0, 1, "near")], bond_exchange_ops_meV={"near": 0.1 * np.eye(4)})
+        for dynamics in (False, True):
+            with self.subTest(ions=True, dynamics=dynamics), self.assertRaisesRegex(ValueError, "not both"):
+                ions.solve([10.0], compute_dynamics=dynamics, **given)
         # In the material pipeline the one of the NMR settings belongs to the static field, and beside bonds only to it.
         choose = downfolding._couplings_of_a_relaxing_nucleus
         self.assertEqual(choose({}, both), {"hyperfine_bonds": both["hyperfine_bonds"], "hyperfine_T_per_muB": None})

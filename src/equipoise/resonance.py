@@ -2778,7 +2778,7 @@ def _weights_of_a_sensor(
     a, d = float(lattice_constant_angstrom), float(standoff_distance_angstrom)
     sites = np.pad(positions, ((0, 0), (0, 3 - positions.shape[1]))) * a
     plane, depth = sites[:, :2], np.max(sites[:, 2]) - sites[:, 2]
-    periods = [np.pad(v, (0, 3 - len(v))) * a for v in ([] if lattice.cut else lattice.periods)]
+    periods = [np.pad(v, (0, 3 - len(v))) * a for v in lattice.periods]
     repeated = [v[:2] for v in periods if abs(float(v[2])) < 1.0e-9 * float(np.linalg.norm(v))]
     remarks = []
     if len(repeated) < len(periods):
@@ -2958,11 +2958,17 @@ def _zone_of_a_mesh(
                         f"(max non-integer G.R/(2*pi) residual = {max_gr_err:.3f}); "
                         "pass explicit site_area_angstrom2."
                     )
+                turns = np.round(gr_vals)
+                # The zones of the lattice in the mesh: two of its neighbour vectors span one cell for each of them.
+                spanned = np.abs(np.outer(turns[0], turns[1]) - np.outer(turns[1], turns[0]))
+                zones = float(np.min(spanned[spanned > 0.5], initial=math.inf))
+                if inferred_area_dimless is None and math.isinf(zones):
+                    raise ValueError("The site positions do not show the area of the lattice for each site; pass explicit site_area_angstrom2.")
 
             if inferred_area_dimless is not None:
                 a_site = inferred_area_dimless * (a_lat * a_lat)
             else:
-                a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area))
+                a_site = float((4.0 * math.pi * math.pi) / max(1.0e-12, bz_area)) * (zones if bravais_vecs else 1.0)
         # Use the coarser axis spacing max(|v1|, |v2|) rather than geometric mean for coarse-mesh warning (V16-250)
         dq_mesh_step = max(float(np.linalg.norm(v1)), float(np.linalg.norm(v2)))
     return a_site, g1_vec, g2_vec, dq_cell, dq_mesh_step
@@ -3034,21 +3040,90 @@ def _kernels_of_a_mesh(
     return out, share, step, remarks
 
 
+def _copies_by_translation(positions: np.ndarray, periods: Sequence[np.ndarray]) -> np.ndarray:
+    """The site that each translation of a periodic cluster makes of each site: one translation in each row, the first one is zero."""
+    cell = np.array(periods, dtype=np.float64).reshape(len(periods), -1)[:, : positions.shape[1]]
+    inverse, copies = np.linalg.pinv(cell), []
+    for first in positions:
+        steps = (positions + first - positions[0])[:, None] - positions[None]
+        same = np.linalg.norm(steps - np.rint(steps @ inverse) @ cell, axis=2) < 1.0e-6 * float(np.max(np.abs(cell)))
+        if np.all(np.any(same, axis=1)):
+            copies.append(np.argmax(same, axis=1))
+    return np.array(copies)
+
+
+def _area_from_the_positions(positions: np.ndarray) -> float | None:
+    """
+    Area of the plane for each site of a cluster (its layers together), in the units of the positions, or None if they do not show it: the
+    smallest cell of a lattice that fits, divided by the number of sites in it. The translations of such a lattice bring every site to another
+    one or out of the cluster, and each of its two basis vectors joins a third of the sites. For a row of sites it is the square of their mean
+    distance: rows side by side, as far apart as their sites.
+    """
+    sites = np.pad(positions, ((0, 0), (0, 3 - positions.shape[1])))
+    apart = np.linalg.norm(sites[:, None] - sites[None], axis=2)
+    near = 0.02 * float(np.min(apart[apart > 1.0e-9], initial=math.inf))
+    if not math.isfinite(near):
+        return None
+    plane, same_height = sites[:, :2], np.abs(sites[:, None, 2] - sites[None, :, 2]) <= near
+    _, width, axes = np.linalg.svd(plane - np.mean(plane, axis=0))
+    if len(sites) == 2 or width[1] <= near:
+        if not np.all(same_height):
+            return None
+        beside = 50.0 * near  # a second row next to this one makes a cell of the length of one of its own
+        of_two_rows = _area_from_the_positions(np.concatenate([plane, plane + beside * axes[1]]))
+        return (float(np.ptp(plane @ axes[0])) / (len(sites) - 1) if of_two_rows is None else of_two_rows / beside) ** 2
+
+    steps = (plane[None] - plane[:, None])[same_height]
+    steps = np.unique(np.round(steps[np.linalg.norm(steps, axis=1) > near], 9), axis=0)
+    normals = np.unique(np.round(steps[:, ::-1] * [1.0, -1.0] / np.linalg.norm(steps, axis=1)[:, None], 6), axis=0)
+    touching = [np.sum(plane[on] @ normals.T > np.max(plane[on] @ normals.T, axis=0) - near, axis=0) for on in same_height]
+    normals = normals[np.max(touching, axis=0) > 1]  # those of the edges of the hull around the sites at the height of each site
+    normals = np.concatenate([normals, normals[:, ::-1] * [1.0, -1.0], np.eye(2), -np.eye(2)])
+    reach = np.array([np.max(plane[on] @ normals.T, axis=0) for on in same_height]) + near
+
+    def joined(step: np.ndarray) -> int:
+        return int(np.sum((np.linalg.norm(plane[:, None] + step - plane[None], axis=2) <= near) & same_height))
+
+    ahead = (steps[:, 0] > near) | ((np.abs(steps[:, 0]) <= near) & (steps[:, 1] > 0.0))
+    steps = np.array([step for step in steps[ahead] if 3 * joined(step) >= len(sites)]).reshape(-1, 2)
+    pairs = [(abs(float(a[0] * b[1] - a[1] * b[0])), float(a @ a + b @ b), i, j) for i, a in enumerate(steps) for j, b in enumerate(steps[:i])]
+    least = 0.8 * float(np.min(np.sum(steps * steps, axis=1), initial=math.inf))  # cell of a lattice without shorter translations: sqrt(3) / 2
+    for cell, _, i, j in sorted(pair for pair in pairs if pair[0] > least):
+        basis = np.array([steps[i], steps[j]])
+        number = plane @ np.linalg.inv(basis)
+        offsets = number[:, None] - number[None]
+        same = (np.linalg.norm((offsets - np.rint(offsets)) @ basis, axis=2) <= 2.0 * near) & same_height
+        first = np.flatnonzero(np.argmax(same, axis=1) == np.arange(len(sites)))  # one site of each kind
+        far = int(math.ceil(float(np.max(np.ptp(number, axis=0))))) + 1
+        shifts = np.array([(m, n) for m in range(-far, far + 1) for n in range(-far, far + 1)]) @ basis
+        inside = [np.sum(np.all((plane[k] + shifts) @ normals.T <= reach[k], axis=1)) for k in first]
+        if np.array_equal(inside, np.sum(same, axis=1)[first]):
+            return cell / len(first)
+    return None
+
+
 def _area_of_a_site(lattice: Any, positions: np.ndarray, q_vectors: np.ndarray, lattice_constant_angstrom: float) -> float:
     """Area of a layer for each of its sites [Angstrom^2], removed sites and the sites of all layers included, if the user does not give it."""
     a = lattice_constant_angstrom
-    if positions.shape[1] == 1:
-        return a * a  # a layer of chains side by side
     spans = [] if lattice.spans is None else [v[:2] for v in lattice.spans if np.all(np.abs(v[2:]) < 1.0e-9 * float(np.linalg.norm(v)))]
     if len(spans) == 2:
         return _reciprocal_basis_2d(*spans)[2] * a * a / lattice.sites
-    if positions.shape[1] >= 3 and float(np.ptp(positions[:, 2])) > 1.0e-6:
+    everywhere = positions if lattice.positions is None else lattice.positions
+    for span in spans:
+        length, beside = float(np.linalg.norm(span)), np.pad(everywhere - everywhere[0], ((0, 0), (0, 3 - everywhere.shape[1])))
+        beside[:, : len(span)] -= np.outer(beside[:, : len(span)] @ span, span) / length**2
+        if float(np.max(np.abs(beside))) < 1.0e-6 * length:  # a row, whose length is known: rows side by side, as far apart as their sites
+            return (length / lattice.sites * a) ** 2
+    area = _area_from_the_positions(everywhere)
+    if area is not None:
+        return area * a * a
+    if everywhere.shape[1] >= 3 and float(np.ptp(everywhere[:, 2])) > 1.0e-6:
         raise ValueError(
             "The sites of this lattice are in several layers, and its area is not known. Pass explicit site_area_angstrom2: the area of the "
             "cluster in the plane divided by the number of all its sites. Or give its periods as metadata['periodic_vectors']."
         )
     plane = np.unique(np.round(q_vectors[:, :2] / a, 9), axis=0)
-    return _zone_of_a_mesh(plane, a, positions, None)[0]
+    return _zone_of_a_mesh(plane, a, everywhere, None)[0]
 
 
 def _rates_of_a_sensor_and_a_nucleus(
@@ -3107,17 +3182,31 @@ def _rates_of_a_sensor_and_a_nucleus(
     positions, lattice = getattr(dyn, "_site_positions", None), getattr(dyn, "_lattice", None)
     if positions is not None and lattice is not None:
         positions = np.asarray(positions, dtype=np.float64)
-        sources = [int(x) for x in dyn._sources_of_the_rates]
+        sources = np.array([int(x) for x in dyn._sources_of_the_rates])
         area = _area_of_a_site(lattice, positions, q_vectors, a_lat) if site_area_angstrom2 is None else float(site_area_angstrom2)
+        # In a crystal that repeats itself across the plane the source sites stand for their copies in every layer.
+        depth = a_lat * (np.max(positions[:, 2]) - positions[:, 2]) if positions.shape[1] >= 3 else np.zeros(len(positions))
+        several = len(sources) < len(positions) and float(np.max(depth)) > 1.0e-6 * d
+        copies = np.arange(len(positions))[None]
+        if several and getattr(dyn, "_is_ti_cluster", False):
+            copies = _copies_by_translation(positions, lattice.periods)
         weights, step, remarks = _weights_of_a_sensor(
             positions,
             lattice,
-            sources,
+            sources if len(copies) == 1 else range(len(positions)),
             lattice_constant_angstrom=a_lat,
             standoff_distance_angstrom=d,
             nv_axis=nv_axis,
             area_per_moment_angstrom2=area * lattice.sites / len(positions),  # a removed site has an area, but no moment
         )
+        if len(copies) > 1:
+            weights = np.mean([weights[:, :, copy[:, None], copy[sources]] for copy in copies], axis=0)
+        seen = np.mean(np.exp(-depth[copies[:, sources]] / d)) / np.mean(np.exp(-depth / d))
+        if several and abs(seen - 1.0) > 0.03:
+            remarks.append(
+                "The source sites of this run are not at the same distances from the sensor as all of its sites. The rate of the sensor is that of the "
+                "source sites. Repeat the run with source_sites='all'."
+            )
         weights = np.einsum("ac,cdjs,bd->abjs", to_run, weights, to_run)
         found = dyn._rates_in_space(weights[None], (omega_sensor_meV,))
         if found is None:
@@ -3267,11 +3356,11 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
       - `b_ext_T` acts on the sensor alone, on its own axes (z along `nv_axis`).
       - `lattice_constant_angstrom` is the length of one unit of the site positions: for honeycomb lattices the distance of neighbours.
       - `site_area_angstrom2` is the area of the cluster in the plane divided by the number of its sites, where removed sites and the sites of
-        all layers count. Lattices of the package know it. A chain stands for a layer of independent chains, by default one lattice
-        constant apart.
+        all layers count. By default it comes from the lattice, or from own site positions that show a lattice. A chain stands for a layer of
+        independent chains, by default as far apart as their sites.
 
-    The periods of a lattice that is given by its own site positions come from `metadata["periodic_vectors"]`. If a run was given wave vectors
-    that do not fit a period, its ends are free in this direction, as they are for S(q) at these wave vectors.
+    The periods of a lattice that is given by its own site positions come from `metadata["periodic_vectors"]`. The wave vectors of a run do not
+    change the rate, except that a complete mesh of them can show periods that are not given.
     """
     from .open_system import OpticalCycleModel
     from .pulsed_odmr import build_t1_relaxometry_protocol, run_pulsed_protocol

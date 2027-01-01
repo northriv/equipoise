@@ -617,7 +617,7 @@ class _Lattice(NamedTuple):
     spans: np.ndarray | None = None  # one row for each direction: the vector from an end of the lattice to the other; None if they are not known
     periodic: Tuple[bool, ...] = ()  # whether the lattice repeats itself after this vector
     joined_ends: bool = False  # bonds join the ends of a lattice whose periods are not known
-    cut: bool = False  # the run was given wave vectors that do not fit the periods: its spectra are those of a cluster with free ends
+    positions: np.ndarray | None = None  # those of all sites, removed ones included, of a lattice with own positions
 
     @property
     def periods(self) -> List[np.ndarray]:
@@ -630,15 +630,10 @@ def _is_periodic(boundary: Any) -> bool:
 
 def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None = None) -> _Lattice:
     """
-    The lattice of a model, and whether `q_vectors` (only those that the user gave) fit its periods, also if they have three decimals. Lattices
-    with own site positions have the periods of `metadata["unit_cell_info"]` (`CrystalSpinGraph.from_unit_cell`) or `metadata["periodic_vectors"]`.
-    Without these a ring of equal distances shows its period, and any other lattice may have that for which `q_vectors` is a complete mesh.
+    The lattice of a model. Lattices with own site positions have the periods of `metadata["unit_cell_info"]` (`CrystalSpinGraph.from_unit_cell`)
+    or `metadata["periodic_vectors"]`. Without these a ring of equal distances shows its period, and any other lattice may have that for which
+    `q_vectors` (only those that the user gave) is a complete mesh.
     """
-    lattice = _lattice_of_a_model(spec, num_sites, spatial_dim, q_vectors)
-    return lattice._replace(cut=q_vectors is not None and not _all_q_commensurate_with_periods(q_vectors, lattice.periods, 2.5e-2))
-
-
-def _lattice_of_a_model(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarray | None) -> _Lattice:
     fam = getattr(spec, "family", None)
     sites = int(spec.resolved_n_sites()) if isinstance(spec, SpinModelSpec) else num_sites
     wraps = [_is_periodic(getattr(spec, key, "open")) for key in ("bc_x", "bc_y")]
@@ -657,17 +652,21 @@ def _lattice_of_a_model(spec: Any, num_sites: int, spatial_dim: int, q_vectors: 
         cells = [np.array([s3, 0.0, 0.0]), np.array([0.0, s3, 0.0]), np.array([-0.5 * s3, -0.5 * s3, 3.0])]
         wraps, counts = [True] * 3, [int(spec.l1), int(spec.l2), int(spec.l3)]
     elif fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
-        complete = (spec.to_tj_model() if isinstance(spec, SpinModelSpec) else spec).lattice  # with its removed sites
+        model = spec.to_tj_model() if isinstance(spec, SpinModelSpec) else spec
+        complete = model._complete_lattice or model  # with its removed sites
         counts, sites = [int(complete.lx), int(complete.ly)], int(complete.n_sites)
         wraps = [_is_periodic(complete.bc_x), _is_periodic(complete.bc_y) and counts[1] > 1]  # one row does not repeat itself
         steps = [np.diff(np.reshape(complete.positions, (*counts, -1, 3)), axis=k).reshape(-1, 3)[:, :spatial_dim] for k in (0, 1)]
         if complete.custom_mode or any(len(x) and float(np.max(np.ptp(x, axis=0))) > 1.0e-6 for x in steps):
-            return _Lattice(sites)
+            positions = np.asarray(complete.positions, dtype=np.float64)[:, :spatial_dim]
+            return _lattice_of_own_positions(spec, positions, _strengths_of_own_bonds(complete), q_vectors)
         cells = [x[0] if len(x) else unit for x, unit in zip(steps, np.eye(spatial_dim))]
     elif fam in ("heisenberg_xyz_chain", "spin1_haldane_chain"):
         cells, counts = [np.eye(spatial_dim)[0]], [sites]
     elif fam in ("custom_spin_lattice", "multilevel_cef"):
-        return _lattice_of_own_positions(spec, sites, spatial_dim, q_vectors)
+        raw = getattr(spec, "site_positions", None)
+        positions = np.asarray(np.arange(sites) if raw is None else raw, dtype=np.float64).reshape(sites, -1)
+        return _lattice_of_own_positions(spec, positions, _strengths_of_own_bonds(spec), q_vectors)
     else:
         return _Lattice(sites)
     return _Lattice(sites, np.array([float(n) * cell for cell, n in zip(cells, counts)]), tuple(wraps[: len(cells)]))
@@ -679,29 +678,31 @@ def _cells_of_a_tilted_cluster(preset: str | None) -> int | None:
     return {"bernu_12": 12, "tilted_12": 12, "bernu_21": 21, "tilted_21": 21, **{name: 12 for name in KAGOME_36_PRESETS}}.get(preset)
 
 
-def _lattice_of_own_positions(spec: Any, sites: int, spatial_dim: int, q_vectors: np.ndarray | None) -> _Lattice:
-    def with_columns(vectors: Any) -> np.ndarray:
-        return np.array([np.pad(np.ravel(v), (0, 3))[:spatial_dim] for v in vectors], dtype=np.float64)
+def _lattice_of_own_positions(
+    spec: Any, positions: np.ndarray, bonds: Sequence[Tuple[int, int, float]], q_vectors: np.ndarray | None
+) -> _Lattice:
+    sites = len(positions)
 
-    notes = getattr(spec, "metadata", None)
+    def with_columns(vectors: Any) -> np.ndarray:
+        return np.array([np.pad(np.ravel(v), (0, 3))[: positions.shape[1]] for v in vectors], dtype=np.float64)
+
+    notes = getattr(spec, "metadata", getattr(spec, "spec_metadata", None))
     notes = notes if isinstance(notes, Mapping) else {}
     unit = notes.get("unit_cell_info")
     if isinstance(unit, Mapping) and all(key in unit for key in ("bravais_vectors", "shape", "bc")):
         lengths = np.asarray(unit["shape"], dtype=np.float64)[:, None]
-        return _Lattice(sites, with_columns(unit["bravais_vectors"]) * lengths, tuple(_is_periodic(b) for b in unit["bc"]))
+        return _Lattice(sites, with_columns(unit["bravais_vectors"]) * lengths, tuple(_is_periodic(b) for b in unit["bc"]), positions=positions)
     if notes.get("periodic_vectors") is not None:
         spans = with_columns(notes["periodic_vectors"])
-        return _Lattice(sites, spans, (True,) * len(spans))
-    raw = getattr(spec, "site_positions", None)
-    positions = np.asarray(np.arange(sites) if raw is None else raw, dtype=np.float64).reshape(sites, -1)
-    ends, inner_lengths = _bonds_that_join_ends(positions, _strengths_of_own_bonds(spec))
+        return _Lattice(sites, spans, (True,) * len(spans), positions=positions)
+    ends, inner_lengths = _bonds_that_join_ends(positions, bonds)
     if not len(ends):
-        return _Lattice(sites)
+        return _Lattice(sites, positions=positions)
     along = ends[0] / np.linalg.norm(ends[0])
     x = np.sort(positions @ along)
     beside = positions - positions[0] - np.outer((positions - positions[0]) @ along, along)
     if float(np.ptp(np.diff(x))) < 1.0e-6 * float(np.ptp(x)) and float(np.max(np.abs(beside))) < 1.0e-6 * float(np.ptp(x)):
-        return _Lattice(sites, with_columns([(np.ptp(x) + x[1] - x[0]) * along]), (True,))  # a ring of equal distances
+        return _Lattice(sites, with_columns([(np.ptp(x) + x[1] - x[0]) * along]), (True,), positions=positions)  # a ring of equal distances
     spans = np.zeros((0, positions.shape[1])) if q_vectors is None else _periods_of_a_mesh(q_vectors, positions.shape[1])
     if len(spans):
         images = np.array([np.array(n) @ spans for n in np.ndindex(*(3,) * len(spans))]) - np.sum(spans, axis=0)  # with factors -1, 0 and 1
@@ -715,15 +716,20 @@ def _lattice_of_own_positions(spec: Any, sites: int, spatial_dim: int, q_vectors
         short = to_the_nearest_image(ends)
         as_inside = np.min(np.abs(short[:, None] / inner_lengths - 1.0), axis=1) < 0.05
         if apart and bool(np.all(as_inside & (short < 0.7 * np.linalg.norm(ends, axis=1)))):
-            return _Lattice(sites, with_columns(spans), (True,) * len(spans))
-    return _Lattice(sites, joined_ends=True)
+            return _Lattice(sites, with_columns(spans), (True,) * len(spans), positions=positions)
+    return _Lattice(sites, joined_ends=True, positions=positions)
 
 
 def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:
-    """The bonds `(site, site, strength)` of a lattice with own positions or of a lattice of ions."""
+    """The bonds `(site, site, strength)` of a lattice with own positions, of a lattice of ions, or of a t-J model."""
     if hasattr(spec, "bond_exchange_ops_meV"):
         size = {name: float(np.ptp(np.linalg.eigvalsh(op))) for name, op in spec.bond_exchange_ops_meV.items()}
         return [(u, v, size[name]) for u, v, name in spec.bonds]
+    if hasattr(spec, "hop_bonds"):
+        largest: Dict[Tuple[int, int], float] = {}
+        for u, v, x in (*spec.hop_bonds, *spec.exchange_bonds):
+            largest[(u, v)] = max(largest.get((u, v), 0.0), abs(float(x)))
+        return [(u, v, x) for (u, v), x in largest.items()]
     from .lattice_graph import parse_spin_bond_entry
 
     return [(int(u), int(v), float(np.linalg.norm(j))) for u, v, j, _ in map(parse_spin_bond_entry, getattr(spec, "custom_bonds", None) or ())]
@@ -2317,7 +2323,7 @@ def _read_hyperfine_couplings(
         given = [(np.zeros(spatial_dim), 1.0 if hyperfine_T_per_muB is None else hyperfine_T_per_muB)]
     along = np.asarray(field_direction, dtype=np.float64).reshape(3)
     along = along / max(float(np.linalg.norm(along)), 1.0e-15)
-    across, seen = np.eye(3) - np.outer(along, along), np.zeros((3, 3))
+    across, seen, strength = np.eye(3) - np.outer(along, along), np.zeros((3, 3)), 0.0
     bonds = []
     for step, coupling in given:
         step, coupling = (np.asarray(x, dtype=np.float64) for x in (step, coupling))
@@ -2325,8 +2331,9 @@ def _read_hyperfine_couplings(
             raise ValueError(f"Hyperfine bond displacement dim {step.size} != q_vectors spatial dim {spatial_dim}.")
         tensor = coupling.reshape(3, 3) if coupling.size == 9 else coupling * np.eye(3)
         seen += tensor.T @ across @ tensor
+        strength += float(np.sum(tensor * tensor))
         bonds.append((step.reshape(-1), tensor))
-    return bonds, across, seen
+    return bonds, across, seen if np.trace(seen) > 1.0e-12 * strength else np.zeros((3, 3))  # a field along the static one: only rounding is left
 
 
 def _compute_si_moriya_nmr_t1(
@@ -3567,7 +3574,7 @@ def exact_lehmann_dynamical_spin_correlations(
                                 _sum_over_levels(ab_prod, e_rel, e_rel, times) - b_means[a_ax] * b_means[b_ax]
                             )
             gw_hf_field_ex = hf_acc / float(len(clusters_ex))
-        elif not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_ex):
+        elif not is_ti_ex or not _is_complete_reciprocal_mesh(qs, pos, n_sites, period_vecs=period_vecs_ex):
             raise ValueError(
                 "Transferred-hyperfine NMR 1/T_1 (hyperfine_bonds) cannot be evaluated from an "
                 "incomplete or non-commensurate q-vector list without real-space correlators covering all coupled sites."

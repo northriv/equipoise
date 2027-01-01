@@ -543,6 +543,11 @@ class TestRelaxationRates(unittest.TestCase):
         # A hyperfine coupling to given neighbours contains the correlations between all sites.
         result, seen = solve("exact", alone, 5.0 / KB, nmr_isotope="63Cu", hyperfine_bonds=[([0.0], 2.5)], source_sites=[1, 2])
         self.assertTrue(any(RELAXED_BY_NOTHING.format(1) in text for text in seen), seen)
+        # A coupling that makes a field across the static one from the constant component of the moment, and its transpose.
+        tensor = np.outer(across, along) / math.sqrt(2.0)
+        for coupling, number in ((tensor, 1), (tensor.T, 0)):
+            _, seen = solve("exact", hung, 5.0 / KB, nmr_isotope="63Cu", hyperfine_T_per_muB=coupling, field_direction=along)
+            self.assertEqual(sum(RELAXED_BY_NOTHING.format(1) in text for text in seen), number, seen)
 
     def test_relaxation_through_a_level_left_out(self):
         """
