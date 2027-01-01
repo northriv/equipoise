@@ -4915,6 +4915,8 @@ class SymmetryReducedSolver:
             _wightman_tensor_qt_full33=gw_ten_qt,
             _wightman_loc_tensor33=gw_loc_ten,
             _resolved_g_tensor=g_base_unaligned,
+            _site_g_tensors=dyn_dec.aligned_g_per_site @ dyn_dec.discovery.u1_alignment_rotation_SO3.T,
+            _van_vleck_chi_emu_per_mol=np.array(dyn_dec.van_vleck_chi_emu_per_mol, dtype=np.float64),
             _site_positions=pos.copy(),
             _period_vecs=period_vecs_sym,
             _slow_couplings_meV=(scales.slow_couplings if default_eta else None),

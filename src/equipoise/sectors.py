@@ -131,6 +131,13 @@ def _positions_of_kept_sites(pos: np.ndarray, sp: SpinModelSpec, n_kept: int) ->
     return np.array(pos, dtype=np.float64)
 
 
+def _numbers_of_kept_sites(sp: SpinModelSpec, n_kept: int) -> Tuple[int, ...]:
+    """The numbers of the remaining spins in the full lattice of the specification."""
+    from .thermo_dynamics import _resolve_source_sites
+
+    return _resolve_source_sites(sp, n_kept, "all", ())[1]
+
+
 def _spec_in_user_site_order(sp: SpinModelSpec) -> SpinModelSpec:
     """
     A copy of `sp` without `optimize_1d_ordering`. The internal order only helps matrix-product states; a full
@@ -466,7 +473,12 @@ class SectorDecomposition:
             site_positions=pos,
             g_tensor=g_mat,
             van_vleck_chi_emu_per_mol=vv_mat,
-            metadata={"family": sp.family, "inv_pos": inv_pos, "has_explicit_positions": has_explicit_positions},
+            metadata={
+                "family": sp.family,
+                "inv_pos": inv_pos,
+                "has_explicit_positions": has_explicit_positions,
+                "site_numbers": _numbers_of_kept_sites(sp, n_sites),
+            },
         )
 
     @classmethod
@@ -2441,6 +2453,7 @@ class SectorThermalResult:
     g_tensor: np.ndarray | None = None
     site_positions: np.ndarray | None = None
     site_resolved_chi_tensor_ion_meV_inv: np.ndarray | None = None  # (n_T, n_sites, n_sites, 3, 3) in mu_B^2 / meV
+    site_numbers: Tuple[int, ...] | None = None  # the number in the full lattice of each site of `site_resolved_chi_tensor_ion_meV_inv`
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -2972,6 +2985,7 @@ class SectorResolvedThermalSolver:
                 else None
             ),
             site_resolved_chi_tensor_ion_meV_inv=site_chi_out,
+            site_numbers=self.decomp.metadata.get("site_numbers"),
         )
 
     def _solve_sector_ftlm(

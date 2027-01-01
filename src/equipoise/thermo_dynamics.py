@@ -1599,6 +1599,17 @@ def _build_local_observable_site_ops(
     )
 
 
+def _g_tensors_of_the_sites(model: Any, ext: _ExtractedPhysicalHamiltonian) -> np.ndarray | None:
+    """
+    The tensors `g` of the magnetic moments `m_a = sum_b g_ab S_b` of the sites, in the order of the calculation: shape `(n_sites, 3, 3)`. None
+    for the levels of an ion, whose moments are not of this form.
+    """
+    if not hasattr(model, "moment_g_tensor"):
+        return None
+    moments, spins = (np.swapaxes(_build_local_observable_site_ops(model, ext, observable=name), 0, 1) for name in ("magnetic_moment", "spin"))
+    return np.real(np.einsum("naij,nbji->nab", moments, spins) / np.einsum("nbij,nbji->nb", spins, spins)[:, None, :])
+
+
 # ============================================================================
 # 2. Pure-Python Barthel Real-Time Super-MPS Evolution Fallback Engine
 # ============================================================================
@@ -2332,6 +2343,9 @@ class FiniteTDynamicsResult:
     # line (the limit w -> 0 of the response), each (n_T, 3, 3, n_q)
     _chi_static_tensor: Tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
     _wightman_tensor_neg_qt: np.ndarray | None = None  # C_{ab}(-q, t; T) in the shape of `wightman_tensor_qt`, for `_response_in_time`
+    # For `cluster_perturbation_susceptibility`, whatever the observable: `_g_tensors_of_the_sites`, and the Van Vleck susceptibility in emu/mol
+    _site_g_tensors: np.ndarray | None = None
+    _van_vleck_chi_emu_per_mol: np.ndarray | None = None
 
     @property
     def _eta_of_the_rates(self) -> float:
@@ -3343,6 +3357,8 @@ def exact_lehmann_dynamical_spin_correlations(
         _wightman_tensor_qt_full33=gw_ten_qt,
         _wightman_loc_tensor33=gw_loc_ten_ex,
         _resolved_g_tensor=g_resolved,
+        _site_g_tensors=_g_tensors_of_the_sites(sp, ext),
+        _van_vleck_chi_emu_per_mol=np.array(ext.van_vleck_chi_emu_per_mol, dtype=np.float64),
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_ex,
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
@@ -4028,6 +4044,8 @@ def run_finite_t_spin_dynamics(
         _wightman_tensor_qt_full33=gw_ten_qt,
         _wightman_loc_tensor33=gw_loc_ten_tfd,
         _resolved_g_tensor=g_resolved_tfd,
+        _site_g_tensors=_g_tensors_of_the_sites(sp, ext),
+        _van_vleck_chi_emu_per_mol=np.array(ext.van_vleck_chi_emu_per_mol, dtype=np.float64),
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tfd,
         _slow_couplings_meV=(scales.slow_couplings if default_eta else None),

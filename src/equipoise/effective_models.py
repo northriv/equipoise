@@ -51,6 +51,7 @@ Core Components:
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 import math
 from typing import Any, Callable, Dict, List, Mapping, Sequence, Tuple
@@ -71,11 +72,12 @@ from .single_ion import (
     project_low_energy_multiplet,
     solve_single_ion,
 )
-from .thermo_dynamics import _project_hermitian_3x3_psd, _response_in_time, _steps_of_the_times
+from .thermo_dynamics import _project_hermitian_3x3_psd, _response_in_time
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
     KB_MEV_PER_K,
     MEV_TO_K,
+    read_observable,
 )
 
 
@@ -1368,38 +1370,92 @@ def _panels(start: float, end: float, size: float, largest: float) -> Tuple[np.n
     return (middle + half * x).ravel(), (half * w).ravel()
 
 
+# The sum over t = 0, dt, 2 dt, ... of exp(i x t / dt) is cot(x / 2) i / 2 + 1 / 2, the integral over dt is i / x. Values on both sides of t = 0 with
+# these weights, sum_k c_k sin(k x) = cot(x / 2) / 4 - 1 / (2 x), take away the difference up to the order x^7.
+_ON_BOTH_SIDES = np.array([-252769.0, 68119.0, -13221.0, 1248.5]) / 3628800.0
+
+
+def _summands_of_the_times(values: np.ndarray, times: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    `(y, t)` with `int_0^t_max dt exp(i z t) f(t) = sum_j y_j exp(i z t_j)`, from the `values` of f at equidistant `times`, `(3, 3, ..., n_times)`.
+
+    `f(-t) = -f(t)^dagger` holds for every response, a sum of `i R exp(-i E t)` with Hermitian matrices R. So the values on both sides of
+    t = 0 are known, and the error for one line is 1e-7 of its contribution at `|z - E| dt = 0.5` and 1e-4 at 1.
+    """
+    step = float(times[1] - times[0]) if times.size > 1 else 1.0
+    sums, sides = values * step, _ON_BOTH_SIDES.size
+    sums[..., 0] *= 0.5
+    if times.size <= sides + 3:
+        sums[..., -1] *= 0.5
+        return sums, times
+    sums[..., 1 : sides + 1] -= step * _ON_BOTH_SIDES * values[..., 1 : sides + 1]
+    sums[..., -3:] *= [23.0 / 24.0, 7.0 / 6.0, 3.0 / 8.0]  # Gregory
+    before = -step * _ON_BOTH_SIDES * np.conj(np.swapaxes(values[..., 1 : sides + 1], 0, 1))
+    return np.concatenate([before[..., ::-1], sums], axis=-1), np.concatenate([-times[sides:0:-1], times])
+
+
+def _change_by_the_exchange(response: np.ndarray, times: np.ndarray, exchange: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    What the exchange `J(q)` `(n_q, 3, 3)` between clusters adds to their response `X(t)` `(3, 3, n_q, n_times)`, in the form of
+    `_summands_of_the_times`.
+
+    The response of the coupled clusters is `D(t) = X(t) - int_0^t ds X(t - s) J D(s)`. Up to the last time it does not depend on anything
+    later: so nothing of the end of the times enters here, however far the exchange moves the lines. The equation is solved as
+    `D(z) = [1 + X(z) J]^-1 X(z)` on the line `Im z = 15 / t_max`, for times three times as long, of which the first third counts.
+    """
+    sums, points = _summands_of_the_times(response, times)
+    if times.size < 2:
+        return np.zeros_like(sums), points
+    step, height = float(times[1] - times[0]), 15.0 / float(times[-1])
+    size = 1 << math.ceil(math.log2(3 * times.size + 64))
+    padded = np.zeros((*sums.shape[:-1], size), dtype=np.complex128)
+    padded[..., np.rint(points / step).astype(int)] = sums * np.exp(-height * points)  # negative times count from the end
+    bare = np.moveaxis(np.fft.ifft(padded, axis=-1) * size, (0, 1), (2, 3))  # (n_q, size, 3, 3)
+    change = np.linalg.solve(np.eye(3) + bare @ exchange[:, None], bare) - bare
+    points = step * np.arange(-16, times.size)  # the corrections at t = 0 spread a little to negative times
+    change = (np.fft.fft(np.moveaxis(change, (2, 3), (0, 1)), axis=-1) / size)[..., np.arange(-16, times.size)] * np.exp(height * points)
+    change[..., -3:] *= [23.0 / 24.0, 7.0 / 6.0, 3.0 / 8.0]
+    return change, points
+
+
 def _dynamics_of_coupled_clusters(run: Any, exchange: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     `chi(q, w; T)` and `S(q, w; T)` of coupled clusters, both of shape `(n_T, 3, 3, n_q, n_omega)`, from a dynamics run of one cluster and
     `exchange`, `J(q)` of shape (n_q, 3, 3), and the doubt about `S` at each temperature, as a part of its largest value. Every value depends
     on its own frequency alone.
 
-    The coupling moves the lines of the response without broadening, `D(z) = [1 + chi_0(z) J]^-1 chi_0(z)`. Each of them then gets the
-    Gaussian width `eta` of the run at its new place, and in `S = -i (D - D^dag) / (1 - exp(-w / T))` its own thermal factor. (With the
-    broadened `chi_0` in this formula, a line that leaves its old width becomes arbitrarily narrow.) As `D` is analytic above the real axis,
-    the integral over the frequencies of the lines is taken along `Im z = height`. The times of the run give `chi_0(z)` there, and the height
-    `eta^2 t_max` makes the error of their end smallest. `S` is the sum of `F = i [D(0) - D(z)] / (1 - exp(-z / T))`, of its Hermitian
-    conjugate, and of the elastic line, whose weight is `T [D_static - D(0)]`. The integral of F passes the poles `z = 2 pi i n T` below the
-    height. The change of `S` by the coupling is added to the spectrum of the run.
+    The exchange moves the lines of the response without broadening (`_change_by_the_exchange`). Each of them then gets the Gaussian width
+    `eta` of the run at its new place, and in `S = -i (D - D^dag) / (1 - exp(-w / T))` its own thermal factor. (With the broadened `chi_0` in
+    `[1 + chi_0 J]^-1 chi_0`, a line that leaves its old width becomes arbitrarily narrow.) As `D` is analytic above the real axis, the
+    integral over the frequencies of the lines is taken along `Im z = height`. `S` is the sum of `F = i [D(0) - D(z)] / (1 - exp(-z / T))`, of
+    its Hermitian conjugate, and of the elastic line, whose weight is `T [D_static - D(0)]`. The integral of F passes the poles
+    `z = 2 pi i n T` below the height. The change of `S` by the exchange is added to the spectrum of the run.
 
     At low temperature, poles lie so low that `chi_0(z)` needs what comes after the last time. It is known to the second order in `z`; twice
-    the size of this second term in `S` is the doubt. On 900 random coupled clusters that were not used to choose this (T = 1e-4 J to 3 J, up
-    to 0.97 of the coupling that orders them, eta * t_max = 2.6 and 4) the error of `S` was below 5 % wherever the doubt was below 3 %, and
-    else below 1.1 times the doubt.
+    the size of this second term in `S` is the doubt. On 1400 random coupled clusters that were not used to choose this (T = 1e-4 J to 3 J, up
+    to 0.97 of the coupling that orders them, eta * t_max = 2.6 and 4) the error of `S` was below 7 % (in all but four below 5 %) where the
+    doubt was below 3 %, and at most 1.3 times the doubt up to a doubt of 30 %. Beyond that it can be many times larger than the doubt.
     """
     times, omegas, eta, one = run.times_meV_inv, run.omegas_meV, float(run.eta_broadening_meV), np.eye(3)
     last = float(times[-1])
     static, moving = (np.moveaxis(run._chi_static_tensor[k], 3, 1) for k in (0, 2))  # chi_static and chi(w -> 0), (n_T, n_q, 3, 3)
     static_change, moving_change = (np.linalg.solve(one + x @ exchange, x) - x for x in (static, moving))
-    response = _response_in_time(run.wightman_tensor_qt, run._wightman_tensor_neg_qt) * _steps_of_the_times(times)
-    # The times after the last one add exp(-y t_max) [B - y int_(t_max)^inf B dt + ...] at z = i y, with B(t) = int_t^inf X ds. The integral of
-    # B over all times, int_0^inf t X dt, has no Hermitian part.
-    first_moment, smooth = (np.moveaxis(np.sum(response * times * f, axis=-1), 3, 1) for f in (1.0, np.cos(0.5 * math.pi * times / last) ** 2))
-    behind = moving - np.moveaxis(np.sum(response, axis=-1), 3, 1)
-    later = 0.5 * (smooth - np.swapaxes(smooth.conj(), -1, -2)) - last * behind - first_moment
+    response = _response_in_time(run.wightman_tensor_qt, run._wightman_tensor_neg_qt)
     chi, spectrum = np.zeros((*static.shape[:2], omegas.size, 3, 3), dtype=np.complex128), run.sqw_tensor.transpose(0, 3, 4, 1, 2).copy()
     doubt = np.zeros(static.shape[0])
+    order = np.argsort(omegas)
     for ti, t in enumerate(KB_MEV_PER_K * run.temperatures_K):
+        bare, points = _summands_of_the_times(response[ti], times)
+        change, later_points = _change_by_the_exchange(response[ti], times, exchange)
+
+        def of_cluster(factors: np.ndarray) -> np.ndarray:  # the sum over the times, (n_q, n_factors, 3, 3) or (n_q, 3, 3)
+            return np.moveaxis(bare @ factors, (0, 1), (-2, -1))
+
+        # The times after the last one add exp(-y t_max) [B - y int_(t_max)^inf B dt + ...] at z = i y, with B(t) = int_t^inf X ds. The
+        # integral of B over all times, int_0^inf t X dt, has no Hermitian part.
+        behind = moving[ti] - of_cluster(np.ones(points.size))
+        first_moment, smooth = (of_cluster(points * f) for f in (1.0, np.cos(0.5 * math.pi * points / last) ** 2))
+        later = 0.5 * (smooth - np.swapaxes(smooth.conj(), -1, -2)) - last * behind - first_moment
         first = 2.0 * math.pi * float(t)
         best = eta * min(max(eta * last, 0.5), 3.0)
         n = int(best / first)
@@ -1408,32 +1464,33 @@ def _dynamics_of_coupled_clusters(run: Any, exchange: np.ndarray) -> Tuple[np.nd
         if n > 400:  # the sum over the others as an integral
             far, sizes = _panels(400.5 * first, (n + 0.5) * first, 100.0 * first, 0.5 * eta)
             poles, residues = np.concatenate([poles, far]), np.concatenate([residues, sizes])
-        nodes, weights = _panels(0.0, float(np.max(np.abs(omegas))) + 9.0 * eta, float(t), 1.5 * eta)
+        at_poles = of_cluster(np.exp(-np.outer(points, poles))) + np.exp(-poles * last)[:, None, None] * behind[:, None]
+        rough = np.linalg.solve(one + at_poles @ exchange[:, None], at_poles) - at_poles
+        at_poles -= (poles * np.exp(-poles * last) / (1.0 + poles * last))[:, None, None] * later[:, None]
+        at_poles = np.linalg.solve(one + at_poles @ exchange[:, None], at_poles) - at_poles
+        nodes, weights = _panels(0.0, float(np.max(np.abs(omegas), initial=0.0)) + 9.0 * eta, float(t), 1.5 * eta)
         nodes, weights = np.concatenate([-nodes[::-1], nodes]), np.concatenate([weights[::-1], weights])
-        for part in np.array_split(np.argsort(omegas), math.ceil(omegas.size / 128)):
+        empty = -nodes / t > 700.0
+        weights = weights * np.where(empty, 0.0, -1.0j / np.expm1(np.where(empty, 1.0, -(nodes + 1.0j * height) / t)))
+        together = max(200, 4_000_000 // max(later_points.size, 9 * static.shape[1]))  # nodes in one block, for the memory
+        blocks = np.searchsorted(nodes, omegas[order]) // together
+        for part in (order[blocks == block] for block in np.unique(blocks)):
             w = omegas[part]
             near = (nodes > w[0] - 9.0 * eta) & (nodes < w[-1] + 9.0 * eta)
-            x = nodes[near]
-            z = np.concatenate([x + 1.0j * height, 1.0j * poles])
-            bare = np.moveaxis(response[ti] @ np.exp(1.0j * np.outer(times, z)), (2, 3), (0, 1))  # (n_q, n_z, 3, 3)
-            bare[:, x.size :] += np.exp(-poles * last)[:, None, None] * behind[ti][:, None]
-            rough = bare[:, x.size :].copy()
-            rough = np.linalg.solve(one + rough @ exchange[:, None], rough) - rough
-            bare[:, x.size :] -= (poles * np.exp(-poles * last) / (1.0 + poles * last))[:, None, None] * later[ti][:, None]
-            dressed = np.linalg.solve(one + bare @ exchange[:, None], bare)
-            line = np.exp(-0.5 * ((w[:, None] - z) / eta) ** 2) / (math.sqrt(2.0 * math.pi) * eta)
-            line[:, : x.size] *= weights[near]
-            chi[ti][:, part] = np.moveaxis(np.tensordot(line[:, : x.size], dressed[:, : x.size], axes=(1, 1)), 0, 1)
-            empty = -x / t > 700.0
-            factor = np.where(empty, 0.0, -1.0j / np.expm1(np.where(empty, 1.0, -z[: x.size] / t)))
-            line *= np.concatenate([factor, -residues])
-            half = np.moveaxis(np.tensordot(line, moving_change[ti][:, None] - (dressed - bare), axes=(1, 1)), 0, 1)
+            z = nodes[near] + 1.0j * height
+            for sums, at in ((bare, points), (change, later_points)):
+                window = np.exp(-0.5 * (eta * at) ** 2)[:, None] * np.exp(1.0j * np.outer(at, w))
+                chi[ti][:, part] += np.moveaxis(sums @ window, (0, 1), (2, 3))
+            moved = np.concatenate([np.moveaxis(change @ np.exp(1.0j * np.outer(later_points, z)), (0, 1), (2, 3)), at_poles], axis=1)
+            line = np.exp(-0.5 * ((w[:, None] - np.concatenate([z, 1.0j * poles])) / eta) ** 2) / (math.sqrt(2.0 * math.pi) * eta)
+            line *= np.concatenate([weights[near], -residues])
+            half = np.moveaxis(np.tensordot(line, moving_change[ti][:, None] - moved, axes=(1, 1)), 0, 1)
             elastic = math.sqrt(2.0 * math.pi) / eta * np.exp(-0.5 * (w / eta) ** 2) * float(t)
             at_rest = elastic[:, None, None] * (static_change - moving_change)[ti][:, None]
             spectrum[ti][:, part] += half + np.swapaxes(half.conj(), -1, -2) + at_rest
-            second = np.tensordot(line[:, x.size :], rough - (dressed - bare)[:, x.size :], axes=(1, 1))
+            second = np.tensordot(line[:, z.size :], rough - at_poles, axes=(1, 1))
             doubt[ti] = max(doubt[ti], 4.0 * float(np.max(np.abs(second))))  # S holds it and its conjugate
-    doubt /= np.maximum(np.max(np.abs(spectrum), axis=(1, 2, 3, 4)), 1.0e-300)
+    doubt /= np.maximum(np.max(np.abs(spectrum), axis=(1, 2, 3, 4), initial=0.0), 1.0e-300)
     return chi.transpose(0, 3, 4, 1, 2), _project_hermitian_3x3_psd(spectrum).transpose(0, 3, 4, 1, 2), doubt
 
 
@@ -1448,17 +1505,21 @@ def _same_points(given: Any, known: Any) -> bool:
     return bool(np.allclose(a, b, rtol=0.0, atol=1.0e-6))
 
 
-def _sites_of_bond(bond: Tuple[Any, ...], delta: np.ndarray, positions: np.ndarray, scale: float) -> Tuple[int, int] | None:
+def _sites_of_bond(
+    bond: Tuple[Any, ...], delta: np.ndarray, positions: np.ndarray, scale: float, numbers: Tuple[int, ...]
+) -> Tuple[int, int] | None:
     """
     The sites (a, b) that the bond `(delta, J)` or `(delta, J, a, b)` between two clusters joins: a in the first cluster, b in the one
-    displaced by `delta`. None if it couples every site with its image: a cluster of one site, or one that lies across `delta`.
+    displaced by `delta`, as rows of `positions`. None if it couples every site with its image: a cluster of one site, or one that lies
+    across `delta`. The bond names the sites by their `numbers` in the full lattice.
     """
     n = int(positions.shape[0])
     if len(bond) >= 4:
         a, b = int(bond[2]), int(bond[3])
-        if not (0 <= a < n and 0 <= b < n):
-            raise ValueError(f"Bond between the sites {a} and {b}, but the cluster has the sites 0 to {n - 1}.")
-        return a, b
+        if a not in numbers or b not in numbers:
+            sites = f"0 to {n - 1}" if numbers == tuple(range(n)) else ", ".join(str(x) for x in numbers)
+            raise ValueError(f"Bond between the sites {a} and {b}, but the cluster has the sites {sites}.")
+        return numbers.index(a), numbers.index(b)
     if n == 1:
         return None
     length = float(np.linalg.norm(delta))
@@ -1483,6 +1544,31 @@ def _stoner_eigenvalue(chi: np.ndarray, j_tilde: np.ndarray) -> float:
     root = (vectors * np.sqrt(np.maximum(0.0, values))[None, :]) @ vectors.conj().T
     stoner = -root @ j_tilde @ root
     return float(np.max(np.linalg.eigvalsh(0.5 * (stoner + stoner.conj().T))))
+
+
+def _as_g_tensor(given: Any) -> np.ndarray:
+    """A g tensor given as one number, as its diagonal, or in full."""
+    g = np.asarray(given, dtype=np.float64)
+    if g.ndim == 0:
+        return float(g) * np.eye(3, dtype=np.float64)
+    return np.diag(g) if g.shape == (3,) else g.reshape(3, 3)
+
+
+def _in_magnetic_moments(run: Any, g: np.ndarray) -> Any:
+    """The dynamics run of the spins as one of the moments `m = g S`, as far as the response of coupled clusters needs it."""
+
+    def turned(x: np.ndarray, left: np.ndarray = g) -> np.ndarray:
+        return np.einsum("ac,tcd...,bd->tab...", left, x, left)
+
+    static, error, moving = run._chi_static_tensor
+    return dataclasses.replace(
+        run,
+        observable="magnetic_moment",
+        wightman_tensor_qt=turned(run.wightman_tensor_qt),
+        _wightman_tensor_neg_qt=turned(run._wightman_tensor_neg_qt),
+        sqw_tensor=turned(run.sqw_tensor),
+        _chi_static_tensor=(turned(static), turned(error, np.abs(g)), turned(moving)),
+    )
 
 
 def cluster_perturbation_susceptibility(
@@ -1513,7 +1599,9 @@ def cluster_perturbation_susceptibility(
         site `site_a` in cluster `R` to site `site_b` in cluster `R + delta` with coupling `J_delta`, or
       - `(delta, J_delta)`: unambiguous for 1-site clusters, purely transverse bonds orthogonal to
         the cluster plane, or 1D collinear chains coupled end-to-end; refused for in-plane bonds on
-        multi-dimensional clusters where site pairing is ambiguous.
+        multi-dimensional clusters where site pairing is ambiguous. A transverse bond couples every site with its image, each pair with
+        `J_delta / N_cluster`.
+    The sites are named by their numbers in the lattice of the specification, in which removed sites count as well.
     Without a site-resolved `chi_{a,b}` the formula above has one mode at each q. The phase of a bond in it is that of the vector
     `delta + r_b - r_a` between the coupled sites, which is taken from the positions of a dynamics run; for an array `chi_0(q)`, give this
     vector as `delta`.
@@ -1528,13 +1616,17 @@ def cluster_perturbation_susceptibility(
       - `exchange_acts_on="spin"` (default): `mu = g S => J_tilde^{ion}(q) = (g^{-1})^T J^{ion}(q) g^{-1}`
         [`meV / mu_B^2`], reproducing exact Curie-Weiss `k_B Theta_CW = -(z_perp S(S+1) / 3) J_perp` at `q = 0`.
       - `exchange_acts_on="moment"`: `V_inter` is already written in `mu_B` dipole units (`J_tilde = J^{ion}`).
+      - `g_tensor`: by default that of the result, for a dynamics run also one for each site. For a result without one, the default is 2.
+      - A Van Vleck susceptibility of the result is a polarization beside the spins. An exchange between the spins does not reach it, so it
+        is added to the dressed susceptibility; an exchange between the moments dresses it with the rest.
 
     Accepts:
       - Raw `(n_T, 3, 3)` or `(n_T, n_q, 3, 3)` static molar `chi_0` arrays [in `emu / mol`], complex ones too: `chi_0(q)` of a cluster
         without an inversion center (for instance with a Dzyaloshinskii-Moriya exchange) is Hermitian with an imaginary antisymmetric part,
       - `FTLMResult`, `PurificationResult`, `METTSResult`, `SectorThermalResult`, `MultiLevelCEFLatticeResult`,
       - `FiniteTDynamicsResult` (dressing **both** static `q`-resolved susceptibility AND full 3x3
-        frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!).
+        frequency-dependent dynamical `chi(q, omega; T)` + FDT `S_{ab}^{CPT}(q, omega; T)`!), of the moments or of the spins. The values of
+        the result are those of the moments in both cases.
         `q_vectors` are those of the run. The static part comes from the levels or times of the run, so it does not depend on the broadening
         of the spectrum. For the dynamical part, the formula above is used without broadening; each line of the coupled clusters then has
         the width `eta_broadening_meV` of the run at its own energy, and in `S` its own thermal factor. The values at one frequency do not
@@ -1560,6 +1652,11 @@ def cluster_perturbation_susceptibility(
             f"Unknown bonds_normalization {bonds_normalization!r}; expected 'per_cluster' or 'per_ion'."
         )
 
+    ex_mode = str(exchange_acts_on).strip().lower()
+    if ex_mode not in ("spin", "moment", "magnetic_moment", "mu_b"):
+        raise ValueError(f"Unknown exchange_acts_on {exchange_acts_on!r}; expected 'spin' or 'moment'.")
+    between_spins = ex_mode == "spin"
+
     warnings: List[str] = []
     dimer_staggered_delta_meV: float | None = None
     site_chi_raw = getattr(cluster_chi_or_result, "site_resolved_chi_tensor_ion_meV_inv", None)
@@ -1574,7 +1671,7 @@ def cluster_perturbation_susceptibility(
     if hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol"):
         temps = np.asarray(cluster_chi_or_result.temperatures_K, dtype=np.float64).reshape(-1)
         chi_q0_mol = np.asarray(cluster_chi_or_result.chi_kubo_tensor_emu_per_mol, dtype=np.float64)
-        chi_bare_tq_mol = chi_q0_mol[:, None, :, :]  # q-independent single-cluster / q_par=0 tensor
+        chi_0 = chi_q0_mol[:, None, :, :] / CHI_ION_MEV_TO_EMU_PER_MOL  # q-independent single-cluster / q_par=0 tensor
         # Fallback for spin-1/2 dimer solved by SectorResolvedThermalSolver without site_resolved_chi_tensor
         if (
             site_chi_arr is None
@@ -1616,7 +1713,7 @@ def cluster_perturbation_susceptibility(
                 "Leave q_vectors out, or repeat the run with these q_vectors."
             )
         static, error, _ = run._chi_static_tensor  # from the levels or times of the run, without the broadening of its spectrum
-        chi_bare_tq_mol = CHI_ION_MEV_TO_EMU_PER_MOL * np.moveaxis(static, 3, 1)
+        chi_0 = np.moveaxis(static, 3, 1)
         relative = np.max(error, axis=(1, 2, 3)) / np.maximum(np.max(np.abs(static), axis=(1, 2, 3)), 1.0e-300)
         worst = int(np.argmax(relative))
         if relative[worst] > 0.03:
@@ -1630,9 +1727,9 @@ def cluster_perturbation_susceptibility(
         temps = np.asarray(temperatures_K, dtype=np.float64).reshape(-1)
         arr = np.asarray(cluster_chi_or_result, dtype=np.complex128)
         if arr.ndim == 3 and arr.shape[1:] == (3, 3):
-            chi_bare_tq_mol = arr[:, None, :, :]
+            chi_0 = arr[:, None, :, :] / CHI_ION_MEV_TO_EMU_PER_MOL
         elif arr.ndim == 4 and arr.shape[2:] == (3, 3):
-            chi_bare_tq_mol = arr
+            chi_0 = arr / CHI_ION_MEV_TO_EMU_PER_MOL
         else:
             raise ValueError(
                 f"Expected raw susceptibility shape (n_T, 3, 3) or (n_T, n_q, 3, 3), got {arr.shape}."
@@ -1659,56 +1756,62 @@ def cluster_perturbation_susceptibility(
 
     n_t = int(temps.size)
     n_q = int(qs.shape[0])
-    if chi_bare_tq_mol.shape[1] == 1 and n_q > 1:
-        chi_bare_tq_mol = np.broadcast_to(chi_bare_tq_mol, (n_t, n_q, 3, 3)).copy()
-    elif chi_bare_tq_mol.shape[1] != n_q:
+    if chi_0.shape[1] == 1 and n_q > 1:
+        chi_0 = np.broadcast_to(chi_0, (n_t, n_q, 3, 3)).copy()
+    elif chi_0.shape[1] != n_q:
         raise ValueError(
-            f"Cluster susceptibility q-count {chi_bare_tq_mol.shape[1]} != q_vectors count {n_q}."
+            f"Cluster susceptibility q-count {chi_0.shape[1]} != q_vectors count {n_q}."
         )
 
-    def _to_g33(g_val: Any) -> np.ndarray:
-        ga = np.asarray(g_val, dtype=np.float64)
-        if ga.ndim == 0:
-            return float(ga) * np.eye(3, dtype=np.float64)
-        if ga.shape == (3,):
-            return np.diag(ga)
-        return ga.reshape(3, 3)
-
-    # Resolve physical g_mat (from explicit g_tensor or cluster result) and exchange conversion g_inv_ex
-    ex_mode = str(exchange_acts_on).strip().lower()
-    if ex_mode not in ("spin", "moment", "magnetic_moment", "mu_b"):
-        raise ValueError(f"Unknown exchange_acts_on {exchange_acts_on!r}; expected 'spin' or 'moment'.")
-    res_g_raw = getattr(cluster_chi_or_result, "g_tensor", None)
-    if g_tensor is None:
-        if res_g_raw is not None:
-            g_mat = _to_g33(res_g_raw)
+    # The g tensor of every site: the given one, else that of the result
+    known_g = getattr(cluster_chi_or_result, "g_tensor" if run is None else "_site_g_tensors", None)
+    of_spins = run is None or known_g is not None  # an ion with crystal-field levels has no g tensor
+    known_g = None if known_g is None else np.asarray(known_g, dtype=np.float64).reshape(-1, 3, 3)
+    if known_g is not None and len(known_g) != n_cluster:
+        if np.max(np.ptp(known_g, axis=0)) > 1.0e-12:
+            raise ValueError(f"The g tensors of the {len(known_g)} sites of the cluster differ: leave cluster_num_sites out.")
+        known_g = known_g[:1]
+    g_sites = 2.0 * np.eye(3, dtype=np.float64)[None] if known_g is None else known_g
+    if g_tensor is not None:
+        g_sites = _as_g_tensor(g_tensor)[None]
+        if known_g is not None and not np.allclose(g_sites, known_g, rtol=1.0e-4, atol=1.0e-4):
+            warnings.append("Supplied g_tensor differs from the g_tensor stored on the cluster solver result.")
+    elif known_g is None and between_spins and (run is not None or hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol")):
+        warnings.append(
+            "Cluster result does not carry g_tensor and no g_tensor was supplied; "
+            "assuming default isotropic g = 2.0 for spin-to-moment conversion."
+        )
+    g_sites = np.broadcast_to(g_sites, (n_cluster, 3, 3))
+    to_moment = np.eye(3, dtype=np.float64)  # from the operators of chi_0 to the moments
+    if run is not None and read_observable(run.observable) == "spin":
+        if between_spins:
+            to_moment = g_sites[0]
         else:
-            g_mat = 2.0 * np.eye(3, dtype=np.float64)
-            if (
-                ex_mode == "spin"
-                and not isinstance(cluster_chi_or_result, np.ndarray)
-                and hasattr(cluster_chi_or_result, "chi_kubo_tensor_emu_per_mol")
-            ):
-                warnings.append(
-                    "Cluster result does not carry g_tensor and no g_tensor was supplied; "
-                    "assuming default isotropic g = 2.0 for spin-to-moment conversion."
-                )
-    else:
-        g_mat = _to_g33(g_tensor)
-        if res_g_raw is not None:
-            res_g_mat = _to_g33(res_g_raw)
-            if not np.allclose(g_mat, res_g_mat, rtol=1.0e-4, atol=1.0e-4):
-                warnings.append(
-                    "Supplied g_tensor differs from the g_tensor stored on the cluster solver result."
-                )
+            run = _in_magnetic_moments(run, g_sites[0])
+            chi_0 = np.moveaxis(run._chi_static_tensor[0], 3, 1)
+    # The exchange couples the operators of chi_0 as O_a . J_ab O_b, with S = g^-1 m where chi_0 is that of the moments
+    to_spin = np.broadcast_to(np.eye(3, dtype=np.float64), (n_cluster, 3, 3))
+    if between_spins and (run is None or read_observable(run.observable) != "spin"):
+        if np.min(np.linalg.svd(g_sites, compute_uv=False)) <= 1.0e-9 * np.max(np.abs(g_sites)):
+            raise ValueError(
+                "An exchange between the spins needs the response of all spin components. With a singular g tensor, the susceptibility of the "
+                "magnetic moments does not contain it: use a dynamics run with observable='spin', or exchange_acts_on='moment'."
+            )
+        to_spin = np.linalg.inv(g_sites)
 
-    if ex_mode == "spin":
-        g_inv = np.linalg.inv(g_mat)
-    else:
-        # Exchange acts directly on magnetic moment (mu_B); keep physical g_mat for chi_0, only drop g^{-1} on J
-        g_inv = np.eye(3, dtype=np.float64)
+    # Van Vleck part (n_T, 3, 3): under an exchange between spins it stays beside them, under one between moments it is a part of chi_0. Of an
+    # ion with crystal-field levels, the exchange couples the whole moment.
+    van_vleck = np.zeros((n_t, 3, 3), dtype=np.float64)
+    for name in ("_van_vleck_chi_emu_per_mol", "chi_vv_tensor_emu_per_mol", "van_vleck_chi_added_emu_per_mol"):
+        if getattr(cluster_chi_or_result, name, None) is not None:
+            van_vleck = van_vleck + np.asarray(getattr(cluster_chi_or_result, name), dtype=np.float64) / CHI_ION_MEV_TO_EMU_PER_MOL
+    if run is None:
+        chi_0 = chi_0 - van_vleck[:, None]
+    beside = van_vleck if between_spins and of_spins else np.zeros_like(van_vleck)
+    inside = van_vleck - beside
+    chi_0 = chi_0 + inside[:, None]
 
-    # Build Hermitian J_tilde(q) = (g^{-1})^T [sum_delta J_delta exp(+i q . delta)] g^{-1} [meV / mu_B^2]
+    # Build Hermitian J_tilde(q) = (g^{-1})^T [sum_delta J_delta exp(+i q . delta)] g^{-1} [meV / mu_B^2, or meV for chi_0 of the spins]
     j_tilde_q = np.zeros((n_q, 3, 3), dtype=np.complex128)
     # Build intra-cluster N x N sublattice J_tilde_sub(q) [shape (n_q, 3N, 3N)] when site-resolved chi is available
     use_sublattice_rpa = (site_chi_arr is not None) or (dimer_staggered_delta_meV is not None)
@@ -1740,6 +1843,9 @@ def cluster_perturbation_susceptibility(
     else:
         pos_mat[:, 0] = np.arange(n_cluster, dtype=np.float64)
 
+    site_numbers = tuple(getattr(cluster_chi_or_result, "site_numbers", None) or ())
+    if len(site_numbers) != n_cluster:
+        site_numbers = tuple(range(n_cluster))
     pos_scale = max(float(np.max(np.linalg.norm(pos_mat, axis=1))), 1.0)
     knows_q = run is not None and not use_sublattice_rpa and np.shape(raw_pos)[:1] == (n_cluster,)  # chi_0(q) of a dynamics run
     if n_cluster > 1 and not (use_sublattice_rpa or knows_q) and any(len(bond) >= 4 for bond in inter_cluster_bonds):
@@ -1758,21 +1864,21 @@ def cluster_perturbation_susceptibility(
             if ja.ndim == 0
             else (np.diag(ja) if ja.shape == (3,) else ja.reshape(3, 3))
         )
-        jm = jm_raw / bond_ion_div
-        jm_tilde = g_inv.T @ jm @ g_inv
         ph = np.exp(1j * (qs @ dv))
-        between = _sites_of_bond(bond_item, dv, pos_mat, pos_scale) if use_sublattice_rpa or knows_q else None
+        between = _sites_of_bond(bond_item, dv, pos_mat, pos_scale, site_numbers) if use_sublattice_rpa or knows_q else None
         if between is not None and knows_q:
             # chi_0(q) contains the phases of the sites, so J(q) has that of the vector between the two sites of the bond.
+            jm_tilde = to_spin[between[0]].T @ jm_raw @ to_spin[between[1]] / bond_ion_div
             j_tilde_q += np.exp(1j * (qs @ (dv + pos_mat[between[1]] - pos_mat[between[0]])))[:, None, None] * jm_tilde[None, :, :]
         else:
+            jm_tilde = np.mean(np.swapaxes(to_spin, 1, 2) @ jm_raw @ to_spin, axis=0) / bond_ion_div
             j_tilde_q += ph[:, None, None] * jm_tilde[None, :, :]
         if j_tilde_sub_q is not None:
             # For per_ion normalization, jm_raw was pre-divided by n_cluster; restore site-level bond strength
             jm_site = jm_raw * (float(n_cluster) if norm_mode == "per_ion" else 1.0)
             if between is not None:
                 sa, sb = between
-                jm_site_tilde = g_inv.T @ jm_site @ g_inv
+                jm_site_tilde = to_spin[sa].T @ jm_site @ to_spin[sb]
                 j_tilde_sub_q[:, 3 * sa : 3 * sa + 3, 3 * sb : 3 * sb + 3] += (
                     ph[:, None, None] * jm_site_tilde[None, :, :]
                 )
@@ -1786,9 +1892,12 @@ def cluster_perturbation_susceptibility(
     if j_tilde_sub_q is not None:
         j_tilde_sub_q = 0.5 * (j_tilde_sub_q + np.swapaxes(j_tilde_sub_q.conj(), -1, -2))
 
-    chi_0_ion = np.asarray(chi_bare_tq_mol, dtype=np.complex128) / CHI_ION_MEV_TO_EMU_PER_MOL
-    chi_0_ion = 0.5 * (chi_0_ion + np.swapaxes(chi_0_ion.conj(), -1, -2))  # Hermitian: (n_T, n_q, 3, 3)
-    chi_bare_tq_mol = np.array(np.real(chi_bare_tq_mol))
+    def in_emu_per_mol(chi: np.ndarray, ti: int) -> np.ndarray:  # of the moments, with the Van Vleck part that the exchange does not reach
+        return CHI_ION_MEV_TO_EMU_PER_MOL * (to_moment @ np.real(chi) @ to_moment.T + beside[ti])
+
+    chi_bare_tq_mol = np.stack([in_emu_per_mol(chi_0[ti], ti) for ti in range(n_t)])
+    chi_0 = np.asarray(chi_0, dtype=np.complex128)
+    chi_0 = 0.5 * (chi_0 + np.swapaxes(chi_0.conj(), -1, -2))  # Hermitian: (n_T, n_q, 3, 3)
 
     eye3 = np.eye(3, dtype=np.complex128)
     eye_sub = np.eye(sub_dim, dtype=np.complex128)
@@ -1797,7 +1906,7 @@ def cluster_perturbation_susceptibility(
     ord_q_idx = np.zeros(n_t, dtype=np.int64)
 
     if use_sublattice_rpa and j_tilde_sub_q is not None:
-        g2_mat = g_mat @ g_mat.T
+        g2_mat = g_sites[0] @ g_sites[0].T
         for ti in range(n_t):
             if site_chi_arr is not None:
                 chi_sub = site_chi_arr[ti].transpose(0, 2, 1, 3).reshape(sub_dim, sub_dim)
@@ -1813,13 +1922,12 @@ def cluster_perturbation_susceptibility(
                     chi_minus_ion = g2_mat * ((w0 - wt) / (z_d * delta_d))
                 else:
                     chi_minus_ion = g2_mat * (w0 / (z_d * kT_mev))
-                chi_plus_ion = (
-                    0.5 * (chi_bare_tq_mol[ti, 0] + chi_bare_tq_mol[ti, 0].T) / CHI_ION_MEV_TO_EMU_PER_MOL
-                )
+                chi_plus_ion = np.real(chi_0[ti, 0]) - inside[ti]
                 c_00 = 0.5 * (chi_plus_ion + chi_minus_ion)
                 c_01 = 0.5 * (chi_plus_ion - chi_minus_ion)
                 chi_sub = np.block([[c_00, c_01], [c_01, c_00]])
 
+            chi_sub = chi_sub + np.kron(np.eye(n_cluster), inside[ti])
             ew_s, ev_s = np.linalg.eigh(0.5 * (chi_sub + chi_sub.T))
             c_sub_sqrt = (ev_s * np.sqrt(np.maximum(0.0, ew_s))[None, :]) @ ev_s.T
 
@@ -1831,7 +1939,7 @@ def cluster_perturbation_susceptibility(
                     [np.exp(1j * float(np.dot(qs[iq], pos_mat[s_i]))) * eye3 for s_i in range(n_cluster)]
                 ) / math.sqrt(float(n_cluster))
                 c0_q = np.real(p_q.conj().T @ chi_sub @ p_q)
-                chi_bare_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * 0.5 * (c0_q + c0_q.T)
+                chi_bare_tq_mol[ti, iq] = in_emu_per_mol(0.5 * (c0_q + c0_q.T), ti)
 
                 m_stoner = -c_sub_sqrt @ j_tilde_sub_q[iq] @ c_sub_sqrt
                 m_stoner = 0.5 * (m_stoner + m_stoner.conj().T)
@@ -1845,7 +1953,7 @@ def cluster_perturbation_susceptibility(
                     c_dr_sub = np.linalg.solve(denom_sub, chi_sub.astype(np.complex128))
                     c_dr_q = p_q.conj().T @ c_dr_sub @ p_q
                     c_herm = 0.5 * (c_dr_q + c_dr_q.conj().T)
-                    chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+                    chi_cpt_tq_mol[ti, iq] = in_emu_per_mol(c_herm, ti)
                 else:
                     chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
 
@@ -1856,13 +1964,17 @@ def cluster_perturbation_susceptibility(
             warnings.append(
                 f"Multi-site cluster (N_cluster={n_cluster}) lacks an intra-cluster site-resolved "
                 "chi_ab tensor; scalar/uniform cluster RPA omits intra-cluster staggered modes."
-                + (" The result of SectorResolvedThermalSolver gives the static part with all of them." if knows_q else "")
+                + (
+                    " If the cluster conserves S^z, the result of SectorResolvedThermalSolver gives the static part with all of them."
+                    if knows_q and run.local_dim == 2 and n_cluster <= 6
+                    else ""
+                )
             )
         for ti in range(n_t):
             best_lam = -1.0e30
             best_iq = 0
             for iq in range(n_q):
-                c0_ion = chi_0_ion[ti, iq]
+                c0_ion = chi_0[ti, iq]
                 lam_q = _stoner_eigenvalue(c0_ion, j_tilde_q[iq])
                 if lam_q > best_lam:
                     best_lam = lam_q
@@ -1872,7 +1984,7 @@ def cluster_perturbation_susceptibility(
                 if lam_q < 0.999999:
                     c_dressed = np.linalg.solve(denom_mat, c0_ion)
                     c_herm = 0.5 * (c_dressed + c_dressed.conj().T)
-                    chi_cpt_tq_mol[ti, iq] = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(c_herm)
+                    chi_cpt_tq_mol[ti, iq] = in_emu_per_mol(c_herm, ti)
                 else:
                     chi_cpt_tq_mol[ti, iq] = np.full((3, 3), np.nan, dtype=np.float64)
 
@@ -1920,13 +2032,21 @@ def cluster_perturbation_susceptibility(
     chi_dyn_cpt: np.ndarray | None = None
     sqw_cpt: np.ndarray | None = None
     if run is not None and stable:
-        chi_dyn_cpt, sqw_cpt, doubt = _dynamics_of_coupled_clusters(run, j_tilde_q)
+        # With a polarization V inside, the other moments feel the exchange J (1 + V J)^-1, and the whole moment is (1 + V J)^-1 times theirs
+        # plus V (1 + J V)^-1 times the field.
+        constant = inside[0]
+        screened = np.linalg.solve(np.eye(3) + j_tilde_q @ constant, j_tilde_q)
+        outer = np.linalg.inv(np.eye(3) + constant @ j_tilde_q)
+        chi_dyn_cpt, sqw_cpt, doubt = _dynamics_of_coupled_clusters(run, screened)
+        outer = to_moment @ outer
+        chi_dyn_cpt, sqw_cpt = (np.einsum("qac,tcdqw,qbd->tabqw", outer, x, outer.conj()) for x in (chi_dyn_cpt, sqw_cpt))
+        chi_dyn_cpt += np.moveaxis(outer @ constant + beside[0], 0, 2)[None, ..., None]
         worst = int(np.argmax(doubt))
         if doubt[worst] > 0.03:
             warnings.append(
                 f"The times of the dynamics run up to {float(run.times_meV_inv[-1]):.3g} meV^-1 are short for the temperature {float(temps[worst]):.4g} K: "
-                f"next to w = 0, S(q, w) of the coupled clusters may be wrong by {100.0 * float(doubt[worst]):.0f} % of its largest value. Use a "
-                "longer t_max_meV_inv."
+                f"next to w = 0, S(q, w) of the coupled clusters may be wrong by {100.0 * float(doubt[worst]):.0f} % of its largest value"
+                f"{' or more' if doubt[worst] > 0.3 else ''}. Use a longer t_max_meV_inv."
             )
 
     q0_idx = int(np.argmin(np.linalg.norm(qs, axis=1)))
