@@ -463,6 +463,9 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                 np.testing.assert_array_equal(first.omegas_meV, second.omegas_meV)
                 np.testing.assert_array_equal(first.times_meV_inv, second.times_meV_inv)
                 self.assertEqual(first.nmr_eta_broadening_meV, first.eta_broadening_meV)
+                if name == "weak and strong":  # times and broadening follow the weak bond, which decides the relaxation
+                    self.assertAlmostEqual(first.times_meV_inv[-1], 6.0 / 0.4, delta=0.05)
+                    self.assertAlmostEqual(first.eta_broadening_meV, 0.28 * 0.4, places=3)
                 if name == "single-ion term":  # negative control: the default step of a single run is right for the spectra, not for C(t)
                     coarse = eq.compare_dynamical_solvers(spec, dt_meV_inv=0.6 / 12.0)
                     self.assertFalse(coarse.passed)
