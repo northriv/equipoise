@@ -3041,7 +3041,10 @@ def _kernels_of_a_mesh(
 
 
 def _copies_by_translation(positions: np.ndarray, periods: Sequence[np.ndarray]) -> np.ndarray:
-    """The site that each translation of a periodic cluster makes of each site: one translation in each row, the first one is zero."""
+    """
+    The site that each translation of the positions of a periodic cluster makes of each site: one translation in each row, the first one is zero.
+    Those of a Shastry-Sutherland lattice do not all keep its bonds, but its sites are alike.
+    """
     cell = np.array(periods, dtype=np.float64).reshape(len(periods), -1)[:, : positions.shape[1]]
     inverse, copies = np.linalg.pinv(cell), []
     for first in positions:

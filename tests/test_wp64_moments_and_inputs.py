@@ -292,7 +292,7 @@ class TestStepsOfTheCooling(unittest.TestCase):
     """The steps in the inverse temperature of the tensor-network route follow the energies of one site too, not only t and J."""
 
     def test_large_energies_of_a_site(self) -> None:
-        """Chemical potential, potentials of the sites and a field of 15 to 20 J. Negative control: the steps of J alone."""
+        """Chemical potential, potentials of the sites, a field and interactions V n_i n_j of 15 to 20 J. Negative control: the steps of J alone."""
         from equipoise.tj_model import TJLatticeModel, run_tj_thermodynamics
 
         whole, temperatures = TJLatticeModel.to_extracted_purification_hamiltonian, [30.0, 100.0]
@@ -301,13 +301,15 @@ class TestStepsOfTheCooling(unittest.TestCase):
             return dataclasses.replace(whole(model, **options), energy_scale_typical_meV=1.0)
 
         bond = {(0, 1): 1.0}
-        for given, eps, h in (
-            (dict(mu=-20.0), (20.0, 20.0), 0.0),
-            (dict(mu=20.0), (-20.0, -20.0), 0.0),
-            (dict(mu=1.0, hz=20.0), (-1.0, -1.0), 20.0),
-            (dict(metadata={"onsite_potentials": [-15.0, 20.0]}), (-15.0, 20.0), 0.0),
+        for given, eps, h, v in (
+            (dict(mu=-20.0), (20.0, 20.0), 0.0, 0.0),
+            (dict(mu=20.0), (-20.0, -20.0), 0.0, 0.0),
+            (dict(mu=1.0, hz=20.0), (-1.0, -1.0), 20.0, 0.0),
+            (dict(metadata={"onsite_potentials": [-15.0, 20.0]}), (-15.0, 20.0), 0.0, 0.0),
+            (dict(mu=0.5, V=20.0), (-0.5, -0.5), 0.0, 20.0),
+            (dict(mu=-0.5, V=-20.0), (0.5, 0.5), 0.0, -20.0),
         ):
-            space = tj.Space(tj.Model(2, bond, bond, {}, np.array(eps), np.tile([0.0, 0.0, h], (2, 1))), tj.all_sectors(2))
+            space = tj.Space(tj.Model(2, bond, bond, {(0, 1): v}, np.array(eps), np.tile([0.0, 0.0, h], (2, 1))), tj.all_sectors(2))
             exact = [tj.Thermal(space, t, 1.0, 2.0).values() for t in temperatures]
             want = np.array([[x[k] for x in exact] for k in ("chi", "c", "density")])
             spec = SpinModelSpec("tj_lattice", l1=2, l2=1, J=1.0, t=1.0, n_up=1, n_down=1, **given)

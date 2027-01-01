@@ -1608,7 +1608,7 @@ def _warn_if_the_broadening_sets_the_rate(
 
     def advice_for(coupling: float, verb: str) -> str:
         width = float(f"{0.3 * coupling:.2g}")
-        times = float(f"{3.0 / width:.2g}")  # a shorter window would be another, larger broadening
+        times = _rounded(3.0 / width, 2, up=True)  # a shorter window would be another, larger broadening
         return f"about {coupling:.3g} meV: {verb} eta_broadening_meV of about {width:.2g}, with t_max_meV_inv of at least {times:g}."
 
     texts = []
@@ -1705,6 +1705,13 @@ def _first_disturbing_frequency(dt: float, omegas: Any, eta: float) -> float:
     return limit if omegas is None else max(0.0, 2.0 * limit - _largest_frequency(omegas) - 3.0 * float(eta))
 
 
+def _rounded(value: float, digits: int, *, up: bool) -> float:
+    """`value` > 0 with this number of significant digits, rounded up or down: a limit in a piece of advice that can be taken as it stands."""
+    unit = 10.0 ** (math.floor(math.log10(value)) + 1 - digits)
+    steps = math.ceil(value / unit - 1.0e-9) if up else math.floor(value / unit + 1.0e-9)
+    return float(f"{steps * unit:.{digits}g}")
+
+
 def _warn_if_the_times_are_short_for_eta(eta: float, times_meV_inv: np.ndarray, caller_name: str, *, stacklevel: int = 3) -> None:
     """Warn if the times end before the Gaussian of a given broadening has fallen to 1 %, which is at eta * t_max = 3."""
     t_max = float(times_meV_inv[-1])
@@ -1715,7 +1722,7 @@ def _warn_if_the_times_are_short_for_eta(eta: float, times_meV_inv: np.ndarray, 
     _warnings.warn(
         f"{caller_name}: eta_broadening_meV * t_max_meV_inv = {float(eta) * t_max:.3g} < 3.0 (eta={float(eta):.3g} meV, t_max={t_max:.3g} "
         "meV^-1); finite-time truncation broadens peaks and introduces oscillatory/negative tails "
-        f"(recommend t_max_meV_inv >= {3.0 / float(eta):.3g}).",
+        f"(recommend t_max_meV_inv >= {_rounded(3.0 / float(eta), 3, up=True):g}).",
         UserWarning,
         stacklevel=stacklevel,
     )
@@ -1748,9 +1755,10 @@ def _warn_if_lines_are_folded(
         if weight is not None:
             reach = f"has {100.0 * weight:.2g} % of its weight above {first:.3g} meV"
         seen = f"the spectrum {reach}; such lines appear at wrong frequencies"
+    needed = 2.0 * math.pi / max(highest + (highest if omegas is None else asked + 3.0 * float(eta)), 1.0e-12)
     _warnings.warn(
         f"{caller_name}: with dt_meV_inv={float(dt):.3g} only frequencies up to pi / dt = {limit:.3g} meV are resolved, but {seen}. "
-        f"Use dt_meV_inv <= {2.0 * math.pi / max(highest + (highest if omegas is None else asked + 3.0 * float(eta)), 1.0e-12):.2g}.",
+        f"Use dt_meV_inv <= {_rounded(needed, 2, up=False):g}.",
         UserWarning,
         stacklevel=stacklevel,
     )
