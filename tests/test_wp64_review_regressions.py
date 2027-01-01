@@ -26,6 +26,7 @@ import sys
 import tempfile
 import tracemalloc
 import unittest
+import unittest.mock
 import warnings
 import zlib
 
@@ -855,6 +856,30 @@ class TestMomentsAtFiniteTemperature(unittest.TestCase):
         found = benchmark_purification_gauges(chain, [temperature], include_equal_time_standard=False)
         self.assertEqual(found["reference_kind"], "exact_full_ed")
         self.assertLess(max(r["max_abs_chi_zz_err_emu_mol"] for r in found["candidates"]), 1e-4 * want)
+
+    def test_equal_run_time_on_a_busy_machine(self) -> None:
+        """
+        The comparison of purifications at equal run time went by the clock on the wall: when other programs took the processor, the ordinary
+        method seemed to need as long as the others with far fewer states. The CPU time of a run does not depend on other programs.
+        """
+        from equipoise import purification
+
+        chain = SpinModelSpec(family="heisenberg_xyz_chain", n_sites=4, J=10.0, bc_x="open")
+        solve, cpu_time = purification.run_purification_thermodynamics, [0.0]
+
+        def run(spec, temperatures, *, chi_max, ancilla_gauge, **options):
+            """A run that takes `(chi / 8)^3` seconds, or six times that if the auxiliary sites are turned. Others stop it for `waits[chi]` times as long."""
+            found = solve(spec, temperatures, chi_max=chi_max, ancilla_gauge=ancilla_gauge, **options)
+            needed = (chi_max / 8) ** 3 * (1.0 if ancilla_gauge == "none" else 6.0)
+            cpu_time[0] += needed
+            return dataclasses.replace(found, wall_time_s=needed * waits.get(chi_max, 1.0))
+
+        for waits in ({}, {12: 3.0}, {16: 0.1}, {8: 5.0}):
+            with self.subTest(waits=waits), unittest.mock.patch.object(purification, "run_purification_thermodynamics", run):
+                with unittest.mock.patch.object(purification.time, "process_time", lambda: cpu_time[0]):
+                    found = purification.benchmark_purification_gauges(chain, [20.0], chi_max=8, reference_chi_max=40)
+                chosen = [(r["chi_max"], r["cpu_time_s"]) for r in found["candidates"] if "eqtime" in r["name"]]
+                self.assertEqual(chosen, [(16, 8.0)])  # analytic: 12 states take 3.4 s of the 6 s, 16 take 8 s
 
     def test_free_fermions_know_no_field(self) -> None:
         """The free fermions of the XX chain are its exact solution without a field. A field in the axes of the crystal was not seen."""

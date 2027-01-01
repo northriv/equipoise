@@ -48,7 +48,15 @@ class TestAutomaticSymmetryReduction(unittest.TestCase):
         self.assertLess(ver["dynamics_comparison"]["nmr_inv_t1_max_rel_diff_same_broadening"], 1.0e-12)
         self.assertTrue(ver["dynamics_comparison"]["selection_rule_stats"]["uses_wigner_eckart_su2"])
         self.assertGreater(ver["dynamics_comparison"]["selection_rule_stats"]["pruned_fraction"], 0.70)
-        self.assertGreater(ver["dynamics_comparison"]["dynamics_wall_time_speedup_R_time"], 1.5)
+        # The time saved grows with the chain: with 8 sites both ways take less than a second, so that the measured ratio says little.
+        longer = eq.verify_symmetry_reduction_against_unreduced(
+            eq.SpinModelSpec(family="heisenberg_xyz_chain", n_sites=9, boundary="periodic", J=1.3),
+            temperatures_K=(20.0,),
+            t_max_meV_inv=5.0,
+            dt_meV_inv=0.2,
+            eta_broadening_meV=0.35,
+        )
+        self.assertGreater(longer["dynamics_comparison"]["dynamics_wall_time_speedup_R_time"], 1.5)
 
         # Unpolarized INS cross section (delta_{ab} - Q_hat_a Q_hat_b) projects 2 transverse components out of 3
         solver = eq.SymmetryReducedSolver(sp)

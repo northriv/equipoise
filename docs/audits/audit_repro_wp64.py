@@ -713,6 +713,75 @@ def v42_15():
     if not d < .03: bad.append(f"Kitaev model with J = {J:.1f}: the local spectrum differs by {100*d:.0f} % of its maximum")
     return _report(bad, n)
 
+@check("V42-16", "spin waves, Raman weight and spin stiffness of small periodic clusters, from own sums over the bonds of the endless crystal with their displacements")
+def v42_16():
+    from equipoise import LinearSpinWaveModel, compute_magnetic_raman, run_sse_thermodynamics
+    from equipoise.abinitio import AbInitioMaterialModel, CrystalSite, CrystalStructure, ExchangeBond3D
+    from equipoise.lattice_graph import CrystalSpinGraph
+    from equipoise.resonance import evaluate_lswt_stray_field_t1_rate
+    rng = _rng(16); bad = []; n = 0; f = lambda a, b: float(rng.uniform(a, b)); KB = .08617333262; w3 = 3**.5
+    def magnons(cell, places, bonds, waves, shape):   # J(k)-J(0) of a ferromagnet, at all wave vectors that the cluster folds onto q
+        back = 2*np.pi*np.linalg.inv(cell).T; out = []
+        for q in waves:
+            row = []
+            for m in np.ndindex(*shape):
+                k = q+np.divide(m, shape)@back; M = np.zeros((len(places),)*2, complex)
+                for a, b, s, j in bonds: x = j/2*np.exp(1j*k@(np.array(s)@cell+places[b]-places[a])); M[a, b] += x; M[b, a] += np.conj(x); M[a, a] -= j/2; M[b, b] -= j/2
+                row += list(np.linalg.eigvalsh(M))
+            out.append(sorted(row))
+        return np.array(out)
+    def compare(name, model, *own):
+        w = np.pad(own[3], ((0, 0), (0, 3-own[3].shape[1]))); found = np.sort(model.solve_spectrum(w, spin_dirs=np.tile([0., 0., 1.], (model.num_sublattices, 1)))["omegas_meV"], axis=1)
+        right = magnons(*own); d = np.abs(found-right).max()
+        if not d < 1e-8*right.max(): bad.append(f"spin waves of {name}, {' x '.join(map(str, own[4]))} cells: up to {d:.2f} meV away, the largest energy is {right.max():.2f} meV")
+    for case in range(6):   # lattices made from their unit cell, with one or two sites and bonds to second and third cells
+        n += 1; two = case % 2; cell = np.array([[1., 0.], [f(-.4, .4), f(.8, 1.3)]]); places = np.array([[0., 0.], [f(.3, .6), f(.3, .6)]])[:1+two]; shape = tuple(map(int, rng.integers(1, 4, 2)))
+        bonds = [(0, 0, (1, 0), -f(.5, 2.)), (0, 0, (0, 1), -f(.5, 2.)), (0, 0, tuple(map(int, rng.integers(1, 3, 2))), -f(.2, 1.))]
+        if two: bonds += [(0, 1, (0, 0), -f(.5, 2.)), (1, 0, (1, int(rng.integers(0, 2))), -f(.3, 1.)), (1, 1, (2, -1), -f(.2, .8))]
+        spec = CrystalSpinGraph.from_unit_cell(cell, places, bonds, shape=shape, bc="periodic").to_spec()
+        compare(f"a lattice with {1+two} site(s) in its unit cell", LinearSpinWaveModel.from_spec(spec), cell, places, bonds, rng.uniform(-2, 2, (2, 2)), shape)
+    flat, near, far = np.array([[1., 0.], [.5, w3/2]]), [(1, 0), (0, 1), (1, -1)], [(1, 1), (2, -1), (1, -2)]; square = np.array([[0., 0.], [1., 0.], [0., 1.], [1., 1.]])
+    sides = [(0, 1, (0, 0)), (1, 0, (1, 0)), (2, 3, (0, 0)), (3, 2, (1, 0)), (0, 2, (0, 0)), (2, 0, (0, 1)), (1, 3, (0, 0)), (3, 1, (0, 1))]; dimers = [(0, 3, (0, 0)), (1, 2, (1, -1))]
+    def crystal(family, j, k): return (flat, np.zeros((1, 2)), [(0, 0, s, j) for s in near]+[(0, 0, s, k) for s in far]) if family == "triangular_2d" else (2*np.eye(2), square, [(*b, j) for b in dimers]+[(*b, k) for b in sides])
+    def model(family, shape, j, k): return _spec(family=family, l1=shape[0], l2=shape[1], J=j, J_prime=k, bc_x="periodic", bc_y="periodic")
+    for family, shape in (("triangular_2d", (2, 2)), ("triangular_2d", (3, 3)), ("shastry_sutherland_2d", (1, 1)), ("shastry_sutherland_2d", (2, 1))):
+        n += 1; j, k = -f(.5, 2.), -f(.2, .8); compare(family, LinearSpinWaveModel.from_spec(model(family, shape, j, k)), *crystal(family, j, k), rng.uniform(-2, 2, (2, 2)), shape)
+    n += 1; cell = np.array([[3., 0., 0.], [-1.5, 1.5*w3, 0.], [0., 0., f(5., 7.)]]); bonds = [(0, 0, s, -f(.5, 2.)) for s in ((1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1))]; shape = (1, int(rng.integers(1, 3)), 1)
+    atom = CrystalStructure(cell, [CrystalSite(0, "Cu1", "Cu", np.zeros(3), np.zeros(3), is_magnetic=True)])
+    lswt = AbInitioMaterialModel("crystal", atom, exchange_bonds=[ExchangeBond3D(a, b, s, j*np.eye(3)) for a, b, s, j in bonds]).to_lswt(supercell=shape)
+    compare("a crystal with one atom in its cell (to_lswt)", lswt, cell, np.zeros((1, 3)), bonds, rng.uniform(-1, 1, (2, 3)), shape)
+    # A list of bonds with its periods, also in a longer way of writing and after it was made into a lattice object: spin waves and the rate of a sensor
+    sites = [[float(x), float(y)] for x in range(3) for y in range(3)]; j, k = -f(.5, 2.), -f(.5, 2.); pairs = [(3*x+y, 3*((x+1) % 3)+y, j) for x in range(3) for y in range(3)]+[(3*x+y, 3*x+(y+1) % 3, k) for x in range(3) for y in range(3)]
+    waves, rates = rng.uniform(-2, 2, (2, 2)), []; m = int(rng.integers(3, 8))
+    for name, periods in (("short", [[3., 0.], [0., 3.]]), ("long", [[3., 0.], [3.*m, 3.]])):
+        spec = _spec(family="custom_spin_lattice", n_sites=9, custom_bonds=pairs, site_positions=sites, hz=.2, metadata={"periodic_vectors": periods}); still = dataclasses.replace(spec, hz=0.)
+        for way, x in (("", still), (" of the object made from it", still.to_spin_graph().to_spec())):
+            n += 1; compare(f"a list of bonds with {name} periods{way}", LinearSpinWaveModel.from_spec(x), np.eye(2), np.zeros((1, 2)), [(0, 0, (1, 0), j), (0, 0, (0, 1), k)], waves, (3, 3))
+        rates.append(evaluate_lswt_stray_field_t1_rate(LinearSpinWaveModel.from_spec(spec), np.tile([0., 0., 1.], (9, 1)), 30., lattice_scale_angstrom=4., temperature_K=10., probe_omega_meV=.1, sigma_magnon_meV=.1, q_cutoff_factor=5.)["rate_per_s"])
+    n += 1
+    if not abs(rates[1]/rates[0]-1) < 1e-6: bad.append(f"rate of a sensor above spin waves: {rates[1]/rates[0]:.2f} times as large if the second period is written as its sum with {m} times the first one")
+    def cluster(family, shape, j, k):   # the bonds (u, v, J, step) of a periodic cluster
+        cell, places, bonds = crystal(family, j, k); count = len(places); at = lambda c: count*(c[0] % shape[0]*shape[1]+c[1] % shape[1])
+        return count*shape[0]*shape[1], [(at(c)+a, at(np.add(c, s))+b, x, np.array(s)@cell+places[b]-places[a]) for c in np.ndindex(*shape) for a, b, s, x in bonds]
+    def matrix(size, bonds, factor=lambda step: 1., turn=lambda step: 0.):   # sum factor J S_u . S_v, with the spins turned about z along each bond
+        up = (np.arange(2**size)[:, None] >> np.arange(size)) & 1; H = np.zeros((2**size,)*2, complex); each = np.arange(2**size)
+        for u, v, j, step in bonds:
+            H[each, each] += factor(step)*j*(up[:, u]-.5)*(up[:, v]-.5); a = each[(up[:, u] == 0) & (up[:, v] == 1)]; b = a ^ (1 << u) ^ (1 << v); x = factor(step)*j/2*np.exp(1j*turn(step)); H[b, a] += x; H[a, b] += np.conj(x)
+        return H
+    for family, shape in (("triangular_2d", (4, 2)), ("shastry_sutherland_2d", (2, 1))):
+        n += 1; gap = 0.
+        while gap < .05: j, k = f(.8, 1.2), f(.1, .4) if family == "triangular_2d" else f(.75, .9); size, bonds = cluster(family, shape, j, k); e, v = np.linalg.eigh(matrix(size, bonds)); gap = e[1]-e[0]
+        a, b = ([np.cos(t), np.sin(t), 0.] for t in (f(0., .5), f(.8, 1.5))); R = matrix(size, bonds, lambda d: (d@a[:2])*(d@b[:2])/(d@d))@v[:, 0]; right = np.vdot(R, R).real-np.vdot(v[:, 0], R).real**2
+        found = compute_magnetic_raman(model(family, shape, j, k), e_in=a, e_out=b, omegas_meV=[0., 1.], method="exact_lanczos_ed", eta_broadening_meV=.1).inelastic_static_sum_rule
+        if not abs(found/right-1) < 1e-6: bad.append(f"Raman weight of {family}, {shape[0]} x {shape[1]} cells: {found/right:.3f} times the right value")
+    for family, shape in (("triangular_2d", (2, 2)), ("shastry_sutherland_2d", (1, 1))):
+        n += 1; j, k = -f(4., 6.), -f(2., 4.); T = f(.3, .4)*abs(j)/KB; size, bonds = cluster(family, shape, j, k); cell = crystal(family, j, k)[0]; right = 0.; h = .02
+        for axis in np.eye(2):   # second derivative of the free energy when the spins turn by the angle phi . step along every bond
+            F = [-KB*T*np.log(np.sum(np.exp(-(np.linalg.eigvalsh(matrix(size, bonds, turn=lambda d: m*h*axis@d))+20*size)/(KB*T)))) for m in range(3)]; right += (-2*F[2]+32*F[1]-30*F[0])/(24*h*h)/(shape[0]*shape[1]*np.linalg.det(cell))
+        r = run_sse_thermodynamics(model(family, shape, j, k), [T], n_therm=500, n_sweeps=5000, n_bins=20, seed=int(rng.integers(1000))); found, error = float(r.spin_stiffness_2d_meV[0]), float(r.spin_stiffness_2d_err_meV[0])
+        if not abs(found-right) < 5*error: bad.append(f"spin stiffness of {family}, {shape[0]} x {shape[1]} cells, by the Monte Carlo: {found:.3f} +- {error:.3f} instead of {right:.3f} meV")
+    return _report(bad, n)
+
 def main():
     want = [a for a in sys.argv[1:] if not a.startswith("-")]; bad = skipped = 0; unknown = set(want)-{c[0] for c in CHECKS}
     if unknown: print(f"unknown ID: {', '.join(sorted(unknown))}"); return 2

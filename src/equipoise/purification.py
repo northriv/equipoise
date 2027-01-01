@@ -3344,7 +3344,7 @@ def benchmark_purification_gauges(
     compute_susceptibility: bool = True,
 ) -> Dict[str, Any]:
     """
-    Runs a controlled equal-`chi` and wall-time comparison across Purification ancilla gauges
+    Runs a controlled comparison at equal `chi` and at equal CPU time across Purification ancilla gauges
     (`standard` vs `standard_u1` vs `hauschild_u4` vs `hauschild_u1` vs `ancilla_clifford`),
     evaluating thermodynamic & Kubo susceptibility residuals against an exact reference
     (`exact_xx_open_chain_thermodynamics` for open 1D XX chains, `run_ftlm_thermodynamics(exact_full)`
@@ -3454,6 +3454,7 @@ def benchmark_purification_gauges(
     records: List[Dict[str, Any]] = []
     for cs in cands:
         c_chi = int(cs.chi_max or chi_max)
+        started = time.process_time()
         res = run_purification_thermodynamics(
             sp,
             temps,
@@ -3466,6 +3467,7 @@ def benchmark_purification_gauges(
             compute_susceptibility=compute_susceptibility,
             verify_kubo_linearity=False,
         )
+        cpu_time = time.process_time() - started
         u_err = float(np.max(np.abs(res.internal_energy_per_site_meV - ref_info["u_site"])))
         s_err = float(np.max(np.abs(res.entropy_J_per_mol_K - ref_info["s_mol"])))
         c_err = float(np.max(np.abs(res.specific_heat_J_per_mol_K - ref_info["c_mol"])))
@@ -3482,6 +3484,7 @@ def benchmark_purification_gauges(
                 "used_u1_symmetry": res.used_u1_symmetry,
                 "chi_max": c_chi,
                 "wall_time_s": float(res.wall_time_s),
+                "cpu_time_s": cpu_time,
                 "peak_half_cut_entropy": float(np.max(res.half_cut_entropies)),
                 "low_T_half_cut_entropy": float(res.half_cut_entropies[int(np.argmin(temps))]),
                 "disentangle_moves": int(res.disentangle_moves_total),
@@ -3493,17 +3496,17 @@ def benchmark_purification_gauges(
             }
         )
 
-    # Optional equal-wall-time U(1)-block (or dense) standard Purification calibration!
-    non_std_times = [r["wall_time_s"] for r in records if r["ancilla_gauge"] != "none"]
+    # Optional standard Purification (U(1)-block or dense) of the same CPU time: wall times also depend on what else the machine does.
+    non_std_times = [r["cpu_time_s"] for r in records if r["ancilla_gauge"] != "none"]
     cl_times = [
-        r["wall_time_s"]
+        r["cpu_time_s"]
         for r in records
         if r["ancilla_gauge"] in ("ancilla_clifford", "ancilla_u1_clifford")
     ]
     has_dense_nonstd = any((r["ancilla_gauge"] != "none") and (not r["used_u1_symmetry"]) for r in records)
     std_fastest = min(
         [r for r in records if r["ancilla_gauge"] == "none"],
-        key=lambda r: r["wall_time_s"],
+        key=lambda r: r["cpu_time_s"],
         default=None,
     )
     if (
@@ -3511,22 +3514,23 @@ def benchmark_purification_gauges(
         and std_fastest is not None
         and non_std_times
         and (
-            max(non_std_times) > 1.35 * std_fastest["wall_time_s"]
+            max(non_std_times) > 1.35 * std_fastest["cpu_time_s"]
             or (bool(std_fastest["used_u1_symmetry"]) and has_dense_nonstd)
         )
     ):
-        target_wall = max(float(np.median(non_std_times)), max(cl_times, default=0.0))
+        target_time = max(float(np.median(non_std_times)), max(cl_times, default=0.0))
         use_u1_eq = bool(std_fastest["used_u1_symmetry"])
         chi0 = int(std_fastest["chi_max"])
         # When U(1)-block symmetry is available against a U(1)-breaking gauge (e.g. ancilla_clifford),
         # U(1) block sparsity deterministically gives >= 4x lower flop count at equal chi, so start the
-        # equal-budget sweep at 2.0 * chi0 to avoid premature break on shared-CI wall-clock jitter.
+        # equal-budget sweep at 2.0 * chi0.
         mult_schedule = (2.0, 2.5) if (use_u1_eq and has_dense_nonstd) else (1.5, 2.0, 2.5)
         eq_rec: Dict[str, Any] | None = None
         for mult in mult_schedule:
             chi_try = min(int(reference_chi_max), max(chi0 + 4, int(round(mult * chi0))))
             if chi_try <= chi0:
                 continue
+            started = time.process_time()
             res_eq = run_purification_thermodynamics(
                 sp,
                 temps,
@@ -3538,6 +3542,7 @@ def benchmark_purification_gauges(
                 compute_susceptibility=compute_susceptibility,
                 verify_kubo_linearity=False,
             )
+            cpu_time = time.process_time() - started
             eq_rec = {
                 "name": f"standard_{'u1' if use_u1_eq else 'dense'}_eqtime_chi{chi_try}",
                 "ancilla_gauge": "none",
@@ -3545,6 +3550,7 @@ def benchmark_purification_gauges(
                 "used_u1_symmetry": res_eq.used_u1_symmetry,
                 "chi_max": chi_try,
                 "wall_time_s": float(res_eq.wall_time_s),
+                "cpu_time_s": cpu_time,
                 "peak_half_cut_entropy": float(np.max(res_eq.half_cut_entropies)),
                 "low_T_half_cut_entropy": float(res_eq.half_cut_entropies[int(np.argmin(temps))]),
                 "disentangle_moves": 0,
@@ -3564,7 +3570,7 @@ def benchmark_purification_gauges(
                 ),
                 "result": res_eq,
             }
-            if float(res_eq.wall_time_s) >= 0.85 * target_wall or chi_try >= int(reference_chi_max):
+            if cpu_time >= 0.85 * target_time or chi_try >= int(reference_chi_max):
                 break
         if eq_rec is not None:
             records.append(eq_rec)
@@ -3573,12 +3579,12 @@ def benchmark_purification_gauges(
     cl_rec = next((r for r in records if r["ancilla_gauge"] in ("ancilla_clifford", "ancilla_u1_clifford")), None)
     std_best = min(
         [r for r in records if r["ancilla_gauge"] == "none"],
-        key=lambda r: (r["max_abs_energy_err_meV"], r["wall_time_s"]),
+        key=lambda r: (r["max_abs_energy_err_meV"], r["cpu_time_s"]),
         default=None,
     )
     haus_best = min(
         [r for r in records if r["ancilla_gauge"].startswith("hauschild")],
-        key=lambda r: (r["max_abs_energy_err_meV"], r["wall_time_s"]),
+        key=lambda r: (r["max_abs_energy_err_meV"], r["cpu_time_s"]),
         default=None,
     )
 
@@ -3591,7 +3597,7 @@ def benchmark_purification_gauges(
         )
         beats_haus = haus_best is not None and (
             cl_rec["max_abs_energy_err_meV"] <= 1.05 * haus_best["max_abs_energy_err_meV"] + 1.0e-6
-            and cl_rec["wall_time_s"] <= 1.10 * haus_best["wall_time_s"]
+            and cl_rec["cpu_time_s"] <= 1.10 * haus_best["cpu_time_s"]
         )
         if beats_std and (haus_best is None or beats_haus):
             gate_verdict = "retain_ancilla_clifford"
@@ -3603,23 +3609,23 @@ def benchmark_purification_gauges(
             gate_verdict = "drop_discrete_ancilla_clifford_use_hauschild"
             h_note = (
                 f"continuous Hauschild ({haus_best['name']}) reached {haus_best['max_abs_energy_err_meV']:.2e} meV "
-                f"(S_EE {haus_best['low_T_half_cut_entropy']:.3f}, {haus_best['wall_time_s']:.2f}s)"
+                f"(S_EE {haus_best['low_T_half_cut_entropy']:.3f}, {haus_best['cpu_time_s']:.2f}s)"
                 if haus_best is not None
                 else "standard purification matched or beat it"
             )
             s_note = (
                 f"standard ({std_best['name']}) reached {std_best['max_abs_energy_err_meV']:.2e} meV "
-                f"(S_EE {std_best['low_T_half_cut_entropy']:.3f}, {std_best['wall_time_s']:.2f}s)"
+                f"(S_EE {std_best['low_T_half_cut_entropy']:.3f}, {std_best['cpu_time_s']:.2f}s)"
                 if std_best is not None
                 else ""
             )
             gate_reason = (
                 f"Discrete ancilla Clifford gave {cl_rec['max_abs_energy_err_meV']:.2e} meV "
-                f"(S_EE {cl_rec['low_T_half_cut_entropy']:.3f}, {cl_rec['wall_time_s']:.2f}s, "
+                f"(S_EE {cl_rec['low_T_half_cut_entropy']:.3f}, {cl_rec['cpu_time_s']:.2f}s, "
                 f"moves={cl_rec['disentangle_moves']}), whereas {h_note}; {s_note}."
             )
 
-    best_overall = min(records, key=lambda r: (r["max_abs_energy_err_meV"], r["wall_time_s"]))
+    best_overall = min(records, key=lambda r: (r["max_abs_energy_err_meV"], r["cpu_time_s"]))
     _ = by_gauge
     return {
         "family": sp.family,
