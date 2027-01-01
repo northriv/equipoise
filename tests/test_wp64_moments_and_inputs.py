@@ -530,6 +530,70 @@ class TestUnitOfTheWaveVectors(unittest.TestCase):
         self.assertGreater(abs(float(run.spin_stiffness_2d_meV[0]) - 3.0 * want[0]), 6.0 * error)  # control: cells of length 1 in the area only
 
 
+class TestSourceSitesOfTheDynamics(unittest.TestCase):
+    """By default the correlation functions are means over all sites of a lattice, in whatever way its sites were made different."""
+
+    TEMPERATURE = 12.0  # K
+
+    def mean(self, model, **options):
+        """Mean of <S^z(t) S^z(0)> over the source sites of a run, its times, and the numbers of its source sites and of all its sites."""
+        options = {"chi_cool": 9, "chi_dyn": 9, "t_max_meV_inv": 0.4, "dt_meV_inv": 0.1, "eta_broadening_meV": 7.5, "omegas_meV": [0.0, 1.0], **options}
+        run = quiet(eq.run_finite_t_spin_dynamics, model, [self.TEMPERATURE], method="barthel_tfd", observable="spin", nmr_isotope=None, **options)
+        in_space = run.wightman_tensor_spacetime[0, 2, 2]
+        of_sites = [in_space[k, :, site] for k, site in enumerate(run._sources_of_the_rates)]
+        return np.mean(of_sites, axis=0), run.times_meV_inv, (len(of_sites), in_space.shape[-1])
+
+    def test_three_layers(self) -> None:
+        """
+        Columns of three t-J sites without bonds between them. The middle site has two neighbours, the others have one: the mean over two
+        sites in the centre of the lattice, one of them in the middle layer, is another one (negative control).
+        """
+        exchange, modes, terms = 3.0, [(2 * k, 2 * k + 1) for k in range(3)], []
+        for k in (0, 1):
+            terms += ref.exchange(modes[k], modes[k + 1], exchange) + ref.density_density(modes[k], modes[k + 1], -0.25 * exchange)
+        fock = ref.FockModel(6, terms, lambda n: all(n[2 * k] + n[2 * k + 1] < 2 for k in range(3)))
+        energies, vectors = fock.eigh()
+        weights = np.exp(-(energies - energies[0]) / (KB * self.TEMPERATURE))
+        weights /= np.sum(weights)
+        elements = [np.abs(vectors.conj().T @ fock.operator(ref.fermion_spin(*modes[k], 2)) @ vectors) ** 2 for k in range(3)]
+        plane = {"l1": 3, "l2": 1, "t": 0.0, "t_perp": 0.0, "J": 0.0, "J_perp": exchange, "bc_x": "periodic"}
+        for name, given in (("l3", {"family": "tj_lattice", "l3": 3}), ("n_layers", {"family": "tj_lattice", "n_layers": 3}), ("name", {"family": "trilayer_tj"})):
+            spec = SpinModelSpec(**given, **plane)
+            for model in (spec, spec.to_tj_model()):
+                found, times, _ = self.mean(model)
+                phases = np.exp(1j * np.outer(times, energies))
+                own = np.array([np.sum((phases * weights) @ x * phases.conj(), axis=1) for x in elements])
+                with self.subTest(given=name, model=type(model).__name__):
+                    np.testing.assert_allclose(found, np.mean(own, axis=0), atol=2.0e-5)
+                    self.assertGreater(float(np.max(np.abs(np.mean(own[:2], axis=0) - np.mean(own, axis=0)))), 1.0e-2)
+
+    def test_potentials_of_single_sites(self) -> None:
+        """Sites on their own, whose potentials give their moments in closed form. Negative control: two sites in the centre of the ring."""
+        ring, steps, step = {"l1": 10, "l2": 1, "t": 0.0, "J": 0.0, "bc_x": "periodic"}, -0.4 * np.arange(10.0), np.where(np.arange(10) == 5, -4.0, 0.0)
+        in_notes = SpinModelSpec("tj_lattice", metadata={"onsite_potentials": steps.tolist()}, **ring)
+        impurity = SpinModelSpec("tj_lattice", impurity_site=5, V_imp=-4.0, **ring)
+        for name, spec, potentials in (("notes", in_notes, steps), ("impurity", impurity, step)):
+            filled = 2.0 * np.exp(-potentials / (KB * self.TEMPERATURE))
+            moments = 0.25 * filled / (1.0 + filled)
+            for model in (spec, spec.to_tj_model()):
+                with self.subTest(given=name, model=type(model).__name__):
+                    self.assertAlmostEqual(self.mean(model, chi_cool=2, chi_dyn=2)[0][0].real / np.mean(moments), 1.0, delta=1.0e-3)
+                    self.assertGreater(abs(np.mean(moments[4:6]) / np.mean(moments) - 1.0), 0.01)
+
+    def test_lattices_that_repeat_themselves(self) -> None:
+        """Two sites stand for all others of a uniform ring, not for those of a ring with a hole or of one that is given as a list of bonds."""
+        uniform, hole = (SpinModelSpec("tj_lattice", l1=10, l2=1, t=0.0, J=0.0, mu=0.3, bc_x="periodic", vacancy_sites=gone) for gone in ((), (3,)))
+        for name, model, few in (
+            ("uniform", uniform, True),
+            ("uniform, object", uniform.to_tj_model(), True),
+            ("hole", hole, False),
+            ("hole, object", hole.to_tj_model(), False),
+            ("other order", uniform.to_tj_model().permuted_sites(range(10)[::-1]), False),
+        ):
+            sources, sites = self.mean(model, chi_cool=2, chi_dyn=2)[2]
+            self.assertEqual(sources, 2 if few else sites, name)
+
+
 class TestNamesAndUnits(unittest.TestCase):
     def test_names_of_the_observable(self) -> None:
         """`moment`, `dipole` and `mu_b` meant the bare spins in some functions, i.e. a susceptibility four times too small."""

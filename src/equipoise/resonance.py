@@ -3185,28 +3185,33 @@ def _rates_of_a_sensor_and_a_nucleus(
         positions = np.asarray(positions, dtype=np.float64)
         sources = np.array([int(x) for x in dyn._sources_of_the_rates])
         area = _area_of_a_site(lattice, positions, q_vectors, a_lat) if site_area_angstrom2 is None else float(site_area_angstrom2)
-        # In a crystal that repeats itself across the plane the source sites stand for their copies in every layer.
+        # In a model that knows its translations the source sites stand for their copies, also for those in the other layers of a crystal.
         depth = a_lat * (np.max(positions[:, 2]) - positions[:, 2]) if positions.shape[1] >= 3 else np.zeros(len(positions))
         several = len(sources) < len(positions) and float(np.max(depth)) > 1.0e-6 * d
         copies = np.arange(len(positions))[None]
-        if several and getattr(dyn, "_is_ti_cluster", False):
+        if len(sources) < len(positions) and getattr(dyn, "_is_ti_cluster", False):
             copies = _copies_by_translation(positions, lattice.periods)
+        like_them = copies[:, sources]
+        if several and abs(np.mean(np.exp(-depth[like_them] / d)) / np.mean(np.exp(-depth / d)) - 1.0) > 0.03:
+            raise ValueError(
+                "The source sites of this run are not at the same distances from the sensor as all of its sites, so that their fluctuations do not "
+                "give its rate. Repeat the run with source_sites='all', or with the same share of the sites of every layer."
+            )
         weights, step, remarks = _weights_of_a_sensor(
             positions,
             lattice,
-            sources if len(copies) == 1 else range(len(positions)),
+            range(len(positions)) if several else sources,
             lattice_constant_angstrom=a_lat,
             standoff_distance_angstrom=d,
             nv_axis=nv_axis,
             area_per_moment_angstrom2=area * lattice.sites / len(positions),  # a removed site has an area, but no moment
         )
-        if len(copies) > 1:
+        if several:
             weights = np.mean([weights[:, :, copy[:, None], copy[sources]] for copy in copies], axis=0)
-        seen = np.mean(np.exp(-depth[copies[:, sources]] / d)) / np.mean(np.exp(-depth / d))
-        if several and abs(seen - 1.0) > 0.03:
+        if len(np.unique(like_them)) < len(positions):
             remarks.append(
-                "The source sites of this run are not at the same distances from the sensor as all of its sites. The rate of the sensor is that of the "
-                "source sites. Repeat the run with source_sites='all'."
+                "The rate of the sensor counts all sites like the source sites of this run, and some of the others may fluctuate in another way. "
+                "Repeat the run with source_sites='all' for the mean over all sites."
             )
         weights = np.einsum("ac,cdjs,bd->abjs", to_run, weights, to_run)
         found = dyn._rates_in_space(weights[None], (omega_sensor_meV,))

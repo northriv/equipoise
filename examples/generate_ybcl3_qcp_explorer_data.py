@@ -28,7 +28,7 @@ import math
 import pathlib
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -46,8 +46,8 @@ from equipoise.bec_qcp import (
     exact_honeycomb_cluster_thermodynamics,
     solve_ybcl3_single_ion_cef,
 )
-from equipoise.jkgamma import JKGammaJ3Honeycomb
 from equipoise.lab import SpinModelSpec
+from equipoise.resonance import get_nuclear_isotope, moriya_t1_form_factor_rate
 from equipoise.sse_qmc import (
     audit_sse_sign_problem,
     build_stacked_honeycomb_3d_graph,
@@ -166,10 +166,106 @@ def _estimate_bkt_crossing_K(temps_K: np.ndarray, rho_over_bkt: np.ndarray) -> f
     return float(temps_K[-1])
 
 
-def _reciprocal_vectors_of_the_honeycomb() -> np.ndarray:
-    """Reciprocal vectors (rows, 3 columns) to the cell vectors of the package, whose neighbouring sites are at distance 1."""
-    cell = np.stack([JKGammaJ3Honeycomb.A1_VEC, JKGammaJ3Honeycomb.A2_VEC])
-    return np.pad(2.0 * math.pi * np.linalg.inv(cell).T, ((0, 0), (0, 1)))
+NMR_TEMPERATURES_K = (0.50, 1.10)
+NMR_SPECTRA_AT_T = (4.80, 5.93, 6.55)  # fields [T] whose spectra are shown
+NMR_OMEGAS_MEV = np.linspace(-2.20, 2.20, 221, dtype=np.float64)
+N_NMR_SEEDS = 8
+
+
+def _stars_of_the_complete_mesh(cells: int) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    One wave vector (rows, 3 columns) of every set of equivalent ones on a torus of `cells x cells` honeycomb cells, and the number in every set.
+
+    A nucleus beside one site feels the correlation of this site with itself: the mean of S(q) over all wave vectors of the torus in the reciprocal
+    cell of the triangular lattice of sites and hexagon centres (`3 cells^2` of them). Each is given here by its phases along two steps of this
+    lattice, in units of `2 pi / (3 cells)`. The rotations by 60 degrees and the reflections of the honeycomb lattice leave S(q) unchanged.
+    """
+    size = 3 * int(cells)
+    steps = np.array([[0.5 * math.sqrt(3.0), 0.5], [0.0, 1.0]])  # neighbouring sites are at distance 1, as in `SpinModelSpec`
+    left = {(m, n) for m in range(size) for n in range(size) if (m + n) % 3 == 0}
+    q, numbers = [], []
+    while left:
+        m, n = min(left)
+        star = set()
+        for _ in range(6):
+            m, n = n, (n - m) % size
+            star |= {(m, n), (n, m)}
+        left -= star
+        q.append(np.linalg.solve(steps, 2.0 * math.pi * np.array(min(star)) / size))
+        numbers.append(len(star))
+    return np.pad(np.array(q), ((0, 0), (0, 1))), np.array(numbers)
+
+
+def _sse_nmr_at_a_field(index: int, field_T: float, g_a: float, g_c: float) -> Dict[str, Any]:
+    """
+    35Cl 1/T1 [1/s] at both temperatures (one row for each seed) from Monte Carlo data of a 6x6 torus continued by MaxEnt, and the mean of
+    chi''(q, omega >= 0) over the complete mesh at the lower temperature.
+    """
+    cells = 6
+    q_stars, numbers = _stars_of_the_complete_mesh(cells)
+    spec = SpinModelSpec(
+        family="kitaev_heisenberg", l1=cells, l2=cells, bc_x="periodic", bc_y="periodic", J=float(YBCL3_DEFAULT_PRESET["J_xy_meV"]), K=0.0
+    )
+    a_off = float(YBCL3_DEFAULT_PRESET["cl35_hyperfine_offdiag_T_per_muB"])
+    hyperfine = [((0.0, 0.0, 0.0), np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64))]
+    along_a = np.diag([1.0, 0.0, 0.0])  # the only correlation that `a_off` turns into a field across H || a
+    at_zero = int(np.argmin(np.abs(NMR_OMEGAS_MEV)))
+    rates: List[List[float]] = []
+    spectra: List[np.ndarray] = []
+    worst_sum_rule = 0.0
+    for seed in range(N_NMR_SEEDS):
+        run = run_sse_thermodynamics(
+            spec,
+            NMR_TEMPERATURES_K,
+            energy_unit="meV",
+            field_tesla=(float(field_T), 0.0, 0.0),
+            g_tensor_override=np.diag([g_a, g_a, g_c]),
+            q_vectors=q_stars,
+            n_matsubara=12,
+            matsubara_tau_samples=2,
+            n_therm=1400,
+            n_sweeps=4800,
+            n_bins=12,
+            seed=9200 + 41 * index + 1009 * seed,
+        )
+        rates.append([])
+        for k in range(len(NMR_TEMPERATURES_K)):
+            spectrum = continue_sse_dynamical_structure_factor(run, temp_index=k, omegas_meV=NMR_OMEGAS_MEV, method="maxent")
+            s_zero = np.repeat(spectrum.sqw_zz_per_meV[:, at_zero], numbers)
+            rate = moriya_t1_form_factor_rate(
+                np.repeat(q_stars, numbers, axis=0),
+                s_zero[:, None, None] * along_a,
+                hyperfine,
+                gamma_MHz_per_T=float(get_nuclear_isotope("35Cl").gamma_MHz_per_T),
+                field_direction=(1.0, 0.0, 0.0),
+                sqw_is_magnetic_moment_meV_inv=False,
+                sample_g_factor=g_a,
+            )
+            rates[-1].append(float(rate["nmr_inv_t1_s_inv"]))
+            worst_sum_rule = max(worst_sum_rule, float(spectrum.audit["max_static_sum_rule_rel_error"]))
+            if k == 0:
+                spectra.append(np.average(spectrum.chi_imag_zz_per_meV[:, at_zero:], axis=0, weights=numbers))
+    return {"rates": np.array(rates), "chi_imag": np.mean(spectra, axis=0), "sum_rule": worst_sum_rule}
+
+
+def _sse_nmr_payload(fields_T: np.ndarray, g_a: float, g_c: float) -> Dict[str, Any]:
+    """The entries of `payload["sse"]` on 35Cl 1/T1 and the spectra: mean and standard error of the seeds."""
+    runs = [_sse_nmr_at_a_field(i, float(h), g_a, g_c) for i, h in enumerate(fields_T)]
+    mean = np.array([np.mean(run["rates"], axis=0) for run in runs])
+    error = np.array([np.std(run["rates"], axis=0, ddof=1) for run in runs]) / math.sqrt(N_NMR_SEEDS)
+    numbers = _stars_of_the_complete_mesh(6)[1]
+    return {
+        "sse_inv_T1_0p5K": _r(mean[:, 0], 5),
+        "sse_inv_T1_0p5K_err": _r(error[:, 0], 5),
+        "sse_inv_T1_1p1K": _r(mean[:, 1], 5),
+        "sse_inv_T1_1p1K_err": _r(error[:, 1], 5),
+        "sse_inv_T1_n_seeds": N_NMR_SEEDS,
+        "sse_inv_T1_n_wave_vectors": int(np.sum(numbers)),
+        "sse_inv_T1_n_inequivalent_wave_vectors": len(numbers),
+        "maxent_sum_rule_rel_err": max(run["sum_rule"] for run in runs),
+        "spec_omegas_meV": _r(NMR_OMEGAS_MEV[NMR_OMEGAS_MEV >= -1.0e-12], 3),
+        "chi_imag_0p5K_by_H": {f"{h:.2f}": _r(run["chi_imag"], 5) for h, run in zip(fields_T, runs) if round(float(h), 2) in NMR_SPECTRA_AT_T},
+    }
 
 
 def _build_bz_path_gamma_k_m_gamma(n_seg: int = 24) -> np.ndarray:
@@ -512,104 +608,20 @@ def main() -> None:
 
     # 6. SSE QMC Matsubara chi(q, i*Omega_m) -> Bryan SVD MaxEnt longitudinal 35Cl NMR 1/T_1(H) & chi''(q, w)
     t_dyn = time.perf_counter()
-    a_off = float(YBCL3_DEFAULT_PRESET["cl35_hyperfine_offdiag_T_per_muB"])
-    a_ten = np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
-    hf_bonds = [((0.0, 0.0, 0.0), a_ten)]
-
-    b1_rec, b2_rec = _reciprocal_vectors_of_the_honeycomb()
-    q_stars = np.array(
-        [
-            (1.0 / 6.0) * b1_rec,
-            (2.0 / 6.0) * b1_rec,
-            (3.0 / 6.0) * b1_rec,
-            (1.0 / 6.0) * (b1_rec + b2_rec),
-            (2.0 / 6.0) * (b1_rec + b2_rec),
-            (2.0 / 6.0) * b1_rec + (1.0 / 6.0) * b2_rec,
-        ],
-        dtype=np.float64,
-    )
     nmr_fields = np.array([3.60, 4.20, 4.80, 5.30, 5.65, 5.93, 6.20, 6.55, 7.00], dtype=np.float64)
-    nmr_temps = np.array([0.50, 1.10], dtype=np.float64)
-    w_spec_grid = np.linspace(0.0, 2.20, 111, dtype=np.float64)
-    w_full_grid = np.linspace(-2.20, 2.20, 221, dtype=np.float64)
-    pos_mask = w_full_grid >= -1.0e-12
-
-    sse_inv_t1_0p5: List[float] = []
-    sse_inv_t1_0p5_err: List[float] = []
-    sse_inv_t1_1p1: List[float] = []
-    sse_inv_t1_1p1_err: List[float] = []
-    bose_inv_t1_0p5: List[float] = []
-    bose_inv_t1_1p1: List[float] = []
-    max_sr_err = 0.0
-    spectra_by_H: Dict[str, List[float]] = {}
-    n_nmr_seeds = 8
-
-    for ih, ht in enumerate(nmr_fields):
-        t1_05_samples: List[float] = []
-        t1_11_samples: List[float] = []
-        chi_im_samples: List[np.ndarray] = []
-        for s_idx in range(n_nmr_seeds):
-            res_dyn = run_sse_thermodynamics(
-                spec72,
-                nmr_temps,
-                energy_unit="meV",
-                field_tesla=(float(ht), 0.0, 0.0),
-                g_tensor_override=g_mat,
-                q_vectors=q_stars,
-                n_matsubara=12,
-                matsubara_tau_samples=2,
-                n_therm=1400,
-                n_sweeps=4800,
-                n_bins=12,
-                seed=9200 + 41 * ih + 1009 * s_idx,
-            )
-            c0 = continue_sse_dynamical_structure_factor(
-                res_dyn,
-                temp_index=0,
-                omegas_meV=w_full_grid,
-                method="maxent",
-                nmr_isotope="35Cl",
-                hyperfine_bonds=hf_bonds,
-                field_direction=(1.0, 0.0, 0.0),
-                sample_g_factor=g_a,
-            )
-            c1 = continue_sse_dynamical_structure_factor(
-                res_dyn,
-                temp_index=1,
-                omegas_meV=w_full_grid,
-                method="maxent",
-                nmr_isotope="35Cl",
-                hyperfine_bonds=hf_bonds,
-                field_direction=(1.0, 0.0, 0.0),
-                sample_g_factor=g_a,
-            )
-            assert c0.nmr_inv_t1_s_inv is not None and c1.nmr_inv_t1_s_inv is not None
-            t1_05_samples.append(float(c0.nmr_inv_t1_s_inv))
-            t1_11_samples.append(float(c1.nmr_inv_t1_s_inv))
-            max_sr_err = max(
-                max_sr_err,
-                float(c0.audit["max_static_sum_rule_rel_error"]),
-                float(c1.audit["max_static_sum_rule_rel_error"]),
-            )
-            if round(float(ht), 2) in (4.80, 5.93, 6.55):
-                chi_im_samples.append(np.mean(c0.chi_imag_zz_per_meV[:, pos_mask], axis=0))
-
-        arr05 = np.asarray(t1_05_samples, dtype=np.float64)
-        arr11 = np.asarray(t1_11_samples, dtype=np.float64)
-        sse_inv_t1_0p5.append(round(float(np.mean(arr05)), 5))
-        sse_inv_t1_0p5_err.append(round(float(np.std(arr05, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
-        sse_inv_t1_1p1.append(round(float(np.mean(arr11)), 5))
-        sse_inv_t1_1p1_err.append(round(float(np.std(arr11, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
-        if chi_im_samples:
-            spectra_by_H[f"{ht:.2f}"] = _r(np.mean(chi_im_samples, axis=0), 5)
-
-        pt0 = bec_model._solve_point_state(0.50, float(ht))
-        pt1 = bec_model._solve_point_state(1.10, float(ht))
-        bose_inv_t1_0p5.append(round(bec_model.cl35_nmr_t1_rate_s_inv(0.50, float(ht), pt0["delta_eff_meV"], pt0["sigma_an_meV"]), 5))
-        bose_inv_t1_1p1.append(round(bec_model.cl35_nmr_t1_rate_s_inv(1.10, float(ht), pt1["delta_eff_meV"], pt1["sigma_an_meV"]), 5))
+    sse_nmr = _sse_nmr_payload(nmr_fields, g_a, g_c)
+    bose_inv_t1: List[List[float]] = []
+    for t_nmr in NMR_TEMPERATURES_K:
+        states = [bec_model._solve_point_state(t_nmr, float(ht)) for ht in nmr_fields]
+        bose_inv_t1.append(
+            [
+                round(bec_model.cl35_nmr_t1_rate_s_inv(t_nmr, float(ht), pt["delta_eff_meV"], pt["sigma_an_meV"]), 5)
+                for ht, pt in zip(nmr_fields, states)
+            ]
+        )
 
     print(
-        f"[sse-dyn] Matsubara-MaxEnt 35Cl 1/T1 (9 fields x 2 temps x {n_nmr_seeds} seeds, max sum-rule err={max_sr_err:.2e}) "
+        f"[sse-dyn] Matsubara-MaxEnt 35Cl 1/T1 (9 fields x 2 temps x {N_NMR_SEEDS} seeds, max sum-rule err={sse_nmr['maxent_sum_rule_rel_err']:.2e}) "
         f"finished in {time.perf_counter() - t_dyn:.2f}s"
     )
 
@@ -720,16 +732,9 @@ def main() -> None:
             "dome_tc_matsumoto_by_jperp": dome_tc_matsumoto_by_jperp,
             "dome_tbkt_dilute_K": dome_tbkt_dilute,
             "nmr_fields_T": _r(nmr_fields, 2),
-            "sse_inv_T1_0p5K": sse_inv_t1_0p5,
-            "sse_inv_T1_0p5K_err": sse_inv_t1_0p5_err,
-            "sse_inv_T1_1p1K": sse_inv_t1_1p1,
-            "sse_inv_T1_1p1K_err": sse_inv_t1_1p1_err,
-            "sse_inv_T1_n_seeds": n_nmr_seeds,
-            "bose_inv_T1_0p5K": bose_inv_t1_0p5,
-            "bose_inv_T1_1p1K": bose_inv_t1_1p1,
-            "maxent_sum_rule_rel_err": float(max_sr_err),
-            "spec_omegas_meV": _r(w_spec_grid, 3),
-            "chi_imag_0p5K_by_H": spectra_by_H,
+            **sse_nmr,
+            "bose_inv_T1_0p5K": bose_inv_t1[0],
+            "bose_inv_T1_1p1K": bose_inv_t1[1],
             "thermo_map": sse_thermo_map,
         },
         "exp_matsumoto2024": dict(YBCL3_MATSUMOTO2024_EXP_PHASE_BOUNDARY),
@@ -891,115 +896,21 @@ def update_sse_map_and_analytic_only() -> None:
 
 
 def update_sse_nmr_only() -> None:
-    """Recomputes the 8-seed SSE-MaxEnt 35Cl 1/T1 block and refreshes software provenance."""
+    """Recomputes the SSE-MaxEnt 35Cl 1/T1 and spectra and refreshes the software provenance."""
     out_path = ROOT / "docs" / "ybcl3_saturation_qcp_results.json"
     payload = json.loads(out_path.read_text(encoding="utf-8"))
-    j_mev = float(YBCL3_DEFAULT_PRESET["J_xy_meV"])
-    g_a = float(payload["bec"]["g_in_plane"])
-    g_c = float(payload["bec"]["g_out_of_plane"])
-    g_mat = np.diag([g_a, g_a, g_c])
-    spec72 = SpinModelSpec(family="kitaev_heisenberg", l1=6, l2=6, bc_x="periodic", bc_y="periodic", J=j_mev, K=0.0)
-
     t_dyn = time.perf_counter()
-    a_off = float(YBCL3_DEFAULT_PRESET["cl35_hyperfine_offdiag_T_per_muB"])
-    a_ten = np.array([[0.0, 0.0, 0.0], [a_off, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64)
-    hf_bonds = [((0.0, 0.0, 0.0), a_ten)]
-
-    b1_rec, b2_rec = _reciprocal_vectors_of_the_honeycomb()
-    q_stars = np.array(
-        [
-            (1.0 / 6.0) * b1_rec,
-            (2.0 / 6.0) * b1_rec,
-            (3.0 / 6.0) * b1_rec,
-            (1.0 / 6.0) * (b1_rec + b2_rec),
-            (2.0 / 6.0) * (b1_rec + b2_rec),
-            (2.0 / 6.0) * b1_rec + (1.0 / 6.0) * b2_rec,
-        ],
-        dtype=np.float64,
+    sse_nmr = _sse_nmr_payload(
+        np.asarray(payload["sse"]["nmr_fields_T"], dtype=np.float64),
+        float(payload["bec"]["g_in_plane"]),
+        float(payload["bec"]["g_out_of_plane"]),
     )
-    nmr_fields = np.asarray(payload["sse"]["nmr_fields_T"], dtype=np.float64)
-    nmr_temps = np.array([0.50, 1.10], dtype=np.float64)
-    w_full_grid = np.linspace(-2.20, 2.20, 221, dtype=np.float64)
-    pos_mask = w_full_grid >= -1.0e-12
-    n_nmr_seeds = 8
-
-    sse_inv_t1_0p5: List[float] = []
-    sse_inv_t1_0p5_err: List[float] = []
-    sse_inv_t1_1p1: List[float] = []
-    sse_inv_t1_1p1_err: List[float] = []
-    max_sr_err = 0.0
-    spectra_by_H: Dict[str, List[float]] = {}
-
-    for ih, ht in enumerate(nmr_fields):
-        t1_05_samples: List[float] = []
-        t1_11_samples: List[float] = []
-        chi_im_samples: List[np.ndarray] = []
-        for s_idx in range(n_nmr_seeds):
-            res_dyn = run_sse_thermodynamics(
-                spec72,
-                nmr_temps,
-                energy_unit="meV",
-                field_tesla=(float(ht), 0.0, 0.0),
-                g_tensor_override=g_mat,
-                q_vectors=q_stars,
-                n_matsubara=12,
-                matsubara_tau_samples=2,
-                n_therm=1400,
-                n_sweeps=4800,
-                n_bins=12,
-                seed=9200 + 41 * ih + 1009 * s_idx,
-            )
-            c0 = continue_sse_dynamical_structure_factor(
-                res_dyn,
-                temp_index=0,
-                omegas_meV=w_full_grid,
-                method="maxent",
-                nmr_isotope="35Cl",
-                hyperfine_bonds=hf_bonds,
-                field_direction=(1.0, 0.0, 0.0),
-                sample_g_factor=g_a,
-            )
-            c1 = continue_sse_dynamical_structure_factor(
-                res_dyn,
-                temp_index=1,
-                omegas_meV=w_full_grid,
-                method="maxent",
-                nmr_isotope="35Cl",
-                hyperfine_bonds=hf_bonds,
-                field_direction=(1.0, 0.0, 0.0),
-                sample_g_factor=g_a,
-            )
-            assert c0.nmr_inv_t1_s_inv is not None and c1.nmr_inv_t1_s_inv is not None
-            t1_05_samples.append(float(c0.nmr_inv_t1_s_inv))
-            t1_11_samples.append(float(c1.nmr_inv_t1_s_inv))
-            max_sr_err = max(
-                max_sr_err,
-                float(c0.audit["max_static_sum_rule_rel_error"]),
-                float(c1.audit["max_static_sum_rule_rel_error"]),
-            )
-            if round(float(ht), 2) in (4.80, 5.93, 6.55):
-                chi_im_samples.append(np.mean(c0.chi_imag_zz_per_meV[:, pos_mask], axis=0))
-
-        arr05 = np.asarray(t1_05_samples, dtype=np.float64)
-        arr11 = np.asarray(t1_11_samples, dtype=np.float64)
-        sse_inv_t1_0p5.append(round(float(np.mean(arr05)), 5))
-        sse_inv_t1_0p5_err.append(round(float(np.std(arr05, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
-        sse_inv_t1_1p1.append(round(float(np.mean(arr11)), 5))
-        sse_inv_t1_1p1_err.append(round(float(np.std(arr11, ddof=1) / math.sqrt(n_nmr_seeds)), 5))
-        if chi_im_samples:
-            spectra_by_H[f"{ht:.2f}"] = _r(np.mean(chi_im_samples, axis=0), 5)
-
-    payload["sse"]["sse_inv_T1_0p5K"] = sse_inv_t1_0p5
-    payload["sse"]["sse_inv_T1_0p5K_err"] = sse_inv_t1_0p5_err
-    payload["sse"]["sse_inv_T1_1p1K"] = sse_inv_t1_1p1
-    payload["sse"]["sse_inv_T1_1p1K_err"] = sse_inv_t1_1p1_err
-    payload["sse"]["sse_inv_T1_n_seeds"] = n_nmr_seeds
-    payload["sse"]["maxent_sum_rule_rel_err"] = float(max_sr_err)
-    payload["sse"]["maxent_spectra_by_H_0p5K"] = spectra_by_H
+    payload["sse"].update(sse_nmr)
+    payload["sse"].pop("maxent_spectra_by_H_0p5K", None)  # an earlier second name of `chi_imag_0p5K_by_H`
     payload["software"] = eq.software_provenance()
     out_path.write_text(json.dumps(_sanitize_json(payload), separators=(",", ":"), allow_nan=False) + "\n", encoding="utf-8")
     print(
-        f"Updated 8-seed SSE-MaxEnt 35Cl 1/T1 (max sum-rule err={max_sr_err:.2e}) in {out_path} "
+        f"Updated {N_NMR_SEEDS}-seed SSE-MaxEnt 35Cl 1/T1 (max sum-rule err={sse_nmr['maxent_sum_rule_rel_err']:.2e}) in {out_path} "
         f"in {time.perf_counter() - t_dyn:.2f}s"
     )
 

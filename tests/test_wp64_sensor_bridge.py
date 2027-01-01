@@ -368,12 +368,29 @@ class TestFieldAtTheSensor(unittest.TestCase):
         given = (4.0, distance, axis, temperature, [])
         self.assertAlmostEqual(found / self.own(run, cluster, sites, *given)[0], 1.0, delta=2.0e-3)
         self.assertGreater(abs(found / self.own(run, cluster, sites * [1.0, 1.0, 0.0], *given)[0] - 1.0), 0.1)
-        # Sources in one of the layers alone do not stand for the other one.
-        _, _, told = bridge(solve(spec, temperature, source_sites=[4, 5, 6, 7]), distance, axis, self.SIDE)
-        self.assertEqual(sum("Repeat the run with source_sites='all'" in text for text in told), 1, told)
+        # Sources in one of the layers alone do not stand for the other one. Two neighbours in each layer stand for all sites.
+        for sources in ([0], [4, 5, 6, 7], [0, 4, 5]):
+            with self.subTest(sources=sources), self.assertRaisesRegex(ValueError, "not at the same distances .* Repeat the run with source_sites='all'"):
+                bridge(solve(spec, temperature, source_sites=sources), distance, axis, self.SIDE)
+        half = bridge(solve(spec, temperature, source_sites=[0, 1, 4, 5]), distance, axis, self.SIDE)[0]
+        self.assertAlmostEqual(half / found, 1.0, delta=1.0e-6)
         upright = {"custom_bonds": [(0, 1, 1.0), (2, 3, 1.0), (0, 2, 1.0), (1, 3, 1.0)], "site_positions": sites[[0, 1, 4, 5]].tolist()}
         with self.assertRaisesRegex(ValueError, "several layers, and its area is not known. Pass explicit site_area_angstrom2"):
             bridge(solve(SpinModelSpec("custom_spin_lattice", n_sites=4, **upright), temperature), distance, axis, self.SIDE)
+
+    def test_a_part_of_the_sites(self):
+        """A run from some of the sites gives their rate, and a message says so unless the translations of the model make the others like them."""
+        kagome = {"family": "kagome_2d", "l1": 2, "l2": 1, "J": 1.0, "bc_x": "periodic", "bc_y": "periodic"}
+        chain = {"family": "heisenberg_xyz_chain", "n_sites": 6, "J": 1.0}
+        for name, given, sources, told in (
+            ("end of a chain", chain, [0], 1),
+            ("whole chain", chain, "all", 0),
+            ("site of a ring", {**chain, "boundary": "periodic"}, [3], 0),
+            ("one site of a cell", kagome, [1], 1),
+            ("one cell", kagome, [0, 1, 2], 0),
+        ):
+            _, _, texts = bridge(solve(SpinModelSpec(**given), 10.0, source_sites=sources), 6.0, (0.3, 0.0, 1.0), self.SIDE)
+            self.assertEqual(sum("counts all sites like the source sites" in text for text in texts), told, name)
 
     def test_a_crystal(self):
         """Of a cluster that repeats itself across the plane the rate counts one period, and a warning says so."""
@@ -393,10 +410,10 @@ class TestFieldAtTheSensor(unittest.TestCase):
         # In a model that knows its translations one source site stands for its copies, in the upper and in the lower layer.
         for source in (0, 4):
             single = solve(spec, temperature, source_sites=[source])
-            for translations in (True, False):
-                found, _, told = bridge(dataclasses.replace(single, _is_ti_cluster=translations), distance, axis, self.SIDE)
-                self.assertEqual(abs(found / own - 1.0) < 2.0e-3, translations)
-                self.assertEqual(sum("Repeat the run with source_sites='all'" in text for text in told), int(not translations), told)
+            known, unknown = (dataclasses.replace(single, _is_ti_cluster=translations) for translations in (True, False))
+            self.assertAlmostEqual(bridge(known, distance, axis, self.SIDE)[0] / own, 1.0, delta=2.0e-3)
+            with self.assertRaisesRegex(ValueError, "not at the same distances"):
+                bridge(unknown, distance, axis, self.SIDE)
 
 
 class TestResultsWithoutFunctionsInSpace(unittest.TestCase):

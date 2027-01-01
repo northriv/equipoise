@@ -431,21 +431,11 @@ def _is_translation_invariant_cluster(spec: Any, num_sites: int) -> bool:
     if fam in ("custom_spin_lattice", "custom_fermion_lattice", "ab_initio_material"):
         return False
     if fam == "tj_lattice" or type(spec).__name__ == "TJLatticeModel":
-        if getattr(spec, "custom_bonds", None) or getattr(spec, "custom_hoppings", None):
-            return False
-        if getattr(spec, "impurity_site", None) is not None:
-            return False
-        if int(getattr(spec, "n_layers", 1) or 1) > 1:
-            return False
-        if abs(float(getattr(spec, "delta_eps_inner", 0.0) or 0.0)) > 1.0e-12:
-            return False
-        lp_tj = getattr(spec, "layer_potentials", None)
-        if lp_tj is not None and len(lp_tj) > 1 and float(np.ptp(np.asarray(lp_tj, dtype=np.float64))) > 1.0e-12:
-            return False
-        bc_x = str(getattr(spec, "bc_x", "open")).strip().lower()
-        bc_y = str(getattr(spec, "bc_y", "open")).strip().lower()
-        ly = int(getattr(spec, "ly", getattr(spec, "l2", 1)) or 1)
-        return bc_x in ("periodic", "ring", "torus") and (ly <= 1 or bc_y in ("periodic", "ring", "torus"))
+        # The model object knows the number of its layers and the potential of each site, in whatever way they were given. Its `bc_x` is
+        # "custom" if it is a list of bonds or what is left of a lattice.
+        model = spec.to_tj_model() if isinstance(spec, SpinModelSpec) else spec
+        alike = model.n_layers == 1 and float(np.ptp(model.site_potentials)) <= 1.0e-12
+        return alike and model.bc_x == "periodic" and (model.ly == 1 or model.bc_y == "periodic")
     bc_x = str(getattr(spec, "bc_x", "open")).strip().lower()
     bc_y = str(getattr(spec, "bc_y", "open")).strip().lower()
     if fam in ("jkgamma_j3", "kitaev_honeycomb", "kitaev_heisenberg", "triangular_2d", "kagome_2d", "shastry_sutherland_2d"):

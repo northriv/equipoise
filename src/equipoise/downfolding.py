@@ -2398,8 +2398,8 @@ def _run_stage5_lattice_thermodynamics(
 
 def _couplings_of_a_relaxing_nucleus(dynamics: Mapping[str, Any], nmr: Mapping[str, Any]) -> Dict[str, Any]:
     """
-    The hyperfine couplings of 1 / T1 from the settings of the dynamics, else from those of the NMR. There `hyperfine_T_per_muB` also belongs to
-    the static internal field, and beside `hyperfine_bonds` only to it.
+    The hyperfine couplings of 1 / T1: each of the two from the settings of the dynamics, else from those of the NMR. There `hyperfine_T_per_muB`
+    also belongs to the static internal field, and beside `hyperfine_bonds` only to it. The run refuses both, also one from each of the two.
     """
     bonds = dynamics.get("hyperfine_bonds", nmr.get("hyperfine_bonds"))
     of_own_site = dynamics.get("hyperfine_T_per_muB", nmr.get("hyperfine_T_per_muB") if bonds is None else None)
