@@ -675,6 +675,14 @@ def v42_15():
         r = SymmetryReducedSolver(spec).solve_dynamical_correlations([T], q_vectors=q) if route == "symmetry" else run_finite_t_spin_dynamics(spec, [T], method=route, source_sites="all", q_vectors=q)
         part = cluster_perturbation_susceptibility(r, [([4.], 1e-9), ([-4.], 1e-9)], g_tensor=2., strict=False).chi_bare_emu_per_mol[0, 1, 2, 2]/kubo(J, T, -1)
         if not abs(part-1) < .01: bad.append(f"cluster perturbation theory with a run of {route}, J = {J:.2f} meV at T = {T:.1f} K: chi_0(pi) is {part:.2f} times the right value")
+    # Dimers with a Dzyaloshinskii-Moriya exchange, coupled end to end: chi_0(q) has an imaginary part, and the phase of the bond is that between its two spins
+    n += 1; J = f(.5, 2.); T = f(.6, 1.)*J/KB; q = f(.5, 2.5); tensor = lambda a, d: J*np.array([[a, d, 0], [-d, a, 0], [0, 0, a]]); inner, outer = tensor(1, f(.3, .6)), tensor(f(.2, .4), f(.1, .3))
+    at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(1-i))); e, v = np.linalg.eigh(sum(inner[a, b]*at(0, S2[a])@at(1, S2[b]) for a in range(3) for b in range(3))); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
+    de = e[:, None]-e; same = abs(de) < 1e-9*J; kernel = np.where(same, p/(KB*T), (p-p[:, None])/np.where(same, 1, de)); m = [v.conj().T@(at(0, a)+np.exp(-1j*q)*at(1, a))@v*2**.5 for a in S2]
+    chi = np.array([[np.sum(kernel*a*b.conj()) for b in m] for a in m]); want = np.linalg.solve(np.eye(3)+chi@(outer*np.exp(1j*q)+outer.T*np.exp(-1j*q))/8, chi).real*9.2740100783e-21**2*6.02214076e23/1.602176634e-15
+    r = run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, inner)], site_positions=[[0.], [1.]]), [T], method="exact_lehmann", source_sites="all", q_vectors=[[q], [-q]])
+    d = abs(cluster_perturbation_susceptibility(r, [([2.], outer), ([-2.], outer.T)], g_tensor=2., strict=False).chi_cpt_emu_per_mol[0, 0]-want).max()/abs(want).max()
+    if not d < 1e-6: bad.append(f"cluster perturbation theory, dimers with a DM exchange coupled end to end, J = {J:.2f} meV at T = {T:.1f} K: chi(q) differs by {100*d:.0f} %")
     # chi of one chosen source site in fields of several directions: the times give <S_i(t) S_0> only, the Kubo formula needs <S_0(t) S_i> as well
     n += 1; J = f(.5, 2.); T = f(.4, .6)*J/KB; j = J*np.array([1.9, -.8]); h = J*np.array([[2.7, -2.2, -2.1], [1.2, 0., 1.7], [.9, -2.4, -.3]])*rng.uniform(.9, 1.1, (3, 3)); at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(2-i)))
     e, v = np.linalg.eigh(sum(j[i]*at(i, a)@at(i+1, a) for i in range(2) for a in S2)-sum(h[i, a]*at(i, S2[a]) for i in range(3) for a in range(3))); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
