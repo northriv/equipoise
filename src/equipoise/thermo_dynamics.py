@@ -1099,7 +1099,8 @@ def _slow_couplings_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> Tuple[f
     result does not depend on crystal-field levels far above. J is that of J S_i.S_j, or the largest component of an anisotropic exchange.
     Where a spin feels almost only one component (Ising-like), this component changes only by the second largest one, or by a field or a
     splitting of the site across it, unless the field along it is stronger than all of its exchange fields. If nothing changes it (less
-    than a thousandth of J), no broadening is the right one, and the exchange counts like an isotropic one.
+    than a thousandth of J), no broadening is the right one, and the exchange counts like an isotropic one. Up to 1e-6 meV nothing counts
+    as a coupling, as in `_EnergyScales`: it is what rounding leaves of an exchange that vanishes between the low levels.
     """
     d, n_sites = int(ext.local_space.dim), int(ext.num_sites)
     levels = {site: np.linalg.eigh(op) for site, op in ext.onsite_ops_meV.items()}
@@ -1108,6 +1109,8 @@ def _slow_couplings_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> Tuple[f
     bonds: List[Tuple[Tuple[int, ...], float]] = []
 
     def add(sites: Sequence[int], strength: float, dims: Sequence[int], parts: Sequence[np.ndarray]) -> None:
+        if strength <= 1.0e-6:
+            return
         for site, m, part in zip(sites, dims, parts):
             strongest[site] = max(strongest[site], strength)
             exchange_field[site] += strength * math.prod(0.5 * (k - 1) for other, k in zip(sites, dims) if other != site)
@@ -1347,7 +1350,9 @@ def _warn_if_the_broadening_sets_the_rate(
             "t_max_meV_inv and eta_broadening_meV with a product of 5 or more."
         )
     elif exponent[worst] < 0.0:
-        advice = "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
+        advice = (
+            "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
+        )
     else:
         advice = "The rate is that of the tails of lines at higher frequencies. Compare several smaller values of eta_broadening_meV."
     text = (
@@ -1411,8 +1416,10 @@ def _warn_if_lines_are_folded(
     if asked > limit:
         seen = f"omegas_meV reaches to {asked:.3g} meV; the spectrum there is a copy of that at lower frequencies"
     else:
-        seen = f"reaches up to about {highest:.3g} meV" if weight is None else f"has {100.0 * weight:.2g} % of its weight above {first:.3g} meV"
-        seen = f"the spectrum {seen}; such lines appear at wrong frequencies"
+        reach = f"reaches up to about {highest:.3g} meV"
+        if weight is not None:
+            reach = f"has {100.0 * weight:.2g} % of its weight above {first:.3g} meV"
+        seen = f"the spectrum {reach}; such lines appear at wrong frequencies"
     _warnings.warn(
         f"{caller_name}: with dt_meV_inv={float(dt):.3g} only frequencies up to pi / dt = {limit:.3g} meV are resolved, but {seen}. "
         f"Use dt_meV_inv <= {2.0 * math.pi / max(highest + (asked + 3.0 * float(eta) if asked > 0.0 else highest), 1.0e-12):.2g}.",

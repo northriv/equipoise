@@ -221,13 +221,24 @@ class TestRelaxationRates(unittest.TestCase):
         ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
         x, y, z = ref.spin_matrices(1)
         for across, expected in ((1.0e-5, 0.1), (0.01, 0.002), (0.3, 0.06)):  # definition: a fifth of the coupling; that of S_z S_z counts half
-            for scale in (1.0, 1.0e-7):
+            for scale in (1.0, 1.0e-3):
                 exchange = scale * (np.kron(z, z) + across * (np.kron(x, x) + np.kron(y, y)))
                 pair = eq.LocalMultipletExpansion(ion, d_keep=2, num_sites=2, bonds=[(0, 1, "pair")], bond_exchange_ops_meV={"pair": exchange})
                 with self.subTest(across=across, scale=scale), warnings.catch_warnings():
                     warnings.simplefilter("ignore")
                     result = pair.solve([1.5 * scale / KB], method="exact_lehmann", compute_dynamics=True, **NMR)
                     self.assertAlmostEqual(result.nmr_eta_broadening_meV / scale, expected, delta=1.0e-4 * expected)
+        # What rounding leaves of an exchange that vanishes between the low levels is no coupling: that of the other bond decides, or none.
+        low, mixing = np.diag([0.5, -0.5, 0.0, 0.0]), np.kron([[0.0, 1.0], [1.0, 0.0]], np.eye(2))  # `mixing` only joins the two doublets
+        exchange = {"pair": np.kron(low, low), "nothing": 0.1 * np.kron(mixing, mixing) + 1.0e-17 * np.kron(low, low)}
+        for bonds in ([(0, 1, "pair"), (1, 2, "nothing")], [(0, 1, "nothing"), (1, 2, "nothing")]):
+            lattice = eq.LocalMultipletExpansion(ion, d_keep=4, num_sites=3, bonds=bonds, bond_exchange_ops_meV=exchange)
+            with self.subTest(bonds=bonds), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                result = lattice.solve([1.5 / KB], method="exact_lehmann", compute_dynamics=True, **NMR)
+                expected = 0.1 if bonds[0][2] == "pair" else result.eta_broadening_meV  # definition: that of the spectrum if nothing couples the ions
+                self.assertAlmostEqual(result.nmr_eta_broadening_meV, expected, places=9)
+                self.assertEqual([str(w.message) for w in seen if "The couplings that decide" in str(w.message)], [])
 
     def test_grid_for_a_rate(self):
         """Window, step and broadenings for a largest coupling of 40 meV and a weak one."""
@@ -311,6 +322,34 @@ class TestRelaxationRates(unittest.TestCase):
         result, seen = solve("exact", split, 300.0, **NMR)
         self.assertGreater(result.nmr_eta_broadening_meV, 0.01)
         self.assertEqual([("decide the rate are about 0.01 meV" in text, "of about 0.003" in text) for text in seen], [(True, True)])
+
+    def test_advice_of_the_warning(self):
+        """What the warning says for an exponent of the rate, a broadening of 0.3 meV and two couplings."""
+        rows = (  # exponents at 5 K and 10 K; coupling that decides the rate, that between large groups [meV]; words, temperature that is named
+            ((-0.5, -0.6), (1.0, 0.0), None, None),
+            ((-0.5, math.nan), (1.0, 0.4), None, None),
+            ((-0.5, -0.6), (0.2, 0.0), "decide the rate are about 0.2 meV: use an eta_broadening_meV of about 0.06.", 10.0),
+            ((-0.8, -0.6), (0.5, 0.0), "decide the rate are about 0.5 meV: use an eta_broadening_meV of about 0.15.", 5.0),
+            ((-0.8, -0.9), (1.0, 0.0), "sharp levels of a small group", 10.0),
+            ((-0.8, -0.9), (0.0, 0.0), "sharp levels of a small group", 10.0),  # nothing couples the spins
+            ((-0.6, -1.3), (1.0, 0.0), "the end of the time window leaves", 10.0),
+            ((-0.6, -1.3), (0.5, 0.0), "the end of the time window leaves", 10.0),
+            ((-0.6, -1.3), (0.2, 0.0), "decide the rate are about 0.2 meV", 10.0),
+            ((0.9, -0.8), (1.0, 0.0), "tails of lines at higher frequencies", 5.0),
+            ((-0.5, -0.6), (1.0, 0.1), "They are about 0.1 meV: compare with an eta_broadening_meV of about 0.03.", None),
+            ((-0.5, -0.9), (1.0, 0.1), "sharp levels of a small group", 10.0),  # the exponent is the stronger reason
+        )
+        for exponents, couplings, words, temperature in rows:
+            with self.subTest(exponents=exponents, couplings=couplings), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                temperatures = np.array([5.0, 10.0])
+                text = thermo_dynamics._warn_if_the_broadening_sets_the_rate(np.array(exponents), temperatures, 0.3, couplings, "caller")
+                self.assertEqual([str(w.message) for w in seen], [] if words is None else [text])
+                if words is not None:
+                    self.assertIn(words, text)
+                    self.assertEqual("it changes like" in text, temperature is not None)
+                    if temperature is not None:
+                        self.assertIn(f"at T = {temperature:.4g} K it changes like", text)
 
     def test_couplings_between_large_groups_are_named(self):
         """
@@ -679,6 +718,30 @@ class TestStaticSusceptibility(unittest.TestCase):
                             self.assertGreater(error, 0.1)
                         else:
                             self.assertLess(error, {"exact": 1.0e-9, "gates": 3.0e-3, "tpq": 0.1}[route])
+
+    def test_sources_of_a_periodic_cluster(self):
+        """Translations make one source per site of the unit cell enough, also where a field and a D vector distinguish the two directions."""
+        ring = dict(family="heisenberg_xyz_chain", n_sites=4, J=1.0, boundary="periodic")
+        bond = np.array([[1.0, 0.6, 0.0], [-0.6, 1.0, 0.0], [0.0, 0.0, 1.0]])  # J S_i.S_j + D (S_i x S_j)_z
+        for more, fields in (({"hz": 0.8}, (0.0, 0.0, 0.8)), ({"B_cubic": (0.5, 0.3, 0.4)}, (0.5, 0.3, 0.4))):
+            spec = SpinModelSpec(**ring, Dm=(0.0, 0.0, 0.6), **more)
+            cluster = ref.SpinCluster(4, [(a, b, bond) for a, b in ref.chain_bonds(4, True)], fields)
+            total = [sum(2.0 * cluster.spin(i, a) for i in range(4)) for a in range(3)]
+            own = [ref.CHI_EMU * ref.kubo_susceptibility(cluster.eigh(), a, a, 1.0 / 0.7) / 4.0 for a in total]
+            for sources in ([2], "auto") if HAS_CPP else ([2],):
+                with self.subTest(fields=fields, sources=sources):
+                    result, seen = solve("gates", spec, 0.7 / KB, q_vectors=[[0.0]], omegas_meV=[0.0], source_sites=sources)
+                    np.testing.assert_allclose(result.chi_kubo_sum_rule_emu_per_mol[0], own, rtol=5.0e-3)
+                    self.assertEqual(seen, [])
+        fields = [[2.67, -2.2, -2.1], [1.22, 0.0, 1.71], [0.87, -2.43, -0.29]]
+        open_chain = SpinModelSpec("custom_spin_lattice", n_sites=3, custom_bonds=[(0, 1, 1.0), (1, 2, 1.0)], metadata={"local_fields": fields})
+        extracted = thermo_dynamics._extract_purification_hamiltonian(open_chain, energy_scale_meV=1.0)
+        spins = [[operator] * 3 for operator in (extracted.local_space.operators[name] for name in ("Sx", "Sy", "Sz"))]
+        for sources, cell, count in (([0, 1], range(3), 1), ([2, 0, 1], range(3), 0), ([5], [0], 0), ([0, 2], [0, 1], 1), ([1, 7, 0], [0, 1], 0)):
+            with self.subTest(sources=sources, cell=cell), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                thermo_dynamics._warn_if_sources_are_too_few_for_chi(extracted, spins, sources, cell, "test")
+                self.assertEqual(len(seen), count)
 
     def test_mirror_image_in_time(self):
         """Random models of three spins: no warning only where <S_i(t) S_j> = <S_j(t) S_i> for all pairs, and every warning has a reason."""

@@ -671,6 +671,16 @@ def v42_15():
         r = SymmetryReducedSolver(spec).solve_dynamical_correlations([T], q_vectors=q) if route == "symmetry" else run_finite_t_spin_dynamics(spec, [T], method=route, source_sites="all", q_vectors=q)
         part = cluster_perturbation_susceptibility(r, [([4.], 1e-9), ([-4.], 1e-9)], g_tensor=2., strict=False).chi_bare_emu_per_mol[0, 1, 2, 2]/kubo(J, T, -1)
         if not abs(part-1) < .01: bad.append(f"cluster perturbation theory with a run of {route}, J = {J:.2f} meV at T = {T:.1f} K: chi_0(pi) is {part:.2f} times the right value")
+    # chi of one chosen source site in fields of several directions: the times give <S_i(t) S_0> only, the Kubo formula needs <S_0(t) S_i> as well
+    n += 1; J = f(.5, 2.); T = f(.4, .6)*J/KB; j = J*np.array([1.9, -.8]); h = J*np.array([[2.7, -2.2, -2.1], [1.2, 0., 1.7], [.9, -2.4, -.3]])*rng.uniform(.9, 1.1, (3, 3)); at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(2-i)))
+    e, v = np.linalg.eigh(sum(j[i]*at(i, a)@at(i+1, a) for i in range(2) for a in S2)-sum(h[i, a]*at(i, S2[a]) for i in range(3) for a in range(3))); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
+    de = e[:, None]-e; same = abs(de) < 1e-9*J; kernel = np.where(same, p/(KB*T), (p-p[:, None])/np.where(same, 1, de)); want = []
+    for a in S2: whole, one = (v.conj().T@x@v for x in (sum(2*at(i, a) for i in range(3)), 2*at(0, a))); want.append((np.sum(kernel*whole*one.T).real-(p@np.diag(whole)*(p@np.diag(one))).real/(KB*T))*9.2740100783e-21**2*6.02214076e23/1.602176634e-15)
+    with warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        r = run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=3, custom_bonds=[(0, 1, j[0]), (1, 2, j[1])], metadata={"local_fields": h.tolist()}), [T], method="barthel_tfd", source_sites=[0], q_vectors=[[0.]], omegas_meV=[0.])
+    d = abs(r.chi_kubo_sum_rule_emu_per_mol[0]/np.array(want)-1).max()
+    if not d < .01 and "chosen source sites" not in " ".join(str(x.message) for x in seen): bad.append(f"barthel_tfd with source_sites=[0] in fields of several directions: the static susceptibility differs by {100*d:.0f} %, and no warning tells it")
     # Kitaev model of 8 spins with the three-spin term (unique ground state without fluxes): lines from the ground state with |<n|s^z_0|0>|^2
     from equipoise import KitaevHoneycombModel
     n += 1; J = f(15., 45.); jx, jy, jz, kappa = c = J*np.array([1., .85, 1.15, .23])*rng.uniform(.95, 1.05, 4); nb = {}

@@ -277,13 +277,33 @@ class TestTimesOfTheDynamics(unittest.TestCase):
             more = {"hz": 2.0} if route == "symmetry" else {"metadata": {"local_fields": fields}}
             pair, cluster = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=bond, **more), ref.SpinCluster(2, bond, fields)
             operators = [sum(np.exp(-1j * Q * i) * 2.0 * cluster.spin(i, a) for i in range(2)) / math.sqrt(2.0) for a in range(3)]
-            for step, count in ((None, 0), (1.7, 0), (2.0 * math.pi / 2.1, 1)):  # the line at 2 meV appears at -1.7 and at -0.1 meV, too
+            steps = [(None, 0), (1.7, 0), (2.0 * math.pi / 2.1, 1)]  # the line at 2 meV appears at -1.7 and at -0.1 meV, too
+            if route == "exact":  # the copy of the highest line 1.2 or 4 widths outside of the frequencies: its flank reaches them, or not
+                e, v = cluster.eigh()
+                weights = sum(np.abs(v.conj().T @ operator @ v) ** 2 for operator in operators)
+                highest = np.abs(np.subtract.outer(e, e))[weights > 1.0e-2].max()
+                eta = dynamics(route, pair, 30.0, omegas, **rate)[0].eta_broadening_meV
+                steps += [(2.0 * math.pi / (highest + 0.5 + widths * eta), count) for widths, count in ((1.2, 1), (4.0, 0))]
+            for step, count in steps:
                 with self.subTest(route=route, step=step):
                     result, folded = dynamics(route, pair, 30.0, omegas, **rate, **({} if step is None else {"dt_meV_inv": step}))
                     self.assertEqual(len(folded), count, folded)
                     own = spectrum(*cluster.eigh(), operators, 30.0, result.times_meV_inv[-1], result.eta_broadening_meV, omegas)
                     error = np.abs(result.sqw_total[0, 0] - np.maximum(own, 0.0)).max() * result.eta_broadening_meV  # a line has the height 2.5 / eta
-                    self.assertGreater(error, 0.1) if count else self.assertLess(error, 2.0e-3)
+                    self.assertGreater(error, 0.1) if count else self.assertLess(error, 0.01)  # the cut at the end of the times leaves 0.004
+
+    def test_no_warning_about_the_times_of_the_package(self):
+        """The product of broadening and window is 2.6 by default; a warning about it (below 3) comes only for given numbers."""
+        bonds = [(0, 1, 1.0), (1, 2, 0.95), (2, 3, 1.0), (3, 4, 0.95), (4, 5, 1.0)]  # for a rate the window follows the weaker ones
+        spec, rate = SpinModelSpec("custom_spin_lattice", n_sites=6, custom_bonds=bonds), {"nmr_isotope": "63Cu", "q_vectors": [[0.0]]}
+        for method in ("exact_lehmann", "barthel_tfd") if HAS_CPP else ("exact_lehmann",):
+            for given, count in (({}, 0), ({"t_max_meV_inv": 2.0, "eta_broadening_meV": 1.0}, 1)):
+                with self.subTest(method=method, given=given), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    result = eq.run_finite_t_spin_dynamics(spec, [20.0], method=method, chi_cool=16, chi_dyn=16, source_sites=[0], **rate, **given)
+                    self.assertEqual(sum("eta_broadening_meV * t_max_meV_inv = " in str(w.message) for w in seen), count)
+                    if not given:
+                        self.assertAlmostEqual(result.times_meV_inv[-1], 8.0 / 0.95, delta=0.05)
 
     def test_relaxation_rate(self):
         """1 / T1 with the default times is right for couplings of 0.05 to 20 meV: in units of J the spectrum at zero frequency is the same."""

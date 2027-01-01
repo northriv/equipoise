@@ -1897,10 +1897,7 @@ class LocalMultipletExpansion:
             slow, factor = 0.0, 1.0
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                largest, factor = _coupling_of_low_levels(ext), _EnergyScales.of(ext).factor
-                slow = min(largest, _slow_couplings_of_low_levels(ext)[0])
-                if slow <= 1.0e-6 * largest:  # nothing but rounding
-                    slow = 0.0
+                slow, factor = min(_coupling_of_low_levels(ext), _slow_couplings_of_low_levels(ext)[0]), _EnergyScales.of(ext).factor
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
                 eta_rate = 0.20 * slow if slow > 0.0 else eta
