@@ -984,22 +984,26 @@ class TJLatticeModel(SpecificationNotes):
     def to_spec(self) -> Any:
         """
         This model as a `SpinModelSpec`. A model that comes from a specification gets back the field, `mu_b` and the g tensor that are
-        given there. Otherwise the field is the effective one: `hx` and `hz` contain the g tensor and `mu_b`.
+        given there. Otherwise the field is the effective one: `hx` and `hz` contain the g tensor and `mu_b`. What is left of a lattice
+        without some of its sites becomes that lattice with `vacancy_sites`, unless the order of the sites was changed.
         """
         self._refuse_dm("TJLatticeModel.to_spec")
         from .lab import SpinModelSpec
 
+        of, sites = self, list(range(self.n_sites))  # the lattice, and which of its sites are here
+        if self._complete_lattice is not None and self._orig_site_indices == sorted(self._orig_site_indices):
+            of, sites = self._complete_lattice, self._orig_site_indices
         meta: Dict[str, Any] = dict(self.spec_metadata)
-        if self._raw_site_potentials is not None:
-            meta["onsite_potentials"] = list(self._raw_site_potentials)
-        layer_f = np.array([self.layer_fields[self.site_coords(k)[2]] for k in range(self.n_sites)], dtype=np.float64)
+        if of._raw_site_potentials is not None:
+            meta["onsite_potentials"] = list(of._raw_site_potentials)
+        layer_f = np.array([of.layer_fields[of.site_coords(k)[2]] for k in sites], dtype=np.float64)
         hz_out = self.hz
         if np.array_equal(self.site_hz, self.hz + layer_f):
             if np.any(layer_f):
-                meta["layer_fields"] = [float(x) for x in self.layer_fields]
+                meta["layer_fields"] = [float(x) for x in of.layer_fields]
         elif float(np.ptp(self.site_hz)) <= 1.0e-13 * float(np.max(np.abs(self.site_hz))):
             hz_out = float(self.site_hz[0])
-        else:  # e.g. layer fields after the removal of a vacancy: a specification has no field for each site of such a cluster
+        else:  # e.g. layer fields after a change of the order of the sites: a specification has no field for each site of such a cluster
             raise ValueError(
                 f"The fields along z differ from site to site ({[round(float(x), 6) for x in self.site_hz]}); a t-J specification "
                 "can only hold a uniform field and fields of whole layers."
@@ -1013,7 +1017,7 @@ class TJLatticeModel(SpecificationNotes):
         numbers = {"n_up": self.n_up, "n_down": self.n_down, "n_elec": self.n_elec}
         if self.hx != 0.0 and self.n_up - self.n_down in (0, 1):  # the usual numbers; in a field along x only their sum counts
             numbers = {"n_elec": self.n_elec}
-        if self.custom_mode:
+        if of.custom_mode:
             custom_bonds_out: List[Any] = []
             if not self._derived_custom_exchange:
                 meta["custom_tj_mode"] = True
@@ -1041,36 +1045,38 @@ class TJLatticeModel(SpecificationNotes):
 
         spec_kw: Dict[str, Any] = {
             "family": "tj_lattice",
-            "l1": self.lx,
-            "l2": self.ly,
-            "n_layers": self.n_layers,
-            "bc_x": self.bc_x,
-            "bc_y": self.bc_y,
-            "t": self.t,
-            "t_prime": self.t_prime,
-            "J_prime": self.J_prime,
-            "V_intra": self.V_intra,
-            "alpha_nn": self.alpha_nn,
-            "include_three_site": self.include_three_site,
-            "three_site_scale": self.three_site_scale,
-            "delta_eps_inner": self.delta_eps_inner,
+            "l1": of.lx,
+            "l2": of.ly,
+            "n_layers": of.n_layers,
+            "bc_x": of.bc_x,
+            "bc_y": of.bc_y,
+            "t": of.t,
+            "t_prime": of.t_prime,
+            "J_prime": of.J_prime,
+            "V_intra": of.V_intra,
+            "alpha_nn": of.alpha_nn,
+            "include_three_site": of.include_three_site,
+            "three_site_scale": of.three_site_scale,
+            "delta_eps_inner": of.delta_eps_inner,
             "mu": self.mu,
             **numbers,
         }
-        if self._explicit_J:
-            spec_kw["J"] = self.J
-        if self.n_layers >= 2 or self._explicit_t_perp:
-            spec_kw["t_perp"] = self.t_perp
-        if self.n_layers >= 2 or self._explicit_J_perp:
-            spec_kw["J_perp"] = self.J_perp
-        if self.n_layers >= 2 or self._explicit_V_perp:
-            spec_kw["V_perp"] = self.V_perp
-        if self.U_parent_input is not None and self.include_three_site:
-            spec_kw["U_parent"] = self.U_parent_input
-        if self._explicit_layer_potentials:
-            spec_kw["layer_potentials"] = list(self.layer_potentials)
-        if self._has_explicit_positions:
-            spec_kw["site_positions"] = self.positions.tolist()
+        if len(sites) < of.n_sites:
+            spec_kw["vacancy_sites"] = sorted(set(range(of.n_sites)) - set(sites))
+        if of._explicit_J:
+            spec_kw["J"] = of.J
+        if of.n_layers >= 2 or of._explicit_t_perp:
+            spec_kw["t_perp"] = of.t_perp
+        if of.n_layers >= 2 or of._explicit_J_perp:
+            spec_kw["J_perp"] = of.J_perp
+        if of.n_layers >= 2 or of._explicit_V_perp:
+            spec_kw["V_perp"] = of.V_perp
+        if of.U_parent_input is not None and of.include_three_site:
+            spec_kw["U_parent"] = of.U_parent_input
+        if of._explicit_layer_potentials:
+            spec_kw["layer_potentials"] = list(of.layer_potentials)
+        if of._has_explicit_positions:
+            spec_kw["site_positions"] = of.positions.tolist()
         return SpinModelSpec(**spec_kw, **field_out, metadata=meta)
 
     # ------------------------------------------------------------------
@@ -1357,7 +1363,7 @@ class TJLatticeModel(SpecificationNotes):
         """
         self._refuse_dm("TJLatticeModel.to_extracted_purification_hamiltonian")
         from .frames import IdentityFrame
-        from .purification import _ExtractedPhysicalHamiltonian
+        from .purification import _ExtractedPhysicalHamiltonian, _slow_coupling
 
         if physical_frame is not None and not isinstance(physical_frame, IdentityFrame):
             if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
@@ -1493,6 +1499,9 @@ class TJLatticeModel(SpecificationNotes):
             mpo_bond_dim_raw=d_mpo_raw,
             mpo_bond_dim_compressed=d_mpo_comp,
             largest_coupling_meV=largest,
+            slow_coupling_meV=_slow_coupling(
+                n, [((a, b), escale * abs(x)) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for a, b, x in bonds]
+            ),
             site_levels_meV=float(np.max(np.linalg.norm(h_sites, axis=1))),
         )
 

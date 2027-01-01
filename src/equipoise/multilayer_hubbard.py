@@ -355,6 +355,10 @@ class MultilayerHubbardModel(SpecificationNotes):
             ]
             self.layer_potentials = tuple(pots)
 
+        # Potential of the inner layers minus that of the outer ones, as it acts
+        inner = self.layer_potentials[1:-1]
+        self.inner_minus_outer = float(np.mean(inner) - 0.5 * (self.layer_potentials[0] + self.layer_potentials[-1])) if inner else 0.0
+
         self.n_plane_sites = self.lx * self.ly
         self.n_sites = self.n_plane_sites * self.n_layers
         self.P = 2 * self.n_sites
@@ -946,7 +950,7 @@ class MultilayerHubbardModel(SpecificationNotes):
                 "J_perp": self.J_perp,
                 "V_perp": self.V_perp,
                 "V_intra": self.V_intra,
-                "delta_eps_inner": self.delta_eps_inner,
+                "delta_eps_inner": self.inner_minus_outer,
                 "layer_potentials": list(self.layer_potentials),
                 "hz": self.hz,
                 "n_up": self.n_up,
@@ -1888,7 +1892,7 @@ def run_multilayer_hubbard_camps(
         "J_perp": model.J_perp,
         "V_perp": model.V_perp,
         "V_intra": model.V_intra,
-        "delta_eps_inner": model.delta_eps_inner,
+        "delta_eps_inner": model.inner_minus_outer,
         "layer_potentials": list(model.layer_potentials),
         "hz": model.hz,
         "n_up": model.n_up,

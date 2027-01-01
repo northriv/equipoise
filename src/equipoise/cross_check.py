@@ -65,6 +65,7 @@ from .metts import run_metts_thermodynamics
 from .multiplet_lattice import LocalMultipletExpansion
 from .plateaus import solve_magnetization_plateaus
 from .purification import (
+    _extract_purification_hamiltonian,
     exact_xx_open_chain_thermodynamics,
     run_purification_thermodynamics,
 )
@@ -85,7 +86,7 @@ from .thermal_hall import (
     compute_open_cluster_kubo_thermal_hall,
     verify_thermal_hall_solvable_limits,
 )
-from .thermo_dynamics import run_finite_t_spin_dynamics
+from .thermo_dynamics import _EnergyScales, run_finite_t_spin_dynamics
 from .tpq import run_tpq_thermodynamics
 from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, coupling_unit, energy_to_mev
 
@@ -1058,15 +1059,22 @@ def compare_dynamical_solvers(
     """
     Compares **Exact Full-Spectrum Lehmann `3x3` `S_{ab}(q, w; T)`** (`method="exact_lehmann"`)
     directly against **Barthel Ancilla-Backwards TFD Real-Time MPS Dynamics** (`method="barthel_tfd"`)
-    and SI-calibrated tensorial Moriya NMR `1 / T_1(T)` under identical `(t_max, dt, eta)` windowing.
-    The default window and step are divided by J / meV and the default broadening is multiplied by it, where J is the largest coupling
-    (see `run_finite_t_spin_dynamics`).
+    and SI-calibrated tensorial Moriya NMR `1 / T_1(T)` with the same times, broadening and frequencies.
+    The default window and step are divided by J / meV and the default broadening is multiplied by it. J is the coupling that decides
+    1 / T1: the largest one in a uniform lattice, a weak one where the couplings differ (see `run_finite_t_spin_dynamics`). The default
+    step is at most 0.12 / D, D being the largest distance between the levels of one site: the splitting error of the two-site gates
+    shifts the phase of `C(t)` at late times, which `wightman_tol` does not forgive while the spectra are right to 1 % with 0.6 / D.
     """
     t0 = time.perf_counter()
+    sp = spec if hasattr(spec, "to_extracted_purification_hamiltonian") else SpinModelSpec.of(spec)
+    scales = _EnergyScales.of(_extract_purification_hamiltonian(sp, energy_scale_meV=float(energy_to_mev(1.0, coupling_unit(sp)))))
+    t_max, dt, _, eta = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, rate=True)
+    if isinstance(dt_meV_inv, _DefaultFloat) and scales.levels > 0.0:
+        dt = float(np.minimum(dt, 0.12 / scales.levels))
     common_kw = dict(
-        t_max_meV_inv=t_max_meV_inv,
-        dt_meV_inv=dt_meV_inv,
-        eta_broadening_meV=eta_broadening_meV,
+        t_max_meV_inv=float(t_max),
+        dt_meV_inv=float(dt),
+        eta_broadening_meV=float(eta),
         chi_cool=int(chi_cool),
         chi_dyn=int(chi_dyn),
         nmr_isotope=str(nmr_isotope),
@@ -1074,8 +1082,8 @@ def compare_dynamical_solvers(
         use_off_diagonal_correlations=True,
         use_cpp=bool(use_cpp),
     )
-    res_ex = run_finite_t_spin_dynamics(spec, temperatures_K, method="exact_lehmann", **common_kw)
     res_bt = run_finite_t_spin_dynamics(spec, temperatures_K, method="barthel_tfd", **common_kw)
+    res_ex = run_finite_t_spin_dynamics(spec, temperatures_K, method="exact_lehmann", omegas_meV=res_bt.omegas_meV, **common_kw)
 
     if res_ex.wightman_tensor_qt is not None and res_bt.wightman_tensor_qt is not None:
         w_diff = float(np.max(np.abs(res_bt.wightman_tensor_qt - res_ex.wightman_tensor_qt)))

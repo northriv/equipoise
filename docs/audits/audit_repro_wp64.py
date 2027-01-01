@@ -646,6 +646,16 @@ def v42_15():
     def rate(J): return J*run_finite_t_spin_dynamics(_spec(family="heisenberg_xyz_chain", n_sites=6, J=J, boundary="periodic"), [T*J/KB], method="exact_lehmann", nmr_isotope="63Cu").nmr_inv_t1_s_inv[0]
     part = rate(J)/rate(1.)
     if not abs(part-1) < .01: bad.append(f"J = {J:.3f} meV with default times: 1/T1 is {part:.2f} of what follows from J = 1 meV by scaling all energies")
+    # A pair of spins that a strong coupling locks into a singlet does not relax: beside a weakly coupled chain of four it only dilutes the mean 1/T1
+    n += 1; J, T = f(.5, 2.), f(3., 6.); chain = [(i, i+1, J) for i in range(3)]
+    def rate(L, bonds): return run_finite_t_spin_dynamics(_spec(family="custom_spin_lattice", n_sites=L, custom_bonds=bonds), [T*J/KB], method="exact_lehmann", source_sites="all", nmr_isotope="63Cu").nmr_inv_t1_s_inv[0]
+    part = rate(6, chain+[(4, 5, 60*J)])/rate(4, chain)*1.5
+    if not abs(part-1) < .01: bad.append(f"chain with J = {J:.2f} meV beside a pair with {60*J:.0f} meV, default times: 1/T1 is {part:.2f} of the right value")
+    # Static susceptibility of the tensor networks for a small coupling, from the Kubo formula with own levels
+    n += 1; J = f(.02, .1); T = f(.8, 1.5)*J/KB; at = lambda i, a: np.kron(np.kron(np.eye(2**i), a), np.eye(2**(3-i))); e, v = np.linalg.eigh(J*sum(at(i, a)@at(i+1, a) for i in range(3) for a in S2)); p = np.exp(-(e-e[0])/(KB*T)); p /= p.sum()
+    m = abs(v.conj().T@sum(2*at(i, S2[2]) for i in range(4))@v)**2; de = e[:, None]-e; same = abs(de) < 1e-9*J; kubo = np.sum(m*np.where(same, p/(KB*T), (p-p[:, None])/np.where(same, 1, de)))/4*9.2740100783e-21**2*6.02214076e23/1.602176634e-15
+    part = run("barthel_tfd", J, 4, .5, T, 0., [0.])[0].chi_kubo_sum_rule_emu_per_mol[0, 0]/kubo
+    if not abs(part-1) < .01: bad.append(f"barthel_tfd, J = {J:.3f} meV at T = {T:.2f} K with default times: the static susceptibility is {part:.2f} times the right value")
     # Kitaev model of 8 spins with the three-spin term (unique ground state without fluxes): lines from the ground state with |<n|s^z_0|0>|^2
     from equipoise import KitaevHoneycombModel
     n += 1; J = f(15., 45.); jx, jy, jz, kappa = c = J*np.array([1., .85, 1.15, .23])*rng.uniform(.95, 1.05, 4); nb = {}

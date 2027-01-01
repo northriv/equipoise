@@ -79,7 +79,6 @@ from .lab import (
 )
 from .lattice_graph import CrystalSpinGraph, FermionGraphModel
 from .purification import _extract_purification_hamiltonian
-from .resonance import nv_stray_field_t1_rate
 from .sectors import _resolve_energy_scale_mev, _resolve_g_And_vv, _spec_in_user_site_order
 from .single_ion import spin_matrices
 from .stm import scoped_solver_run, stm_check_stopped
@@ -88,6 +87,7 @@ from .thermo_dynamics import (
     _compute_si_moriya_nmr_t1,
     _EnergyScales,
     _extract_lattice_geometry,
+    _nv_rates,
     _read_q_vectors,
     _resolve_component_indices,
     _sum_over_levels,
@@ -3985,20 +3985,28 @@ class SymmetryReducedSolver:
             _extract_purification_hamiltonian(dyn_dec.original_spec, energy_scale_meV=dyn_dec.energy_scale_meV, compress_mpo=False)
         )
         default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
-        t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+        t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
+            t_max_meV_inv,
+            dt_meV_inv,
+            eta_broadening_meV,
+            omegas_meV,
+            rate=has_nmr_req or nv_standoff_angstrom is not None,
+            span=spectral_span,
+        )
         _warn_if_lines_are_folded(dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations", omegas=omegas_meV)
         n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
         times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
         t_tot = float(times[-1])
         eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / max(1.0, scales.factor)))
-        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
-        if default_eta and (has_nmr_req or nv_standoff_angstrom is not None):
-            _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "solve_dynamical_correlations")
+        eta_rate = eta_val if eta_rate is None else float(eta_rate)
         if omegas_meV is None:
             w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
             omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
         else:
             omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
+            if not np.all(np.isfinite(omegas)):
+                raise ValueError("omegas_meV must contain only finite values.")
 
         n_t = int(temps.size)
         n_q = int(qs.shape[0])
@@ -4546,7 +4554,6 @@ class SymmetryReducedSolver:
             _is_complete_reciprocal_mesh,
             _is_translation_invariant_cluster,
             _resolve_hyperfine_site_clusters,
-            _scale_q_vectors_to_inv_angstrom,
         )
         period_vecs_sym = tuple(_get_cluster_period_vectors(dyn_dec.original_spec, n_s, pos.shape[1]))
         is_ti_sym = _is_translation_invariant_cluster(dyn_dec.original_spec, n_s)
@@ -4738,7 +4745,6 @@ class SymmetryReducedSolver:
             omegas_meV=omegas,
             q_vectors=qs,
             eta_meV=eta_val,
-            spectral_bandwidth_meV=spectral_span,
             vv_diag_emu_per_mol=vv_diag,
             wightman_neg_qt=gw_qt_neg_sel,
         )
@@ -4751,7 +4757,6 @@ class SymmetryReducedSolver:
             q_vectors=qs,
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
-            spectral_bandwidth_meV=spectral_span,
             wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
@@ -4821,7 +4826,7 @@ class SymmetryReducedSolver:
                 wightman_hyperfine_field_33=hf_field_sym,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
-                eta_meV=eta_val,
+                eta_meV=eta_rate,
                 isotope=str(nmr_isotope or "63Cu"),
                 hyperfine_bonds=hyperfine_bonds,
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -4829,6 +4834,10 @@ class SymmetryReducedSolver:
                 larmor_freq_MHz=larmor_freq_MHz,
                 g_tensor_for_spin_obs=(None if is_mag_obs else g_base_unaligned),
             )
+            if default_eta:
+                _warn_if_the_broadening_sets_the_rate(
+                    t1_d["broadening_exponent"], temps, eta_rate, scales.slow, "solve_dynamical_correlations"
+                )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
             nmr_t1 = t1_d["inv_t1_s_inv"]
@@ -4838,15 +4847,9 @@ class SymmetryReducedSolver:
 
         nv_rates: np.ndarray | None = None
         if nv_standoff_angstrom is not None:
-            qs_inv_a = _scale_q_vectors_to_inv_angstrom(dyn_dec.original_spec, qs)
-            w0_idx = int(np.argmin(np.abs(omegas)))
-            nv_rates = np.array(
-                [
-                    float(nv_stray_field_t1_rate(qs_inv_a, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))["nv_relaxation_rate_index"])
-                    for ti in range(n_t)
-                ],
-                dtype=np.float64,
-            )
+            nv_rates, nv_exponent = _nv_rates(dyn_dec.original_spec, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
+            if default_eta and not has_nmr_req:
+                _warn_if_the_broadening_sets_the_rate(nv_exponent, temps, eta_rate, scales.slow, "solve_dynamical_correlations")
 
         rot_ls = None
         if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
@@ -4874,6 +4877,7 @@ class SymmetryReducedSolver:
             source_sites=tuple(site_numbers[c] for c in auto_srcs),
             components=comp_names,
             eta_broadening_meV=eta_val,
+            nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None or nv_rates is not None else None),
             wightman_qt=gw_qt_sel,
             wightman_local_t=gw_loc_sel,
             wightman_spacetime=gw_st_sel,
@@ -4906,6 +4910,7 @@ class SymmetryReducedSolver:
             _resolved_g_tensor=g_base_unaligned,
             _site_positions=pos.copy(),
             _period_vecs=period_vecs_sym,
+            _slow_coupling_meV=(scales.slow if default_eta else None),
             _is_ti_cluster=is_ti_sym,
             _compact_source_sites=tuple(auto_srcs),
             site_numbers=site_numbers,

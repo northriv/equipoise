@@ -2378,12 +2378,12 @@ def run_tpq_dynamical_correlations(
     d_loc = ext.local_space.dim
 
     from .thermo_dynamics import (
-        _check_eta_vs_kt_warning,
         _get_cluster_period_vectors,
         _is_translation_invariant_cluster,
         _read_q_vectors,
         _resolve_hyperfine_site_clusters,
         _resolve_source_sites,
+        _warn_if_the_times_are_short_for_chi,
     )
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
@@ -2409,20 +2409,17 @@ def run_tpq_dynamical_correlations(
 
     scales = _EnergyScales.of(ext)
     default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
+        t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV, rate=has_nmr_req
+    )
     _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations", omegas=omegas_meV)
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     if eta_broadening_meV is not None:
-        eta_chk = float(eta_broadening_meV)
-        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
-            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
-        eta_val = eta_chk
+        eta_val = float(eta_broadening_meV)
     else:
         eta_val = 2.6 / max(float(times[-1]), 0.5 / max(1.0, scales.factor))
-    if default_eta and has_nmr_req:
-        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "run_tpq_dynamical_correlations")
-    bandwidth_est = max(4.0 * scales.factor, float(min(n_sites, 8)) * 2.5 * scales.typical)
+    eta_rate = eta_val if eta_rate is None else float(eta_rate)
     if omegas_meV is None:
         w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
@@ -2593,8 +2590,9 @@ def run_tpq_dynamical_correlations(
         axis=1,
     )
 
-    if float(np.min(np.linalg.norm(qs, axis=1))) <= 1.0e-7:
-        _check_eta_vs_kt_warning(eta_val, temps, "run_tpq_dynamical_correlations")
+    q0 = int(np.argmin(np.linalg.norm(qs, axis=1)))
+    if float(np.linalg.norm(qs[q0])) <= 1.0e-7:
+        _warn_if_the_times_are_short_for_chi(gw_qt_sel[:, :, q0], times, temps, "run_tpq_dynamical_correlations")
 
     vv_full33 = (
         np.asarray(ext.van_vleck_chi_emu_per_mol, dtype=np.float64).reshape(3, 3)
@@ -2609,7 +2607,6 @@ def run_tpq_dynamical_correlations(
         omegas_meV=omegas,
         q_vectors=qs,
         eta_meV=eta_val,
-        spectral_bandwidth_meV=bandwidth_est,
         vv_diag_emu_per_mol=vv_diag,
         wightman_neg_qt=gw_qt_neg_sel,
     )
@@ -2653,7 +2650,7 @@ def run_tpq_dynamical_correlations(
             wightman_hyperfine_field_33=gw_hf_field_tpq,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=times,
-            eta_meV=eta_val,
+            eta_meV=eta_rate,
             isotope=str(nmr_isotope or "63Cu"),
             hyperfine_bonds=hyperfine_bonds,
             hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -2661,6 +2658,8 @@ def run_tpq_dynamical_correlations(
             larmor_freq_MHz=larmor_freq_MHz,
             g_tensor_for_spin_obs=g_spin_tpq,
         )
+        if default_eta:
+            _warn_if_the_broadening_sets_the_rate(t1_d["broadening_exponent"], temps, eta_rate, scales.slow, "run_tpq_dynamical_correlations")
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
         nmr_t1 = t1_d["inv_t1_s_inv"]
@@ -2684,6 +2683,7 @@ def run_tpq_dynamical_correlations(
         source_sites=reported_srcs_tpq,
         components=comp_names,
         eta_broadening_meV=eta_val,
+        nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None else None),
         wightman_qt=gw_qt_sel,
         wightman_local_t=gw_loc_sel,
         wightman_spacetime=gw_st_sel,
@@ -2716,6 +2716,7 @@ def run_tpq_dynamical_correlations(
         _resolved_g_tensor=g_spin_tpq,
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tpq,
+        _slow_coupling_meV=(scales.slow if default_eta else None),
         _is_ti_cluster=is_ti_tpq,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

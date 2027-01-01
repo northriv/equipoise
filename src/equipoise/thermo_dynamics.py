@@ -71,10 +71,11 @@ from .purification import (
     _cool_single_trajectory,
     _ext_to_cpp_ham_dict,
     _extract_purification_hamiltonian,
+    _slow_coupling,
     _svd_split_super_two_site,
 )
 from .resonance import get_nuclear_isotope, nv_stray_field_t1_rate
-from .single_ion import _expm1c, spin_matrices
+from .single_ion import spin_matrices
 from .stm import _cpp, scoped_solver_run, stm_check_stopped
 from .units import (
     CHI_ION_MEV_TO_EMU_PER_MOL,
@@ -353,9 +354,7 @@ def _extract_lattice_geometry(
         "custom_fermion_lattice",
     }
     if fam is not None and fam not in supported_1d:
-        raise ValueError(
-            f"Cannot extract lattice geometry for family={fam!r} without explicit site_positions."
-        )
+        raise ValueError(f"No site positions are known for family={fam!r}: momentum-resolved spin dynamics are not available for it.")
     if fam in ("custom_spin_lattice", "custom_fermion_lattice") and not getattr(spec, "site_positions", None):
         import warnings as _warnings
 
@@ -962,19 +961,117 @@ def _scale_q_vectors_to_inv_angstrom(spec: Any, qs: np.ndarray) -> np.ndarray:
     )
 
 
-def _check_eta_vs_kt_warning(eta_val: float, temps: np.ndarray, caller_name: str) -> None:
-    """Warn if Gaussian spectral broadening eta exceeds k_B T_min, which biases the FDT Kubo susceptibility sum rule."""
-    kt_min = KB_MEV_PER_K * float(np.min(temps))
-    if float(eta_val) > kt_min:
-        import warnings as _warnings
+def _static_susceptibility(
+    correlator: np.ndarray, times_meV_inv: np.ndarray, temperatures_K: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Static susceptibility `chi = int_0^beta d tau <A(-i tau) A^dag>` from `C(t) = <A(t) A^dag>` of shape `(n_T, ..., n_times)`, `t >= 0`,
+    and an estimate of its error.
 
-        _warnings.warn(
-            f"{caller_name}: Gaussian broadening eta_broadening_meV={float(eta_val):.4g} meV exceeds "
-            f"k_B T_min={kt_min:.4g} meV; chi_kubo_sum_rule_emu_per_mol from the broadened spectrum may "
-            "overestimate the low-T static susceptibility. Reduce eta_broadening_meV or use exact_lehmann.",
-            UserWarning,
-            stacklevel=3,
+    The fluctuation-dissipation theorem in time: `chi = int dt K(t) Re C(t)`, `K` being the transform of `2 tanh(beta w / 2) / w`. No
+    broadening enters. The weights are exact for lines below pi / dt. `K(t)` falls off like `exp(-pi t / beta)`; if the times end before,
+    `C` is continued with its mean, which is exact for a conserved moment (`C` constant in time). The error is estimated as the part of
+    the integral of `K` behind the last time, times the root mean square of `C` around its mean.
+    """
+    n = int(times_meV_inv.size)
+    values = np.real(correlator)
+    if n < 2:
+        chi = values[..., 0] / (KB_MEV_PER_K * temperatures_K.reshape((-1,) + (1,) * (values.ndim - 2)))
+        return chi, np.zeros_like(chi)
+    dt = float(times_meV_inv[1] - times_meV_inv[0])
+    mean = np.full(n, 1.0 / (n - 1))
+    mean[[0, -1]] *= 0.5
+    spread = np.sqrt((values - (values @ mean)[..., None]) ** 2 @ mean)
+    chi, error = np.empty(values.shape[:-1]), np.empty(values.shape[:-1])
+    for ti, beta in enumerate(1.0 / (KB_MEV_PER_K * temperatures_K)):
+        m = 2 ** math.ceil(math.log2(max(4 * n, min(20.0 * beta / dt, 2.0**20))))  # frequencies 0 ... pi / dt
+        x = np.maximum(0.5 * beta * np.linspace(0.0, math.pi / dt, m + 1), 1.0e-12)
+        weights = np.fft.irfft(beta * np.tanh(x) / x, 2 * m)[:n]
+        weights[1:] *= 2.0
+        behind = beta - float(np.sum(weights))  # all weights together are beta
+        chi[ti] = values[ti] @ (weights + behind * mean)
+        error[ti] = abs(behind) * spread[ti]
+    return chi, error
+
+
+def _warn_if_the_times_are_short_for_chi(
+    correlator: np.ndarray, times_meV_inv: np.ndarray, temperatures_K: np.ndarray, caller_name: str
+) -> None:
+    """
+    Warn where the estimated error of the static susceptibility (`_static_susceptibility`) is above 3 % of its largest component.
+
+    On 600 random clusters of two to four spins at T = 0.02 J to J the true error stayed below 11 % wherever this warning did not come.
+    """
+    chi, error = _static_susceptibility(correlator, times_meV_inv, temperatures_K)
+    components = tuple(range(1, chi.ndim))
+    size = np.max(np.abs(chi), axis=components)
+    relative = np.where(size > 1.0e-12, np.max(error, axis=components) / np.maximum(size, 1.0e-300), 0.0)
+    worst = int(np.argmax(relative))
+    if relative[worst] <= 0.03:
+        return
+    import warnings as _warnings
+
+    _warnings.warn(
+        f"{caller_name}: the times up to {float(times_meV_inv[-1]):.3g} meV^-1 are short for the temperature "
+        f"{float(temperatures_K[worst]):.4g} K: chi_kubo_sum_rule_emu_per_mol may be wrong by {100.0 * float(relative[worst]):.0f} %. "
+        "Use a longer t_max_meV_inv, or method='exact_lehmann' for a small cluster.",
+        UserWarning,
+        stacklevel=3,
+    )
+
+
+def _slow_coupling_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> float:
+    """
+    The weakest coupling J [meV] between the low levels of the sites that decides how fast the spins relax (`_slow_coupling`).
+
+    Of every site, the levels count that lie no higher above the lowest one than the exchange reaches (at least the lowest two), so the
+    result does not depend on crystal-field levels far above. J is that of J S_i.S_j, or the largest component of an anisotropic exchange.
+    Where a spin feels almost only one component (Ising-like), this component does not change, and the second largest one decides; an
+    exchange along one axis only leaves everything to the field and counts like an isotropic one.
+    """
+    d, n_sites = int(ext.local_space.dim), int(ext.num_sites)
+    levels = {site: np.linalg.eigh(op) for site, op in ext.onsite_ops_meV.items()}
+    seen = np.zeros((n_sites, d * d, d * d), dtype=np.complex128)  # the site operators that the couplings contain, with their weights
+    strongest = np.zeros(n_sites)
+    bonds: List[Tuple[Tuple[int, ...], float]] = []
+
+    def add(sites: Sequence[int], strength: float, parts: Sequence[np.ndarray]) -> None:
+        for site, part in zip(sites, parts):
+            strongest[site] = max(strongest[site], strength)
+            seen[site] += part.T @ part.conj()
+        bonds.append((tuple(int(s) for s in sites), strength))
+
+    for pair, op in ext.two_site_ops_meV.items():
+        reach = float(np.ptp(np.linalg.eigvalsh(op)))
+        kept = []
+        for site in pair:
+            e, v = levels.get(site, (np.zeros(d), np.eye(d, dtype=np.complex128)))
+            kept.append(v[:, e - e[0] <= max(reach, float(e[1] - e[0])) * (1.0 + 1.0e-9)])
+        dims = [v.shape[1] for v in kept]
+        low = np.kron(*kept)
+        parts = (low.conj().T @ op @ low).reshape(dims * 2).transpose(0, 2, 1, 3).reshape(dims[0] ** 2, dims[1] ** 2)
+        for side, m in enumerate(dims):  # without the part that is the same for every state of the other site
+            one = np.eye(m).reshape(-1) / math.sqrt(m)
+            parts = parts - (np.outer(one, one @ parts) if side == 0 else np.outer(parts @ one, one))
+        u, s, vh = np.linalg.svd(parts, full_matrices=False)
+        norm = math.prod(math.sqrt(m * (m * m - 1) / 12.0) for m in dims)  # Tr(S^a S^a) of spins with as many levels
+        rows = (u.T.reshape(-1, dims[0], dims[0]), vh.reshape(-1, dims[1], dims[1]))
+        add(
+            pair,
+            float(s[0]) / norm,
+            [(s / norm)[:, None] * np.einsum("am,kmn,bn->kab", v, a, v.conj()).reshape(-1, d * d) for v, a in zip(kept, rows)],
         )
+    for sites, ops in ext.multi_site_flights_meV:
+        strength = 2.0 * math.prod(float(np.linalg.norm(op, ord=2)) for op in ops) / (0.5 * d * (d - 1))
+        free = [op - np.eye(d) * np.trace(op) / d for op in ops]
+        add(sites, strength, [strength * op.reshape(1, -1) / max(float(np.linalg.norm(op)), 1.0e-300) for op in free])
+
+    slow = _slow_coupling(n_sites, bonds)
+    for site in np.flatnonzero(strongest > 0.0):
+        weights = np.linalg.eigvalsh(seen[site])
+        if weights[-2] > 1.0e-12 * weights[-1]:
+            slow = min(slow, float(strongest[site]) * math.sqrt(float(weights[-2] / weights[-1])))
+    return slow
 
 
 @dataclass(frozen=True)
@@ -985,6 +1082,7 @@ class _EnergyScales:
     levels: float  # the largest distance between the levels of one site: crystal field, single-ion term, magnetic field
     highest: float  # 99.9 % of the weight of a spin operator of one site lies below this frequency
     typical: float  # the scale of the default frequency range
+    slow: float  # the weakest coupling that decides how fast the spins relax (`_slow_coupling`); 0 if nothing couples them
 
     @property
     def factor(self) -> float:
@@ -1004,7 +1102,13 @@ class _EnergyScales:
         if ext.largest_coupling_meV is not None:
             # The t-J model states only its largest hopping or exchange t; 8 t is the bandwidth of the square lattice.
             largest, levels = float(ext.largest_coupling_meV), float(ext.site_levels_meV)
-            return cls(coupling=largest, levels=levels, highest=8.0 * largest + levels, typical=max(largest, levels))
+            return cls(
+                coupling=largest,
+                levels=levels,
+                highest=8.0 * largest + levels,
+                typical=max(largest, levels),
+                slow=float(ext.slow_coupling_meV),
+            )
         at_site = [0.0] * int(ext.num_sites)
         largest = 0.0
         spans = [(pair, float(np.ptp(np.linalg.eigvalsh(op)))) for pair, op in two_site.items()]
@@ -1020,18 +1124,27 @@ class _EnergyScales:
             at_site[int(site)] += span
         d = int(ext.local_space.dim)
         # S_i.S_j spans s (2 s + 1) = d (d - 1) / 2. The factor 1.5 was measured on twelve small spin lattices (0.5 to 1.48).
+        coupling = largest / (0.5 * d * (d - 1))
         return cls(
-            coupling=largest / (0.5 * d * (d - 1)),
+            coupling=coupling,
             levels=levels,
             highest=1.5 * max(at_site),
             typical=float(ext.energy_scale_typical_meV),
+            slow=min(coupling, _slow_coupling_of_low_levels(ext)),
         )
 
     def time_grid(
-        self, t_max: float, dt: float, eta: float | None, omegas: Any = None
-    ) -> Tuple[float, float, float | None]:
+        self,
+        t_max: float,
+        dt: float,
+        eta: float | None,
+        omegas: Any = None,
+        *,
+        rate: bool = False,
+        span: float | None = None,
+    ) -> Tuple[float, float, float | None, float | None]:
         """
-        Time window and step [meV^-1] and broadening [meV] of a run, `(t_max, dt, eta)`.
+        Time window and step [meV^-1] and broadening [meV] of a run: `(t_max, dt, eta, eta_rate)`, `eta_rate` being that of 1 / T1.
 
         A given number is kept. The defaults of the signatures (`_DefaultFloat`) hold for a largest coupling J of 1 meV. For another J
         the window and the step are divided by J / meV and the broadening is multiplied by it, so that the spectrum in units of J stays
@@ -1041,18 +1154,25 @@ class _EnergyScales:
         If the broadening eta was given, the window is 3 / eta, but between the default for J = 1 meV and that for the actual J. With a
         given window a small J does not make the other defaults coarser or narrower than the window allows. The step also resolves the
         levels of a single site, and it keeps the copies of the lines at a distance of 2 pi / dt away from the frequencies `omegas` [meV].
+
+        A relaxation rate (`rate`) is the weight at zero frequency. Where the couplings differ it is decided by the weak ones (`slow`), and
+        with the broadening of the largest one it is too small. The default window then follows `slow`, as far as 1000 steps reach, and so
+        does `eta_rate`; the spectrum keeps its own broadening. `span` [meV] is the highest frequency of an exact solution, whose step has
+        to keep the copies of the lines away but nothing else.
         """
-        factor = self.factor
+        factor, signature_window, signature_eta = self.factor, float(t_max), eta
         for name, value in (("t_max_meV_inv", t_max), ("dt_meV_inv", dt)):
             if not math.isfinite(float(value)) or float(value) <= 0.0:
                 raise ValueError(f"{name} must be finite and strictly positive, got {value!r}.")
+        if eta is not None and not (math.isfinite(float(eta)) and float(eta) > 0.0):
+            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta!r}.")
         given_eta = eta is not None and not isinstance(eta, _DefaultFloat)
         given_window = not isinstance(t_max, _DefaultFloat)
         if isinstance(eta, _DefaultFloat):
             eta = float(eta) * (max(factor, min(1.0, 6.0 / float(t_max))) if given_window else factor)
         if not given_window:
             shorter, longer = sorted((float(t_max), float(t_max) / factor))
-            if given_eta and math.isfinite(float(eta)) and float(eta) > 0.0:
+            if given_eta:
                 t_max = min(max(3.0 / float(eta), shorter), longer)
             else:
                 t_max = float(t_max) / factor
@@ -1065,29 +1185,56 @@ class _EnergyScales:
             asked = _largest_frequency(omegas)
             if asked > 0.0:
                 width = float(eta) if eta is not None else 2.6 / float(t_max)
-                step = min(step, 2.0 * math.pi / (self.highest + asked + 10.0 * max(width, 0.0)))
-            dt = step
-        return float(t_max), float(dt), eta
+                step = min(step, 2.0 * math.pi / (self.highest + asked + 10.0 * width))
+        else:
+            step = float(dt)
+        eta_rate = eta
+        wanted = signature_window / min(factor, self.slow) if self.slow > 1.0e-6 else 0.0
+        if rate and not given_window and not given_eta and wanted > 1.000001 * float(t_max):
+            if eta is None:
+                eta = 2.6 / float(t_max)
+            if span is not None and isinstance(dt, _DefaultFloat):
+                shown = _largest_frequency(omegas) or max(6.0 * factor, 1.35 * span)
+                step = max(step, min(wanted / 100.0, math.pi / shown, 2.0 * math.pi / (span + shown + 10.0 * float(eta))))
+            window = min(wanted, max(float(t_max), 1000.0 * step))
+            eta_rate = (2.6 if signature_eta is None else float(signature_eta) * signature_window) / window
+            t_max = window
+        return float(t_max), float(step), eta, eta_rate
 
     def trotter_substeps(self, dt: float) -> int:
         """Into how many parts a step of the TEBD evolution is divided, so that its splitting error stays near 1 % of the signal or below."""
         return max(1, int(math.ceil(max(self.coupling * float(dt) / 0.16, self.levels * float(dt) / 0.6) - 1.0e-9)))
 
 
-def _warn_if_the_broadening_sets_the_rate(eta: float, coupling: float, caller_name: str, *, stacklevel: int = 3) -> None:
+def _warn_if_the_broadening_sets_the_rate(
+    exponent: np.ndarray, temperatures_K: np.ndarray, eta: float, slow: float, caller_name: str, *, stacklevel: int = 3
+) -> None:
     """
-    Warn that a default broadening `eta` [meV] above the largest coupling J between the sites does not resolve the spectrum that decides
-    1 / T1. For a ring of eight spins at T = 5 J the rate with eta = J is a third smaller than with eta = J / 3, with eta = 3 J it is 3.4
-    times smaller.
+    Warn that 1 / T1 with a default broadening `eta` [meV] is a property of the broadening: it changes like `eta ** exponent`.
+
+    The exponent is measured (`_compute_si_moriya_nmr_t1`), one for every temperature. It is 0 where the broadening does not matter and
+    -1 for a sharp line at zero frequency. For chains of four spins or more and rings of six or more at T >= J it is -0.1 to -0.55, for
+    pairs, triangles, rings of four or five and tetrahedra -0.7 to -0.95; the warning comes beyond 0.7. Above zero, the rate comes from
+    the tails of lines at higher frequencies, as in a gapped system at low temperature. The warning also comes when `eta` is larger than
+    the coupling `slow` that decides the rate: for a ring of eight spins at T = 5 J the rate with eta = J is a third smaller than with
+    eta = J / 3, with eta = 3 J it is 3.4 times smaller.
     """
-    if not 0.0 < float(coupling) < float(eta):
+    size = np.abs(np.where(np.isfinite(exponent), exponent, 0.0))
+    worst = int(np.argmax(size))
+    unresolved = 0.0 < slow < float(eta)
+    if size[worst] <= 0.7 and not unresolved:
         return
     import warnings as _warnings
 
+    if unresolved or exponent[worst] < 0.0 < slow < 2.0 * float(eta):
+        advice = f"The couplings that decide the rate are about {float(slow):.3g} meV: use eta_broadening_meV of about {0.3 * slow:.2g}."
+    elif exponent[worst] < 0.0:
+        advice = "The sharp levels of a small group of spins decide the rate. Compare several values of eta_broadening_meV and larger clusters."
+    else:
+        advice = "The rate is that of the tails of lines at higher frequencies. Compare several smaller values of eta_broadening_meV."
     _warnings.warn(
-        f"{caller_name}: the default broadening eta = {float(eta):.3g} meV is larger than the largest coupling between the sites, "
-        f"J = {float(coupling):.3g} meV, so the relaxation rate 1 / T1 is set by the broadening and is too small. "
-        f"Use eta_broadening_meV of about {0.3 * float(coupling):.2g}.",
+        f"{caller_name}: the relaxation rate 1 / T1 is set by the default broadening eta = {float(eta):.3g} meV, not by the model: at "
+        f"T = {float(temperatures_K[worst]):.4g} K it changes like eta^({float(exponent[worst]):.2g}). {advice}",
         UserWarning,
         stacklevel=stacklevel,
     )
@@ -1677,6 +1824,7 @@ def _compute_si_moriya_nmr_t1(
     field_direction: Sequence[float] = (0.0, 0.0, 1.0),
     larmor_freq_MHz: float = 0.0,
     g_tensor_for_spin_obs: np.ndarray | None = None,
+    measure_exponent: bool = True,
 ) -> Dict[str, Any]:
     """
     Evaluates the SI-unit-converted nuclear spin-lattice relaxation rate `1 / T_1(T)` [`s^-1`]
@@ -1691,7 +1839,15 @@ def _compute_si_moriya_nmr_t1(
     `off_diagonal_contribution_s_inv` (`inv_t1_s_inv - inv_t1_diagonal_only_s_inv`) for direct audit.
     Note: on finite clusters with discrete excitation poles, low-frequency spectral weight near
     `omega_0 -> 0` depends on `(N, eta_meV)`, requiring `(N, eta)` extrapolation for absolute values.
+    `broadening_exponent` tells how much: it is `d ln(1 / T1) / d ln(eta)`, from a second evaluation with `1.25 * eta_meV`
+    (NaN where the rate is zero, or where only spectra at one broadening are given).
     """
+    if measure_exponent and (wightman_qt_3 is not None or wightman_tensor_qt_33 is not None):
+        inputs = {k: v for k, v in locals().items() if k not in ("eta_meV", "measure_exponent")}
+        out = _compute_si_moriya_nmr_t1(**inputs, eta_meV=eta_meV, measure_exponent=False)
+        broader = _compute_si_moriya_nmr_t1(**inputs, eta_meV=1.25 * eta_meV, measure_exponent=False)
+        out["broadening_exponent"] = _log_slope(out["inv_t1_s_inv"], broader["inv_t1_s_inv"], 1.25)
+        return out
     iso = get_nuclear_isotope(isotope)
     qs = np.asarray(q_vectors, dtype=np.float64)
     if qs.ndim == 1:
@@ -1829,7 +1985,35 @@ def _compute_si_moriya_nmr_t1(
         "inv_t1_diagonal_only_s_inv": inv_t1_diag,
         "inv_t1_full_tensor_s_inv": inv_t1_full,
         "off_diagonal_contribution_s_inv": inv_t1_full - inv_t1_diag,
+        "broadening_exponent": np.full(np.shape(inv_t1), np.nan),
     }
+
+
+def _log_slope(rate: np.ndarray, broader: np.ndarray, ratio: float) -> np.ndarray:
+    """`d ln(rate) / d ln(eta)` from the rates with the broadenings eta and `ratio * eta`; NaN where a rate is zero."""
+    a, b = np.asarray(rate, dtype=np.float64), np.asarray(broader, dtype=np.float64)
+    good = (a > 0.0) & (b > 0.0)
+    return np.where(good, np.log(np.where(good, b, 1.0) / np.where(good, a, 1.0)) / math.log(ratio), np.nan)
+
+
+def _nv_rates(
+    spec: Any, q_vectors: np.ndarray, wightman_qt: np.ndarray, times_meV_inv: np.ndarray, eta_meV: float, standoff_angstrom: float
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    The NV relaxation index at every temperature, from `S(q, w = 0)` summed over the components of `wightman_qt` `(n_T, n_c, n_q, n_times)`
+    and broadened by `eta_meV`, and its exponent in the broadening (as for 1 / T1).
+    """
+    step = np.full(times_meV_inv.size, 2.0 * float(times_meV_inv[1] - times_meV_inv[0]))
+    step[[0, -1]] *= 0.5
+    q_inv_angstrom = _scale_q_vectors_to_inv_angstrom(spec, q_vectors)
+
+    def index(eta: float) -> np.ndarray:
+        window = np.exp(-0.5 * (eta * times_meV_inv) ** 2) * step
+        elastic = np.sum(np.maximum(0.0, np.real(wightman_qt) @ window), axis=1)
+        return np.array([nv_stray_field_t1_rate(q_inv_angstrom, s, standoff_angstrom)["nv_relaxation_rate_index"] for s in elastic], dtype=np.float64)
+
+    rates = index(eta_meV)
+    return rates, _log_slope(rates, index(1.25 * eta_meV), 1.25)
 
 
 @dataclass
@@ -1906,6 +2090,10 @@ class FiniteTDynamicsResult:
     # Column k on the last axis of `wightman_spacetime` and `wightman_tensor_spacetime` is the site `site_numbers[k]`
     # of the full lattice (vacancies are left out; `optimize_1d_ordering` changes the order).
     site_numbers: Tuple[int, ...] | None = None
+    # Broadening of 1 / T1 and of the NV index. It is narrower than that of the spectrum where weak couplings decide the rate.
+    nmr_eta_broadening_meV: float | None = None
+    # With a default broadening: the weak coupling that decides the relaxation rates (`_EnergyScales.slow`), for the warning of `compute_nmr_t1`.
+    _slow_coupling_meV: float | None = None
 
     def compute_nmr_t1(
         self,
@@ -1922,6 +2110,9 @@ class FiniteTDynamicsResult:
         transferred hyperfine form factor `A(q) = sum_delta A_delta exp(+i q . delta)` without
         re-running real-time evolution (contracting the full 3x3 `S_{ab}(q, omega_0; T)` tensor
         by default when available, or diagonal-only when `use_off_diagonal_correlations=False`).
+
+        The broadening is that of the rates of the run (`nmr_eta_broadening_meV`), or that of the spectrum if the run was made without a
+        rate. Where weak couplings decide the rate, give the run a rate (`nmr_isotope`), so that its default times follow them.
         """
         is_mag_obs = read_observable(self.observable) == "magnetic_moment"
         g_spin = None if is_mag_obs else (
@@ -2033,7 +2224,8 @@ class FiniteTDynamicsResult:
                     "incomplete or non-commensurate q-vector list without real-space spacetime correlators "
                     "covering all coupled sites."
                 )
-        return _compute_si_moriya_nmr_t1(
+        eta = self.eta_broadening_meV if self.nmr_eta_broadening_meV is None else self.nmr_eta_broadening_meV
+        out = _compute_si_moriya_nmr_t1(
             temperatures_K=self.temperatures_K,
             omegas_meV=self.omegas_meV,
             q_vectors=self.q_vectors,
@@ -2044,7 +2236,7 @@ class FiniteTDynamicsResult:
             wightman_hyperfine_field_33=hf_field_33,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=self.times_meV_inv,
-            eta_meV=self.eta_broadening_meV,
+            eta_meV=eta,
             isotope=isotope,
             hyperfine_bonds=hyperfine_bonds,
             hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -2052,6 +2244,11 @@ class FiniteTDynamicsResult:
             larmor_freq_MHz=larmor_freq_MHz,
             g_tensor_for_spin_obs=g_spin,
         )
+        if self._slow_coupling_meV is not None:
+            _warn_if_the_broadening_sets_the_rate(
+                out["broadening_exponent"], self.temperatures_K, eta, self._slow_coupling_meV, "compute_nmr_t1"
+            )
+        return out
 
     def to_summary_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -2085,6 +2282,7 @@ class FiniteTDynamicsResult:
             out["nmr_t1"] = {
                 "isotope": self.nmr_isotope,
                 "larmor_freq_MHz": self.nmr_larmor_freq_MHz,
+                "eta_broadening_meV": self.nmr_eta_broadening_meV,
                 "form_factor_perp": (
                     self.nmr_form_factor_perp.tolist() if self.nmr_form_factor_perp is not None else None
                 ),
@@ -2190,7 +2388,6 @@ def _wightman_time_to_frequency_spectra(
     omegas_meV: np.ndarray,
     q_vectors: np.ndarray,
     eta_meV: float,
-    spectral_bandwidth_meV: float,
     vv_diag_emu_per_mol: np.ndarray,  # (n_comp,)
     wightman_neg_qt: np.ndarray | None = None,  # optional exact C(-q, t; T) of shape (n_T, n_comp, n_q, n_steps + 1)
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
@@ -2210,9 +2407,11 @@ def _wightman_time_to_frequency_spectra(
              `chi''_{aa}(q, omega; T) = 0.5 * [S_{aa}(q, +omega; T) - S_{aa}(-q, -omega; T)]`,
              `G^W_{aa}(q, omega; T)   = exp(-beta * omega / 2) * S_{aa}(q, omega; T)`
          (evaluated safely as `sqrt(S(q, +w) * S(-q, -w))` or damped by `exp(-beta*w/2)`).
+
+    The static susceptibility at `q = 0` (NaN if `q = 0` is absent) comes from the times, not from the broadened spectrum
+    (`_static_susceptibility`). On clusters with local source sites it can be negative.
     """
     n_t, n_c, n_q, n_st = wightman_qt.shape
-    n_w = int(omegas_meV.size)
 
     neg_q_idx = np.arange(n_q, dtype=np.int64)
     found_neg_q = np.zeros(n_q, dtype=bool)
@@ -2260,38 +2459,12 @@ def _wightman_time_to_frequency_spectra(
     # Symmetric Wightman spectrum G^W(q, w; T) = sqrt(S(q, +w; T) * S(-q, -w; T)) (100% overflow-free!)
     gw_sym = np.sqrt(np.maximum(0.0, sqw_comp * sqw_neg_qw))
 
-    betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
-    w_cut = max(0.0, float(spectral_bandwidth_meV)) + 6.0 * float(eta_meV)
-
-    # Positive-frequency FDT Kubo Static Susceptibility Sum Rule at q = 0 on an internal symmetric grid:
-    # Independent of whether caller omegas_meV omits negative frequencies; NaN when q = 0 is absent!
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
     chi_sum_emu = np.full((n_t, n_c), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
-        w_nyq = math.pi / max(dt, 1.0e-12)
-        w_req = (float(np.max(np.abs(omegas_meV))) + 5.0 * float(eta_meV)) if n_w > 0 else w_cut
-        w_int_max = min(w_nyq, max(w_cut, w_req))
-        n_w_int = max(401, min(8001, 2 * int(math.ceil(4.0 * w_int_max / max(float(eta_meV), 1.0e-9))) + 1))
-        w_int = np.linspace(-w_int_max, w_int_max, n_w_int, dtype=np.float64)
-        exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
-        # Do NOT clamp s0_int or chi_ion_c to >= 0: on open/inhomogeneous clusters with local source_sites,
-        # the local-to-total susceptibility chi_{r0, tot} can legitimately be negative!
-        s0_int = np.real(np.einsum("tcs,sw->tcw", w_qt_win[:, :, q0_idx, :], exp_int))
-        dw_all = np.gradient(w_int)
-        w_core = 3.5 * float(eta_meV)
-        core_mask = np.abs(w_int) <= w_core
-        wing_pos_mask = w_int > w_core
-        for ti, beta_v in enumerate(betas):
-            bw_core = np.clip(-beta_v * w_int[core_mask], -12.0, 12.0)
-            kern_core = 0.5 * beta_v * _expm1c(bw_core)
-            kern_wing = beta_v * _expm1c(-beta_v * w_int[wing_pos_mask])
-            for ci in range(n_c):
-                s0_full = s0_int[ti, ci, :]
-                c_core = float(np.sum(s0_full[core_mask] * kern_core * dw_all[core_mask]))
-                c_wing = float(np.sum(s0_full[wing_pos_mask] * kern_wing * dw_all[wing_pos_mask]))
-                chi_ion_c = (c_core + c_wing) / math.pi
-                chi_sum_emu[ti, ci] = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_c + float(vv_diag_emu_per_mol[ci])
+        chi_ion, _ = _static_susceptibility(wightman_qt[:, :, q0_idx, :], times_meV_inv, temperatures_K)
+        chi_sum_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion + np.asarray(vv_diag_emu_per_mol, dtype=np.float64)
 
     # Detailed balance on the raw spectra (the antisymmetry of chi'' = (S(q, w) - S(-q, -w)) / 2 that was
     # reported here before holds by construction and could not fail).
@@ -2309,7 +2482,6 @@ def _wightman_tensor_time_to_frequency_spectra(
     q_vectors: np.ndarray,
     eta_meV: float,
     vv_tensor_emu_per_mol: np.ndarray,  # (3, 3) float64
-    spectral_bandwidth_meV: float | None = None,
     wightman_tensor_neg_qt: np.ndarray | None = None,  # optional exact C_{ab}(-q, t; T)
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
     """
@@ -2325,7 +2497,6 @@ def _wightman_tensor_time_to_frequency_spectra(
     projected onto 3x3 Hermitian positive-semidefinite matrices `S(q, w; T) >= 0`!
     """
     n_t, _, _, n_q, n_st = wightman_tensor_qt.shape
-    n_w = int(omegas_meV.size)
 
     neg_q_idx = np.arange(n_q, dtype=np.int64)
     found_neg_q = np.zeros(n_q, dtype=bool)
@@ -2377,41 +2548,15 @@ def _wightman_tensor_time_to_frequency_spectra(
         sqw_ba_neg_qw = np.swapaxes(s_psd_neg, 1, 2)[:, :, :, neg_q_idx, :]
     chi_im_ten = 0.5 * (sqw_ten - sqw_ba_neg_qw)
 
-    # Real symmetric 3x3 static isothermal Kubo susceptibility sum-rule tensor at q = 0
-    betas = 1.0 / (KB_MEV_PER_K * temperatures_K)
+    # Real symmetric 3x3 static isothermal Kubo susceptibility tensor at q = 0
     q_norms = np.linalg.norm(q_vectors, axis=1)
     q0_idx = int(np.argmin(q_norms))
     chi_ten_emu = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
     if q_norms[q0_idx] <= 1.0e-7:
-        chi_ten_emu = np.broadcast_to(
-            np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(1, 3, 3), (n_t, 3, 3)
-        ).copy()
-        w_nyq_t = math.pi / max(dt, 1.0e-12)
-        if spectral_bandwidth_meV is not None:
-            w_cut_t = max(0.0, float(spectral_bandwidth_meV)) + 6.0 * float(eta_meV)
-        else:
-            w_cut_t = 0.9 * w_nyq_t
-        w_req_t = (float(np.max(np.abs(omegas_meV))) + 5.0 * float(eta_meV)) if n_w > 0 else w_cut_t
-        w_int_max = min(w_nyq_t, max(w_cut_t, w_req_t))
-        n_w_int = max(401, min(8001, 2 * int(math.ceil(4.0 * w_int_max / max(float(eta_meV), 1.0e-9))) + 1))
-        w_int = np.linspace(-w_int_max, w_int_max, n_w_int, dtype=np.float64)
-        exp_int = np.exp(+1j * np.outer(times_meV_inv, w_int))
-        f_ab_0 = np.einsum("tabs,sw->twab", wt_win[:, :, :, q0_idx, :], exp_int)
-        s0_raw = f_ab_0 + np.swapaxes(f_ab_0.conj(), -1, -2)
-        s0_real_sym = 0.5 * np.real(s0_raw + np.swapaxes(s0_raw, -1, -2)).transpose(0, 2, 3, 1)
-        dw_all = np.gradient(w_int)
-        w_core = 3.5 * float(eta_meV)
-        core_mask = np.abs(w_int) <= w_core
-        wing_pos_mask = w_int > w_core
-        for ti, beta_v in enumerate(betas):
-            bw_core = np.clip(-beta_v * w_int[core_mask], -12.0, 12.0)
-            kern_core = 0.5 * beta_v * _expm1c(bw_core) * dw_all[core_mask]
-            kern_wing = beta_v * _expm1c(-beta_v * w_int[wing_pos_mask]) * dw_all[wing_pos_mask]
-            chi_ion_33 = (
-                np.einsum("abw,w->ab", s0_real_sym[ti][:, :, core_mask], kern_core)
-                + np.einsum("abw,w->ab", s0_real_sym[ti][:, :, wing_pos_mask], kern_wing)
-            ) / math.pi
-            chi_ten_emu[ti] += CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion_33
+        chi_ion, _ = _static_susceptibility(wightman_tensor_qt[:, :, :, q0_idx, :], times_meV_inv, temperatures_K)
+        chi_ten_emu = 0.5 * CHI_ION_MEV_TO_EMU_PER_MOL * (chi_ion + np.swapaxes(chi_ion, 1, 2)) + np.asarray(
+            vv_tensor_emu_per_mol, dtype=np.float64
+        ).reshape(3, 3)
 
     # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
@@ -2540,15 +2685,19 @@ def exact_lehmann_dynamical_spin_correlations(
 
     scales = _EnergyScales.of(ext)
     default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
+        t_max_meV_inv,
+        dt_meV_inv,
+        eta_broadening_meV,
+        omegas_meV,
+        rate=has_nmr_req_pre or nv_standoff_angstrom is not None,
+        span=spectral_span,
+    )
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
-        eta_chk = float(eta_broadening_meV)
-        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
-            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
-        eta_val = eta_chk
+        eta_val = float(eta_broadening_meV)
         if eta_val * t_tot < 3.0:
             import warnings as _warnings
 
@@ -2562,8 +2711,7 @@ def exact_lehmann_dynamical_spin_correlations(
             )
     else:
         eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
-    if default_eta and (has_nmr_req_pre or nv_standoff_angstrom is not None):
-        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "finite-T spin dynamics (exact_lehmann)")
+    eta_rate = eta_val if eta_rate is None else float(eta_rate)
     if omegas_meV is None:
         w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
@@ -2696,7 +2844,6 @@ def exact_lehmann_dynamical_spin_correlations(
         omegas_meV=omegas,
         q_vectors=qs,
         eta_meV=eta_val,
-        spectral_bandwidth_meV=spectral_span,
         vv_diag_emu_per_mol=vv_diag,
         wightman_neg_qt=gw_qt_neg_sel,
     )
@@ -2715,7 +2862,6 @@ def exact_lehmann_dynamical_spin_correlations(
             q_vectors=qs,
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
-            spectral_bandwidth_meV=spectral_span,
             wightman_tensor_neg_qt=gw_ten_neg_qt,
         )
 
@@ -2819,7 +2965,7 @@ def exact_lehmann_dynamical_spin_correlations(
             wightman_hyperfine_field_33=gw_hf_field_ex,
             use_off_diagonal_correlations=use_off_diagonal_correlations,
             times_meV_inv=times,
-            eta_meV=eta_val,
+            eta_meV=eta_rate,
             isotope=str(nmr_isotope or "63Cu"),
             hyperfine_bonds=hyperfine_bonds,
             hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -2827,6 +2973,10 @@ def exact_lehmann_dynamical_spin_correlations(
             larmor_freq_MHz=larmor_freq_MHz,
             g_tensor_for_spin_obs=g_resolved,
         )
+        if default_eta:
+            _warn_if_the_broadening_sets_the_rate(
+                t1_d["broadening_exponent"], temps, eta_rate, scales.slow, "finite-T spin dynamics (exact_lehmann)"
+            )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
         nmr_t1 = t1_d["inv_t1_s_inv"]
@@ -2836,19 +2986,9 @@ def exact_lehmann_dynamical_spin_correlations(
 
     nv_rates: np.ndarray | None = None
     if nv_standoff_angstrom is not None:
-        qs_inv_a = _scale_q_vectors_to_inv_angstrom(sp, qs)
-        w0_idx = int(np.argmin(np.abs(omegas)))
-        nv_rates = np.array(
-            [
-                float(
-                    nv_stray_field_t1_rate(qs_inv_a, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))[
-                        "nv_relaxation_rate_index"
-                    ]
-                )
-                for ti in range(n_t)
-            ],
-            dtype=np.float64,
-        )
+        nv_rates, nv_exponent = _nv_rates(sp, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
+        if default_eta and not has_nmr_req:
+            _warn_if_the_broadening_sets_the_rate(nv_exponent, temps, eta_rate, scales.slow, "finite-T spin dynamics (exact_lehmann)")
 
     return FiniteTDynamicsResult(
         method_used="exact_lehmann",
@@ -2866,6 +3006,7 @@ def exact_lehmann_dynamical_spin_correlations(
         source_sites=reported_srcs_ex,
         components=comp_names,
         eta_broadening_meV=eta_val,
+        nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None or nv_rates is not None else None),
         wightman_qt=gw_qt_sel,
         wightman_local_t=gw_loc_sel,
         wightman_spacetime=gw_st_sel,
@@ -2898,6 +3039,7 @@ def exact_lehmann_dynamical_spin_correlations(
         _resolved_g_tensor=g_resolved,
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_ex,
+        _slow_coupling_meV=(scales.slow if default_eta else None),
         _is_ti_cluster=is_ti_ex,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],
@@ -2959,10 +3101,14 @@ def run_finite_t_spin_dynamics(
       `omegas_meV`. If D is more than 75 J and J is below 1 meV, the default window stops at 600 / D (about 1000 steps), and the default
       broadening is larger than J: give `t_max_meV_inv` to resolve J. With a given broadening the window is 3 / eta, between the default for
       1 meV and that for J. Given numbers are used as they are; a warning says when the spectrum reaches above pi / dt.
+    - `1 / T_1` and the NV index are decided by the weight at zero frequency. Where the couplings differ (pairs of spins with a strong
+      coupling between weakly coupled ones, a strong Ising part and a weak transverse one) this is a matter of the weak couplings J'. By
+      default the window then grows to 8 / J' (at most 1000 steps) and the rates have their own broadening `nmr_eta_broadening_meV`; the
+      spectra keep that of J. A warning says if the rate still changes in proportion to the default broadening, or nearly so.
     - Physical caveats:
       * On open/inhomogeneous clusters, `chi_kubo_sum_rule_emu_per_mol` reflects the `source_sites`-pinned
-        susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)` (subject to finite-`t_max` / Gaussian `eta`
-        windowing); pass `source_sites="all"` or use `run_purification_thermodynamics` for uniform bulk `chi(T)`.
+        susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)`; pass `source_sites="all"` or use `run_purification_thermodynamics` for
+        uniform bulk `chi(T)`. It is an integral over the times, without broadening; a warning says if they end too early for the temperature.
       * `nmr_inv_t1_s_inv` applies exact SI unit conversion (`0.5 * gamma_n^2 * hbar`) to the full 3x3
         `S_{ab}(q, omega_0; T)` tensor (`use_off_diagonal_correlations=True`, also reporting
         `nmr_inv_t1_diagonal_only_s_inv` and `nmr_off_diagonal_t1_contribution_s_inv`) and carries
@@ -3057,7 +3203,9 @@ def run_finite_t_spin_dynamics(
 
     scales = _EnergyScales.of(ext)
     default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
+        t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV, rate=has_nmr_req or nv_standoff_angstrom is not None
+    )
     _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "finite-T spin dynamics", omegas=omegas_meV)
     # A coarse step given for the output is divided for the evolution with two-site gates, whose splitting error grows as its square.
     n_sub = scales.trotter_substeps(dt_meV_inv) if ev_used == "tebd" else 1
@@ -3065,10 +3213,7 @@ def run_finite_t_spin_dynamics(
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     t_tot = float(times[-1])
     if eta_broadening_meV is not None:
-        eta_chk = float(eta_broadening_meV)
-        if not math.isfinite(eta_chk) or eta_chk <= 0.0:
-            raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
-        eta_val = eta_chk
+        eta_val = float(eta_broadening_meV)
         if eta_val * t_tot < 3.0:
             import warnings as _warnings
 
@@ -3082,11 +3227,9 @@ def run_finite_t_spin_dynamics(
             )
     else:
         eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
+    eta_rate = eta_val if eta_rate is None else float(eta_rate)
 
-    if default_eta and (has_nmr_req or nv_standoff_angstrom is not None):
-        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "finite-T spin dynamics")
     # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
-    spectral_span_est = float(min(n_sites, 8)) * 2.5 * scales.typical
     if omegas_meV is None:
         w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
@@ -3364,7 +3507,6 @@ def run_finite_t_spin_dynamics(
             omegas_meV=omegas,
             q_vectors=qs,
             eta_meV=eta_val,
-            spectral_bandwidth_meV=spectral_span_est,
             vv_diag_emu_per_mol=vv_diag,
             wightman_neg_qt=gw_qt_neg_sel,
         )
@@ -3383,7 +3525,6 @@ def run_finite_t_spin_dynamics(
                 q_vectors=qs,
                 eta_meV=eta_val,
                 vv_tensor_emu_per_mol=vv_full33,
-                spectral_bandwidth_meV=spectral_span_est,
                 wightman_tensor_neg_qt=gw_ten_neg_qt,
             )
 
@@ -3395,7 +3536,9 @@ def run_finite_t_spin_dynamics(
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
         g_resolved_tfd = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
-        _check_eta_vs_kt_warning(eta_val, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
+        q0_tfd = int(np.argmin(np.linalg.norm(qs, axis=1)))
+        if float(np.linalg.norm(qs[q0_tfd])) <= 1.0e-7:
+            _warn_if_the_times_are_short_for_chi(gw_qt_sel[:, :, q0_tfd], times, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
         gw_loc_ten_tfd = (
             np.mean(
                 np.stack([gw_ten_st[:, :, :, si, :, srcs[si]] for si in nmr_src_idxs_tfd], axis=0),
@@ -3465,7 +3608,7 @@ def run_finite_t_spin_dynamics(
                 wightman_hyperfine_field_33=gw_hf_field_tfd,
                 use_off_diagonal_correlations=use_off_diagonal_correlations,
                 times_meV_inv=times,
-                eta_meV=eta_val,
+                eta_meV=eta_rate,
                 isotope=str(nmr_isotope or "63Cu"),
                 hyperfine_bonds=hyperfine_bonds,
                 hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -3473,6 +3616,8 @@ def run_finite_t_spin_dynamics(
                 larmor_freq_MHz=larmor_freq_MHz,
                 g_tensor_for_spin_obs=g_resolved_tfd,
             )
+            if default_eta:
+                _warn_if_the_broadening_sets_the_rate(t1_d["broadening_exponent"], temps_in, eta_rate, scales.slow, "finite-T spin dynamics")
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
             nmr_t1 = t1_d["inv_t1_s_inv"]
@@ -3482,19 +3627,9 @@ def run_finite_t_spin_dynamics(
 
         nv_rates: np.ndarray | None = None
         if nv_standoff_angstrom is not None:
-            qs_inv_a = _scale_q_vectors_to_inv_angstrom(sp, qs)
-            w0_idx = int(np.argmin(np.abs(omegas)))
-            nv_rates = np.array(
-                [
-                    float(
-                        nv_stray_field_t1_rate(qs_inv_a, sqw_tot[ti, :, w0_idx], float(nv_standoff_angstrom))[
-                            "nv_relaxation_rate_index"
-                        ]
-                    )
-                    for ti in range(n_t)
-                ],
-                dtype=np.float64,
-            )
+            nv_rates, nv_exponent = _nv_rates(sp, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
+            if default_eta and not has_nmr_req:
+                _warn_if_the_broadening_sets_the_rate(nv_exponent, temps_in, eta_rate, scales.slow, "finite-T spin dynamics")
 
         if is_top:
             if can_use_cpp and run_node._cpp_handle is not None:
@@ -3545,6 +3680,7 @@ def run_finite_t_spin_dynamics(
         source_sites=reported_srcs_tfd,
         components=comp_names,
         eta_broadening_meV=eta_val,
+        nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None or nv_rates is not None else None),
         wightman_qt=gw_qt_sel,
         wightman_local_t=gw_loc_sel,
         wightman_spacetime=gw_st_sel,
@@ -3577,6 +3713,7 @@ def run_finite_t_spin_dynamics(
         _resolved_g_tensor=g_resolved_tfd,
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tfd,
+        _slow_coupling_meV=(scales.slow if default_eta else None),
         _is_ti_cluster=is_ti_tfd,
         _compact_source_sites=srcs,
         site_numbers=_resolve_source_sites(sp, n_sites, "all", ())[1],

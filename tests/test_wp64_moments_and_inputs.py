@@ -25,6 +25,7 @@ import test_random_ed_tj as tj  # noqa: E402
 
 import equipoise as eq  # noqa: E402
 from equipoise import SpinModelSpec, run_experiment  # noqa: E402
+from equipoise.lab import HAS_CPP  # noqa: E402
 
 MU_B, KB = ref.MU_B_MEV_PER_T, ref.KB_MEV_PER_K
 UNITS = {"meV": 1.0, "K": KB}
@@ -467,6 +468,18 @@ class TestInputsOfASpecification(unittest.TestCase):
         want = energy(SpinModelSpec(**given, layer_potentials=(0.0, 0.2, 0.0)))
         self.assertGreater(abs(energy(spec) - want), 0.1)
         self.assertAlmostEqual(energy(spec.with_param("delta_eps_inner", 0.2)), want, delta=1e-9)
+
+    def test_stated_potential_of_the_inner_layer(self) -> None:
+        """Results state the difference of the potentials that acts, also where it follows from `layer_potentials` (0 was stated in Python)."""
+        for potentials, want in (((1.0, 0.3, 0.5), -0.45), ((0.2, 0.2, 0.2), 0.0), ((0.5, 0.1), 0.0), ((0.0, 1.0, 2.0, 0.4), 1.3), (None, -0.4)):
+            given = {"delta_eps_inner": -0.4, "n_layers": 3} if potentials is None else {"layer_potentials": potentials, "n_layers": len(potentials)}
+            spec = SpinModelSpec("multilayer_hubbard_2d", l1=2, l2=1, n_up=1, n_down=1, U=4.0, **given)
+            for solver, cpp in (("ed", False), ("mps", False), ("mps", True)):
+                if cpp and not HAS_CPP:
+                    continue
+                with self.subTest(potentials=potentials, solver=solver, cpp=cpp):
+                    out = run_experiment(spec, solver=solver, compute_gap=False, chi_max=16, n_sweeps=2, n_trials=1, use_cpp=cpp)
+                    self.assertAlmostEqual(out["observables"]["delta_eps_inner"], want, delta=1e-12)
 
     def test_changes_that_replace_other_inputs(self) -> None:
         """A new number of holes acts beside a given number of electrons, a new `U` beside one for each site, a new size beside the name."""

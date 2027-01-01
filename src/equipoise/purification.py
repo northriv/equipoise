@@ -56,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Dict, List, Mapping, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Sequence, Tuple
 
 import numpy as np
 
@@ -345,10 +345,37 @@ class _ExtractedPhysicalHamiltonian:
     init_ln_z0: float | None = None
     super_site_dq: Tuple[int, ...] | None = None
     init_bond_charges: List[np.ndarray] | None = None
-    # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, and the largest distance between the
-    # levels of one electron spin in the field.
+    # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, the coupling that decides the slowest
+    # relaxation (`_slow_coupling`), and the largest distance between the levels of one electron spin in the field.
     largest_coupling_meV: float | None = None
+    slow_coupling_meV: float = 0.0
     site_levels_meV: float = 0.0
+
+
+def _slow_coupling(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]) -> float:
+    """
+    The weakest of the couplings `(sites, J)` that decide how fast the spins relax; 0 if there is none.
+
+    These are the strongest coupling of every spin, and the strongest coupling between a pair or a group of three that stronger bonds hold
+    together and the other spins. Such a small group has a few sharp levels, so its spins relax only by the weaker coupling. A larger group
+    relaxes by itself: a weak coupling between chains or layers does not count.
+    """
+    group, size = list(range(int(num_sites))), [1] * int(num_sites)
+
+    def root(site: int) -> int:
+        while group[site] != site:
+            site = group[site]
+        return site
+
+    slow = math.inf
+    for sites, strength in sorted(((s, float(j)) for s, j in bonds if float(j) > 0.0), key=lambda bond: -bond[1]):
+        joined = sorted({root(int(site)) for site in sites})
+        if len(joined) > 1 and min(size[r] for r in joined) <= 3:
+            slow = min(slow, strength)
+        for other in joined[1:]:
+            group[other] = joined[0]
+            size[joined[0]] += size[other]
+    return slow if math.isfinite(slow) else 0.0
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:

@@ -88,7 +88,10 @@ from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
     _EnergyScales,
     _compute_si_moriya_nmr_t1,
+    _log_slope,
     _project_hermitian_3x3_psd,
+    _slow_coupling_of_low_levels,
+    _warn_if_the_broadening_sets_the_rate,
     run_finite_t_spin_dynamics,
 )
 from .units import (
@@ -1887,14 +1890,15 @@ class LocalMultipletExpansion:
             nmr_t1_diag = None
             nmr_t1_off = None
             # Default broadening: 0.2 J for the largest coupling J between the ions. The spectrum needs a frequency grid that reaches to the
-            # crystal-field levels and keeps at least 0.8 % of this range; 1 / T1 is a sum over the levels at a single frequency.
-            coupling, factor = 0.0, 1.0
+            # crystal-field levels and keeps at least 0.8 % of this range. 1 / T1 is a sum over the levels at a single frequency: 0.2 J for
+            # the coupling that decides the relaxation.
+            slow, factor = 0.0, 1.0
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                coupling, factor = _coupling_of_low_levels(ext), _EnergyScales.of(ext).factor
+                slow, factor = min(_coupling_of_low_levels(ext), _slow_coupling_of_low_levels(ext)), _EnergyScales.of(ext).factor
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
-                eta_rate = 0.20 * coupling if coupling > 1.0e-6 else eta
+                eta_rate = 0.20 * slow if slow > 1.0e-6 else eta
             else:
                 eta = eta_rate = float(eta_broadening_meV)
                 if not math.isfinite(eta) or eta <= 0.0:
@@ -1934,13 +1938,15 @@ class LocalMultipletExpansion:
 
                 need_t1 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
                 omega0_meV = abs(float(larmor_freq_MHz)) / MEV_TO_MHZ
+                # The second broadening tells how much 1 / T1 depends on it.
+                etas_rate = (eta_rate, 1.25 * eta_rate)
                 g_w0_mat = (
-                    math.sqrt(2.0 * math.pi) / eta_rate * np.exp(-0.5 * (((omega0_meV - de_mat) / eta_rate) ** 2))
+                    np.stack([math.sqrt(2.0 * math.pi) / x * np.exp(-0.5 * (((omega0_meV - de_mat) / x) ** 2)) for x in etas_rate])
                     if need_t1
                     else None
                 )
-                sqw_w0_33 = np.zeros((n_t, 3, 3, n_q), dtype=np.complex128) if need_t1 else None
-                sqw_w0_3 = np.zeros((n_t, 3, n_q), dtype=np.float64) if need_t1 else None
+                sqw_w0_33 = np.zeros((2, n_t, 3, 3, n_q), dtype=np.complex128) if need_t1 else None
+                sqw_w0_3 = np.zeros((2, n_t, 3, n_q), dtype=np.float64) if need_t1 else None
                 sqw_comp_neg_w = np.zeros_like(sqw_comp)
                 sqw_ten_neg_w = np.zeros_like(sqw_ten)
 
@@ -2004,9 +2010,9 @@ class LocalMultipletExpansion:
                                 sqw_ten_neg_w[ti, a, a, iq] = s_aa_neg
 
                             if sqw_w0_3 is not None and sqw_w0_33 is not None and g_w0_mat is not None:
-                                v_aa_0 = float(np.sum(w_poles * g_w0_mat))
-                                sqw_w0_3[ti, a, iq] = v_aa_0
-                                sqw_w0_33[ti, a, a, iq] = v_aa_0
+                                v_aa_0 = np.einsum("mn,kmn->k", w_poles, g_w0_mat)
+                                sqw_w0_3[:, ti, a, iq] = v_aa_0
+                                sqw_w0_33[:, ti, a, a, iq] = v_aa_0
 
                         for a in range(3):
                             for b in range(a + 1, 3):
@@ -2034,9 +2040,9 @@ class LocalMultipletExpansion:
                                     sqw_ten_neg_w[ti, a, b, iq] = s_ab_neg
                                     sqw_ten_neg_w[ti, b, a, iq] = np.conj(s_ab_neg)
                                 if sqw_w0_33 is not None and g_w0_mat is not None:
-                                    v_ab_0 = complex(np.sum(w_ab * g_w0_mat))
-                                    sqw_w0_33[ti, a, b, iq] = v_ab_0
-                                    sqw_w0_33[ti, b, a, iq] = np.conj(v_ab_0)
+                                    v_ab_0 = np.einsum("mn,kmn->k", w_ab, g_w0_mat)
+                                    sqw_w0_33[:, ti, a, b, iq] = v_ab_0
+                                    sqw_w0_33[:, ti, b, a, iq] = np.conj(v_ab_0)
 
                 sqw_ten = _project_hermitian_3x3_psd(sqw_ten.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
                 sqw_ten_neg_w = _project_hermitian_3x3_psd(sqw_ten_neg_w.transpose(0, 3, 4, 1, 2)).transpose(0, 3, 4, 1, 2)
@@ -2056,8 +2062,8 @@ class LocalMultipletExpansion:
                         # Compute exact on-site dynamical moment correlator directly in real space
                         # (site-averaged across all sites) so 1/T1 is exact for arbitrary 1D/2D/3D positions
                         # regardless of whether q_vectors covers the full Brillouin zone.
-                        sqw_loc_w0_3 = np.zeros((n_t, 3, 1), dtype=np.float64)
-                        sqw_loc_w0_33 = np.zeros((n_t, 3, 3, 1), dtype=np.complex128)
+                        sqw_loc_w0_3 = np.zeros((2, n_t, 3, 1), dtype=np.float64)
+                        sqw_loc_w0_33 = np.zeros((2, n_t, 3, 3, 1), dtype=np.complex128)
                         inv_n = 1.0 / float(n_sites)
                         for ti, beta in enumerate(betas):
                             bol = np.exp(-beta * e_rel)
@@ -2071,15 +2077,15 @@ class LocalMultipletExpansion:
                                     mj_tr_3.append(m_conn.T)
                                 for a in range(3):
                                     mod_sq_j = (mj_tr_3[a].real ** 2) + (mj_tr_3[a].imag ** 2)
-                                    v_aa_j = float(np.sum((mod_sq_j * p_n[None, :]) * g_w0_mat)) * inv_n
-                                    sqw_loc_w0_3[ti, a, 0] += v_aa_j
-                                    sqw_loc_w0_33[ti, a, a, 0] += v_aa_j
+                                    v_aa_j = np.einsum("mn,kmn->k", mod_sq_j * p_n[None, :], g_w0_mat) * inv_n
+                                    sqw_loc_w0_3[:, ti, a, 0] += v_aa_j
+                                    sqw_loc_w0_33[:, ti, a, a, 0] += v_aa_j
                                 for a in range(3):
                                     for b in range(a + 1, 3):
                                         w_ab_j = (mj_tr_3[a] * np.conj(mj_tr_3[b])) * p_n[None, :]
-                                        v_ab_j = complex(np.sum(w_ab_j * g_w0_mat)) * inv_n
-                                        sqw_loc_w0_33[ti, a, b, 0] += v_ab_j
-                                        sqw_loc_w0_33[ti, b, a, 0] += np.conj(v_ab_j)
+                                        v_ab_j = np.einsum("mn,kmn->k", w_ab_j, g_w0_mat) * inv_n
+                                        sqw_loc_w0_33[:, ti, a, b, 0] += v_ab_j
+                                        sqw_loc_w0_33[:, ti, b, a, 0] += np.conj(v_ab_j)
                         t1_q = np.zeros((1, self.site_positions.shape[1]), dtype=np.float64)
                         t1_sqw_3 = sqw_loc_w0_3
                         t1_sqw_33 = sqw_loc_w0_33
@@ -2092,23 +2098,34 @@ class LocalMultipletExpansion:
                         t1_q = qs_out
                         t1_sqw_3 = sqw_w0_3
                         t1_sqw_33 = sqw_w0_33
-                    t1_d = _compute_si_moriya_nmr_t1(
-                        temperatures_K=temps,
-                        omegas_meV=omegas_out,
-                        q_vectors=t1_q,
-                        components=("x", "y", "z"),
-                        wightman_qt_3=None,
-                        sqw_3_at_w0=t1_sqw_3,
-                        sqw_tensor_33_at_w0=t1_sqw_33,
-                        use_off_diagonal_correlations=use_off_diagonal_correlations,
-                        times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
-                        eta_meV=eta_rate,
-                        isotope=nmr_iso_out,
-                        hyperfine_bonds=hyperfine_bonds,
-                        hyperfine_T_per_muB=hyperfine_T_per_muB,
-                        field_direction=field_direction,
-                        larmor_freq_MHz=larmor_freq_MHz,
+                    t1_d, t1_broader = (
+                        _compute_si_moriya_nmr_t1(
+                            temperatures_K=temps,
+                            omegas_meV=omegas_out,
+                            q_vectors=t1_q,
+                            components=("x", "y", "z"),
+                            wightman_qt_3=None,
+                            sqw_3_at_w0=t1_sqw_3[k],
+                            sqw_tensor_33_at_w0=t1_sqw_33[k],
+                            use_off_diagonal_correlations=use_off_diagonal_correlations,
+                            times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
+                            eta_meV=eta_k,
+                            isotope=nmr_iso_out,
+                            hyperfine_bonds=hyperfine_bonds,
+                            hyperfine_T_per_muB=hyperfine_T_per_muB,
+                            field_direction=field_direction,
+                            larmor_freq_MHz=larmor_freq_MHz,
+                        )
+                        for k, eta_k in enumerate(etas_rate)
                     )
+                    if eta_broadening_meV is None:
+                        _warn_if_the_broadening_sets_the_rate(
+                            _log_slope(t1_d["inv_t1_s_inv"], t1_broader["inv_t1_s_inv"], 1.25),
+                            temps,
+                            eta_rate,
+                            slow,
+                            "LocalMultipletExpansion.solve (exact_lehmann)",
+                        )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)
                     nmr_t1t = np.asarray(t1_d["inv_t1_T_s_inv_K_inv"], dtype=np.float64)
                     nmr_t1_diag = np.asarray(t1_d["inv_t1_diagonal_only_s_inv"], dtype=np.float64)
@@ -2446,7 +2463,7 @@ class LocalMultipletExpansion:
         base_res.nmr_inv_t1_T_s_inv_K_inv = dyn_out.nmr_inv_t1_T_s_inv_K_inv
         base_res.nmr_inv_t1_diagonal_only_s_inv = dyn_out.nmr_inv_t1_diagonal_only_s_inv
         base_res.nmr_off_diagonal_t1_contribution_s_inv = dyn_out.nmr_off_diagonal_t1_contribution_s_inv
-        base_res.nmr_eta_broadening_meV = dyn_out.eta_broadening_meV if dyn_out.nmr_inv_t1_s_inv is not None else None
+        base_res.nmr_eta_broadening_meV = dyn_out.nmr_eta_broadening_meV
         base_res.dynamics_method_used = dyn_out.method_used
         base_res.elapsed_s = time.perf_counter() - t0
         return base_res

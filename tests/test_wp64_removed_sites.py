@@ -669,6 +669,34 @@ class TestDilutedTJLattices(unittest.TestCase):
                 if (nl, ly) != (1, 3):
                     self.assertEqual({key: obs[key] for key in stated}, stated)
 
+    def test_model_object_and_back(self) -> None:
+        """The model of a diluted lattice and its `to_spec()` have the values of the lattice: in pairs of bonds and layers they differed."""
+        couplings = dict(t=1.0, J=0.3, bc_x="open", bc_y="open")
+        for given in (
+            dict(l1=2, l2=1, n_layers=3, t_perp=0.4, J_perp=0.2, vacancy_sites=(2, 3), n_up=2, n_down=1),
+            dict(l1=4, l2=2, vacancy_sites=(4,), n_up=3, n_down=3),
+            dict(l1=3, l2=1, n_layers=2, t_perp=0.4, J_perp=0.2, vacancy_sites=(3,), n_up=2, n_down=1, layer_potentials=(0.3, -0.1)),
+            dict(l1=2, l2=2, n_layers=2, t_perp=0.4, vacancy_sites=(0, 5), n_up=2, n_down=2, hz=0.2, metadata={"layer_fields": [0.5, -0.2]}),
+            dict(l1=3, l2=2, vacancy_sites=(1,), n_up=2, n_down=1, metadata={"onsite_potentials": [0.1, 9.0, 0.2, -0.3, 0.4, 0.0]}),
+        ):
+            spec = SpinModelSpec("tj_lattice", **couplings, **given)
+            model = spec.to_tj_model()
+            back = model.to_spec()
+            removed, up, down = given["vacancy_sites"], given["n_up"], given["n_down"]
+            with self.subTest(given=given):
+                self.assertEqual((back.l1, back.l2, back.n_layers, back.vacancy_sites), (given["l1"], given["l2"], given.get("n_layers", 1), removed))
+                want = results(spec)
+                self.assertGreater(len(flat(want["observables"])), 30)
+                if not {"hz", "layer_potentials", "metadata"} & set(given):
+                    p = dict(lx=given["l1"], ly=given["l2"], n_layers=given.get("n_layers", 1), **couplings)
+                    p.update({name: given[name] for name in ("t_perp", "J_perp") if name in given})
+                    self.assertAlmostEqual(want["observables"]["energy"], diluted_tj(p, removed, up, down)["energy"], delta=1e-9)
+                for form in (model, back, SpinModelSpec.from_dict(back.to_dict())):
+                    found = differences(results(form)["observables"], want["observables"], (), spec.n_sites)
+                    self.assertEqual({k: v for k, v in found.items() if k != "ground_state_warning"}, {})  # an object has given numbers of electrons
+        turned = model.permuted_sites([4, 2, 0, 1, 3]).to_spec()  # in another order the sites are only a list
+        self.assertEqual((turned.vacancy_sites, turned.n_sites), ((), 5))
+
     def test_couplings_of_a_list_of_bonds(self) -> None:
         """Every bond has its own: the results state no common one (they stated the defaults t = 1 and J = 0.4)."""
         hops, bonds = [(0, 1, 0.9), (1, 2, 0.9), (2, 3, 0.3)], [(0, 1, 0.5), (1, 2, 0.5), (2, 3, 0.1)]
