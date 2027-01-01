@@ -984,19 +984,27 @@ class _EnergyScales:
     coupling: float  # the largest coupling J between sites, for any bond that of the J S_i.S_j whose levels span as much
     levels: float  # the largest distance between the levels of one site: crystal field, single-ion term, magnetic field
     highest: float  # 99.9 % of the weight of a spin operator of one site lies below this frequency
+    typical: float  # the scale of the default frequency range
 
     @property
     def factor(self) -> float:
-        """The time grids are made for couplings up to 1 meV; for larger ones all times are shorter by this factor."""
-        return max(1.0, self.coupling)
+        """
+        The time grids of the signatures are made for a largest coupling J of 1 meV; for another one all times are divided by this factor.
+
+        It is J / meV. Where a single site has levels far above a small J it stays at `levels / 75`: the default step follows the levels,
+        and the default window then takes about 1000 steps at most.
+        """
+        if self.coupling <= 1.0e-6:
+            return 1.0
+        return max(self.coupling, min(1.0, self.levels / 75.0))
 
     @classmethod
     def of(cls, ext: Any) -> "_EnergyScales":
         two_site, on_site, products = ext.two_site_ops_meV, ext.onsite_ops_meV, ext.multi_site_flights_meV
-        if not two_site and not on_site and not products:
+        if ext.largest_coupling_meV is not None:
             # The t-J model states only its largest hopping or exchange t; 8 t is the bandwidth of the square lattice.
-            largest = float(ext.energy_scale_typical_meV)
-            return cls(coupling=largest, levels=0.0, highest=8.0 * largest)
+            largest, levels = float(ext.largest_coupling_meV), float(ext.site_levels_meV)
+            return cls(coupling=largest, levels=levels, highest=8.0 * largest + levels, typical=max(largest, levels))
         at_site = [0.0] * int(ext.num_sites)
         largest = 0.0
         spans = [(pair, float(np.ptp(np.linalg.eigvalsh(op)))) for pair, op in two_site.items()]
@@ -1012,31 +1020,53 @@ class _EnergyScales:
             at_site[int(site)] += span
         d = int(ext.local_space.dim)
         # S_i.S_j spans s (2 s + 1) = d (d - 1) / 2. The factor 1.5 was measured on twelve small spin lattices (0.5 to 1.48).
-        return cls(coupling=largest / (0.5 * d * (d - 1)), levels=levels, highest=1.5 * max(at_site))
+        return cls(
+            coupling=largest / (0.5 * d * (d - 1)),
+            levels=levels,
+            highest=1.5 * max(at_site),
+            typical=float(ext.energy_scale_typical_meV),
+        )
 
-    def time_grid(self, t_max: float, dt: float, eta: float | None) -> Tuple[float, float, float | None]:
+    def time_grid(
+        self, t_max: float, dt: float, eta: float | None, omegas: Any = None
+    ) -> Tuple[float, float, float | None]:
         """
         Time window and step [meV^-1] and broadening [meV] of a run, `(t_max, dt, eta)`.
 
-        A given number is kept. The defaults of the signatures (`_DefaultFloat`) hold for couplings up to 1 meV. For a larger coupling J
-        the window and the step are shorter by the factor J / meV and the broadening larger by it, so that the spectrum in units of J stays
-        the same; with one fixed step the lines above pi / dt appear at wrong frequencies. If the broadening eta was given, the window stays
-        at 3 / eta or longer (but not longer than the default). The step also resolves the levels of a single site.
+        A given number is kept. The defaults of the signatures (`_DefaultFloat`) hold for a largest coupling J of 1 meV. For another J
+        the window and the step are divided by J / meV and the broadening is multiplied by it, so that the spectrum in units of J stays
+        the same. With one fixed step the lines of a large J above pi / dt appear at wrong frequencies; with one fixed window the lines of
+        a small J merge into one and the relaxation rates are those of the broadening.
+
+        If the broadening eta was given, the window is 3 / eta, but between the default for J = 1 meV and that for the actual J. With a
+        given window a small J does not make the other defaults coarser or narrower than the window allows. The step also resolves the
+        levels of a single site, and it keeps the copies of the lines at a distance of 2 pi / dt away from the frequencies `omegas` [meV].
         """
         factor = self.factor
-        if isinstance(eta, _DefaultFloat):
-            eta = float(eta) * factor
-        elif eta is not None and isinstance(t_max, _DefaultFloat) and math.isfinite(float(eta)) and float(eta) > 0.0:
-            t_max = max(float(t_max) / factor, min(float(t_max), 3.0 / float(eta)))
-        if isinstance(t_max, _DefaultFloat):
-            t_max = float(t_max) / factor
-        if isinstance(dt, _DefaultFloat):
-            dt = float(dt) / factor
-            if self.levels > 0.0:
-                dt = min(dt, 0.6 / self.levels)
         for name, value in (("t_max_meV_inv", t_max), ("dt_meV_inv", dt)):
             if not math.isfinite(float(value)) or float(value) <= 0.0:
                 raise ValueError(f"{name} must be finite and strictly positive, got {value!r}.")
+        given_eta = eta is not None and not isinstance(eta, _DefaultFloat)
+        given_window = not isinstance(t_max, _DefaultFloat)
+        if isinstance(eta, _DefaultFloat):
+            eta = float(eta) * (max(factor, min(1.0, 6.0 / float(t_max))) if given_window else factor)
+        if not given_window:
+            shorter, longer = sorted((float(t_max), float(t_max) / factor))
+            if given_eta and math.isfinite(float(eta)) and float(eta) > 0.0:
+                t_max = min(max(3.0 / float(eta), shorter), longer)
+            else:
+                t_max = float(t_max) / factor
+        if isinstance(dt, _DefaultFloat):
+            step = float(dt) / factor
+            if factor < 1.0 and (given_window or given_eta):
+                step = min(step, max(float(dt), float(t_max) / 100.0))
+            if self.levels > 0.0:
+                step = min(step, 0.6 / self.levels)
+            asked = _largest_frequency(omegas)
+            if asked > 0.0:
+                width = float(eta) if eta is not None else 2.6 / float(t_max)
+                step = min(step, 2.0 * math.pi / (self.highest + asked + 10.0 * max(width, 0.0)))
+            dt = step
         return float(t_max), float(dt), eta
 
     def trotter_substeps(self, dt: float) -> int:
@@ -1044,15 +1074,53 @@ class _EnergyScales:
         return max(1, int(math.ceil(max(self.coupling * float(dt) / 0.16, self.levels * float(dt) / 0.6) - 1.0e-9)))
 
 
-def _warn_if_lines_are_folded(dt: float, highest: float, caller_name: str, *, weight: float | None = None, stacklevel: int = 3) -> None:
+def _warn_if_the_broadening_sets_the_rate(eta: float, coupling: float, caller_name: str, *, stacklevel: int = 3) -> None:
     """
-    Warn that a time step `dt` cannot tell a frequency w from w - 2 pi / dt, where the spectrum reaches above pi / dt: up to about `highest`
-    (estimated from the couplings), or with the fraction `weight` of its weight (known in the exact solution).
+    Warn that a default broadening `eta` [meV] above the largest coupling J between the sites does not resolve the spectrum that decides
+    1 / T1. For a ring of eight spins at T = 5 J the rate with eta = J is a third smaller than with eta = J / 3, with eta = 3 J it is 3.4
+    times smaller.
     """
-    limit = math.pi / float(dt)
-    if (highest <= limit) if weight is None else (weight <= 1.0e-3):
+    if not 0.0 < float(coupling) < float(eta):
         return
     import warnings as _warnings
+
+    _warnings.warn(
+        f"{caller_name}: the default broadening eta = {float(eta):.3g} meV is larger than the largest coupling between the sites, "
+        f"J = {float(coupling):.3g} meV, so the relaxation rate 1 / T1 is set by the broadening and is too small. "
+        f"Use eta_broadening_meV of about {0.3 * float(coupling):.2g}.",
+        UserWarning,
+        stacklevel=stacklevel,
+    )
+
+
+def _largest_frequency(omegas: Any) -> float:
+    """The largest |w| of a list of frequencies; 0 if there is none (`None`)."""
+    values = np.abs(np.asarray([] if omegas is None else omegas, dtype=np.float64).reshape(-1))
+    return float(np.max(values, initial=0.0, where=np.isfinite(values)))
+
+
+def _warn_if_lines_are_folded(
+    dt: float, highest: float, caller_name: str, *, weight: float | None = None, omegas: Any = None, stacklevel: int = 3
+) -> None:
+    """
+    Warn that a time step `dt` cannot tell a frequency w from w - 2 pi / dt, where the spectrum reaches above pi / dt: up to about `highest`
+    (estimated from the couplings), or with the fraction `weight` of its weight (known in the exact solution). Warn as well where the
+    frequencies `omegas` that were asked for reach the copies of the lines.
+    """
+    limit = math.pi / float(dt)
+    import warnings as _warnings
+
+    if (highest <= limit) if weight is None else (weight <= 1.0e-3):
+        asked = _largest_frequency(omegas)
+        if asked > max(limit, 2.0 * limit - highest):
+            _warnings.warn(
+                f"{caller_name}: with dt_meV_inv={float(dt):.3g} only frequencies up to pi / dt = {limit:.3g} meV are resolved, but omegas_meV "
+                f"reaches to {asked:.3g} meV; the spectrum there is a copy of that at lower frequencies. "
+                f"Use dt_meV_inv <= {2.0 * math.pi / (asked + highest):.2g}.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+        return
 
     reach = f"the spectrum reaches up to about {highest:.3g} meV" if weight is None else f"{100.0 * weight:.2g} % of the spectral weight lies above"
     _warnings.warn(
@@ -2441,7 +2509,6 @@ def exact_lehmann_dynamical_spin_correlations(
     e_raw = np.asarray(w_eig + mean_d, dtype=np.float64)
     e_rel = e_raw - float(e_raw[0])
     spectral_span = float(e_rel[-1] - e_rel[0])
-    bandwidth = max(1.0, spectral_span)
 
     pos, q_def, auto_srcs = _extract_lattice_geometry(sp, n_sites)
     qs = _read_q_vectors(q_def if q_vectors is None else q_vectors, pos.shape[1])
@@ -2472,7 +2539,8 @@ def exact_lehmann_dynamical_spin_correlations(
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
     scales = _EnergyScales.of(ext)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
+    default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     t_tot = float(times[-1])
@@ -2493,9 +2561,11 @@ def exact_lehmann_dynamical_spin_correlations(
                 stacklevel=2,
             )
     else:
-        eta_val = 2.6 / max(t_tot, 0.5 / scales.factor)
+        eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
+    if default_eta and (has_nmr_req_pre or nv_standoff_angstrom is not None):
+        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "finite-T spin dynamics (exact_lehmann)")
     if omegas_meV is None:
-        w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / dt_meV_inv)
+        w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -2596,9 +2666,9 @@ def exact_lehmann_dynamical_spin_correlations(
                 axis=0,
             )
 
+    folded = 0.0
     if spectral_span > math.pi / dt_meV_inv:
         above = np.abs(e_rel[:, None] - e_rel[None, :]) > math.pi / dt_meV_inv
-        folded = 0.0
         for t_k in temps:
             boltz = np.exp(-e_rel / (KB_MEV_PER_K * float(t_k)))
             p_n = boltz / float(np.sum(boltz))
@@ -2609,7 +2679,7 @@ def exact_lehmann_dynamical_spin_correlations(
                     whole = float(np.sum(weights)) - elastic
                     if whole > 1.0e-12:
                         folded = max(folded, float(np.sum(weights[above])) / whole)
-        _warn_if_lines_are_folded(dt_meV_inv, spectral_span, "finite-T spin dynamics (exact_lehmann)", weight=folded)
+    _warn_if_lines_are_folded(dt_meV_inv, spectral_span, "finite-T spin dynamics (exact_lehmann)", weight=folded, omegas=omegas_meV)
 
     gw_qt_sel = np.stack([gw_qt_map[ax] for ax in comp_idxs], axis=1)
     gw_qt_neg_sel = np.stack([gw_qt_neg_map[ax] for ax in comp_idxs], axis=1)
@@ -2883,10 +2953,12 @@ def run_finite_t_spin_dynamics(
         at `chi_dyn`.
       * `"exact_lehmann"`: forces exact dense Lehmann diagonalization (`dim <= 4,096`).
     - Time grid: `t_max_meV_inv` is the time window, `dt_meV_inv` the step and `eta_broadening_meV` the Gaussian broadening
-      (default 2.6 / window). The defaults hold for couplings J up to 1 meV. For a larger J the default window and step are divided
-      by J / meV, so that the spectrum in units of J stays the same; the default step is also at most 0.6 / (largest distance between the
-      levels of one site: crystal field, single-ion term, magnetic field). With a given broadening the window is at least 3 / eta, but not
-      longer than the default of the signature. Given numbers are used as they are; a warning says when the spectrum reaches above pi / dt.
+      (default 2.6 / window). The defaults hold for a largest coupling J of 1 meV; for another J the window and the step are divided by
+      J / meV, so that the spectrum in units of J stays the same. The default step is also at most 0.6 / D, where D is the largest
+      distance between the levels of one site (crystal field, single-ion term, magnetic field), and short enough for the frequencies
+      `omegas_meV`. If D is more than 75 J and J is below 1 meV, the default window stops at 600 / D (about 1000 steps), and the default
+      broadening is larger than J: give `t_max_meV_inv` to resolve J. With a given broadening the window is 3 / eta, between the default for
+      1 meV and that for J. Given numbers are used as they are; a warning says when the spectrum reaches above pi / dt.
     - Physical caveats:
       * On open/inhomogeneous clusters, `chi_kubo_sum_rule_emu_per_mol` reflects the `source_sites`-pinned
         susceptibility `(1/|S|) sum_{r0 in S} chi_{r0, tot}(T)` (subject to finite-`t_max` / Gaussian `eta`
@@ -2984,8 +3056,9 @@ def run_finite_t_spin_dynamics(
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
     scales = _EnergyScales.of(ext)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
-    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "finite-T spin dynamics")
+    default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "finite-T spin dynamics", omegas=omegas_meV)
     # A coarse step given for the output is divided for the evolution with two-site gates, whose splitting error grows as its square.
     n_sub = scales.trotter_substeps(dt_meV_inv) if ev_used == "tebd" else 1
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
@@ -3008,13 +3081,14 @@ def run_finite_t_spin_dynamics(
                 stacklevel=2,
             )
     else:
-        eta_val = 2.6 / max(t_tot, 0.5 / scales.factor)
+        eta_val = 2.6 / max(t_tot, 0.5 / max(1.0, scales.factor))
 
+    if default_eta and (has_nmr_req or nv_standoff_angstrom is not None):
+        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "finite-T spin dynamics")
     # Conservative many-body excitation bandwidth bound for Barthel exponential tail guard
-    spectral_span_est = float(min(n_sites, 8)) * 2.5 * float(ext.energy_scale_typical_meV)
-    bandwidth_est = max(4.0, spectral_span_est)
+    spectral_span_est = float(min(n_sites, 8)) * 2.5 * scales.typical
     if omegas_meV is None:
-        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / dt_meV_inv)
+        w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)

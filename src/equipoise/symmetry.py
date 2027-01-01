@@ -92,6 +92,7 @@ from .thermo_dynamics import (
     _resolve_component_indices,
     _sum_over_levels,
     _warn_if_lines_are_folded,
+    _warn_if_the_broadening_sets_the_rate,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -3979,19 +3980,22 @@ class SymmetryReducedSolver:
         all_evals_min = min(float(w[0]) for w, _ in dyn_eigs if w.size > 0)
         all_evals_max = max(float(w[-1]) for w, _ in dyn_eigs if w.size > 0)
         spectral_span = max(0.0, float(all_evals_max - all_evals_min))
-        bandwidth = max(1.0, spectral_span)
 
         scales = _EnergyScales.of(
             _extract_purification_hamiltonian(dyn_dec.original_spec, energy_scale_meV=dyn_dec.energy_scale_meV, compress_mpo=False)
         )
-        t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
-        _warn_if_lines_are_folded(dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations")
+        default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+        t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+        _warn_if_lines_are_folded(dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations", omegas=omegas_meV)
         n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
         times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
         t_tot = float(times[-1])
-        eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / scales.factor))
+        eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / max(1.0, scales.factor)))
+        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
+        if default_eta and (has_nmr_req or nv_standoff_angstrom is not None):
+            _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "solve_dynamical_correlations")
         if omegas_meV is None:
-            w_lim = min(max(6.0, 1.35 * bandwidth), math.pi / dt_meV_inv)
+            w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
             omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
         else:
             omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
@@ -4043,7 +4047,6 @@ class SymmetryReducedSolver:
             for b_i in range(len(dyn_dec.blocks))
         ]
 
-        has_nmr_req = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
         need_local_t1 = bool(has_nmr_req and hyperfine_bonds is None)
 
         # Build deduplicated evaluation wavevector batch `qs_eval`:

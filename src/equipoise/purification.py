@@ -345,6 +345,10 @@ class _ExtractedPhysicalHamiltonian:
     init_ln_z0: float | None = None
     super_site_dq: Tuple[int, ...] | None = None
     init_bond_charges: List[np.ndarray] | None = None
+    # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, and the largest distance between the
+    # levels of one electron spin in the field.
+    largest_coupling_meV: float | None = None
+    site_levels_meV: float = 0.0
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:

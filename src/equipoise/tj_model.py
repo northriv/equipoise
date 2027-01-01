@@ -1458,7 +1458,8 @@ class TJLatticeModel(SpecificationNotes):
         mpo_mev = mpo_raw.compress_fsa_internal() if compress_mpo else mpo_raw
         d_mpo_comp = mpo_mev.max_bond_dim
         # The largest hopping or exchange sets the steps in the inverse temperature.
-        e_typ = max(0.25, escale * max((abs(x) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for *_, x in bonds), default=0.0), 0.5 * escale)
+        largest = escale * max((abs(x) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for *_, x in bonds), default=0.0)
+        e_typ = max(0.25, largest, 0.5 * escale)
         # Hopping and exchange are isotropic, so M_a = g_a . S_tot commutes with H exactly when the row g_a of the g tensor is
         # parallel to the field h_i (here in meV) on every site.
         h_sites = escale * np.column_stack([np.full(n, self.hx), np.zeros(n), self.site_hz]) + MUB_MEV_PER_T * (db_vec @ g_mat)
@@ -1491,6 +1492,8 @@ class TJLatticeModel(SpecificationNotes):
             orig_to_mps=orig_to_mps_tup,
             mpo_bond_dim_raw=d_mpo_raw,
             mpo_bond_dim_compressed=d_mpo_comp,
+            largest_coupling_meV=largest,
+            site_levels_meV=float(np.max(np.linalg.norm(h_sites, axis=1))),
         )
 
     # ------------------------------------------------------------------

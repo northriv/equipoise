@@ -3,8 +3,9 @@
 (verification of 2afa214, the repairs of WP63).
 
 Run from the repository root:  PYTHONPATH=src:cpp python docs/audits/audit_repro_wp64.py [ID ...]
-References: own operators of small spin and electron clusters (commutators with the total spin, time reversal, thermal mean values),
-own 10-site loops of the hyperhoneycomb lattice, the exact energies of the toric code and of the flux-free Kitaev model.
+References: own operators of small spin and electron clusters (commutators with the total spin, time reversal, thermal mean values,
+correlations, lowest energies of separate parts, spectra as sums over the levels), own 10-site loops of the hyperhoneycomb lattice,
+the exact energies of the toric code and of the flux-free Kitaev model.
 AUDIT_SEED=<integer> (default 42) changes the inputs that are drawn at random; right code passes for every seed.
 A model that is too large for a statement may answer None ("not determined"); it must not answer True or False without a calculation.
 After a repair run the check with at least three seeds, with and without the C++ extension.
@@ -640,6 +641,11 @@ def v42_15():
         if not d < .02: bad.append(f"{route}, {L} spins {spin}, J = {J:.1f} meV: S(q, w) differs by {100*d:.0f} % of its maximum")
     n += 1; J = f(40., 60.); r, said = run("exact_lehmann", J, 4, .5, J/KB, 2., np.linspace(-4*J, 4*J, 41), t_max_meV_inv=8., dt_meV_inv=.08)
     if "pi / dt" not in said: bad.append(f"J = {J:.1f} meV with the step 0.08 / meV: no warning, although lines lie above pi / dt = 39 meV")
+    # All energies and the temperature times J: 1/T1 is then that for J = 1 meV divided by J
+    n += 1; J, T = f(.01, .1), f(2., 6.)
+    def rate(J): return J*run_finite_t_spin_dynamics(_spec(family="heisenberg_xyz_chain", n_sites=6, J=J, boundary="periodic"), [T*J/KB], method="exact_lehmann", nmr_isotope="63Cu").nmr_inv_t1_s_inv[0]
+    part = rate(J)/rate(1.)
+    if not abs(part-1) < .01: bad.append(f"J = {J:.3f} meV with default times: 1/T1 is {part:.2f} of what follows from J = 1 meV by scaling all energies")
     # Kitaev model of 8 spins with the three-spin term (unique ground state without fluxes): lines from the ground state with |<n|s^z_0|0>|^2
     from equipoise import KitaevHoneycombModel
     n += 1; J = f(15., 45.); jx, jy, jz, kappa = c = J*np.array([1., .85, 1.15, .23])*rng.uniform(.95, 1.05, 4); nb = {}

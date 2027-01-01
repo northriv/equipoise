@@ -3009,6 +3009,8 @@ def _execute_observe_stage(
             "temperatures_K": lme_solved.temperatures_K.tolist(),
             "omegas_meV": lme_solved.omegas_meV.tolist() if lme_solved.omegas_meV is not None else [],
             "q_vectors": lme_solved.q_vectors.tolist() if lme_solved.q_vectors is not None else [],
+            "eta_broadening_meV": lme_solved.eta_broadening_meV,
+            "nmr_eta_broadening_meV": lme_solved.nmr_eta_broadening_meV,
             "sqw_total": lme_solved.sqw_total.tolist() if lme_solved.sqw_total is not None else [],
             "has_full_3x3_sqw_tensor": lme_solved.sqw_tensor is not None,
             "zeroth_moment_sum_rule_rel_error": lme_solved.zeroth_moment_sum_rule_rel_error,

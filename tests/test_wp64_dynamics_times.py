@@ -2,8 +2,9 @@
 
 The default step of 0.08 meV^-1 tells a frequency w only up to pi / 0.08 = 39 meV from w - 2 pi / 0.08, and the default window of 8 meV^-1 is
 hundreds of times 1 / J for couplings J of tens of meV: from about J = 3 to 10 meV on, the spectra were wrong without a warning (40 meV: by 80 %
-of the maximum). Now the default times follow the couplings and the levels of a site, a coarse step that was given is divided for the two-site
-gates, and a warning says when the spectrum reaches above pi / dt.
+of the maximum). For couplings well below 1 meV the same window gives a broadening larger than J, and 1 / T1 was several times too small. Now
+the default times follow the couplings and the levels of a site, a coarse step that was given is divided for the two-site gates, and warnings say
+when the spectrum or the frequencies that were asked for reach above pi / dt, and when the default broadening decides the relaxation rate.
 
 The reference is a sum over the levels of `exact_reference.SpinCluster` (no import from the package) with the time integral
 `S(q, w) = 2 Re int_0^t_max exp(-(eta t)^2 / 2) exp(i w t) <dO(t) dO^+(0)> dt` on a fine grid of its own.
@@ -41,7 +42,10 @@ from equipoise.symmetry import SymmetryReducedSolver, _unreduced_dynamics_refere
 
 KB = ref.KB_MEV_PER_K
 FOLDED = "only frequencies up to pi / dt"
+BROAD = "is set by the broadening"
 Q = 1.9
+GAMMA_CU63 = 2.0e6 * math.pi * 0.26515473 * 42.5764  # ref: rad / (s T); frequency ratio of Harris et al., Pure Appl. Chem. 73, 1795 (2001), times 1H
+HBAR = 6.582119569e-13  # ref: CODATA 2018, meV s
 
 
 def spectrum(energies, vectors, operators, temperature, window, eta, omegas):
@@ -123,14 +127,14 @@ class TestTimesOfTheDynamics(unittest.TestCase):
     """The time grid of the finite-temperature spin dynamics on every way to it."""
 
     def test_spectra_with_default_times(self):
-        """The spectra are right for couplings of 1, 10 and 40 meV, and in units of J they are the same."""
+        """The spectra are right for couplings of 0.05 to 40 meV, and in units of J they are the same."""
         limits = {"exact": 2.0e-3, "symmetry": 2.0e-3, "gates": 2.0e-3, "tpq": 0.1}  # tpq: 60 random states
         for route, limit in limits.items():
             name = "chain" if route == "gates" else "ring"
             one_state = route == "tpq" and not HAS_CPP  # 60 states take minutes in pure Python; a single one is random, but scales with J
             options = {"n_samples": 1, "source_sites": [0], "components": ("z",)} if one_state else {}
             scaled = []
-            for j in (1.0, 10.0, 40.0):
+            for j in (1.0, 0.05, 10.0, 40.0):
                 with self.subTest(route=route, J=j):
                     given, cluster, x = model(name, j)
                     omegas = np.linspace(-4.0, 4.0, 41) * j
@@ -186,9 +190,15 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                 self.assertGreater(largest_error(undivided, cluster, x, temperature, omegas), 2.0 * error)
 
     def test_rule_of_the_defaults(self):
-        """Up to J = 1 meV nothing changes; above, J t stays the same; a given number is kept; a given broadening keeps a window of 3 / eta."""
+        """J t stays the same; a given number is kept; a given broadening keeps a window of 3 / eta between the defaults for J and for 1 meV."""
         rows = (  # J, given, expected window, step and broadening
-            (0.3, {}, 8.0, 0.08, 2.6 / 8.0),
+            (0.1, {}, 80.0, 0.8, 0.0325),
+            (0.1, {"t_max_meV_inv": 8.0}, 8.0, 0.08, 2.6 / 8.0),  # a short window keeps at least 100 steps
+            (0.1, {"t_max_meV_inv": 40.0}, 40.0, 0.4, 0.065),
+            (0.1, {"dt_meV_inv": 0.5}, 80.0, 0.5, 0.0325),
+            (0.1, {"eta_broadening_meV": 0.1}, 30.0, 0.3, 0.1),
+            (0.1, {"eta_broadening_meV": 0.01}, 80.0, 0.8, 0.01),
+            (0.1, {"eta_broadening_meV": 1.0}, 8.0, 0.08, 1.0),
             (1.0, {}, 8.0, 0.08, 2.6 / 8.0),
             (10.0, {}, 0.8, 0.008, 3.25),
             (40.0, {}, 0.2, 0.002, 13.0),
@@ -207,9 +217,11 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                     if route == "tpq":
                         options.update(n_samples=1, source_sites=[0], components=("z",))  # only the times count here
                     shorter = 6.0 / 8.0 if route == "tpq" and "t_max_meV_inv" not in given else 1.0  # its default window is 6
-                    window_of_route = window if window == 6.0 else window * shorter
+                    window_of_route = window if window in (6.0, 30.0) else window * shorter  # 3 / eta
                     result, _ = dynamics(route, SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=j), 8.0 * j, **options)
                     self.assertAlmostEqual(result.times_meV_inv[-1], window_of_route, delta=0.51 * step)
+                    if given == {"eta_broadening_meV": 0.01}:
+                        step = min(step, window_of_route / 100.0)
                     self.assertAlmostEqual(result.times_meV_inv[1], step, places=12)
                     expected = eta if "eta_broadening_meV" in given else 2.6 / result.times_meV_inv[-1]
                     self.assertAlmostEqual(result.eta_broadening_meV, expected, places=9)
@@ -257,6 +269,144 @@ class TestTimesOfTheDynamics(unittest.TestCase):
         _, folded = dynamics("exact", spec, 64.0, omegas, dt_meV_inv=0.2)
         self.assertEqual(len(folded), 1)
 
+    def test_relaxation_rate(self):
+        """1 / T1 with the default times is right for couplings of 0.05 to 20 meV: in units of J the spectrum at zero frequency is the same."""
+        for j in (0.05, 1.0, 20.0):
+            _, cluster, _ = model("ring", j)
+            spec, temperature = SpinModelSpec("heisenberg_xyz_chain", n_sites=6, J=j, boundary="periodic"), 5.0 * j / KB
+            rate = {"nmr_isotope": "63Cu", "hyperfine_T_per_muB": 2.5}
+            for route in ("exact", "symmetry"):
+                for given in ({}, {"t_max_meV_inv": 8.0}) if j == 0.05 else ({},):
+                    with self.subTest(J=j, route=route, given=given), warnings.catch_warnings(record=True) as seen:
+                        warnings.simplefilter("always")
+                        if route == "exact":
+                            result = eq.run_finite_t_spin_dynamics(spec, [temperature], method="exact_lehmann", **rate, **given)
+                        else:
+                            result = SymmetryReducedSolver(spec).solve_dynamical_correlations([temperature], **rate, **given)
+                        found = result.nmr_inv_t1_s_inv[0]
+                        window, eta = result.times_meV_inv[-1], result.eta_broadening_meV
+                        across = [2.0 * cluster.spin(0, a) for a in (0, 1)]  # the two directions across the field, in Bohr magnetons
+                        # definition: 1/T1 = (gamma A)^2 / 2 hbar S(w = 0)
+                        exact = 0.5 * (GAMMA_CU63 * 2.5) ** 2 * HBAR * spectrum(*cluster.eigh(), across, temperature, window, eta, np.zeros(1))[0]
+                        self.assertAlmostEqual(found / exact, 1.0, places=3)
+                        broad = [str(w.message) for w in seen if BROAD in str(w.message)]
+                        if given:  # negative control: the former window
+                            self.assertLess(found * j, 0.25 * in_units_of_j)
+                            self.assertEqual(len(broad), 1)
+                            self.assertIn("eta_broadening_meV of about 0.015", broad[0])
+                        else:
+                            in_units_of_j = found * j
+                            self.assertEqual(broad, [])
+                            self.assertAlmostEqual(result.omegas_meV[-1] / j, 6.0, delta=1.5)  # the default frequencies follow J, too
+                            if j != 0.05:
+                                self.assertAlmostEqual(in_units_of_j / first, 1.0, places=6)
+                            first = in_units_of_j
+
+    def test_levels_far_above_a_small_coupling(self):
+        """Where the field splits the levels by 600 J, the default window stops at 1000 steps, and the rate is announced as that of the broadening."""
+        j, field = 0.02, (0.0, 0.0, 12.0)
+        cluster = ref.SpinCluster(4, [(a, b, j * np.eye(3)) for a, b in ref.chain_bonds(4, False)], field)
+        spec, temperature = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=j, B_cubic=field), 150.0
+        for given, grid in (({}, (50.0, 0.05, 0.052)), ({"eta_broadening_meV": 0.006, "t_max_meV_inv": 500.0}, (500.0, 0.05, 0.006))):
+            with self.subTest(given=given), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                result = eq.run_finite_t_spin_dynamics(
+                    spec, [temperature], method="exact_lehmann", source_sites="all", q_vectors=[[Q]], omegas_meV=np.linspace(-13.0, 13.0, 27),
+                    nmr_isotope="63Cu", **given,
+                )  # fmt: skip
+            np.testing.assert_allclose([*result.times_meV_inv[[-1, 1]], result.eta_broadening_meV], grid, rtol=1.0e-9)
+            self.assertLess(largest_error(result, cluster, np.arange(4), temperature, result.omegas_meV), 2.0e-3)
+            self.assertEqual(sum(BROAD in str(w.message) for w in seen), 0 if given else 1)
+        for quiet in ({}, {"nmr_isotope": "63Cu", "eta_broadening_meV": 0.05}):  # no rate asked for; a broadening that was chosen
+            with self.subTest(quiet=quiet), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                eq.run_finite_t_spin_dynamics(spec, [temperature], method="exact_lehmann", **quiet)
+            self.assertEqual([str(w.message) for w in seen if BROAD in str(w.message)], [])
+        moderate = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=j, B_cubic=(0.0, 0.0, 1.0))  # 50 J: no limit yet
+        with recorded_grids() as used:
+            eq.run_finite_t_spin_dynamics(moderate, [temperature], method="exact_lehmann")
+        np.testing.assert_allclose(used[0][:2], (400.0, 0.6), rtol=1.0e-9)
+        free = SpinModelSpec("heisenberg_xyz_chain", n_sites=3, J=0.0, B_cubic=(0.0, 0.0, 15.0))  # no coupling: nothing to follow
+        with recorded_grids() as used:
+            eq.run_finite_t_spin_dynamics(free, [temperature], method="exact_lehmann")
+        np.testing.assert_allclose(used[0][:2], (8.0, 0.04), rtol=1.0e-9)
+
+    def test_default_frequencies(self):
+        """Without given frequencies the range is the same in units of J (the exact solvers: in `test_relaxation_rate`)."""
+        for route in ("gates", "tpq"):
+            ends = []
+            for j in (0.05, 1.0, 20.0):
+                spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=3, J=j)
+                result, _ = dynamics(route, spec, 8.0 * j, None, **({"n_samples": 1, "components": ("z",)} if route == "tpq" else {}))
+                ends.append(result.omegas_meV[-1] / j)
+            with self.subTest(route=route):
+                np.testing.assert_allclose(ends, [6.0, 6.0, 6.0], rtol=1.0e-9)
+
+    def test_frequencies_far_above_the_lines(self):
+        """The default step keeps the copies of the lines away from the frequencies that are asked for; with a given step a warning names them."""
+        for j, step in ((0.1, 0.8), (1.0, 0.08)):
+            given, cluster, x = model("ring", j)
+            omegas = np.linspace(-90.0, 90.0, 361) * j
+            for route in ("exact", "symmetry", "tpq") if HAS_CPP else ("exact", "symmetry"):
+                with self.subTest(J=j, route=route):
+                    result, folded = dynamics(route, SpinModelSpec(**given), 8.0 * j, omegas)
+                    self.assertLess(largest_error(result, cluster, x, 8.0 * j, omegas), 0.1 if route == "tpq" else 2.0e-3)
+                    self.assertEqual(folded, [])
+                    result, folded = dynamics(route, SpinModelSpec(**given), 8.0 * j, omegas, dt_meV_inv=step)
+                    self.assertGreater(largest_error(result, cluster, x, 8.0 * j, omegas), 0.5)
+                    self.assertEqual(len(folded), 1)
+                    self.assertIn("is a copy of that at lower frequencies", folded[0])
+            _, folded = dynamics("exact", SpinModelSpec(**given), 8.0 * j, 0.5 * omegas, dt_meV_inv=step)  # up to 45 J, the copies begin near 70 J
+            self.assertEqual(folded, [])
+
+    def test_scales_of_the_tj_model(self):
+        """The t-J model states its largest hopping or exchange and the splitting of an electron spin in the field."""
+        for given, coupling, levels in (
+            (dict(t=0.01, J=0.004), 0.01, 0.0),
+            (dict(t=0.1, J=0.3), 0.3, 0.0),
+            (dict(t=1.0, J=0.4, B_cubic=(3.0, 0.0, 4.0)), 1.0, 5.0),
+            (dict(t=400.0, J=160.0, hz=2.0), 400.0, 2.0),
+        ):
+            with self.subTest(**given):
+                spec = SpinModelSpec("tj_lattice", l1=3, l2=1, n_up=1, n_down=1, **given)
+                scales = thermo_dynamics._EnergyScales.of(thermo_dynamics._extract_purification_hamiltonian(spec, energy_scale_meV=1.0))
+                np.testing.assert_allclose(
+                    [scales.coupling, scales.levels, scales.typical, scales.highest],
+                    [coupling, levels, max(coupling, levels), 8.0 * coupling + levels], atol=1.0e-12,
+                )  # fmt: skip
+
+    def test_rate_of_ions_with_several_levels(self):
+        """Exact lattice of Yb3+ ions: levels 54 meV above do not change 1 / T1 at low temperatures, however small the exchange is."""
+        ion = eq.solve_single_ion({"shell": "4f13", "crystal_field": {"B40": 0.06, "B44": 0.3, "B20": -1.4}})
+        rates = {}
+        for scale in (1.0, 0.1, 0.01):
+            for keep in (2, 4):
+                lattice = eq.LocalMultipletExpansion.from_angular_momentum_exchange(
+                    ion, keep=keep, num_sites=3, bonds=[(0, 1, "nn"), (1, 2, "nn")], bond_j_tensors_meV={"nn": scale * np.diag([0.3, 0.2, 0.4])}
+                )
+                run = dict(method="exact_lehmann", compute_dynamics=True, nmr_isotope="63Cu", hyperfine_T_per_muB=0.1)
+                result = lattice.solve([5.0 * scale], **run)
+                rates[scale, keep] = scale * result.nmr_inv_t1_s_inv[0]
+                e = np.linalg.eigvalsh(lattice.bond_exchange_ops_meV["nn"])
+                if keep == 2:
+                    span = float(e[-1] - e[0])  # of a pair of doublets: that of J S_i.S_j for J = span
+                self.assertAlmostEqual(result.nmr_eta_broadening_meV / (0.2 * span), 1.0, places=2)
+                self.assertEqual(result.to_summary_dict()["nmr_t1"]["eta_broadening_meV"], result.nmr_eta_broadening_meV)
+                if keep == 2:
+                    self.assertAlmostEqual(result.omegas_meV[-1] / span, 5.0, places=6)
+                    self.assertAlmostEqual(result.eta_broadening_meV, result.nmr_eta_broadening_meV, places=12)
+                if keep == 4:
+                    self.assertGreater(result.eta_broadening_meV, 1.0)  # that of the spectrum, which reaches to 54 meV
+                    wide = lattice.solve([5.0 * scale], eta_broadening_meV=result.eta_broadening_meV, **run)
+                    self.assertEqual(wide.nmr_eta_broadening_meV, result.eta_broadening_meV)
+                    if scale < 1.0:  # negative control: the former rate
+                        self.assertLess(scale * wide.nmr_inv_t1_s_inv[0], 0.4 * rates[scale, 4])
+            self.assertAlmostEqual(rates[scale, 2] / rates[1.0, 2], 1.0, places=6)
+            self.assertLess(abs(rates[scale, 4] / rates[scale, 2] - 1.0), 0.05 * scale + 1.0e-3)
+        for wrong in (0.0, -0.1, math.nan):
+            with self.subTest(eta=wrong), self.assertRaisesRegex(ValueError, "eta_broadening_meV must be finite and strictly positive"):
+                lattice.solve([5.0], method="exact_lehmann", compute_dynamics=True, eta_broadening_meV=wrong)
+
     def test_times_that_make_no_sense(self):
         spec = SpinModelSpec("heisenberg_xyz_chain", n_sites=4, J=1.0)
         for route in ("exact", "symmetry", "gates", "tpq"):
@@ -283,6 +433,10 @@ class TestTimesOfTheDynamics(unittest.TestCase):
                 np.testing.assert_allclose(used, [expected] * len(used))
                 with open(target, encoding="utf-8") as f:
                     self.assertTrue(json.load(f)["passed"])
+        for given, expected in (({}, (60.0, 0.8, 0.028)), ({"t_max_meV_inv": 6.0}, (6.0, 0.08, 0.28)), ({"t_max_meV_inv": 30.0}, (30.0, 0.3, 0.056))):
+            with self.subTest(given=given), recorded_grids() as used:  # J = 0.1 meV: a short window does not get a narrow broadening
+                self.assertTrue(eq.compare_dynamical_solvers(SpinModelSpec("heisenberg_xyz_chain", n_sites=3, J=0.1), [0.8 / KB], **given).passed)
+            np.testing.assert_allclose(used, [expected] * len(used))
         with recorded_grids() as used:
             spec = SpinModelSpec("heisenberg_xyz_chain", boundary="periodic", **chain)
             check = verify_symmetry_reduction_against_unreduced(spec, temperatures_K=[320.0])
@@ -327,7 +481,7 @@ class TestTimesOfTheDynamics(unittest.TestCase):
             if given:
                 np.testing.assert_allclose(np.stack([window, step], axis=1), [(0.5, 0.01)] * len(used))
             else:
-                np.testing.assert_allclose(window, 6.0)  # the exchange is below 1 meV
+                np.testing.assert_allclose(window, 6.0 * 75.0 / levels[3], rtol=0.02)  # definition: the exchange is small, so the levels limit it
                 np.testing.assert_allclose(step, 0.6 / levels[3], rtol=0.02)  # definition: 0.6 / largest level distance of one site
             self.assertGreaterEqual(len(used), 1)
 
@@ -420,17 +574,17 @@ class TestOtherSpectra(unittest.TestCase):
     def test_kitaev_spectrum(self):
         # analytic: the cut of the time integral at t_max leaves exp(-eta t_max) = 1.8 % of a line
         limit = 1.05 * math.exp(-4.0)
-        for scale in (0.2, 1.0, 10.0, 40.0):
+        for scale in (0.02, 1.0, 10.0, 40.0):
             model, lines, *weights = self.kitaev(scale)
             omegas = np.unique(np.concatenate([np.linspace(-2.0, 9.0, 551) * scale, lines[weights[0] > 1.0e-3]]))
-            usual = 0.08 * max(1.0, 1.15 * scale)
+            usual = 0.08 * 1.15 * scale
             for given, eta in (({}, usual), (dict(eta=0.05 * scale), 0.05 * scale), (dict(n_times=9), usual), (dict(t_max=40.0 / scale, eta=0.1 * scale, n_times=30), 0.1 * scale)):
                 with self.subTest(scale=scale, **given):
                     result = model.dynamical_structure_factor(omegas, **given)
                     self.assertLess(self.off(result, omegas, lines, weights, eta), limit)
                     self.assertEqual(len(result["times"]), given.get("n_times", 400))
                     np.testing.assert_allclose(result["s_aa_t"], [np.sum(weights[0] * np.exp(-1j * lines * t)) for t in result["times"]], atol=1.0e-9)
-            for low, high in ((-60.0, -40.0), (-1.0, 0.2), (40.0, 60.0)) if scale in (0.2, 10.0) else ():  # no line there, with few times or many
+            for low, high in ((-60.0, -40.0), (-1.0, 0.2), (40.0, 60.0)) if scale in (0.02, 10.0) else ():  # no line there, with few times or many
                 few, many = (model.dynamical_structure_factor(np.linspace(low, high, 61) * scale, n_times=n)["s_q0"] for n in (9, 801))
                 # analytic: the images of the lines stay 50 broadenings away, where a line has 1 / 2500 of its height
                 np.testing.assert_allclose(few, many, atol=5.0 / 2500.0 / (np.pi * usual))
@@ -447,13 +601,21 @@ class TestOtherSpectra(unittest.TestCase):
         a, b = small.dynamical_structure_factor(omegas), small.dynamical_structure_factor(omegas, t_max=50.0, n_times=400, eta=0.08)
         for key in a:
             np.testing.assert_array_equal(a[key], b[key], err_msg=key)
+        for factor in (20.0, 0.02):
+            scaled = eq.KitaevHoneycombModel(3, 3, jx=factor, jy=0.7 * factor, jz=0.9 * factor, kappa=0.1 * factor)
+            np.testing.assert_allclose(factor * scaled.dynamical_structure_factor(factor * omegas)["s_q0"], a["s_q0"], atol=1.0e-9)
         large = eq.KitaevHoneycombModel(3, 3, jx=20.0, jy=14.0, jz=18.0, kappa=2.0)
-        np.testing.assert_allclose(20.0 * large.dynamical_structure_factor(20.0 * omegas)["s_q0"], a["s_q0"], atol=1.0e-9)
         for given, window in ((dict(eta=0.2), 20.0), (dict(eta=10.0), 2.5), (dict(t_max=7.0), 7.0)):
             self.assertAlmostEqual(large.dynamical_structure_factor(omegas, **given)["times"][-1], window, places=9)
         middle = eq.KitaevHoneycombModel(3, 3, jx=4.0, jy=3.0, jz=2.0)
         for window, eta in ((60.0, 0.08), (40.0, 0.1), (5.0, 0.32)):  # the broadening that belongs to a given window
             a, b = middle.dynamical_structure_factor(omegas, t_max=window), middle.dynamical_structure_factor(omegas, t_max=window, eta=eta)
+            np.testing.assert_allclose(a["s_q0"], b["s_q0"], rtol=1.0e-12, err_msg=str(window))
+        weak = eq.KitaevHoneycombModel(3, 3, jx=0.1, jy=0.1, jz=0.1)
+        for eta, window in ((0.2, 50.0), (0.008, 500.0), (0.004, 1000.0)):
+            self.assertAlmostEqual(weak.dynamical_structure_factor(omegas, eta=eta)["times"][-1], window, places=9)
+        for window, eta in ((40.0, 0.08), (100.0, 0.04), (1000.0, 0.008)):
+            a, b = weak.dynamical_structure_factor(omegas, t_max=window), weak.dynamical_structure_factor(omegas, t_max=window, eta=eta)
             np.testing.assert_allclose(a["s_q0"], b["s_q0"], rtol=1.0e-12, err_msg=str(window))
         triple = eq.KitaevHoneycombModel(3, 3, jx=0.5, jy=0.5, jz=0.5, kappa=-10.0)
         self.assertAlmostEqual(triple.dynamical_structure_factor(omegas)["times"][-1], 5.0, places=9)

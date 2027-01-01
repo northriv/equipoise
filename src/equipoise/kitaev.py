@@ -1411,23 +1411,24 @@ class KitaevHoneycombModel:
                            (satisfies exact spectral sum rule `int_{-inf}^{+inf} S_loc(omega) d omega == 1`)
           - `two_vison_gap`: exact 2-vison excitation threshold `Delta_{2v} = E_0(2-vison) - E_0(0-vison)`.
 
-        Frequencies and `eta` are in the unit of the couplings, times in its inverse. Defaults: `t_max = 50` and `eta = 0.08` for
-        couplings up to 1; for a larger coupling J (the largest of `jx`, `jy`, `jz`, `kappa`) `50 / J` and `0.08 J`, so that the spectrum
-        in units of J stays the same. With only `eta` given the window reaches at least to `4 / eta`; with only `t_max` given the default
-        broadening for J > 1 is as narrow as the window allows, `4 / t_max`, but not below 0.08.
+        Frequencies and `eta` are in the unit of the couplings, times in its inverse. Defaults: `t_max = 50 / J` and `eta = 0.08 J` for the
+        largest coupling J of `jx`, `jy`, `jz`, `kappa`, so that the spectrum in units of J stays the same. With only `eta` given the window
+        reaches to `4 / eta`, but at least to the shorter one of 50 and `50 / J`; with only `t_max` given the default broadening is as narrow
+        as the window allows, `4 / t_max`, but between 0.08 and `0.08 J`.
         The integral takes steps finer than `t_max / (n_times - 1)` where that step could not tell a line at `omega` from one at
         `omega + 2 pi / step`; `times` and the correlations in time are returned for the `n_times` times.
         """
         w_arr = np.asarray(omegas, dtype=np.float64)
         if w_arr.ndim != 1 or len(w_arr) < 1 or not np.all(np.isfinite(w_arr)):
             raise ValueError("omegas must be a non-empty 1D array of finite numbers")
-        factor = max(1.0, abs(self.jx), abs(self.jy), abs(self.jz), abs(self.kappa))
+        factor = max(abs(self.jx), abs(self.jy), abs(self.jz), abs(self.kappa)) or 1.0
         if t_max is not None and not 0.0 < float(t_max) < math.inf or eta is not None and not 0.0 < float(eta) < math.inf or n_times < 8:
             raise ValueError("Require finite t_max > 0, n_times >= 8, and finite eta > 0")
         if eta is None:
-            eta = 0.08 * factor if t_max is None else min(0.08 * factor, max(0.08, 4.0 / float(t_max)))
+            narrow, wide = sorted((0.08, 0.08 * factor))
+            eta = 0.08 * factor if t_max is None else min(wide, max(narrow, 4.0 / float(t_max)))
         if t_max is None:
-            t_max = max(50.0 / factor, 4.0 / float(eta))
+            t_max = max(min(50.0, 50.0 / factor), 4.0 / float(eta))
 
         if twist is None:
             twist = self.lowest_physical_twist()

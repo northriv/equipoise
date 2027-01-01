@@ -5146,8 +5146,8 @@ class AbInitioMaterialModel:
         3. Optionally (`compute_moriya_t1=True`) checks that `hyperfine_couplings` on `nucleus_index` are
            `resolution == "bond_resolved"` (raising `SolverRefusalError` on `site_summed` single-config GIPAW!)
            and computes form-factor-filtered Moriya `1 / T_1(T)` [`s^-1`] from many-body dynamical spin
-           correlations `S_{\alpha\beta}(q, \omega; T)`. The default time window and broadening hold for couplings J up to 1 meV and
-           follow a larger J (see `run_finite_t_spin_dynamics`).
+           correlations `S_{\alpha\beta}(q, \omega; T)`. The default time window and broadening hold for a largest coupling J of
+           1 meV and follow J (see `run_finite_t_spin_dynamics`).
         """
         from .ftlm import run_ftlm_thermodynamics
         from .metts import run_metts_thermodynamics

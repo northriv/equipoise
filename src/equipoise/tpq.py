@@ -88,6 +88,7 @@ from .thermo_dynamics import (
     _g_tensor_of_spin_observable,
     _resolve_component_indices,
     _warn_if_lines_are_folded,
+    _warn_if_the_broadening_sets_the_rate,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -2407,8 +2408,9 @@ def run_tpq_dynamical_correlations(
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
 
     scales = _EnergyScales.of(ext)
-    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV)
-    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations")
+    default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
+    t_max_meV_inv, dt_meV_inv, eta_broadening_meV = scales.time_grid(t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV)
+    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations", omegas=omegas_meV)
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     if eta_broadening_meV is not None:
@@ -2417,10 +2419,12 @@ def run_tpq_dynamical_correlations(
             raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
         eta_val = eta_chk
     else:
-        eta_val = 2.6 / max(float(times[-1]), 0.5 / scales.factor)
-    bandwidth_est = max(4.0, float(min(n_sites, 8)) * 2.5 * ext.energy_scale_typical_meV)
+        eta_val = 2.6 / max(float(times[-1]), 0.5 / max(1.0, scales.factor))
+    if default_eta and has_nmr_req:
+        _warn_if_the_broadening_sets_the_rate(eta_val, scales.coupling, "run_tpq_dynamical_correlations")
+    bandwidth_est = max(4.0 * scales.factor, float(min(n_sites, 8)) * 2.5 * scales.typical)
     if omegas_meV is None:
-        w_lim = min(max(6.0, 4.5 * ext.energy_scale_typical_meV), math.pi / dt_meV_inv)
+        w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical), math.pi / dt_meV_inv)
         omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)

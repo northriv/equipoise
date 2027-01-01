@@ -387,9 +387,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=[8.0],
         help="Comma-separated temperatures in K (default 8.0)",
     )
-    p_cdy.add_argument("--t-max", dest="t_max", type=float, default=_DefaultFloat(6.0), help="Max real-time horizon in meV^-1 (default 6 for couplings J up to 1 meV, 6 / J above)")
-    p_cdy.add_argument("--dt", type=float, default=_DefaultFloat(0.08), help="Real-time step in meV^-1 (default 0.08 for couplings J up to 1 meV, 0.08 / J above)")
-    p_cdy.add_argument("--broadening", type=float, default=None, help="Gaussian/Lorentzian broadening eta in meV (default 0.28 for couplings J up to 1 meV, 0.28 J above)")
+    p_cdy.add_argument("--t-max", dest="t_max", type=float, default=_DefaultFloat(6.0), help="Max real-time horizon in meV^-1 (default 6 / J for the largest coupling J in meV)")
+    p_cdy.add_argument("--dt", type=float, default=_DefaultFloat(0.08), help="Real-time step in meV^-1 (default 0.08 / J for the largest coupling J in meV)")
+    p_cdy.add_argument("--broadening", type=float, default=None, help="Gaussian/Lorentzian broadening eta in meV (default 0.28 J for the largest coupling J in meV)")
     p_cdy.add_argument("--chi-cool", type=int, default=24, help="TFD imaginary-time cooling bond dimension")
     p_cdy.add_argument("--chi-dyn", type=int, default=32, help="Barthel real-time evolution bond dimension")
     p_cdy.add_argument("--isotope", type=str, default="63Cu", help="NMR nuclear isotope for Moriya 1/T1 check")

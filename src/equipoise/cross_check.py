@@ -1059,7 +1059,7 @@ def compare_dynamical_solvers(
     Compares **Exact Full-Spectrum Lehmann `3x3` `S_{ab}(q, w; T)`** (`method="exact_lehmann"`)
     directly against **Barthel Ancilla-Backwards TFD Real-Time MPS Dynamics** (`method="barthel_tfd"`)
     and SI-calibrated tensorial Moriya NMR `1 / T_1(T)` under identical `(t_max, dt, eta)` windowing.
-    The default window and step are divided by J / meV and the default broadening is multiplied by it when the couplings J exceed 1 meV
+    The default window and step are divided by J / meV and the default broadening is multiplied by it, where J is the largest coupling
     (see `run_finite_t_spin_dynamics`).
     """
     t0 = time.perf_counter()

@@ -86,6 +86,7 @@ from .single_ion import (
 from .spin1 import LocalHilbertSpace
 from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
+    _EnergyScales,
     _compute_si_moriya_nmr_t1,
     _project_hermitian_3x3_psd,
     run_finite_t_spin_dynamics,
@@ -444,11 +445,9 @@ def single_ion_cef_lehmann_response(
     betas = 1.0 / (KB_MEV_PER_K * temps)
     kbt = KB_MEV_PER_K * temps
     bandwidth = max(1.0, float(ev[-1] - ev[0]))
-    eta = (
-        max(1.0e-4, float(eta_broadening_meV))
-        if eta_broadening_meV is not None
-        else max(0.20, 0.008 * bandwidth)
-    )
+    eta = max(0.20, 0.008 * bandwidth) if eta_broadening_meV is None else float(eta_broadening_meV)
+    if not math.isfinite(eta) or eta <= 0.0:
+        raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
     if omegas_meV is None:
         w_lim = max(5.0, 1.30 * bandwidth + 5.0 * eta)
         n_grid = min(4001, max(321, int(math.ceil(2.0 * w_lim / (0.4 * eta))) | 1))
@@ -653,6 +652,7 @@ class MultiLevelCEFLatticeResult:
     nmr_inv_t1_T_s_inv_K_inv: np.ndarray | None = None
     nmr_inv_t1_diagonal_only_s_inv: np.ndarray | None = None
     nmr_off_diagonal_t1_contribution_s_inv: np.ndarray | None = None
+    nmr_eta_broadening_meV: float | None = None  # broadening of 1 / T1; by default narrower than that of the spectrum (exact_lehmann)
     # Optional MPS Purification / METTS entanglement & bond-dimension diagnostics
     half_cut_entropies: np.ndarray | None = None
     max_bond_dims_used: np.ndarray | None = None
@@ -714,6 +714,7 @@ class MultiLevelCEFLatticeResult:
         if self.nmr_inv_t1_s_inv is not None:
             out["nmr_t1"] = {
                 "isotope": self.nmr_isotope,
+                "eta_broadening_meV": self.nmr_eta_broadening_meV,
                 "inv_t1_s_inv": self.nmr_inv_t1_s_inv.tolist(),
                 "inv_t1_T_s_inv_K_inv": (
                     self.nmr_inv_t1_T_s_inv_K_inv.tolist()
@@ -732,6 +733,26 @@ class MultiLevelCEFLatticeResult:
                 ),
             }
         return out
+
+
+def _coupling_of_low_levels(ext: _ExtractedPhysicalHamiltonian) -> float:
+    """
+    Largest coupling J [meV] between two ions, for the levels of an ion that lie no higher above the lowest one than the exchange reaches
+    (at least the lowest two). It is that of the J S_i.S_j whose levels span as much, so that it does not depend on the number of levels
+    that are kept far above.
+    """
+    d = int(ext.local_space.dim)
+    largest = 0.0
+    for pair, op in ext.two_site_ops_meV.items():
+        reach = float(np.ptp(np.linalg.eigvalsh(op)))
+        kept = []
+        for site in pair:
+            e, v = np.linalg.eigh(ext.onsite_ops_meV.get(site, np.zeros((d, d), dtype=np.complex128)))
+            kept.append(v[:, e - e[0] <= max(reach, float(e[1] - e[0])) * (1.0 + 1.0e-9)])
+        low = np.kron(*kept)
+        m = math.sqrt(low.shape[1])
+        largest = max(largest, float(np.ptp(np.linalg.eigvalsh(low.conj().T @ op @ low))) / (0.5 * m * (m - 1.0)))
+    return largest
 
 
 class LocalMultipletExpansion:
@@ -1785,7 +1806,7 @@ class LocalMultipletExpansion:
             e_raw = np.asarray(w_c + mean_d, dtype=np.float64)
             e0 = float(e_raw[0])
             e_rel = e_raw - e0
-            bandwidth = max(1.0, float(e_rel[-1] - e_rel[0]))
+            span = float(e_rel[-1] - e_rel[0])
 
             # Site-resolved moment matrices M_{j, alpha} in lattice eigenbasis (needed for dynamics; sum gives M_tot)
             site_m_eig: Dict[Tuple[int, int], np.ndarray] = {}
@@ -1865,11 +1886,19 @@ class LocalMultipletExpansion:
             nmr_t1t = None
             nmr_t1_diag = None
             nmr_t1_off = None
-            eta = (
-                max(1.0e-4, float(eta_broadening_meV))
-                if eta_broadening_meV is not None
-                else max(0.20, 0.008 * bandwidth)
-            )
+            # Default broadening: 0.2 J for the largest coupling J between the ions. The spectrum needs a frequency grid that reaches to the
+            # crystal-field levels and keeps at least 0.8 % of this range; 1 / T1 is a sum over the levels at a single frequency.
+            coupling, factor = 0.0, 1.0
+            if want_dyn and n_sites >= 2:
+                ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
+                coupling, factor = _coupling_of_low_levels(ext), _EnergyScales.of(ext).factor
+            if eta_broadening_meV is None:
+                eta = max(0.20 * factor, 0.008 * span)
+                eta_rate = 0.20 * coupling if coupling > 1.0e-6 else eta
+            else:
+                eta = eta_rate = float(eta_broadening_meV)
+                if not math.isfinite(eta) or eta <= 0.0:
+                    raise ValueError(f"eta_broadening_meV must be finite and strictly positive, got {eta_broadening_meV!r}.")
 
             if want_dyn:
                 if q_vectors is None:
@@ -1888,7 +1917,7 @@ class LocalMultipletExpansion:
                 n_q = int(qs_out.shape[0])
 
                 if omegas_meV is None:
-                    w_lim = max(5.0, 1.30 * bandwidth + 5.0 * eta)
+                    w_lim = max(5.0 * factor, 1.30 * span + 5.0 * eta)
                     n_grid = min(4001, max(241, int(math.ceil(2.0 * w_lim / (0.4 * eta))) | 1))
                     omegas_out = np.linspace(-w_lim, +w_lim, n_grid, dtype=np.float64)
                 else:
@@ -1906,7 +1935,7 @@ class LocalMultipletExpansion:
                 need_t1 = nmr_isotope is not None or hyperfine_bonds is not None or hyperfine_T_per_muB is not None
                 omega0_meV = abs(float(larmor_freq_MHz)) / MEV_TO_MHZ
                 g_w0_mat = (
-                    pref_gauss * np.exp(-0.5 * (((omega0_meV - de_mat) / eta) ** 2))
+                    math.sqrt(2.0 * math.pi) / eta_rate * np.exp(-0.5 * (((omega0_meV - de_mat) / eta_rate) ** 2))
                     if need_t1
                     else None
                 )
@@ -2073,7 +2102,7 @@ class LocalMultipletExpansion:
                         sqw_tensor_33_at_w0=t1_sqw_33,
                         use_off_diagonal_correlations=use_off_diagonal_correlations,
                         times_meV_inv=np.array([0.0, 1.0], dtype=np.float64),
-                        eta_meV=eta,
+                        eta_meV=eta_rate,
                         isotope=nmr_iso_out,
                         hyperfine_bonds=hyperfine_bonds,
                         hyperfine_T_per_muB=hyperfine_T_per_muB,
@@ -2142,6 +2171,7 @@ class LocalMultipletExpansion:
             nmr_inv_t1_T_s_inv_K_inv=nmr_t1t,
             nmr_inv_t1_diagonal_only_s_inv=nmr_t1_diag,
             nmr_off_diagonal_t1_contribution_s_inv=nmr_t1_off,
+            nmr_eta_broadening_meV=(eta_rate if nmr_t1 is not None else None),
             dynamics_method_used=("exact_multilevel_lehmann" if want_dyn else None),
             backend_used="python_exact_ed",
             elapsed_s=time.perf_counter() - t0,
@@ -2416,6 +2446,7 @@ class LocalMultipletExpansion:
         base_res.nmr_inv_t1_T_s_inv_K_inv = dyn_out.nmr_inv_t1_T_s_inv_K_inv
         base_res.nmr_inv_t1_diagonal_only_s_inv = dyn_out.nmr_inv_t1_diagonal_only_s_inv
         base_res.nmr_off_diagonal_t1_contribution_s_inv = dyn_out.nmr_off_diagonal_t1_contribution_s_inv
+        base_res.nmr_eta_broadening_meV = dyn_out.eta_broadening_meV if dyn_out.nmr_inv_t1_s_inv is not None else None
         base_res.dynamics_method_used = dyn_out.method_used
         base_res.elapsed_s = time.perf_counter() - t0
         return base_res
