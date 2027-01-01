@@ -422,20 +422,26 @@ class TestStaticSusceptibility(unittest.TestCase):
                     self.assertEqual(seen, [])
 
     def test_every_wave_vector(self):
-        """chi(q) of an open chain without inversion symmetry, and the bare and dressed susceptibility of the cluster perturbation theory."""
+        """
+        chi(q) of an open chain in a field, and the bare and dressed susceptibility of the cluster perturbation theory. Without inversion and
+        time-reversal symmetry, q and -q count differently in the times.
+        """
         shape = np.diag([1.0, 0.6, 0.8]) + np.array([[0.0, 0.5, 0.0], [-0.5, 0.0, 0.2], [0.0, -0.2, 0.0]])  # XYZ and DM
         mesh = np.array([0.0, 0.7, math.pi / 2, math.pi])[:, None]  # without the partners -q
         bonds = [(i, i + 1, shape * f) for i, f in enumerate((1.0, 0.4, 1.3))]
-        cluster = ref.SpinCluster(4, bonds)
+        field = np.array([0.4, -0.3, 0.6])
+        cluster = ref.SpinCluster(4, bonds, fields=field)
         moments = [[2.0 * cluster.spin(i, a) for i in range(4)] for a in range(3)]
         for scale in (0.1, 10.0):
-            spec = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=[(i, j, x * scale) for i, j, x in bonds], site_positions=[[float(i)] for i in range(4)])
+            spec = SpinModelSpec(
+                "custom_spin_lattice", n_sites=4, custom_bonds=[(i, j, x * scale) for i, j, x in bonds], B_cubic=tuple(field * scale), site_positions=[[float(i)] for i in range(4)]
+            )  # fmt: skip
             for t in (0.04, 0.4, 2.0):  # in units of the couplings
-                own = np.empty((4, 3, 3))  # the real symmetric part, mu_B^2 / meV for each spin
+                own = np.zeros((4, 3, 3))  # the real symmetric part, mu_B^2 / meV for each spin: that of the cosine waves and that of the sine waves
                 for k, (q,) in enumerate(mesh):
-                    at_q = [sum(np.exp(1j * q * i) * m for i, m in enumerate(row)) for row in moments]
-                    full = np.array([[ref.kubo_susceptibility(cluster.eigh(), a, b.conj().T, 1.0 / t) for b in at_q] for a in at_q]) / (4.0 * scale)
-                    own[k] = 0.5 * np.real(full + full.T)
+                    for wave in (np.cos, np.sin):
+                        at_q = [sum(wave(q * i) * m for i, m in enumerate(row)) for row in moments]
+                        own[k] += np.array([[ref.kubo_susceptibility(cluster.eigh(), a, b, 1.0 / t) for b in at_q] for a in at_q]) / (4.0 * scale)
                 routes = [("exact", {"source_sites": "all"}, 1.0e-9)]  # from the levels
                 if t > 0.1:  # from the times, whose default window is short at the lowest temperature
                     routes.append(("symmetry", {}, 5.0e-4))
