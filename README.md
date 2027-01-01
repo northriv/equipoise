@@ -185,7 +185,7 @@ Full 21-row payload, memory, and timing tables (Python + NumPy vs. C++20 / NEON 
 > **Note (`Python >= 3.10`):** Direct Python `import equipoise` requires **Python 3.10 or newer** (e.g. `int.bit_count()` in Fock-space bitmask kernels; macOS system `/usr/bin/python3` 3.9 is not supported—use Homebrew/pyenv/conda `python3.10+` or `uv run`, as the MCP server launcher `mcp_entry.py` does automatically).
 
 ```bash
-# 1. Pure Python + NumPy (zero build step required; Python >= 3.10)
+# 1. Pure Python + NumPy (zero build step required; Python >= 3.10, NumPy >= 2.0)
 pip install -e .
 
 # 2. Optional: build C++20 + Eigen + pybind11 + kamestm acceleration extension
