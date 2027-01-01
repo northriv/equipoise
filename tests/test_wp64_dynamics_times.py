@@ -237,6 +237,7 @@ class TestTimesOfTheDynamics(unittest.TestCase):
             (dict(family="heisenberg_xyz_chain", n_sites=3, J=2.5, B_cubic=(3.0, 0.0, 4.0)), 2.5, 5.0),
             (dict(family="spin1_haldane_chain", n_sites=3, J=2.5, D=7.0), 2.5, 7.0),
             (dict(family="heisenberg_xyz_chain", n_sites=3, J=2.5, metadata={"energy_unit": "K"}), 2.5 * KB, 0.0),
+            (dict(family="toric_code_2d", l1=2, l2=2, Je=1.0, Jm=2.5), 5.0, 0.0),  # the levels of 2.5 times four Pauli matrices: +-2.5
         ):
             with self.subTest(**given):
                 spec = SpinModelSpec(**given)

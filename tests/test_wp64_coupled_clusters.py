@@ -286,6 +286,9 @@ class TestSpectrum(unittest.TestCase):
                         for values, own in ((found.chi_dyn_cpt_ion_muB2_per_meV.imag, dissipation), (found.sqw_cpt_tensor_muB2_per_meV, lines)):
                             error = np.max(np.abs(values[0, :, :, 0] - own * np.eye(3)[:, :, None])) / np.max(np.abs(own))
                             self.assertLess(error, limit)
+                        # Definition: as for the spectrum of a run, what the end of the times leaves below zero is cut off.
+                        values = np.linalg.eigvalsh(np.moveaxis(found.sqw_cpt_tensor_muB2_per_meV[0, :, :, 0], -1, 0))
+                        self.assertGreater(np.min(values), -1.0e-12 * np.max(values))
                         moved.append(abs(1.0 - energy) / eta)
         self.assertGreater(max(moved), 160.0)
 
@@ -366,6 +369,81 @@ class TestSpectrum(unittest.TestCase):
                     self.assertTrue(not stated or max(error, error_of_lines) < stated < 5.0 * max(error, 0.01), (error, error_of_lines, stated))
                     seen[stated > 0.0] += 1
         self.assertGreater(min(seen.values()), 4)
+
+    def test_sums_over_the_times(self):
+        """
+        The sums over the times are integrals up to the last time. One line in closed form: X(t) = 2 a sin(e t), and with the exchange j
+        D(t) = 2 a e / E sin(E t), E^2 = e^2 + 2 a e j. The trapezoidal rule at the last time has 40 times this error.
+        """
+        e, a, last, z = 2.0, 0.7, 6.125 * math.pi, np.linspace(-3.05, 3.05, 62)
+        times = np.linspace(0.0, last, 381)
+
+        def integral(energy):  # int_0^last dt exp(i z t) sin(energy t)
+            above, below = (np.expm1(1j * (z + y) * last) / (1j * (z + y)) for y in (energy, -energy))
+            return (above - below) / 2j
+
+        for j in (1.3, -1.2):
+            moved = math.sqrt(e * e + 2.0 * a * e * j)
+            response, exchange = np.zeros((3, 3, 1, times.size), dtype=complex), np.zeros((1, 3, 3))
+            response[2, 2, 0], exchange[0, 2, 2] = 2.0 * a * np.sin(e * times), j
+            before = 2.0 * a * integral(e)
+            change = 2.0 * a * e / moved * integral(moved) - before
+            for function, own in ((effective_models._summands_of_the_times, before), (effective_models._change_by_the_exchange, change)):
+                terms, points = function(response, times, *([exchange] if own is change else []))
+                with self.subTest(j=j, function=function.__name__):
+                    found = terms[2, 2, 0] @ np.exp(1j * np.outer(points, z))
+                    self.assertLess(np.max(np.abs(found - own)), 1.0e-5 * np.max(np.abs(own)))
+
+    def test_times_short_for_the_poles(self):
+        """
+        Dimers as above at low temperature, with the static part from the levels: S next to w = 0 needs chi_0 on the imaginary axis below
+        1 / t_max. Told where S is wrong by more than 5 %, and the error is at most 1.7 times the stated one.
+        """
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, 1.0)], site_positions=[[0.0, 0.0], [1.0, 0.0]])
+        eta, w, seen = 0.325, np.linspace(-3.0, 3.0, 121), []
+        bell = lambda y: math.sqrt(2.0 * math.pi) / eta * np.exp(-0.5 * (y / eta) ** 2)  # noqa: E731
+        for t in (0.03, 0.05, 0.1, 0.3):
+            run, _ = solve("exact", spec, t / KB, q_vectors=[[math.pi, math.pi]], omegas_meV=w)
+            static = 4.0 * (1.0 - math.exp(-1.0 / t)) / (1.0 + 3.0 * math.exp(-1.0 / t))  # analytic, mu_B^2
+            for part in (0.9, 0.95, 0.98):
+                energy = math.sqrt(1.0 - part)
+                lines = 0.5 * static / energy * (bell(w - energy) / -math.expm1(-energy / t) - bell(w + energy) / -math.expm1(energy / t))
+                between = 4.0 * part / static
+                found = eq.cluster_perturbation_susceptibility(run, [([0.0, 1.0], between), ([0.0, -1.0], between)])
+                error = np.max(np.abs(found.sqw_cpt_tensor_muB2_per_meV[0, 2, 2, 0] - lines)) / np.max(lines)
+                told = [float(text.split("may be wrong by ")[1].split(" %")[0]) / 100.0 for text in found.warnings if "may be wrong by " in text]
+                with self.subTest(t=t, part=part):
+                    self.assertTrue(told or error < 0.05, (error, found.warnings))
+                    self.assertTrue(not told or 0.5 * told[0] < error < 1.7 * told[0], (error, told))
+                seen += told or [0.0]
+        self.assertGreater(seen.count(0.0), 4)
+        self.assertGreater(sum(0.03 < x < 0.06 for x in seen), 1)  # also a small doubt is told
+        # The frequencies are computed in blocks: one far away, without any doubt, takes nothing from that of the others.
+        bonds, doubts = [([0.0, 1.0], 0.95), ([0.0, -1.0], 0.95)], []
+        for frequencies in (w, [*w, 500.0]):
+            run, _ = solve("exact", spec, 0.05 / KB, q_vectors=[[math.pi, math.pi]], omegas_meV=frequencies, dt_meV_inv=0.0125)
+            doubts.append([text for text in eq.cluster_perturbation_susceptibility(run, bonds).warnings if "may be wrong by " in text])
+        self.assertEqual(len(doubts[0]), 1)
+        self.assertEqual(doubts[0], doubts[1])
+
+    def test_error_of_a_run_of_spins_in_moments(self):
+        """
+        The error of the static part of a run of the spins, turned into one of the moments, still holds the true error: every component of g
+        counts with its absolute value. With their signs the errors of two components could cancel.
+        """
+        bond = np.diag([1.0, 0.8, 1.3]) + 0.4 * np.array([[0.0, 1.0, -0.5], [-1.0, 0.0, 0.3], [0.5, -0.3, 0.0]])
+        cluster, t, q = ref.SpinCluster(2, [(0, 1, bond)], fields=(0.3, 0.0, 0.5)), 0.25, 1.9
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=2, custom_bonds=[(0, 1, bond)], B_cubic=(0.3, 0.0, 0.5), site_positions=[[0.0], [1.0]])
+        run, _ = solve("symmetry", spec, t / KB, observable="spin", q_vectors=[[q]], omegas_meV=[0.0, 1.0], t_max_meV_inv=3.0)
+        own = coupled_by_hand(cluster, np.array([0.0, 1.0]), q, t, 0.3, np.zeros((3, 3)), [0.0], g=np.ones((2, 1, 1)) * np.eye(3))[0]
+        g = np.array([[2.0, -1.8, 0.3], [1.7, 2.1, -0.4], [-0.2, 0.5, 2.3]])
+        moments = effective_models._in_magnetic_moments(run, g)
+        static, error = (x[0, :, :, 0] for x in moments._chi_static_tensor[:2])
+        away = np.abs(static - g @ own @ g.T)
+        self.assertGreater(np.max(away), 1.0e-3 * np.max(np.abs(static)))  # the times are short
+        self.assertTrue(np.all(away <= error), (away, error))
+        with_signs = g @ run._chi_static_tensor[1][0, :, :, 0] @ g.T
+        self.assertFalse(np.all(away <= with_signs))  # negative control
 
     def test_temperature_that_is_named(self):
         """
@@ -482,6 +560,14 @@ class TestRandomStatesAtHighTemperature(unittest.TestCase):
         """Largest difference at each wave vector, as a part of the largest value there."""
         return np.max(np.abs(found - exact), axis=(0, 1, 2, 4)) / np.max(np.abs(exact), axis=(0, 1, 2, 4))
 
+    @staticmethod
+    def spectra(run, pair):
+        """S and chi'' of the correlations `pair` at q and -q, at the times, wave vectors and frequencies of the run."""
+        return thermo_dynamics._wightman_tensor_time_to_frequency_spectra(
+            wightman_tensor_qt=pair[0], wightman_tensor_neg_qt=pair[1], times_meV_inv=run.times_meV_inv, temperatures_K=run.temperatures_K,
+            omegas_meV=run.omegas_meV, q_vectors=run.q_vectors, eta_meV=run.eta_broadening_meV, vv_tensor_emu_per_mol=np.zeros((3, 3)),
+        )[:2]  # fmt: skip
+
     def test_detailed_balance_from_the_mean(self):
         """
         The mean of <A(t) B> and <B A(t)> and the fluctuation-dissipation theorem, on exact correlations, with and without a made-up noise
@@ -499,13 +585,7 @@ class TestRandomStatesAtHighTemperature(unittest.TestCase):
                 waves = np.einsum("abqk,abqkt->abqt", weights, np.exp(-1j * lines * run.times_meV_inv))
                 noise.append(0.03 * np.max(np.abs(x)) * waves[None] / math.sqrt(20.0))
             noisy = tuple(x + y for x, y in zip(exact, noise))
-
-            def spectra(pair):
-                more = {"q_vectors": run.q_vectors, "eta_meV": run.eta_broadening_meV, "vv_tensor_emu_per_mol": np.zeros((3, 3))}
-                return thermo_dynamics._wightman_tensor_time_to_frequency_spectra(
-                    wightman_tensor_qt=pair[0], wightman_tensor_neg_qt=pair[1], omegas_meV=run.omegas_meV, **times, **more
-                )[:2]  # fmt: skip
-
+            spectra = lambda pair: self.spectra(run, pair)  # noqa: E731
             s, chi = spectra(exact)
             with self.subTest(t=t):
                 if t * run.times_meV_inv[-1] <= 5.0:
@@ -521,6 +601,24 @@ class TestRandomStatesAtHighTemperature(unittest.TestCase):
                 # chi'' = S (1 - exp(-w / T)) / 2 gives the noise at 3 meV, the largest frequency of its lines, three times the weight of that at 1 meV.
                 self.assertLess(np.max(chi_after / s_before), 4.0)
                 self.assertGreater(np.min(chi_before / chi_after), 0.5 * t)
+
+    def test_detailed_balance_without_inversion(self):
+        """
+        A chain in which q and -q differ: a DM exchange and a field. Exact correlations stay what they are: the spectra, and the times up to
+        the last one, from which the coupled clusters are computed.
+        """
+        bond = np.diag([1.0, 0.8, 1.3]) + 0.4 * np.array([[0.0, 1.0, -0.5], [-1.0, 0.0, 0.3], [0.5, -0.3, 0.0]])
+        bonds = [(0, 1, bond), (1, 2, bond), (2, 3, 0.6 * bond)]
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=bonds, B_cubic=(0.3, 0.0, 0.5), site_positions=[[float(i)] for i in range(4)])
+        for t in (1.0, 3.0, 10.0):
+            run, _ = solve("exact", spec, t / KB, q_vectors=[[0.8], [2.0]], omegas_meV=np.linspace(-6.0, 6.0, 121))
+            exact, times = (run.wightman_tensor_qt, run._wightman_tensor_neg_qt), run.times_meV_inv
+            found = thermo_dynamics._with_detailed_balance(*exact, times, run.temperatures_K)
+            s, chi = self.spectra(run, exact)[0], self.spectra(run, exact)[1]
+            with self.subTest(t=t):
+                for values, own, limit in zip((*self.spectra(run, found), *found), (s, chi, *exact), (1.0e-3, 2.0e-3, 0.05, 0.05)):
+                    self.assertLess(np.max(np.abs(values - own)), limit * np.max(np.abs(own)))
+                self.assertGreater(np.max(np.abs(exact[0] - np.conj(exact[1]))), 0.05 * np.max(np.abs(exact[0])))  # negative control
 
     @unittest.skipUnless(HAS_CPP, "a minute without the C++ extension; the relation itself is Python code, see the test above")
     def test_runs_with_random_states(self):

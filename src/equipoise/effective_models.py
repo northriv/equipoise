@@ -1434,7 +1434,8 @@ def _dynamics_of_coupled_clusters(run: Any, exchange: np.ndarray) -> Tuple[np.nd
     At low temperature, poles lie so low that `chi_0(z)` needs what comes after the last time. It is known to the second order in `z`; twice
     the size of this second term in `S` is the doubt. On 1400 random coupled clusters that were not used to choose this (T = 1e-4 J to 3 J, up
     to 0.97 of the coupling that orders them, eta * t_max = 2.6 and 4) the error of `S` was below 7 % (in all but four below 5 %) where the
-    doubt was below 3 %, and at most 1.3 times the doubt up to a doubt of 30 %. Beyond that it can be many times larger than the doubt.
+    doubt was below 3 %, and at most 1.3 times the doubt up to a doubt of 30 % (1.7 times for dimers at up to 0.999 of that coupling). Beyond
+    30 % it can be many times larger than the doubt.
     """
     times, omegas, eta, one = run.times_meV_inv, run.omegas_meV, float(run.eta_broadening_meV), np.eye(3)
     last = float(times[-1])

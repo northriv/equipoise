@@ -270,6 +270,7 @@ class TestRelaxationRates(unittest.TestCase):
         window, step, no_eta = thermo_dynamics._DefaultFloat(8.0), thermo_dynamics._DefaultFloat(0.08), None
         scales = lambda slow: thermo_dynamics._EnergyScales(40.0, 0.0, 120.0, 40.0, slow)  # noqa: E731
         longer = 2.0 * math.pi / (160.0 + 240.0 + 130.0)  # definition: lines up to 160, default frequencies up to 6 J, ten widths of 2.6 / 0.2 apart
+        fine = 2.0 * math.pi / (120.0 + 5.0e4 + 130.0)  # definition: lines up to 120, and a frequency of 50 eV that is asked for
         rows = (  # weak coupling, arguments, options, expected (window, step, broadening of the spectrum, of the rate)
             (40.0, (window, step, no_eta), {"rate": True}, (0.2, 0.002, None, None)),
             (10.0, (window, step, no_eta), {"rate": True}, (0.8, 0.002, 13.0, 3.25)),
@@ -281,6 +282,7 @@ class TestRelaxationRates(unittest.TestCase):
             # frequencies asked for make the step finer, but not the window of 1000 default steps shorter
             (2.0, (window, step, no_eta), {"rate": True}, (2.0, 0.002, 13.0, 1.3)),
             (2.0, (window, step, no_eta, [5000.0]), {"rate": True}, (2.0, 2.0 * math.pi / (120.0 + 5000.0 + 130.0), 13.0, 1.3)),
+            (2.0, (window, step, no_eta, [5.0e4]), {"rate": True}, (1.0e4 * fine, fine, 13.0, 2.6e-4 / fine)),  # but 10,000 steps at most
             (0.5, (window, 0.004, no_eta), {"rate": True, "span": 160.0}, (4.0, 0.004, 13.0, 0.65)),  # a given step stays
             (0.5, (0.3, step, no_eta), {"rate": True}, (0.3, 0.002, None, None)),  # a given window stays
             (0.5, (window, step, 20.0), {"rate": True}, (0.2, 0.002, 20.0, 20.0)),  # a given broadening stays
@@ -753,6 +755,19 @@ class TestBridgeOfASensorAndANucleus(unittest.TestCase):
         couplings = [((0.0,), 1.5)]  # other hyperfine couplings than those of the run: its warning is about another rate
         result = solve("exact", small, 2.0 / KB, q_vectors=[[0.5 * math.pi * k] for k in range(-2, 3)], **NMR)[0]
         self.assertTrue(any("Relaxation of the nucleus" in text for text in self.bridge(result, hyperfine_bonds=couplings)[1]))
+
+    def test_chosen_source_site(self):
+        """
+        An open chain whose last bond is Ising-like: nothing relaxes the component of the last spin along z. A nucleus at the source site, the
+        first, sees that site alone. The sensor sees its correlations with all sites, a part of them constant in time. (Field along x.)
+        """
+        bonds = [(0, 1, 1.0), (1, 2, 1.0), (2, 3, np.diag([0.0, 0.0, 1.0]))]
+        spec = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=bonds, site_positions=[[float(i)] for i in range(4)])
+        for sources, expected in (([0], ["sensor"]), ("all", ["sensor", "nucleus"])):
+            result = solve("exact", spec, 20.0, q_vectors=[[0.5 * math.pi * k] for k in range(-2, 3)], source_sites=sources)[0]
+            named = self.bridge(result, field_direction=(1.0, 0.0, 0.0))[1]
+            told = [x for x in ("sensor", "nucleus") if any(f"Relaxation of the {x}" in text and RELAXED_BY_NOTHING.format(1) in text for text in named)]
+            self.assertEqual(told, expected, named)
 
     def rate_of_a_nucleus(self, cluster, temperature, result, hyperfine, across):
         """1 / T1 [1/s] of nuclei on the sites of the spins (mean over them) from the levels; the field is across the two axes `across`."""
