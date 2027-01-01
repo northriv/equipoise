@@ -1039,12 +1039,14 @@ class KitaevHoneycombModel:
         losch = np.zeros(len(t_arr), dtype=np.complex128)
         ww_dag = w_pos @ w_pos.conj().T
 
+        # The phase is followed in steps of the inverse of the energies, so that all energies can be scaled together.
+        largest = max(abs(self.jx), abs(self.jy), abs(self.jz), abs(self.kappa)) or 1.0
         spec_scale = max(
-            1.0,
+            largest,
             float(np.max(np.abs(ev1))) if ev1.size else 0.0,
             float(np.max(np.abs(ev0_pos))) if ev0_pos.size else 0.0,
         )
-        dt_phase = min(0.05, 0.25 / (2.0 * spec_scale))
+        dt_phase = min(0.05 / largest, 0.25 / (2.0 * spec_scale))
         nodal_warned = False
 
         def _eval_x_det(t_val: float) -> Tuple[np.ndarray, np.ndarray, complex, float]:
@@ -1091,7 +1093,7 @@ class KitaevHoneycombModel:
                     )
                 ang = math.atan2(sd.imag, sd.real)
                 diff = (ang - 2.0 * h_cur + math.pi) % (2.0 * math.pi) - math.pi
-                if abs(diff) > 0.5 * math.pi and depth < 5 and (t_s - t_prev) > 1.0e-6:
+                if abs(diff) > 0.5 * math.pi and depth < 5 and (t_s - t_prev) > 1.0e-6 / largest:
                     h_cur, lad_last, r1_last, xd_last = _advance_phase(t_prev, t_s, h_cur, depth=depth + 1)
                 else:
                     h_cur = h_cur + 0.5 * diff

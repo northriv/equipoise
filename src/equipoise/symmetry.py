@@ -85,6 +85,7 @@ from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _compute_si_moriya_nmr_t1,
+    _default_frequencies,
     _EnergyScales,
     _extract_lattice_geometry,
     _nv_rates,
@@ -3994,15 +3995,17 @@ class SymmetryReducedSolver:
             rate=has_nmr_req or nv_standoff_angstrom is not None,
             span=spectral_span,
         )
-        _warn_if_lines_are_folded(dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations", omegas=omegas_meV)
         n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
         times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
         t_tot = float(times[-1])
         eta_val = float(eta_broadening_meV) if eta_broadening_meV is not None else (2.6 / max(t_tot, 0.5 / max(1.0, scales.factor)))
         eta_rate = eta_val if eta_rate is None else float(eta_rate)
+        _warn_if_lines_are_folded(
+            dt_meV_inv, min(scales.highest, spectral_span), "solve_dynamical_correlations", eta=eta_val, omegas=omegas_meV
+        )
         if omegas_meV is None:
             w_lim = min(max(6.0 * scales.factor, 1.35 * spectral_span), math.pi / dt_meV_inv)
-            omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+            omegas = _default_frequencies(w_lim, eta_val, scales.highest)
         else:
             omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
             if not np.all(np.isfinite(omegas)):
@@ -4836,7 +4839,7 @@ class SymmetryReducedSolver:
             )
             if default_eta:
                 _warn_if_the_broadening_sets_the_rate(
-                    t1_d["broadening_exponent"], temps, eta_rate, scales.slow, "solve_dynamical_correlations"
+                    t1_d["broadening_exponent"], temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations"
                 )
             nmr_iso_out = t1_d["isotope"]
             nmr_ff = t1_d["form_factor_perp"]
@@ -4849,7 +4852,7 @@ class SymmetryReducedSolver:
         if nv_standoff_angstrom is not None:
             nv_rates, nv_exponent = _nv_rates(dyn_dec.original_spec, qs, gw_qt_sel, times, eta_rate, float(nv_standoff_angstrom))
             if default_eta and not has_nmr_req:
-                _warn_if_the_broadening_sets_the_rate(nv_exponent, temps, eta_rate, scales.slow, "solve_dynamical_correlations")
+                _warn_if_the_broadening_sets_the_rate(nv_exponent, temps, eta_rate, scales.slow_couplings, "solve_dynamical_correlations")
 
         rot_ls = None
         if getattr(dyn_dec.original_spec, "family", "") in ("jkgamma_j3", "kitaev_heisenberg", "kitaev_honeycomb"):
@@ -4910,7 +4913,7 @@ class SymmetryReducedSolver:
             _resolved_g_tensor=g_base_unaligned,
             _site_positions=pos.copy(),
             _period_vecs=period_vecs_sym,
-            _slow_coupling_meV=(scales.slow if default_eta else None),
+            _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
             _chi_static_tensor=chi_static,
             _is_ti_cluster=is_ti_sym,
             _compact_source_sites=tuple(auto_srcs),

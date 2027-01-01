@@ -1363,7 +1363,7 @@ class TJLatticeModel(SpecificationNotes):
         """
         self._refuse_dm("TJLatticeModel.to_extracted_purification_hamiltonian")
         from .frames import IdentityFrame
-        from .purification import _ExtractedPhysicalHamiltonian, _slow_coupling
+        from .purification import _ExtractedPhysicalHamiltonian, _slow_couplings
 
         if physical_frame is not None and not isinstance(physical_frame, IdentityFrame):
             if not (isinstance(physical_frame, str) and physical_frame.strip().lower() in ("identity", "none", "id")):
@@ -1499,7 +1499,7 @@ class TJLatticeModel(SpecificationNotes):
             mpo_bond_dim_raw=d_mpo_raw,
             mpo_bond_dim_compressed=d_mpo_comp,
             largest_coupling_meV=largest,
-            slow_coupling_meV=_slow_coupling(
+            slow_couplings_meV=_slow_couplings(
                 n, [((a, b), escale * abs(x)) for bonds in (work_mod.hop_bonds, work_mod.exchange_bonds) for a, b, x in bonds]
             ),
             site_levels_meV=float(np.max(np.linalg.norm(h_sites, axis=1))),

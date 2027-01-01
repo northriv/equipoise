@@ -88,9 +88,10 @@ from .stm import scoped_solver_run, stm_check_stopped
 from .thermo_dynamics import (
     _EnergyScales,
     _compute_si_moriya_nmr_t1,
+    _default_frequencies,
     _log_slope,
     _project_hermitian_3x3_psd,
-    _slow_coupling_of_low_levels,
+    _slow_couplings_of_low_levels,
     _warn_if_the_broadening_sets_the_rate,
     run_finite_t_spin_dynamics,
 )
@@ -1896,10 +1897,13 @@ class LocalMultipletExpansion:
             slow, factor = 0.0, 1.0
             if want_dyn and n_sites >= 2:
                 ext = self.to_extracted_purification_hamiltonian(include_metadata_van_vleck=False)
-                slow, factor = min(_coupling_of_low_levels(ext), _slow_coupling_of_low_levels(ext)), _EnergyScales.of(ext).factor
+                largest, factor = _coupling_of_low_levels(ext), _EnergyScales.of(ext).factor
+                slow = min(largest, _slow_couplings_of_low_levels(ext)[0])
+                if slow <= 1.0e-6 * largest:  # nothing but rounding
+                    slow = 0.0
             if eta_broadening_meV is None:
                 eta = max(0.20 * factor, 0.008 * span)
-                eta_rate = 0.20 * slow if slow > 1.0e-6 else eta
+                eta_rate = 0.20 * slow if slow > 0.0 else eta
             else:
                 eta = eta_rate = float(eta_broadening_meV)
                 if not math.isfinite(eta) or eta <= 0.0:
@@ -1923,8 +1927,7 @@ class LocalMultipletExpansion:
 
                 if omegas_meV is None:
                     w_lim = max(5.0 * factor, 1.30 * span + 5.0 * eta)
-                    n_grid = min(4001, max(241, int(math.ceil(2.0 * w_lim / (0.4 * eta))) | 1))
-                    omegas_out = np.linspace(-w_lim, +w_lim, n_grid, dtype=np.float64)
+                    omegas_out = _default_frequencies(w_lim, eta)
                 else:
                     omegas_out = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
                 n_w = int(omegas_out.size)
@@ -2124,7 +2127,7 @@ class LocalMultipletExpansion:
                             _log_slope(t1_d["inv_t1_s_inv"], t1_broader["inv_t1_s_inv"], 1.25),
                             temps,
                             eta_rate,
-                            slow,
+                            (slow, 0.0),
                             "LocalMultipletExpansion.solve (exact_lehmann)",
                         )
                     nmr_t1 = np.asarray(t1_d["inv_t1_s_inv"], dtype=np.float64)

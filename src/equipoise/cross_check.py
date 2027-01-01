@@ -86,7 +86,7 @@ from .thermal_hall import (
     compute_open_cluster_kubo_thermal_hall,
     verify_thermal_hall_solvable_limits,
 )
-from .thermo_dynamics import _EnergyScales, run_finite_t_spin_dynamics
+from .thermo_dynamics import _compute_si_moriya_nmr_t1, _EnergyScales, run_finite_t_spin_dynamics
 from .tpq import run_tpq_thermodynamics
 from .units import KB_MEV_PER_K, R_GAS_J_PER_MOL_K, coupling_unit, energy_to_mev
 
@@ -1064,6 +1064,8 @@ def compare_dynamical_solvers(
     1 / T1: the largest one in a uniform lattice, a weak one where the couplings differ (see `run_finite_t_spin_dynamics`). The default
     step is at most 0.12 / D, D being the largest distance between the levels of one site: the splitting error of the two-site gates
     shifts the phase of `C(t)` at late times, which `wightman_tol` does not forgive while the spectra are right to 1 % with 0.6 / D.
+    `t1_rel_tol` is the largest relative difference of the rates; rates below a thousandth of what the whole weight would give at zero
+    frequency are compared on that scale.
     """
     t0 = time.perf_counter()
     sp = spec if hasattr(spec, "to_extracted_purification_hamiltonian") else SpinModelSpec.of(spec)
@@ -1095,7 +1097,22 @@ def compare_dynamical_solvers(
 
     t1_ex = np.asarray(res_ex.nmr_inv_t1_s_inv, dtype=np.float64)
     t1_bt = np.asarray(res_bt.nmr_inv_t1_s_inv, dtype=np.float64)
-    t1_rel = float(np.max(np.abs(t1_bt - t1_ex) / np.maximum(1.0e-12, np.abs(t1_ex))))
+    # Where hardly any weight lies at zero frequency, the rate is what the end of the time window leaves of the lines far away. Below a
+    # thousandth of the rate that the whole weight would give there, the difference counts relative to this thousandth.
+    whole = _compute_si_moriya_nmr_t1(
+        temperatures_K=res_ex.temperatures_K,
+        omegas_meV=res_ex.omegas_meV,
+        q_vectors=res_ex.q_vectors,
+        components=("x", "y", "z"),
+        wightman_qt_3=None,
+        times_meV_inv=res_ex.times_meV_inv,
+        eta_meV=float(eta),
+        sqw_tensor_33_at_w0=res_ex.wightman_tensor_qt[..., 0] * math.sqrt(2.0 * math.pi) / float(eta),
+        isotope=str(nmr_isotope),
+        hyperfine_T_per_muB=float(hyperfine_T_per_muB),
+        g_tensor_for_spin_obs=res_ex._resolved_g_tensor,
+    )["inv_t1_s_inv"]
+    t1_rel = float(np.max(np.abs(t1_bt - t1_ex) / np.maximum(np.maximum(1.0e-12, np.abs(t1_ex)), 1.0e-3 * whole)))
 
     ok = bool(within(w_diff, float(wightman_tol)) and within(t1_rel, float(t1_rel_tol)))
     return DynamicalComparisonReport(

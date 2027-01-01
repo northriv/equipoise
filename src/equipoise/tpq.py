@@ -82,12 +82,14 @@ from .thermo_dynamics import (
     FiniteTDynamicsResult,
     _build_local_observable_site_ops,
     _compute_si_moriya_nmr_t1,
+    _default_frequencies,
     _EnergyScales,
     _extract_lattice_geometry,
     _extract_purification_hamiltonian,
     _g_tensor_of_spin_observable,
     _resolve_component_indices,
     _warn_if_lines_are_folded,
+    _warn_if_sources_are_too_few_for_chi,
     _warn_if_the_broadening_sets_the_rate,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
@@ -2406,13 +2408,15 @@ def run_tpq_dynamical_correlations(
 
     comp_names, comp_idxs = _resolve_component_indices(components)
     ops_xyz = _build_local_observable_site_ops(sp, ext, observable=observable)
+    _warn_if_sources_are_too_few_for_chi(
+        ext, [ops_xyz[a] for a in comp_idxs], srcs, auto_srcs if is_ti_tpq else range(n_sites), "run_tpq_dynamical_correlations"
+    )
 
     scales = _EnergyScales.of(ext)
     default_eta = eta_broadening_meV is None or isinstance(eta_broadening_meV, _DefaultFloat)
     t_max_meV_inv, dt_meV_inv, eta_broadening_meV, eta_rate = scales.time_grid(
         t_max_meV_inv, dt_meV_inv, eta_broadening_meV, omegas_meV, rate=has_nmr_req
     )
-    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations", omegas=omegas_meV)
     n_steps = max(1, int(round(t_max_meV_inv / dt_meV_inv)))
     times = np.arange(n_steps + 1, dtype=np.float64) * dt_meV_inv
     if eta_broadening_meV is not None:
@@ -2420,9 +2424,10 @@ def run_tpq_dynamical_correlations(
     else:
         eta_val = 2.6 / max(float(times[-1]), 0.5 / max(1.0, scales.factor))
     eta_rate = eta_val if eta_rate is None else float(eta_rate)
+    _warn_if_lines_are_folded(dt_meV_inv, scales.highest, "run_tpq_dynamical_correlations", eta=eta_val, omegas=omegas_meV)
     if omegas_meV is None:
         w_lim = min(max(6.0 * scales.factor, 4.5 * scales.typical), math.pi / dt_meV_inv)
-        omegas = np.linspace(-w_lim, +w_lim, 241, dtype=np.float64)
+        omegas = _default_frequencies(w_lim, eta_val, scales.highest)
     else:
         omegas = np.asarray(omegas_meV, dtype=np.float64).reshape(-1)
         if not np.all(np.isfinite(omegas)):
@@ -2659,7 +2664,9 @@ def run_tpq_dynamical_correlations(
             g_tensor_for_spin_obs=g_spin_tpq,
         )
         if default_eta:
-            _warn_if_the_broadening_sets_the_rate(t1_d["broadening_exponent"], temps, eta_rate, scales.slow, "run_tpq_dynamical_correlations")
+            _warn_if_the_broadening_sets_the_rate(
+                t1_d["broadening_exponent"], temps, eta_rate, scales.slow_couplings, "run_tpq_dynamical_correlations"
+            )
         nmr_iso_out = t1_d["isotope"]
         nmr_ff = t1_d["form_factor_perp"]
         nmr_t1 = t1_d["inv_t1_s_inv"]
@@ -2716,7 +2723,7 @@ def run_tpq_dynamical_correlations(
         _resolved_g_tensor=g_spin_tpq,
         _site_positions=pos.copy(),
         _period_vecs=period_vecs_tpq,
-        _slow_coupling_meV=(scales.slow if default_eta else None),
+        _slow_couplings_meV=(scales.slow_couplings if default_eta else None),
         _chi_static_tensor=chi_static,
         _is_ti_cluster=is_ti_tpq,
         _compact_source_sites=srcs,

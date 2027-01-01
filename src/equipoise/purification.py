@@ -345,20 +345,21 @@ class _ExtractedPhysicalHamiltonian:
     init_ln_z0: float | None = None
     super_site_dq: Tuple[int, ...] | None = None
     init_bond_charges: List[np.ndarray] | None = None
-    # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, the coupling that decides the slowest
-    # relaxation (`_slow_coupling`), and the largest distance between the levels of one electron spin in the field.
+    # For a model whose terms are stated only in `mpo_meV` (t-J): the largest hopping or exchange, the couplings that decide the slowest
+    # relaxation (`_slow_couplings`), and the largest distance between the levels of one electron spin in the field.
     largest_coupling_meV: float | None = None
-    slow_coupling_meV: float = 0.0
+    slow_couplings_meV: Tuple[float, float] = (0.0, 0.0)
     site_levels_meV: float = 0.0
 
 
-def _slow_coupling(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]) -> float:
+def _slow_couplings(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]]) -> Tuple[float, float]:
     """
-    The weakest of the couplings `(sites, J)` that decide how fast the spins relax; 0 if there is none.
+    Two of the couplings `(sites, J)`, each 0 if there is none: `(slow, between)`.
 
-    These are the strongest coupling of every spin, and the strongest coupling between a pair or a group of three that stronger bonds hold
-    together and the other spins. Such a small group has a few sharp levels, so its spins relax only by the weaker coupling. A larger group
-    relaxes by itself: a weak coupling between chains or layers does not count.
+    `slow` is the weakest of the couplings that decide how fast the spins relax. These are the strongest coupling of every spin, and the
+    strongest coupling between a group of up to eight spins that stronger bonds hold together and the other spins: the levels of such a
+    group are sharp, and its total spin changes only by the weaker coupling. `between` is the weakest one of those between larger groups.
+    Chains or layers of that size relax mostly by themselves, so `slow` does not count it.
     """
     group, size = list(range(int(num_sites))), [1] * int(num_sites)
 
@@ -367,15 +368,18 @@ def _slow_coupling(num_sites: int, bonds: Iterable[Tuple[Sequence[int], float]])
             site = group[site]
         return site
 
-    slow = math.inf
+    slow = between = math.inf
     for sites, strength in sorted(((s, float(j)) for s, j in bonds if float(j) > 0.0), key=lambda bond: -bond[1]):
         joined = sorted({root(int(site)) for site in sites})
-        if len(joined) > 1 and min(size[r] for r in joined) <= 3:
-            slow = min(slow, strength)
+        if len(joined) > 1:
+            if min(size[r] for r in joined) <= 8:
+                slow = min(slow, strength)
+            else:
+                between = min(between, strength)
         for other in joined[1:]:
             group[other] = joined[0]
             size[joined[0]] += size[other]
-    return slow if math.isfinite(slow) else 0.0
+    return (slow if math.isfinite(slow) else 0.0), (between if math.isfinite(between) else 0.0)
 
 
 def _infinite_temperature_energy_meV(ext: "_ExtractedPhysicalHamiltonian") -> float:

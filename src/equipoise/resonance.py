@@ -3078,7 +3078,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
     spectrum = dyn._tensor_spectrum_of_the_rates(frequencies) if hasattr(dyn, "_tensor_spectrum_of_the_rates") else None
     if spectrum is not None:
         sensor_rates_per_s, nmr_rates_per_s = rates_from(spectrum[..., 0], spectrum[..., 1])
-        if dyn._slow_coupling_meV is not None:  # a default broadening
+        if dyn._slow_couplings_meV is not None:  # a default broadening
             from .thermo_dynamics import _log_slope, _warn_if_the_broadening_sets_the_rate
 
             broader = rates_from(*np.moveaxis(dyn._tensor_spectrum_of_the_rates(frequencies, 1.25), -1, 0))
@@ -3087,7 +3087,7 @@ def evaluate_defect_relaxometry_and_nmr_bridge(
                 exponents["nucleus"] = _log_slope(nmr_rates_per_s, broader[1], 1.25)
             for name, exponent in exponents.items():
                 message = _warn_if_the_broadening_sets_the_rate(
-                    exponent, t_arr, dyn._eta_of_the_rates, dyn._slow_coupling_meV, f"Relaxation of the {name}"
+                    exponent, t_arr, dyn._eta_of_the_rates, dyn._slow_couplings_meV, f"Relaxation of the {name}"
                 )
                 if message is not None:
                     bridge_warnings.append(message)
