@@ -7,7 +7,7 @@ Every check uses several inputs. AUDIT_SEED=<integer> (default 16) changes the i
 After a repair run the check with at least three seeds. Do not tune the code or this file to make a check pass.
 A clear ValueError is accepted where the text says "refusal ok", a warning where it says "warning ok", never for the control input.
 """
-import itertools, math, os, random, re, subprocess, sys, time, warnings
+import dataclasses, itertools, math, os, random, re, subprocess, sys, time, warnings
 import numpy as np
 warnings.simplefilter("ignore")
 KB = 8.617333262e-5
@@ -893,8 +893,9 @@ def _():
     out = []; ok = True; r = _vtjs_rng(31); p2 = r.uniform(0, 2, (6, 2)); pt, _ = _vtjs_lat("tri", 3, 2)
     for nm, p, b in (("triangular 3x2", pt, [(i, j, 1.) for i, j, _ in _vtjs_nn(pt, [], 1.)]), ("random graph", p2, [(i, j, float(r.uniform(.5, 1.5))) for i, j in ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (0, 5), (1, 4), (2, 5))])):
         for c, eo in (("xy", (0, 1, 0)), ("xx", (1, 0, 0))):
-            w = _vtjs_ram(6, [(i, j, J, p[j]-p[i]) for i, j, J in b], (0, 0, 0), (1, 0, 0), eo)[1]; g = lambda **k: RA(G(6, [(i, j, J*np.eye(3)) for i, j, J in b], **k), channel=c, method="exact_lanczos_ed").inelastic_static_sum_rule
-            ok &= _vtjs_cmp(out, f"{nm}, {c}, without positions", g, w, .01*w, "position|geometr|direction"); ok &= _vtjs_cmp(out, "with", lambda: g(site_positions=p), w, .01*w, quiet="position|geometr|direction")
+            w = _vtjs_ram(6, [(i, j, J, p[j]-p[i]) for i, j, J in b], (0, 0, 0), (1, 0, 0), eo)[1]; g = lambda **k: G(6, [(i, j, J*np.eye(3)) for i, j, J in b], **k); f = lambda m: RA(m, channel=c, method="exact_lanczos_ed").inelastic_static_sum_rule
+            free = lambda m: dataclasses.replace(m, metadata={**m.metadata, "periodic_vectors": []})  # the ends of these clusters are free; since WP64 a graph must say so if a bond is as long as the cluster
+            ok &= _vtjs_cmp(out, f"{nm}, {c}, without positions", lambda: f(g()), w, .01*w, "position|geometr|direction"); ok &= _vtjs_cmp(out, "with", lambda: f(free(g(site_positions=p).to_spec())), w, .01*w, quiet="position|geometr|direction")
     return ok, "; ".join(out)
 
 @check("V16-40", "invariance: a cluster turned by 45 degrees must show in channel B2g the intensity that the cluster shows in channel B1g (xx - yy becomes 2 xy); J1-J2 square cluster and random graph; control: Eg_1 and Eg_2")

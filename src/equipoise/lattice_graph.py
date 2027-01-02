@@ -337,46 +337,12 @@ def noted_bonds(info: Mapping[str, Any], positions: Any) -> Tuple[List[Tuple[int
     return [(int(b[0]), int(b[1]), j, step) for b, j, step in zip(noted, tensors, now if change > 1.0e-9 else steps)], change
 
 
-def _images_of_periods(periods: np.ndarray, given: np.ndarray, within: float) -> List[np.ndarray]:
-    """
-    Every choice of sums of the `given` periods that has about the lengths and angles of `periods` (each vector may be wrong by the length `within`), times one
-    unit of length: what a rotation or a reflection of the crystal, which can also be written in another unit, makes of them.
-    """
-    from .thermo_dynamics import _short_periods
-
-    if not len(periods):
-        return [given]
-    short, other = _short_periods(periods), _short_periods(given)
-    unit = math.sqrt(float(np.linalg.det(other @ other.T) / np.linalg.det(short @ short.T))) ** (1.0 / len(short))
-    lengths = np.linalg.norm(short, axis=1)
-    products, errors = unit**2 * (short @ short.T), 2.0 * unit**2 * within * (lengths[:, None] + lengths + within)
-    vectors = (np.array(list(np.ndindex(*(7,) * len(other))), dtype=np.float64) - 3.0) @ other
-    found: List[List[np.ndarray]] = [[]]
-    for i in range(len(short)):
-        alike = vectors[np.abs(np.sum(vectors**2, axis=1) - products[i, i]) < errors[i, i]]
-        found = [[*chosen, v] for chosen in found for v in alike if all(abs(float(v @ w) - products[i, j]) < errors[i, j] for j, w in enumerate(chosen))]
-    return [np.rint(periods @ np.linalg.pinv(short)) @ np.array(chosen) for chosen in found]
-
-
-def _turned(before: np.ndarray, after: np.ndarray, cell: np.ndarray, longest: float) -> Tuple[np.ndarray, float]:
-    """
-    The rotation or reflection times one unit of length (3 x 3) that leads the rows of `before` nearest to those of `after`, and the largest distance that is
-    left, in units of the `longest` vector of the cell. What lies outside of the plane or the line of a lattice is only multiplied.
-    """
-    used = np.any(np.abs(np.vstack((before, after, cell))) > 1.0e-9 * longest, axis=0)
-    u, sizes, v = np.linalg.svd(before[:, used].T @ after[:, used])
-    unit = float(np.sum(sizes)) / max(1.0e-300, float(np.sum(before**2))) or 1.0
-    change = np.diag(np.full(3, unit))
-    change[np.ix_(used, used)] = unit * (u @ v)
-    return change, float(np.max(np.abs(before @ change - after))) / (unit * longest)
-
-
 def _stretched(before: np.ndarray, after: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
     The linear map (3 x 3) that leads the rows of `before` nearest to those of `after`, and what is left of each row. It is a rotation times a unit of length
     for what is perpendicular to all of them.
     """
-    _, sizes, rows = np.linalg.svd(before)
+    _, sizes, rows = np.linalg.svd(np.linalg.qr(before, mode="r"))  # the triangle has the lengths and directions of all rows, however many they are
     rank = int(np.sum(sizes > 1.0e-9 * float(np.max(sizes, initial=0.0))))
     if not rank:
         return np.eye(3), before - after
@@ -385,6 +351,12 @@ def _stretched(before: np.ndarray, after: np.ndarray) -> Tuple[np.ndarray, np.nd
     u, _, v = np.linalg.svd(rows[rank:] @ images[rank:].T)
     change = change + float(np.prod(lengths)) ** (1.0 / rank) * rows[rank:].T @ u @ v @ images[rank:]
     return change, before @ change - after
+
+
+def _strain(change: np.ndarray) -> float:
+    """By how much a linear map (3 x 3) stretches one direction more than another one: zero for a rotation or a reflection, in any unit of length."""
+    lengths = np.linalg.svd(change, compute_uv=False)
+    return float(lengths[0] / lengths[-1]) - 1.0 if lengths[-1] > 0.0 else math.inf
 
 
 def _other_bonds(noted: Sequence[Any], first: np.ndarray, second: np.ndarray, within: float) -> bool:
@@ -399,45 +371,128 @@ def _other_bonds(noted: Sequence[Any], first: np.ndarray, second: np.ndarray, wi
     )
 
 
-def unit_cell_with_periods(info: Mapping[str, Any], positions: Any, periods: Sequence[Any], or_of_one_cell: bool = False) -> Tuple[Dict[str, Any] | None, str]:
+def unit_cell_with_periods(
+    info: Mapping[str, Any], positions: Any, periods: Sequence[Any], or_of_one_cell: bool = False
+) -> Tuple[Dict[str, Any] | None, str, Tuple[int, ...]]:
     """
-    The `unit_cell_info` of a lattice for which a user gives `periods`, or the vectors of one cell if this is allowed. It is the same one if these are its
-    periods, in any order and as any sums. If sites and periods were turned together or are in another unit, all displacements are changed alike, and also if
-    they were stretched and the periods are given in the order of those of the cell. It is None if the periods are others. Vectors more than the lattice has
-    periods, as the one across a slab, change nothing.
+    The `unit_cell_info` of a lattice for which a user gives `periods`, or the vectors of one cell if this is allowed. It is the first of these that fits:
 
-    The second value is a word if some bonds depend on what the sites do not show: "order" (how the lattice was turned or stretched; the periods are taken in
-    the order of those of the cell) or "turn" (whether it was turned at all, or how). It is "moved" if the sites are not those of the cell, however it is
-    turned or stretched.
+    - the lattice before, if the vectors are its periods as they were, and its sites were not moved along them, or as by a strain that several rows show;
+    - the lattice before, if they are its periods in another order or as sums, and the sites are in their places;
+    - the lattice turned or in another unit: one linear map leads its periods to the vectors, in their order, and its sites to the positions, or the sites
+      alone tell this map, and the vectors are the periods that belong to it, in any order;
+    - the lattice before with its sites written in other copies;
+    - the lattice stretched or sheared, with the vectors in the order of the cell or, if they are not, as the sites alone tell it.
+
+    In the order of the cell a site can be written in any of its copies. All displacements are changed by the map. If nothing fits, sites that are at most a
+    tenth of the cell away from where they should be were moved. The result is None if the periods are others. Of more vectors than the lattice has periods,
+    as with the one across a layer, those in the plane of the cell count, then those that are stretched little, then the first ones. If all vectors of one
+    cell are given, also those along free ends, their places in the list count first.
+
+    The second value is a word if there is something to say: "same" (the lattice before with its periods in another order or as sums, which the sites alone do
+    not show), "turn" (and it can as well have been turned, which some bonds depend on), "order" (only the order of the vectors tells the map), "far" (and it
+    stretches the cell a lot), "sheared" (only the sites tell the map, and it is no turn), "sheared far" (and it stretches the cell a lot), "copies" (and it
+    were much smaller if some sites are written in other copies), or "moved" (sites that are not those of the cell, or those of a cell in another unit of
+    length). The third one are the numbers of the vectors that are the periods.
     """
     cell = _three_components(info["bravais_vectors"])
     given = np.array([_three_components(np.ravel(v)) for v in periods], dtype=np.float64).reshape(-1, 3)
     counts, wraps = np.asarray(info["shape"], dtype=np.float64)[:, None], [b == "periodic" for b in info["bc"]]
     sides, longest = (counts * cell)[wraps], float(np.max(np.linalg.norm(cell, axis=1)))
     if len(given) < len(sides) or not np.all(np.isfinite(given)):
-        return None, ""
+        return None, "", ()
     if len(given) and np.linalg.matrix_rank(given, tol=1.0e-9 * float(np.max(np.abs(given)))) < len(given):  # no periods, which is said elsewhere
-        return None, ""
+        return None, "", ()
     now = _three_components(np.asarray(positions, dtype=np.float64).reshape(len(positions), -1))
     known = info.get("sublattices") is not None  # a file of an older version does not tell the places of the sites
     away = np.asarray(info["cell_coords"], dtype=np.float64) @ cell + _three_components(info["sublattice_positions"])[info["sublattices"]] if known else now
     now, away = now - now[0], away - away[0]
     numbers = (counts[wraps], 1.0) if or_of_one_cell else (1.0,)  # how many of the given vectors make the periods
-    choices = [given[list(chosen)] for chosen in combinations(range(len(given)), len(sides))]
+    for number in numbers:
+        if np.all(np.abs(given[: len(sides)] - sides / number) < 1.0e-9 * longest) and np.all(np.abs(now - away) < 1.0e-9 * longest):
+            return dict(info), "", tuple(range(len(sides)))
+
+    largest = lambda rows: float(np.max(np.abs(rows), initial=0.0))
     unit_of = lambda change: abs(float(np.linalg.det(change))) ** (1.0 / 3.0)
-    misfit_in_place = _turned(away, now, cell, longest)[1]  # of the sites by themselves, each in the copy that the cell had, in any unit
+    rank = lambda rows: int(np.linalg.matrix_rank(rows, tol=1.0e-6 * longest))
     places = len(np.unique(np.round(away / longest, 6), axis=0))
+    alone, left = _stretched(away, now)
+    shown = largest(left) < 1.0e-2 * longest * unit_of(alone) and places > rank(away) + 1 and rank(away) == rank(np.vstack((sides, away)))  # by more sites than needed
+    same_form = largest(left) < 3.0e-2 * longest * unit_of(alone) and _strain(alone) < 3.0e-2
+    beside = away - np.where(wraps, np.asarray(info["cell_coords"], dtype=np.float64), 0.0) @ cell if known else away  # without the cells along the periods
+    rows = len(np.unique(np.round((beside - beside[0]) / longest, 6), axis=0))
+    in_rows = rows - 1 > rank(np.vstack((sides, away))) - rank(sides)  # more of them than it takes to fix a strain that leaves the periods as they were
+    along = np.linalg.pinv(sides) @ sides  # the part of a vector along the periods
 
-    def in_its_copies(spans: np.ndarray) -> np.ndarray:  # a site can be written in any of its copies: the one that the cell had, by periods that are now `spans`
-        return now - np.rint(now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)) @ spans
+    def displaced(change: np.ndarray) -> bool:
+        """Whether a map that leaves the periods as they were moves sites along them. Another distance between legs or layers does not."""
+        return _strain(change) > 3.0e-2 and largest((away @ change - away) @ along) > 1.0e-2 * longest
 
-    def in_another_unit(change: np.ndarray, spans: np.ndarray) -> bool:
-        """Whether sites that would be in other copies are all in place in another unit (sites in angstrom, periods in nm), or a second one is far away."""
-        if places < 3:
-            return bool(np.max(np.abs((now - in_its_copies(spans)) @ np.linalg.pinv(spans)), initial=0.0) > 2.5)
-        return misfit_in_place < 3.0e-2 and float(np.linalg.norm(now)) > 5.0 * float(np.linalg.norm(away @ change))
+    def sums(wanted: np.ndarray, some: np.ndarray, within: float) -> np.ndarray | None:
+        """The sums of the vectors `some` that are the vectors `wanted`, if these make the same lattice."""
+        whole = np.rint(wanted @ np.linalg.pinv(some))
+        return whole if largest(whole @ some - wanted) < within and abs(abs(float(np.linalg.det(whole))) - 1.0) < 1.0e-6 else None
 
-    def changed(change: np.ndarray, spans: np.ndarray) -> Dict[str, Any]:
+    def other_unit(change: np.ndarray, spans: np.ndarray, sites: np.ndarray) -> int:
+        """Whether sites that would be in other copies look like the cell in another unit of length (in angstrom, the periods in nm): 1 perhaps, 2 surely."""
+        size, expected = float(np.linalg.norm(now)), float(np.linalg.norm(away @ change))
+        if size < 1.5 * expected and expected < 1.5 * size:
+            return 0
+        if places > 2:
+            return 0 if not same_form else 2 if places > 3 or size > 5.0 * expected else 1
+        further = size > expected > 0.0 and largest(now - size / expected * away @ change) < 1.0e-2 * size
+        return 2 if largest((now - sites) @ np.linalg.pinv(spans)) > 2.5 else int(further)
+
+    def fitted(spans: np.ndarray, number: Any, nearly: bool) -> Tuple[np.ndarray, bool, int, bool] | None:
+        """
+        The map that leads the periods to `spans` and the sites to the positions, or to those copies of them that the cell had. These count if the positions
+        do not fit, or fit only a sheared lattice while the copies need no strain: a row at a free end that is written in the next cluster. The last value
+        tells whether they would need much less strain.
+        """
+        found: Tuple[np.ndarray, bool, int, bool] | None = None
+        for copies in (False, True):
+            sites = now - np.rint(now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)) @ spans if copies else now
+            change, left = _stretched(np.vstack((sides / number, away)), np.vstack((spans / number, sites)))
+            if largest(left @ np.linalg.pinv(spans / counts[wraps])) < 0.1 if nearly else largest(left) < 1.0e-2 * longest * unit_of(change):
+                if found is None or _strain(change) < 3.0e-2:
+                    found = change, copies, other_unit(change, spans, sites) if copies else 0, False
+                elif _strain(change) < 0.1 * _strain(found[0]):
+                    found = *found[:3], True
+                if _strain(found[0]) < 3.0e-2:
+                    break
+        return found
+
+    def read(some: np.ndarray, number: Any, nearly: bool) -> Tuple[Tuple[np.ndarray, bool, int, bool], np.ndarray, str, bool] | None:
+        """What the vectors `some` make of the lattice: the map (see `fitted`), the periods in the order of the cell, a word, and whether it is the lattice before."""
+        whole = sums(sides / number, some, 1.0e-2 * longest)
+        new = fitted(number * some, number, nearly)
+        as_listed = whole is not None and np.array_equal(whole, np.eye(len(sides)))  # the periods as they were
+        if new is not None and as_listed and (not displaced(new[0]) or in_rows and not new[1]):
+            return new, number * some, "moved" if new[2] else "sheared" if displaced(new[0]) else "", True
+        old = None if whole is None else fitted(number * (whole @ some), number, nearly)
+        new = None if new is None or new[2] == 2 else new
+        turned = new is not None and _strain(new[0]) < 3.0e-2
+        if old is not None and not old[1] and not as_listed:
+            as_before, as_turned = largest(old[0] - np.eye(3)), _strain(new[0]) if turned else math.inf
+            if as_before < 3.0 * as_turned + 1.0e-3:  # else the lengths of the vectors tell that they are in the order of the cell
+                noted = [*(info.get("explicit_bonds") or ()), *(info.get("bonds_to_own_copies") or ())]
+                either = as_turned < 3.0 * as_before + 1.0e-3  # both readings fit
+                doubt = displaced(old[0]) and not in_rows or either and not shown and _other_bonds(noted, old[0], new[0], 1.0e-2 * longest)
+                return old, number * (whole @ some), "turn" if doubt else "sheared" if displaced(old[0]) else "" if shown or either else "same", True
+        whose = sums(sides / number @ alone, some, 1.0e-2 * longest * unit_of(alone)) if shown else None
+        told = None if whose is None else fitted(number * (whose @ some), number, nearly)
+        if told is not None and not turned and (_strain(alone) < 3.0e-2 or old is None and new is None):
+            return told, number * (whose @ some), "" if _strain(alone) < 3.0e-2 else "sheared" if _strain(alone) < 0.5 else "sheared far", False
+        if old is not None and not turned:
+            return old, number * (whole @ some), "moved" if old[2] or as_listed else "turn" if displaced(old[0]) else "same", True
+        if new is not None:
+            as_it_was = largest(new[0] / unit_of(new[0]) - np.eye(3)) < 1.0e-2  # only in another unit
+            by_sites, by_periods = shown and not new[1], rank(sides) == rank(np.vstack((sides, away)))
+            word = "" if as_it_was or by_sites and (by_periods or turned) else "sheared" if by_sites else "far" if _strain(new[0]) > 0.5 else "order"
+            return new, number * some, "moved" if new[2] else word, False
+        return None
+
+    def changed(change: np.ndarray, spans: np.ndarray, number: Any) -> Dict[str, Any]:
         new_cell, steps = cell @ change, {}
         if number is numbers[-1]:  # the sites tell the periods better than few digits of the vectors of one cell
             new_cell[wraps] = spans / counts[wraps]
@@ -447,59 +502,29 @@ def unit_cell_with_periods(info: Mapping[str, Any], positions: Any, periods: Seq
         basis = _three_components(info["sublattice_positions"]) @ change
         return {**info, "bravais_vectors": new_cell.tolist(), "sublattice_positions": basis.tolist(), **steps}
 
+    by_index = tuple(k for k, wrap in enumerate(wraps) if wrap)  # in a list of all the vectors of the cell, also of those along free ends
+    choices = list(combinations(range(len(given)), len(sides)))
+    for nearly in (False, True) if known else ():
+        for number in numbers if len(sides) or not nearly else ():
+            found = []
+            for place, chosen in enumerate(choices):
+                some = given[list(chosen)]
+                reading = read(some, number, nearly)
+                if reading is not None:
+                    outside = bool(np.any(np.linalg.norm(some - some @ along, axis=1) > 3.0e-2 * np.linalg.norm(some, axis=1)))
+                    in_place = chosen == by_index or len(given) != len(cell) or not or_of_one_cell
+                    found.append(((not in_place, not reading[3], outside, _strain(reading[0][0]) > 0.15, place), chosen, reading))
+            if found:
+                _, chosen, ((change, _, _, or_copies), spans, word, before) = min(found, key=lambda x: x[0])
+                word = "copies" if or_copies and word in ("", "same", "order", "sheared", "moved") else word
+                if before and (nearly or largest(spans - sides) < 1.0e-9 * longest and largest(change - np.eye(3)) < 1.0e-9):
+                    return dict(info), "moved" if nearly else word, chosen
+                return changed(change, spans, number), "moved" if nearly else word, chosen
     for number in numbers:
-        parts = sides / number
-        if np.all(np.abs(given[: len(sides)] - parts) < 1.0e-9 * longest) and np.all(np.abs(now - away) < 1.0e-9 * longest):
-            return dict(info), ""
-        ways: List[Tuple[int, int, float, bool, np.ndarray, np.ndarray]] = []  # (rank, choice, misfit, other copies, periods, change of the steps)
-        strange = False  # sites that fit only if they are in another unit: then no other copies are assumed at all
-        for choice, some in enumerate(choices if known else ()):
-            for image in _images_of_periods(parts, some, 3.0e-2 * longest):  # a percent and more: few digits must not hide the lattice as it was
-                for other_copies, sites in ((False, now), (True, in_its_copies(number * image))):
-                    change, misfit = _turned(np.vstack((parts, away)), np.vstack((image, sites)), cell, longest)
-                    as_before = bool(np.all(np.abs(image - parts) < 3.0e-2 * longest))
-                    if misfit < 3.0e-2 and in_another_unit(change, number * image):
-                        strange = True
-                    elif misfit < 3.0e-2:
-                        in_order = bool(np.all(np.abs(image - some) < 1.0e-2 * longest * unit_of(change)))
-                        # the same list as before; the same periods, with the sites in their places; the list of the cell, turned; whatever else fits
-                        rank = 0 if as_before and in_order else 1 if as_before and not other_copies else 2 if in_order else 3 if as_before else 4 + other_copies
-                        ways.append((rank, choice, misfit, other_copies, image, change))
-                        break
-        stretched: List[Tuple[float, np.ndarray, np.ndarray]] = []  # (misfit, periods, change of the steps) of the list of the cell, in its order
-        for some in choices if known else ():
-            change, left = _stretched(np.vstack((parts, away)), np.vstack((some, in_its_copies(number * some))))
-            if np.max(np.abs(left)) < 1.0e-2 * longest * unit_of(change) and not in_another_unit(change, number * some):
-                stretched.append((float(np.max(np.abs(left))) / (longest * unit_of(change)), some, change))
-        ways = [way for way in ways if not (strange and way[3])]
-        best = min((way[2] for way in ways), default=1.0)
-        ways = sorted((way for way in ways if way[2] < 3.0 * best + 1.0e-3), key=lambda way: way[:3])
-        better = bool(ways) and ways[0][0] > 3 and any(ways[0][2] > 3.0 * x[0] + 1.0e-3 for x in stretched)  # than a turned one in another order
-        noted = [*(info.get("explicit_bonds") or ()), *(info.get("bonds_to_own_copies") or ())]
-        if ways and ways[0][2] < 1.0e-2 and not better:
-            rank, _, _, needed, image, change = ways[0]
-            rivals = [way[5] for way in ways[1:] if rank and (way[0] == 2 or needed or not way[3])]  # other copies that nothing asks for are no doubt
-            doubt = any(_other_bonds(noted, change, x, 1.0e-2 * float(np.linalg.norm(change)) * longest) for x in rivals)
-            word = ("order" if rank == 2 else "turn") if doubt else ""
-            change, _ = _stretched(np.vstack((parts, away)), np.vstack((image, in_its_copies(number * image) if needed else now)))  # also by less than a percent
-            if np.all(np.abs(image - parts) < 1.0e-9 * longest) and np.all(np.abs(change - np.eye(3)) < 1.0e-9):
-                return dict(info), word
-            return changed(change, number * image), word
-        if stretched:
-            _, some, change = min(stretched, key=lambda x: float(np.linalg.cond(x[2])))  # of more vectors than periods, those that are stretched least
-            shown = np.linalg.matrix_rank(away, tol=1.0e-6 * longest) == np.linalg.matrix_rank(np.vstack((parts, away)), tol=1.0e-6 * longest)
-            return changed(change, number * some), "turn" if better else "" if shown else "order"
-    for number in numbers:
-        for some in choices:
-            whole = np.rint(sides / number @ np.linalg.pinv(some))
-            if np.all(np.abs(whole @ some - sides / number) < 1.0e-2 * longest) and abs(abs(float(np.linalg.det(whole))) - 1.0) < 1.0e-6:
-                return dict(info), "moved" if known else ""
-    for number in numbers:
-        for some in choices if known and len(sides) else ():
-            change, left = _stretched(np.vstack((sides / number, away)), np.vstack((some, in_its_copies(number * some))))
-            if np.max(np.abs(left @ np.linalg.pinv(number * some / counts[wraps]))) < 0.1 and not in_another_unit(change, number * some):
-                return changed(change, number * some), "moved"
-    return None, ""
+        for chosen in choices:
+            if sums(sides / number, given[list(chosen)], 1.0e-2 * longest) is not None:
+                return dict(info), "moved" if known else "", chosen
+    return None, "", ()
 
 
 def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequence[Tuple[int, int]]) -> Tuple[Dict[str, Any] | None, List[Tuple[str, bool]]]:
@@ -513,15 +538,19 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
         return dict(before), []
     key = next((k for k in ("periodic_vectors", "lattice_vectors") if notes.get(k) is not None), None)
     noted = [(float(n) * np.asarray(v)).tolist() for v, n, b in zip(before["bravais_vectors"], before["shape"], before["bc"]) if b == "periodic"]
-    vectors, pairs = noted if key is None else notes[key], {frozenset(map(int, bond[:2])) for bond in before.get("explicit_bonds") or ()}
+    listed = [(k, v) for k, v in enumerate(noted if key is None else notes[key], start=1) if np.any(np.asarray(v, dtype=np.float64))]  # zeros: no period
+    vectors, pairs = [v for _, v in listed], {frozenset(map(int, bond[:2])) for bond in before.get("explicit_bonds") or ()}
     told: List[Tuple[str, bool]] = []
     if len(vectors) > len(noted) and pairs and any(frozenset(pair) not in pairs for pair in joined):
-        cell, word = None, ""  # a bond that was added can lead along a period that the lattice did not have
+        cell, word, used = None, "", ()  # a bond that was added can lead along a period that the lattice did not have
     else:
-        cell, word = unit_cell_with_periods(before, positions, vectors, or_of_one_cell=key == "lattice_vectors")
+        cell, word, used = unit_cell_with_periods(before, positions, vectors, or_of_one_cell=key == "lattice_vectors")
     if cell is not None and len(vectors) > len(noted):
         free_ends = any(b != "periodic" and n > 1 for b, n in zip(before["bc"], before["shape"]))
-        text = f"metadata[{key!r}] has more vectors than this lattice has periods. No bond leads along the others, and they are not used."
+        text = (
+            f"metadata[{key!r}] has more vectors than this lattice has periods: these are taken from the vectors {[listed[k][0] for k in used]} of the list "
+            "(1 is the first one). No bond leads along the others, and they are not used."
+        )
         told.append((text, free_ends and key == "periodic_vectors"))
     elif cell is None and key == "lattice_vectors":
         cell = before
@@ -549,9 +578,18 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
                 "another way, give its periods as metadata['periodic_vectors'] as well."
             )
             told.append((text, False))
-    if word == "order" and key is not None:
+    if word in ("order", "far") and key is not None:
         text = (
-            f"The site positions do not show how this lattice was turned or stretched. metadata[{key!r}] were taken in the order of the vectors of its unit cell."
+            "The site positions alone do not show how this lattice was turned or stretched. "
+            f"metadata[{key!r}] were taken in the order of the vectors of its unit cell."
+            + " This makes a cell of another form. Are they in that order?" * (word == "far")
+        )
+        told.append((text, word == "far"))
+    elif word == "same" and key is not None:
+        text = (
+            f"metadata[{key!r}] are those of the unit cell (metadata['unit_cell_info']) in another order, with other signs or as sums, and the sites are in the "
+            "places that they had: each bond leads to the same copy of its site as before. If the lattice was turned onto itself, give the vectors in the order "
+            "of those of the unit cell."
         )
         told.append((text, False))
     elif word == "turn" and key is not None:
@@ -561,6 +599,13 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
             "cell, or make the lattice again with CrystalSpinGraph.from_unit_cell."
         )
         told.append((text, True))
+    elif word in ("copies", "sheared", "sheared far"):
+        text = (
+            "The sites fit the unit cell (metadata['unit_cell_info']) if it was "
+            + ("sheared, and with much less strain if some of them are written in other copies" if word == "copies" else "stretched or sheared")
+            + ". They were taken as they are given. If this is not meant, give them in the copies that the unit cell has."
+        )
+        told.append((text, word != "sheared"))
     elif word and noted:  # without periods the steps of the bonds are those between the sites
         text = (
             (
@@ -570,8 +615,9 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
             )
             if key is None
             else (
-                "The site positions are not those of the unit cell (metadata['unit_cell_info']), however it is turned or stretched. Are they in the units of "
-                f"metadata[{key!r}]? Each bond leads to the same copy of its site as before."
+                "The site positions are not those of the unit cell (metadata['unit_cell_info']) with these periods, or they have its form in another unit of length. "
+                f"Are they in the units of metadata[{key!r}], and these in the order of the vectors of the unit cell? Each bond leads to the same copy of its site "
+                "as before."
             )
         )
         told.append((text, True))

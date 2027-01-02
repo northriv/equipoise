@@ -1958,4 +1958,5 @@ def run_lswt_experiment(
         "esr_afmr": esr_res,
         "lswt_spectrum": spec_res,
         "warnings": warnings,
+        "geometry_warnings": list(sp._unused_input_notes),
     }

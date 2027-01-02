@@ -828,7 +828,7 @@ def _read_periods(vectors: Any, positions: np.ndarray, key: str = "periodic_vect
     spans = np.array([np.pad(row, (0, max(0, 3 - row.size))) for row in rows if row.size <= 3]).reshape(-1, 3)
     size = float(np.max(np.abs(spans), initial=0.0))
     if len(spans) < len(rows) or not math.isfinite(size) or (len(spans) and np.linalg.matrix_rank(spans, tol=1.0e-9 * size) < len(spans)):
-        raise ValueError(f"{name} must be independent vectors with one to three finite components, got {[row.tolist() for row in rows]}.")
+        raise ValueError(f"{name} must be independent vectors with one to three finite components, none of them zero, got {[row.tolist() for row in rows]}.")
     if np.any(np.abs(spans[:, columns:]) > 1.0e-9 * size):
         raise ValueError(f"{name} has components that the site positions (with {columns}) do not have, got {[row.tolist() for row in rows]}.")
     spans = spans[:, :columns]
