@@ -56,6 +56,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
+import itertools
 import math
 import time
 from typing import Any, Dict, List, Literal, Mapping, Sequence, Tuple
@@ -273,6 +274,15 @@ class LinearSpinWaveModel:
 
         remarks: List[str] = []
         single = lattice.single_bonds
+        if single is not None and given is not None and add_up_to(single, lattice.bonds):
+            across = np.array([step - pos[v] + pos[u] for u, v, _, step in single]).reshape(-1, 3)
+            whole = np.rint(across @ np.linalg.pinv(periods)) @ periods if len(periods) else 0.0
+            if np.any(np.abs(across - whole) > 1.0e-3 * float(np.max(np.abs(periods), initial=np.max(np.abs(across), initial=0.0)))):
+                single = None
+                remarks.append(
+                    "The bonds of this lattice do not lead to copies of its sites by the given periodic_vectors. Each one is taken to the nearest copy by "
+                    "these periods, which can be another one for bonds longer than half the lattice."
+                )
         if single is None or not add_up_to(single, lattice.bonds):
             single = _bonds_to_the_nearest_copies(lattice.bonds, pos, periods)
             shares = Counter((u, v) for u, v, _, _ in single)
@@ -365,6 +375,7 @@ class LinearSpinWaveModel:
             inst.remarks.append(
                 "The bonds of this lattice are not those of its unit cell any more. Each one is taken to the nearest copy of its site, which can be "
                 "another one for bonds longer than half the lattice."
+                + " Those from a site to its own copy, which no list of bonds has, are left out." * bool(cell.get("bonds_to_own_copies"))
             )
         elif isinstance(cell, Mapping) and "bonds_to_own_copies" not in cell and any(
             int(n) == 1 and _is_periodic(b) for n, b in zip(cell["shape"], cell["bc"])
@@ -1237,6 +1248,11 @@ class LinearSpinWaveModel:
         has_flat_zero_band = bool(bw > 1.0e-9 and np.any(branch_max <= 1.0e-5 * bw))
         ord_t0 = np.asarray(spec["ordered_spin_length_t0"], dtype=np.float64)
         ord_mean: float | None = None if has_flat_zero_band else float(np.mean(ord_t0))
+        lost = float(np.max(np.asarray(spec["spin_contraction_delta_S_T"]) / self.spin_lengths))
+        no_order = [
+            f"The spin waves at {float(temperature_K):g} K take away {lost:.3g} times the length of a spin. There is no order at this temperature, and "
+            "linear spin-wave theory does not hold."
+        ] * (not has_flat_zero_band and spec["one_over_s_order_valid"] and lost >= 1.0)
         return {
             "n_grid": ng,
             "shift": float(shift),
@@ -1251,7 +1267,7 @@ class LinearSpinWaveModel:
             "one_over_s_order_valid": (False if has_flat_zero_band else spec["one_over_s_order_valid"]),
             "dynamically_stable": spec["dynamically_stable"],
             "omega_range_meV": [float(np.min(omegas)), bw] if omegas.size > 0 else [],
-            "warnings": spec["warnings"],
+            "warnings": spec["warnings"] + no_order,
         }
 
     def solve_esr_afmr_modes(
@@ -1897,8 +1913,12 @@ def run_lswt_experiment(
         coarse, avg = (
             model.compute_brillouin_zone_ground_state(spin_dirs=n_dirs, n_grid=n_g) for n_g in (n_mesh // 2, n_mesh)
         )
+        # the centre, corners and edges of the zone, where many modes have their lowest or highest energy
+        ends = np.array(list(itertools.product((0.0, 1.0 / 3.0, 0.5, 2.0 / 3.0), repeat=dim_bz))) @ (2.0 * math.pi * np.linalg.pinv(model.lattice_vectors).T)
+        mesh_energies = np.append(avg["omega_range_meV"], model.solve_spectrum(ends, spin_dirs=n_dirs)["omegas_meV"])
     else:
         avg = coarse = model.solve_spectrum(np.zeros((1, 3)), spin_dirs=n_dirs)
+        mesh_energies = np.ravel(avg["omegas_meV"])
     warnings = [w for w in warnings if not w.startswith("1/S quantum spin contraction")]
     warnings += [w for w in avg["warnings"] if w not in warnings]
     delta_s = None if avg["ordered_spin_length_t0"] is None else model.spin_lengths - np.asarray(avg["ordered_spin_length_t0"])
@@ -1916,10 +1936,8 @@ def run_lswt_experiment(
     n_sub = float(model.num_sublattices)
     esr_res = model.solve_esr_afmr_modes(spin_dirs=n_dirs)
     omegas_arr = np.asarray(spec_res["omegas_meV"], dtype=np.float64)
-    # The mesh tells what the wave vectors of the spectrum do not reach.
-    seen = [omegas_arr.ravel(), *(np.ravel(avg[k]) for k in ("omegas_meV", "omega_range_meV") if k in avg)]
-    min_gap = float(np.min(np.concatenate(seen), initial=np.inf if any(x.size for x in seen) else 0.0))
-    max_bw = float(np.max(np.concatenate(seen), initial=0.0))
+    seen = np.append(omegas_arr, mesh_energies)  # the mesh tells what the wave vectors of the spectrum do not reach
+    min_gap, max_bw = float(np.min(seen, initial=np.inf if seen.size else 0.0)), float(np.max(seen, initial=0.0))
     unit = model.energy_scale_meV
 
     return {

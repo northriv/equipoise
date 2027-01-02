@@ -281,7 +281,8 @@ def outcome(base: dict, more: dict, reference: tuple[float, str]) -> str:
             energy = run_experiment(spec, solver="ed", compute_gap=False)["observables"]["energy"]
         except ValueError:
             return "refused"
-    told = any(label in str(w.message) and "not used" in str(w.message) for w in seen for label in labels)
+    notes = ("not used", "adds no bonds")  # the second one: a periodic boundary of a list of bonds
+    told = any(label in str(w.message) and any(note in str(w.message) for note in notes) for w in seen for label in labels)
     if abs(energy - reference[0]) > 1.0e-9 * max(1.0, abs(reference[0])):
         return "acts, but is named as ignored" if told else "acts"
     return "named" if told else ("displayed" if spec.rendered_hamiltonian_formula() != reference[1] else "dropped")

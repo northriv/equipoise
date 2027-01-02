@@ -908,19 +908,54 @@ class SpinModelSpec:
                 extra_input_notes.append(bc_note)
                 warnings.warn(bc_note, UserWarning, stacklevel=2)
             self.bc_x, self.bc_y = "periodic", "periodic"
+        for key in ("periodic_vectors", "lattice_vectors") if self.is_custom_spin_lattice else ():
+            vectors = self.metadata.get(key)
+            try:
+                _ = [np.asarray(v, dtype=np.float64) for v in (() if vectors is None else vectors)]
+            except (TypeError, ValueError):
+                raise ValueError(f"metadata[{key!r}] must be a list of vectors, got {vectors!r}.") from None
         unit_cell = self.metadata.get("unit_cell_info") if self.is_custom_spin_lattice and self.site_positions is not None else None
-        if isinstance(unit_cell, Mapping) and unit_cell.get("explicit_bonds") and len(unit_cell.get("cell_coords") or ()) == len(self.site_positions):
-            from .lattice_graph import noted_bonds
+        if isinstance(unit_cell, Mapping) and len(unit_cell.get("cell_coords") or ()) == len(self.site_positions):
+            from .lattice_graph import noted_bonds, unit_cell_with_periods
 
-            if noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(np.max(np.abs(unit_cell["bravais_vectors"]))):
+            key = next((k for k in ("periodic_vectors", "lattice_vectors") if self.metadata.get(k) is not None), None)
+            own_copies = bool(unit_cell.get("bonds_to_own_copies"))
+            if key is not None:
+                unit_cell = unit_cell_with_periods(unit_cell, self.site_positions, self.metadata[key], or_of_one_cell=key == "lattice_vectors")
+                self.metadata["unit_cell_info"] = unit_cell
+            if unit_cell is None:
+                import warnings
+
+                del self.metadata["unit_cell_info"]
+                period_note = (
+                    f"metadata[{key!r}] are not the periods of the unit cell that this lattice was made of (metadata['unit_cell_info']). They are used "
+                    "all the same: each bond leads to the nearest copy of its site, which can be another one for bonds longer than half the lattice. "
+                    + "Those from a site to its own copy, which no list of bonds has, are left out. " * own_copies
+                    + "CrystalSpinGraph.from_unit_cell notes where each bond leads."
+                )
+                extra_input_notes.append(period_note)
+                warnings.warn(period_note, UserWarning, stacklevel=2)
+            elif unit_cell.get("explicit_bonds") and noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(
+                np.max(np.abs(unit_cell["bravais_vectors"]))
+            ):
                 import warnings
 
                 place_note = (
                     "The site positions are not those of the unit cell (metadata['unit_cell_info']), whose periods are kept. If all sites were turned "
-                    "or are in another unit, make the lattice again with CrystalSpinGraph.from_unit_cell."
+                    "or are in another unit, give their periods as metadata['periodic_vectors'] as well, or make the lattice again with "
+                    "CrystalSpinGraph.from_unit_cell."
                 )
                 extra_input_notes.append(place_note)
                 warnings.warn(place_note, UserWarning, stacklevel=2)
+        if _periods_are_only_named(self):
+            import warnings
+
+            ring_note = (
+                f"boundary={self.boundary!r} adds no bonds to a list of bonds. It only says that some of them lead to copies of the cluster, whose periods "
+                "belong into metadata['periodic_vectors']."
+            )
+            extra_input_notes.append(ring_note)
+            warnings.warn(ring_note, UserWarning, stacklevel=2)
         if self.family in ("kitaev_honeycomb", "kitaev_heisenberg", "jkgamma_j3", "toric_code_2d", "hyperhoneycomb_3d"):
             for k_n in ("n_sites", "num_spins"):
                 if getattr(self, k_n) is not None and int(getattr(self, k_n)) != self.P:
@@ -2253,6 +2288,8 @@ class SpinModelSpec:
         meta = self.metadata if isinstance(self.metadata, Mapping) else {}
         names = ("energy_unit", "operator_dictionary", "B_cubic_T", "periodic_vectors", "lattice_vectors")
         notes = {key: meta[key] for key in names if meta.get(key) is not None}
+        if self.is_custom_spin_lattice and self.boundary is not None and not _knows_its_periods(self):
+            notes["boundary"] = self.boundary
         noted = noted_g_tensors(meta)
         if noted is None or noted.ndim == 2:
             tensors = self.moment_g_tensor()
@@ -4131,6 +4168,17 @@ def _boundary_parts(boundary: str) -> Dict[str, str]:
     return {"bc_x": "periodic" if ring else "open", "bc_y": "periodic" if ring or b == "cylinder" else "open"}
 
 
+def _knows_its_periods(spec: SpinModelSpec) -> bool:
+    """Whether the metadata of a lattice from a list of bonds have its periods (which can be none)."""
+    return any(spec.metadata.get(key) is not None for key in ("unit_cell_info", "periodic_vectors", "lattice_vectors"))
+
+
+def _periods_are_only_named(spec: SpinModelSpec) -> bool:
+    """Whether the `boundary` of a list of spin bonds says that it is periodic, and nothing gives its periods."""
+    periodic = spec.is_custom_spin_lattice and spec.boundary is not None and "periodic" in _boundary_parts(spec.boundary).values()
+    return periodic and not _knows_its_periods(spec)
+
+
 def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
     """Explicit inputs that `spec` does not use, other than uniform couplings: fillings, sizes, boundaries, positions, `metadata`."""
     fam, meta = spec.family, spec.metadata
@@ -4163,6 +4211,11 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
     keeps_sz = not (in_plane and (tj or spec.is_spin1))  # else the solvers take all S^z together
     empty_list = spec.is_custom_spin_lattice and not spec.custom_bonds and n_count is None  # then `l1` is the number of sites
     no_ring = graph or (spec.is_impurity and spec.P < 8)  # a list contains the bonds across the boundary; a bath needs three sites for a ring
+    ends = ["open", "open"]  # of a list; a lattice with known periods has others
+    if spec.is_custom_spin_lattice:
+        unit_cell, periods = meta.get("unit_cell_info"), meta.get("periodic_vectors")
+        known = list(unit_cell.get("bc") or ()) if isinstance(unit_cell, Mapping) else ["periodic"] * len(() if periods is None else periods)
+        ends = [*known, *ends[len(known):]]
     used = {
         "n_up": electrons and not spinless_graph,
         "n_down": electrons and not spinless_graph,
@@ -4203,9 +4256,9 @@ def _unused_settings(spec: SpinModelSpec, given: set[str]) -> List[str]:
         "l1": (not graph or empty_list) and not tilted and not (chain and n_count is not None and int(n_count) != spec.l1),
         "l2": not graph and not tilted and (spec.l2 == 1 or not (chain or tj_chain)),
         "l3": fam == "hyperhoneycomb_3d" or spec.l3 == 1 or (layers and spec.n_layers in (None, spec.l3)),
-        "bc_x": spec.bc_x == "open" or not no_ring,
-        "bc_y": spec.bc_y == "open" or not graph,
-        "boundary": (spec.bc_x, spec.bc_y) == ("open", "open") or not no_ring,
+        "bc_x": spec.bc_x == ends[0] == "open" or not no_ring,
+        "bc_y": spec.bc_y == ends[1] == "open" or not graph,
+        "boundary": {spec.bc_x, spec.bc_y, *ends} == {"open"} or not no_ring or _periods_are_only_named(spec),
     }
     unused = [
         f"{name}={getattr(spec, name)!r}"

@@ -432,7 +432,7 @@ def _extract_spin_half_bonds_and_positions(
         known = cg.single_bonds
         if known is None:
             periods, unknown, question = _periods_in_space(sp)
-            known = to_the_nearest_copies(cg.bonds, pos3_full, periods)
+            known = to_the_nearest_copies(cg.listed_bonds, pos3_full, periods)
             in_a_row = np.linalg.matrix_rank(pos3_full - pos3_full[0], tol=1.0e-6 * max(1.0, float(np.ptp(pos3_full)))) < 2
             for_directions = for_directions and not in_a_row  # there all bonds have the same direction
             if question and for_directions:
@@ -2101,6 +2101,10 @@ def compute_rixs_spectrum(
     The polarizations `eps_in` and `eps_out` are on the axes of the spins (the spin flip is that along `eps_out^* x eps_in`), `q_vectors` on those
     of the site positions. For the Kitaev models these are the cubic axes and the axes a, b, c* of the layer: `jkgamma.CRYST_TO_CUBIC_MATRIX`
     turns the second into the first.
+
+    The core hole changes every bond of its site by the part `core_exchange_mod_alpha` of its coupling or, if it is given, by the energy
+    `-core_hole_potential_meV`, whatever the coupling is. In a list of bonds (`custom_bonds`) each entry is one bond: two bonds of a small periodic
+    cluster between the same two sites are two entries, and the exchange and the DM vector of one bond belong in one entry.
     """
     t0 = time.perf_counter()
     sp, p, e_scale, pos3, bonds = _extract_spin_half_bonds_and_positions(model, energy_unit=energy_unit)
@@ -2171,6 +2175,19 @@ def compute_rixs_spectrum(
     use_pot_meV = core_hole_potential_meV is not None
     pot_meV_val = float(core_hole_potential_meV) if use_pot_meV else 0.0
     alpha_c = float(core_exchange_mod_alpha)
+    graph = sp.to_spin_graph() if use_pot_meV and sp.family == "custom_spin_lattice" else None
+    if graph is not None and graph.single_bonds is None:
+        strengths: Dict[Tuple[int, int], List[float]] = {}
+        for u, v, j_mat, _ in graph.listed_bonds:
+            strengths.setdefault((u, v), []).append(float(np.linalg.norm(j_mat)))
+        unlike = sum(max(x) > (1.0 + 1.0e-6) * min(x) for x in strengths.values())
+        if unlike:
+            warnings.warn(
+                f"The list of bonds has different ones between the same two sites ({unlike} pairs). Each of them gets the core-hole potential. Parts of "
+                "one bond, as its exchange and its DM vector, belong in one entry of the list.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     # Dipole polarization weights (Ament et al., RMP 83, 705 (2011); Halasz et al., PRL 117, 127203 (2016)):
     #   SC (`Delta S = 0`): `w_SC = w_0 * (eps_out^* . eps_in)`

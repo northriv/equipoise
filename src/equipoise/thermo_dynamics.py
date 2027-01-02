@@ -688,7 +688,8 @@ def _lattice_of_own_positions(
     if notes.get("periodic_vectors") is not None:
         spans = _read_periods(notes["periodic_vectors"], positions)
         return _Lattice(sites, spans, (True,) * len(spans), _doubt_about_periods(spans, positions, ends), positions)
-    if not len(ends):
+    said = getattr(spec, "boundary", None)
+    if not len(ends) or (said is not None and "periodic" not in _boundary_parts(said).values()):  # the user says that the ends are free
         return _Lattice(sites, positions=positions)
     along = ends[0] / np.linalg.norm(ends[0])
     x = np.sort(positions @ along)
@@ -850,7 +851,10 @@ def _doubt_about_periods(periods: np.ndarray, positions: np.ndarray, ends: np.nd
         seen = f"{long} of its bonds are as long as the cluster and do not lead to a nearer copy"
     else:
         return ""
-    return f"With the periods of this cluster in metadata['periodic_vectors'] {seen}. Are they in the units of the site positions?"
+    return (
+        f"With the periods of this cluster in metadata['periodic_vectors'] {seen}. Are they in the units of the site positions? "
+        "(They can be right if the sites are written in different copies of the cluster.)"
+    )
 
 
 def _strengths_of_own_bonds(spec: Any) -> List[Tuple[int, int, float]]:

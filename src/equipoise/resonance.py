@@ -2396,6 +2396,9 @@ def evaluate_lswt_stray_field_t1_rate(
     the site positions. Of a crystal with a third period one period below the sensor counts, as in `evaluate_defect_relaxometry_and_nmr_bridge`:
     the correlations between its sites are the mean over q_z (`n_qz_effective` values) if bonds join it to the next period. Any basis vectors of the
     lattice give the same rate. More layers count in a model with a larger magnetic cell across the plane.
+
+    The wave vectors in the plane follow the distance (`n_q_1bz` is the least number along a side of the zone), not the width of the lines: lines that
+    are narrower than the steps of the energy from one wave vector to the next (far below the default `sigma_magnon_meV`) need a larger `n_q_1bz`.
     """
     d_A = _above_zero(standoff_distance_angstrom, "standoff_distance_angstrom")
     a_scale = _above_zero(lattice_scale_angstrom, "lattice_scale_angstrom")
@@ -2420,6 +2423,8 @@ def evaluate_lswt_stray_field_t1_rate(
     thickness = float(abs(crystal.spans[~flat][0, 2])) if len(lv) > 2 else 0.0
     least = 0.5 * thickness if thickness else 1.0e-2 * float(np.linalg.norm(a1_A)) / a_scale
     across = [b for b in lswt_model.bonds if abs(float(b.delta_pos[2] - places[b.v, 2] + places[b.u, 2])) > least]  # from one period to the next one
+    if not thickness:  # the bonds of a model with two periods need no height: that of their sites is known
+        across = [b for b in across if b.delta_pos[2] != 0.0]
     if across and not thickness:
         raise ValueError("Bonds of the model lead across its plane: give their period across it in `lattice_vectors`, and the heights of all sites.")
 
@@ -2523,7 +2528,17 @@ def evaluate_lswt_stray_field_t1_rate(
             some = waves[order[np.searchsorted(share, (np.arange(8) + 0.5) / 8.0 * share[-1])]]
             band = 4.0 * float(np.max(lswt_model.spin_lengths)) * sum(float(np.linalg.norm(b.j_meV, 2)) for b in across)  # at most as wide along q_z
             n_qz = 4 + int(min(1000.0, band / sig_m))
-            coarse, change = at_the_sensor(some, n_qz)[0], 1.0
+            # Modes of a broken symmetry have no energy at q = 0 alone. Are there some that have none anywhere in the plane?
+            anywhere = np.array([[0.31, 0.17], [0.13, 0.42], [0.44, -0.29]]) @ np.array([b1_A, b2_A]) * a_scale
+            ends = np.column_stack([np.repeat(anywhere, 2, axis=0), np.tile([0.0, math.pi / thickness], len(anywhere))])
+            energies = _noise_of_spin_waves(lswt_model, n_dirs, ends, np.ones((len(ends), m_sub)), om, sig_m, float(temperature_K))[1]
+            without_energy = bool(np.max(np.min(energies.reshape(len(anywhere), -1), axis=1)) < 1.0e-6 * np.max(energies))
+            if without_energy:
+                lswt_warns.append(
+                    "Modes of this crystal have no energy for all wave vectors in the plane (at q_z = 0 or at the end of the zone). The rate has no limit: "
+                    f"it grows with the number of values of q_z, {n_qz} here. Such an order is not stable."
+                )
+            coarse, change = at_the_sensor(some, n_qz)[0], 0.0 if without_energy else 1.0
             while change > 1.0e-3 and n_qz < 4000:
                 finer = at_the_sensor(some, 2 * n_qz)[0]
                 change = float(np.max(np.abs(finer - coarse))) / max(1.0e-300, float(np.max(np.abs(finer))))
@@ -3090,22 +3105,25 @@ def _zone_of_a_spectrum(wave_vectors: np.ndarray, lattice_constant: float, site_
     # Only the wave vectors of the list: the sensor sees q with the weight q^2 exp(-2 q d). What part of it belongs to points of the mesh that are missing?
     inverse, reach = np.linalg.inv((v1, v2)), 1.5 * largest_step + 8.0 / distance
     zero, half = -wave_vectors[0] @ inverse, reach * np.linalg.norm(inverse, axis=0) + 1.0
-    missing = 1.0
+    at, missing = np.rint((wave_vectors - wave_vectors[0]) @ inverse).astype(int), 1.0
     if 4.0 * float(np.prod(half)) < 200.0 * (number + 100):  # otherwise the list is only a small part of what the sensor sees
         first, last = (np.floor(x).astype(int) for x in (zero - half, zero + half))
         mesh = np.stack(np.meshgrid(*(np.arange(a, b + 1) for a, b in zip(first, last)), indexing="ij"), axis=-1).reshape(-1, 2)
         lengths = np.linalg.norm(mesh @ np.array((v1, v2)) + wave_vectors[0], axis=1)
         lengths[lengths < 1.0e-3 * largest_step] = 0.0
         seen = lengths**2 * np.exp(-2.0 * distance * (lengths - np.min(lengths[lengths > 0.0])))
-        at = np.rint((wave_vectors - wave_vectors[0]) @ inverse).astype(int)
         width = int(last[1] - first[1]) + 1
         inside = np.all((at >= first) & (at <= last), axis=1)
         in_the_list = np.zeros(len(mesh), dtype=bool)
         in_the_list[(at[inside] - first) @ np.array([width, 1])] = True
         missing = float(np.sum(seen[~in_the_list]) / np.sum(seen))
-    zones = number * step_area * site_area / (4.0 * math.pi * math.pi)  # that the list covers, whatever its form
-    whole = abs(zones - max(1, round(zones))) < 0.02 * zones
-    remark = "" if whole else "The wave vectors of this result do not cover whole Brillouin zones. The rate of the nucleus is the mean over them."
+    no_zero = bool(np.max(np.abs(zero - np.rint(zero))) < 1.0e-2) and not np.any(np.all(at == np.rint(zero), axis=1))
+    in_a_zone = 4.0 * math.pi * math.pi / (step_area * site_area)  # points of the mesh, a whole number if the given area is exact
+    zones, known = (number + no_zero) / in_a_zone, abs(in_a_zone - round(in_a_zone)) < (0.25 if in_a_zone < 250.0 else 1.0e-2)
+    whole = (number + no_zero) % max(1, round(in_a_zone)) == 0 if known else abs(zones - max(1, round(zones))) < 0.02 * zones
+    remark = "The wave vectors of this result have no q = 0, and both rates leave it out." if no_zero else ""
+    if not whole or len(np.unique(at, axis=0)) < number:
+        remark = "The wave vectors of this result do not cover whole Brillouin zones. The rate of the nucleus is the mean over them."
     return _ZoneOfASpectrum(site_area, np.zeros((0, 2)), np.arange(number), missing, step_area, largest_step, remark)
 
 

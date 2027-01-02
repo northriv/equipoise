@@ -770,7 +770,7 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
     def test_parts_of_the_zone(self):
         """
         A list that is only a part of the zone, or has no q = 0, gives other means than the whole one: that is said for the nucleus. The wave vectors of
-        6 x 4 cells in the hexagonal zone are a whole one, in a form that no parallelogram has.
+        6 x 4 cells in the hexagonal zone are a whole one, in a form that no parallelogram has. In a longer list one wave vector counts as well.
         """
         line = 2.0 * math.pi * (np.arange(12) - 6) / 12.0
         whole = np.array([[x, y] for x in line for y in line])
@@ -778,13 +778,19 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
         triangular = np.array([[1.0, 0.0], [0.5, 0.5 * math.sqrt(3.0)]])
         back = 2.0 * math.pi * np.linalg.inv(triangular).T
         copies = np.array([(i, j) for i in (-1, 0, 1) for j in (-1, 0, 1)]) @ back
-        hexagon = np.array([min(copies + np.array([i / 6.0, j / 4.0]) @ back, key=lambda q: round(float(q @ q), 9)) for i in range(6) for j in range(4)])
+        hexagon, longer = (
+            np.array([min(copies + np.array([i / n, j / m]) @ back, key=lambda q: round(float(q @ q), 9)) for i in range(n) for j in range(m)])
+            for n, m in ((6, 4), (12, 6))
+        )
         outside = np.linalg.norm(hexagon, axis=1) > 3.0
+        by_length = longer[np.argsort(np.linalg.norm(longer, axis=1))]  # q = 0 first
         partly = "do not cover whole Brillouin zones"
         for name, q, cell, words in (
             ("whole", whole, np.eye(2), None), ("part", whole[lengths < 0.8 * math.pi], np.eye(2), partly),
             ("no zero", whole[lengths > 1.0e-9], np.eye(2), "have no q = 0"),
             ("hexagon", hexagon, triangular, None), ("part of a hexagon", hexagon[~outside], triangular, partly),
+            ("longer", longer, triangular, None), ("longer, no zero", by_length[1:], triangular, "have no q = 0"),
+            ("longer, zero twice", np.vstack((by_length[:1], by_length)), triangular, partly), ("longer, one missing", by_length[:-1], triangular, partly),
         ):
             with self.subTest(name):
                 steps = cell if cell is not triangular else np.array([*cell, cell[1] - cell[0]])
@@ -1318,6 +1324,51 @@ class TestSpinWavesAboveACrystal(unittest.TestCase):
                 with self.subTest(height=height, side=side):
                     found = self.rate((cell, (places + [0.0, 0.0, height]).tolist(), bonds, (1, 1, 1)), surface_side=side)
                     self.assertAlmostEqual(found["rate_per_s"] / right, 1.0, delta=2.0e-3)
+
+    def test_two_layers_built_by_hand(self):
+        """Two layers with periods in the plane alone: the steps of the bonds between them can have a height or none, the sites have theirs."""
+        plane, places = np.eye(2), np.array([[0.0, 0.0, 0.0], [0.0, 0.0, -1.2]])
+        bonds = [(0, 0, (1, 0, 0), -0.15), (0, 0, (0, 1, 0), -0.15), (1, 1, (1, 0, 0), -0.1), (1, 1, (0, 1, 0), -0.1), (0, 1, (0, 0, 0), -0.2)]
+        right = self.own(plane.tolist(), [0.0, 0.0, 50.0], places, bonds)
+        field = self.FIELD * self.MOMENTS / np.linalg.norm(self.MOMENTS)
+        for name, height in (("with a height", [-1.2]), ("without", [0.0]), ("two components", [])):
+            with self.subTest(name):
+                steps = [(a, b, [*shift[:2], *(height if a != b else [0.0] * len(height))], j * np.eye(3)) for a, b, shift, j in bonds]
+                model = eq.LinearSpinWaveModel(2, steps, sublattice_positions=places, lattice_vectors=plane, eff_field_meV=field)
+                self.assertAlmostEqual(self.rate(model)["rate_per_s"] / right, 1.0, delta=2.0e-3)
+
+    def test_modes_without_energy(self):
+        """
+        Modes that have no energy in the whole plane (layers of a kagome antiferromagnet) give no finite rate: that is said, and not searched for a long
+        time. Negative control: a ferromagnet without a field has such a mode at q = 0 alone. Its rate falls with the distance as an own integral does.
+        """
+        words = "have no energy for all wave vectors in the plane"
+        s3, back = math.sqrt(3.0), [(0, 1, (0, 0, 0)), (1, 0, (1, 0, 0)), (0, 2, (0, 0, 0)), (2, 0, (0, 1, 0)), (1, 2, (0, 0, 0)), (2, 1, (-1, 1, 0))]
+        cell, places = np.array([[1.0, 0.0, 0.0], [0.5, 0.5 * s3, 0.0], [0.0, 0.0, 1.2]]), np.array([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.25, 0.25 * s3, 0.0]])
+        steps = [(a, b, shift @ cell + places[b] - places[a], np.eye(3)) for a, b, shift in back] + [(a, a, cell[2], -0.2 * np.eye(3)) for a in range(3)]
+        layers = eq.LinearSpinWaveModel(3, steps, sublattice_positions=places, lattice_vectors=cell)
+        moments = np.array([[math.cos(x), math.sin(x), 0.0] for x in 2.0 * math.pi / 3.0 * np.arange(3)])
+        cube = eq.LinearSpinWaveModel(1, [(0, 0, v, -np.eye(3)) for v in np.eye(3)], sublattice_positions=np.zeros((1, 3)), lattice_vectors=np.eye(3))
+        options = {"lattice_scale_angstrom": 4.0, "temperature_K": 20.0, "probe_omega_meV": 0.01, "sigma_magnon_meV": 0.1, "q_cutoff_factor": 7.0}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            found = resonance.evaluate_lswt_stray_field_t1_rate(layers, moments, 8.0, **options)
+            near, far = (resonance.evaluate_lswt_stray_field_t1_rate(cube, [[0.0, 0.0, 1.0]], d, **options) for d in (100.0, 400.0))
+        self.assertTrue(any(words in text for text in found["warnings"]), found["warnings"])
+        few = 40
+        self.assertLess(found["n_qz_effective"], few)
+        own = []
+        for d in (100.0, 400.0):  # the noise q^2 exp(-2 q d) of a layer, for a mean over the heights q_z of the lines of a ferromagnet
+            q, angle = np.linspace(0.0, 7.0 / d, 141)[1:], (np.arange(8) + 0.5) * math.pi / 16.0
+            x, y = (4.0 * q[:, None] * f(angle) for f in (np.cos, np.sin))
+            plane = 2.0 - np.cos(x) - np.cos(y)
+            along = math.pi * np.linspace(0.0, 1.0, 6001)[1:] ** 3  # denser near q_z = 0
+            energy = plane[..., None] + 1.0 - np.cos(along)
+            lines = np.exp(-0.5 * ((0.01 - energy) / 0.1) ** 2) + (np.exp(-0.5 * ((0.01 - energy) / 0.1) ** 2) + np.exp(-0.5 * ((0.01 + energy) / 0.1) ** 2)) / np.expm1(energy / (KB * 20.0))
+            mean = np.mean(np.sum(0.5 * (lines[..., 1:] + lines[..., :-1]) * np.diff(along), axis=-1), axis=1)
+            own.append(float(np.sum(q**3 * np.exp(-2.0 * q * d) * mean)) * (q[1] - q[0]))
+        self.assertAlmostEqual(far["rate_per_s"] / near["rate_per_s"] / (own[1] / own[0]), 1.0, delta=2.0e-2)
+        self.assertFalse(any(words in text for text in (*near["warnings"], *far["warnings"])))
 
     def test_antiferromagnet(self):
         """

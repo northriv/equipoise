@@ -328,13 +328,60 @@ def noted_bonds(info: Mapping[str, Any], positions: Any) -> Tuple[List[Tuple[int
     if not noted:
         return [], 0.0
     sides = np.asarray(info["shape"], dtype=np.float64)[:, None] * _three_components(info["bravais_vectors"])
-    periods, places = sides[[b == "periodic" for b in info["bc"]]], _three_components(positions)
+    periods, places = sides[[b == "periodic" for b in info["bc"]]], _three_components(np.asarray(positions, dtype=np.float64).reshape(len(positions), -1))
     steps = _three_components([bond[3] for bond in noted])
     between = np.array([places[int(bond[1])] - places[int(bond[0])] for bond in noted])
     now = between + (np.rint((steps - between) @ np.linalg.pinv(periods)) @ periods if len(periods) else 0.0)
     change = float(np.max(np.abs(now - steps)))
     tensors = (np.asarray(bond[2], dtype=np.float64).reshape(3, 3) for bond in noted)
     return [(int(b[0]), int(b[1]), j, step) for b, j, step in zip(noted, tensors, now if change > 1.0e-9 else steps)], change
+
+
+def unit_cell_with_periods(info: Mapping[str, Any], positions: Any, periods: Sequence[Any], or_of_one_cell: bool = False) -> Dict[str, Any] | None:
+    """
+    The `unit_cell_info` of a lattice for which a user gives `periods`: the same one if they are its own (or those of one cell, if this is allowed),
+    one with all displacements changed alike if the sites and the periods were turned together or are in another unit, and None if they are others.
+    """
+    cell, own = _three_components(info["bravais_vectors"]), _three_components(np.asarray(positions, dtype=np.float64).reshape(len(positions), -1))
+    given = np.array([_three_components(np.ravel(v)) for v in periods], dtype=np.float64).reshape(-1, 3)
+    counts, wraps = np.asarray(info["shape"], dtype=np.float64)[:, None], [b == "periodic" for b in info["bc"]]
+    sides, longest = (counts * cell)[wraps], float(np.max(np.linalg.norm(cell, axis=1)))
+
+    def as_sums(vectors: np.ndarray, within: float) -> np.ndarray | None:
+        """These vectors as sums of the given periods, None if that is no other choice of the same periods."""
+        if len(vectors) != len(given):
+            return None
+        whole = np.rint(vectors @ np.linalg.pinv(given)) if len(given) else np.zeros((0, 0))
+        same = bool(np.all(np.abs(whole @ given - vectors) < within)) and abs(abs(float(np.linalg.det(whole))) - 1.0) < 1.0e-6
+        return whole @ given if same else None
+
+    if not np.all(np.isfinite(given)):
+        return None
+    if or_of_one_cell and as_sums(cell[wraps], 1.0e-2 * longest) is not None:
+        return dict(info)
+    if info.get("sublattices") is None or as_sums(sides, 1.0e-9 * longest) is not None:  # few digits are enough if nothing else is known
+        return dict(info) if as_sums(sides, 1.0e-2 * longest) is not None else None
+    basis = _three_components(info["sublattice_positions"])
+    sites = np.asarray(info["cell_coords"], dtype=np.float64) @ cell + basis[info["sublattices"]]
+    middle, own_middle = np.mean(sites, axis=0), np.mean(own, axis=0)
+    with_periods = [(np.vstack((sides, sites - middle)), np.vstack((given, own - own_middle)))] if len(sides) == len(given) else []
+    for before, after in (*with_periods, (sites - middle, own - own_middle)):
+        # the best rotation or reflection and unit of length, within the plane or the line of the lattice
+        used = np.any(np.abs(np.vstack((before, after, cell))) > 1.0e-9 * longest, axis=0)
+        u, sizes, v = np.linalg.svd(before[:, used].T @ after[:, used])
+        unit = float(np.sum(sizes)) / max(1.0e-300, float(np.sum(before**2)))
+        change = np.diag(np.full(3, unit))
+        change[np.ix_(used, used)] = unit * (u @ v)
+        new_sides = as_sums(sides @ change, 1.0e-2 * unit * longest)
+        if new_sides is None or np.any(np.abs(before @ change - after) > 1.0e-2 * unit * longest):
+            continue
+        new_cell, turned = cell @ change, {}
+        new_cell[wraps] = new_sides / counts[wraps]
+        for key in ("explicit_bonds", "bonds_to_own_copies"):
+            if info.get(key) is not None:
+                turned[key] = [[i, j, tensor, (_three_components(step) @ change).tolist()] for i, j, tensor, step in info[key]]
+        return {**info, "bravais_vectors": new_cell.tolist(), "sublattice_positions": ((basis - middle) @ change + own_middle).tolist(), **turned}
+    return None
 
 
 class CrystalSpinGraph(SpecificationNotes):
@@ -353,6 +400,7 @@ class CrystalSpinGraph(SpecificationNotes):
     """
 
     unit_cell_info: Dict[str, Any] | None = None  # what `from_unit_cell` notes about the crystal
+    _listed: Sequence[Tuple[int, int, np.ndarray, str]] = ()  # the bonds one by one, if the list named some pairs of sites more than once
 
     def __init__(
         self,
@@ -420,6 +468,7 @@ class CrystalSpinGraph(SpecificationNotes):
 
         # Merge duplicate bonds into canonical undirected (u < v) pairs
         merged: Dict[Tuple[int, int], Tuple[np.ndarray, str]] = {}
+        listed: List[Tuple[int, int, np.ndarray, str]] = []
         multiedge_detected = bool(has_periodic_wrap_multiedges)
         for raw_b in bonds:
             u, v, j_mat, kind = parse_spin_bond_entry(raw_b)
@@ -431,6 +480,8 @@ class CrystalSpinGraph(SpecificationNotes):
                 key, mat_add = (u, v), j_mat
             else:
                 key, mat_add = (v, u), j_mat.T
+            if float(np.max(np.abs(mat_add))) > 1.0e-15:
+                listed.append((*key, mat_add, kind))
             if key in merged:
                 multiedge_detected = True
                 old_m, old_k = merged[key]
@@ -454,6 +505,7 @@ class CrystalSpinGraph(SpecificationNotes):
                     else:
                         remapped[(vn, un)] = (jm0.T, k0)
                 merged = remapped
+                listed = [(*sorted((m, n)), j if m < n else j.T, k) for m, n, j, k in ((int(orig_to_mps[u]), int(orig_to_mps[v]), j, k) for u, v, j, k in listed)]
             self.mps_to_orig = mps_to_orig
             self.orig_to_mps = orig_to_mps
             self.bandwidth_stats = bw_stats
@@ -483,6 +535,16 @@ class CrystalSpinGraph(SpecificationNotes):
             for (u, v), (jm, kd) in sorted(merged.items())
             if float(np.max(np.abs(jm))) > 1.0e-15
         ]
+        if len(listed) > len({bond[:2] for bond in listed}):
+            self._listed = sorted(listed, key=lambda bond: bond[:2])
+
+    @property
+    def listed_bonds(self) -> List[Tuple[int, int, np.ndarray, str]]:
+        """
+        The bonds `(u, v, J, kind)` as they were given: a pair of sites that the list names twice has two bonds (in a small periodic cluster they lead
+        to two copies). `bonds` has one sum for each pair.
+        """
+        return list(self._listed) if self._listed and add_up_to(self._listed, self.bonds) else list(self.bonds)
 
     @property
     def single_bonds(self) -> List[Tuple[int, int, np.ndarray, np.ndarray]] | None:
@@ -502,7 +564,7 @@ class CrystalSpinGraph(SpecificationNotes):
 
     def _take_unit_cell(self, info: Mapping[str, Any]) -> None:
         """Keeps what `from_unit_cell` noted about the crystal, with its numbers of the sites changed to those of this graph."""
-        new = {"cell_coords": [list(info["cell_coords"][int(k)]) for k in self.mps_to_orig]} if info.get("cell_coords") is not None else {}
+        new: Dict[str, Any] = {key: [info[key][int(k)] for k in self.mps_to_orig] for key in ("cell_coords", "sublattices") if info.get(key) is not None}
         for key in ("explicit_bonds", "bonds_to_own_copies"):
             if info.get(key) is not None:
                 new[key] = [[int(self.orig_to_mps[int(u)]), int(self.orig_to_mps[int(v)]), j, step] for u, v, j, step in info[key]]
@@ -975,9 +1037,9 @@ class CrystalSpinGraph(SpecificationNotes):
         )
 
     def to_custom_bonds_json(self) -> List[Dict[str, Any]]:
-        """Serializes bonds into compact JSON-safe dicts for `SpinModelSpec.custom_bonds`."""
+        """Serializes bonds into compact JSON-safe dicts for `SpinModelSpec.custom_bonds`. Those of a list stay as many as they were."""
         out: List[Dict[str, Any]] = []
-        for u, v, jm, kd in self.bonds:
+        for u, v, jm, kd in self.bonds if self.unit_cell_info is not None else self.listed_bonds:
             out.append(
                 {
                     "u": int(u),
@@ -1004,6 +1066,7 @@ class CrystalSpinGraph(SpecificationNotes):
             "pinning_field": self.pinning_field,
             "pinning_sublattice": self.pinning_sublattice,
             "cluster_preset": self.label,
+            "boundary": self.spec_metadata.get("boundary"),
             "metadata": self._with_moments(
                 {
                     "custom_label": self.label,
@@ -1012,7 +1075,7 @@ class CrystalSpinGraph(SpecificationNotes):
                     "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
                     "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
                     "unit_cell_info": self.unit_cell_info,
-                    **self.spec_metadata,
+                    **{key: note for key, note in self.spec_metadata.items() if key != "boundary"},
                 }
             ),
         }
@@ -1146,6 +1209,7 @@ class CrystalSpinGraph(SpecificationNotes):
                 "shape": list(shp),
                 "bc": list(bc_norm),
                 "cell_coords": [list(r_tup) for r_tup in cells for _ in range(m_sub)],
+                "sublattices": list(range(m_sub)) * len(cells),
                 "explicit_bonds": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in raw_explicit_bonds],
                 "bonds_to_own_copies": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in to_own_copies],
             }
