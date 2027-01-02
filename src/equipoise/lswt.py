@@ -275,12 +275,13 @@ class LinearSpinWaveModel:
         remarks: List[str] = []
         single = lattice.single_bonds
         if single is not None and given is not None and add_up_to(single, lattice.bonds):
-            across = np.array([step - pos[v] + pos[u] for u, v, _, step in single]).reshape(-1, 3)
+            steps = np.array([step for *_, step in single]).reshape(-1, 3)
+            across = steps - np.array([pos[v] - pos[u] for u, v, _, _ in single]).reshape(-1, 3)
             whole = np.rint(across @ np.linalg.pinv(periods)) @ periods if len(periods) else 0.0
-            if np.any(np.abs(across - whole) > 1.0e-3 * float(np.max(np.abs(periods), initial=np.max(np.abs(across), initial=0.0)))):
+            if np.any(np.abs(across - whole) > 1.0e-3 * float(np.max(np.abs(periods if len(periods) else steps), initial=0.0))):
                 single = None
                 remarks.append(
-                    "The bonds of this lattice do not lead to copies of its sites by the given periodic_vectors. Each one is taken to the nearest copy by "
+                    "The bonds of this lattice do not lead to copies of its sites by the given periods. Each one is taken to the nearest copy by "
                     "these periods, which can be another one for bonds longer than half the lattice."
                 )
         if single is None or not add_up_to(single, lattice.bonds):

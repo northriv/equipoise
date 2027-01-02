@@ -911,58 +911,27 @@ class SpinModelSpec:
         for key in ("periodic_vectors", "lattice_vectors") if self.is_custom_spin_lattice else ():
             vectors = self.metadata.get(key)
             try:
+                if vectors is not None and not hasattr(vectors, "__len__"):
+                    vectors = self.metadata[key] = list(vectors)  # a generator can be read once
                 _ = [np.asarray(v, dtype=np.float64) for v in (() if vectors is None else vectors)]
             except (TypeError, ValueError):
                 raise ValueError(f"metadata[{key!r}] must be a list of vectors, got {vectors!r}.") from None
+            if key == "lattice_vectors" and vectors is not None and self.metadata.get("periodic_vectors") is not None:
+                extra_input_notes.append("metadata['lattice_vectors'] are not used next to metadata['periodic_vectors'].")
         unit_cell = self.metadata.get("unit_cell_info") if self.is_custom_spin_lattice and self.site_positions is not None else None
         if isinstance(unit_cell, Mapping) and len(unit_cell.get("cell_coords") or ()) == len(self.site_positions):
-            from .lattice_graph import noted_bonds, unit_cell_with_periods
+            from .lattice_graph import unit_cell_of_sites
 
-            key = next((k for k in ("periodic_vectors", "lattice_vectors") if self.metadata.get(k) is not None), None)
-            own_copies, doubt = bool(unit_cell.get("bonds_to_own_copies")), ""
-            if key is not None:
-                unit_cell, doubt = unit_cell_with_periods(unit_cell, self.site_positions, self.metadata[key], or_of_one_cell=key == "lattice_vectors")
-                self.metadata["unit_cell_info"] = unit_cell
-            if doubt == "order":
-                extra_input_notes.append(
-                    f"The site positions do not show how this lattice was turned. metadata[{key!r}] were taken in the order of the vectors of its unit cell."
-                )
-            elif doubt:
-                import warnings
-
-                turn_note = (
-                    f"metadata[{key!r}] are in another order, or have other signs, than the vectors of the unit cell (metadata['unit_cell_info']), and the "
-                    "site positions do not show whether the lattice was turned. Some bonds lead to other copies if it was. Give the vectors in the order of "
-                    "those of the unit cell, or make the lattice again with CrystalSpinGraph.from_unit_cell."
-                )
-                extra_input_notes.append(turn_note)
-                warnings.warn(turn_note, UserWarning, stacklevel=2)
-            if unit_cell is None:
-                import warnings
-
+            joined = [_ends(bond) for bond in self.custom_bonds or ()]
+            self.metadata["unit_cell_info"], told = unit_cell_of_sites(self.metadata, self.site_positions, joined)
+            if self.metadata["unit_cell_info"] is None:
                 del self.metadata["unit_cell_info"]
-                period_note = (
-                    f"metadata[{key!r}] are not the periods of the unit cell that this lattice was made of (metadata['unit_cell_info']). They are used "
-                    "all the same: each bond leads to the nearest copy of its site, which can be another one for bonds longer than half the lattice. "
-                    + "Those from a site to its own copy, which no list of bonds has, are left out. " * own_copies
-                    + "CrystalSpinGraph.from_unit_cell notes where each bond leads."
-                )
-                extra_input_notes.append(period_note)
-                warnings.warn(period_note, UserWarning, stacklevel=2)
-            elif (
-                "periodic" in unit_cell["bc"]  # without periods the steps of the bonds are those between the sites
-                and unit_cell.get("explicit_bonds")
-                and noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(np.max(np.abs(unit_cell["bravais_vectors"])))
-            ):
-                import warnings
+            for text, is_warning in told:
+                extra_input_notes.append(text)
+                if is_warning:
+                    import warnings
 
-                place_note = (
-                    "The site positions are not those of the unit cell (metadata['unit_cell_info']), whose periods are kept. If all sites were turned "
-                    "or are in another unit, give their periods as metadata['periodic_vectors'] as well, or make the lattice again with "
-                    "CrystalSpinGraph.from_unit_cell."
-                )
-                extra_input_notes.append(place_note)
-                warnings.warn(place_note, UserWarning, stacklevel=2)
+                    warnings.warn(text, UserWarning, stacklevel=2)
         if _periods_are_only_named(self):
             import warnings
 
