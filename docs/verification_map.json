@@ -3,7 +3,7 @@
  "all_passed": true,
  "num_passed": 30,
  "num_total": 30,
- "total_elapsed_s": 167.9452,
+ "total_elapsed_s": 511.9841,
  "items": [
   {
    "suite": "kitaev_representations",
@@ -19,16 +19,16 @@
    "measured_discrepancy": 2.0258905664150006e-11,
    "tolerance": 1e-06,
    "passed": true,
-   "elapsed_s": 8.7843,
+   "elapsed_s": 24.2966,
    "details": {
     "gs_err_per_spin": 2.0258905664150006e-11,
-    "thermo_err": 1.1102230246251565e-16,
-    "quench_err": 8.487399065432511e-15,
-    "vortex_free_twist_energy_err": 5.329070518200751e-15,
-    "hyperhoneycomb_spectrum_err": 3.9968028886505635e-15,
-    "kitaev_vortex_free_e0_per_cell_36x36": -1.5746066178679405,
-    "thermal_hall_kappa_xy_over_kappa0_T0p02": 0.5,
-    "bott_index_12x12": 1.0000000000000033
+    "thermo_err": 8.881784197001252e-16,
+    "quench_err": 5.243324294702129e-14,
+    "vortex_free_twist_energy_err": 8.881784197001252e-15,
+    "hyperhoneycomb_spectrum_err": 3.552713678800501e-15,
+    "kitaev_vortex_free_e0_per_cell_36x36": -1.574606617867942,
+    "thermal_hall_kappa_xy_over_kappa0_T0p02": 0.49999999999999994,
+    "bott_index_12x12": 1.0000000000000044
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -81,7 +81,7 @@
     },
     {
      "name": "flux_sectors_u_vs_majorana",
-     "measured": 1.1102230246251565e-16,
+     "measured": 8.881784197001252e-16,
      "tolerance": 1e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -104,7 +104,7 @@
     },
     {
      "name": "flux_sectors_quench_vs_majorana",
-     "measured": 8.487399065432511e-15,
+     "measured": 5.243324294702129e-14,
      "tolerance": 1e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -127,7 +127,7 @@
     },
     {
      "name": "vortex_free_twist_energy",
-     "measured": 4.440892098500626e-16,
+     "measured": 7.401486830834377e-16,
      "tolerance": 1e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -150,11 +150,11 @@
     },
     {
      "name": "hyperhoneycomb_real_space_vs_bloch_spectrum",
-     "measured": 3.9968028886505635e-15,
-     "tolerance": 3.1e-10,
+     "measured": 3.552713678800501e-15,
+     "tolerance": 3.1000000000000007e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 3.1,
+     "signal_scale": 3.1000000000000005,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -194,7 +194,7 @@
     },
     {
      "name": "vortex_free_e0_per_cell_vs_kitaev2006",
-     "measured": 6.617867940539313e-06,
+     "measured": 6.617867942093625e-06,
      "tolerance": 5e-05,
      "passed": true,
      "reference_kind": "literature",
@@ -215,7 +215,7 @@
     },
     {
      "name": "thermal_hall_low_t_vs_half_quantum",
-     "measured": 0.0,
+     "measured": 5.551115123125783e-17,
      "tolerance": 5e-09,
      "passed": true,
      "reference_kind": "analytic",
@@ -236,7 +236,7 @@
     },
     {
      "name": "thermal_hall_chern_vs_real_space_bott_index",
-     "measured": 3.3306690738754696e-15,
+     "measured": 4.551914400963142e-15,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -272,7 +272,7 @@
    "measured_discrepancy": 0.0,
    "tolerance": 1e-11,
    "passed": true,
-   "elapsed_s": 1.2494,
+   "elapsed_s": 3.2641,
    "details": {
     "clifford_branches": 11520.0,
     "clifford_distinct_states": 60.0,
@@ -386,18 +386,18 @@
    "measured_discrepancy": 3.33333360913457e-11,
    "tolerance": 1e-08,
    "passed": true,
-   "elapsed_s": 6.4412,
+   "elapsed_s": 18.316,
    "details": {
     "golinelli1994_e0_abs_err": [
-     3.694822225952521e-13,
-     9.57456336436735e-13
+     3.7481129311345285e-13,
+     9.841016890277388e-13
     ],
     "golinelli1994_gap_abs_err": [
-     2.7133850721838826e-13,
-     3.9879211044535623e-13
+     2.802202914153895e-13,
+     3.7569947153315297e-13
     ],
-    "white_huse1993_e0_estimate": -1.4014809500083727,
-    "white_huse1993_e0_error_bar": 1.4989363012141155e-05
+    "white_huse1993_e0_estimate": -1.4014809500083736,
+    "white_huse1993_e0_error_bar": 1.4989363016137958e-05
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -471,7 +471,7 @@
     },
     {
      "name": "heisenberg_ring_e0_vs_golinelli1994",
-     "measured": 9.57456336436735e-13,
+     "measured": 9.841016890277388e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "literature",
@@ -492,7 +492,7 @@
     },
     {
      "name": "heisenberg_ring_gap_vs_golinelli1994",
-     "measured": 3.9879211044535623e-13,
+     "measured": 3.7569947153315297e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "literature",
@@ -513,12 +513,12 @@
     },
     {
      "name": "heisenberg_bulk_e0_vs_white_huse1993",
-     "measured": 0.2060769777033293,
+     "measured": 0.2060769775891265,
      "tolerance": 1.0,
      "passed": true,
      "reference_kind": "literature",
      "signal_scale": 1.401484038971,
-     "tolerance_to_signal": 1.0695350496568389e-05,
+     "tolerance_to_signal": 1.0695350499420225e-05,
      "weak": false,
      "weak_reasons": [],
      "note": "(E_16 - E_12) / 4 of DMRG Kennedy chains (S = 1/2 end spins), chi = 32; error bar = last step from (E_12 - E_8) / 4; z = |e - E0| / error bar",
@@ -529,7 +529,7 @@
      ],
      "against": [],
      "reference": "White & Huse, PRB 48, 3844 (1993): E0 = -1.401484038971(4) J per site",
-     "error_bar": 1.4989363012141155e-05,
+     "error_bar": 1.4989363016137958e-05,
      "exact_reference": ""
     }
    ]
@@ -546,7 +546,7 @@
    "measured_discrepancy": 0.0,
    "tolerance": 0.0001,
    "passed": true,
-   "elapsed_s": 0.3136,
+   "elapsed_s": 0.3765,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
@@ -634,21 +634,21 @@
     "Krylov_FTLM"
    ],
    "metric_name": "max(|Δu| [meV], |Δχ_zz| [emu/mol]) of the deterministic methods; METTS/FTLM as z-scores; L=12 chain literature extrema",
-   "measured_discrepancy": 3.9826022345534895e-06,
+   "measured_discrepancy": 3.98260260875416e-06,
    "tolerance": 0.005,
    "passed": true,
-   "elapsed_s": 5.6892,
+   "elapsed_s": 17.5621,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "free_xx_exact_u_vs_exact_full",
-     "measured": 7.216449660063518e-16,
-     "tolerance": 4.8617718595407827e-11,
+     "measured": 1.0547118733938987e-15,
+     "tolerance": 4.8617718595407865e-11,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.4861771859540783,
+     "signal_scale": 0.4861771859540786,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -665,11 +665,11 @@
     },
     {
      "name": "free_xx_exact_chi_zz_vs_exact_full",
-     "measured": 1.2836953722228372e-16,
-     "tolerance": 2.611278534982206e-12,
+     "measured": 9.367506770274758e-17,
+     "tolerance": 2.6112785349822025e-12,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.02611278534982206,
+     "signal_scale": 0.026112785349822025,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -686,11 +686,11 @@
     },
     {
      "name": "sector_exact_u_vs_exact_full",
-     "measured": 6.661338147750939e-16,
-     "tolerance": 4.8617718595407827e-11,
+     "measured": 1.2212453270876722e-15,
+     "tolerance": 4.8617718595407865e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4861771859540783,
+     "signal_scale": 0.4861771859540786,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -709,11 +709,11 @@
     },
     {
      "name": "sector_exact_chi_zz_vs_exact_full",
-     "measured": 6.591949208711867e-17,
-     "tolerance": 2.611278534982206e-12,
+     "measured": 2.0816681711721685e-17,
+     "tolerance": 2.6112785349822025e-12,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.02611278534982206,
+     "signal_scale": 0.026112785349822025,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -732,11 +732,11 @@
     },
     {
      "name": "purification_u_vs_exact_full",
-     "measured": 3.9826022345534895e-06,
-     "tolerance": 0.00048617718595407827,
+     "measured": 3.98260260875416e-06,
+     "tolerance": 0.0004861771859540786,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4861771859540783,
+     "signal_scale": 0.4861771859540786,
      "tolerance_to_signal": 0.001,
      "weak": false,
      "weak_reasons": [],
@@ -755,11 +755,11 @@
     },
     {
      "name": "purification_chi_zz_vs_exact_full",
-     "measured": 2.2415911112606823e-06,
-     "tolerance": 2.611278534982206e-05,
+     "measured": 2.2188061034322804e-06,
+     "tolerance": 2.6112785349822026e-05,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.02611278534982206,
+     "signal_scale": 0.026112785349822025,
      "tolerance_to_signal": 0.001,
      "weak": false,
      "weak_reasons": [],
@@ -778,25 +778,25 @@
     },
     {
      "name": "metts_u_vs_exact_full",
-     "measured": 1.3125839529669308,
+     "measured": 1.3125839529669883,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4861771859540783,
-     "tolerance_to_signal": 0.038446917267103316,
+     "signal_scale": 0.4861771859540786,
+     "tolerance_to_signal": 0.038446917267103364,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.26481273230404645,
-       1.3125839529669308,
-       0.1531028629337111
+       0.2648127323039795,
+       1.3125839529669883,
+       0.15310286293369968
       ],
       "standard_error": [
-       0.0011567978729650416,
-       0.003019454960815014,
-       0.003738402809105911
+       0.0011567978729649148,
+       0.0030194549608150083,
+       0.0037384028091059177
       ]
      },
      "weakness": "",
@@ -807,30 +807,30 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": 0.003738402809105911,
+     "error_bar": 0.0037384028091059177,
      "exact_reference": "ED"
     },
     {
      "name": "metts_chi_zz_vs_exact_full",
-     "measured": 1.5973479027269242,
+     "measured": 1.597347902726995,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.02611278534982206,
-     "tolerance_to_signal": 0.08638946502021488,
+     "signal_scale": 0.026112785349822025,
+     "tolerance_to_signal": 0.08638946502021481,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.00770696655773548,
-       0.368025389988286,
-       1.5973479027269242
+       0.007706966557658598,
+       0.36802538998822143,
+       1.597347902726995
       ],
       "standard_error": [
-       0.0004511739113117665,
-       0.00025885663823691424,
-       0.00010103451076550741
+       0.0004511739113117656,
+       0.0002588566382369125,
+       0.00010103451076550619
       ]
      },
      "weakness": "",
@@ -841,30 +841,30 @@
       "ftlm"
      ],
      "reference": "full-2^L Lehmann Gibbs",
-     "error_bar": 0.0004511739113117665,
+     "error_bar": 0.0004511739113117656,
      "exact_reference": "ED"
     },
     {
      "name": "ftlm_krylov_u_vs_sector_exact",
-     "measured": 1.0010246456119913,
+     "measured": 1.001024645611926,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4861771859540776,
-     "tolerance_to_signal": 0.020109628699321595,
+     "signal_scale": 0.4861771859540774,
+     "tolerance_to_signal": 0.020109628699321206,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.5664537482541115,
-       0.26249730378298486,
-       1.0010246456119913
+       0.5664537482547917,
+       0.2624973037828099,
+       1.001024645611926
       ],
       "standard_error": [
-       0.0004977870285028897,
-       0.0007553888867692475,
-       0.0019553685383235063
+       0.00049778702850288,
+       0.0007553888867692222,
+       0.0019553685383234673
       ]
      },
      "weakness": "",
@@ -875,30 +875,30 @@
       "sectors"
      ],
      "reference": "U(1)_Sz sector-resolved exact Gibbs",
-     "error_bar": 0.0019553685383235063,
+     "error_bar": 0.0019553685383234673,
      "exact_reference": "ED"
     },
     {
      "name": "ftlm_krylov_chi_zz_vs_sector_exact",
-     "measured": 0.7306699673775126,
+     "measured": 0.7306699673775362,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.026112785349821994,
-     "tolerance_to_signal": 0.04694911717530075,
+     "signal_scale": 0.026112785349822004,
+     "tolerance_to_signal": 0.046949117175301515,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.48015608810827043,
-       0.6714116998959241,
-       0.7306699673775126
+       0.480156088108286,
+       0.6714116998959271,
+       0.7306699673775362
       ],
       "standard_error": [
-       0.00011782394938536918,
-       0.00024519444383245393,
-       0.00010923439760781996
+       0.00011782394938537258,
+       0.000245194443832458,
+       0.00010923439760782
       ]
      },
      "weakness": "",
@@ -909,7 +909,7 @@
       "sectors"
      ],
      "reference": "U(1)_Sz sector-resolved exact Gibbs",
-     "error_bar": 0.00024519444383245393,
+     "error_bar": 0.000245194443832458,
      "exact_reference": "ED"
     },
     {
@@ -964,20 +964,20 @@
     "Barthel_TFD_MPS"
    ],
    "metric_name": "max(|ΔC_ab(t)|, 0.1·rel_err(1/T1))",
-   "measured_discrepancy": 0.0010196997978213738,
+   "measured_discrepancy": 0.0010196997978522487,
    "tolerance": 0.006,
    "passed": true,
-   "elapsed_s": 0.119,
+   "elapsed_s": 0.4661,
    "details": {
-    "t1_rel_diff": 9.644990302725926e-05,
-    "wightman_diff": 0.0010196997978213738
+    "t1_rel_diff": 9.644990301439684e-05,
+    "wightman_diff": 0.0010196997978522487
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "barthel_tfd_wightman_vs_lehmann",
-     "measured": 0.0010196997978213738,
+     "measured": 0.0010196997978522487,
      "tolerance": 0.006,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1000,7 +1000,7 @@
     },
     {
      "name": "barthel_tfd_moriya_t1_vs_lehmann",
-     "measured": 9.644990302725926e-05,
+     "measured": 9.644990301439684e-05,
      "tolerance": 0.06,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1033,22 +1033,22 @@
     "Stevens_Factor_Tables"
    ],
    "metric_name": "max(rel_Δ(J,K,Γ,Γ') / 1e-2, rel_Δχ_CEF / 1e-4, |p-2| / 0.05, rel_ΔK_JK / 0.025, rel_Δ(α,β,γ)_J / 1e-12)",
-   "measured_discrepancy": 0.22780721696233786,
+   "measured_discrepancy": 0.2278072169620335,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 0.1382,
+   "elapsed_s": 0.3888,
    "details": {
-    "rlk_max_rel_diff": 0.0022780721696233786,
+    "rlk_max_rel_diff": 0.002278072169620335,
     "rlk_coupling_scale_meV": 0.0013536155202821868,
-    "multilevel_chi_rel_diff": 3.982784829289373e-06,
-    "multilevel_chi_scale_emu_per_mol": 0.2715010923789629
+    "multilevel_chi_rel_diff": 3.9827800312232765e-06,
+    "multilevel_chi_scale_emu_per_mol": 0.2715010923789631
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "fock_sw_vs_rau_lee_kee",
-     "measured": 0.0022780721696233786,
+     "measured": 0.002278072169620335,
      "tolerance": 0.01,
      "passed": true,
      "reference_kind": "analytic",
@@ -1070,7 +1070,7 @@
     },
     {
      "name": "multilevel_cef_exact_vs_purification",
-     "measured": 3.982784829289373e-06,
+     "measured": 3.9827800312232765e-06,
      "tolerance": 0.0001,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1093,7 +1093,7 @@
     },
     {
      "name": "effective_model_t2g5_fock_to_spin_quadratic_order",
-     "measured": 0.004621102868814564,
+     "measured": 0.0046211028661944376,
      "tolerance": 0.05,
      "passed": true,
      "reference_kind": "analytic",
@@ -1115,7 +1115,7 @@
     },
     {
      "name": "jackeli_khaliullin_2009_90deg_ferromagnetic_kitaev",
-     "measured": 1.8729253117494619e-06,
+     "measured": 1.8729253117496245e-06,
      "tolerance": 8.255933952528374e-06,
      "passed": true,
      "reference_kind": "literature",
@@ -1137,7 +1137,7 @@
     },
     {
      "name": "stevens_alpha_j_vs_miyake_akai2018",
-     "measured": 1.673466053231376e-14,
+     "measured": 1.3490185531150889e-14,
      "tolerance": 1e-12,
      "passed": true,
      "reference_kind": "literature",
@@ -1158,7 +1158,7 @@
     },
     {
      "name": "stevens_alpha_beta_gamma_vs_stasiak_gingras2008",
-     "measured": 8.12120642036554e-15,
+     "measured": 1.1520781200983674e-14,
      "tolerance": 1e-12,
      "passed": true,
      "reference_kind": "literature",
@@ -1189,14 +1189,14 @@
     "Bethe_ED_DMFT"
    ],
    "metric_name": "max(|ΔA(w)|, |ΔG_U0|, |Δ-t^2 G_imp|)",
-   "measured_discrepancy": 0.0006607268402658573,
+   "measured_discrepancy": 0.0006607268411110423,
    "tolerance": 0.005,
    "passed": true,
-   "elapsed_s": 0.1188,
+   "elapsed_s": 0.3055,
    "details": {
-    "spectral_diff": 1.2989609388114332e-14,
-    "u0_greens_err": 2.482534153247273e-16,
-    "dmft_self_consistency_err": 0.0006607268402658573
+    "spectral_diff": 1.6764367671839864e-14,
+    "u0_greens_err": 1.1188630228279524e-16,
+    "dmft_self_consistency_err": 0.0006607268411110423
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -1205,7 +1205,7 @@
    "checks": [
     {
      "name": "finite_t_sector_lehmann_vs_zero_t_lanczos_A",
-     "measured": 1.2989609388114332e-14,
+     "measured": 1.6764367671839864e-14,
      "tolerance": 0.005,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1228,7 +1228,7 @@
     },
     {
      "name": "u0_greens_vs_resolvent",
-     "measured": 2.482534153247273e-16,
+     "measured": 1.1188630228279524e-16,
      "tolerance": 3.431274221150956e-12,
      "passed": true,
      "reference_kind": "analytic",
@@ -1249,7 +1249,7 @@
     },
     {
      "name": "bethe_dmft_fixed_point_residual",
-     "measured": 0.0006607268402658573,
+     "measured": 0.0006607268411110423,
      "tolerance": 0.005,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -1281,22 +1281,22 @@
     "Fisher1964_vs_Classical_MC"
    ],
    "metric_name": "max(|Δω_1mag| / 1e-11, |ΔE_SS| / 1e-11, |Δ_1triplon| / 2e-4, z_MC / 4, 4x4 |ΔE/N| / 5e-7, |ΔS(π,π)| / 5e-6)",
-   "measured_discrepancy": 0.4010536049925406,
+   "measured_discrepancy": 0.40105360743503127,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 1.8389,
+   "elapsed_s": 3.6689,
    "details": {
-    "bernu12_1mag_diff_meV": 1.0658141036401503e-13,
-    "ss_dimer_diff": 1.6653345369377348e-15,
-    "fisher_mc_diff_meV": 0.0005188007609270469,
-    "fisher_mc_max_z": 1.0036156690354945,
+    "bernu12_1mag_diff_meV": 1.2079226507921703e-13,
+    "ss_dimer_diff": 1.1102230246251565e-15,
+    "fisher_mc_diff_meV": 0.0008212478820840237,
+    "fisher_mc_max_z": 1.343014989517779,
     "fisher_mc_err_meV": [
-     0.0006239225220687659,
-     0.0005169317069607237,
-     0.0006084060586392596
+     0.000663904301522425,
+     0.0005102522670177292,
+     0.0006114956932676528
     ],
-    "square_4x4_e_per_site": -0.7017802005268025,
-    "square_4x4_s_pipi": 1.474811392598425
+    "square_4x4_e_per_site": -0.7017802005268037,
+    "square_4x4_s_pipi": 1.474811392598423
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -1305,12 +1305,12 @@
    "checks": [
     {
      "name": "bernu12_1magnon_ed_vs_colpa_lswt",
-     "measured": 1.0658141036401503e-13,
+     "measured": 1.2079226507921703e-13,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 7.400000000000013,
-     "tolerance_to_signal": 1.3513513513513488e-12,
+     "signal_scale": 7.399999999999984,
+     "tolerance_to_signal": 1.351351351351354e-12,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -1328,7 +1328,7 @@
     },
     {
      "name": "ss_dimer_product_state",
-     "measured": 1.6653345369377348e-15,
+     "measured": 1.1102230246251565e-15,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
@@ -1351,7 +1351,7 @@
     },
     {
      "name": "shastry_sutherland_triplon_gap_miyahara_ueda_1999",
-     "measured": 4.560556965405027e-05,
+     "measured": 4.560556963717488e-05,
      "tolerance": 0.0002,
      "passed": true,
      "reference_kind": "literature",
@@ -1373,12 +1373,12 @@
     },
     {
      "name": "fisher_vs_classical_mc_z",
-     "measured": 0.5075190144607137,
+     "measured": 0.2704707115713217,
      "tolerance": 4.0,
      "passed": true,
      "reference_kind": "analytic",
      "signal_scale": 0.052579356003187715,
-     "tolerance_to_signal": 0.04746520836283651,
+     "tolerance_to_signal": 0.050506841619146085,
      "weak": false,
      "weak_reasons": [],
      "note": "4 K z-score in units of the MC error bar",
@@ -1391,22 +1391,22 @@
       "signal_scale_meV": [
        0.052579356003187715,
        0.018061798052242707,
-       0.007248306088515255
+       0.0072483060885148555
       ],
       "error_bar_meV": [
-       0.0006239225220687659,
-       0.0005169317069607237,
-       0.0006084060586392596
+       0.000663904301522425,
+       0.0005102522670177292,
+       0.0006114956932676528
       ],
       "z_scores": [
-       0.5075190144607137,
-       1.0036156690354945,
-       0.7230279672625533
+       0.2704707115713217,
+       1.1961921574033494,
+       1.343014989517779
       ],
       "detectable_rel_error_4sigma": [
-       0.04746520836283651,
-       0.1144806747291778,
-       0.3357507540159004
+       0.050506841619146085,
+       0.11300143331064914,
+       0.3374557783847373
       ]
      },
      "weakness": "",
@@ -1415,17 +1415,17 @@
      ],
      "against": [],
      "reference": "Fisher (1964)",
-     "error_bar": 0.0006239225220687659,
+     "error_bar": 0.000663904301522425,
      "exact_reference": ""
     },
     {
      "name": "fisher_vs_classical_mc_high_t_z",
-     "measured": 1.0036156690354945,
+     "measured": 1.343014989517779,
      "tolerance": 4.0,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.007248306088515255,
-     "tolerance_to_signal": 0.3357507540159004,
+     "signal_scale": 0.0072483060885148555,
+     "tolerance_to_signal": 0.3374557783847373,
      "weak": true,
      "weak_reasons": [
       "z tolerance x error bar is 0.34 x the signal"
@@ -1440,22 +1440,22 @@
       "signal_scale_meV": [
        0.052579356003187715,
        0.018061798052242707,
-       0.007248306088515255
+       0.0072483060885148555
       ],
       "error_bar_meV": [
-       0.0006239225220687659,
-       0.0005169317069607237,
-       0.0006084060586392596
+       0.000663904301522425,
+       0.0005102522670177292,
+       0.0006114956932676528
       ],
       "z_scores": [
-       0.5075190144607137,
-       1.0036156690354945,
-       0.7230279672625533
+       0.2704707115713217,
+       1.1961921574033494,
+       1.343014989517779
       ],
       "detectable_rel_error_4sigma": [
-       0.04746520836283651,
-       0.1144806747291778,
-       0.3357507540159004
+       0.050506841619146085,
+       0.11300143331064914,
+       0.3374557783847373
       ]
      },
      "weakness": "",
@@ -1464,12 +1464,12 @@
      ],
      "against": [],
      "reference": "Fisher (1964)",
-     "error_bar": 0.0006084060586392596,
+     "error_bar": 0.0006114956932676528,
      "exact_reference": ""
     },
     {
      "name": "square_4x4_e_per_site_vs_sandvik1997",
-     "measured": 2.005268024962703e-07,
+     "measured": 2.0052680371751563e-07,
      "tolerance": 5e-07,
      "passed": true,
      "reference_kind": "literature",
@@ -1491,7 +1491,7 @@
     },
     {
      "name": "square_4x4_s_pipi_vs_sandvik1997",
-     "measured": 1.392598425020708e-06,
+     "measured": 1.3925984230223065e-06,
      "tolerance": 5e-06,
      "passed": true,
      "reference_kind": "literature",
@@ -1522,14 +1522,14 @@
     "Ewald_vs_Spherical_Direct_Sum"
    ],
    "metric_name": "z(E, chi CMC vs exact) and |ΔB_Ewald| [T]",
-   "measured_discrepancy": 1.8075042920414583,
+   "measured_discrepancy": 1.8075042920413578,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 0.1033,
+   "elapsed_s": 0.1542,
    "details": {
-    "cmc_vs_exact_K": 0.009219921074212045,
-    "cmc_z": 1.7661713329491973,
-    "chi_z": 1.8075042920414583,
+    "cmc_vs_exact_K": 0.009219921074237858,
+    "cmc_z": 1.7661713329402748,
+    "chi_z": 1.8075042920413578,
     "ewald_vs_sphere_T": 0.0003901276263889031
    },
    "strength": "mixed",
@@ -1539,43 +1539,43 @@
    "checks": [
     {
      "name": "loop_bkl_cmc_u_vs_exact_partition_function",
-     "measured": 1.7661713329491973,
+     "measured": 1.7661713329402748,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.4858362687497695,
-     "tolerance_to_signal": 0.044623727689832034,
+     "signal_scale": 1.48583626874977,
+     "tolerance_to_signal": 0.04462372768982483,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 12 point(s)",
      "details": {
       "z": [
-       0.6326465738342414,
-       0.8406649122410748,
-       0.4461622489105023,
-       0.944944479406603,
-       0.2782262587845207,
-       0.32745691984945613,
-       0.2612776444655851,
-       0.38266201720169524,
-       0.4421224685295858,
-       1.7661713329491973,
-       1.415219599844415,
-       0.7695399708846165
+       0.6326465738320954,
+       0.8406649122434005,
+       0.4461622489087406,
+       0.9449444794100633,
+       0.2782262587865212,
+       0.32745691985486264,
+       0.26127764446967333,
+       0.38266201719759874,
+       0.44212246852522247,
+       1.7661713329402748,
+       1.415219599814719,
+       0.7695399709640924
       ],
       "standard_error": [
-       0.011107009386507499,
-       0.010967415125764258,
-       0.01326071060967316,
-       0.007525111065070561,
-       0.01295341620314781,
-       0.004745083094935693,
-       0.0063448221761783375,
-       0.00657409641718871,
-       0.005956117590020417,
-       0.003010319185885296,
-       0.0010941149021114805,
-       0.0004077555701211578
+       0.011107009386504241,
+       0.01096741512576462,
+       0.013260710609671024,
+       0.007525111065070145,
+       0.012953416203146051,
+       0.004745083094936346,
+       0.006344822176179342,
+       0.006574096417188876,
+       0.0059561175900209404,
+       0.003010319185884537,
+       0.0010941149021121593,
+       0.0004077555701223272
       ]
      },
      "weakness": "",
@@ -1586,17 +1586,17 @@
       "spin_ice"
      ],
      "reference": "exact 2^16-state partition function",
-     "error_bar": 0.01326071060967316,
+     "error_bar": 0.013260710609671024,
      "exact_reference": "exact_enumeration"
     },
     {
      "name": "cmc_chi_iso_vs_exact_partition_function",
-     "measured": 1.8075042920414583,
+     "measured": 1.8075042920413578,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.6999531389823145,
-     "tolerance_to_signal": 0.10206613005433869,
+     "signal_scale": 0.6999531389823153,
+     "tolerance_to_signal": 0.10206613005433847,
      "weak": true,
      "weak_reasons": [
       "z tolerance x error bar is 0.1 x the signal"
@@ -1604,32 +1604,32 @@
      "note": "max |estimate - reference| / standard error over 12 point(s)",
      "details": {
       "z": [
-       1.064704462935395,
-       1.7341936006772336,
-       1.2170573197174033,
-       0.010934604512378083,
-       1.224808828534606,
-       0.7275394195854137,
-       1.8075042920414583,
-       1.6671324990962897,
-       0.21001970556315522,
-       0.0963270196823641,
-       1.0235948336478855,
-       0.7592127805467864
+       1.0647044629353686,
+       1.7341936006772356,
+       1.2170573197174082,
+       0.010934604512378002,
+       1.2248088285346193,
+       0.7275394195854104,
+       1.8075042920413578,
+       1.6671324990962906,
+       0.21001970556314495,
+       0.09632701968240139,
+       1.0235948336478682,
+       0.7592127805468415
       ],
       "standard_error": [
-       0.00012857260579001017,
-       0.00021381898554024973,
-       0.00043899730741718475,
-       0.0005439431020250084,
-       0.001056539047903745,
-       0.0011147677479901492,
-       0.0013968418891411453,
-       0.003890940633632108,
-       0.005504273993138575,
+       0.00012857260579001012,
+       0.00021381898554024949,
+       0.00043899730741718296,
+       0.0005439431020250125,
+       0.0010565390479037335,
+       0.0011147677479901353,
+       0.0013968418891411615,
+       0.0038909406336320894,
+       0.0055042739931385806,
        0.00744528899465145,
-       0.012898628165428831,
-       0.014288301623062301
+       0.012898628165428833,
+       0.014288301623062287
       ]
      },
      "weakness": "",
@@ -1640,7 +1640,7 @@
       "spin_ice"
      ],
      "reference": "exact 2^16-state partition function susceptibility",
-     "error_bar": 0.014288301623062301,
+     "error_bar": 0.014288301623062287,
      "exact_reference": "exact_enumeration"
     },
     {
@@ -1678,12 +1678,12 @@
     "BEC_LSWT_and_Plateau_Hs"
    ],
    "metric_name": "max(Berry/dimer/Ward/LSWT/Hs residual)",
-   "measured_discrepancy": 3.552713678800501e-15,
+   "measured_discrepancy": 3.9968028886505635e-15,
    "tolerance": 1e-07,
    "passed": true,
-   "elapsed_s": 0.2815,
+   "elapsed_s": 0.6982,
    "details": {
-    "bec_maxwell_residual_diagnostic_muB_per_K": 1.7603973834212638e-13
+    "bec_maxwell_residual_diagnostic_muB_per_K": 2.872459214930956e-13
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -1693,7 +1693,7 @@
    "checks": [
     {
      "name": "colpa_berry_omega_vs_1magnon_bloch",
-     "measured": 3.552713678800501e-15,
+     "measured": 3.9968028886505635e-15,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1716,12 +1716,12 @@
     },
     {
      "name": "colpa_kappa_vs_1magnon_bloch",
-     "measured": 5.551115123125783e-17,
+     "measured": 1.1102230246251565e-16,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.32742420848637277,
-     "tolerance_to_signal": 3.0541419176756425e-07,
+     "signal_scale": 0.327424208486373,
+     "tolerance_to_signal": 3.0541419176756404e-07,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -1739,7 +1739,7 @@
     },
     {
      "name": "random_u1_gauge_invariance",
-     "measured": 1.8041124150158794e-16,
+     "measured": 1.3877787807814457e-17,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -1762,7 +1762,7 @@
     },
     {
      "name": "isolated_dimer_triplon_vs_4spin_ed",
-     "measured": 3.1086244689504383e-15,
+     "measured": 1.7763568394002505e-15,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1785,7 +1785,7 @@
     },
     {
      "name": "open_cluster_kubo_ward_identity",
-     "measured": 0.0,
+     "measured": 2.6020852139652106e-18,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "analytic",
@@ -1806,7 +1806,7 @@
     },
     {
      "name": "open_cluster_origin_shift_invariance",
-     "measured": 3.382710778154774e-17,
+     "measured": 8.673617379884035e-19,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -1851,7 +1851,7 @@
     },
     {
      "name": "bec_saturation_field_vs_honeycomb_plateau_ed",
-     "measured": 0.0,
+     "measured": 8.881784197001252e-16,
      "tolerance": 5.929230884204998e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1874,7 +1874,7 @@
     },
     {
      "name": "bec_dilute_bose_two_thirds_critical_scaling",
-     "measured": 0.029721742856537413,
+     "measured": 0.02972174285653999,
      "tolerance": 0.05,
      "passed": true,
      "reference_kind": "analytic",
@@ -1904,18 +1904,18 @@
     "Local_vs_Bulk_Identity_Guard"
    ],
    "metric_name": "max(rel_Δgap_SDRG / (2 J_weak/J_strong), |Δβ_Johnston| / 2.5e-3)",
-   "measured_discrepancy": 0.6265421010289781,
+   "measured_discrepancy": 0.6265421002134811,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 0.0094,
+   "elapsed_s": 0.0153,
    "details": {
-    "sdrg_gap_ed_meV": 3.596298486141514e-05,
+    "sdrg_gap_ed_meV": 3.596298486097105e-05,
     "sdrg_gap_rg_meV": 3.562499999999997e-05,
-    "sdrg_rel_err": 0.009398131515434671,
+    "sdrg_rel_err": 0.009398131503202217,
     "sdrg_tol": 0.015,
     "johnston_err": 0.0,
-    "identity_chi_sum_residual": 1.214306433183765e-17,
-    "identity_first_moment_residual_percent": 8.326672684688674e-16
+    "identity_chi_sum_residual": 4.336808689942018e-18,
+    "identity_first_moment_residual_percent": 2.7755575615628914e-16
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -1925,7 +1925,7 @@
    "checks": [
     {
      "name": "sdrg_gap_vs_4spin_ed",
-     "measured": 0.009398131515434671,
+     "measured": 0.009398131503202217,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -1969,7 +1969,7 @@
     },
     {
      "name": "site_sum_identity_chi",
-     "measured": 1.214306433183765e-17,
+     "measured": 4.336808689942018e-18,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -1992,7 +1992,7 @@
     },
     {
      "name": "site_sum_identity_first_moment",
-     "measured": 8.326672684688674e-16,
+     "measured": 2.7755575615628914e-16,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2024,10 +2024,10 @@
     "EFG_Cartesian_vs_PAS_NMR"
    ],
    "metric_name": "max(|ΔJ_RLK|, |ΔE_SO3|, |Δχ_SO3|, |ΔH_Q|)",
-   "measured_discrepancy": 4.4865253010031164e-05,
+   "measured_discrepancy": 4.4865238458089915e-05,
    "tolerance": 0.001,
    "passed": true,
-   "elapsed_s": 0.0119,
+   "elapsed_s": 0.0434,
    "details": {},
    "strength": "mixed",
    "weak_reasons": [
@@ -2038,7 +2038,7 @@
    "checks": [
     {
      "name": "wannier_lowdin_j_vs_rau_lee_kee",
-     "measured": 4.4865253010031164e-05,
+     "measured": 4.4865238458089915e-05,
      "tolerance": 0.001,
      "passed": true,
      "reference_kind": "analytic",
@@ -2083,7 +2083,7 @@
     },
     {
      "name": "local_so3_frame_covariance_chi",
-     "measured": 1.734723475976807e-17,
+     "measured": 4.85722573273506e-17,
      "tolerance": 0.001,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2106,7 +2106,7 @@
     },
     {
      "name": "wannier_orbital_gauge_invariance",
-     "measured": 1.4210854715202004e-14,
+     "measured": 8.881784197001252e-15,
      "tolerance": 0.001,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2161,17 +2161,17 @@
     "SpinSpace_C3v_JKGamma_vs_Full_ED"
    ],
    "metric_name": "max(|ΔE_spec|, |Δχ_3x3|, |ΔS_3x3(q,ω)|, |Δ(1/T1)|/|1/T1|)",
-   "measured_discrepancy": 2.398081733190338e-13,
+   "measured_discrepancy": 1.3512080429707453e-13,
    "tolerance": 1e-11,
    "passed": true,
-   "elapsed_s": 0.9179,
+   "elapsed_s": 1.424,
    "details": {},
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "su2_wigner_eckart_irreps_vs_unreduced",
-     "measured": 4.263256427569334e-14,
+     "measured": 6.750155989720952e-14,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2195,7 +2195,7 @@
     },
     {
      "name": "tilted_u1_irreps_vs_unreduced",
-     "measured": 2.57578651644392e-14,
+     "measured": 3.996802888709385e-14,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2219,7 +2219,7 @@
     },
     {
      "name": "coupled_c3v_spin_space_irreps_vs_unreduced",
-     "measured": 2.398081733190338e-13,
+     "measured": 1.3512080429707453e-13,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2254,13 +2254,13 @@
     "Hubbard_and_tJ_ED"
    ],
    "metric_name": "max(|Δχ_k-vs-real|, |Δχ_scalar|, eigen residual, vertex anti-Hermiticity)",
-   "measured_discrepancy": 3.2594092629594906e-15,
+   "measured_discrepancy": 3.130758126946269e-15,
    "tolerance": 1e-09,
    "passed": true,
-   "elapsed_s": 1.4888,
+   "elapsed_s": 4.4425,
    "details": {
     "leading_irrep": "B1g",
-    "alpha_spin": 0.9500000000000001,
+    "alpha_spin": 0.9499999999999998,
     "bilayer_crossover_5solver_agree": true
    },
    "strength": "mixed",
@@ -2271,12 +2271,12 @@
    "checks": [
     {
      "name": "k_space_rpa_vs_real_space_rpa",
-     "measured": 6.678415536542715e-16,
+     "measured": 7.216653975236964e-16,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4271651502858209,
-     "tolerance_to_signal": 2.3410149431218558e-09,
+     "signal_scale": 0.42716515028582086,
+     "tolerance_to_signal": 2.341014943121856e-09,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2315,7 +2315,7 @@
     },
     {
      "name": "gap_equation_eigen_residual",
-     "measured": 3.2594092629594906e-15,
+     "measured": 1.3519667044686779e-15,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2338,7 +2338,7 @@
     },
     {
      "name": "pairing_vertex_hermiticity",
-     "measured": 3.043792623419966e-15,
+     "measured": 3.130758126946269e-15,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2419,46 +2419,46 @@
     "TwoSite_TDVP"
    ],
    "metric_name": "max z of u, χ and S(q,w) vs exact (TPQ standard errors); |ΔM0_T0| & dynamical M1 separately",
-   "measured_discrepancy": 1.720495410811364,
+   "measured_discrepancy": 1.7204954108115886,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 0.908,
+   "elapsed_s": 4.0593,
    "details": {
-    "tpq_u_err_meV": 0.0024161454952741634,
-    "tpq_u_z": 0.7593223840009189,
-    "tpq_chi_rel": 0.018862990154766203,
-    "tpq_dynamics_rel_l2_err": 0.018271136278438606,
-    "tpq_dynamics_rel_l2_sem": 0.01659490768492546,
-    "tpq_dynamics_z": 1.101008612119958,
+    "tpq_u_err_meV": 0.0024161454952742467,
+    "tpq_u_z": 0.7593223840009691,
+    "tpq_chi_rel": 0.01886299015476819,
+    "tpq_dynamics_rel_l2_err": 0.018428669400254137,
+    "tpq_dynamics_rel_l2_sem": 0.016606667177995655,
+    "tpq_dynamics_z": 1.1097151043451206,
     "tpq_dynamics_z_tol": 3.5,
-    "tpq_kms_residual": 0.09552404589975706,
-    "exact_kms_residual_same_window": 0.00726934167171687,
-    "z0_m0_err": 1.021405182655144e-14
+    "tpq_kms_residual": 0.09544122189007732,
+    "exact_kms_residual_same_window": 0.007251863445166533,
+    "z0_m0_err": 3.1086244689504383e-15
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "tpq_u_vs_exact_gibbs",
-     "measured": 0.7593223840009189,
+     "measured": 0.7593223840009691,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.5076536947294309,
-     "tolerance_to_signal": 0.0313400246297769,
+     "signal_scale": 0.5076536947294336,
+     "tolerance_to_signal": 0.03134002462977575,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.05830772344292815,
-       0.12555293629298928,
-       0.7593223840009189
+       0.0583077234391563,
+       0.12555293629291384,
+       0.7593223840009691
       ],
       "standard_error": [
-       0.000646933545494531,
-       0.001469515681131115,
-       0.003181975859243522
+       0.0006469335454944907,
+       0.001469515681131114,
+       0.0031819758592434213
       ]
      },
      "weakness": "",
@@ -2469,30 +2469,30 @@
       "ftlm"
      ],
      "reference": "full-2^N Lehmann Gibbs",
-     "error_bar": 0.003181975859243522,
+     "error_bar": 0.0031819758592434213,
      "exact_reference": "ED"
     },
     {
      "name": "tpq_chi_vs_exact_gibbs",
-     "measured": 1.720495410811364,
+     "measured": 1.7204954108115886,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.014527159165645523,
-     "tolerance_to_signal": 0.050813792934024486,
+     "signal_scale": 0.01452715916564548,
+     "tolerance_to_signal": 0.050813792934024986,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 3 point(s)",
      "details": {
       "z": [
-       0.2046987499106696,
-       1.325169690553612,
-       1.720495410811364
+       0.20469874991661605,
+       1.325169690553908,
+       1.7204954108115886
       ],
       "standard_error": [
-       6.32900155962868e-05,
-       0.0001476360115525455,
-       7.768392670893766e-05
+       6.329001559628721e-05,
+       0.00014763601155254652,
+       7.768392670893559e-05
       ]
      },
      "weakness": "",
@@ -2503,17 +2503,17 @@
       "ftlm"
      ],
      "reference": "full-2^N Lehmann Gibbs",
-     "error_bar": 0.0001476360115525455,
+     "error_bar": 0.00014763601155254652,
      "exact_reference": "ED"
     },
     {
      "name": "tpq_realtime_sqw_vs_exact_lehmann_z",
-     "measured": 1.101008612119958,
+     "measured": 1.1097151043451206,
      "tolerance": 3.5,
      "passed": true,
      "reference_kind": "independent_implementation",
      "signal_scale": 1.0,
-     "tolerance_to_signal": 0.05808217689723911,
+     "tolerance_to_signal": 0.058123335122984794,
      "weak": false,
      "weak_reasons": [],
      "note": "z-score from 18 independent batches; 50% temperature error gives z >= 3.7",
@@ -2526,17 +2526,17 @@
       "thermo_dynamics"
      ],
      "reference": "exact Lehmann S(q, w; T)",
-     "error_bar": 0.01659490768492546,
+     "error_bar": 0.016606667177995655,
      "exact_reference": "ED"
     },
     {
      "name": "zero_t_static_sq_ed_vs_mps",
-     "measured": 1.021405182655144e-14,
+     "measured": 3.1086244689504383e-15,
      "tolerance": 0.025,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 2.3301407104835614,
-     "tolerance_to_signal": 0.010728965803447933,
+     "signal_scale": 2.330140710483562,
+     "tolerance_to_signal": 0.010728965803447931,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2555,12 +2555,12 @@
     },
     {
      "name": "zero_t_first_moment_chebyshev_vs_tdvp2",
-     "measured": 0.02901507820774063,
-     "tolerance": 0.0769230992030352,
+     "measured": 0.02901507820773841,
+     "tolerance": 0.076923099203035,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 2.56410330676784,
-     "tolerance_to_signal": 0.03,
+     "signal_scale": 2.5641033067678336,
+     "tolerance_to_signal": 0.029999999999999995,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2578,7 +2578,7 @@
     },
     {
      "name": "zero_t_chebyshev_doubling_identity",
-     "measured": 8.02035455060516e-14,
+     "measured": 5.898045346445038e-14,
      "tolerance": 0.025,
      "passed": true,
      "reference_kind": "analytic",
@@ -2609,30 +2609,30 @@
     "Exact_Lehmann_SIAM_and_FLEX_PT2"
    ],
    "metric_name": "max(L1_Nev/ctrl, L1_Pade/ctrl, L1_3pole/1e-8, rel_ΔΣ_FLEX/2.5e-2, rel|σ_xx-σ_yy|/1e-9)",
-   "measured_discrepancy": 0.6227613645803785,
+   "measured_discrepancy": 0.5519267743902895,
    "tolerance": 1.0,
    "passed": true,
-   "elapsed_s": 2.4834,
+   "elapsed_s": 5.2474,
    "details": {
     "l1_error_over_min_control": {
-     "nevanlinna": 0.6227613645803785,
-     "maxent": 0.49508814239303905,
-     "pade": 0.2302766577855452
+     "nevanlinna": 0.34962289047485917,
+     "maxent": 0.4950881609918498,
+     "pade": 0.21586649798677296
     },
     "l1_rel_errors": {
-     "nevanlinna": 0.2123190677129753,
-     "maxent": 0.16879122374501707,
-     "pade": 0.0785086039016417
+     "nevanlinna": 0.11919751349179368,
+     "maxent": 0.16879123008593996,
+     "pade": 0.07359572415655342
     },
     "control_l1_rel_distances": {
      "U_x0.8": 0.3701499632796104,
-     "U_x1.2": 0.4148195944769294,
-     "eps_f_+0.3meV": 0.34093166305529815
+     "U_x1.2": 0.4148195944769287,
+     "eps_f_+0.3meV": 0.340931663055297
     },
     "maxent_resolution_limited": false,
-    "min_cosine_vs_exact": 0.962998622715796,
-    "exact_window_loss": 0.028868523249202305,
-    "optical_c4_rel": 1.2753570900356759e-16
+    "min_cosine_vs_exact": 0.9796598526847815,
+    "exact_window_loss": 0.028868523249202638,
+    "optical_c4_rel": 6.376793893574285e-17
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -2643,7 +2643,7 @@
    "checks": [
     {
      "name": "nevanlinna_l1_over_wrong_model_l1",
-     "measured": 0.6227613645803785,
+     "measured": 0.34962289047485917,
      "tolerance": 1.0,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2668,7 +2668,7 @@
     },
     {
      "name": "pade_l1_over_wrong_model_l1",
-     "measured": 0.2302766577855452,
+     "measured": 0.21586649798677296,
      "tolerance": 1.0,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2693,7 +2693,7 @@
     },
     {
      "name": "maxent_l1_over_wrong_model_l1",
-     "measured": 0.49508814239303905,
+     "measured": 0.4950881609918498,
      "tolerance": 1.0,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2718,7 +2718,7 @@
     },
     {
      "name": "maxent_fixed_alpha_kkt_optimality",
-     "measured": 1.743170896690906e-05,
+     "measured": 1.7431708966436566e-05,
      "tolerance": 0.0001,
      "passed": true,
      "reference_kind": "analytic",
@@ -2739,7 +2739,7 @@
     },
     {
      "name": "nevanlinna_and_pade_exact_3pole_lehmann",
-     "measured": 5.4202866153762824e-14,
+     "measured": 1.0063423618727994e-13,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "analytic",
@@ -2760,11 +2760,11 @@
     },
     {
      "name": "flex_weak_coupling_sigma_vs_direct_second_order",
-     "measured": 1.4495041136063814e-06,
-     "tolerance": 2.626261636260712e-06,
+     "measured": 1.449504113606338e-06,
+     "tolerance": 2.626261636260711e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.00010505046545042848,
+     "signal_scale": 0.00010505046545042844,
      "tolerance_to_signal": 0.025,
      "weak": false,
      "weak_reasons": [],
@@ -2783,7 +2783,7 @@
     },
     {
      "name": "flex_optical_c4",
-     "measured": 1.2753570900356759e-16,
+     "measured": 6.376793893574285e-17,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "analytic",
@@ -2815,14 +2815,14 @@
     "UCL_RIXS"
    ],
    "metric_name": "max(|ΔI_Raman|, |I_xx-I_xy|, rel_L2(KH-UCL), |SC(q=0)|)",
-   "measured_discrepancy": 0.005651169534357622,
+   "measured_discrepancy": 0.0056511695343676,
    "tolerance": 0.018,
    "passed": true,
-   "elapsed_s": 0.1129,
+   "elapsed_s": 0.2523,
    "details": {
-    "raman_maj_vs_ed": 1.8818280267396403e-13,
-    "knolle_isotropy_err": 1.1102230246251565e-16,
-    "kh_vs_ucl_rel_l2": 0.005651169534357622
+    "raman_maj_vs_ed": 1.655897641228421e-13,
+    "knolle_isotropy_err": 2.220446049250313e-16,
+    "kh_vs_ucl_rel_l2": 0.0056511695343676
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -2831,12 +2831,12 @@
    "checks": [
     {
      "name": "raman_free_majorana_vs_spin_ed",
-     "measured": 1.8818280267396403e-13,
+     "measured": 1.655897641228421e-13,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.5821927515259346,
-     "tolerance_to_signal": 1.7176441949491593e-11,
+     "signal_scale": 0.5821927515259283,
+     "tolerance_to_signal": 1.717644194949178e-11,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2855,12 +2855,12 @@
     },
     {
      "name": "raman_isotropic_kitaev_xx_eq_xy_a1g_zero",
-     "measured": 1.1102230246251565e-16,
+     "measured": 2.220446049250313e-16,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.4774401675320551,
-     "tolerance_to_signal": 2.0945032864937163e-11,
+     "signal_scale": 0.4774401675320552,
+     "tolerance_to_signal": 2.094503286493716e-11,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -2876,7 +2876,7 @@
     },
     {
      "name": "kramers_heisenberg_vs_ucl_rixs",
-     "measured": 0.005651169534357622,
+     "measured": 0.0056511695343676,
      "tolerance": 0.018,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -2931,15 +2931,15 @@
     "SDW_FiniteDiff_vs_2Px2P_RPA"
    ],
    "metric_name": "max(WT_Goldstone, |ΔA_unfold|, |Δχ_unfold|, |Δ(dn/dh)_RPA|)",
-   "measured_discrepancy": 1.689473411170539e-08,
+   "measured_discrepancy": 1.691027287642477e-08,
    "tolerance": 1e-07,
    "passed": true,
-   "elapsed_s": 0.807,
+   "elapsed_s": 1.7646,
    "details": {
-    "ward_takahashi_err": 1.9174085329321795e-13,
-    "arpes_unfold_err": 2.540190280342358e-13,
-    "rpa_unfold_err": 1.942890293094024e-15,
-    "fd_vs_longitudinal_rpa_err": 1.689473411170539e-08
+    "ward_takahashi_err": 1.7414273119704372e-13,
+    "arpes_unfold_err": 7.460698725481052e-14,
+    "rpa_unfold_err": 8.326672684688674e-16,
+    "fd_vs_longitudinal_rpa_err": 1.691027287642477e-08
    },
    "strength": "mixed",
    "weak_reasons": [
@@ -2949,7 +2949,7 @@
    "checks": [
     {
      "name": "ward_takahashi_goldstone_mode",
-     "measured": 1.9174085329321795e-13,
+     "measured": 1.7414273119704372e-13,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "analytic",
@@ -2970,7 +2970,7 @@
     },
     {
      "name": "ku_berlijn_lee_unfolding_1x1_vs_2x2_arpes",
-     "measured": 2.540190280342358e-13,
+     "measured": 7.460698725481052e-14,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "self_consistency",
@@ -2993,12 +2993,12 @@
     },
     {
      "name": "sublattice_rpa_unfolding_and_paramagnetic_isotropy",
-     "measured": 1.942890293094024e-15,
+     "measured": 8.326672684688674e-16,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "self_consistency",
-     "signal_scale": 0.4734454366419743,
-     "tolerance_to_signal": 2.1121758128935418e-07,
+     "signal_scale": 0.4734454366419744,
+     "tolerance_to_signal": 2.1121758128935413e-07,
      "weak": true,
      "weak_reasons": [
       "reference is self consistency"
@@ -3016,12 +3016,12 @@
     },
     {
      "name": "hf_finite_difference_vs_longitudinal_rpa",
-     "measured": 1.689473411170539e-08,
+     "measured": 1.691027287642477e-08,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.18961840530360635,
-     "tolerance_to_signal": 5.273749657365043e-07,
+     "signal_scale": 0.18961840530360963,
+     "tolerance_to_signal": 5.273749657364952e-07,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3049,23 +3049,23 @@
     "Exact_Lehmann_Worm_ChiPerp_MaxEnt"
    ],
    "metric_name": "max z of u, χ_∥, ρ_s, χ_zz(π,iΩ_m), χ_⊥ vs exact (jackknife standard errors)",
-   "measured_discrepancy": 2.344106195356818,
+   "measured_discrepancy": 2.3441061953499687,
    "tolerance": 5.0,
    "passed": true,
-   "elapsed_s": 0.7457,
+   "elapsed_s": 1.5665,
    "details": {
     "z_scores": {
-     "sse_u_vs_exact_gibbs": 1.2270688219300931,
-     "sse_chi_parallel_vs_exact_gibbs": 2.344106195356818,
-     "sse_winding_stiffness_vs_twisted_bc": 2.13278946216758,
-     "sse_matsubara_chi_zz_vs_lehmann": 2.2051219146283736,
+     "sse_u_vs_exact_gibbs": 1.2270688219305712,
+     "sse_chi_parallel_vs_exact_gibbs": 2.3441061953499687,
+     "sse_winding_stiffness_vs_twisted_bc": 2.1327767669978885,
+     "sse_matsubara_chi_zz_vs_lehmann": 2.2051219146285193,
      "sse_worm_chi_perp_vs_lehmann": 1.4040238713095576,
      "square_xy_bkt_stiffness_harada_kawashima_1998": 0.18304465682023072
     },
-    "honeycomb_u_err_meV": 0.00584309896140256,
-    "honeycomb_chi_rel": 0.018189965362010185,
-    "twist_rho_s_err_meV": 0.014921404125325666,
-    "matsubara_pi_max_err": 0.003822637824181907,
+    "honeycomb_u_err_meV": 0.005843098961404836,
+    "honeycomb_chi_rel": 0.018189965362012964,
+    "twist_rho_s_err_meV": 0.014921315307483696,
+    "matsubara_pi_max_err": 0.003822637824181352,
     "worm_chi_perp_pi_rel": 0.0051225923119044
    },
    "strength": "mixed",
@@ -3076,19 +3076,19 @@
    "checks": [
     {
      "name": "sse_u_vs_exact_gibbs",
-     "measured": 1.2270688219300931,
+     "measured": 1.2270688219305712,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.6303644537430088,
-     "tolerance_to_signal": 0.03777048916216294,
+     "signal_scale": 0.6303644537430225,
+     "tolerance_to_signal": 0.037770489162162114,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 2 point(s)",
      "details": {
       "z": [
-       0.3282876434032502,
-       1.2270688219300931
+       0.32828764340871974,
+       1.2270688219305712
       ],
       "standard_error": [
        0.002516958650816399,
@@ -3108,19 +3108,19 @@
     },
     {
      "name": "sse_chi_parallel_vs_exact_gibbs",
-     "measured": 2.344106195356818,
+     "measured": 2.3441061953499687,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.06530264283148617,
-     "tolerance_to_signal": 0.04462309347468748,
+     "signal_scale": 0.06530264283148307,
+     "tolerance_to_signal": 0.044623093474689596,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 2 point(s)",
      "details": {
       "z": [
-       2.344106195356818,
-       1.2685010290571772
+       2.3441061953499687,
+       1.2685010290573677
       ],
       "standard_error": [
        0.00045185273227447325,
@@ -3140,18 +3140,18 @@
     },
     {
      "name": "sse_winding_stiffness_vs_twisted_bc",
-     "measured": 2.13278946216758,
+     "measured": 2.1327767669978885,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.43602939037157284,
-     "tolerance_to_signal": 0.08022614925319062,
+     "signal_scale": 0.4360294791894148,
+     "tolerance_to_signal": 0.08022613291137479,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 1 point(s)",
      "details": {
       "z": [
-       2.13278946216758
+       2.1327767669978885
       ],
       "standard_error": [
        0.006996191790145503
@@ -3170,23 +3170,23 @@
     },
     {
      "name": "sse_matsubara_chi_zz_vs_lehmann",
-     "measured": 2.2051219146283736,
+     "measured": 2.2051219146285193,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.6900225689849109,
-     "tolerance_to_signal": 0.0362447636904118,
+     "signal_scale": 0.6900225689849103,
+     "tolerance_to_signal": 0.03624476369041183,
      "weak": false,
      "weak_reasons": [],
      "note": "max |estimate - reference| / standard error over 6 point(s)",
      "details": {
       "z": [
-       0.7642308918131471,
-       2.2051219146283736,
-       1.3574633969330254,
-       1.1926570172790276,
-       0.45225242424502243,
-       0.4753402796827279
+       0.764230891813036,
+       2.2051219146285193,
+       1.357463396933116,
+       1.1926570172791349,
+       0.4522524242450524,
+       0.4753402796828007
       ],
       "standard_error": [
        0.005001940990781794,
@@ -3319,41 +3319,41 @@
     "TFD_Purification_d3"
    ],
    "metric_name": "max(|ΔE_DMRG|, |ΔP_BA|, |Δu_TFD|, |ΔE_bilayer|)",
-   "measured_discrepancy": 3.049818155093087e-05,
+   "measured_discrepancy": 2.9964510662214283e-05,
    "tolerance": 0.015,
    "passed": true,
-   "elapsed_s": 5.4431,
+   "elapsed_s": 11.6194,
    "details": {
-    "bilayer_ed_dmrg_energy_err": 1.335843638605727e-05,
-    "bilayer_ed_dmrg_pair_BA_err": 3.049818155093087e-05,
+    "bilayer_ed_dmrg_energy_err": 1.3347020706655499e-05,
+    "bilayer_ed_dmrg_pair_BA_err": 2.9964510662214283e-05,
     "sw_3site_local_exponents": [
-     2.2190670909995447,
-     2.1396008291356914,
-     2.0752267033048453
+     2.2190670910014325,
+     2.139600829129142,
+     2.075226703320198
     ],
-    "sw_3site_richardson_order": 2.010852577473999,
+    "sw_3site_richardson_order": 2.010852577511254,
     "sw_2site_local_exponents": [
-     0.809141483521682,
-     0.9642081555847424,
-     0.9946653798590329
+     0.809141483522325,
+     0.9642081555828799,
+     0.9946653798599004
     ],
-    "sw_2site_richardson_order_negative_control": 1.0251226041333235,
-    "single_particle_spectra_max_abs_err": 1.2079226507921703e-13,
-    "mott_removal_sum_rule_err": 2.220446049250313e-16,
-    "mott_2x_addition_sum_rule_err": 4.440892098500626e-16,
-    "grand_canonical_tfd_u_err_meV": 9.011565527350385e-06
+    "sw_2site_richardson_order_negative_control": 1.025122604136921,
+    "single_particle_spectra_max_abs_err": 1.580957587066223e-13,
+    "mott_removal_sum_rule_err": 5.551115123125783e-17,
+    "mott_2x_addition_sum_rule_err": 2.220446049250313e-16,
+    "grand_canonical_tfd_u_err_meV": 9.011565527738963e-06
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "graded_dmrg_e0_vs_combinadic_ed",
-     "measured": 1.335843638605727e-05,
+     "measured": 1.3347020706655499e-05,
      "tolerance": 0.00025,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.7718525683943639,
-     "tolerance_to_signal": 0.00032389605248066896,
+     "signal_scale": 0.7718525683943651,
+     "tolerance_to_signal": 0.0003238960524806684,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3371,11 +3371,11 @@
     },
     {
      "name": "graded_dmrg_interband_pairing_vs_ed",
-     "measured": 3.049818155093087e-05,
-     "tolerance": 0.0007543716618698053,
+     "measured": 2.9964510662214283e-05,
+     "tolerance": 0.0007543716618699674,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.07543716618698053,
+     "signal_scale": 0.07543716618699674,
      "tolerance_to_signal": 0.01,
      "weak": false,
      "weak_reasons": [],
@@ -3394,12 +3394,12 @@
     },
     {
      "name": "sw_3site_energy_order",
-     "measured": 0.010852577473999148,
-     "tolerance": 0.06437412583084612,
+     "measured": 0.010852577511253791,
+     "tolerance": 0.06437412580894408,
      "passed": true,
      "reference_kind": "analytic",
      "signal_scale": 2.0,
-     "tolerance_to_signal": 0.03218706291542306,
+     "tolerance_to_signal": 0.03218706290447204,
      "weak": false,
      "weak_reasons": [],
      "note": "|p - 2| for the Richardson-extrapolated order p over U = 16..128; tolerance = size of the Richardson correction. Without 3-site terms p -> 1 (negative control).",
@@ -3417,11 +3417,11 @@
     },
     {
      "name": "multilayer_hubbard_bilayer_ed_and_camps_vs_fermion_graph",
-     "measured": 1.021405182655144e-14,
-     "tolerance": 1.634826576415668e-06,
+     "measured": 1.4432899320127035e-14,
+     "tolerance": 1.634826576415662e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.634826576415668,
+     "signal_scale": 1.634826576415662,
      "tolerance_to_signal": 1e-06,
      "weak": false,
      "weak_reasons": [],
@@ -3440,11 +3440,11 @@
     },
     {
      "name": "single_particle_spectra_vs_dense_sw_hubbard",
-     "measured": 1.2079226507921703e-13,
-     "tolerance": 1.976402865425155e-08,
+     "measured": 1.580957587066223e-13,
+     "tolerance": 1.976402865425158e-08,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 19.76402865425155,
+     "signal_scale": 19.76402865425158,
      "tolerance_to_signal": 1e-09,
      "weak": false,
      "weak_reasons": [],
@@ -3463,12 +3463,12 @@
     },
     {
      "name": "grand_canonical_purification_u_vs_exact_gibbs",
-     "measured": 9.011565527350385e-06,
+     "measured": 9.011565527738963e-06,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.49678394334112147,
-     "tolerance_to_signal": 0.03019421259696412,
+     "signal_scale": 0.49678394334112136,
+     "tolerance_to_signal": 0.030194212596964125,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3486,12 +3486,12 @@
     },
     {
      "name": "sw_3site_pair_binding_order",
-     "measured": 0.015334735715020198,
-     "tolerance": 0.13694367914072147,
+     "measured": 0.015334737983800917,
+     "tolerance": 0.13694368034448345,
      "passed": true,
      "reference_kind": "analytic",
      "signal_scale": 2.0,
-     "tolerance_to_signal": 0.06847183957036074,
+     "tolerance_to_signal": 0.06847184017224173,
      "weak": false,
      "weak_reasons": [],
      "note": "|p - 2| for Richardson-extrapolated pair-binding order over U = 32..256; without 3-site terms p -> 1 (negative control).",
@@ -3509,11 +3509,11 @@
     },
     {
      "name": "hubbard_to_tj_interlayer_pairing_convergence",
-     "measured": 4.7814429615058995e-05,
-     "tolerance": 0.00033506453996030985,
+     "measured": 4.781442959767013e-05,
+     "tolerance": 0.00033506453996022924,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.06701290799206197,
+     "signal_scale": 0.06701290799204584,
      "tolerance_to_signal": 0.005,
      "weak": false,
      "weak_reasons": [],
@@ -3543,37 +3543,37 @@
     "Exact_Canonical_tJ_Gibbs"
    ],
    "metric_name": "max(|ΔMPO|, |Δu_2D|, |Δu_tJ|, |ΔP_4pt|, |Δn_e|)",
-   "measured_discrepancy": 0.003890268112038363,
+   "measured_discrepancy": 0.0038902681123868946,
    "tolerance": 0.015,
    "passed": true,
-   "elapsed_s": 88.8219,
+   "elapsed_s": 333.0887,
    "details": {
-    "mpo_compression_exact_err": 1.6263032587282567e-19,
+    "mpo_compression_exact_err": 1.0842021724855044e-19,
     "spin_2d_mpo_dim_before_after": [
      23,
      8
     ],
-    "spin_2d_u_err_meV": 2.7423094492912137e-05,
-    "spin_2d_chi_rel_err": 0.00013312129615522577,
+    "spin_2d_u_err_meV": 2.7423094491219047e-05,
+    "spin_2d_chi_rel_err": 0.00013312129616649317,
     "tj_mpo_dim_before_after": [
      90,
      26
     ],
-    "tj_u_err_meV": 0.00014906927396829417,
-    "tj_4pt_pairing_err": 3.0341451329535946e-05,
-    "tj_canonical_density_err": 5.551115123125783e-17
+    "tj_u_err_meV": 0.00014906927395319514,
+    "tj_4pt_pairing_err": 3.0341451314606915e-05,
+    "tj_canonical_density_err": 0.0
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "spin_2d_rcm_purification_u_vs_exact_full",
-     "measured": 2.7423094492912137e-05,
+     "measured": 2.7423094491219047e-05,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.24469941628168432,
-     "tolerance_to_signal": 0.06129969669699921,
+     "signal_scale": 0.24469941628168476,
+     "tolerance_to_signal": 0.0612996966969991,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3591,7 +3591,7 @@
     },
     {
      "name": "spin_2d_rcm_purification_chi_vs_exact_full",
-     "measured": 0.00013312129615522577,
+     "measured": 0.00013312129616649317,
      "tolerance": 0.06,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -3614,12 +3614,12 @@
     },
     {
      "name": "canonical_tj_purification_u_vs_exact_sector",
-     "measured": 0.00014906927396829417,
+     "measured": 0.00014906927395319514,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.6600120798090132,
-     "tolerance_to_signal": 0.022726856763501252,
+     "signal_scale": 0.6600120798090133,
+     "tolerance_to_signal": 0.02272685676350125,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3637,7 +3637,7 @@
     },
     {
      "name": "canonical_tj_purification_pairing_vs_exact_sector",
-     "measured": 0.001921587374893491,
+     "measured": 0.0019215873764373884,
      "tolerance": 0.05,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -3660,11 +3660,11 @@
     },
     {
      "name": "canonical_tj_2hole_3x2_purification_u_vs_exact_sector",
-     "measured": 0.00019871166557472453,
+     "measured": 0.00019871166557450248,
      "tolerance": 0.015,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.2297992849233119,
+     "signal_scale": 0.22979928492331192,
      "tolerance_to_signal": 0.06527435455252076,
      "weak": false,
      "weak_reasons": [],
@@ -3683,7 +3683,7 @@
     },
     {
      "name": "canonical_tj_2hole_3x2_purification_perp_pairing_vs_exact_sector",
-     "measured": 0.025935120746922422,
+     "measured": 0.025935120749245966,
      "tolerance": 0.08,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -3706,7 +3706,7 @@
     },
     {
      "name": "canonical_tj_density_conservation",
-     "measured": 5.551115123125783e-17,
+     "measured": 0.0,
      "tolerance": 1e-09,
      "passed": true,
      "reference_kind": "analytic",
@@ -3737,29 +3737,29 @@
     "Nonlinear_Eliashberg_BCS"
    ],
    "metric_name": "max(|Δ_0|, |Δ_cpp-py|, |Δ_BCS|/3.528, Yosida_lowT, |ΔJ_s|, |χ''_const|)",
-   "measured_discrepancy": 0.021077693155163085,
+   "measured_discrepancy": 0.021077693155142945,
    "tolerance": 0.04,
    "passed": true,
-   "elapsed_s": 6.3148,
+   "elapsed_s": 17.7825,
    "details": {
-    "delta0_parity_err": 1.3877787807814457e-16,
-    "cpp_py_err": 1.0824674490095276e-15,
-    "eliashberg_2Delta0_over_kBTc": 3.6021108935934656,
-    "bcs_rel_err": 0.021077693155163085,
-    "yosida_low_T": 0.0007806365536731796,
-    "peierls_js_xx": 0.29055894582053615,
-    "peierls_js_fd_err": 2.95719559950669e-10,
-    "raman_const_screened_err": 2.220446049250313e-16,
-    "hebel_slichter_s_pp": 1.5865135635641003,
-    "hebel_slichter_d_x2y2": 0.9664131305298775,
-    "hebel_slichter_bilayer_s_pm": 1.0240809833441924
+    "delta0_parity_err": 3.608224830031759e-16,
+    "cpp_py_err": 7.216449660063518e-16,
+    "eliashberg_2Delta0_over_kBTc": 3.6021108935933945,
+    "bcs_rel_err": 0.021077693155142945,
+    "yosida_low_T": 0.0007806365536731806,
+    "peierls_js_xx": 0.29055894582053604,
+    "peierls_js_fd_err": 3.049715480152315e-10,
+    "raman_const_screened_err": 1.1102230246251565e-16,
+    "hebel_slichter_s_pp": 1.5865135635640968,
+    "hebel_slichter_d_x2y2": 0.9664131305298964,
+    "hebel_slichter_bilayer_s_pm": 1.024080983344194
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "nambu_delta0_vs_paramagnetic_rpa_nmr",
-     "measured": 1.3877787807814457e-16,
+     "measured": 3.608224830031759e-16,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -3783,12 +3783,12 @@
     },
     {
      "name": "nambu_cpp_vs_python_bilayer_spm",
-     "measured": 1.0824674490095276e-15,
+     "measured": 7.216449660063518e-16,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.2517181858686742,
-     "tolerance_to_signal": 3.9726966748509676e-11,
+     "signal_scale": 0.2517181858686737,
+     "tolerance_to_signal": 3.9726966748509753e-11,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3806,7 +3806,7 @@
     },
     {
      "name": "nonlinear_eliashberg_universal_bcs_ratio",
-     "measured": 0.021077693155163085,
+     "measured": 0.021077693155142945,
      "tolerance": 0.04,
      "passed": true,
      "reference_kind": "analytic",
@@ -3850,12 +3850,12 @@
     },
     {
      "name": "peierls_superfluid_stiffness_vs_twisted_fd",
-     "measured": 2.95719559950669e-10,
+     "measured": 3.049715480152315e-10,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.2905589461162557,
-     "tolerance_to_signal": 3.441642439052245e-08,
+     "signal_scale": 0.2905589461255076,
+     "tolerance_to_signal": 3.441642438942657e-08,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3873,12 +3873,12 @@
     },
     {
      "name": "raman_constant_vertex_backflow_screening",
-     "measured": 2.220446049250313e-16,
+     "measured": 1.1102230246251565e-16,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.527065000543075,
-     "tolerance_to_signal": 1.8972991926415604e-11,
+     "signal_scale": 0.5270650005430736,
+     "tolerance_to_signal": 1.8972991926415656e-11,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -3894,7 +3894,7 @@
     },
     {
      "name": "raman_b1g_pair_breaking_vs_tsuneto_sum",
-     "measured": 6.88450162544336e-08,
+     "measured": 6.884501551379442e-08,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -3950,37 +3950,37 @@
     "SIAM_ED"
    ],
    "metric_name": "max relative discrepancy across Filon, Allen-Dynes, instability, FLEX gap/HF, Korringa NMR & SIAM",
-   "measured_discrepancy": 0.023801039225538556,
+   "measured_discrepancy": 0.023801039225538223,
    "tolerance": 0.03,
    "passed": true,
-   "elapsed_s": 2.3215,
+   "elapsed_s": 5.085,
    "details": {
-    "filon_rel_err": 1.8038820721111855e-15,
-    "eliashberg_static_log_err": 0.0,
+    "filon_rel_err": 1.864960328449632e-15,
+    "eliashberg_static_log_err": 3.552713678800501e-15,
     "allen_dynes_err": 5.407299554782696e-07,
-    "instability_direct_err": 1.914074390985121e-06,
+    "instability_direct_err": 1.9140743922063663e-06,
     "flex_gap_pp_err": 2.419564166245003e-07,
-    "flex_hf_rpa_rel_err": 5.8952427817577575e-05,
-    "korringa_err": 0.023801039225538556,
-    "moriya_rel_err": 2.432839066092493e-10,
-    "impurity_u0_err": 8.79296635503124e-14,
-    "impurity_int_err": 6.217248937900877e-15,
+    "flex_hf_rpa_rel_err": 5.895242273242624e-05,
+    "korringa_err": 0.023801039225538223,
+    "moriya_rel_err": 2.432840514559307e-10,
+    "impurity_u0_err": 3.9968028886505635e-14,
+    "impurity_int_err": 7.993605777301127e-15,
     "tpsc_pauli_ph_err": 1.301070362558221e-12,
-    "tpsc_gm_rel_err": 0.004929482782125641,
-    "tpsc_weak_flex_rel_err": 0.011960497999428754,
+    "tpsc_gm_rel_err": 0.004929482782125005,
+    "tpsc_weak_flex_rel_err": 0.011960497999451663,
     "tpsc_3d_cube_green_rel_err": 4.666159721825184e-12,
-    "tpsc_spinor_su2_rel_err": 9.936152633775181e-13
+    "tpsc_spinor_su2_rel_err": 9.935565616220824e-13
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "filon_vs_direct_band_sum_nonperiodic",
-     "measured": 1.4323065600542865e-15,
-     "tolerance": 7.940134126273437e-09,
+     "measured": 1.4808035148069045e-15,
+     "tolerance": 7.940134126273438e-09,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.7940134126273437,
+     "signal_scale": 0.7940134126273438,
      "tolerance_to_signal": 1e-08,
      "weak": false,
      "weak_reasons": [],
@@ -4000,12 +4000,12 @@
     },
     {
      "name": "eliashberg_static_vertex_log_identity",
-     "measured": 0.0,
-     "tolerance": 1.9530767903768672e-09,
+     "measured": 3.552713678800501e-15,
+     "tolerance": 1.9530767903768676e-09,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 19.530767903768673,
-     "tolerance_to_signal": 9.999999999999999e-11,
+     "signal_scale": 19.530767903768677,
+     "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -4042,11 +4042,11 @@
     },
     {
      "name": "instability_root_vs_direct_eliashberg",
-     "measured": 1.914074390985121e-06,
-     "tolerance": 0.0018476574113821893,
+     "measured": 1.9140743922063663e-06,
+     "tolerance": 0.0018476574113821906,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.36953148227643784,
+     "signal_scale": 0.3695314822764381,
      "tolerance_to_signal": 0.005,
      "weak": false,
      "weak_reasons": [],
@@ -4067,11 +4067,11 @@
     {
      "name": "flex_gap_bare_vs_exact_pair_bubble",
      "measured": 2.419564166245003e-07,
-     "tolerance": 4.00625320961996e-06,
+     "tolerance": 4.006253209619959e-06,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 0.40062532096199593,
-     "tolerance_to_signal": 1e-05,
+     "signal_scale": 0.4006253209619959,
+     "tolerance_to_signal": 9.999999999999999e-06,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -4087,11 +4087,11 @@
     },
     {
      "name": "flex_hf_dn_dh_vs_constrained_rpa",
-     "measured": 6.435919692737713e-06,
-     "tolerance": 0.00010917141042355417,
+     "measured": 6.435919137584567e-06,
+     "tolerance": 0.00010917141042355413,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.10917141042355416,
+     "signal_scale": 0.10917141042355412,
      "tolerance_to_signal": 0.001,
      "weak": false,
      "weak_reasons": [],
@@ -4110,7 +4110,7 @@
     },
     {
      "name": "fluctuation_nmr_u0_korringa_relation",
-     "measured": 0.023801039225538556,
+     "measured": 0.023801039225538223,
      "tolerance": 0.03,
      "passed": true,
      "reference_kind": "analytic",
@@ -4131,12 +4131,12 @@
     },
     {
      "name": "fluctuation_nmr_vs_moriya_form_factor",
-     "measured": 3.729452302536629e-10,
+     "measured": 3.729454522982678e-10,
      "tolerance": 0.00015329630120280386,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.5329630120280386,
-     "tolerance_to_signal": 9.999999999999999e-05,
+     "signal_scale": 1.5329630120280384,
+     "tolerance_to_signal": 0.0001,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -4154,11 +4154,11 @@
     },
     {
      "name": "impurity_siam_u0_vs_free_fermion",
-     "measured": 8.79296635503124e-14,
-     "tolerance": 6.813777566088483e-10,
+     "measured": 3.9968028886505635e-14,
+     "tolerance": 6.813777566088484e-10,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 6.813777566088483,
+     "signal_scale": 6.813777566088484,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -4175,11 +4175,11 @@
     },
     {
      "name": "impurity_siam_interacting_vs_fermion_graph_ed",
-     "measured": 6.217248937900877e-15,
-     "tolerance": 5.237368534768307e-08,
+     "measured": 7.993605777301127e-15,
+     "tolerance": 5.237368534768306e-08,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 5.237368534768307,
+     "signal_scale": 5.237368534768306,
      "tolerance_to_signal": 1e-08,
      "weak": false,
      "weak_reasons": [],
@@ -4199,10 +4199,10 @@
     {
      "name": "tpsc_pauli_sum_rule_and_particle_hole_symmetry",
      "measured": 1.301070362558221e-12,
-     "tolerance": 2.030403914433241e-08,
+     "tolerance": 2.0304039144332413e-08,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 2.030403914433241,
+     "signal_scale": 2.0304039144332413,
      "tolerance_to_signal": 1e-08,
      "weak": false,
      "weak_reasons": [],
@@ -4219,7 +4219,7 @@
     },
     {
      "name": "tpsc_galitskii_migdal_potential_energy_identity",
-     "measured": 0.0015534543986447926,
+     "measured": 0.0015534543986445923,
      "tolerance": 0.004727030605353675,
      "passed": true,
      "reference_kind": "analytic",
@@ -4240,11 +4240,11 @@
     },
     {
      "name": "tpsc_weak_coupling_self_energy_vs_flex",
-     "measured": 1.273752820955401e-06,
-     "tolerance": 2.6624159399889474e-06,
+     "measured": 1.27375282095784e-06,
+     "tolerance": 2.6624159399889457e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.00010649663759955789,
+     "signal_scale": 0.00010649663759955782,
      "tolerance_to_signal": 0.025,
      "weak": false,
      "weak_reasons": [],
@@ -4284,11 +4284,11 @@
     },
     {
      "name": "tpsc_spinor_pauli_su2_parity_vs_spinless_tpsc",
-     "measured": 1.8792190026317712e-12,
-     "tolerance": 1.891294419375051e-09,
+     "measured": 1.8791079803293087e-12,
+     "tolerance": 1.8912944193750516e-09,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.8912944193750507,
+     "signal_scale": 1.8912944193750514,
      "tolerance_to_signal": 1e-09,
      "weak": false,
      "weak_reasons": [],
@@ -4318,30 +4318,30 @@
     "Ruby_Lande_TS1954"
    ],
    "metric_name": "max relative discrepancy across CCE-2, P1 bath, Lindblad/Rabi, ODMR Jacobian, stress & Lande/TS1954",
-   "measured_discrepancy": 0.0021810447982168932,
+   "measured_discrepancy": 0.0021810447982624228,
    "tolerance": 0.035,
    "passed": true,
-   "elapsed_s": 0.9685,
+   "elapsed_s": 2.3357,
    "details": {
-    "cce2_vs_8d_err": 8.71645802895319e-13,
-    "cce1_negative_control_err": 0.34965595198690774,
-    "p1_ka_rel_err": 0.0021810447982168932,
-    "lindblad_dark_gibbs_err": 7.935214291210357e-10,
+    "cce2_vs_8d_err": 1.1064465817689105e-12,
+    "cce1_negative_control_err": 0.3496559519863364,
+    "p1_ka_rel_err": 0.0021810447982624228,
+    "lindblad_dark_gibbs_err": 5.386782686578329e-10,
     "ji_rate_err": 2.7755575615628914e-17,
-    "rabi_err": 1.0963452368173421e-13,
-    "odmr_u_fd_rel_err": 3.6877448918943242e-09,
-    "stress_ed_err_MHz": 1.3642420526593924e-12,
-    "ruby_pair_lande_err_cm1": 7.105427357601002e-14,
-    "ruby_pair_single_ion_strength_err": 7.549516567451064e-15,
-    "ruby_pair_single_ion_rank2_negative_control_err": 4.199999999999994,
-    "tanabe_sugano_err_cm1": 6.366462912410498e-11
+    "rabi_err": 1.0919043447188415e-13,
+    "odmr_u_fd_rel_err": 3.7015279916186813e-09,
+    "stress_ed_err_MHz": 4.547473508864641e-13,
+    "ruby_pair_lande_err_cm1": 5.684341886080802e-14,
+    "ruby_pair_single_ion_strength_err": 7.105427357601002e-15,
+    "ruby_pair_single_ion_rank2_negative_control_err": 4.200000000000005,
+    "tanabe_sugano_err_cm1": 2.1827872842550278e-11
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "cce3_offaxis_three_spin_vs_exact_16d_coupled_echo",
-     "measured": 8.71645802895319e-13,
+     "measured": 1.1064465817689105e-12,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4364,7 +4364,7 @@
     },
     {
      "name": "cce2_offaxis_two_spin_vs_exact_8d_coupled_echo",
-     "measured": 8.062681253776434e-13,
+     "measured": 8.112386757215013e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4387,7 +4387,7 @@
     },
     {
      "name": "cce1_quadrupolar_spin1_vs_exact_6d_echo",
-     "measured": 1.280087150736206e-13,
+     "measured": 1.618705247628206e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4410,7 +4410,7 @@
     },
     {
      "name": "p1_bath_quartile_vs_kittel_abrahams",
-     "measured": 5.069106988640423e-05,
+     "measured": 5.0691069887462414e-05,
      "tolerance": 0.0008134575903597349,
      "passed": true,
      "reference_kind": "analytic",
@@ -4431,7 +4431,7 @@
     },
     {
      "name": "open_system_dark_lindblad_vs_gibbs",
-     "measured": 7.935214291210357e-10,
+     "measured": 5.386782686578329e-10,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "analytic",
@@ -4473,7 +4473,7 @@
     },
     {
      "name": "pulsed_odmr_detuned_rabi_formula",
-     "measured": 1.0963452368173421e-13,
+     "measured": 1.0919043447188415e-13,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "analytic",
@@ -4494,11 +4494,11 @@
     },
     {
      "name": "odmr_uncertainty_jacobian_vs_cw_fd",
-     "measured": 8.354428260304303e-12,
-     "tolerance": 2.265457211714228e-06,
+     "measured": 8.385653282871885e-12,
+     "tolerance": 2.2654572116864724e-06,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.002265457211714228,
+     "signal_scale": 0.0022654572116864724,
      "tolerance_to_signal": 0.001,
      "weak": false,
      "weak_reasons": [],
@@ -4517,7 +4517,7 @@
     },
     {
      "name": "nv_and_spin_stress_vs_hamiltonian_ed",
-     "measured": 1.3642420526593924e-12,
+     "measured": 4.547473508864641e-13,
      "tolerance": 0.002907840320998626,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4541,7 +4541,7 @@
     },
     {
      "name": "ruby_pair_lande_interval_rule",
-     "measured": 7.105427357601002e-14,
+     "measured": 5.684341886080802e-14,
      "tolerance": 1.0035000000000002e-08,
      "passed": true,
      "reference_kind": "analytic",
@@ -4562,7 +4562,7 @@
     },
     {
      "name": "ruby_pair_single_ion_strengths_vs_6j",
-     "measured": 7.549516567451064e-15,
+     "measured": 7.105427357601002e-15,
      "tolerance": 7.000000000000001e-10,
      "passed": true,
      "reference_kind": "analytic",
@@ -4583,7 +4583,7 @@
     },
     {
      "name": "tanabe_sugano_1954_d3_secular_table",
-     "measured": 6.366462912410498e-11,
+     "measured": 2.1827872842550278e-11,
      "tolerance": 1.8,
      "passed": true,
      "reference_kind": "literature",
@@ -4615,16 +4615,16 @@
     "Corundum_Binomial_kMC"
    ],
    "metric_name": "max discrepancy across Makov-Payne FNV, neutrality, Stark & paired kMC vs master equation",
-   "measured_discrepancy": 0.007207245461382017,
+   "measured_discrepancy": 0.007207245461381961,
    "tolerance": 0.03,
    "passed": true,
-   "elapsed_s": 0.1478,
+   "elapsed_s": 0.3471,
    "details": {
     "fnv_makov_payne_err_eV": 6.146766429182549e-11,
     "charge_neutrality_err_eV": 2.075233318521441e-10,
-    "charge_environment_rel_err": 2.677596706448907e-14,
+    "charge_environment_rel_err": 6.661338147750939e-15,
     "substitutional_z": 2.9260907905127054,
-    "kmc_vs_master_eq_err": 0.007207245461382017
+    "kmc_vs_master_eq_err": 0.007207245461381961
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -4673,7 +4673,7 @@
     },
     {
      "name": "charge_environment_nv_stark_and_coulomb",
-     "measured": 2.677596706448907e-14,
+     "measured": 6.661338147750939e-15,
      "tolerance": 1e-08,
      "passed": true,
      "reference_kind": "analytic",
@@ -4736,7 +4736,7 @@
     },
     {
      "name": "excitation_kmc_n1_r_vs_exact_master_equation",
-     "measured": 0.007207245461382017,
+     "measured": 0.007207245461381961,
      "tolerance": 0.03,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -4801,23 +4801,23 @@
    "measured_discrepancy": 0.0018336340706624678,
    "tolerance": 0.02,
    "passed": true,
-   "elapsed_s": 8.1303,
+   "elapsed_s": 21.1074,
    "details": {
     "dfpt_lst_err": 8.713030297258229e-13,
     "elasticity_rel_err": 2.4615400662861815e-14,
-    "distribution_avg_err": 4.920508445138694e-13,
-    "cef_superposition_err": 5.926370505449086e-13,
-    "nmr_fit_rel_err": 4.26510678626831e-14,
+    "distribution_avg_err": 4.867217739956686e-13,
+    "cef_superposition_err": 4.677935975211219e-13,
+    "nmr_fit_rel_err": 3.722716579446228e-14,
     "edlen_1966_err": 9.865521941043731e-11,
-    "multiplet_lme_u_err_meV": 2.275957200481571e-15,
-    "multiplet_lme_chi_rel_err": 9.04053787565354e-13,
+    "multiplet_lme_u_err_meV": 3.885780586188048e-16,
+    "multiplet_lme_chi_rel_err": 8.489322500991082e-13,
     "vapor_growth_err": 0.0007546076681036554,
     "solid_state_synthesis_err": 2.275957200481571e-14,
-    "post_growth_annealing_err": 4.8508870569619056e-05,
+    "post_growth_annealing_err": 4.85088705678427e-05,
     "container_compatibility_err": 5.333497991939982e-11,
-    "powder_xrd_err": 0.0009214537753771124,
+    "powder_xrd_err": 0.0009214537753772234,
     "pourbaix_leaching_err": 2.8808494653365102e-05,
-    "ttt_kinetics_err": 6.508724182906807e-12
+    "ttt_kinetics_err": 6.509082879232778e-12
    },
    "strength": "declared",
    "weak_reasons": [],
@@ -4908,7 +4908,7 @@
     },
     {
      "name": "cluster_expansion_sanchez_holdout_and_detailed_balance",
-     "measured": 6.915700016970985e-11,
+     "measured": 6.915571956829234e-11,
      "tolerance": 1e-07,
      "passed": true,
      "reference_kind": "analytic",
@@ -5015,7 +5015,7 @@
     },
     {
      "name": "melt_growth_asymmetric_markov_stationary_and_renewal_domain",
-     "measured": 5.8510286828554976e-15,
+     "measured": 4.984209618728763e-15,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
@@ -5183,7 +5183,7 @@
     },
     {
      "name": "post_growth_annealing_brouwer_slopes_and_fick_trbdf2",
-     "measured": 4.8508870569619056e-05,
+     "measured": 4.85088705678427e-05,
      "tolerance": 0.003,
      "passed": true,
      "reference_kind": "analytic",
@@ -5225,7 +5225,7 @@
     },
     {
      "name": "powder_xrd_rocksalt_unmixing_cromer_mann_and_hendricks_teller",
-     "measured": 0.0009214537753771124,
+     "measured": 0.0009214537753772234,
      "tolerance": 0.005,
      "passed": true,
      "reference_kind": "analytic",
@@ -5267,7 +5267,7 @@
     },
     {
      "name": "ttt_kinetics_cnt_avrami_and_cahn_scheil_integral",
-     "measured": 6.508724182906807e-12,
+     "measured": 6.509082879232778e-12,
      "tolerance": 0.0001,
      "passed": true,
      "reference_kind": "analytic",
@@ -5288,7 +5288,7 @@
     },
     {
      "name": "distribution_average_vs_closed_form_gaussian_sphere",
-     "measured": 4.920508445138694e-13,
+     "measured": 4.867217739956686e-13,
      "tolerance": 2.9909049324197065e-05,
      "passed": true,
      "reference_kind": "analytic",
@@ -5309,7 +5309,7 @@
     },
     {
      "name": "cef_superposition_octahedral_cubic_ratios",
-     "measured": 5.926370505449086e-13,
+     "measured": 4.677935975211219e-13,
      "tolerance": 2.1e-09,
      "passed": true,
      "reference_kind": "analytic",
@@ -5330,7 +5330,7 @@
     },
     {
      "name": "fitting_nmr_3axis_rotation_tensor_inversion",
-     "measured": 4.26510678626831e-14,
+     "measured": 3.722716579446228e-14,
      "tolerance": 0.001,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -5374,7 +5374,7 @@
     },
     {
      "name": "multiplet_lattice_vs_dense_kronecker_ed",
-     "measured": 9.04053787565354e-13,
+     "measured": 8.489322500991082e-13,
      "tolerance": 1e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -5409,21 +5409,21 @@
     "UnitaryFrames_VersorM13"
    ],
    "metric_name": "max relative discrepancy across Boson, JKGamma, Statevector, Components, NQR, Frames & Versor",
-   "measured_discrepancy": 0.00018281399537859957,
+   "measured_discrepancy": 0.00018281400063380649,
    "tolerance": 0.0005,
    "passed": true,
-   "elapsed_s": 1.2426,
+   "elapsed_s": 2.609,
    "details": {
-    "boson_jw_err": 3.552713678800501e-15,
+    "boson_jw_err": 8.881784197001252e-16,
     "boson_xxz_err": 2.832512002726162e-12,
-    "jkgamma_klein_err": 0.0,
-    "jkgamma_graph_err": 1.7985612998927536e-14,
-    "statevector_mat_err": 3.2682853232326133e-16,
-    "statevector_tr_err": 3.3122218441079633e-16,
-    "charge_components_err": 4.440892098500626e-15,
+    "jkgamma_klein_err": 6.661338147750939e-16,
+    "jkgamma_graph_err": 4.3520742565306136e-14,
+    "statevector_mat_err": 2.8366972486557976e-16,
+    "statevector_tr_err": 1.709772732010818e-16,
+    "charge_components_err": 4.884981308350689e-15,
     "nqr_err_MHz": 0.0,
-    "abragam_rel_err": 0.00018281399537859957,
-    "frames_spec_err": 1.5543122344752192e-15,
+    "abragam_rel_err": 0.00018281400063380649,
+    "frames_spec_err": 1.9984014443252818e-15,
     "frame_benchmark_err": 4.340000003821842e-08,
     "versor_err": 0.0
    },
@@ -5432,7 +5432,7 @@
    "checks": [
     {
      "name": "boson_tonks_girardeau_ed_dmrg_vs_jw",
-     "measured": 3.552713678800501e-15,
+     "measured": 8.881784197001252e-16,
      "tolerance": 4.758770483143634e-05,
      "passed": true,
      "reference_kind": "analytic",
@@ -5454,10 +5454,10 @@
     {
      "name": "boson_hardcore_xxz_vs_spin_ed_and_bethe",
      "measured": 2.832512002726162e-12,
-     "tolerance": 4.0787961750288003e-10,
+     "tolerance": 4.078796175028798e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 4.0787961750288,
+     "signal_scale": 4.078796175028798,
      "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
@@ -5476,11 +5476,11 @@
     },
     {
      "name": "jkgamma_4sublattice_klein_duality",
-     "measured": 0.0,
-     "tolerance": 1.500000000000002e-11,
+     "measured": 6.661338147750939e-16,
+     "tolerance": 1.5000000000000003e-11,
      "passed": true,
      "reference_kind": "analytic",
-     "signal_scale": 1.500000000000002,
+     "signal_scale": 1.5000000000000004,
      "tolerance_to_signal": 1e-11,
      "weak": false,
      "weak_reasons": [],
@@ -5497,11 +5497,11 @@
     },
     {
      "name": "jkgamma_camps_and_ed_vs_ftlm_full_ed",
-     "measured": 1.7985612998927536e-14,
-     "tolerance": 0.00015763780910958415,
+     "measured": 4.3520742565306136e-14,
+     "tolerance": 0.0001576378091095867,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 1.5763780910958414,
+     "signal_scale": 1.576378091095867,
      "tolerance_to_signal": 0.0001,
      "weak": false,
      "weak_reasons": [],
@@ -5520,7 +5520,7 @@
     },
     {
      "name": "statevector_floquet_vs_gate_evolution",
-     "measured": 3.2682853232326133e-16,
+     "measured": 2.8366972486557976e-16,
      "tolerance": 1e-12,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -5543,7 +5543,7 @@
     },
     {
      "name": "statevector_palindromic_time_reversal",
-     "measured": 3.3122218441079633e-16,
+     "measured": 1.709772732010818e-16,
      "tolerance": 1e-12,
      "passed": true,
      "reference_kind": "analytic",
@@ -5564,11 +5564,11 @@
     },
     {
      "name": "lattice_graph_components_vs_full_sector_ed",
-     "measured": 4.440892098500626e-15,
-     "tolerance": 2.8011280134091904e-09,
+     "measured": 4.884981308350689e-15,
+     "tolerance": 2.801128013409198e-09,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 2.80112801340919,
+     "signal_scale": 2.8011280134091976,
      "tolerance_to_signal": 1e-09,
      "weak": false,
      "weak_reasons": [],
@@ -5587,7 +5587,7 @@
     },
     {
      "name": "resonance_la139_pure_nqr_and_al27_abragam",
-     "measured": 0.00018281399537859957,
+     "measured": 0.00018281400063380649,
      "tolerance": 0.0005,
      "passed": true,
      "reference_kind": "analytic",
@@ -5608,7 +5608,7 @@
     },
     {
      "name": "frames_composite_spectrum_invariance",
-     "measured": 1.5543122344752192e-15,
+     "measured": 1.9984014443252818e-15,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
@@ -5683,28 +5683,28 @@
     "Exact_ED_Reference"
    ],
    "metric_name": "max deterministic parity error (Filon, t-J, MPS, CCE); SSE 0-ULP & pure-Python z-score",
-   "measured_discrepancy": 1.0292877676268857e-12,
+   "measured_discrepancy": 2.0581314450012206e-12,
    "tolerance": 0.0001,
    "passed": true,
-   "elapsed_s": 4.1014,
+   "elapsed_s": 9.4721,
    "details": {
     "has_cpp": true,
     "filon_thr_ulp": 0.0,
-    "filon_cpp_py": 2.930381661135791e-16,
-    "filon_py_dir": 2.1482840291319365e-14,
+    "filon_cpp_py": 3.279938772281486e-16,
+    "filon_py_dir": 2.1455241117323855e-14,
     "tj_thr_ulp": 0.0,
-    "tj_cpp_py": 1.5987211554602254e-14,
+    "tj_cpp_py": 1.4210854715202004e-14,
     "sse_thr_ulp": 0.0,
-    "sse_py_vs_ed_z": 0.6296509194570983,
-    "mps_cpp_py_err": 5.551115123125783e-16,
-    "cce_cpp_py_err": 1.0292877676268857e-12
+    "sse_py_vs_ed_z": 0.6296509194566651,
+    "mps_cpp_py_err": 3.1086244689504383e-15,
+    "cce_cpp_py_err": 2.0581314450012206e-12
    },
    "strength": "declared",
    "weak_reasons": [],
    "checks": [
     {
      "name": "filon_cpp_vs_python_and_thread_0ulp",
-     "measured": 2.1482840291319365e-14,
+     "measured": 2.1455241117323855e-14,
      "tolerance": 4.085681987258609e-10,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -5728,11 +5728,11 @@
     },
     {
      "name": "tj_bilayer_3site_cpp_vs_python_and_thread_0ulp",
-     "measured": 3.4638958368304884e-14,
-     "tolerance": 6.372600168896067e-07,
+     "measured": 1.687538997430238e-13,
+     "tolerance": 6.372600168896069e-07,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 6.372600168896067,
+     "signal_scale": 6.372600168896069,
      "tolerance_to_signal": 1e-07,
      "weak": false,
      "weak_reasons": [],
@@ -5751,12 +5751,12 @@
     },
     {
      "name": "sse_qmc_thread_0ulp_and_python_vs_ed",
-     "measured": 0.6296509194570983,
+     "measured": 0.6296509194566651,
      "tolerance": 5.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.4879514920312998,
-     "tolerance_to_signal": 0.07319872680501747,
+     "signal_scale": 0.48795149203130195,
+     "tolerance_to_signal": 0.07319872680501716,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -5774,7 +5774,7 @@
     },
     {
      "name": "mps_dynamics_and_cce_cpp_vs_python_parity",
-     "measured": 1.0292877676268857e-12,
+     "measured": 2.0581314450012206e-12,
      "tolerance": 0.0001,
      "passed": true,
      "reference_kind": "independent_implementation",
@@ -5809,24 +5809,24 @@
     "QuantumGeometric_Stiffness_cRPA"
    ],
    "metric_name": "max relative discrepancy across SCO, vdW magnetism, and spin-orbit pairing checks",
-   "measured_discrepancy": 0.007097504216689009,
+   "measured_discrepancy": 0.007097504216689011,
    "tolerance": 0.03,
    "passed": true,
-   "elapsed_s": 17.8891,
+   "elapsed_s": 20.2184,
    "details": {
     "sco_boltz_clapeyron_err": 6.452641161565614e-09,
     "sco_sd_hyst_err_GPa": 5.551115123125783e-17,
     "sco_mc_z": 0.5607999194800779,
-    "sco_mc_rel_sem": 0.01265603644035677,
-    "vdw_tc_err_K": 3.126388037344441e-13,
+    "sco_mc_rel_sem": 0.012656036440356774,
+    "vdw_tc_err_K": 3.552713678800501e-13,
     "vdw_bilayer_flip_err_T": 4.942699091348146e-06,
-    "vdw_4state_err_meV": 1.3300471835009375e-13,
-    "sop_su2_parity_err": 8.881784197001252e-16,
-    "sop_twist_rel_err": 2.9004740231819754e-09,
-    "sop_peotta_torma_rel_err": 0.002499991627137587,
-    "crpa_two_stage_res": 3.9236306562297817e-16,
+    "vdw_4state_err_meV": 1.156852391659413e-13,
+    "sop_su2_parity_err": 1.6653345369377348e-16,
+    "sop_twist_rel_err": 3.0126183102367027e-09,
+    "sop_peotta_torma_rel_err": 0.0024999916273740607,
+    "crpa_two_stage_res": 3.9236306562297837e-16,
     "crpa_full_target_rel_err": 0.0,
-    "ising_pauli_enhancement": 1.6831288713566732,
+    "ising_pauli_enhancement": 1.6831288713566774,
     "sop_ising_tc_err": 2.5162188595146714e-15
    },
    "strength": "declared",
@@ -5880,8 +5880,8 @@
      "tolerance": 4.0,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.13305031902074224,
-     "tolerance_to_signal": 0.05062414576142708,
+     "signal_scale": 0.1330503190207422,
+     "tolerance_to_signal": 0.0506241457614271,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -5894,7 +5894,7 @@
       "spin_crossover"
      ],
      "reference": "exact configurational partition sum of 3x3 cooperative SCO + magnetic cluster (same module)",
-     "error_bar": 0.0016838896859276073,
+     "error_bar": 0.0016838896859276075,
      "exact_reference": "exact_enumeration"
     },
     {
@@ -5922,7 +5922,7 @@
     },
     {
      "name": "vdw_tyablikov_mermin_wagner_and_exact_callen_integral",
-     "measured": 3.126388037344441e-13,
+     "measured": 3.552713678800501e-13,
      "tolerance": 0.00010581182318006637,
      "passed": true,
      "reference_kind": "analytic",
@@ -5985,7 +5985,7 @@
     },
     {
      "name": "vdw_four_state_anisotropic_exchange_recovery",
-     "measured": 1.3300471835009375e-13,
+     "measured": 1.156852391659413e-13,
      "tolerance": 2.1000000000000002e-10,
      "passed": true,
      "reference_kind": "analytic",
@@ -6006,12 +6006,12 @@
     },
     {
      "name": "spin_orbit_pairing_su2_parity_vs_fluctuation_pairing",
-     "measured": 8.881784197001252e-16,
-     "tolerance": 4.458750095992449e-12,
+     "measured": 1.6653345369377348e-16,
+     "tolerance": 4.458750095992425e-12,
      "passed": true,
      "reference_kind": "independent_implementation",
-     "signal_scale": 0.04458750095992449,
-     "tolerance_to_signal": 9.999999999999999e-11,
+     "signal_scale": 0.04458750095992425,
+     "tolerance_to_signal": 1e-10,
      "weak": false,
      "weak_reasons": [],
      "note": "",
@@ -6029,7 +6029,7 @@
     },
     {
      "name": "spin_orbit_quantum_geometric_stiffness_vs_phase_twist_and_metric",
-     "measured": 0.002499991627137587,
+     "measured": 0.0024999916273740607,
      "tolerance": 0.005,
      "passed": true,
      "reference_kind": "analytic",
@@ -6050,7 +6050,7 @@
     },
     {
      "name": "spin_orbit_crpa_two_stage_and_full_target_identity",
-     "measured": 3.9236306562297817e-16,
+     "measured": 3.9236306562297837e-16,
      "tolerance": 1e-11,
      "passed": true,
      "reference_kind": "analytic",
@@ -6095,11 +6095,11 @@
  ],
  "provenance": {
   "equipoise_version": "0.18.0",
-  "git_commit": "2afa214dfe7ad297bc30b917a0d03080f0d7c292",
+  "git_commit": "88fd4fc1bbf683166cc60d93346df224ec8cdc92",
   "git_dirty": false,
-  "git_describe": "v0.11.0-163-g2afa214",
-  "timestamp_utc": "2026-12-31T02:28:22Z",
-  "python_version": "3.13.16",
+  "git_describe": "v0.11.0-290-g88fd4fc",
+  "timestamp_utc": "2027-01-02T13:21:14Z",
+  "python_version": "3.13.18",
   "numpy_version": "2.5.3",
   "backend": "cpp"
  }
