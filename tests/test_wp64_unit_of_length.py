@@ -383,7 +383,7 @@ class TestUnitOfLength(unittest.TestCase):
         for name, sites, end, digits, number, told in (
             ("honeycomb", honeycomb, half, 3, 4, "only within 0.0014, which their last digits can explain"), ("honeycomb", honeycomb, half, 4, 4, None),
             ("honeycomb", honeycomb, half, 9, 4, None), ("periods in full", honeycomb, half, 3, 4, "last digits can explain"), ("1 and 1.01", pairs(1.0, 1.01), [0.5], 9, 3, "at 2 more"), ("3.0 and 3.1", pairs(3.0, 3.1), [1.5], 9, 3, "at 2 more"),
-            ("1 and 1", pairs(1.0, 1.0), [0.5], 9, 5, None),
+            ("1 and 1", pairs(1.0, 1.0), [0.5], 9, 5, None), ("1 and 1.00512345", pairs(1.0, 1.00512345), [0.5], 9, 3, "at 2 more"),
         ):  # fmt: skip
             for unit in (1.0, 1.0e-9):
                 with self.subTest(name, digits=digits, unit=unit), warnings.catch_warnings(record=True) as seen:
@@ -397,6 +397,12 @@ class TestUnitOfLength(unittest.TestCase):
         with self.assertWarnsRegex(UserWarning, "fit at 2 places of this lattice, and nearly, within 0.1, at 2 more"):  # the worst bond counts, not the last one
             bonds = [([x], 0.1) for x in (-1.5, 1.5, 4.6)]
             self.assertEqual(len(thermo_dynamics._resolve_hyperfine_site_clusters(pairs(3.0, 3.1), [0], 6, bonds, [])), 2)
+        chain, onsite = np.array([[0.0], [1.0], [2.0], [3.004]]), [([0.0], 0.3), ([1.0], 0.1), ([-1.0], 0.1)]  # definition: an input
+        for source, bonds, felt in ((2, onsite[1:], {1, 3}), (3, onsite, {2, 3})):  # a source that was asked for may fit less well than others, up to 1 %
+            with self.subTest("given source", source=source), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                found = thermo_dynamics._resolve_hyperfine_site_clusters(chain, [source], 4, bonds, [], explicit_source_sites=True)
+                self.assertEqual([{k for k, _ in one} for one in found], [felt])
 
     def test_plain_lists_of_positions(self):
         """Positions as a plain list of numbers are a chain, also in the description of the result. Self-consistency: as rows with one number."""
@@ -462,6 +468,14 @@ class TestUnitOfLength(unittest.TestCase):
         triangle = {(0, 1): 1.0, (1, 2): 1.0, (0, 2): 1.0, (1, 3): 1.0, (2, 3): 1.0}
         places = [[0.0, 0.0], [1.0, 0.0], [0.5, 0.75**0.5], [1.5, 0.75**0.5]]
         self.assertIsNone(solve(triangle, triangle, site_positions=places).exact_sector_ed()["staggered_afm_structure_factor"])
+        places, along = [[0.0, 0.0], [1.0, 0.3], [1.9, 0.1], [2.6, 0.9]], {(0, 1): 1.0, (1, 2): 1.0, (2, 3): 1.0}  # no rows: only the exchange can tell
+        found = solve(along, {(0, 2): 0.4, (1, 2): 0.4, (1, 3): 0.4}, 1, site_positions=places).exact_sector_ed()
+        by_the_exchange, by_the_hoppings = (np.array(s) @ found["spin_corr_matrix"] @ np.array(s) / 4 for s in ([1, 1, -1, -1], [1, -1, 1, -1]))
+        self.assertAlmostEqual(found["staggered_afm_structure_factor"], by_the_exchange, places=9)
+        self.assertGreater(abs(by_the_exchange - by_the_hoppings), 0.1)
+        two_pairs, three, odd = {(0, 1): 0.4, (2, 3): 0.4}, {(0, 1): 0.4, (1, 2): 0.4}, {(0, 1): 0.3, (1, 2): 0.3, (0, 2): 0.3, (2, 3): 0.3}
+        for exchange, at in ((two_pairs, places), (three, places), (odd, [[0.2, 0.6], [1.4, 0.2], [1.9, 1.0], [0.8, 1.5]])):  # not joined; an odd ring, and nearly one site in each row
+            self.assertIsNone(solve(along, exchange, 1, site_positions=at).exact_sector_ed()["staggered_afm_structure_factor"])
         on_a_slope = (np.array([[k // 2, k % 2] for k in range(6)]) @ [[0.8, 0.6], [-0.6, 0.8]]).tolist()
         mixed = dict.fromkeys(legs + rungs + diagonals, 0.3)
         for places in (on_a_slope, [[0.0, 0.0]] * 6):  # no rows along the axes, no distance at all, and an exchange with odd rings
@@ -520,6 +534,9 @@ class TestUnitOfLength(unittest.TestCase):
                 np.testing.assert_array_equal(partner >= 0, np.any(same, axis=1))
                 self.assertTrue(np.all(same[np.flatnonzero(partner >= 0), partner[partner >= 0]]))
                 self.assertEqual(np.count_nonzero(partner < 0), 50)
+        alike = np.array([[-2.5], [0.5]])  # analytic: cos(q + 1) is the same, by which the rows are sorted, but not the phases exp(i q)
+        for waves, right in ((alike, [1]), (alike[:1], [-1])):
+            self.assertEqual(thermo_dynamics._same_for_the_cluster(waves, alike[1:], np.array([[0.0], [1.0]])).tolist(), right)
 
     def test_places_with_few_digits(self):
         """
