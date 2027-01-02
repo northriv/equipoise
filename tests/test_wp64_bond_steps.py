@@ -1728,6 +1728,10 @@ class TestLatticeObjects(unittest.TestCase):
                     other = dataclasses.replace(spec, metadata=notes, **changes)
                     self.assertEqual(["leads to the nearest copy of its site" in str(w.message) for w in seen], [True])
                     self.assertIn("metadata['three_color_labels'] are left out", str(seen[0].message))
+                    colors = [k % 3 for k in range(len(places))]  # for this number of sites: they stay
+                    with self.assertWarnsRegex(UserWarning, "leads to the nearest copy of its site") as told:
+                        again = dataclasses.replace(spec, metadata={**notes, "three_color_labels": colors}, **changes)
+                    self.assertEqual((list(again.metadata["three_color_labels"]), "three_color_labels" in str(told.warning)), (colors, False))
                     self.assertEqual(other.metadata["periodic_vectors"], period or [[18.0, 0.0]])
                     self.assertEqual(float(np.max(np.abs(spin_waves(other, wave)[0][0] - own))) < 1.0e-9, right)
                     step = dataclasses.replace(spec, metadata={**spec.metadata, "periodic_vectors": [[36.0, 0.0]]})  # not the periods of the cell
@@ -2196,6 +2200,12 @@ class TestLatticeObjects(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             graph.to_spec(site_positions=wide.tolist(), metadata={"periodic_vectors": period})
+        legs = [(k, k, (1,), -1.0) for k in range(3)] + [(0, 1, (0,), -0.5), (1, 2, (0,), -0.4)]  # of a ladder: another distance of them alone is no doubt
+        ladder = CrystalSpinGraph.from_unit_cell([[1.0]], [[0.0, 0.0], [0.2, 1.0], [0.0, 2.1]], legs, shape=(2,))
+        for wider in (0.93, 1.08, 1.15):
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                ladder.to_spec(site_positions=(np.array(ladder.site_positions) * [1.0, wider]).tolist())
         for shape, unit, higher, aside in itertools.product(((1, 3), (3, 3), (3, 4)), (10.0, 1.0e10, 1.0e-10), (0.8, 1.15, 1.3), (0.0, 0.08)):
             graph = CrystalSpinGraph.from_unit_cell(np.eye(2).tolist(), [[0.0, 0.0]], bonds, shape=shape, bc=["periodic", "open"])
             places = np.array(graph.site_positions)[:, :2] * [1.0, higher]  # the rows are also nearer or further apart than before, and perhaps moved

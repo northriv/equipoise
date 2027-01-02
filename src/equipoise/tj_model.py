@@ -768,8 +768,8 @@ class TJLatticeModel(SpecificationNotes):
     def _signs_of_sublattices(self) -> np.ndarray | None:
         """
         +1 and -1 for the sites of the two sublattices of the order at (pi, pi[, pi]). In a list of bonds with positions, the places tell them if the sites are
-        in rows along x, y and z, counted one by one, and the nearest sites get opposite signs. If they are not, or some rows are further apart than others, as
-        those of pairs of sites, the exchange comes first if it joins all sites and has no odd ring, as that of a honeycomb lattice. `None` if neither does.
+        in evenly spaced rows along x, y and z and the nearest sites get opposite signs. Otherwise the exchange does if it joins all sites and has no odd ring,
+        as that of a honeycomb lattice or of pairs of sites. `None` if neither does: a wider gap can be a longer bond or a site that the list leaves out.
         """
         if self._complete_lattice is not None:
             signs = self._complete_lattice._signs_of_sublattices()
@@ -796,8 +796,7 @@ class TJLatticeModel(SpecificationNotes):
             known = np.count_nonzero(signs)
             for u, v in bonds:
                 signs[u], signs[v] = signs[u] or -signs[v], signs[v] or -signs[u]
-        joined = known == self.n_sites and all(signs[u] != signs[v] for u, v in bonds)
-        return signs if joined else by_places if in_rows else None
+        return signs if known == self.n_sites and all(signs[u] != signs[v] for u, v in bonds) else None
 
     def _density_of_layers(self, density: np.ndarray) -> Tuple[List[float | None], Dict[str, float | None]]:
         """Electrons per site of each layer (`None` without sites) and, for three layers, how they differ between the outer and the inner ones."""

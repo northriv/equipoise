@@ -382,17 +382,21 @@ class TestUnitOfLength(unittest.TestCase):
         half, pairs = 0.345 * np.array([0.25, 0.25 / S3]), lambda short, long: np.array([[k // 2 * (short + long) + k % 2 * short] for k in range(6)])
         for name, sites, end, digits, number, told in (
             ("honeycomb", honeycomb, half, 3, 4, "only within 0.0014, which their last digits can explain"), ("honeycomb", honeycomb, half, 4, 4, None),
-            ("honeycomb", honeycomb, half, 9, 4, None), ("1 and 1.01", pairs(1.0, 1.01), [0.5], 9, 3, "at 2 more"), ("3.0 and 3.1", pairs(3.0, 3.1), [1.5], 9, 3, "at 2 more"),
+            ("honeycomb", honeycomb, half, 9, 4, None), ("periods in full", honeycomb, half, 3, 4, "last digits can explain"), ("1 and 1.01", pairs(1.0, 1.01), [0.5], 9, 3, "at 2 more"), ("3.0 and 3.1", pairs(3.0, 3.1), [1.5], 9, 3, "at 2 more"),
             ("1 and 1", pairs(1.0, 1.0), [0.5], 9, 5, None),
         ):  # fmt: skip
             for unit in (1.0, 1.0e-9):
                 with self.subTest(name, digits=digits, unit=unit), warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
                     bonds = [(unit * np.round(sign * np.array(end), digits), 0.1) for sign in (-1.0, 1.0)]
-                    found = thermo_dynamics._resolve_hyperfine_site_clusters(unit * np.round(sites, digits), [0], len(sites), bonds, [])
+                    periods = list(2.0 * 0.345 * unit * np.array([[1.0, 0.0], [0.5, S3 / 2]])) if name == "periods in full" else []
+                    found = thermo_dynamics._resolve_hyperfine_site_clusters(unit * np.round(sites, digits), [0], len(sites), bonds, periods)
                     self.assertEqual(len(found), number)
                     texts = [str(w.message).replace(f"{0.0014 * unit:.2g},", "0.0014,") for w in seen]
                     self.assertEqual([told in text for text in texts], [True] if told else [])
+        with self.assertWarnsRegex(UserWarning, "fit at 2 places of this lattice, and nearly, within 0.1, at 2 more"):  # the worst bond counts, not the last one
+            bonds = [([x], 0.1) for x in (-1.5, 1.5, 4.6)]
+            self.assertEqual(len(thermo_dynamics._resolve_hyperfine_site_clusters(pairs(3.0, 3.1), [0], 6, bonds, [])), 2)
 
     def test_plain_lists_of_positions(self):
         """Positions as a plain list of numbers are a chain, also in the description of the result. Self-consistency: as rows with one number."""
@@ -439,12 +443,15 @@ class TestUnitOfLength(unittest.TestCase):
                     other = model.permuted_sites([3, 0, 5, 2, 1, 4]).exact_sector_ed()
                     self.assertAlmostEqual(other["staggered_afm_structure_factor"], factor(signs), places=8)
             shifted = 0.02 * np.array([[0, 1], [1, 0], [-1, 1], [0, -1], [1, 1], [-1, 0]])
-            for name, places in (  # legs that are further apart than others, if the exchange does not run from leg to leg only, and sites that are a little off
-                ("uneven", [[(0.0, 1.0, 3.0)[k // 2], k % 2] for k in range(6)]), ("relaxed", np.array([[k // 2, k % 2] for k in range(6)]) + shifted),
-            )[crossed == "no rungs" :]:  # fmt: skip
-                with self.subTest(name, crossed=crossed):
-                    found = solve(hops, exchange, pairs, site_positions=np.array(places).tolist()).exact_sector_ed()
-                    self.assertAlmostEqual(found["staggered_afm_structure_factor"], factor(signs), places=8)
+            uneven, relaxed = ([[(0.0, 1.0, gap)[k // 2], k % 2] for k in range(6)] for gap in (3.0, 2.0))
+            found = [solve(hops, exchange, pairs, site_positions=x).exact_sector_ed()["staggered_afm_structure_factor"] for x in (uneven, np.array(relaxed) + shifted)]
+            self.assertAlmostEqual(found[1], factor(signs), places=8)
+            if crossed == "no diagonals":  # the exchange tells the sublattices if some rows are further apart, and a bond without a strength says nothing
+                self.assertAlmostEqual(found[0], factor(signs), places=8)
+                zeros = solve(hops, {**exchange, **dict.fromkeys(diagonals, 0.0)}, pairs, site_positions=uneven).exact_sector_ed()
+                self.assertAlmostEqual(zeros["staggered_afm_structure_factor"], factor(signs), places=8)
+            elif crossed == "one diagonal":  # odd rings: a longer bond, or a row that the list leaves out?
+                self.assertIsNone(found[0])
             self.assertIsNone(solve(hops, exchange).exact_sector_ed()["staggered_afm_structure_factor"])
         corners = [[math.cos(k * math.pi / 3.0), math.sin(k * math.pi / 3.0)] for k in range(6)]
         ring = {"custom_hoppings": [(k, (k + 1) % 6, 1.0) for k in range(6)], "custom_bonds": [(k, (k + 1) % 6, 0.4) for k in range(6)], "site_positions": corners}

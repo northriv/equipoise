@@ -1034,9 +1034,9 @@ def _match_hyperfine_bonds_to_sites(
     return misfit, sorted(matched.items(), key=lambda kv: kv[0])
 
 
-def _last_digit(numbers: Sequence[np.ndarray], length: float) -> float:
+def _last_digit(numbers: np.ndarray, length: float) -> float:
     """The largest power of ten, up to `length`, of which all `numbers` are whole multiples. 0 if they have more than seven digits behind that of `length`."""
-    values = np.abs(np.concatenate([np.ravel(x) for x in numbers])) / length
+    values = np.asarray(numbers, dtype=np.float64) / length
     first = math.floor(math.log10(length))
     for digit in (10.0 ** (first - k) / length for k in range(8)):
         if np.all(np.abs(values / digit - np.rint(values / digit)) < 1.0e-3):
@@ -1066,7 +1066,7 @@ def _resolve_hyperfine_site_clusters(
          `j0` where all relative bonds match active spin sites.
       5. Refuses bonds that fit at no place of the cluster, and bonds to different places that are all at one site (in another unit of length).
     The bonds fit at a place if they lead to sites within 5 % of the shortest distance of two sites. If they fit better at other places, by more than 0.1 %
-    or the error of numbers with few digits (three units of the last one, at most 1 %), only these count: between two sites at the other distance of a lattice
+    or the error of positions with few digits (three units of the last one, at most 1 %), only these count: between two sites at the other distance of a lattice
     with two slightly different ones there is another nucleus. A warning says so, also if the digits do not tell one from the other. A place with several spins
     (an ion made of them) has one nucleus.
     """
@@ -1128,7 +1128,7 @@ def _resolve_hyperfine_site_clusters(
         raise ValueError(
             "No place in this lattice has a site at the end of each of the hyperfine_bonds. Their displacements are in the units of the site positions."
         )
-    best, rounding = min(misfit for misfit, _ in places), 3.0 * _last_digit([pos, ends, periods], shortest)
+    best, rounding = min(misfit for misfit, _ in places), 3.0 * _last_digit(pos, shortest)  # an error of the bonds is the same at all places
     fitting = [(misfit, found) for misfit, found in places if misfit < best + max(1.0e-3, min(rounding / shortest, 1.0e-2)) * (1.0 - 1.0e-6) * shortest]
     unequal = max(misfit for misfit, _ in fitting)
     if len(fitting) < len(places):
@@ -1139,10 +1139,10 @@ def _resolve_hyperfine_site_clusters(
             UserWarning,
             stacklevel=3,
         )
-    elif unequal > best + 1.0e-3 * shortest:
+    if unequal > best + 1.0e-3 * shortest:
         _warnings.warn(
             f"The hyperfine_bonds fit at {len(fitting)} places of this lattice, at some of them only within {unequal:.2g}, which their last digits can explain. "
-            "All are taken for nuclei of the same kind. If they are not, give the positions and the displacements with more digits.",
+            "These are taken for nuclei of the same kind. If they are not, give the positions and the displacements with more digits.",
             UserWarning,
             stacklevel=3,
         )
