@@ -1053,7 +1053,7 @@ class TestLatticeObjects(unittest.TestCase):
             for name, change, sums, digits in (
                 ("another unit", 3.5 * np.eye(2), np.eye(2), 12), ("turned", turn, np.eye(2), 12), ("mirrored, in another unit", 0.4 * mirror, np.eye(2), 12),
                 ("other order", np.eye(2), mirror[::-1], 12), ("few digits", 3.5 * turn, np.eye(2), 3),
-                ("long sums", 3.5 * turn, np.array([[1.0, 0.0], [3.0, 1.0]]), 12),
+                ("long sums", 3.5 * turn, np.array([[1.0, 0.0], [9.0, 1.0]]), 12),
             ):
                 sites, given = ((x @ change).round(digits).tolist() for x in (places, sums @ periods))
                 notes = {"periodic_vectors": given}
@@ -1098,6 +1098,15 @@ class TestLatticeObjects(unittest.TestCase):
                     self.assertGreater(np.max(np.abs(expected - right)), 0.02 * np.max(right))
                 np.testing.assert_allclose(spin_waves(spec, waves)[0], expected, atol=1.0e-9)
                 self.assertEqual([("are not the periods of the unit cell" in str(w.message)) for w in seen], [True] * (as_list is not None))
+        written = graph.to_spec().to_dict()
+        del written["metadata"]["unit_cell_info"]["sublattices"]  # by an older version: only the periods show whether the lattice is the one before
+        written["metadata"]["periodic_vectors"] = periods[::-1].tolist()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            np.testing.assert_allclose(spin_waves(SpinModelSpec.from_dict(written), waves)[0], right, atol=1.0e-9)
+        written["metadata"]["periodic_vectors"] = (2.0 * periods).tolist()
+        with self.assertWarnsRegex(UserWarning, "are not the periods of the unit cell"):
+            SpinModelSpec.from_dict({**written, "site_positions": (2.0 * places).tolist()})
         for given in (6.0, "abc", [["a", 0.0]]):
             with self.assertRaisesRegex(ValueError, "must be a list of vectors"):
                 graph.to_spec(metadata={"periodic_vectors": given})
