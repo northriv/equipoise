@@ -3114,7 +3114,7 @@ class SpinModelSpec:
             "pinning_sublattice": self.pinning_sublattice,
             "custom_bonds": list(self.custom_bonds) if self.custom_bonds is not None else None,
             "custom_hoppings": list(self.custom_hoppings) if self.custom_hoppings is not None else None,
-            "site_positions": [list(p) for p in self.site_positions] if self.site_positions is not None else None,
+            "site_positions": [np.ravel(p).tolist() for p in self.site_positions] if self.site_positions is not None else None,
             "sublattice_labels": [int(x) for x in self.sublattice_labels] if self.sublattice_labels is not None else None,
             "optimize_1d_ordering": bool(self.optimize_1d_ordering),
             "n_holes": self.n_holes,

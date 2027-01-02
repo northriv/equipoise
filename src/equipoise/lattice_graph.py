@@ -521,13 +521,17 @@ def unit_cell_with_periods(
     def of_another_unit(reading: _Reading) -> bool:
         """
         Whether the sites, perhaps relaxed or in other copies, have the form of the cell in another unit of length than the periods. With one cell along a period
-        sites that were turned or stretched, or are in another unit, look like rows that were moved, or are further apart.
+        sites that were turned or stretched, or are in another unit, look like rows that were moved, or are further apart. Nobody moves rows so far apart that
+        their distance, compared with the periods, is three times that of before, or a third of it.
         """
         across = lambda rows, spans: float(np.linalg.norm(rows - rows @ np.linalg.pinv(spans) @ spans))
         before, after, within = across(away, sides), across(now, reading.spans), 0.1 if reading.strain > 0.5 else 3.0e-2
         if same_form or before < 1.0e-6 * longest or after == 0.0:
             return same_form
-        periods = after / before * np.linalg.norm(sides) / np.linalg.norm(reading.spans) * reading.spans  # in the unit of the sites
+        wider = after / before * np.linalg.norm(sides) / np.linalg.norm(reading.spans)
+        if not 1.0 / 3.0 < wider < 3.0:
+            return True
+        periods = wider * reading.spans  # in the unit of the sites
         change, left = _stretched(np.vstack((sides, away)), np.vstack((periods, as_in_the_cell(periods))))
         return off(left, change) < within and _strain(change) < within
 
@@ -571,12 +575,16 @@ def unit_cell_with_periods(
         turned = min((x for x in others if x.misfit < 3.0 * least + 1.0e-3), key=lambda x: (x.in_copies, np.linalg.det(x.change) < 0.0, x.misfit), default=None)
         if as_listed:
             kept = old is not None and (not displaced(old.change) or in_rows and not old.in_copies)
-            if turned is not None and not (kept and old.misfit < 3.0 * turned.misfit + 1.0e-3):
-                mirrored = doubtful(turned, others) or kept and _other_bonds(noted, old.change, turned.change, 1.0e-2 * shortest)
-                return turned, "mirrored" if mirrored else "", False
+            better = turned is not None and not (kept and old.misfit < 3.0 * turned.misfit + 1.0e-3)
+            # Vectors that were changed count in the order of the cell, also if a turn needs less strain, unless the sites fit better then.
+            in_order = better and kept and largest(some - sides / number) > 1.0e-3 * longest and old.off < 3.0 * turned.off + 1.0e-3
+            other_bonds = better and kept and _other_bonds(noted, old.change, turned.change, 1.0e-2 * shortest)
+            if better and not in_order:
+                return turned, "mirrored" if other_bonds or doubtful(turned, others) else "", False
             if kept:
                 mirrored = (as_before > 3.0e-2 or old.in_copies and not given_so) and doubtful(old, others)
-                return old, "moved" if old.other_unit else "sheared" if displaced(old.change) else "mirrored" if mirrored else "", True
+                word = "sheared" if displaced(old.change) else "mirrored" if mirrored else "order" if other_bonds else ""
+                return old, "moved" if old.other_unit else word, True
         new = None if new is None or new.other_unit == 2 else new
         in_order = new is not None and new.strain < 3.0e-2
         if old is not None and not old.in_copies and not as_listed:
@@ -1499,11 +1507,12 @@ class CrystalSpinGraph(SpecificationNotes):
         A periodic bond between equal sublattices whose shift is a multiple of the supercell leads from a site to its own copy. Such bonds are no part
         of the cluster (they would be a constant for spins 1/2). Spin-wave theory, which has the cluster as its magnetic cell, takes them into account.
         """
-        a_vecs = np.asarray(bravais_vectors, dtype=np.float64)
+        a_vecs, taus = (np.atleast_1d(np.asarray(given, dtype=np.float64)) for given in (bravais_vectors, sublattice_positions))
+        if not (np.all(np.isfinite(a_vecs)) and np.all(np.isfinite(taus))):
+            raise ValueError("bravais_vectors and sublattice_positions must be finite numbers.")
         if a_vecs.ndim == 1:
             a_vecs = a_vecs[None, :]
         a_vecs = positions_of_sites(a_vecs, len(a_vecs), "bravais_vectors")
-        taus = np.asarray(sublattice_positions, dtype=np.float64)
         if taus.ndim == 1:  # a plain list of numbers, with as many for each sublattice as a vector has
             taus = taus.reshape(-1, a_vecs.shape[1])
         m_sub = len(taus)
@@ -1552,9 +1561,10 @@ class CrystalSpinGraph(SpecificationNotes):
             su, sv = int(sub_u), int(sub_v)
             if not (0 <= su < m_sub and 0 <= sv < m_sub):
                 raise ValueError(f"A bond of the unit cell joins the sublattices {su} and {sv}, but these are numbered from 0 to {m_sub - 1}.")
-            shift = tuple(int(x) for x in d_r)
-            if len(shift) != dim_lat or any(x != n for x, n in zip(d_r, shift)):
-                raise ValueError(f"Bond shift {tuple(d_r)} must be {dim_lat} whole numbers of cells, one for each Bravais vector.")
+            cells_on = np.ravel(np.asarray(d_r, dtype=np.float64))
+            if len(cells_on) != dim_lat or not np.all(np.abs(cells_on - np.rint(cells_on)) < 1.0e-6):  # they can be the result of a calculation
+                raise ValueError(f"Bond shift {tuple(cells_on.tolist())} must be {dim_lat} whole numbers of cells, one for each Bravais vector.")
+            shift = tuple(int(x) for x in np.rint(cells_on))
             _, _, j_mat, kind = parse_spin_bond_entry((0, 1, j_spec))
             dr_vec = np.asarray(shift, dtype=np.float64) @ a_vecs + (taus[sv] - taus[su])
             for r_tup in cells:

@@ -767,8 +767,9 @@ class TJLatticeModel(SpecificationNotes):
 
     def _signs_of_sublattices(self) -> np.ndarray | None:
         """
-        +1 and -1 for the sites of the two sublattices of the order at (pi, pi[, pi]). In a list of bonds with positions, the exchange tells them if it joins all
-        sites and has no odd ring; otherwise the places do if they are whole steps along x, y and z. `None` if neither tells them.
+        +1 and -1 for the sites of the two sublattices of the order at (pi, pi[, pi]). In a list of bonds with positions, the places tell them if they are whole
+        steps along x, y and z and the nearest sites get opposite signs. Otherwise the exchange does if it joins all sites and has no odd ring, as that of a
+        honeycomb lattice. `None` if neither tells them.
         """
         if self._complete_lattice is not None:
             signs = self._complete_lattice._signs_of_sublattices()
@@ -777,6 +778,14 @@ class TJLatticeModel(SpecificationNotes):
             return np.array([(-1.0) ** sum(self.site_coords(s)) for s in range(self.n_sites)])
         if not self._has_explicit_positions:
             return None
+        nearest, steps = shortest_distance(self.positions), self.positions - self.positions[0]
+        for axis, along in enumerate(steps.T):  # layers and rungs can be at any distance
+            apart = np.diff(np.unique(along))
+            steps[:, axis] = along / np.min(apart[apart > 0.05 * nearest], initial=math.inf)
+        signs = (-1.0) ** np.sum(np.rint(steps), axis=1)
+        neighbours = np.abs(np.linalg.norm(self.positions[:, None] - self.positions, axis=2) / nearest - 1.0) < 0.05
+        if math.isfinite(nearest) and np.max(np.abs(steps - np.rint(steps))) < 0.05 and np.all(np.outer(signs, signs)[neighbours] < 0.0):
+            return signs
         bonds = [(u, v) for u, v, value in self.exchange_bonds if value] or [(u, v) for u, v, value in self.hop_bonds if value]
         signs, known = np.zeros(self.n_sites), 0
         signs[0] = 1.0
@@ -784,16 +793,7 @@ class TJLatticeModel(SpecificationNotes):
             known = np.count_nonzero(signs)
             for u, v in bonds:
                 signs[u], signs[v] = signs[u] or -signs[v], signs[v] or -signs[u]
-        if known == self.n_sites and all(signs[u] != signs[v] for u, v in bonds):
-            return signs
-        nearest, steps = shortest_distance(self.positions), self.positions - self.positions[0]
-        for axis, along in enumerate(steps.T):  # layers and rungs can be at any distance
-            apart = np.diff(np.unique(along))
-            steps[:, axis] = along / np.min(apart[apart > 0.05 * nearest], initial=math.inf)
-        signs = (-1.0) ** np.sum(np.rint(steps), axis=1)
-        neighbours = np.abs(np.linalg.norm(self.positions[:, None] - self.positions, axis=2) / nearest - 1.0) < 0.05
-        opposite = np.all(np.outer(signs, signs)[neighbours] < 0.0)
-        return signs if math.isfinite(nearest) and opposite and np.max(np.abs(steps - np.rint(steps))) < 0.05 else None
+        return signs if known == self.n_sites and all(signs[u] != signs[v] for u, v in bonds) else None
 
     def _density_of_layers(self, density: np.ndarray) -> Tuple[List[float | None], Dict[str, float | None]]:
         """Electrons per site of each layer (`None` without sites) and, for three layers, how they differ between the outer and the inner ones."""

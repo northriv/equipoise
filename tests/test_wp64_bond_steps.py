@@ -1676,10 +1676,22 @@ class TestLatticeObjects(unittest.TestCase):
         for bond, shape, words in (
             ((0, 2, (0, 0), -1.0), (2, 2), "numbered from 0 to 1"), ((-1, 0, (1, 0), -1.0), (2, 2), "numbered from 0 to 1"),
             ((0, 1, (0.5, 0.5), -1.0), (2, 2), "must be 2 whole numbers of cells"), ((0, 1, (0,), -1.0), (2, 2), "must be 2 whole numbers of cells"),
+            ((0, 1, (math.nan, 0), -1.0), (2, 2), "must be 2 whole numbers of cells"),
             ((0, 1, (0, 0), -1.0), (2.5, 2), "with whole numbers"), ((0, 1, (0, 0), -1.0), (2,), "must match number of Bravais vectors"),
         ):  # fmt: skip
             with self.assertRaisesRegex(ValueError, words):
                 CrystalSpinGraph.from_unit_cell(np.eye(2).tolist(), [[0.0, 0.0], [0.5, 0.5]], [bond], shape=shape)
+        oblique = np.array([[3.8, 0.0], [1.9, 3.29]])
+        steps = [tuple(np.array(v) @ np.linalg.inv(oblique)) for v in ([3.8, 0.0], [1.9, 3.29], [-1.9, 3.29])]  # whole numbers of cells, but for the last digit
+        computed, whole = (CrystalSpinGraph.from_unit_cell(oblique, [[0.0, 0.0]], [(0, 0, n, -1.0) for n in some], shape=(3, 3)) for some in (steps, [(1, 0), (0, 1), (-1, 1)]))
+        self.assertEqual([b[:2] for b in computed.bonds], [b[:2] for b in whole.bonds])
+        for vector, place, cells_on in ((1.0, [[0.0]], (1,)), ([[1.0]], 0.0, (1,)), ([1.0], [0.0], 1)):  # single numbers for a chain of one site in each cell
+            chain = CrystalSpinGraph.from_unit_cell(vector, place, [(0, 0, cells_on, -1.0)], shape=(3,))
+            np.testing.assert_array_equal(np.sort(np.ravel(chain.site_positions)), [0.0, 1.0, 2.0])
+            self.assertEqual(len(chain.bonds), 3)
+        for vectors, positions in ((np.eye(2), None), (None, [[0.0, 0.0]]), ([[math.nan, 0.0]], [[0.0, 0.0]])):
+            with self.assertRaisesRegex(ValueError, "must be finite numbers"):
+                CrystalSpinGraph.from_unit_cell(vectors, positions, [(0, 0, (1, 0), -1.0)], shape=(2, 2))
         pair = [(0, 0, [1.0, 0.0, 0.0], tensor)]
         for vectors, rows in (([[1.0, 0.0, 0.0]], 1), ([1.0, 0.0, 0.0], 1), ([[1.0, 0.0], [0.0, 1.0]], 2), ([], 0)):
             self.assertEqual(eq.LinearSpinWaveModel(1, pair, lattice_vectors=vectors).lattice_vectors.shape, (rows, 3))
@@ -2183,6 +2195,15 @@ class TestLatticeObjects(unittest.TestCase):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             graph.to_spec(site_positions=wide.tolist(), metadata={"periodic_vectors": period})
+        for shape, unit, higher, aside in itertools.product(((1, 3), (3, 3), (3, 4)), (10.0, 1.0e10, 1.0e-10), (0.8, 1.15, 1.3), (0.0, 0.08)):
+            graph = CrystalSpinGraph.from_unit_cell(np.eye(2).tolist(), [[0.0, 0.0]], bonds, shape=shape, bc=["periodic", "open"])
+            places = np.array(graph.site_positions)[:, :2] * [1.0, higher]  # the rows are also nearer or further apart than before, and perhaps moved
+            places[:, 0] += aside * (-1.0) ** np.rint(places[:, 1] / higher)
+            for given in ({}, {"periodic_vectors": [[float(shape[0]), 0.0]]}):
+                with self.subTest("other rows", shape=shape, unit=unit, higher=higher, aside=aside, given=given), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    graph.to_spec(site_positions=(unit * places).tolist(), metadata=given)
+                    self.assertEqual([question in str(w.message) or "If all sites were turned, stretched or are in another unit" in str(w.message) for w in seen], [True])
 
     def test_many_sites_and_long_cells(self):
         """
@@ -2239,7 +2260,7 @@ class TestLatticeObjects(unittest.TestCase):
         flat, deep = np.array(TestSpinWaves.WAVES), np.array([[0.7, 0.2, 0.4], [2.5, 0.3, 1.1]])
         for before, after, noted in (
             ((1.0, 1.1), (1.1, 1.0 / 1.095), True), ((1.0, 1.01), (1.02, 1.01), False), ((5.40, 5.45), (5.47, 5.42), False), ((1.0, 1.05), (1.05, 1.0), True),
-            ((1.0, 1.05, 3.0), (1.05, 1.0, 3.0), True),
+            ((1.0, 1.05, 3.0), (1.05, 1.0, 3.0), True), ((5.40, 5.45, 7.60), (5.47, 5.42, 7.60), True),
         ):
             sides, far = len(before), [(0, 0, (1, 2), -1.0), (0, 0, (1, 0), -0.4)] if len(before) == 2 else [(0, 0, (1, 2, 0), -1.0), (0, 0, (1, 0, 0), -0.4), (0, 0, (0, 0, 1), -0.2)]
             waves, place = (flat if sides == 2 else deep) / before[0], [[0.0] * sides]
@@ -2252,6 +2273,21 @@ class TestLatticeObjects(unittest.TestCase):
                     self.assertEqual(["alone do not show how this lattice was turned or stretched" in x for x in spec._unused_input_notes], [True] * noted)
             exchanged = magnons(np.diag(after)[[1, 0, *range(2, sides)]], place, far, waves, (1,) * sides)
             self.assertGreater(np.max(np.abs(exchanged - right)), 0.1 * np.max(right))
+        # the magnetic sites of an orthorhombic perovskite (Pbnm), whose sides a and b change their order, in one cell and in several
+        before, after = np.diag([5.40, 5.45, 7.60]), np.diag([5.47, 5.42, 7.60])
+        sites, bonds = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.0], [0.0, 0.0, 0.5], [0.5, 0.5, 0.5]]), [(k, k + 1, (x, y, 0), -1.0) for k in (0, 2) for x in (0, -1) for y in (0, -1)]
+        bonds += [(k, k + 2, (0, 0, z), -0.5) for k in (0, 1) for z in (0, -1)] + [(k, k, step, j) for k in range(4) for step, j in (((1, 0, 0), -0.3), ((0, 1, 0), -0.1))]
+        for shape, noted in (((1, 1, 1), True), ((2, 1, 1), False), ((2, 2, 1), False)):
+            graph, right = unit_cells(before.tolist(), (sites @ before).tolist(), bonds, shape), magnons(after, sites @ after, bonds, deep / 5.4, shape)
+            for key, number in (("periodic_vectors", np.array(shape)), ("lattice_vectors", 1)):
+                with self.subTest("four sites", shape=shape, key=key), warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    places = np.array(graph.site_positions) @ np.linalg.inv(before) @ after
+                    spec = graph.to_spec(site_positions=places.tolist(), metadata={key: (number * after).tolist()})
+                    np.testing.assert_allclose(spin_waves(spec, deep / 5.4)[0], right, atol=1.0e-9)
+                    self.assertEqual(["alone do not show how this lattice was turned or stretched" in x for x in spec._unused_input_notes], [True] * noted)
+        turned = after[[1, 0, 2]][:, [1, 0, 2]]  # the cell with a and b exchanged, and its sides along y and x
+        self.assertGreater(np.max(np.abs(magnons(turned, sites @ turned, bonds, deep[:, [1, 0, 2]] / 5.4, (1, 1, 1)) - magnons(after, sites @ after, bonds, deep / 5.4, (1, 1, 1)))), 0.1)
         waves = flat
         # the periods as they were, with two digits and in another order, are no stretched cell
         cell, bonds = np.array([[1.0, 0.0], [0.0, 1.3]]), [(0, 0, (0, 1), -1.0), (0, 0, (1, 0), -0.4)]

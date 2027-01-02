@@ -992,18 +992,18 @@ def _match_hyperfine_bonds_to_sites(
     *,
     near: float,
     require_all_bonds: bool = False,
-) -> List[Tuple[int, np.ndarray]]:
+) -> Tuple[float, List[Tuple[int, np.ndarray]]]:
     """
     Maps real-space hyperfine bonds `(delta_k, A_k)` anchored at site `s0` to active site indices
-    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching. Places closer than `near` are the same one.
-    A bond to a place with several spins couples the nucleus to each of them.
+    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching, and says how far the sites are from the ends of the bonds at most.
+    Places closer than `near` are the same one. A bond to a place with several spins couples the nucleus to each of them.
     """
     s_dim = pos.shape[1]
     r0 = pos[int(s0)]
     periods = np.array([np.pad(np.ravel(v), (0, 3))[:s_dim] for v in period_vecs], dtype=np.float64).reshape(-1, s_dim)
 
     matched: Dict[int, np.ndarray] = {}
-    all_matched = True
+    all_matched, misfit = True, 0.0
     for delta_raw, a_raw in bonds_list:
         d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
         if d_vec.size > s_dim:
@@ -1023,13 +1023,15 @@ def _match_hyperfine_bonds_to_sites(
         if g_spin_mat is not None:
             a_mat = a_mat @ g_spin_mat
 
-        at_its_end = np.flatnonzero(_lengths_to_the_nearest_copy(pos - (r0 + d_use), periods) < near).tolist()
+        away = _lengths_to_the_nearest_copy(pos - (r0 + d_use), periods)
+        at_its_end = np.flatnonzero(away < near).tolist()
         for j in at_its_end:
             matched[j] = matched[j] + a_mat if j in matched else a_mat.copy()
         all_matched = all_matched and bool(at_its_end)
+        misfit = max(misfit, float(np.min(away))) if at_its_end else misfit
     if require_all_bonds and not all_matched:
-        return []
-    return sorted(matched.items(), key=lambda kv: kv[0])
+        return math.inf, []
+    return misfit, sorted(matched.items(), key=lambda kv: kv[0])
 
 
 def _resolve_hyperfine_site_clusters(
@@ -1053,8 +1055,12 @@ def _resolve_hyperfine_site_clusters(
          full coordinates so out-of-plane ligand offsets cancel identically and collects every site
          `j0` where all relative bonds match active spin sites.
       5. Refuses bonds that fit at no place of the cluster, and bonds to different places that are all at one site (in another unit of length).
-    A place with several spins (an ion made of them) has one nucleus.
+    The bonds fit at a place if they lead to sites within 5 % of the shortest distance of two sites. If they fit better at other places, by more than 0.1 %,
+    only these count: between two sites at the other distance of a lattice with two slightly different ones there is another nucleus. Since numbers with few
+    digits look the same, a warning says so. A place with several spins (an ion made of them) has one nucleus.
     """
+    import warnings as _warnings
+
     bonds_seq = list(hyperfine_bonds)
     if len(bonds_seq) == 0:
         return [[]]
@@ -1075,52 +1081,53 @@ def _resolve_hyperfine_site_clusters(
         places = pos[list(sites)]
         return [int(site) for k, site in enumerate(sites) if not np.any(np.linalg.norm(places[:k] - places[k], axis=1) < near)]
 
-    source_sites = one_at_each_place(source_sites)
-    spin_clusters: List[List[Tuple[int, np.ndarray]]] = []
-    spin_ok = len(source_sites) > 0
-    for s0 in source_sites:
-        m_s0 = _match_hyperfine_bonds_to_sites(
-            pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=True
-        )
-        if not m_s0:
-            spin_ok = False
-            break
-        spin_clusters.append(m_s0)
-    if spin_ok:
-        return spin_clusters
+    def nuclei(sites: Sequence[int], bonds: Sequence[Tuple[Any, Any]], all_bonds: bool = True) -> List[Tuple[float, List[Tuple[int, np.ndarray]]]]:
+        return [_match_hyperfine_bonds_to_sites(pos, s, bonds, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=all_bonds) for s in sites]
+
+    everywhere, source_sites = one_at_each_place(range(int(num_sites))), one_at_each_place(source_sites)
+    at_sources = nuclei(source_sites, bonds_seq)
+    if at_sources and all(found for _, found in at_sources):
+        best = min(misfit for misfit, _ in nuclei(everywhere, bonds_seq))
+        if max(misfit for misfit, _ in at_sources) < best + (1.0e-2 if explicit_source_sites else 1.0e-3) * shortest:
+            return [found for _, found in at_sources]
 
     has_onsite_bond = any(
         float(np.linalg.norm(np.asarray(d_k, dtype=np.float64).reshape(-1))) <= 1.0e-4 * near
         for d_k, _ in bonds_seq
     )
     if explicit_source_sites and has_onsite_bond and len(source_sites) > 0:
-        partial_clusters: List[List[Tuple[int, np.ndarray]]] = []
-        for s0 in source_sites:
-            m_part = _match_hyperfine_bonds_to_sites(
-                pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=False
-            )
-            if m_part:
-                partial_clusters.append(m_part)
-        if partial_clusters:
-            return partial_clusters
+        partial = [(misfit, found) for misfit, found in nuclei(source_sites, bonds_seq, all_bonds=False) if found]
+        if partial:
+            furthest = max(misfit for misfit, _ in partial)
+            if furthest > 1.01e-2 * shortest:
+                _warnings.warn(
+                    f"Next to the given source_sites the sites that belong to the hyperfine_bonds are up to {furthest:.2g} away from the ends of these bonds.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            return [found for _, found in partial]
 
     d0_full = np.asarray(bonds_seq[0][0], dtype=np.float64).reshape(-1)
     rel_bonds = [
         (np.asarray(d_k, dtype=np.float64).reshape(-1) - d0_full, a_k)
         for d_k, a_k in bonds_seq
     ]
-    lig_clusters: List[List[Tuple[int, np.ndarray]]] = []
-    for j0 in one_at_each_place(range(int(num_sites))):
-        m_lig = _match_hyperfine_bonds_to_sites(
-            pos, int(j0), rel_bonds, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=True
-        )
-        if m_lig:
-            lig_clusters.append(m_lig)
-    if not lig_clusters:
+    places = [(misfit, found) for misfit, found in nuclei(everywhere, rel_bonds) if found]
+    if not places:
         raise ValueError(
             "No place in this lattice has a site at the end of each of the hyperfine_bonds. Their displacements are in the units of the site positions."
         )
-    return lig_clusters
+    best = min(misfit for misfit, _ in places)
+    fitting = [found for misfit, found in places if misfit < best + 1.0e-3 * shortest]
+    if len(fitting) < len(places):
+        _warnings.warn(
+            f"The hyperfine_bonds fit at {len(fitting)} places of this lattice, and nearly, within {max(misfit for misfit, _ in places):.2g}, at "
+            f"{len(places) - len(fitting)} more, which are taken for other nuclei and left out. If all are of the same kind, give the positions and the "
+            "displacements with more digits.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return fitting
 
 
 def _lookup_ti_spacetime_corr(
@@ -3050,9 +3057,17 @@ def _same_for_the_cluster(q_vectors: np.ndarray, wanted: np.ndarray, positions: 
     """
     places = np.vstack((np.zeros(q_vectors.shape[1]), np.eye(q_vectors.shape[1]))) if positions is None else np.asarray(positions, dtype=np.float64)
     steps = (places - places[0]).T
-    phases = np.exp(1.0j * (q_vectors @ steps))
-    apart = [np.max(np.abs(phases - row), axis=1) for row in np.exp(1.0j * (wanted @ steps))]
-    return np.array([int(np.argmin(x)) if float(np.min(x)) <= 1.0e-7 else -1 for x in apart], dtype=np.int64)
+    phases, others = np.exp(1.0j * (q_vectors @ steps)), np.exp(1.0j * (wanted @ steps))
+    mixed = np.exp(1.0j * np.arange(steps.shape[1]) ** 2) / steps.shape[1]  # makes one number of a row: only rows with nearly the same one are compared
+    keys, looked_for, found = (phases @ mixed).real, (others @ mixed).real, np.full(len(wanted), -1, dtype=np.int64)
+    order = np.argsort(keys, kind="stable")
+    first, last = (np.searchsorted(keys[order], looked_for + shift) for shift in (-2.0e-7, 2.0e-7))
+    for k in np.flatnonzero(last > first):
+        some = np.sort(order[first[k] : last[k]])
+        apart = np.max(np.abs(phases[some] - others[k]), axis=1)
+        if np.min(apart) <= 1.0e-7:
+            found[k] = some[np.argmin(apart)]
+    return found
 
 
 def _broadened_kms_residual(

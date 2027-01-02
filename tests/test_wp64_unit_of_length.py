@@ -19,6 +19,7 @@ import itertools
 import math
 import os
 import sys
+import tracemalloc
 import unittest
 import warnings
 
@@ -330,29 +331,84 @@ class TestUnitOfLength(unittest.TestCase):
                 model = eq.LinearSpinWaveModel.from_classical_lattice(lattice, periodic_vectors=[[4.0 * unit, 0.0, 0.0]])
                 np.testing.assert_allclose(spin_waves(model, waves / unit)[0], own, atol=1.0e-9)
 
+    def test_nucleus_between_two_distances(self):
+        """
+        Chain with the distances 1 and 1 + x in turn and a strong and a weak coupling. A nucleus in the middle of the short bond, or on a site with other
+        couplings to its two neighbours, is not one at the long bond: 1 / T1 against own sums over the levels, as ratio to that of a nucleus which feels one site.
+        Which other places fit nearly is said, as numbers with few digits give the same picture. Negative control: the mean over both kinds of places.
+        """
+        cells, strong, weak = 3, 1.5, 0.5
+        chain = ref.SpinCluster(2 * cells, [(k, (k + 1) % (2 * cells), (weak if k % 2 else strong) * np.eye(3)) for k in range(2 * cells)])
+        levels, states = chain.eigh()
+        grid = {"nmr_isotope": "63Cu", "source_sites": "all", "eta_broadening_meV": 0.3, "t_max_meV_inv": 20.0, "dt_meV_inv": 0.02}
+        weights = np.exp(-(levels - levels[0]) / (0.08617333262 * 20.0))  # definition: k_B in meV / K, at 20 K
+        line = weights[:, None] * np.exp(-0.5 * ((levels[:, None] - levels) / 0.3) ** 2)
+
+        def own(places):
+            """Zero-frequency correlation of the field along x at the nuclei, each of which feels the sites `(site, coupling)`."""
+            fields = [sum(a * chain.spin(k, 0) for k, a in place) for place in places]
+            return float(np.mean([np.sum(line * np.abs(states.conj().T @ field @ states) ** 2) for field in fields]))
+
+        for x, unit in ((0.04, 1.0), (0.02, 1.0e-10), (0.004, 3.8), (0.0, 1.0)):
+            graph = CrystalSpinGraph.from_unit_cell([[(2.0 + x) * unit]], [[0.0], [unit]], [(0, 1, (0,), strong), (1, 0, (1,), weak)], shape=(cells,))
+            rate = lambda bonds: eq.exact_lehmann_dynamical_spin_correlations(graph.to_spec(), [20.0], hyperfine_bonds=[([d * unit], a) for d, a in bonds], **grid).nmr_inv_t1_s_inv[0]
+            following = lambda k, step: 2 * ((k + step) // 2 % cells) + (k + step) % 2
+            for bonds, feels in (
+                (((-0.5, 0.1), (0.5, 0.1)), lambda k: [(k, 0.1), (following(k, 1), 0.1)]),
+                (((0.0, 0.1), (1.0, 0.08), (-1.0 - x, 0.01)), lambda k: [(k, 0.1), (following(k, 1), 0.08), (following(k, -1), 0.01)]),
+            ):  # fmt: skip
+                with self.subTest(x=x, unit=unit, bonds=bonds), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    kinds = [k for k in range(2 * cells) if k % 2 == 0 or not x]
+                    self.assertAlmostEqual(rate(bonds) / rate([(0.0, 0.1)]) / (own([feels(k) for k in kinds]) / own([[(k, 0.1)] for k in range(2 * cells)])), 1.0, places=6)
+                    told = [str(w.message) for w in seen if "hyperfine_bonds" in str(w.message)]
+                    self.assertEqual(["and nearly, within" in text and "at 3 more" in text for text in told], [True] if x else [])
+                    both = own([feels(k) for k in range(2 * cells)]) / own([feels(k) for k in range(0, 2 * cells, 2)])
+                    self.assertGreater(abs(both - 1.0), 0.1)
+        # a given source site whose neighbours are not where the bonds lead
+        with self.assertWarnsRegex(UserWarning, "are up to 0.04 away from the ends of these bonds"):
+            bent = CrystalSpinGraph.from_unit_cell([[2.04]], [[0.0], [1.0]], [(0, 1, (0,), strong), (1, 0, (1,), weak)], shape=(cells,)).to_spec()
+            second = [k for k, place in enumerate(bent.site_positions) if abs(place[0] - 1.0) < 1.0e-9]
+            eq.exact_lehmann_dynamical_spin_correlations(bent, [20.0], hyperfine_bonds=[([0.0], 0.1), ([1.0], 0.08), ([-1.04], 0.01)], **{**grid, "source_sites": second})
+
+    def test_plain_lists_of_positions(self):
+        """Positions as a plain list of numbers are a chain, also in the description of the result. Self-consistency: as rows with one number."""
+        for family, lists in (
+            ("custom_spin_lattice", {"custom_bonds": [(0, 1, 1.0), (1, 2, 0.5), (2, 3, 1.0)]}),
+            ("tj_lattice", {"custom_hoppings": [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)], "custom_bonds": [(0, 1, 0.4), (1, 2, 0.4), (2, 3, 0.4)], "n_up": 1, "n_down": 1}),
+        ):  # fmt: skip
+            flat, rows = (eq.run_experiment(SpinModelSpec(family, n_sites=4, site_positions=places, **lists), solver="ed") for places in ([0.0, 1.0, 2.0, 3.0], [[0.0], [1.0], [2.0], [3.0]]))
+            with self.subTest(family):
+                self.assertEqual(flat["spec"]["site_positions"], rows["spec"]["site_positions"])
+                self.assertEqual(flat["observables"]["energy"], rows["observables"]["energy"])
+
     def test_staggered_moments_of_electrons(self):
         """
-        The structure factor at (pi, pi) of a t-J ladder from a list of bonds, against the ground state of own matrices: the sign of a site follows from the
-        exchange or, if that runs along the diagonals as well, from its place, in any unit of length and for any distance of the rungs, also for another order of
-        the sites. Of a ring without two opposite sites it is known from the complete ring. There is none for triangles and for a list without places.
-        Negative control: the uniform moment is zero.
+        The structure factor at (pi, pi) of a t-J ladder from a list of bonds, against the ground state of own matrices: the sign of a site follows from its
+        place, in any unit of length and for any distance of the rungs, also for another order of the sites and if the exchange runs along the diagonals as well,
+        or along them and not along the rungs. That of a ring follows from its exchange, also without two opposite sites. There is none for triangles and for a
+        list without places. Negative control: the uniform moment is zero, and that at (pi, 0) is another one.
         """
-        legs, rungs, diagonals = [(0, 2), (2, 4), (1, 3), (3, 5)], [(0, 1), (2, 3), (4, 5)], [(0, 3), (2, 5)]
+        legs, rungs, diagonals, others = [(0, 2), (2, 4), (1, 3), (3, 5)], [(0, 1), (2, 3), (4, 5)], [(0, 3), (2, 5)], [(1, 2), (3, 4)]
         signs, hops = (1, -1, -1, 1, 1, -1), {**dict.fromkeys(legs, 1.0), **dict.fromkeys(rungs, 0.8)}  # analytic: (-1)^(x + y) of the sites 2 x + y
-        solve = lambda hops, exchange, **options: TJLatticeModel(
-            custom_hop_bonds=[(*b, t) for b, t in hops.items()], custom_exchange_bonds=[(*b, j) for b, j in exchange.items()], n_up=2, n_down=2, **options
+        solve = lambda hops, exchange, pairs=2, **options: TJLatticeModel(
+            custom_hop_bonds=[(*b, t) for b, t in hops.items()], custom_exchange_bonds=[(*b, j) for b, j in exchange.items()], n_up=pairs, n_down=pairs, **options
         )  # fmt: skip
-        for crossed in (False, True):
-            exchange = {**dict.fromkeys(legs, 0.4), **dict.fromkeys(rungs, 0.3), **(dict.fromkeys(diagonals, 0.1) if crossed else {})}
+        for crossed, pairs, across in (
+            ("no diagonals", 2, dict.fromkeys(rungs, 0.3)), ("one diagonal", 2, {**dict.fromkeys(rungs, 0.3), **dict.fromkeys(diagonals, 0.1)}),
+            ("no rungs", 1, dict.fromkeys(diagonals + others, 0.1)),
+        ):  # fmt: skip
+            exchange = {**dict.fromkeys(legs, 0.4), **across}
             terms = Electrons(6, hops, exchange, {}, np.zeros(6), np.zeros((6, 3))).terms()
-            fock = ref.FockModel(12, terms, lambda b: all(b[k] + b[k + 1] < 2 for k in range(0, 12, 2)) and sum(b) == 4)
+            fock = ref.FockModel(12, terms, lambda b: all(b[k] + b[k + 1] < 2 for k in range(0, 12, 2)) and sum(b) == 2 * pairs)
             levels, states = fock.eigh()
             self.assertGreater(levels[1] - levels[0], 1.0e-3)  # one state, so a singlet
             moments = [fock.operator(ref.fermion_spin(2 * k, 2 * k + 1, 2)) for k in range(6)]
             factor = lambda signs: 3.0 * np.linalg.norm(sum(s * m for s, m in zip(signs, moments)) @ states[:, 0]) ** 2 / 6
             self.assertLess(factor([1] * 6), 1.0e-12)
+            self.assertGreater(abs(factor([1, 1, -1, -1, 1, 1]) - factor(signs)), 0.03)
             for unit, height in itertools.product((1.0, 2.0, 3.8, 1.0e-10, 1.0e7), (1.0, 2.0, 0.87)):
-                model = solve(hops, exchange, site_positions=[[k // 2 * unit, k % 2 * height * unit] for k in range(6)])
+                model = solve(hops, exchange, pairs, site_positions=[[k // 2 * unit, k % 2 * height * unit] for k in range(6)])
                 with self.subTest(crossed=crossed, unit=unit, height=height):
                     found = model.exact_sector_ed()
                     self.assertAlmostEqual(found["energy"], levels[0], places=9)
@@ -361,10 +417,11 @@ class TestUnitOfLength(unittest.TestCase):
                     self.assertAlmostEqual(other["staggered_afm_structure_factor"], factor(signs), places=8)
             self.assertIsNone(solve(hops, exchange).exact_sector_ed()["staggered_afm_structure_factor"])
         corners = [[math.cos(k * math.pi / 3.0), math.sin(k * math.pi / 3.0)] for k in range(6)]
-        ring = {"custom_hoppings": [(k, (k + 1) % 6, 1.0) for k in range(6)], "J": 0.4, "site_positions": corners, "n_sites": 6, "n_up": 2, "n_down": 2}
-        cut = SpinModelSpec("tj_lattice", vacancy_sites=(1, 4), **ring)  # two pairs of sites without a hole: two singlets
-        found = eq.run_experiment(cut, solver="ed", compute_gap=False)["observables"]["staggered_afm_structure_factor"]
-        self.assertAlmostEqual(found, 1.5, places=8)  # analytic: 3 / 4 for each site and each of its neighbours
+        ring = {"custom_hoppings": [(k, (k + 1) % 6, 1.0) for k in range(6)], "custom_bonds": [(k, (k + 1) % 6, 0.4) for k in range(6)], "site_positions": corners}
+        cut = SpinModelSpec("tj_lattice", vacancy_sites=(1, 4), n_sites=6, n_up=2, n_down=2, **ring)  # two pairs of sites without a hole: two singlets
+        found = eq.run_experiment(cut, solver="ed", compute_gap=False)
+        self.assertAlmostEqual(found["observables"]["energy"], -0.8, places=8)  # analytic: -J for each of them, with the density term
+        self.assertAlmostEqual(found["observables"]["staggered_afm_structure_factor"], 1.5, places=8)  # analytic: 3 / 4 for each site and each of its neighbours
         triangle = {(0, 1): 1.0, (1, 2): 1.0, (0, 2): 1.0, (1, 3): 1.0, (2, 3): 1.0}
         places = [[0.0, 0.0], [1.0, 0.0], [0.5, 0.75**0.5], [1.5, 0.75**0.5]]
         self.assertIsNone(solve(triangle, triangle, site_positions=places).exact_sector_ed()["staggered_afm_structure_factor"])
@@ -398,6 +455,29 @@ class TestUnitOfLength(unittest.TestCase):
             errors.append(eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves, source_sites="all", **grid).detailed_balance_max_rel_error)
         np.testing.assert_allclose(errors, errors[0], rtol=1.0e-6)
         self.assertLess(errors[0], 1.0e-2)
+
+    def test_many_wave_vectors(self):
+        """
+        Which wave vector of a long list is -q, against a table of all pairs of phases. The memory grows with the number of wave vectors, not with its square.
+        Negative control: that table would be larger than the limit, and some wave vectors have no partner.
+        """
+        sites, number = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 1.0]]), 40
+        for unit in (1.0, 1.0e-10):
+            mesh = 2.0 * math.pi * np.array(list(itertools.product(range(-10, number - 10), repeat=2))) / number / unit
+            waves = np.vstack((mesh, mesh[:50] + [0.01 / unit, 0.0]))[np.random.default_rng(3).permutation(len(mesh) + 50)]
+            tracemalloc.start()
+            try:
+                partner = thermo_dynamics._same_for_the_cluster(waves, -waves, unit * sites)
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+            with self.subTest(unit=unit):
+                self.assertLess(peak, 0.2 * 8 * len(waves) ** 2)  # definition: 8 bytes for each pair
+                phases = np.exp(1.0j * (waves @ (unit * sites).T))
+                same = np.all(np.abs(phases[:, None] * phases[None] - 1.0) < 1.0e-9, axis=2)  # of q and q' = -q
+                np.testing.assert_array_equal(partner >= 0, np.any(same, axis=1))
+                self.assertTrue(np.all(same[np.flatnonzero(partner >= 0), partner[partner >= 0]]))
+                self.assertEqual(np.count_nonzero(partner < 0), 50)
 
     def test_places_with_few_digits(self):
         """
