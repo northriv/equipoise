@@ -433,7 +433,7 @@ def _extract_spin_half_bonds_and_positions(
         if known is None:
             periods, unknown, question = _periods_in_space(sp)
             known = to_the_nearest_copies(cg.listed_bonds, pos3_full, periods)
-            in_a_row = np.linalg.matrix_rank(pos3_full - pos3_full[0], tol=1.0e-6 * max(1.0, float(np.ptp(pos3_full)))) < 2
+            in_a_row = np.linalg.matrix_rank(pos3_full - pos3_full[0], tol=1.0e-6 * float(np.max(np.ptp(pos3_full, axis=0)))) < 2
             for_directions = for_directions and not in_a_row  # there all bonds have the same direction
             if question and for_directions:
                 warnings.warn(question, UserWarning, stacklevel=4)

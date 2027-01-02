@@ -270,7 +270,7 @@ class LinearSpinWaveModel:
         if given is None and minimum_image_lengths is not None:
             given = np.diag(np.pad(np.ravel(np.asarray(minimum_image_lengths, dtype=np.float64)), (0, 3))[:3])
         rows = [np.pad(np.ravel(np.asarray(v, dtype=np.float64)), (0, 3))[:3] for v in (() if given is None else given)]
-        periods = np.array([v for v in rows if float(np.linalg.norm(v)) > 1.0e-12]).reshape(-1, 3)
+        periods = np.array([v for v in rows if np.any(v)]).reshape(-1, 3)
 
         remarks: List[str] = []
         single = lattice.single_bonds

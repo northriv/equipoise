@@ -2046,7 +2046,7 @@ def _reciprocal_basis_2d(a1_2d: np.ndarray, a2_2d: np.ndarray) -> Tuple[np.ndarr
     """Computes 2D reciprocal vectors `(b1, b2)` (`a_i . b_j = 2 pi delta_{ij}`) and positive cell area."""
     det = float(a1_2d[0] * a2_2d[1] - a1_2d[1] * a2_2d[0])
     area = abs(det)
-    if area < 1.0e-12:
+    if not area > 1.0e-9 * math.hypot(*a1_2d) * math.hypot(*a2_2d):
         raise ValueError("Degenerate 2D lattice vectors with near-zero cell area.")
     b1 = (2.0 * math.pi / det) * np.array([a2_2d[1], -a2_2d[0]], dtype=np.float64)
     b2 = (2.0 * math.pi / det) * np.array([-a1_2d[1], a1_2d[0]], dtype=np.float64)
@@ -2917,7 +2917,8 @@ def _kernels_of_wave_vectors(
     their sum.
     """
     steps = (positions[:, None, :] - positions[None, list(sources), :]).reshape(-1, positions.shape[1])
-    _, kind = np.unique(np.round(steps, 6), axis=0, return_inverse=True)
+    size = float(np.max(np.abs(steps))) or 1.0
+    _, kind = np.unique(np.round(steps / size, 6), axis=0, return_inverse=True)
     kind = np.ravel(kind)
     mean = np.zeros((int(kind.max()) + 1, len(kind)))
     mean[kind, np.arange(len(kind))] = 1.0 / np.bincount(kind)[kind]
@@ -3229,7 +3230,7 @@ def _sorted_for_the_plane(positions: np.ndarray, lattice: Any) -> Tuple[np.ndarr
         periods[others] -= np.outer(times, periods[lowest])
         sums[others] -= np.outer(times, sums[lowest])
     apart = np.linalg.norm(positions[:, None] - positions[None], axis=2)
-    shortest = float(np.min(apart[apart > 1.0e-9], initial=size))
+    shortest = float(np.min(apart[apart > 1.0e-9 * size], initial=size))
     too_thin = len(up) == 1 and abs(float(periods[up[0], 2])) < 0.05 * shortest  # sums that lie in no plane of the crystal
     if len(up) > 1 or too_thin or (error > 0.0 and np.max(number) > 15):
         raise ValueError(
@@ -3271,10 +3272,11 @@ def _area_from_the_positions(positions: np.ndarray) -> float | None:
     """
     sites = np.pad(positions, ((0, 0), (0, 3 - positions.shape[1])))
     apart = np.linalg.norm(sites[:, None] - sites[None], axis=2)
-    near = 0.02 * float(np.min(apart[apart > 1.0e-9], initial=math.inf))
+    nothing = 1.0e-9 * float(np.max(apart))
+    near = 0.02 * float(np.min(apart[apart > nothing], initial=math.inf))
     if not math.isfinite(near):
         return None
-    places = np.unique(np.argmax(apart <= 1.0e-9, axis=1))
+    places = np.unique(np.argmax(apart <= nothing, axis=1))
     if len(places) < len(sites):  # several spins at one place
         area = _area_from_the_positions(sites[places])
         return None if area is None else area * len(places) / len(sites)
@@ -3288,7 +3290,7 @@ def _area_from_the_positions(positions: np.ndarray) -> float | None:
         return (float(np.ptp(plane @ axes[0])) / (len(sites) - 1) if of_two_rows is None else of_two_rows / beside) ** 2
 
     steps = (plane[None] - plane[:, None])[same_height]
-    steps = np.unique(np.round(steps[np.linalg.norm(steps, axis=1) > near], 9), axis=0)
+    steps = np.unique(np.round(steps[np.linalg.norm(steps, axis=1) > near] / near, 7), axis=0) * near
     normals = np.unique(np.round(steps[:, ::-1] * [1.0, -1.0] / np.linalg.norm(steps, axis=1)[:, None], 6), axis=0)
     touching = [np.sum(plane[on] @ normals.T > np.max(plane[on] @ normals.T, axis=0) - near, axis=0) for on in same_height]
     normals = normals[np.max(touching, axis=0) > 1]  # those of the edges of the hull around the sites at the height of each site
@@ -3334,7 +3336,7 @@ def _area_of_a_site(lattice: Any, positions: np.ndarray, q_vectors: np.ndarray, 
     area = _area_from_the_positions(everywhere)
     if area is not None:
         return area * a * a
-    if everywhere.shape[1] >= 3 and float(np.ptp(everywhere[:, 2])) > 1.0e-6:
+    if everywhere.shape[1] >= 3 and float(np.ptp(everywhere[:, 2])) > 1.0e-6 * float(np.max(np.ptp(everywhere, axis=0))):
         raise ValueError(
             "The sites of this lattice are in several layers, and its area is not known. Pass explicit site_area_angstrom2: the area of the "
             "cluster in the plane divided by the number of all its sites. Or give its periods as metadata['periodic_vectors']."

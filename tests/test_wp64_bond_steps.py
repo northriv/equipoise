@@ -1170,9 +1170,9 @@ class TestLatticeObjects(unittest.TestCase):
     def test_turned_lattices_with_equal_sides(self):
         """
         Several turns map the periods of a square or a honeycomb onto themselves. The sites of a cluster show which one it was, in whatever order the periods
-        are given. For one cell only the order of the periods tells: this is noted, and a list that can also be the lattice before, with its periods in another
-        order, gives a warning if the bonds depend on it. Sites in other copies need the periods in the order of the cell. Negative control: another turn of the
-        same lattice has other spin waves.
+        are given, also if each is written in another copy. For one cell only the order of the periods tells: this is noted, and a list that can also be the
+        lattice before, with its periods in another order, gives a warning if the bonds depend on it. Negative control: another turn of the same lattice has
+        other spin waves.
         """
         square = (np.eye(2).tolist(), [[0.0, 0.0]])
         rows, equal = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.3)], [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -1.0)]
@@ -1211,11 +1211,10 @@ class TestLatticeObjects(unittest.TestCase):
         copies = np.outer(np.arange(9) % 3 - 1, periods[0]) + np.outer(np.arange(9) // 3, periods[1])
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            written_elsewhere = graph.to_spec(site_positions=(sites + copies).tolist(), metadata={"periodic_vectors": periods.tolist()})
-            few_digits = one.to_spec(metadata={"periodic_vectors": [[1.0004, 0.0], [0.0, 1.0]]})
-        with self.assertWarnsRegex(UserWarning, "and these in the order of the vectors of the unit cell"):
-            graph.to_spec(site_positions=(sites + copies).tolist(), metadata={"periodic_vectors": periods[::-1].tolist()})
-        np.testing.assert_allclose(spin_waves(written_elsewhere, waves)[0], magnons(*square, rows, waves @ quarter.T, (3, 3)), atol=1.0e-8)
+            for order in (np.eye(2), swap):
+                written_elsewhere = graph.to_spec(site_positions=(sites + copies).tolist(), metadata={"periodic_vectors": (order @ periods).tolist()})
+                np.testing.assert_allclose(spin_waves(written_elsewhere, waves)[0], magnons(*square, rows, waves @ quarter.T, (3, 3)), atol=1.0e-8)
+            few_digits = one.to_spec(metadata={"periodic_vectors": [[1.0004, 0.0], [0.0, 1.0]]})  # definition: one cell, with a small error
         self.assertEqual(few_digits._unused_input_notes, one.to_spec()._unused_input_notes)
 
     def test_sites_in_other_copies_with_the_same_periods(self):
@@ -1459,9 +1458,9 @@ class TestLatticeObjects(unittest.TestCase):
     def test_sites_at_different_heights(self):
         """
         A layer with two sublattices at different heights, and a chain with a second site beside it. Every new place of the second sublattice fits the old
-        periods if the crystal is sheared across them, so the sites do not show that it was turned by half a turn: a warning comes if the periods are not
-        given or are those from before, and in the order of the cell the bonds are right. Another height alone is no doubt. Negative control: the steps of the
-        turned crystal are others, and those of the warned reading are not taken for them.
+        periods if the crystal is sheared across them. Turned by half a turn it fits without a strain: the bonds follow the turn, with a note if the periods are
+        not given. Another height alone is no doubt, unless two sites alone could as well be those of a chain that was stretched and turned. Negative control:
+        the steps of the turned crystal are others than before.
         """
         half_a_turn, bonds = np.diag([-1.0, -1.0, 1.0]), [(0, 1, (0, 0), -np.eye(3)), (0, 1, (-1, 0), -0.6 * np.eye(3)), (0, 0, (1, 1), -0.3 * np.eye(3))]
         layer = CrystalSpinGraph.from_unit_cell([[1.0, 0.0, 0.0], [0.5, S3 / 2, 0.0]], [[0.0, 0.0, 0.0], [0.5, 0.2, 0.4]], bonds, shape=(2, 1))
@@ -1470,23 +1469,290 @@ class TestLatticeObjects(unittest.TestCase):
             info, before = graph.unit_cell_info, [np.array(step) for *_, step in graph.to_spec().to_spin_graph().single_bonds]
             sites, periods = np.array(graph.site_positions), np.array(info["shape"])[:, None] * np.array(info["bravais_vectors"])
             steps_of = lambda spec: [step for *_, step in spec.to_spin_graph().single_bonds]
+            self.assertGreater(np.max(np.abs(np.array(before) - np.array(before) @ half_a_turn)), 0.5)
             for notes in ({}, {"periodic_vectors": periods.tolist()}):
-                with self.subTest(name, notes=notes), self.assertWarnsRegex(UserWarning, "The site positions are not those of the unit cell"):
-                    found = steps_of(graph.to_spec(site_positions=(sites @ half_a_turn).tolist(), metadata=notes))
-                self.assertGreater(np.max(np.abs(np.array(found) - np.array(before) @ half_a_turn)), 0.5)
+                with self.subTest(name, notes=notes), warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    spec = graph.to_spec(site_positions=(sites @ half_a_turn).tolist(), metadata=notes)
+                    np.testing.assert_allclose(steps_of(spec), np.array(before) @ half_a_turn, atol=1.0e-9)
+                    self.assertEqual(["turned or mirrored so that its periods are the same" in x for x in spec._unused_input_notes], [True] * (not notes))
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
                 turned = graph.to_spec(site_positions=(sites @ half_a_turn).tolist(), metadata={"periodic_vectors": (periods @ half_a_turn).tolist()})
                 np.testing.assert_allclose(steps_of(turned), np.array(before) @ half_a_turn, atol=1.0e-9)
                 self.assertEqual(["in the order of the vectors of its unit cell" in x for x in turned._unused_input_notes], [True])
-                across = np.eye(3)[2] if name == "layer" else np.array([0.0, 0.5, 0.2])
+                across = np.eye(3)[2] if name == "layer" else np.array([0.0, 0.1, 0.05])
                 higher = np.outer(np.array(graph.sublattice_labels) == 1, across)
-                for notes in ({}, {"periodic_vectors": periods.tolist()}):
+                for notes in ({}, {"periodic_vectors": periods.tolist()})[0 if name == "layer" else 1 :]:
                     with self.subTest(name, moved="second sublattice", notes=notes):
                         spec = graph.to_spec(site_positions=(sites + higher).tolist(), metadata=notes)
                         moved = [higher[b] - higher[a] for a, b, *_ in graph.to_spec().to_spin_graph().single_bonds]
                         np.testing.assert_allclose(steps_of(spec), np.array(before) + np.array(moved), atol=1.0e-9)
                         self.assertEqual(spec._unused_input_notes, ())
+        for along, warns in ((0.011, False), (0.015, True)):  # definition: a second row is moved if it is 1 % of the cell off and the shear is more than 3 %
+            further = np.outer(np.array(chain.sublattice_labels) == 1, [along, 0.0, 0.0])
+            with self.subTest("second row moved along the chain", by=along), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                spec = chain.to_spec(site_positions=(np.array(chain.site_positions) + further).tolist())
+                self.assertEqual(["The site positions are not those of the unit cell" in str(w.message) for w in seen], [True] * warns)
+                moved = [further[b] - further[a] for a, b, *_ in chain.to_spec().to_spin_graph().single_bonds]
+                was = [step for *_, step in chain.to_spec().to_spin_graph().single_bonds]
+                np.testing.assert_allclose([step for *_, step in spec.to_spin_graph().single_bonds], np.array(was) + np.array(moved), atol=1.0e-9)
+
+    def test_another_unit_with_one_cell_along_the_period(self):
+        """
+        Ladders and ribbons with a single cell along the period: their sites alone do not show its length. Sites in nanometres with the period in angstrom, or
+        without one, sites that were stretched or turned without the period, and periods in nanometres give a warning. Sites and period in the same unit, turned
+        or not, are right without a word, and so are rungs that are longer by less than a half next to a given period. Negative control: in every warned case the
+        energies are other ones than those of the lattice in the new unit.
+        """
+        square = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.4), (0, 0, (1, 1), -0.3)]
+        ladder = [(0, 0, (1,), -1.0), (1, 1, (1,), -1.0), (0, 1, (0,), -0.4), (0, 1, (1,), -0.3)]
+        turned = np.array([[math.cos(0.3), math.sin(0.3)], [-math.sin(0.3), math.cos(0.3)]])
+        for name, cell, places, bonds, shape, ends in (
+            ("ribbon", 3.2 * np.eye(2), [[0.0, 0.0]], square, (1, 3), ("periodic", "open")),
+            ("ribbon of three cells", 3.2 * np.eye(2), [[0.0, 0.0]], square, (3, 3), ("periodic", "open")),
+            ("ladder", 3.2 * np.eye(2)[:1], [[0.0, 0.0], [0.0, 3.8]], ladder, (1,), "periodic"),
+        ):
+            graph = CrystalSpinGraph.from_unit_cell(cell.tolist(), places, bonds, shape=shape, bc=ends)
+            sites, period, wave = np.array(graph.site_positions)[:, :2], np.array([[3.2 * shape[0], 0.0]]), np.array([[0.3, 0.1]])
+            for change, to_the_period, expected in (
+                (0.1 * np.eye(2), np.eye(2), "warning"), (0.1 * np.eye(2), None, "warning"), (np.eye(2), 0.1 * np.eye(2), "warning"), (5.0 * np.eye(2), None, "warning"),
+                (1.1 * np.eye(2), None, "warning"), (turned, None, "warning"), (0.1 * np.eye(2), 0.1 * np.eye(2), "right"), (turned, turned, "right"),
+                (np.eye(2), None, "right"), (np.diag([1.0, 1.3]), np.eye(2), "right"),
+            ):  # fmt: skip
+                notes = {} if to_the_period is None else {"periodic_vectors": (period @ to_the_period).tolist()}
+                own = flipped_spin(cell @ change, np.array(places) @ change, bonds, wave @ np.linalg.inv(change).T, shape, free=range(1, len(shape)))
+                with self.subTest(name, sites=change.tolist(), periods=notes), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    spec = graph.to_spec(site_positions=(sites @ change).tolist(), metadata=notes)
+                    found, told = spin_waves(spec, wave @ np.linalg.inv(change).T)
+                    self.assertEqual(bool(seen), expected == "warning")
+                    self.assertEqual(float(np.max(np.abs(found - own))) < 1.0e-9, expected == "right")
+                    self.assertEqual(told if expected == "right" else [], [])
+
+    def test_crystals_with_a_long_vector(self):
+        """
+        A layered crystal with c / a = 6.8, stretched or turned by a few per cent without new periods: a hundredth of the long vector is a large part of a short
+        one. Every distance counts in parts of the vector that it is along. Negative control: a third of a per cent is a sum of rounded digits, and nothing is said.
+        """
+        cell, bonds = np.diag([3.8, 3.8, 25.8]), [(0, 0, (1, 0, 0), -1.0), (0, 0, (0, 1, 0), -1.0), (0, 0, (0, 0, 1), -0.1)]
+        for shape in ((2, 2, 1), (4, 4, 1), (2, 2, 2)):
+            graph = CrystalSpinGraph.from_unit_cell(cell.tolist(), [[0.0, 0.0, 0.0]], bonds, shape=shape)
+            sites = np.array(graph.site_positions)
+            c, s = math.cos(0.07), math.sin(0.07)
+            for change, count in (
+                (np.diag([1.04, 1.0, 1.0]), 1), (np.diag([1.1, 1.0, 1.0]), 1), (np.diag([1.1, 1.1, 1.1]), 1), (np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]]), 1),
+                (np.diag([1.003, 1.0, 1.0]), 0),
+            ):  # fmt: skip
+                with self.subTest(shape=shape, change=change.tolist()), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    spec = graph.to_spec(site_positions=(sites @ change).tolist())
+                    self.assertEqual(["The site positions are not those of the unit cell" in str(w.message) for w in seen], [True] * count)
+                    self.assertEqual(spec.metadata["unit_cell_info"]["shape"], list(shape))
+
+    def test_bonds_named_twice(self):
+        """
+        A cell of one site with a bond along each side, and its periods in another order. If one bond is named twice, also once in each direction, the sides
+        differ, and a warning says that the lattice can have been turned. Negative control: with equal bonds it makes no difference, and nothing is said.
+        """
+        along = lambda *shifts: [(0, 0, shift, -1.0) for shift in shifts]
+        for bonds, count in (
+            (along((1, 0), (0, 1)), 0), (along((1, 0), (1, 0), (0, 1)), 1), (along((1, 0), (-1, 0), (0, 1)), 1), (along((1, 0), (-1, 0), (0, 1), (0, 1)), 0),
+        ):  # fmt: skip
+            with self.subTest(bonds=bonds), warnings.catch_warnings(record=True) as seen:
+                warnings.simplefilter("always")
+                graph = CrystalSpinGraph.from_unit_cell([[3.0, 0.0], [0.0, 3.0]], [[0.0, 0.0]], bonds, shape=(1, 1))
+                graph.to_spec(site_positions=[[0.0, 0.0]], metadata={"periodic_vectors": [[0.0, 3.0], [3.0, 0.0]]})
+                self.assertEqual(["seem to be in another order" in str(w.message) for w in seen], [True] * count)
+
+    def test_positions_taken_away(self):
+        """
+        A copy of a lattice from its unit cell with `site_positions=None` has the sites of the unit cell, turned if the lattice was turned. Notes of older
+        versions, which do not tell the places, leave it without positions. Negative control: the numbers of the sites as positions, which every list without
+        positions has, give other spin waves.
+        """
+        bonds, turn = with_coupling(NEXT, -1.0) + [(0, 1, (0, 0), -0.4), (1, 1, (1, 0), -0.7)], np.array([[0.6, 0.8], [-0.8, 0.6]])
+        places, waves = [[0.0, 0.0], [0.4, 0.3]], np.array(TestSpinWaves.WAVES)
+        graph = unit_cells(TRIANGULAR, places, bonds, (3, 2))
+        periods = np.diag([3, 2]) @ np.array(TRIANGULAR) @ turn
+        turned = graph.to_spec(site_positions=(np.array(graph.site_positions)[:, :2] @ turn).tolist(), metadata={"periodic_vectors": periods.tolist()})
+        for name, spec, change in (("as made", graph.to_spec(), np.eye(2)), ("turned", turned, turn)):
+            right = magnons(np.array(TRIANGULAR) @ change, np.array(places) @ change, bonds, waves, (3, 2))
+            with self.subTest(name), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                copy = dataclasses.replace(spec, site_positions=None, hz=0.25)
+                self.assertEqual(len(copy.site_positions), 12)
+                np.testing.assert_allclose(spin_waves(copy, waves)[0], 0.25 + right, atol=1.0e-9)
+        spec = graph.to_spec()
+        in_a_row = dataclasses.replace(spec, site_positions=None, metadata={})
+        self.assertIsNone(in_a_row.site_positions)
+        self.assertGreater(np.max(np.abs(spin_waves(in_a_row, waves)[0] - magnons(TRIANGULAR, places, bonds, waves, (3, 2)))), 0.1)
+        older = {key: value for key, value in spec.metadata["unit_cell_info"].items() if key not in ("sublattices", "sublattice_positions")}
+        self.assertIsNone(dataclasses.replace(spec, site_positions=None, metadata={"unit_cell_info": older}).site_positions)
+
+    def test_another_number_of_sites(self):
+        """
+        A copy of a specification with one site more or fewer than its unit cell. Nothing is known about the steps of its bonds, which lead to the nearest
+        copies, and a warning says so; its periods stay, or are those that were given. Own matrix of one flipped spin for the nearest copies. Negative control:
+        with a period of twice the length the energies are others.
+        """
+
+        def energies(places, bonds, wave):
+            matrix = np.zeros((len(places),) * 2, dtype=complex)
+            for u, v, j in bonds:
+                step = np.subtract(places[v], places[u])
+                hop = 0.5 * j * np.exp(1j * wave @ (step - [18.0 * round(step[0] / 18.0), 0.0]))
+                matrix += np.array([[-0.5 * j * (a == b and a in (u, v)) for b in range(len(places))] for a in range(len(places))])
+                matrix[u, v] += hop
+                matrix[v, u] += np.conj(hop)
+            return np.sort(np.linalg.eigvalsh(matrix))
+
+        graph, wave = unit_cells([[3.0, 0.0]], [[0.0, 0.0]], [(0, 0, (1,), -1.0), (0, 0, (2,), -0.3)], (6,)), np.array([0.25, 0.1])
+        spec, sites, ring = graph.to_spec(), np.array(graph.site_positions)[:, :2].tolist(), [(u, v, float(j[0, 0])) for u, v, j, _ in graph.bonds]
+        for name, places, bonds in (("one more", [*sites, [1.5, 2.0]], [*ring, (0, 6, -0.5)]), ("one fewer", sites[:5], [b for b in ring if 5 not in b[:2]])):
+            own = energies(places, bonds, wave)
+            for period, right in ((None, True), ([[18.0, 0.0]], True), ([[36.0, 0.0]], False)):
+                notes = {**spec.metadata, "three_color_labels": None, **({} if period is None else {"periodic_vectors": period})}
+                with self.subTest(name, period=period), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    other = dataclasses.replace(spec, n_sites=len(places), site_positions=places, sublattice_labels=None, custom_bonds=bonds, metadata=notes)
+                    self.assertEqual(["leads to the nearest copy of its site" in str(w.message) for w in seen], [True])
+                    self.assertEqual(other.metadata["periodic_vectors"], period or [[18.0, 0.0]])
+                    self.assertEqual(float(np.max(np.abs(spin_waves(other, wave)[0][0] - own))) < 1.0e-9, right)
+
+    def test_almost_symmetric_cells(self):
+        """
+        A cell whose second site is 1.6 % of a side away from the middle, mirrored or turned by half a turn so that its periods are the same. The sites fit the
+        lattice before within 0.8 % if they are in other copies, but the mirrored one exactly, and the bonds follow. A note says so, also if the periods are
+        given as they were. The lattice itself in other copies, or with its second site moved by a tenth of that, is the one before. Negative control: the
+        energies of the two lattices are not the same.
+        """
+        bonds, waves = [(0, 1, (0, 0), -1.0), (1, 0, (1, 1), -1.0), (0, 1, (0, -1), -0.3), (1, 0, (1, 0), -0.3)], np.array([[0.5, 0.35], [1.1, 0.4]])
+        for long, middle in ((4.0, 0.492), (15.0, 0.494)):
+            cell, places = np.diag([3.0, long]), np.array([[0.0, 0.0], [1.5, middle * long]])
+            for shape in ((1, 1), (2, 1), (3, 1)):
+                graph = unit_cells(cell.tolist(), places.tolist(), bonds, shape)
+                sites, periods = np.array(graph.site_positions)[:, :2], np.array(shape)[:, None] * cell
+                right, before = (flipped_spin(cell @ x, places @ x, bonds, waves, shape) for x in (np.diag([1.0, -1.0]), np.eye(2)))
+                self.assertGreater(np.max(np.abs(right - before)), 0.02 * np.max(right))
+                lists = {"none": {}, "the same": {"periodic_vectors": periods.tolist()}, "other signs": {"periodic_vectors": (periods * [[1.0], [-1.0]]).tolist()}}
+                copies, slightly = np.outer(np.arange(len(sites)) % 2, periods[1]), np.outer(np.arange(len(sites)) % 2, [0.0, 0.0016 * long])
+                for name, places_now, notes, expected, noted in (
+                    *((f"mirrored, list: {given}", sites @ np.diag([1.0, -1.0]), notes, right, given != "other signs") for given, notes in lists.items()),
+                    ("other copies", sites - copies, lists["the same"], before, False), ("moved by little", sites + slightly, lists["the same"], None, False),
+                ):  # fmt: skip
+                    with self.subTest(name, long=long, shape=shape), warnings.catch_warnings():
+                        warnings.simplefilter("error")
+                        spec = graph.to_spec(site_positions=places_now.tolist(), metadata=notes)
+                        if expected is None:  # the two sites are further apart, and every bond is between them
+                            expected = flipped_spin(cell, places + [[0.0, 0.0], [0.0, 0.0016 * long]], bonds, waves, shape)
+                        np.testing.assert_allclose(spin_waves(spec, waves)[0], expected, atol=1.0e-9)
+                        self.assertEqual(any("turned or mirrored so that its periods are the same" in x for x in spec._unused_input_notes), noted)
+
+    def test_one_layer_turned_onto_itself(self):
+        """
+        One layer of a crystal, and a bilayer with one cell along a period: no site shows this period. Turned onto themselves, with the periods not given or in
+        another order, they fit without a strain, and the bonds follow. Negative control: the steps of the bonds before are others.
+        """
+        quarter, half = np.array([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]), np.diag([-1.0, -1.0, 1.0])
+        crystal = (np.diag([3.8, 3.8, 13.0]), [[0.0] * 3], [(0, 0, (1, 0, 0), -1.0), (0, 0, (0, 1, 0), -0.4), (0, 0, (0, 0, 1), -0.1), (0, 0, (2, 1, 0), -0.5)])
+        bilayer = (np.diag([3.0, 4.0])[:, :2] @ np.eye(2, 3), [[0.0] * 3, [1.2, 1.1, 2.5]], [(0, 1, (0, 0), -1.0), (1, 0, (1, 0), -0.5), (1, 0, (0, 1), -0.3)])
+        waves = np.array([[0.3, 0.5, 0.2], [0.5, 0.35, 0.8]])
+        for name, (cell, places, bonds), shape, turn, orders in (
+            ("one layer", crystal, (3, 3, 1), quarter, (np.eye(3)[[1, 0, 2]], np.diag([1.0, -1.0, 1.0]))), ("bilayer", bilayer, (3, 1), half, (np.eye(2)[::-1], np.diag([1.0, -1.0]))),
+        ):
+            graph = CrystalSpinGraph.from_unit_cell(cell.tolist(), places, bonds, shape=shape)
+            sites, periods = np.array(graph.site_positions) @ turn, np.array(shape)[:, None] * cell @ turn
+            right, before = flipped_spin(cell @ turn, np.array(places) @ turn, bonds, waves, shape), np.array([step for *_, step in graph.single_bonds])
+            self.assertGreater(np.max(np.abs(before @ turn - before)), 1.0)
+            for notes in ({}, *({"periodic_vectors": (order @ periods).tolist()} for order in orders)):
+                with self.subTest(name, notes=notes), warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    spec = graph.to_spec(site_positions=sites.tolist(), metadata=notes)
+                    np.testing.assert_allclose(spin_waves(spec, waves)[0], right, atol=1.0e-9)
+                    np.testing.assert_allclose([step for *_, step in spec.to_spin_graph().single_bonds], before @ turn, atol=1.0e-9)
+                    self.assertEqual(["turned or mirrored so that its periods are the same" in x for x in spec._unused_input_notes], [True] * (not notes))
+
+    def test_vectors_that_are_no_periods(self):
+        """A cluster with free ends that is given periods says that they are not used. A vector with four components is refused, as for lists of bonds."""
+        graph = CrystalSpinGraph.from_unit_cell([[1.0, 0.0], [0.0, 1.0]], [[0.0, 0.0]], [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -1.0)], shape=(3, 3), bc="open")
+        with self.assertWarnsRegex(UserWarning, "made with free ends, and no bond leads along the vectors in metadata..periodic_vectors... They are not used"):
+            spec = graph.to_spec(metadata={"periodic_vectors": [[3.0, 0.0], [0.0, 3.0]]})
+        self.assertEqual(len(spec._unused_input_notes), 1)
+        for key in ("periodic_vectors", "lattice_vectors"):
+            with self.subTest(key), self.assertRaisesRegex(ValueError, "at most three components"):
+                graph.to_spec(metadata={key: [[3.0, 0.0, 0.0, 5.0], [0.0, 3.0, 0.0, 0.0]]})
+
+    def test_layers_turned_over(self):
+        """
+        A layer that was turned over, so that its periods are the same. In a small cluster the second sublattice, at another height, is then in a place that a
+        mirror leads to as well. Some bonds depend on which of them it was, and a note says so if the periods are those from before. In the order of the cell
+        the bonds are right. No note if every way makes the same bonds, or if the other ways lead to other periods. If nobody gave the periods, a note says that
+        they were taken to be the same. Negative control: in some of the lattices with a note the bonds were read in the other way.
+        """
+        over, above, half = np.diag([1.0, -1.0, -1.0]), [0.0, 0.0, 0.4], [0.5, 0.5, 0.4]
+        one_side, all_sides = [(0, 1, (0, 0), -1.0), (0, 1, (0, -2), -0.4)], [(0, 1, n, -1.0) for n in ((0, 0), (-1, 0), (0, -1), (-1, -1))]
+        rows, square, other_way = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.3), (0, 1, (0, 0), -0.5)], np.eye(2), 0
+
+        def bonds_of(spec, change=np.eye(3)):
+            found = [(u, v, np.round(step @ change, 6) + 0.0, j[0, 0]) for u, v, j, step in spec.to_spin_graph().single_bonds]
+            return sorted(min((u, v, *step, j), (v, u, *(0.0 - step), j)) for u, v, step, j in found)  # a bond has no direction
+
+        for name, cell, second, bonds, shape, notes_expected in (
+            ("bonds to one side", square, half, one_side, (1, 1), (True, True)), ("bonds to one side, shown by the sites", square, half, one_side, (2, 2), (True, False)),
+            ("bonds to all sides", square, half, all_sides, (1, 1), (True, False)), ("sites above each other", square, above, one_side, (1, 1), (True, True)),
+            ("rows, one cell", square, above, rows, (1, 1), (True, True)), ("rows, two cells", square, above, rows, (1, 2), (True, False)),
+            ("triangular, two cells", TRIANGULAR, [2.0 / 3.0, 0.0, 0.3], [(1, 0, (1, -2), -1.0)], (1, 2), (True, True)),
+        ):
+            flat = np.pad(cell, ((0, 0), (0, 1)))
+            graph = CrystalSpinGraph.from_unit_cell(flat.tolist(), [[0.0, 0.0, 0.0], second], [(a, b, n, j * np.eye(3)) for a, b, n, j in bonds], shape=shape)
+            sites, periods, right = (np.array(graph.site_positions) @ over).tolist(), np.diag(shape) @ flat, bonds_of(graph.to_spec(), over)
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                with self.subTest(name, periods="in the order of the cell"):
+                    self.assertEqual(bonds_of(graph.to_spec(site_positions=sites, metadata={"periodic_vectors": (periods @ over).tolist()})), right)
+                for notes, expected in zip(({}, {"periodic_vectors": periods.tolist()}), notes_expected):
+                    with self.subTest(name, periods=notes):
+                        spec = graph.to_spec(site_positions=sites, metadata=notes)
+                        self.assertEqual(["turned or mirrored so that its periods are the same" in x for x in spec._unused_input_notes], [True] * expected)
+                        self.assertTrue(expected or bonds_of(spec) == right)
+                        other_way += bonds_of(spec) != right
+        self.assertEqual(other_way, 6)  # definition: three of the lattices, with the periods given in two ways
+
+    def test_layers_mirrored_at_their_plane(self):
+        """
+        A layer with two sublattices at different heights that was mirrored at its plane keeps its periods. With one cell along y and the two sublattices side
+        by side along x, it can also have been turned about x. If the signs of the periods are others, a warning says so. If they are those of a cell that
+        was turned, this is taken, with a note. In a larger cluster, or with the second site at another place along y, the sites tell it. Without the periods
+        a note says that they were taken to be the same. Negative control: the steps of the two lattices are not the same.
+        """
+        mirrored, about_x = np.diag([1.0, 1.0, -1.0]), np.diag([1.0, -1.0, -1.0])
+        bonds = [(0, 1, (0, -2), -np.eye(3)), (0, 1, (1, 0), -0.4 * np.eye(3)), (0, 0, (0, 1), -0.3 * np.eye(3))]
+        steps_of = lambda spec: np.array([step for *_, step in spec.to_spin_graph().single_bonds])
+        question, ordered = "seem to be in another order", "were taken in the order"
+        for second, shape, told in (
+            ((0.3, 0.0, 0.5), (3, 1), {(-1, 1): question, (1, -1): ordered, (-1, -1): question}), ((0.3, 0.0, 0.5), (1, 1), {(-1, 1): question, (1, -1): ordered, (-1, -1): question}),
+            ((0.3, 0.0, 0.5), (3, 3), {}), ((0.3, 0.2, 0.5), (3, 3), {}),
+        ):  # fmt: skip
+            graph = CrystalSpinGraph.from_unit_cell([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], [[0.0, 0.0, 0.0], list(second)], bonds, shape=shape)
+            before, sites = steps_of(graph.to_spec()), (np.array(graph.site_positions) @ mirrored).tolist()
+            self.assertGreater(np.max(np.abs(before @ mirrored - before @ about_x)), 1.0)
+            for signs in ((-1, 1), (1, -1), (-1, -1)):
+                with self.subTest(second=second, shape=shape, signs=signs), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    periods = (np.diag(signs) @ np.diag([*shape, 0.0])[:2]).tolist()
+                    spec = graph.to_spec(site_positions=sites, metadata={"periodic_vectors": periods})
+                    word = told.get(signs)
+                    self.assertEqual([question in str(w.message) for w in seen], [True] * (word == question))
+                    self.assertEqual([word in note for note in spec._unused_input_notes if word], [True] * (word is not None))
+                    self.assertEqual(len(spec._unused_input_notes), int(word is not None))
+                    np.testing.assert_allclose(steps_of(spec), before @ (about_x if word else mirrored), atol=1.0e-9)
+            with self.subTest(second=second, shape=shape, signs=None), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                spec = graph.to_spec(site_positions=sites)
+                self.assertEqual(["turned or mirrored so that its periods are the same" in note for note in spec._unused_input_notes], [True])
+                np.testing.assert_allclose(steps_of(spec), before @ mirrored, atol=1.0e-9)
 
     def test_sites_that_look_sheared(self):
         """
@@ -1527,7 +1793,7 @@ class TestLatticeObjects(unittest.TestCase):
         for name, graph, shape, change, given, text, warned in (
             ("a turned row", row, (1, 3), turn, np.eye(2), "alone do not show how this lattice was turned", False),
             ("a stretched row", row, (1, 3), np.diag([2.0, 0.5]), np.eye(2), "Are they in that order?", True),
-            ("turned onto itself", square, (3, 3), quarter, None, "turned so that its periods are the same", False),
+            ("turned onto itself", square, (3, 3), quarter, None, "turned or mirrored so that its periods are the same", False),
             ("a sheared ribbon", ribbon, (3,), tilt, along, "if it was stretched or sheared", False),
             ("a sheared ribbon, its period in the other direction", ribbon, (3,), tilt, -along, "if it was stretched or sheared", False),
             ("a ribbon sheared by almost its period", ribbon, (3,), almost, along, "with much less strain if some of them are written in other copies", True),
@@ -1600,8 +1866,8 @@ class TestLatticeObjects(unittest.TestCase):
         """
         The same sites with other numbers: the same words, and the same steps of the bonds. One of the sites was moved, or one period is too long, so that the
         lattice fits only nearly, and from some sites more than from others. Two rows that are almost at the same height show a mirror image only by a small
-        distance, and of both readings the one counts that the sites fit better. With two decimals both fit, and a warning comes if it matters. Negative control:
-        the steps of the mirror image are others.
+        distance, and of both readings the one counts that the sites fit better. With two decimals, or at still more equal heights, both fit, and a warning comes
+        if it matters. Negative control: the steps of the mirror image are others.
         """
         rng, square, mirror = np.random.default_rng(3), np.eye(2), np.diag([1.0, -1.0])
         bonds = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.3), (0, 0, (2, 1), -0.2)]
@@ -1631,42 +1897,41 @@ class TestLatticeObjects(unittest.TestCase):
                     self.assertEqual(same is None, steps is None)
                     if steps is not None:
                         np.testing.assert_allclose(same, steps, atol=1.0e-9)
-        flat = unit_cells(square.tolist(), [[0.0, 0.0], [0.4, 0.004]], [(0, 1, (0, 0), -1.0), (1, 0, (1, 1), -0.3)], (3, 1))
-        places, before = np.array(flat.site_positions)[:, :2], np.array([step[:2] for *_, step in flat.unit_cell_info["explicit_bonds"]])
-        self.assertGreater(np.max(np.abs(before @ mirror - before)), 1.0)
-        for decimals in (15, 2):
+        for height, decimals, shown in ((0.004, 15, True), (0.004, 2, False), (0.0004, 15, False)):
+            flat = unit_cells(square.tolist(), [[0.0, 0.0], [0.4, height]], [(0, 1, (0, 0), -1.0), (1, 0, (1, 1), -0.3)], (3, 1))
+            places, before = np.array(flat.site_positions)[:, :2], np.array([step[:2] for *_, step in flat.unit_cell_info["explicit_bonds"]])
+            self.assertGreater(np.max(np.abs(before @ mirror - before)), 1.0)
             for order in (np.arange(6), np.arange(6)[::-1], *(rng.permutation(6) for _ in range(6))):
-                with self.subTest("almost one row", decimals=decimals, order=order.tolist()):
+                with self.subTest("almost one row", height=height, decimals=decimals, order=order.tolist()):
                     told, steps = read(flat, order, np.round(places @ mirror, decimals), np.diag([3.0, 1.0]) @ mirror)
-                    self.assertEqual([("do not show whether the lattice was turned" in text, warns) for text, warns in told], [(True, True)] * (decimals == 2))
-                    if decimals == 15:
+                    self.assertEqual([("do not show whether the lattice was turned" in text, warns) for text, warns in told], [(True, True)] * (not shown))
+                    if shown:
                         np.testing.assert_allclose(steps[: len(before), :2], before @ mirror, atol=1.0e-9)
 
     def test_another_order_and_another_form(self):
         """
         The periods of the lattice before in another order, with sites that fit them only if the lattice is sheared: a cubic crystal with one free direction,
-        turned by half a turn about it, with the sites in other copies. Whether the sites were moved or the crystal was turned is not known, and a warning
-        says so. In the order of the cell it is found, and the steps are right. Negative control: the steps without a turn are others.
+        turned by half a turn about it, with the sites in other copies. They fit without a strain if it was turned, so that the steps are right in every order
+        of the list. Negative control: the steps without a turn are others.
         """
         cell, places = np.eye(3), np.array([[0.0, 0.0, 0.0], [0.10, -0.50, -0.09]])
         bonds = [(0, 1, (1, -1, -2), -np.eye(3)), (1, 1, (0, 1, 0), -np.eye(3)), (1, 1, (0, 0, 1), -0.5 * np.eye(3))]
         graph, turn = CrystalSpinGraph.from_unit_cell(cell.tolist(), places.tolist(), bonds, shape=(1, 2, 2), bc=("open", "periodic", "periodic")), np.diag([1.0, -1.0, -1.0])
         periods = 2.0 * cell[1:] @ turn
         sites = graph.site_positions @ turn + np.array([[1, 0], [0, -1], [0, 1], [-1, 0], [0, 0], [1, 1], [0, 0], [-1, 1]]) @ periods
-        with self.assertWarnsRegex(UserWarning, "seem to be in another order"):
-            graph.to_spec(site_positions=sites.tolist(), metadata={"periodic_vectors": (np.array([[1, 0], [-2, -1]]) @ periods).tolist()})
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            spec = graph.to_spec(site_positions=sites.tolist(), metadata={"periodic_vectors": periods.tolist()})
-        found, before = ([step for *_, step in x.to_spin_graph().single_bonds] for x in (spec, graph.to_spec()))
-        np.testing.assert_allclose(found, np.array(before) @ turn, atol=1.0e-9)
-        self.assertGreater(np.max(np.abs(np.array(before) - np.array(before) @ turn)), 1.0)
+        before = np.array([step for *_, step in graph.to_spec().to_spin_graph().single_bonds])
+        self.assertGreater(np.max(np.abs(before - before @ turn)), 1.0)
+        for order in (np.eye(2), np.array([[1, 0], [-2, -1]]), np.eye(2)[::-1], -np.eye(2)):
+            with self.subTest(order=order.tolist()), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                spec = graph.to_spec(site_positions=sites.tolist(), metadata={"periodic_vectors": (order @ periods).tolist()})
+                np.testing.assert_allclose([step for *_, step in spec.to_spin_graph().single_bonds], before @ turn, atol=1.0e-9)
 
     def test_the_lattice_before_in_another_order(self):
         """
         The lattice as it was made, with its periods in another order and its sites in other copies. One site or few in a cell do not show that it was not
-        turned onto itself, which a note says. With many sites, or in the order of the cell, there is nothing to say. Negative control: the values do not
-        change, but those of a lattice turned onto itself do.
+        turned onto itself, which a note says. With many sites, in the order of the cell, or if the bonds of every turned lattice are the same, there is nothing
+        to say. Negative control: the values do not change, but those of a lattice turned onto itself do.
         """
         bonds, waves = with_coupling(NEXT[:2], -1.0) + with_coupling(NEXT[2:], -0.3), np.array(TestSpinWaves.WAVES)
         sixth = np.array([[0.5, 0.5 * S3], [-0.5 * S3, 0.5]])
@@ -1680,6 +1945,18 @@ class TestLatticeObjects(unittest.TestCase):
                 sites = np.array(graph.site_positions)[:, :2] + copies
                 spec = graph.to_spec(site_positions=sites.tolist(), metadata={"periodic_vectors": (np.array(sums) @ periods).tolist()})
                 np.testing.assert_allclose(spin_waves(spec, waves)[0], right, atol=1.0e-9)
+                self.assertEqual(["in another order, with other signs or as sums" in note for note in spec._unused_input_notes], [True] * noted)
+        nearly_square, signs, swapped = np.diag([1.0, 1.01]), -np.eye(2), np.eye(2)[::-1]  # definition: the sides differ by 1 %, which shows their order
+        for cell, second, shape, sums, noted in (
+            (np.eye(2), -0.3, (1, 1), signs, True), (np.eye(2), -1.0, (1, 1), signs, False), (np.eye(2), -0.3, (1, 2), signs, False), (nearly_square, -0.3, (1, 1), swapped, True),
+            (nearly_square, -0.3, (1, 1), signs, False), (np.array(TRIANGULAR), -1.0, (1, 1), signs, False), (np.array(TRIANGULAR), -0.3, (1, 1), signs, True),
+        ):
+            bonds = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), second), *[(0, 0, (1, -1), -1.0)] * bool(cell[1, 0])]
+            graph, periods = unit_cells(cell.tolist(), [[0.0, 0.0]], bonds, shape), sums @ np.diag(shape) @ cell
+            with self.subTest("one site", cell=cell.tolist(), second=second, shape=shape, sums=sums.tolist()), warnings.catch_warnings():
+                warnings.simplefilter("error")
+                spec = graph.to_spec(site_positions=np.array(graph.site_positions)[:, :2].tolist(), metadata={"periodic_vectors": periods.tolist()})
+                np.testing.assert_allclose(spin_waves(spec, waves)[0], flipped_spin(cell, [[0.0, 0.0]], bonds, waves, shape), atol=1.0e-9)
                 self.assertEqual(["in another order, with other signs or as sums" in note for note in spec._unused_input_notes], [True] * noted)
 
     def test_turned_lattices_with_a_moved_site(self):
@@ -1722,10 +1999,11 @@ class TestLatticeObjects(unittest.TestCase):
     def test_lattices_in_metres(self):
         """
         Crystals in metres, turned out of their line or plane, with the periods in another order or with other signs: the sites show it in this unit as well,
-        and in picometres with whole numbers. Negative control: the lattice before has other spin waves.
+        also with few digits, as of a file with two decimals in angstrom, and in picometres with whole numbers. Negative control: the lattice before has
+        other spin waves.
         """
         turn = np.linalg.qr(np.array([[0.3, 0.5, 0.8], [0.1, -0.9, 0.2], [0.7, 0.1, -0.4]]))[0]
-        row, layer = [(0, 0, (1,), -1.0), (0, 0, (2,), -0.3)], with_coupling(NEXT, -1.0) + [(0, 0, (1, 1), -0.3)]
+        row, layer = [(0, 0, (1,), -1.0), (0, 0, (3,), -0.3)], with_coupling(NEXT, -1.0) + [(0, 0, (1, 1), -0.3)]  # the second one is longer than half the ring
         for name, cell, bonds, shape, sums in (
             ("chain", [[1.0, 0.0, 0.0]], row, (4,), -np.eye(1)), ("layer", np.pad(TRIANGULAR, ((0, 0), (0, 1))), layer, (3, 3), np.eye(2)[::-1]),
         ):
@@ -1733,7 +2011,8 @@ class TestLatticeObjects(unittest.TestCase):
             periods = np.array(shape)[:, None] * np.array(cell)
             right, before = (flipped_spin(np.array(cell) @ x, [[0.0] * 3], bonds, waves, shape) for x in (turn, np.eye(3)))
             self.assertGreater(np.max(np.abs(before - right)), 0.1 * np.max(right))
-            for unit, decimals, within in ((1.0, 15, 1.0e-9), (1.0e-3, 18, 1.0e-9), (1.0e-10, 25, 1.0e-9), (320.47, 0, 0.02 * np.max(right))):  # definition: units of length
+            few = 0.02 * np.max(right)
+            for unit, decimals, within in ((1.0, 15, 1.0e-9), (1.0e-3, 18, 1.0e-9), (1.0e-10, 25, 1.0e-9), (3.3333e-10, 12, few), (320.47, 0, few)):  # definition: units
                 with self.subTest(name, unit=unit), warnings.catch_warnings():
                     warnings.simplefilter("error")
                     sites, given = (np.round(unit * x @ turn, decimals).tolist() for x in (graph.site_positions, sums @ periods))
@@ -1761,7 +2040,7 @@ class TestLatticeObjects(unittest.TestCase):
         with mock.patch("numpy.linalg.svd", wraps=np.linalg.svd) as calls, warnings.catch_warnings():
             warnings.simplefilter("ignore")
             layer.to_spec(metadata={"periodic_vectors": long[[1, 2, 0]].tolist()})
-        self.assertLess(calls.call_count, 100)
+        self.assertLess(calls.call_count, 200)  # definition: three for each of the 16 ways to turn a tetragonal cell, and for the sites in other copies
 
     def test_vectors_of_zeros(self):
         """A vector of zeros, as some programs write it for the direction across a layer, is no period, and nothing is said. Of a list of bonds it is refused."""
@@ -1879,7 +2158,7 @@ class TestLatticeObjects(unittest.TestCase):
                 warnings.simplefilter("always")
                 spec = graph.to_spec(site_positions=(np.array(graph.site_positions)[:, :2] @ change + [0.4, 0.1]).tolist())
                 self.assertEqual(["whose periods are kept" in str(w.message) for w in seen], [True] * (not shown))
-                self.assertEqual(any("turned so that its periods are the same" in note for note in spec._unused_input_notes), shown)
+                self.assertEqual(any("turned or mirrored so that its periods are the same" in note for note in spec._unused_input_notes), shown)
                 self.assertEqual(bool(np.max(np.abs(spin_waves(spec, waves)[0] - right)) < 1.0e-8), shown)
             self.assertGreater(np.max(np.abs(magnons(*crystal, waves, shape) - right)), 0.02 * np.max(right))
         ends_free = CrystalSpinGraph.from_unit_cell(np.eye(2).tolist(), [[0.0, 0.0]], [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.3)], shape=(3, 2), bc="open")

@@ -155,7 +155,8 @@ def _reciprocal_2d_vectors(lattice_vectors: np.ndarray | None, solver_tag: str) 
             f"`lattice_vectors` must have shape (2, 2) or (2, 3) for a 2D crystal, got {lv.shape}."
         )
         raise SolverRefusalError(msg, {"solver": solver_tag, "eligible": False, "reason": msg})
-    if lv.shape[1] >= 3 and float(np.max(np.abs(lv[:, 2]))) > 1.0e-10:
+    lengths = np.linalg.norm(lv, axis=1)
+    if lv.shape[1] >= 3 and float(np.max(np.abs(lv[:, 2]))) > 1.0e-10 * float(np.max(lengths)):
         msg = (
             f"Refusing 2D sheet Berry-curvature thermal Hall calculation in {solver_tag!r}: "
             "Bravais vectors have out-of-plane z-components; supply an in-plane 2D layer + `interlayer_spacing_angstrom`."
@@ -163,7 +164,7 @@ def _reciprocal_2d_vectors(lattice_vectors: np.ndarray | None, solver_tag: str) 
         raise SolverRefusalError(msg, {"solver": solver_tag, "eligible": False, "reason": msg})
 
     area_signed = float(lv[0, 0] * lv[1, 1] - lv[0, 1] * lv[1, 0])
-    if abs(area_signed) < 1.0e-12:
+    if not abs(area_signed) > 1.0e-9 * float(np.prod(lengths)):
         msg = f"Collinear or zero-area 2D `lattice_vectors` (det = {area_signed:.3e}) in {solver_tag!r}."
         raise SolverRefusalError(msg, {"solver": solver_tag, "eligible": False, "reason": msg})
 

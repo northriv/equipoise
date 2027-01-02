@@ -277,8 +277,8 @@ def _extract_lattice_geometry(
         complete = tjm.lattice  # with its removed sites: they do not change the wave vectors that fit
         lx, ly, nl = int(complete.lx), int(complete.ly), int(complete.n_layers)
         spans_tj = np.ptp(pos_full, axis=0) if pos_full.shape[0] > 1 else np.zeros(pos_full.shape[1], dtype=np.float64)
-        has_z_tj = pos_full.shape[1] >= 3 and float(spans_tj[2]) > 1.0e-8
-        has_y_tj = pos_full.shape[1] >= 2 and float(spans_tj[1]) > 1.0e-8
+        has_z_tj = pos_full.shape[1] >= 3 and float(spans_tj[2]) > 1.0e-8 * float(np.max(spans_tj))
+        has_y_tj = pos_full.shape[1] >= 2 and float(spans_tj[1]) > 1.0e-8 * float(np.max(spans_tj))
         if nl > 1 or has_z_tj:
             pos = pos_full[:, :3]
             qx = 2.0 * math.pi * np.arange(max(2, lx), dtype=np.float64) / float(max(2, lx))
@@ -328,7 +328,7 @@ def _extract_lattice_geometry(
         # Build symmetric reciprocal grid spanning [-pi, pi) across active spatial axes
         spans = np.ptp(pos_d, axis=0)
         q_axes = [
-            np.linspace(-math.pi, math.pi, 4, endpoint=False) if float(spans[ax]) > 1.0e-8 else np.array([0.0])
+            np.linspace(-math.pi, math.pi, 4, endpoint=False) if float(spans[ax]) > 1.0e-8 * float(np.max(spans)) else np.array([0.0])
             for ax in range(s_dim)
         ]
         grids = np.meshgrid(*q_axes, indexing="ij")
@@ -648,7 +648,7 @@ def _lattice_of(spec: Any, num_sites: int, spatial_dim: int, q_vectors: np.ndarr
         counts, sites = [int(complete.lx), int(complete.ly)], int(complete.n_sites)
         wraps = [_is_periodic(complete.bc_x), _is_periodic(complete.bc_y) and counts[1] > 1]  # one row does not repeat itself
         steps = [np.diff(np.reshape(complete.positions, (*counts, -1, 3)), axis=k).reshape(-1, 3)[:, :spatial_dim] for k in (0, 1)]
-        if complete.custom_mode or any(len(x) and float(np.max(np.ptp(x, axis=0))) > 1.0e-6 for x in steps):
+        if complete.custom_mode or any(len(x) and float(np.max(np.ptp(x, axis=0))) > 1.0e-6 * float(np.max(np.abs(x))) for x in steps):
             positions = np.asarray(complete.positions, dtype=np.float64)[:, :spatial_dim]
             return _lattice_of_own_positions(spec, positions, _strengths_of_own_bonds(complete), q_vectors)
         cells = [x[0] if len(x) else unit for x, unit in zip(steps, np.eye(spatial_dim))]
@@ -754,7 +754,7 @@ def _bonds_to_the_nearest_copies(
         step = positions[v] - positions[u]
         copies = step - np.rint(step @ inverse) @ periods + around if len(periods) else step[None, :]
         lengths = np.linalg.norm(copies, axis=1)
-        near = copies[lengths <= (1.0 + 1.0e-3) * np.min(lengths) + 1.0e-9]  # also if the positions are given with few digits
+        near = copies[lengths <= (1.0 + 1.0e-3) * np.min(lengths) + 1.0e-9 * np.max(lengths)]  # also if the positions are given with few digits
         found += [(u, v, j_mat / len(near), copy) for copy in near]
     return found
 
@@ -795,7 +795,7 @@ def _smallest_distance(positions: np.ndarray, places: np.ndarray, copies: np.nda
         first = np.searchsorted(filled, wanted)
         count = np.searchsorted(filled, wanted, side="right") - first
         place, copy = np.repeat(np.arange(len(places)), count), order[np.repeat(first - np.cumsum(count) + count, count) + np.arange(np.sum(count))]
-        others = np.linalg.norm(positions[sites[copy]] - positions[place], axis=1) > 1.0e-9
+        others = np.linalg.norm(positions[sites[copy]] - positions[place], axis=1) > 1.0e-9 * known
         smallest = float(np.min(np.linalg.norm(copies[copy] - places[place], axis=1)[others], initial=smallest))
     return smallest
 
@@ -804,7 +804,7 @@ def _distances_of_copies(positions: np.ndarray, periods: np.ndarray) -> Tuple[fl
     """The smallest distance between two places of a cluster and its copies by the periods, and that between two places of the cluster itself."""
     some = positions[:: max(1, len(positions) // 30)]
     lengths = np.linalg.norm(some[:, None] - positions[None], axis=2)
-    shortest = float(np.min(lengths[lengths > 1.0e-9], initial=math.inf))
+    shortest = float(np.min(lengths[lengths > 1.0e-9 * np.max(lengths, initial=0.0)], initial=math.inf))
     if math.isfinite(shortest):
         shortest = _smallest_distance(positions, positions, positions, np.arange(len(positions)), shortest)
     if not len(periods):
@@ -890,7 +890,7 @@ def _bonds_shortened_by_periods(positions: np.ndarray, steps: Sequence[np.ndarra
     while len(left) and len(periods) < positions.shape[1]:
         alike = bonds[(kind_of == kind_of[left[0]]) & ~longer]
         most, best = np.zeros(len(left), dtype=bool), None
-        for period in np.unique(np.round(np.concatenate((alike, -alike)) - bonds[left[0]], 9), axis=0):
+        for period in np.unique(np.round((np.concatenate((alike, -alike)) - bonds[left[0]]) / apart, 9), axis=0) * apart:
             moved = np.minimum(*(np.linalg.norm(bonds[left] + sign * period, axis=1) for sign in (1.0, -1.0)))
             shortened, together = moved < 1.25 * usual[left], np.vstack((periods, period))
             if np.sum(shortened) > max(1, np.sum(most)) and np.linalg.svd(together, compute_uv=False)[-1] > 1.0e-3 * apart:
@@ -912,7 +912,8 @@ def _bonds_that_join_ends(positions: np.ndarray, bonds: Sequence[Tuple[int, int,
     periods make them as short as the others (strips of a honeycomb lattice, whose rows are not straight).
     """
     steps = [(u, positions[v] - positions[u], strength) for u, v, strength in bonds if strength > 1.0e-12]
-    steps = [(u, step, float(np.linalg.norm(step)), strength) for u, step, strength in steps if np.linalg.norm(step) > 1.0e-9]
+    nothing = 1.0e-9 * float(np.max([np.linalg.norm(step) for _, step, _ in steps], initial=0.0))
+    steps = [(u, step, float(np.linalg.norm(step)), strength) for u, step, strength in steps if np.linalg.norm(step) > nothing]
     shortest = float(np.min([length for _, _, length, _ in steps])) if steps else 0.0
     typical = float(np.median([strength for _, _, length, strength in steps if length <= 1.25 * shortest])) if steps else 0.0
     least = (1.0 - 1.0e-6) * typical
@@ -951,13 +952,15 @@ def _periods_of_a_mesh(q_vectors: np.ndarray, spatial_dim: int) -> np.ndarray:
     from .resonance import _infer_2d_lattice_basis
 
     none = np.zeros((0, spatial_dim))
-    qs = np.unique(np.round(np.asarray(q_vectors, dtype=np.float64)[:, :2], 9), axis=0)
+    qs = np.asarray(q_vectors, dtype=np.float64)[:, :2]
+    size = float(np.max(np.abs(qs), initial=0.0)) or 1.0
+    qs = np.unique(np.round(qs / size, 9), axis=0) * size
     steps = qs - qs[0]
     lengths = np.linalg.norm(steps, axis=1)
     if len(qs) < 2:
         return none
     along = steps[int(np.argmax(lengths))] / np.max(lengths)
-    if float(np.max(np.abs(steps - np.outer(steps @ along, along)))) < 1.0e-6:  # on one line
+    if float(np.max(np.abs(steps - np.outer(steps @ along, along)))) < 1.0e-6 * np.max(lengths):  # on one line
         x = np.sort(steps @ along)
         number = np.round((x - x[0]) / np.min(np.diff(x)))
         step = float(np.polyfit(number, x, 1)[0])
@@ -987,12 +990,13 @@ def _match_hyperfine_bonds_to_sites(
     period_vecs: Sequence[np.ndarray],
     g_spin_mat: np.ndarray | None = None,
     *,
+    near: float,
     require_all_bonds: bool = False,
 ) -> List[Tuple[int, np.ndarray]]:
     """
     Maps real-space hyperfine bonds `(delta_k, A_k)` anchored at site `s0` to active site indices
-    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching. A bond to a place with several spins
-    couples the nucleus to each of them.
+    `(j_k, A_k_eff)` using exact Cartesian + periodic-image matching. Places closer than `near` are the same one.
+    A bond to a place with several spins couples the nucleus to each of them.
     """
     s_dim = pos.shape[1]
     r0 = pos[int(s0)]
@@ -1003,7 +1007,7 @@ def _match_hyperfine_bonds_to_sites(
     for delta_raw, a_raw in bonds_list:
         d_vec = np.asarray(delta_raw, dtype=np.float64).reshape(-1)
         if d_vec.size > s_dim:
-            if float(np.linalg.norm(d_vec[s_dim:])) > 1.0e-6:
+            if float(np.linalg.norm(d_vec[s_dim:])) > 1.0e-2 * near:
                 all_matched = False
                 continue
             d_use = d_vec[:s_dim]
@@ -1019,7 +1023,7 @@ def _match_hyperfine_bonds_to_sites(
         if g_spin_mat is not None:
             a_mat = a_mat @ g_spin_mat
 
-        at_its_end = np.flatnonzero(_lengths_to_the_nearest_copy(pos - (r0 + d_use), periods) < 1.0e-4).tolist()
+        at_its_end = np.flatnonzero(_lengths_to_the_nearest_copy(pos - (r0 + d_use), periods) < near).tolist()
         for j in at_its_end:
             matched[j] = matched[j] + a_mat if j in matched else a_mat.copy()
         all_matched = all_matched and bool(at_its_end)
@@ -1055,8 +1059,14 @@ def _resolve_hyperfine_site_clusters(
     if len(bonds_seq) == 0:
         return [[]]
 
+    periods = np.array([np.pad(np.ravel(v), (0, 3))[: pos.shape[1]] for v in period_vecs], dtype=np.float64).reshape(-1, pos.shape[1])
+    shortest = _distances_of_copies(pos, periods)[0]
+    if not math.isfinite(shortest):  # one place only
+        shortest = float(np.max([np.linalg.norm(np.ravel(d_k)) for d_k, _ in bonds_seq])) or 1.0
+    near = 1.0e-4 * shortest  # closer places are the same one, in any unit of length
+
     def one_at_each_place(sites: Sequence[int]) -> List[int]:
-        first = np.unique(np.round(pos[list(sites)], 4), axis=0, return_index=True)[1]
+        first = np.unique(np.round(pos[list(sites)] / near), axis=0, return_index=True)[1]
         return [int(sites[k]) for k in np.sort(first)]
 
     source_sites = one_at_each_place(source_sites)
@@ -1064,7 +1074,7 @@ def _resolve_hyperfine_site_clusters(
     spin_ok = len(source_sites) > 0
     for s0 in source_sites:
         m_s0 = _match_hyperfine_bonds_to_sites(
-            pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, require_all_bonds=True
+            pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=True
         )
         if not m_s0:
             spin_ok = False
@@ -1074,14 +1084,14 @@ def _resolve_hyperfine_site_clusters(
         return spin_clusters
 
     has_onsite_bond = any(
-        float(np.linalg.norm(np.asarray(d_k, dtype=np.float64).reshape(-1))) <= 1.0e-8
+        float(np.linalg.norm(np.asarray(d_k, dtype=np.float64).reshape(-1))) <= 1.0e-4 * near
         for d_k, _ in bonds_seq
     )
     if explicit_source_sites and has_onsite_bond and len(source_sites) > 0:
         partial_clusters: List[List[Tuple[int, np.ndarray]]] = []
         for s0 in source_sites:
             m_part = _match_hyperfine_bonds_to_sites(
-                pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, require_all_bonds=False
+                pos, int(s0), bonds_seq, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=False
             )
             if m_part:
                 partial_clusters.append(m_part)
@@ -1096,7 +1106,7 @@ def _resolve_hyperfine_site_clusters(
     lig_clusters: List[List[Tuple[int, np.ndarray]]] = []
     for j0 in one_at_each_place(range(int(num_sites))):
         m_lig = _match_hyperfine_bonds_to_sites(
-            pos, int(j0), rel_bonds, period_vecs, g_spin_mat=g_spin_mat, require_all_bonds=True
+            pos, int(j0), rel_bonds, period_vecs, g_spin_mat=g_spin_mat, near=near, require_all_bonds=True
         )
         if m_lig:
             lig_clusters.append(m_lig)
@@ -1121,7 +1131,7 @@ def _lookup_ti_spacetime_corr(
         return None
     sources = list(src_to_idx)
     steps = pos[sources] - pos[j_b]
-    alike = np.flatnonzero(_lengths_to_the_nearest_copy(steps, lattice.cell) < 1.0e-4)
+    alike = np.flatnonzero(_lengths_to_the_nearest_copy(steps, lattice.cell) < 1.0e-4 * np.max(np.abs(lattice.cell)))
     if not len(alike):
         return None
     moved = _lengths_to_the_nearest_copy(pos[j_a] + steps[alike[0]] - pos, np.array(lattice.periods))
@@ -1159,14 +1169,16 @@ def _sites_are_alike(positions: np.ndarray, lattice: _Lattice) -> bool | None:
     """Whether translations lead from each site of a cluster without removed sites to every other one, or None if its unit cell is not known."""
     if lattice.cell is None or lattice.spans is None:
         return None
-    if any(not wraps and not np.allclose(span, step) for span, step, wraps in zip(lattice.spans, lattice.cell, lattice.periodic)):
+    size = float(np.max(np.abs(lattice.cell)))
+    if any(not wraps and np.max(np.abs(span - step)) > 1.0e-5 * size for span, step, wraps in zip(lattice.spans, lattice.cell, lattice.periodic)):
         return False  # free ends
-    return bool(np.all(_lengths_to_the_nearest_copy(positions - positions[0], lattice.cell) < 1.0e-4))
+    return bool(np.all(_lengths_to_the_nearest_copy(positions - positions[0], lattice.cell) < 1.0e-4 * size))
 
 
 def _bonds_to_several_sites(hyperfine_bonds: Sequence[Tuple[Any, Any]]) -> bool:
     ends = [np.ravel(np.asarray(delta, dtype=np.float64)) for delta, _ in hyperfine_bonds]
-    return any(float(np.max(np.abs(end - ends[0]))) > 1.0e-6 for end in ends[1:])
+    size = float(np.max([np.max(np.abs(end), initial=0.0) for end in ends], initial=0.0))
+    return any(float(np.max(np.abs(end - ends[0]))) > 1.0e-6 * size for end in ends[1:])
 
 
 def _refuse_a_mean_over_other_sites(
@@ -1206,9 +1218,10 @@ def _is_complete_reciprocal_mesh(
     if pos is not None and pos.shape[0] == num_sites:
         d_use = min(qs.shape[1], pos.shape[1])
         r0 = pos[0, :d_use]
+        size = float(np.max(np.abs(pos[:, :d_use] - r0)))
         for j in range(1, num_sites):
             dr = pos[j, :d_use] - r0
-            if float(np.linalg.norm(dr)) < 1.0e-8:
+            if float(np.linalg.norm(dr)) <= 1.0e-8 * size:
                 continue
             avg_phase = complex(np.mean(np.exp(1.0j * (qs[:, :d_use] @ dr))))
             if abs(avg_phase) > 1.0e-3:

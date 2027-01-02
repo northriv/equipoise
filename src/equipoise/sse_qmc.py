@@ -177,11 +177,12 @@ def _bonds_of_the_pairs(
     lead from a site to the same other one, in different ways around the cluster.
     """
     pairs: Dict[Tuple[int, int], Dict[Tuple[float, ...], Tuple[np.ndarray, np.ndarray]]] = {}
+    longest = float(np.max([np.max(np.abs(step)) for *_, step in bonds], initial=0.0)) or 1.0
     for u, v, jm, step in bonds:
         if (v, u) in pairs:
             u, v, jm, step = v, u, jm.T, -step
         ways = pairs.setdefault((u, v), {})
-        way = tuple((np.round(step, 6) + 0.0).tolist())
+        way = tuple((np.round(step / longest, 6) + 0.0).tolist())
         ways[way] = (ways[way][0] + jm if way in ways else jm, step)
     return {pair: list(ways.values()) for pair, ways in pairs.items()}
 
@@ -708,7 +709,6 @@ def _extract_raw_uniform_field_bonds_and_geometry(
         else:
             area_2d = float(np.linalg.norm(sides[0])) if len(sides) == 1 else float(n_sites)
 
-        area_2d = area_2d if math.isnan(area_2d) else max(1.0e-12, area_2d)
         return n_sites, bonds_out, site_h, pos3, g_phys, area_2d, p_axes, u_str, stiff_basis, k_per, b_hat, question
 
     if sp.is_frustrated_2d_spin:

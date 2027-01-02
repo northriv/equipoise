@@ -3160,7 +3160,7 @@ class TJLatticeModel(SpecificationNotes):
                 dtype=np.float64,
             )
             s_afm: float | None = float(signs @ spin_corr @ signs) / float(self.n_sites)
-        elif self._has_explicit_positions and np.allclose(self.positions, np.round(self.positions), atol=1.0e-6):
+        elif self._has_explicit_positions and np.allclose(self.positions, np.round(self.positions), atol=1.0e-6) and np.ptp(np.round(self.positions)) > 0.0:
             signs = np.array(
                 [(-1.0) ** int(round(float(np.sum(self.positions[s])))) for s in range(self.n_sites)],
                 dtype=np.float64,

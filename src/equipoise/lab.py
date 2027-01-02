@@ -913,17 +913,26 @@ class SpinModelSpec:
             try:
                 if vectors is not None and not hasattr(vectors, "__len__"):
                     vectors = self.metadata[key] = list(vectors)  # a generator can be read once
-                _ = [np.asarray(v, dtype=np.float64) for v in (() if vectors is None else vectors)]
+                sizes = [np.size(np.asarray(v, dtype=np.float64)) for v in (() if vectors is None else vectors)]
             except (TypeError, ValueError):
                 raise ValueError(f"metadata[{key!r}] must be a list of vectors, got {vectors!r}.") from None
+            if any(size > 3 for size in sizes):
+                raise ValueError(f"metadata[{key!r}] must be a list of vectors with at most three components, got {vectors!r}.")
             if key == "lattice_vectors" and vectors is not None and self.metadata.get("periodic_vectors") is not None:
                 extra_input_notes.append("metadata['lattice_vectors'] are not used next to metadata['periodic_vectors'].")
         unit_cells = [self.metadata[key] for key in ("unit_cell_as_made", "unit_cell_info") if isinstance(self.metadata.get(key), Mapping)]
-        if self.is_custom_spin_lattice and self.site_positions is not None and unit_cells and len(unit_cells[0].get("cell_coords") or ()) == len(self.site_positions):
+        spins = self._number_of_custom_spins() if self.is_custom_spin_lattice and unit_cells else 0
+        same_number = spins == len(unit_cells[-1].get("cell_coords") or ()) if unit_cells else True
+        if spins and self.site_positions is None and same_number:  # taken away in a copy: the sites are those of the unit cell
+            from .lattice_graph import sites_of_unit_cell
+
+            places = sites_of_unit_cell(unit_cells[-1])
+            self.site_positions = None if places is None else places.tolist()
+        if spins and (self.site_positions is not None or not same_number):
             from .lattice_graph import unit_cell_of_sites
 
             joined = [_ends(bond) for bond in self.custom_bonds or ()]
-            read, told = unit_cell_of_sites(self.metadata, self.site_positions, joined)
+            read, told = unit_cell_of_sites(self.metadata, [()] * spins if self.site_positions is None else self.site_positions, joined)
             self.metadata = {key: note for key, note in {**self.metadata, **read}.items() if key not in read or note is not None}
             for text, is_warning in told:
                 extra_input_notes.append(text)
