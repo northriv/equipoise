@@ -1140,7 +1140,7 @@ EQUIPOISE_RANDOM_ED_SEED=7 PYTHONPATH=src:cpp python -m unittest tests.test_rand
 報告は [`AUDIT_HANDOFF_WP64.md`](AUDIT_HANDOFF_WP64.md)、合格判定は `audit_repro_wp64.py` です。16 件とも直しました。
 
 ```bash
-PYTHONPATH=src:cpp python docs/audits/audit_repro_wp64.py                       # 全件。【確認中: 実行時間】
+PYTHONPATH=src:cpp python docs/audits/audit_repro_wp64.py                       # 全件。C++ の拡張があると 1 分半ほど、ないと 2 分半ほど
 ```
 
 ### WP63. WP62 の修正の確認で見つけたもの（`2afa214` で実装）
