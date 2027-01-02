@@ -57,7 +57,7 @@ from .fermion import fermion_monomial_hermitian_pauli_terms
 from .jkgamma import deduplicate_pauli_terms
 from .plateaus import FrustratedSpin2DModel, SpinBond2D, moment_g_tensor
 from .stm import scoped_solver_run
-from .units import SpecificationNotes, coupling_unit, energy_to_mev, noted_g_tensors, single_g_tensor
+from .units import SpecificationNotes, coupling_unit, energy_to_mev, noted_g_tensors, positions_of_sites, single_g_tensor
 
 
 def _get_graph_camps_cpp() -> Any | None:
@@ -801,10 +801,8 @@ class CrystalSpinGraph(SpecificationNotes):
         if site_positions is None:
             pos = np.column_stack([np.arange(n_raw, dtype=np.float64), np.zeros(n_raw, dtype=np.float64)])
         else:
-            pos = np.asarray(site_positions, dtype=np.float64)
-            if pos.ndim == 1:
-                pos = np.column_stack([pos, np.zeros(n_raw, dtype=np.float64)])
-            pos = pos.reshape(n_raw, -1).copy()
+            pos = positions_of_sites(site_positions, n_raw)
+            pos = np.column_stack([pos, np.zeros(n_raw, dtype=np.float64)]) if np.ndim(site_positions) == 1 else pos.copy()
 
         sub_lbl = (
             np.zeros(n_raw, dtype=np.int64)
@@ -1481,12 +1479,17 @@ class CrystalSpinGraph(SpecificationNotes):
         a_vecs = np.asarray(bravais_vectors, dtype=np.float64)
         if a_vecs.ndim == 1:
             a_vecs = a_vecs[None, :]
-        dim_lat, dim_space = a_vecs.shape
-        taus = np.asarray(sublattice_positions, dtype=np.float64).reshape(-1, dim_space)
-        m_sub = int(taus.shape[0])
+        a_vecs = positions_of_sites(a_vecs, len(a_vecs), "bravais_vectors")
+        taus = np.asarray(sublattice_positions, dtype=np.float64)
+        if taus.ndim == 1:  # a plain list of numbers, with as many for each sublattice as a vector has
+            taus = taus.reshape(-1, a_vecs.shape[1])
+        m_sub = len(taus)
+        taus = positions_of_sites(taus, m_sub, "sublattice_positions")
+        dim_lat, dim_space = len(a_vecs), max(a_vecs.shape[1], taus.shape[1])  # a layer can have positions with a height, and vectors without one
+        a_vecs, taus = (np.pad(rows, ((0, 0), (0, dim_space - rows.shape[1]))) for rows in (a_vecs, taus))
         shp = tuple(int(x) for x in shape)
-        if len(shp) != dim_lat or any(L < 1 for L in shp):
-            raise ValueError(f"shape {shp} must match number of Bravais vectors ({dim_lat}) with L_k >= 1.")
+        if len(shp) != dim_lat or any(L < 1 for L in shp) or any(x != L for x, L in zip(shape, shp)):
+            raise ValueError(f"shape {tuple(shape)} must match number of Bravais vectors ({dim_lat}) with whole numbers L_k >= 1.")
 
         bc_norm = tuple("periodic" if wraps else "open" for wraps in _are_periodic(bc, dim_lat))
 
@@ -1524,9 +1527,11 @@ class CrystalSpinGraph(SpecificationNotes):
         to_own_copies: List[Tuple[int, int, np.ndarray, np.ndarray]] = []
         for sub_u, sub_v, d_r, j_spec in unit_cell_bonds:
             su, sv = int(sub_u), int(sub_v)
+            if not (0 <= su < m_sub and 0 <= sv < m_sub):
+                raise ValueError(f"A bond of the unit cell joins the sublattices {su} and {sv}, but these are numbered from 0 to {m_sub - 1}.")
             shift = tuple(int(x) for x in d_r)
-            if len(shift) != dim_lat:
-                raise ValueError(f"Bond shift {shift} does not match lattice dimension {dim_lat}.")
+            if len(shift) != dim_lat or any(x != n for x, n in zip(d_r, shift)):
+                raise ValueError(f"Bond shift {tuple(d_r)} must be {dim_lat} whole numbers of cells, one for each Bravais vector.")
             _, _, j_mat, kind = parse_spin_bond_entry((0, 1, j_spec))
             dr_vec = np.asarray(shift, dtype=np.float64) @ a_vecs + (taus[sv] - taus[su])
             for r_tup in cells:
@@ -1978,10 +1983,8 @@ class FermionGraphModel(SpecificationNotes):
         if site_positions is None:
             pos = np.column_stack([np.arange(n_orb, dtype=np.float64), np.zeros(n_orb, dtype=np.float64)])
         else:
-            pos = np.asarray(site_positions, dtype=np.float64)
-            if pos.ndim == 1:
-                pos = np.column_stack([pos, np.zeros(n_orb, dtype=np.float64)])
-            pos = pos.reshape(n_orb, -1).copy()
+            pos = positions_of_sites(site_positions, n_orb)
+            pos = np.column_stack([pos, np.zeros(n_orb, dtype=np.float64)]) if np.ndim(site_positions) == 1 else pos.copy()
 
         orb_lbl = (
             [f"orb_{i}" for i in range(n_orb)]

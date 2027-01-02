@@ -104,6 +104,18 @@ def effective_moment_from_curie_constant(curie_emu_k_per_mol: float) -> float:
     return (c_val / CURIE_CONSTANT_FACTOR_EMU_K_PER_MOL) ** 0.5
 
 
+def positions_of_sites(positions: Any, sites: int, name: str = "site_positions") -> np.ndarray:
+    """One row with one to three components for each site, removed ones included. A plain list of numbers is a chain. Any other list is refused."""
+    try:
+        rows = np.asarray(positions, dtype=np.float64)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be rows of numbers, all with the same number of components.") from None
+    rows = rows[:, None] if rows.ndim == 1 else rows
+    if rows.ndim != 2 or len(rows) != sites or not 1 <= rows.shape[1] <= 3:
+        raise ValueError(f"{name} must have {sites} rows with one to three components, got a list of the shape {np.shape(positions)}.")
+    return rows
+
+
 def noted_g_tensors(metadata: Any) -> np.ndarray | None:
     """
     The g tensor that the metadata of a specification name for the magnetic moments, or None: `moment_g_tensor` (for the moments

@@ -586,6 +586,9 @@ TPQ の 1.4 % は、使う状態の数で決まる統計誤差です。
 | 平面の座標 `[x, y]` をもつ t-J クラスターの動的相関。3 成分の座標をもつ電子の格子の `SymmetryReducedSolver` | NumPy のエラーで止まる | 計算する |
 | 模型のオブジェクト（`FrustratedSpin2DModel` など）を `run_experiment` などに直接渡す | `AttributeError` か `TypeError` | 計算する |
 | `pinning_sublattice` に、どのサイトにもない番号を渡す | 無視 | 警告 |
+| `CrystalSpinGraph.from_unit_cell` に、2 成分のベクトルと、高さも書いた 3 成分のサイトの位置を渡す。蜂の巣格子の 2×2 セル | 位置の数を 2 個ずつに切り直し、サイトが 8 個でなく 12 個の別の格子を作る。警告なし | 書いていない成分は 0。8 個のサイト |
+| サイトの数と合わない `site_positions`。平面の 6 サイトの仕様を `n_sites=4` で複製する | 6 行 2 列の数を、4 行 3 列と読む。サイトが別の場所に移り、スピン波が変わる。警告なし | `ValueError` |
+| 単位胞の結合の、整数でないセルのずれ。`(0, 1, (0.5, 0.5), J)` | (0, 0) とみなす | `ValueError` |
 | 格子のオブジェクトから仕様を作るときに、自分のメモを渡す（`graph.to_spec(metadata={"sample": "A"})`）。4 サイトの輪、J = 1、g = diag(1, 1, 2)、磁場 0.5、サイトごとの磁場 ±0.3 | サイトごとの磁場、g テンソル、格子の周期が消える。−2.0000。警告なし | メモと一緒に残る。−2.0831 |
 
 ### 使える範囲が決まっている方法
@@ -687,6 +690,7 @@ TPQ の 1.4 % は、使う状態の数で決まる統計誤差です。
 - **スピン波から求める NV 中心の緩和率**（`evaluate_lswt_stray_field_t1_rate`）の高さは、いちばん上のサイトから測ります。3 方向に周期がある結晶では、1 周期の深さまでのサイトを数え、面に垂直な波数で平均します。面の中に 2 つの周期がない模型は断ります。サイトがどれも z = 0 にある、1 枚の層では変わりません。
 - **`solver="lswt"` の `gap` と `magnon_bandwidth_meV`** は、経路の上とブリルアン域全体を合わせた、最小と最大のエネルギーです。カゴメ格子と Shastry–Sutherland 格子では、既定の経路も変わりました。
 - **サイトの位置の単位**は、何でもかまいません（Å、nm、メートルなど）。波数は、その逆数の単位です。前は、メートルで書くと、値が違うか、断られる計算がありました（`V42-16`）。
+- **サイトの位置の一覧**は、サイト（空孔も含む）と同じ行数で、1 行に 1〜3 個の数が必要です。数だけを並べた一覧は、鎖とみなします。合わない一覧は、格子を作るときに断ります。前は、数の総数さえ合えば、別の行に切り直していました。
 - **サイトの位置をあとから変えた仕様**: `CrystalSpinGraph.from_unit_cell` で作った格子の位置を、別の単位に直したり回したりするときは、周期も、単位胞のベクトルの順番で、`metadata["periodic_vectors"]` に渡してください。位置だけを変えると、警告が出ます。
 - **内殻正孔のポテンシャルを入れた RIXS を、結合のリストで計算するとき**は、リストの項目ごとにポテンシャルが働きます。1 本の結合を、交換相互作用と DM ベクトルの 2 つの項目に分けて書くと、2 回働きます。
 - **スピン波の計算に渡した周期**（`metadata["periodic_vectors"]`、`metadata["lattice_vectors"]`）も、独立でないときと、2 つのサイトが重なるときは断ります。平面の座標で書いた格子では、面の中の周期と、面に垂直な周期だけを使えます。面から斜めに出る周期は断ります（ラマン散乱とモンテカルロ計算も同じです）。
@@ -838,6 +842,11 @@ TPQ の 1.4 % は、使う状態の数で決まる統計誤差です。
 - 結合のリストと周期で書いた仕様を `ClassicalSpinLattice` に変換すると、周期が消えます。スピン波を求めると、周期が分からないという警告が出ます。仕様のまま渡せば、正しい値です。
 - SSE の統計誤差は、容易軸の異方性が強い強磁性体の低温で、小さすぎることがあります。二量体の例（2 K）では、12,000 回の掃引で −1.0445 ± 0.0011 meV、60,000 回で −1.1753 ± 0.0057 meV でした（正しくは −1.1766 meV）。
 - `excitation_kmc`（励起の飛び移りのモンテカルロ計算）は、いちばん近い写しを、まわりの 27 個から探します。立方晶、六方晶、fcc、bcc、菱面体晶、単斜晶のふつうの単位胞では、正しい距離です。辺が長く傾いた単位胞では、見落とすことがあります（無作為な 400 対のうち 28 対で、最大 1.22 倍長い距離）。
+- サイトの位置のほかにも、数の総数さえ合えば、一覧を別の行に切り直す入力があります。例: `WannierTightBinding.band_energies_meV` に 2 成分の波数を 6 点渡すと、3 成分の 4 点と読み、バンドが 4 点で返ります。警告は出ません。行の長さが説明どおりなら、正しい値です。次に小さなものをまとめて直すときのために、場所を挙げます。
+  - スピンの模型: `CrystalSpinGraph` の `local_fields`、`to_classical_spin_lattice` の `site_g_tensors`、`ClassicalSpinLattice` の `g_tensors`、`LinearSpinWaveModel` の各関数と `evaluate_lswt_stray_field_t1_rate` の `spin_dirs`、`JKGammaJ3Honeycomb.summarize_correlations` の `local_spins`、`compute_rixs_spectrum` の `site_s_exp`。
+  - 電子の模型: `WannierTightBinding` の `r_vectors` と波数、`compute_superconducting_spectroscopy` と `compute_bogoliubov_arpes_cut` の `k_path`、`fluctuation_pairing` の波数。
+  - 欠陥と材料: `compute_lattice_point_dipole_field`、`fit_transferred_hyperfine_from_configurations`、`build_ewald_dipolar_field_tensor_T`、`generate_nuclear_spin_bath`、`compute_hyperfine_dipole_tensors_Hz`、`compute_nuclear_dipole_tensors_Hz`、`electric_field_V_per_cm`、`ligand_shell`、`compute_fnv_charge_correction` の位置と、`scan_vdw_interlayer_sliding_energy` のずれ、`capacitance_relative_change` と `stray_field_singlet_triplet_gradient_rate` の向き。
+- `FermionGraphModel.from_wannier_cluster` は、整数でない `shape` を切り捨てます（`CrystalSpinGraph.from_unit_cell` では断るようにしました）。
 - 前の版で `pickle` で保存した模型のオブジェクト（`CrystalSpinGraph`、`FrustratedSpin2DModel`、`TJLatticeModel` など）は、使うと `AttributeError` になります。この作業で、オブジェクトに属性を増やしたためです。仕様（`SpinModelSpec`）から作り直してください。
 - `evaluate_defect_relaxometry_and_nmr_bridge` と `cluster_perturbation_susceptibility` に、終わった計算の結果と一緒に渡した `temperatures_K` は使いません。返す値には、計算した温度が付きます。
 

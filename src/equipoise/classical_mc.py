@@ -68,6 +68,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     coupling_unit,
     energy_to_mev,
+    positions_of_sites,
 )
 
 _CLASSICAL_MC_CPP_MOD: Any = None
@@ -273,7 +274,7 @@ class ClassicalSpinLattice:
         self.site_positions = (
             np.arange(self.num_sites, dtype=np.float64).reshape(self.num_sites, 1)
             if site_positions is None
-            else np.asarray(site_positions, dtype=np.float64)
+            else positions_of_sites(site_positions, self.num_sites)
         )
         self.sublattice_labels = (
             np.zeros(self.num_sites, dtype=np.int64)

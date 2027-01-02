@@ -14,6 +14,7 @@ areas with those of the cells. The references for the other values, in the unit 
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import os
 import sys
@@ -25,7 +26,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import equipoise as eq  # noqa: E402
 from equipoise import CrystalSpinGraph, SpinModelSpec, resonance, rixs_raman, thermal_hall, thermo_dynamics  # noqa: E402
+from equipoise.tj_model import TJLatticeModel  # noqa: E402
 from equipoise.sse_qmc import continue_sse_dynamical_structure_factor, run_sse_thermodynamics  # noqa: E402
+import test_wp64_bond_steps as bond_steps  # noqa: E402
 from test_wp64_bond_steps import TRIANGULAR, flipped_spin, spin_waves  # noqa: E402
 
 UNITS = (1.0, 1.0e-10, 1.0e-5, 1.0e7)  # definition: of length, in the distance of two sites; the second one is about the metre
@@ -107,6 +110,47 @@ class TestUnitOfLength(unittest.TestCase):
                 ring(6, 1.0e-10), [20.0], nmr_isotope="63Cu", hyperfine_bonds=[([0.0], 0.2), ([1.0e-3 / 3.0], 0.05)], source_sites="all"
             )
 
+    def test_places_of_a_nucleus(self):
+        """
+        Three places with two spins each have three nuclei, each of which feels two spins. Next to the free end of a chain a nucleus on a site keeps the
+        neighbours that are there, one between two sites or in a gap has no place there. A bond out of the plane of the sites leads to none of them.
+        """
+        places, chain, flat = np.repeat(np.arange(3.0)[:, None], 2, axis=0), np.arange(4.0)[:, None], np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]])
+        for unit in UNITS:
+            found = lambda sites, bonds, periods=(), sources=None: thermo_dynamics._resolve_hyperfine_site_clusters(
+                unit * sites, range(len(sites)) if sources is None else sources, len(sites), [(unit * np.array(d), a) for d, a in bonds],
+                [unit * np.array(v) for v in periods], explicit_source_sites=sources is not None,
+            )  # fmt: skip
+            with self.subTest(unit=unit):
+                self.assertEqual([[k for k, _ in nucleus] for nucleus in found(places, [([0.0], 0.2)], [[3.0]])], [[0, 1], [2, 3], [4, 5]])
+                self.assertEqual([[k for k, _ in nucleus] for nucleus in found(chain, [([0.0], 0.2), ([1.0], 0.1), ([-1.0], 0.1)], sources=[0])], [[0, 1]])
+                for end, pairs in ((0.5, [[0, 1], [1, 2], [2, 3]]), (1.0, [[0, 2], [1, 3]])):
+                    self.assertEqual([[k for k, _ in nucleus] for nucleus in found(chain, [([end], 0.2), ([-end], 0.1)], sources=[0])], pairs)
+                with self.assertRaisesRegex(ValueError, "No place in this lattice has a site at the end of each"):
+                    found(flat, [([0.0, 0.0, 0.0], 0.2), ([1.0, 0.0, 0.5], 0.1)])
+
+    def test_sources_that_stand_for_others(self):
+        """
+        A source stands for the sites that a period of the cell leads to, not for those of the other sublattice, and wave vectors are a mesh if they are one
+        for these sites: also with two spins at each place.
+        """
+        sites, kinds = np.array([[0.0], [0.4], [1.0], [1.4], [2.0], [2.4]]), np.array([0, 1, 0, 1, 0, 1])
+        run, mesh = np.zeros((1, 3, 3, 1, 2, 6)), 2.0 * math.pi * np.arange(6)[:, None] / 3.0
+        run[0, 0, 0, 0, 0] = np.arange(1.0, 7.0)  # of site 0 with each site
+        for unit in UNITS:
+            lattice = thermo_dynamics._Lattice(6, unit * np.array([[3.0]]), (True,), positions=unit * sites, cell=unit * np.array([[1.0]]))
+            alone = lattice._replace(cell=unit * np.array([[1.0]]), sites=3, positions=unit * sites[::2])
+            with self.subTest(unit=unit):
+                for a, b in ((2, 2), (3, 2), (1, 4), (1, 1)):
+                    pair = thermo_dynamics._lookup_ti_spacetime_corr(run, unit * sites, lattice, {0: 0}, a, b, is_ti=True)
+                    self.assertEqual(pair is not None, kinds[b] == 0)
+                    if pair is not None:  # analytic: the site as far from site 0 as `a` from `b`
+                        self.assertEqual(pair[0, 0, 0, 0], 1.0 + (a - b) % 6)
+                self.assertEqual([thermo_dynamics._sites_are_alike(unit * x, y) for x, y in ((sites, lattice), (sites[::2], alone))], [False, True])
+                twice = np.repeat(np.arange(3.0)[:, None], 2, axis=0)
+                for waves, whole in ((mesh, True), (0.9 * mesh, False), (np.sqrt(mesh), False)):
+                    self.assertEqual(thermo_dynamics._is_complete_reciprocal_mesh(waves / unit, unit * twice, 6), whole)
+
     def test_monte_carlo(self):
         """
         Stiffness of a cluster with two ways from each site to the next one, and the remarks on 1 / T1 for a part of the wave vectors and for sites that
@@ -154,6 +198,45 @@ class TestUnitOfLength(unittest.TestCase):
                 self.assertEqual(cases, said[0])
         self.assertEqual([bool(text) for text, _ in said[0]], [False, True, False, True])
         self.assertEqual([number for _, number in said[0]], [1, 1, 1, 0])  # without given periods a row of sites is taken as a ring
+
+    def test_columns_of_the_wave_vectors(self):
+        """Electrons in a row, in a layer and in two layers have wave vectors with one, two and three components, and a list of spins has the same ones."""
+        hops = {"custom_hoppings": [(0, 1, 1.0), (2, 3, 1.0), (0, 2, 1.0), (1, 3, 1.0)], "custom_exchanges": [(0, 1, 0.4)]}
+        rows = ("a row", [[k, 0.0, 0.0] for k in range(4)], 1), ("a layer", [[a, b, 0.0] for b in (0.0, 1.0) for a in (0.0, 1.0)], 2)
+        for name, places, columns in (*rows, ("two layers", [[a, 0.0, b] for b in (0.0, 1.0) for a in (0.0, 1.0)], 3)):
+            electrons = TJLatticeModel(n_up=1, n_down=1, site_positions=places, custom_hop_bonds=hops["custom_hoppings"], custom_exchange_bonds=hops["custom_exchanges"])
+            spins = SpinModelSpec("custom_spin_lattice", n_sites=4, custom_bonds=hops["custom_hoppings"], site_positions=places)
+            known = [thermo_dynamics._extract_lattice_geometry(spec, 4)[1] for spec in (electrons, spins)]
+            self.assertEqual(known[0].shape[1], columns)
+            for unit in UNITS[1:]:
+                scaled = (unit * np.array(places)).tolist()
+                other = TJLatticeModel(n_up=1, n_down=1, site_positions=scaled, custom_hop_bonds=hops["custom_hoppings"], custom_exchange_bonds=hops["custom_exchanges"])
+                for what, spec, waves in (("electrons", other, known[0]), ("spins", dataclasses.replace(spins, site_positions=scaled), known[1])):
+                    with self.subTest(name, what=what, unit=unit):
+                        np.testing.assert_allclose(thermo_dynamics._extract_lattice_geometry(spec, 4)[1], waves)
+
+    def test_steps_of_a_lattice(self):
+        """
+        Two spins at each place count as one place, also next to the end of a ring, where two places are closer than all others. The rows of a strip of a
+        honeycomb lattice show its period, and a row of electrons with uneven steps is no chain of equal ones. Negative control: with its second site in the
+        middle the same row is a ring of equal steps.
+        """
+        s3 = math.sqrt(3.0)
+        honeycomb = ([[s3, 0.0], [0.5 * s3, 1.5]], [[0.0, 0.0], [0.5 * s3, 0.5]], [(0, 1, (0, 0)), (1, 0, (1, 0)), (1, 0, (0, 1))])
+        closed, free = (bond_steps.TestSpinWaves.strip(honeycomb, x) for x in (True, False))
+        places = np.repeat(np.arange(3.0)[:, None], 2, axis=0)
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                for period in (3.0, 2.4):
+                    found = np.array(thermo_dynamics._distances_of_copies(unit * places, unit * np.array([[period]]))) / unit
+                    np.testing.assert_allclose(found, [period - 2.0, 1.0], rtol=1.0e-9)  # analytic: across the end and inside
+                for strip, number in ((closed, 2), (free, 0)):  # one bond closes each of the two rows
+                    ends = thermo_dynamics._bonds_that_join_ends(unit * np.array(strip.site_positions), [(u, v, abs(j)) for u, v, j in strip.custom_bonds])[0]
+                    self.assertEqual(len(ends), number)
+                for second, even in ((0.8, False), (1.0, True)):
+                    row = [[unit * x, 0.0, 0.0] for x in (0.0, second, 2.0, 2.0 + second)]
+                    lattice = thermo_dynamics._lattice_of(TJLatticeModel(4, bc_x="periodic", n_up=1, n_down=1, site_positions=row), 4, 1)
+                    self.assertEqual(lattice.cell is not None, even)
 
     def test_raman(self):
         """A layer without known periods: the same warning and the same spectrum in every unit, and no warning for a row, where the direction is known."""
@@ -203,12 +286,45 @@ class TestUnitOfLength(unittest.TestCase):
         np.testing.assert_allclose(conductances, conductances[0], rtol=1.0e-8)
         for unit in UNITS:
             with self.subTest("no area", unit=unit):
-                with self.assertRaisesRegex(ValueError, "near-zero cell area"):
-                    resonance._reciprocal_basis_2d(unit * np.array([1.0, 0.5]), unit * np.array([2.0, 1.0]))
+                for side in ([1.0, 0.5], [0.1, 0.7]):  # the second one and three times itself have an area of 3e-17
+                    with self.assertRaisesRegex(ValueError, "near-zero cell area"):
+                        resonance._reciprocal_basis_2d(unit * np.array(side), 3.0 * unit * np.array(side))
                 with self.assertRaisesRegex(eq.SolverRefusalError, "zero-area"):
                     thermal_hall._reciprocal_2d_vectors(unit * np.array([[1.0, 0.5], [2.0, 1.0]]), "test")
                 with self.assertRaisesRegex(eq.SolverRefusalError, "out-of-plane"):
                     thermal_hall._reciprocal_2d_vectors(unit * np.array([[1.0, 0.0, 0.01], [0.0, 1.0, 0.0]]), "test")
+
+    def test_crystal_below_a_sensor(self):
+        """
+        A flat crystal that is 25 times as long as its period across the layers keeps its sites in their places. Two layers of uneven sites without periods
+        have no known area, and the kernels for the wave vectors of a run are those of the pairs of its sites. Self-consistency: the same in each unit.
+        """
+        flat = CrystalSpinGraph.from_unit_cell(np.diag([1.0, 1.0, 1.2]).tolist(), [[0.0, 0.0, 0.0], [0.5, 0.5, 1.0]], [(0, 1, (0, 0, 0), 1.0)], shape=(30, 2, 1))
+        sites, uneven = np.array(flat.site_positions), np.array([[0.0, 0.0, 0.0], [1.0, 0.1, 0.0], [0.3, 1.2, 0.5], [1.4, 1.0, 0.5], [2.9, 0.4, 0.0]])
+        weights, layer = np.random.default_rng(3).normal(size=(3, 3, 6, 6)), np.array(list(np.ndindex(3, 2)), dtype=float)
+        waves = 2.0 * math.pi * np.array(list(np.ndindex(3, 2))) / [3.0, 2.0]
+        known = resonance._kernels_of_wave_vectors(waves, layer, range(6), weights)
+        self.assertGreater(np.max(np.abs(known[0])), 0.1)
+        for unit in UNITS:
+            with self.subTest(unit=unit):
+                lattice = thermo_dynamics._Lattice(len(sites), unit * np.diag([30.0, 2.0, 1.2]), (True,) * 3, positions=unit * sites)
+                places, _ = resonance._sorted_for_the_plane(unit * sites, lattice)
+                np.testing.assert_allclose(places / unit, sites, atol=1.0e-9)
+                with self.assertRaisesRegex(ValueError, "in several layers, and its area is not known"):
+                    resonance._area_of_a_site(thermo_dynamics._Lattice(5), unit * uneven, waves / unit, 2.0)
+                kernels, missed = resonance._kernels_of_wave_vectors(waves / unit, unit * layer, range(6), weights)
+                np.testing.assert_allclose(kernels, known[0], atol=1.0e-9 * np.max(np.abs(known[0])))
+                self.assertAlmostEqual(missed, known[1], places=9)
+
+    def test_periods_of_a_classical_lattice(self):
+        """A lattice of classical spins with given periods has the spin waves of a ring. The periods count in any unit, also in one where they are tiny numbers."""
+        ring_of_four, waves = [(k, (k + 1) % 4, -np.eye(3)) for k in range(4)], np.array([[0.7, 0.0, 0.0], [2.5, 0.0, 0.0]])
+        own = flipped_spin([[1.0]], [[0.0]], [(0, 0, (1,), -1.0)], waves[:, :1], (4,))
+        for unit in (*UNITS, 1.0e-15):
+            with self.subTest(unit=unit):
+                lattice = eq.ClassicalSpinLattice(num_sites=4, bonds=ring_of_four, site_positions=[[k * unit, 0.0, 0.0] for k in range(4)])
+                model = eq.LinearSpinWaveModel.from_classical_lattice(lattice, periodic_vectors=[[4.0 * unit, 0.0, 0.0]])
+                np.testing.assert_allclose(spin_waves(model, waves / unit)[0], own, atol=1.0e-9)
 
     def test_staggered_moments_of_electrons(self):
         """The structure factor at (pi, pi) of a t-J lattice from a list is that of sites with whole numbers, and there is none for other positions."""

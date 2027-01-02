@@ -65,7 +65,7 @@ import numpy as np
 
 from .classical_mc import ClassicalSpinLattice, _dm_antisymmetric_matrix, add_up_to
 from .lab import SolverRefusalError, SpinModelSpec
-from .units import KB_MEV_PER_K, MEV_TO_GHZ, MUB_MEV_PER_T, energy_to_mev
+from .units import KB_MEV_PER_K, MEV_TO_GHZ, MUB_MEV_PER_T, energy_to_mev, positions_of_sites
 
 
 SingleIonRenormMode = Literal["coherent_state", "classical_large_s"]
@@ -171,21 +171,14 @@ class LinearSpinWaveModel:
             pos = np.zeros((m_sub, 3), dtype=np.float64)
             pos[:, 0] = np.arange(m_sub, dtype=np.float64)
         else:
-            raw_pos = np.asarray(sublattice_positions, dtype=np.float64)
-            if raw_pos.ndim == 1:
-                raw_pos = raw_pos.reshape(m_sub, 1)
-            pos = np.zeros((m_sub, 3), dtype=np.float64)
-            d_pos = min(3, raw_pos.shape[1])
-            pos[:, :d_pos] = raw_pos[:, :d_pos]
+            pos = np.pad(positions_of_sites(sublattice_positions, m_sub, "sublattice_positions"), ((0, 0), (0, 2)))[:, :3]
         self.sublattice_positions = pos
 
         if lattice_vectors is None:
             self.lattice_vectors: np.ndarray | None = None
         else:
-            lv = np.asarray(lattice_vectors, dtype=np.float64)
-            lv3 = np.zeros((lv.shape[0], 3), dtype=np.float64)
-            lv3[:, : min(3, lv.shape[1])] = lv[:, : min(3, lv.shape[1])]
-            self.lattice_vectors = lv3
+            vectors = np.atleast_2d(np.asarray(lattice_vectors, dtype=np.float64)) if np.size(lattice_vectors) else np.zeros((0, 3))  # none: the ends are free
+            self.lattice_vectors = np.pad(positions_of_sites(vectors, len(vectors), "lattice_vectors"), ((0, 0), (0, 2)))[:, :3]
 
         parsed_bonds: List[CrystalBond] = []
         for b in bonds:

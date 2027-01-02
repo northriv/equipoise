@@ -113,6 +113,7 @@ from .units import (
     MUB_MEV_PER_T,
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
+    positions_of_sites,
 )
 
 
@@ -994,9 +995,7 @@ class LocalMultipletExpansion:
         if site_positions is None:
             self.site_positions = np.arange(self.num_sites, dtype=np.float64).reshape(self.num_sites, 1)
         else:
-            self.site_positions = np.asarray(site_positions, dtype=np.float64)
-            if self.site_positions.ndim == 1:
-                self.site_positions = self.site_positions[:, None]
+            self.site_positions = positions_of_sites(site_positions, self.num_sites)
 
     @property
     def family(self) -> str:

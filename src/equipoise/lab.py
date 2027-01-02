@@ -113,7 +113,7 @@ from .stm import (
     note_spins,
     scoped_solver_run,
 )
-from .units import coupling_unit, energy_to_mev, field_in_tesla, is_bohr_magneton, noted_g_tensors, single_g_tensor
+from .units import coupling_unit, energy_to_mev, field_in_tesla, is_bohr_magneton, noted_g_tensors, positions_of_sites, single_g_tensor
 
 try:
     import equipoise_cpp as _cpp  # type: ignore[import-not-found]
@@ -920,6 +920,8 @@ class SpinModelSpec:
                 raise ValueError(f"metadata[{key!r}] must be a list of vectors with at most three components, got {vectors!r}.")
             if key == "lattice_vectors" and vectors is not None and self.metadata.get("periodic_vectors") is not None:
                 extra_input_notes.append("metadata['lattice_vectors'] are not used next to metadata['periodic_vectors'].")
+        if self.is_custom_spin_lattice and self.site_positions is not None:
+            positions_of_sites(self.site_positions, self._number_of_custom_spins())  # refuses a list for another number of sites
         unit_cells = [self.metadata[key] for key in ("unit_cell_as_made", "unit_cell_info") if isinstance(self.metadata.get(key), Mapping)]
         spins = self._number_of_custom_spins() if self.is_custom_spin_lattice and unit_cells else 0
         same_number = spins == len(unit_cells[-1].get("cell_coords") or ()) if unit_cells else True

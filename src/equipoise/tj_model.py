@@ -90,6 +90,7 @@ from .units import (
     energy_to_mev,
     field_in_tesla,
     is_bohr_magneton,
+    positions_of_sites,
     van_vleck_part,
 )
 
@@ -602,10 +603,7 @@ class TJLatticeModel(SpecificationNotes):
         # Site positions
         self._has_explicit_positions = site_positions is not None
         if site_positions is not None:
-            pos_arr = np.asarray(site_positions, dtype=np.float64)
-            if pos_arr.shape[0] != self.n_sites:
-                raise ValueError(f"site_positions rows {pos_arr.shape[0]} != n_sites {self.n_sites}")
-            pos_arr = pos_arr.reshape(self.n_sites, -1)
+            pos_arr = positions_of_sites(site_positions, self.n_sites)
             self.positions = np.pad(pos_arr, ((0, 0), (0, max(0, 3 - pos_arr.shape[1]))))  # x, y, z also for a planar cluster
         else:
             coords = np.zeros((self.n_sites, 3), dtype=np.float64)

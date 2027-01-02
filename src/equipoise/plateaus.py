@@ -76,6 +76,7 @@ from .units import (
     coupling_unit,
     energy_to_mev,
     noted_g_tensors,
+    positions_of_sites,
     single_g_tensor,
 )
 
@@ -318,13 +319,7 @@ class FrustratedSpin2DModel(SpecificationNotes):
         if site_positions is None:
             pos = np.column_stack([np.arange(n, dtype=np.float64), np.zeros(n, dtype=np.float64)])
         else:
-            pos_raw = np.asarray(site_positions, dtype=np.float64)
-            if pos_raw.ndim == 1:
-                pos = np.column_stack([pos_raw.reshape(n), np.zeros(n, dtype=np.float64)])
-            elif pos_raw.shape[1] >= 2:
-                pos = pos_raw[:, :2].copy()
-            else:
-                pos = np.column_stack([pos_raw[:, 0], np.zeros(n, dtype=np.float64)])
+            pos = np.pad(positions_of_sites(site_positions, n), ((0, 0), (0, 1)))[:, :2].copy()
         obj.site_positions = pos
         obj.sublattice_labels = (
             np.zeros(n, dtype=np.int64)
