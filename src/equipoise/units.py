@@ -116,6 +116,12 @@ def positions_of_sites(positions: Any, sites: int, name: str = "site_positions")
     return rows
 
 
+def shortest_distance(positions: np.ndarray) -> float:
+    """The distance of the two nearest sites that are not at one place, infinite if all are. Of a large lattice the first 200 sites are compared with all."""
+    lengths = np.linalg.norm(positions[:200, None] - positions[None], axis=2)
+    return float(np.min(lengths[lengths > 1.0e-6 * np.max(lengths, initial=0.0)], initial=np.inf))
+
+
 def noted_g_tensors(metadata: Any) -> np.ndarray | None:
     """
     The g tensor that the metadata of a specification name for the magnetic moments, or None: `moment_g_tensor` (for the moments

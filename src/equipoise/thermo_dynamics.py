@@ -1052,7 +1052,7 @@ def _resolve_hyperfine_site_clusters(
       4. Ligand/interstitial-anchored (`delta_k = r_{spin, k} - r_{ligand}`): subtracts `delta_0` in
          full coordinates so out-of-plane ligand offsets cancel identically and collects every site
          `j0` where all relative bonds match active spin sites.
-      5. Refuses bonds that fit at no place of the cluster.
+      5. Refuses bonds that fit at no place of the cluster, and bonds to different places that are all at one site (in another unit of length).
     A place with several spins (an ion made of them) has one nucleus.
     """
     bonds_seq = list(hyperfine_bonds)
@@ -1063,11 +1063,17 @@ def _resolve_hyperfine_site_clusters(
     shortest = _distances_of_copies(pos, periods)[0]
     if not math.isfinite(shortest):  # one place only
         shortest = float(np.max([np.linalg.norm(np.ravel(d_k)) for d_k, _ in bonds_seq])) or 1.0
-    near = 1.0e-4 * shortest  # closer places are the same one, in any unit of length
+    near = 0.05 * shortest  # closer places are the same one, in any unit of length and also if they are given with few digits
+    ends = np.array([np.pad(np.ravel(d_k), (0, 3))[:3] for d_k, _ in bonds_seq], dtype=np.float64)
+    if 1.0e-12 * shortest < float(np.max(np.linalg.norm(ends - ends[0], axis=1))) < near:
+        raise ValueError(
+            f"The hyperfine_bonds lead to different places that are closer than {near:.3g}, 1/20 of the shortest distance of two sites. "
+            "Their displacements are in the units of the site positions."
+        )
 
     def one_at_each_place(sites: Sequence[int]) -> List[int]:
-        first = np.unique(np.round(pos[list(sites)] / near), axis=0, return_index=True)[1]
-        return [int(sites[k]) for k in np.sort(first)]
+        places = pos[list(sites)]
+        return [int(site) for k, site in enumerate(sites) if not np.any(np.linalg.norm(places[:k] - places[k], axis=1) < near)]
 
     source_sites = one_at_each_place(source_sites)
     spin_clusters: List[List[Tuple[int, np.ndarray]]] = []
@@ -1131,7 +1137,7 @@ def _lookup_ti_spacetime_corr(
         return None
     sources = list(src_to_idx)
     steps = pos[sources] - pos[j_b]
-    alike = np.flatnonzero(_lengths_to_the_nearest_copy(steps, lattice.cell) < 1.0e-4 * np.max(np.abs(lattice.cell)))
+    alike = np.flatnonzero(_lengths_to_the_nearest_copy(steps, lattice.cell) < 1.0e-2 * np.max(np.abs(lattice.cell)))  # also with few digits
     if not len(alike):
         return None
     moved = _lengths_to_the_nearest_copy(pos[j_a] + steps[alike[0]] - pos, np.array(lattice.periods))
@@ -1172,7 +1178,7 @@ def _sites_are_alike(positions: np.ndarray, lattice: _Lattice) -> bool | None:
     size = float(np.max(np.abs(lattice.cell)))
     if any(not wraps and np.max(np.abs(span - step)) > 1.0e-5 * size for span, step, wraps in zip(lattice.spans, lattice.cell, lattice.periodic)):
         return False  # free ends
-    return bool(np.all(_lengths_to_the_nearest_copy(positions - positions[0], lattice.cell) < 1.0e-4 * size))
+    return bool(np.all(_lengths_to_the_nearest_copy(positions - positions[0], lattice.cell) < 1.0e-2 * size))
 
 
 def _bonds_to_several_sites(hyperfine_bonds: Sequence[Tuple[Any, Any]]) -> bool:
@@ -3037,6 +3043,18 @@ class FiniteTDynamicsResult:
 # ============================================================================
 
 
+def _same_for_the_cluster(q_vectors: np.ndarray, wanted: np.ndarray, positions: np.ndarray | None) -> np.ndarray:
+    """
+    For each row of `wanted` the index of the wave vector with the same correlations, -1 if there is none: the one that gives the sites the same phases,
+    which have no unit of length, relative to the first site. Without `positions`, those of a lattice with the constant 1.
+    """
+    places = np.vstack((np.zeros(q_vectors.shape[1]), np.eye(q_vectors.shape[1]))) if positions is None else np.asarray(positions, dtype=np.float64)
+    steps = (places - places[0]).T
+    phases = np.exp(1.0j * (q_vectors @ steps))
+    apart = [np.max(np.abs(phases - row), axis=1) for row in np.exp(1.0j * (wanted @ steps))]
+    return np.array([int(np.argmin(x)) if float(np.min(x)) <= 1.0e-7 else -1 for x in apart], dtype=np.int64)
+
+
 def _broadened_kms_residual(
     wightman_qt: np.ndarray,  # (n_T, n_c, n_q, n_st) greater correlator C(q, t >= 0; T)
     temperatures_K: np.ndarray,
@@ -3044,6 +3062,7 @@ def _broadened_kms_residual(
     omegas_meV: np.ndarray,
     q_vectors: np.ndarray,
     eta_meV: float,
+    positions: np.ndarray | None = None,
 ) -> float:
     """
     Detailed balance tested on the RAW (unclipped) spectra, not on a quantity built to satisfy it.
@@ -3058,17 +3077,7 @@ def _broadened_kms_residual(
     and with any error of the real-time evolution or of the thermal state.
     """
     n_t, n_c, n_q, n_st = wightman_qt.shape
-    partner = np.full(n_q, -1, dtype=np.int64)
-    for iq in range(n_q):
-        d_q = np.linalg.norm(q_vectors + q_vectors[iq][None, :], axis=1)
-        j = int(np.argmin(d_q))
-        if d_q[j] <= 1.0e-7:
-            partner[iq] = j
-        elif q_vectors.shape[1] == 1:
-            d_w = np.abs(((q_vectors[:, 0] + q_vectors[iq, 0] + math.pi) % (2.0 * math.pi)) - math.pi)
-            j = int(np.argmin(d_w))
-            if d_w[j] <= 1.0e-7:
-                partner[iq] = j
+    partner = _same_for_the_cluster(q_vectors, -q_vectors, positions)
     if not np.any(partner >= 0) or n_st < 2:
         return float("nan")
     dt = float(times_meV_inv[1] - times_meV_inv[0])
@@ -3114,6 +3123,7 @@ def _wightman_time_to_frequency_spectra(
     eta_meV: float,
     vv_diag_emu_per_mol: np.ndarray,  # (n_comp,)
     wightman_neg_qt: np.ndarray | None = None,  # optional exact C(-q, t; T) of shape (n_T, n_comp, n_q, n_steps + 1)
+    positions: np.ndarray | None = None,  # of the sites
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """
     Transforms the physical greater real-time correlator
@@ -3137,21 +3147,8 @@ def _wightman_time_to_frequency_spectra(
     """
     n_t, n_c, n_q, n_st = wightman_qt.shape
 
-    neg_q_idx = np.arange(n_q, dtype=np.int64)
-    found_neg_q = np.zeros(n_q, dtype=bool)
-    for iq in range(n_q):
-        q_target = -q_vectors[iq]
-        diffs = np.linalg.norm(q_vectors - q_target[None, :], axis=1)
-        best_j = int(np.argmin(diffs))
-        if diffs[best_j] <= 1.0e-7:
-            neg_q_idx[iq] = best_j
-            found_neg_q[iq] = True
-        elif q_vectors.shape[1] == 1:
-            diffs_wrap = np.abs(((q_vectors[:, 0] - q_target[0] + math.pi) % (2.0 * math.pi)) - math.pi)
-            best_w = int(np.argmin(diffs_wrap))
-            if diffs_wrap[best_w] <= 1.0e-7:
-                neg_q_idx[iq] = best_w
-                found_neg_q[iq] = True
+    neg_q_idx = _same_for_the_cluster(q_vectors, -q_vectors, positions)
+    found_neg_q = neg_q_idx >= 0
     if wightman_neg_qt is None and not bool(np.all(found_neg_q)):
         raise ValueError(
             "Cannot evaluate chi''(q, omega) without -q correlators: q_vectors is missing -q partners "
@@ -3183,16 +3180,15 @@ def _wightman_time_to_frequency_spectra(
     # Symmetric Wightman spectrum G^W(q, w; T) = sqrt(S(q, +w; T) * S(-q, -w; T)) (100% overflow-free!)
     gw_sym = np.sqrt(np.maximum(0.0, sqw_comp * sqw_neg_qw))
 
-    q_norms = np.linalg.norm(q_vectors, axis=1)
-    q0_idx = int(np.argmin(q_norms))
+    q0_idx = int(_same_for_the_cluster(q_vectors, np.zeros((1, q_vectors.shape[1])), positions)[0])
     chi_sum_emu = np.full((n_t, n_c), np.nan, dtype=np.float64)
-    if q_norms[q0_idx] <= 1.0e-7:
+    if q0_idx >= 0:
         chi_ion, _ = _static_susceptibility(wightman_qt[:, :, q0_idx, :], times_meV_inv, temperatures_K)
         chi_sum_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_ion + np.asarray(vv_diag_emu_per_mol, dtype=np.float64)
 
     # Detailed balance on the raw spectra (the antisymmetry of chi'' = (S(q, w) - S(-q, -w)) / 2 that was
     # reported here before holds by construction and could not fail).
-    kms_err = _broadened_kms_residual(wightman_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
+    kms_err = _broadened_kms_residual(wightman_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV), positions)
 
     return gw_sym, sqw_comp, chi_im, chi_sum_emu, kms_err
 
@@ -3277,6 +3273,7 @@ def _wightman_tensor_time_to_frequency_spectra(
     eta_meV: float,
     vv_tensor_emu_per_mol: np.ndarray,  # (3, 3) float64
     wightman_tensor_neg_qt: np.ndarray | None = None,  # optional exact C_{ab}(-q, t; T)
+    positions: np.ndarray | None = None,  # of the sites
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
     Transforms the full 3x3 real-time physical greater correlation tensor
@@ -3297,21 +3294,8 @@ def _wightman_tensor_time_to_frequency_spectra(
     """
     n_t, _, _, n_q, _ = wightman_tensor_qt.shape
 
-    neg_q_idx = np.arange(n_q, dtype=np.int64)
-    found_neg_q = np.zeros(n_q, dtype=bool)
-    for iq in range(n_q):
-        q_target = -q_vectors[iq]
-        diffs = np.linalg.norm(q_vectors - q_target[None, :], axis=1)
-        best_j = int(np.argmin(diffs))
-        if diffs[best_j] <= 1.0e-7:
-            neg_q_idx[iq] = best_j
-            found_neg_q[iq] = True
-        elif q_vectors.shape[1] == 1:
-            diffs_wrap = np.abs(((q_vectors[:, 0] - q_target[0] + math.pi) % (2.0 * math.pi)) - math.pi)
-            best_w = int(np.argmin(diffs_wrap))
-            if diffs_wrap[best_w] <= 1.0e-7:
-                neg_q_idx[iq] = best_w
-                found_neg_q[iq] = True
+    neg_q_idx = _same_for_the_cluster(q_vectors, -q_vectors, positions)
+    found_neg_q = neg_q_idx >= 0
     if wightman_tensor_neg_qt is None and not bool(np.all(found_neg_q)):
         raise ValueError(
             "Cannot evaluate tensor chi''(q, omega) without -q correlators: q_vectors is missing -q partners "
@@ -3354,16 +3338,15 @@ def _wightman_tensor_time_to_frequency_spectra(
     chi_moving = chi_static - np.moveaxis(_project_hermitian_3x3_psd(elastic), 1, 3)
 
     # The same at q = 0, with the Van Vleck part
-    q_norms = np.linalg.norm(q_vectors, axis=1)
-    q0_idx = int(np.argmin(q_norms))
+    q0_idx = int(_same_for_the_cluster(q_vectors, np.zeros((1, q_vectors.shape[1])), positions)[0])
     chi_ten_emu = np.full((n_t, 3, 3), np.nan, dtype=np.float64)
-    if q_norms[q0_idx] <= 1.0e-7:
+    if q0_idx >= 0:
         vv_33 = np.asarray(vv_tensor_emu_per_mol, dtype=np.float64).reshape(3, 3)
         chi_ten_emu = CHI_ION_MEV_TO_EMU_PER_MOL * chi_even[..., q0_idx] + vv_33
 
     # Detailed balance of the diagonal components on the raw spectra (the former chi'' antisymmetry was an identity).
     diag_qt = np.stack([wightman_tensor_qt[:, a, a] for a in range(3)], axis=1)
-    fdt_ten_err = _broadened_kms_residual(diag_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV))
+    fdt_ten_err = _broadened_kms_residual(diag_qt, temperatures_K, times_meV_inv, omegas_meV, q_vectors, float(eta_meV), positions)
 
     return sqw_ten, chi_im_ten, chi_ten_emu, fdt_ten_err, (chi_static, chi_static_error, chi_moving)
 
@@ -3663,6 +3646,7 @@ def exact_lehmann_dynamical_spin_correlations(
         eta_meV=eta_val,
         vv_diag_emu_per_mol=vv_diag,
         wightman_neg_qt=gw_qt_neg_sel,
+        positions=pos,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
 
@@ -3681,6 +3665,7 @@ def exact_lehmann_dynamical_spin_correlations(
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
             wightman_tensor_neg_qt=gw_ten_neg_qt,
+            positions=pos,
         )
 
     # The static susceptibility directly from the levels, so that neither the window nor the broadening enters
@@ -3688,9 +3673,8 @@ def exact_lehmann_dynamical_spin_correlations(
     if chi_static is not None:
         static_hermitian, moving_hermitian = (0.5 * (x + np.swapaxes(x.conj(), 1, 2)) for x in (static_q, moving_q))
         chi_static = (static_hermitian, np.zeros((n_t, 3, 3, n_q)), moving_hermitian)
-    q_norms_ex = np.linalg.norm(qs, axis=1)
-    q0_idx_ex = int(np.argmin(q_norms_ex))
-    if q_norms_ex[q0_idx_ex] <= 1.0e-7:
+    q0_idx_ex = int(_same_for_the_cluster(qs, np.zeros((1, qs.shape[1])), pos)[0])
+    if q0_idx_ex >= 0:
         chi_q0 = CHI_ION_MEV_TO_EMU_PER_MOL * np.real(static_q[..., q0_idx_ex]) + vv_full33
         for ci, ax in enumerate(comp_idxs):
             chi_sum[:, ci] = chi_q0[:, ax, ax]
@@ -4309,6 +4293,7 @@ def run_finite_t_spin_dynamics(
             eta_meV=eta_val,
             vv_diag_emu_per_mol=vv_diag,
             wightman_neg_qt=gw_qt_neg_sel,
+            positions=pos,
         )
         sqw_tot = np.sum(sqw_c, axis=1)
 
@@ -4327,6 +4312,7 @@ def run_finite_t_spin_dynamics(
                 eta_meV=eta_val,
                 vv_tensor_emu_per_mol=vv_full33,
                 wightman_tensor_neg_qt=gw_ten_neg_qt,
+                positions=pos,
             )
 
         w3_full = np.stack([gw_qt_map[a] for a in (0, 1, 2)], axis=1) if need_all3 else None
@@ -4337,8 +4323,8 @@ def run_finite_t_spin_dynamics(
         nmr_t1_diag: np.ndarray | None = None
         nmr_t1_off: np.ndarray | None = None
         g_resolved_tfd = _g_tensor_of_spin_observable(sp, g_tensor, is_mag_obs)
-        q0_tfd = int(np.argmin(np.linalg.norm(qs, axis=1)))
-        if float(np.linalg.norm(qs[q0_tfd])) <= 1.0e-7:
+        q0_tfd = int(_same_for_the_cluster(qs, np.zeros((1, qs.shape[1])), pos)[0])
+        if q0_tfd >= 0:
             _warn_if_the_times_are_short_for_chi(gw_qt_sel[:, :, q0_tfd], times, temps_in, "run_finite_t_spin_dynamics (barthel_tfd)")
         gw_loc_ten_tfd = (
             np.mean(

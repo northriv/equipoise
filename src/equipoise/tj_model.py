@@ -91,6 +91,7 @@ from .units import (
     field_in_tesla,
     is_bohr_magneton,
     positions_of_sites,
+    shortest_distance,
     van_vleck_part,
 )
 
@@ -763,6 +764,36 @@ class TJLatticeModel(SpecificationNotes):
         n_layers = self.lattice.n_layers
         sites = range(self.n_sites) if self.lattice is self else self._orig_site_indices
         return [[k for k, site in enumerate(sites) if site % n_layers == layer] for layer in range(n_layers)]
+
+    def _signs_of_sublattices(self) -> np.ndarray | None:
+        """
+        +1 and -1 for the sites of the two sublattices of the order at (pi, pi[, pi]). In a list of bonds with positions, the exchange tells them if it joins all
+        sites and has no odd ring; otherwise the places do if they are whole steps along x, y and z. `None` if neither tells them.
+        """
+        if self._complete_lattice is not None:
+            signs = self._complete_lattice._signs_of_sublattices()
+            return None if signs is None else signs[self._orig_site_indices]
+        if not self.custom_mode:
+            return np.array([(-1.0) ** sum(self.site_coords(s)) for s in range(self.n_sites)])
+        if not self._has_explicit_positions:
+            return None
+        bonds = [(u, v) for u, v, value in self.exchange_bonds if value] or [(u, v) for u, v, value in self.hop_bonds if value]
+        signs, known = np.zeros(self.n_sites), 0
+        signs[0] = 1.0
+        while np.count_nonzero(signs) > known:  # along the bonds, from one site to the next
+            known = np.count_nonzero(signs)
+            for u, v in bonds:
+                signs[u], signs[v] = signs[u] or -signs[v], signs[v] or -signs[u]
+        if known == self.n_sites and all(signs[u] != signs[v] for u, v in bonds):
+            return signs
+        nearest, steps = shortest_distance(self.positions), self.positions - self.positions[0]
+        for axis, along in enumerate(steps.T):  # layers and rungs can be at any distance
+            apart = np.diff(np.unique(along))
+            steps[:, axis] = along / np.min(apart[apart > 0.05 * nearest], initial=math.inf)
+        signs = (-1.0) ** np.sum(np.rint(steps), axis=1)
+        neighbours = np.abs(np.linalg.norm(self.positions[:, None] - self.positions, axis=2) / nearest - 1.0) < 0.05
+        opposite = np.all(np.outer(signs, signs)[neighbours] < 0.0)
+        return signs if math.isfinite(nearest) and opposite and np.max(np.abs(steps - np.rint(steps))) < 0.05 else None
 
     def _density_of_layers(self, density: np.ndarray) -> Tuple[List[float | None], Dict[str, float | None]]:
         """Electrons per site of each layer (`None` without sites) and, for three layers, how they differ between the outer and the inner ones."""
@@ -3152,20 +3183,8 @@ class TJLatticeModel(SpecificationNotes):
         rung_hole_conn = float(np.mean([hole_conn[a, b] for a, b, *_ in v_rungs])) if v_rungs else 0.0
 
         # Staggered AFM structure factor S(pi, pi[, pi])
-        if not self.custom_mode:
-            signs = np.array(
-                [(-1.0) ** sum(self.site_coords(s)) for s in range(self.n_sites)],
-                dtype=np.float64,
-            )
-            s_afm: float | None = float(signs @ spin_corr @ signs) / float(self.n_sites)
-        elif self._has_explicit_positions and np.allclose(self.positions, np.round(self.positions), atol=1.0e-6) and np.ptp(np.round(self.positions)) > 0.0:
-            signs = np.array(
-                [(-1.0) ** int(round(float(np.sum(self.positions[s])))) for s in range(self.n_sites)],
-                dtype=np.float64,
-            )
-            s_afm = float(signs @ spin_corr @ signs) / float(self.n_sites)
-        else:
-            s_afm = None
+        signs = self._signs_of_sublattices()
+        s_afm = None if signs is None else float(signs @ spin_corr @ signs) / float(self.n_sites)
 
         # Layer-resolved densities & trilayer OP/IP self-doping diagnostics (always available even when compute_pairing=False)
         layer_dens, trilayer_extra = self._density_of_layers(np.asarray(obs["site_density"], dtype=np.float64))

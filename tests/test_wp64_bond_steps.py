@@ -1633,6 +1633,15 @@ class TestLatticeObjects(unittest.TestCase):
         self.assertEqual(len(cut.site_positions), 12)
         one = unit_cells(np.eye(2).tolist(), [0.5, 0.25], [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -1.0)], (2, 2))  # a plain list: one site, as long as a vector
         self.assertEqual(sorted(np.round(one.site_positions, 9).tolist()), [[0.5, 0.25], [0.5, 1.25], [1.5, 0.25], [1.5, 1.25]])
+        chain = np.array([0.0, 1.0, 2.5])
+        for model in (CrystalSpinGraph(3, [(0, 1, 1.0)], site_positions=chain), FermionGraphModel(3, [(0, 1, 1.0)], site_positions=chain)):
+            np.testing.assert_array_equal(model.site_positions, [[0.0, 0.0], [1.0, 0.0], [2.5, 0.0]])  # definition: on the x axis of a plane
+        rows = np.array([[0.0, 0.0], [1.0, 0.0], [2.5, 0.0]])
+        for model in (CrystalSpinGraph(3, [(0, 1, 1.0)], site_positions=rows), FermionGraphModel(3, [(0, 1, 1.0)], site_positions=rows)):
+            model.site_positions += 1.0
+            self.assertEqual(float(rows[0, 0]), 0.0)  # those of the user stay
+        waves = eq.LinearSpinWaveModel(2, [(0, 1, (0, 0, 0), np.eye(3))], sublattice_positions=[0.0, 0.5])
+        np.testing.assert_array_equal(waves.sublattice_positions, [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]])
 
     def test_lists_for_another_number_of_sites(self):
         """
@@ -1680,8 +1689,8 @@ class TestLatticeObjects(unittest.TestCase):
     def test_another_number_of_sites(self):
         """
         A copy of a specification with one site more or fewer than its unit cell. Nothing is known about the steps of its bonds, which lead to the nearest
-        copies, and a warning says so; its periods stay, or are those that were given. Own matrix of one flipped spin for the nearest copies. Negative control:
-        with a period of twice the length the energies are others.
+        copies, and a warning says so; its periods stay, or are those that were given, also in a copy before; the labels of the sites are left out. Own matrix of
+        one flipped spin for the nearest copies. Negative control: with a period of twice the length the energies are others.
         """
 
         def energies(places, bonds, wave):
@@ -1699,18 +1708,31 @@ class TestLatticeObjects(unittest.TestCase):
         for name, places, bonds in (("one more", [*sites, [1.5, 2.0]], [*ring, (0, 6, -0.5)]), ("one fewer", sites[:5], [b for b in ring if 5 not in b[:2]])):
             own = energies(places, bonds, wave)
             for period, right in ((None, True), ([[18.0, 0.0]], True), ([[36.0, 0.0]], False)):
-                notes = {**spec.metadata, "three_color_labels": None, **({} if period is None else {"periodic_vectors": period})}
+                notes = {**spec.metadata, **({} if period is None else {"periodic_vectors": period})}
+                changes = {"n_sites": len(places), "site_positions": places, "sublattice_labels": None, "custom_bonds": bonds}
                 with self.subTest(name, period=period), warnings.catch_warnings(record=True) as seen:
                     warnings.simplefilter("always")
-                    other = dataclasses.replace(spec, n_sites=len(places), site_positions=places, sublattice_labels=None, custom_bonds=bonds, metadata=notes)
+                    other = dataclasses.replace(spec, metadata=notes, **changes)
                     self.assertEqual(["leads to the nearest copy of its site" in str(w.message) for w in seen], [True])
+                    self.assertIn("metadata['three_color_labels'] are left out", str(seen[0].message))
                     self.assertEqual(other.metadata["periodic_vectors"], period or [[18.0, 0.0]])
                     self.assertEqual(float(np.max(np.abs(spin_waves(other, wave)[0][0] - own))) < 1.0e-9, right)
+                    step = dataclasses.replace(spec, metadata={**spec.metadata, "periodic_vectors": [[36.0, 0.0]]})  # not the periods of the cell
+                    again = dataclasses.replace(step, metadata={**step.metadata, "periodic_vectors": period}, **changes)
+                    self.assertEqual(again.metadata["periodic_vectors"], period or [[18.0, 0.0]])
+                    self.assertEqual(float(np.max(np.abs(spin_waves(again, wave)[0][0] - own))) < 1.0e-9, right)
         with self.assertWarnsRegex(UserWarning, "leads to the nearest copy of its site"):  # without positions those of six sites are not put back
-            fewer, notes = [b for b in ring if 5 not in b[:2]], {**spec.metadata, "three_color_labels": None}
-            other = dataclasses.replace(spec, n_sites=5, site_positions=None, sublattice_labels=None, custom_bonds=fewer, metadata=notes)
+            other = dataclasses.replace(spec, n_sites=5, site_positions=None, sublattice_labels=None, custom_bonds=[b for b in ring if 5 not in b[:2]])
         self.assertIsNone(other.site_positions)
         self.assertEqual(len(other.to_spin_graph().site_positions), 5)
+        for name, wrong, text in (
+            ("sublattice_labels", [0] * 5, "one number for each of the 6 sites"), ("three_color_labels", [0] * 7, "one number for each of the 6 sites"),
+            ("local_fields", np.zeros((3, 6)), "one vector with three components for each of the 6 sites"),
+        ):  # fmt: skip
+            with self.assertRaisesRegex(ValueError, f"{name} needs {text}"):
+                CrystalSpinGraph(6, ring, **{name: wrong})
+        rows = np.arange(18.0).reshape(6, 3)
+        np.testing.assert_array_equal(CrystalSpinGraph(6, ring, local_fields=rows.ravel()).local_fields, rows)
 
     def test_almost_symmetric_cells(self):
         """
@@ -2131,6 +2153,36 @@ class TestLatticeObjects(unittest.TestCase):
                     sites, given = (np.round(unit * x @ turn, decimals).tolist() for x in (graph.site_positions, sums @ periods))
                     spec = graph.to_spec(site_positions=sites, metadata={"periodic_vectors": given})
                     np.testing.assert_allclose(spin_waves(spec, waves / unit)[0], right, atol=within)
+
+    def test_ribbons_in_another_unit(self):
+        """
+        The sites of a ribbon were put into another unit of length and not its periods, which were not given or are the old ones. The ribbon could also have been
+        made narrower or wider, so the question is asked whether the units are the same, also if one row is written in the next copy, or the rows are relaxed.
+        Negative control: the bonds lead to other copies. Nothing is said about periods in the unit of the sites, nor about rows that are further apart.
+        """
+        bonds, waves = [(0, 0, (1, 0), -1.0), (0, 0, (0, 1), -0.5), (0, 0, (1, 1), -0.3)], np.array([[0.7, 0.2], [2.5, 0.3]])
+        question = "they have its form in another unit of length"
+        for shape, unit, moved, relaxed in itertools.product(((1, 3), (1, 4), (3, 2)), (10.0, 0.1, 1.0e-10), (0, 1), (0.0, 0.03)):
+            graph = CrystalSpinGraph.from_unit_cell(np.eye(2).tolist(), [[0.0, 0.0]], bonds, shape=shape, bc=["periodic", "open"])
+            sites, period = np.array(graph.site_positions)[:, :2], [[float(shape[0]), 0.0]]
+            sites = sites + np.outer(moved * shape[0] * (sites[:, 1] == 1.0) + relaxed * (-1.0) ** sites[:, 1], [1.0, 0.0])  # the second row, in the next copy
+            for given in (None, period):
+                with self.subTest(shape=shape, unit=unit, moved=moved, relaxed=relaxed, given=given), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    notes = dict(graph.to_spec().metadata) if given is None else {"periodic_vectors": given}
+                    spec = dataclasses.replace(graph.to_spec(), site_positions=(unit * sites).tolist(), metadata={**graph.to_spec().metadata, **notes})
+                    self.assertEqual([question in str(w.message) or "If all sites were turned, stretched or are in another unit" in str(w.message) for w in seen], [True])
+                    right = flipped_spin(np.eye(2), [[0.0, 0.0]], bonds, waves, shape, free=(1,))
+                    self.assertGreater(np.max(np.abs(spin_waves(spec, waves / unit)[0] - right)), 0.01)
+            if not relaxed:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("error")
+                    spec = graph.to_spec(site_positions=(unit * sites).tolist(), metadata={"periodic_vectors": (unit * np.array(period)).tolist()})
+                np.testing.assert_allclose(spin_waves(spec, waves / unit)[0], right, atol=1.0e-9)
+        wide = sites * [1.0, 2.0] - np.outer(moved * shape[0] * (sites[:, 1] == 1.0) + relaxed * (-1.0) ** sites[:, 1], [1.0, 0.0])  # rows of three sites
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            graph.to_spec(site_positions=wide.tolist(), metadata={"periodic_vectors": period})
 
     def test_many_sites_and_long_cells(self):
         """

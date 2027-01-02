@@ -494,6 +494,12 @@ def unit_cell_with_periods(
         further = size > expected > 0.0 and largest(now - size / expected * away @ change) < 1.0e-2 * size
         return 2 if largest(np.ptp((now - sites) @ np.linalg.pinv(spans), axis=0)) > 2.5 else int(further)
 
+    def as_in_the_cell(spans: np.ndarray) -> np.ndarray:
+        """The sites in those copies that the cell had, if the lattice has the periods `spans`."""
+        shifts = now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)  # in periods, all with the same fraction if nothing was moved
+        sites = now - np.rint(shifts - np.angle(np.mean(np.exp(2.0j * np.pi * shifts), axis=0)) / (2.0 * np.pi)) @ spans
+        return sites - np.mean(sites, axis=0)
+
     def fitted(spans: np.ndarray, number: Any, nearly: bool) -> _Reading | None:
         """
         The map that leads the periods to `spans` and the sites to the positions, or to those copies of them that the cell had. These count if the positions
@@ -501,11 +507,7 @@ def unit_cell_with_periods(
         """
         found: _Reading | None = None
         for copies in (False, True):
-            sites = now
-            if copies:
-                shifts = now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)  # in periods, all with the same fraction if nothing was moved
-                sites = now - np.rint(shifts - np.angle(np.mean(np.exp(2.0j * np.pi * shifts), axis=0)) / (2.0 * np.pi)) @ spans
-                sites = sites - np.mean(sites, axis=0)
+            sites = as_in_the_cell(spans) if copies else now
             change, left = _stretched(np.vstack((sides / number, away)), np.vstack((spans / number, sites)))
             if largest(left @ np.linalg.pinv(spans / counts[wraps])) < 0.1 if nearly else off(left, change) < 1.0e-2:
                 if found is None or _strain(change) < 3.0e-2:
@@ -515,6 +517,19 @@ def unit_cell_with_periods(
                 if found.strain < 3.0e-2:
                     break
         return found
+
+    def of_another_unit(reading: _Reading) -> bool:
+        """
+        Whether the sites, perhaps relaxed or in other copies, have the form of the cell in another unit of length than the periods. With one cell along a period
+        sites that were turned or stretched, or are in another unit, look like rows that were moved, or are further apart.
+        """
+        across = lambda rows, spans: float(np.linalg.norm(rows - rows @ np.linalg.pinv(spans) @ spans))
+        before, after, within = across(away, sides), across(now, reading.spans), 0.1 if reading.strain > 0.5 else 3.0e-2
+        if same_form or before < 1.0e-6 * longest or after == 0.0:
+            return same_form
+        periods = after / before * np.linalg.norm(sides) / np.linalg.norm(reading.spans) * reading.spans  # in the unit of the sites
+        change, left = _stretched(np.vstack((sides, away)), np.vstack((periods, as_in_the_cell(periods))))
+        return off(left, change) < within and _strain(change) < within
 
     def turnings(spans: np.ndarray, number: Any) -> List[_Reading]:
         """What fits if the lattice with the periods `spans` was turned or mirrored so that they stay its periods, in every way but the one that leaves it as it is."""
@@ -560,10 +575,8 @@ def unit_cell_with_periods(
                 mirrored = doubtful(turned, others) or kept and _other_bonds(noted, old.change, turned.change, 1.0e-2 * shortest)
                 return turned, "mirrored" if mirrored else "", False
             if kept:
-                # With one cell along a period, sites that were turned or stretched, or are in another unit, look like rows that were moved, or are further apart.
-                unclear = same_form and old.strain > (0.5 if given_so else 3.0e-2)
                 mirrored = (as_before > 3.0e-2 or old.in_copies and not given_so) and doubtful(old, others)
-                return old, "moved" if old.other_unit or unclear else "sheared" if displaced(old.change) else "mirrored" if mirrored else "", True
+                return old, "moved" if old.other_unit else "sheared" if displaced(old.change) else "mirrored" if mirrored else "", True
         new = None if new is None or new.other_unit == 2 else new
         in_order = new is not None and new.strain < 3.0e-2
         if old is not None and not old.in_copies and not as_listed:
@@ -616,6 +629,8 @@ def unit_cell_with_periods(
             if found:
                 _, chosen, (best, word, before) = min(found, key=lambda x: x[0])
                 word = "copies" if best.less_in_copies and word in ("", "mirrored", "same", "order", "sheared", "moved") else word
+                if len(sides) and best.strain > (0.5 if given_so else 3.0e-2) and word in ("", "mirrored", "same", "order", "sheared") and of_another_unit(best):
+                    word = "moved"
                 if not word and len(sides) and not given_so and best.strain < 3.0e-2 and largest(best.change - np.eye(3)) > 0.1:
                     word = "mirrored"  # turned so that its periods are the same, which nobody gave
                 if before and (nearly or largest(best.spans - sides) < 1.0e-9 * longest and largest(best.change - np.eye(3)) < 1.0e-9):
@@ -640,16 +655,19 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
     if not all(key in before for key in ("bravais_vectors", "shape", "bc")):
         return {}, []
     if len(before.get("cell_coords") or ()) != len(positions):
-        info, given = notes["unit_cell_info"], notes.get("periodic_vectors")
+        info, given = notes.get("unit_cell_info") or before, notes.get("periodic_vectors")
         kept = [(float(n) * np.asarray(v)).tolist() for v, n, b in zip(info["bravais_vectors"], info["shape"], info["bc"]) if b == "periodic"]
+        colors = notes.get("three_color_labels")
+        other_colors = {"three_color_labels": None} if colors is not None and np.size(colors) != len(positions) else {}
         text = (
             f"The notes of CrystalSpinGraph.from_unit_cell are about a lattice of {len(before.get('cell_coords') or ())} sites, this one has {len(positions)}. "
             + "Its periods are kept as metadata['periodic_vectors']. " * (given is None)
             + "metadata['lattice_vectors'] are not used. " * (given is None and notes.get("lattice_vectors") is not None)
+            + "metadata['three_color_labels'] are left out. " * bool(other_colors)
             + "Each bond leads to the nearest copy of its site, which can be another one for bonds longer than half the lattice."
             + " Those from a site to its own copy, which no list of bonds has, are left out." * bool(before.get("bonds_to_own_copies"))
         )
-        return {"unit_cell_info": None, "unit_cell_as_made": None, "periodic_vectors": kept if given is None else given}, [(text, True)]
+        return {"unit_cell_info": None, "unit_cell_as_made": None, "periodic_vectors": kept if given is None else given, **other_colors}, [(text, True)]
     key = next((k for k in ("periodic_vectors", "lattice_vectors") if notes.get(k) is not None), None)
     noted = [(float(n) * np.asarray(v)).tolist() for v, n, b in zip(before["bravais_vectors"], before["shape"], before["bc"]) if b == "periodic"]
     listed = [(k, v) for k, v in enumerate(noted if key is None else notes[key], start=1) if np.any(np.asarray(v, dtype=np.float64))]  # zeros: no period
@@ -796,6 +814,11 @@ class CrystalSpinGraph(SpecificationNotes):
         for v in self.vacancy_sites:
             if not (0 <= v < n_raw):
                 raise ValueError(f"vacancy site {v} out of range [0, {n_raw})")
+
+        for name, given, size in (("sublattice_labels", sublattice_labels, 1), ("three_color_labels", three_color_labels, 1), ("local_fields", local_fields, 3)):
+            if given is not None and (np.size(given) != size * n_raw or np.shape(given)[:1] not in ((), (n_raw,), (size * n_raw,))):
+                one = "one vector with three components" if size == 3 else "one number"
+                raise ValueError(f"{name} needs {one} for each of the {n_raw} sites, got a list of the shape {np.shape(given)}.")
 
         self._has_explicit_site_positions = site_positions is not None
         if site_positions is None:

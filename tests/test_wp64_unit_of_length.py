@@ -15,6 +15,7 @@ areas with those of the cells. The references for the other values, in the unit 
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import math
 import os
 import sys
@@ -25,10 +26,13 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import equipoise as eq  # noqa: E402
+import exact_reference as ref  # noqa: E402
 from equipoise import CrystalSpinGraph, SpinModelSpec, resonance, rixs_raman, thermal_hall, thermo_dynamics  # noqa: E402
+from equipoise.symmetry import SymmetryReducedSolver, _estimate_spatial_orthogonal_matrix  # noqa: E402
 from equipoise.tj_model import TJLatticeModel  # noqa: E402
 from equipoise.sse_qmc import continue_sse_dynamical_structure_factor, run_sse_thermodynamics  # noqa: E402
 import test_wp64_bond_steps as bond_steps  # noqa: E402
+from test_random_ed_tj import Model as Electrons  # noqa: E402
 from test_wp64_bond_steps import TRIANGULAR, flipped_spin, spin_waves  # noqa: E402
 
 UNITS = (1.0, 1.0e-10, 1.0e-5, 1.0e7)  # definition: of length, in the distance of two sites; the second one is about the metre
@@ -327,14 +331,121 @@ class TestUnitOfLength(unittest.TestCase):
                 np.testing.assert_allclose(spin_waves(model, waves / unit)[0], own, atol=1.0e-9)
 
     def test_staggered_moments_of_electrons(self):
-        """The structure factor at (pi, pi) of a t-J lattice from a list is that of sites with whole numbers, and there is none for other positions."""
-        hops = {"custom_hoppings": [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0)], "J": 0.4}
-        for unit, known in ((1.0, True), (1.0e-10, False), (0.3, False)):
-            spec = SpinModelSpec("tj_lattice", n_sites=4, n_up=1, n_down=1, site_positions=[[k * unit, 0.0] for k in range(4)], **hops)
-            with self.subTest(unit=unit), warnings.catch_warnings():
-                warnings.simplefilter("ignore")
-                found = eq.run_experiment(spec, solver="ed", compute_gap=False)["observables"].get("staggered_afm_structure_factor")
-                self.assertEqual(found is not None, known)
+        """
+        The structure factor at (pi, pi) of a t-J ladder from a list of bonds, against the ground state of own matrices: the sign of a site follows from the
+        exchange or, if that runs along the diagonals as well, from its place, in any unit of length and for any distance of the rungs, also for another order of
+        the sites. Of a ring without two opposite sites it is known from the complete ring. There is none for triangles and for a list without places.
+        Negative control: the uniform moment is zero.
+        """
+        legs, rungs, diagonals = [(0, 2), (2, 4), (1, 3), (3, 5)], [(0, 1), (2, 3), (4, 5)], [(0, 3), (2, 5)]
+        signs, hops = (1, -1, -1, 1, 1, -1), {**dict.fromkeys(legs, 1.0), **dict.fromkeys(rungs, 0.8)}  # analytic: (-1)^(x + y) of the sites 2 x + y
+        solve = lambda hops, exchange, **options: TJLatticeModel(
+            custom_hop_bonds=[(*b, t) for b, t in hops.items()], custom_exchange_bonds=[(*b, j) for b, j in exchange.items()], n_up=2, n_down=2, **options
+        )  # fmt: skip
+        for crossed in (False, True):
+            exchange = {**dict.fromkeys(legs, 0.4), **dict.fromkeys(rungs, 0.3), **(dict.fromkeys(diagonals, 0.1) if crossed else {})}
+            terms = Electrons(6, hops, exchange, {}, np.zeros(6), np.zeros((6, 3))).terms()
+            fock = ref.FockModel(12, terms, lambda b: all(b[k] + b[k + 1] < 2 for k in range(0, 12, 2)) and sum(b) == 4)
+            levels, states = fock.eigh()
+            self.assertGreater(levels[1] - levels[0], 1.0e-3)  # one state, so a singlet
+            moments = [fock.operator(ref.fermion_spin(2 * k, 2 * k + 1, 2)) for k in range(6)]
+            factor = lambda signs: 3.0 * np.linalg.norm(sum(s * m for s, m in zip(signs, moments)) @ states[:, 0]) ** 2 / 6
+            self.assertLess(factor([1] * 6), 1.0e-12)
+            for unit, height in itertools.product((1.0, 2.0, 3.8, 1.0e-10, 1.0e7), (1.0, 2.0, 0.87)):
+                model = solve(hops, exchange, site_positions=[[k // 2 * unit, k % 2 * height * unit] for k in range(6)])
+                with self.subTest(crossed=crossed, unit=unit, height=height):
+                    found = model.exact_sector_ed()
+                    self.assertAlmostEqual(found["energy"], levels[0], places=9)
+                    self.assertAlmostEqual(found["staggered_afm_structure_factor"], factor(signs), places=8)
+                    other = model.permuted_sites([3, 0, 5, 2, 1, 4]).exact_sector_ed()
+                    self.assertAlmostEqual(other["staggered_afm_structure_factor"], factor(signs), places=8)
+            self.assertIsNone(solve(hops, exchange).exact_sector_ed()["staggered_afm_structure_factor"])
+        corners = [[math.cos(k * math.pi / 3.0), math.sin(k * math.pi / 3.0)] for k in range(6)]
+        ring = {"custom_hoppings": [(k, (k + 1) % 6, 1.0) for k in range(6)], "J": 0.4, "site_positions": corners, "n_sites": 6, "n_up": 2, "n_down": 2}
+        cut = SpinModelSpec("tj_lattice", vacancy_sites=(1, 4), **ring)  # two pairs of sites without a hole: two singlets
+        found = eq.run_experiment(cut, solver="ed", compute_gap=False)["observables"]["staggered_afm_structure_factor"]
+        self.assertAlmostEqual(found, 1.5, places=8)  # analytic: 3 / 4 for each site and each of its neighbours
+        triangle = {(0, 1): 1.0, (1, 2): 1.0, (0, 2): 1.0, (1, 3): 1.0, (2, 3): 1.0}
+        places = [[0.0, 0.0], [1.0, 0.0], [0.5, 0.75**0.5], [1.5, 0.75**0.5]]
+        self.assertIsNone(solve(triangle, triangle, site_positions=places).exact_sector_ed()["staggered_afm_structure_factor"])
+
+    def test_wave_vectors_of_long_units(self):
+        """
+        Wave vectors are compared by the phases that they give the sites. In a unit of 1e7 sites q and -q, and q and zero, were taken for the same: chi'' of the
+        solver with symmetries of a ring with a DM vector, against the sum over all levels, and the susceptibility at q = 0, which is there for a wave vector of
+        the reciprocal lattice and not for another one. q and q + 2 pi are not the same for sites at 0 and 0.37: the detailed balance did not hold then.
+        """
+        rows = [[0.0, 0.3, 0.0], [-0.3, 0.0, 0.0], [0.0, 0.0, 0.0]]  # definition: a DM vector of 0.3 along z
+        bonds, grid = [(k, (k + 1) % 6, np.eye(3) + np.array(rows)) for k in range(6)], {"omegas_meV": np.linspace(-4.0, 4.0, 41), "eta_broadening_meV": 0.5}
+        for unit in (1.0, 1.0e7, 1.0e-10):
+            spec = CrystalSpinGraph(6, bonds, site_positions=[[k * unit] for k in range(6)]).to_spec(metadata={"periodic_vectors": [[6.0 * unit]]})
+            waves = lambda *q: [[x / unit] for x in q]
+            own = eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves(math.pi / 3.0, 0.35), source_sites="all", **grid)
+            found = SymmetryReducedSolver(spec).solve_dynamical_correlations([20.0], q_vectors=waves(math.pi / 3.0, 0.35), **grid)
+            with self.subTest(unit=unit):
+                np.testing.assert_allclose(found.chi_imag_tensor, own.chi_imag_tensor, atol=1.0e-6 * np.max(np.abs(own.chi_imag_tensor)))
+                back = eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves(-math.pi / 3.0, -0.35), source_sites="all", **grid)
+                self.assertGreater(np.max(np.abs(back.chi_imag_tensor - own.chi_imag_tensor)), 0.1 * np.max(np.abs(own.chi_imag_tensor)))
+                at = lambda q: eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves(q), source_sites="all", **grid)
+                for run in (own, found, at(0.35)):
+                    self.assertTrue(np.all(np.isnan(run.chi_kubo_sum_rule_emu_per_mol)))
+                np.testing.assert_allclose(at(2.0 * math.pi).chi_kubo_sum_rule_emu_per_mol, at(0.0).chi_kubo_sum_rule_emu_per_mol, rtol=1.0e-9)
+                self.assertTrue(np.all(at(0.0).chi_kubo_sum_rule_emu_per_mol > 0.0))
+        pairs, errors = CrystalSpinGraph.from_unit_cell([[1.0]], [[0.0], [0.37]], [(0, 1, (0,), np.eye(3) + np.array(rows)), (1, 0, (1,), 0.6)], shape=(3,)), []
+        for unit in (1.0, 3.8):
+            spec = pairs.to_spec(site_positions=[[x * unit for x in row] for row in pairs.to_spec().site_positions], metadata={"periodic_vectors": [[3.0 * unit]]})
+            waves = [[q / unit] for q in (math.pi, -math.pi, 2.0 * math.pi, 2.0 * math.pi / 3.0, 8.0 * math.pi / 3.0, 0.4)]
+            errors.append(eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves, source_sites="all", **grid).detailed_balance_max_rel_error)
+        np.testing.assert_allclose(errors, errors[0], rtol=1.0e-6)
+        self.assertLess(errors[0], 1.0e-2)
+
+    def test_places_with_few_digits(self):
+        """
+        The sites at the ends of the bonds of a nucleus are found if positions, bonds and periods have three digits after the point, in units of the cell. Against
+        own search for the nearest site. Negative control: the middle between two sites is no site, and bonds in a much smaller unit do not lead all to one site.
+        And 1 / T1 of a nucleus in a ring of a honeycomb lattice.
+        """
+        high = 0.75**0.5
+        lattices = (
+            ("honeycomb", TRIANGULAR, [[0.0, 0.0], [0.5, high / 3.0]], (2, 2)), ("triangular", TRIANGULAR, [[0.0, 0.0]], (3, 3)),
+            ("kagome", TRIANGULAR, [[0.0, 0.0], [0.5, 0.0], [0.25, 0.5 * high]], (2, 2)),
+            ("pyrochlore", 0.5 * (1.0 - np.eye(3)), [[0.0, 0.0, 0.0], [0.0, 0.25, 0.25], [0.25, 0.0, 0.25], [0.25, 0.25, 0.0]], (2, 2, 1)),
+        )  # fmt: skip
+        for (name, cell, basis, shape), unit in itertools.product(lattices, (1.0, 1.0e-10)):
+            cell, few = np.array(cell), lambda x: unit * np.round(x, 3)
+            sites = np.array([np.array(n) @ cell + place for n in np.ndindex(*shape) for place in np.array(basis)])
+            periods, copies = np.array(shape)[:, None] * cell, np.array(list(itertools.product((-1, 0, 1), repeat=len(cell))))
+            step = lambda i, j: min((sites[j] - sites[i] + m @ periods for m in copies), key=np.linalg.norm)
+            find = lambda bonds: thermo_dynamics._resolve_hyperfine_site_clusters(few(sites), [0], len(sites), bonds, [few(v) for v in periods])
+            with self.subTest(name, unit=unit):
+                found = find([(few(step(0, k)), 0.1 * (k + 1)) for k in range(len(sites))])
+                self.assertEqual([[(k, round(float(a[0, 0]), 9)) for k, a in nucleus] for nucleus in found], [[(k, round(0.1 * (k + 1), 9)) for k in range(len(sites))]])
+                near = min((step(0, k) for k in range(1, len(sites))), key=np.linalg.norm)
+                with self.assertRaisesRegex(ValueError, "No place in this lattice has a site at the end of each"):
+                    find([(0.0 * near, 0.1), (few(0.5 * near), 0.1)])
+                with self.assertRaisesRegex(ValueError, "lead to different places that are closer than"):
+                    find([(-1.0e-10 * few(near), 0.1), (1.0e-10 * few(near), 0.1)])  # in metres, and the sites in angstrom
+        graph = bond_steps.unit_cells(TRIANGULAR, [[0.0, 0.0], [0.5, high / 3.0]], [(0, 1, (0, 0), 1.0), (1, 0, (1, 0), 1.0), (1, 0, (0, 1), 1.0)], (2, 2))
+        corners = np.array([[math.cos(x), math.sin(x)] for x in math.pi / 6.0 + np.arange(6) * math.pi / 3.0]) / 3.0**0.5
+        rate = lambda ends: eq.exact_lehmann_dynamical_spin_correlations(
+            graph.to_spec(), [20.0], nmr_isotope="63Cu", hyperfine_bonds=[(end.tolist(), 0.1) for end in ends], source_sites="all"
+        ).nmr_inv_t1_s_inv[0]  # fmt: skip
+        self.assertAlmostEqual(rate(np.round(corners, 4)) / rate(corners), 1.0, places=9)
+
+    def test_rotations_of_a_lattice(self):
+        """A quarter turn and a mirror line of a square, and a step along a periodic lattice, are found from the places of the sites in any unit of length."""
+        corners, turned = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]), [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]  # analytic: by 90 degrees
+        grid = np.array(list(np.ndindex(3, 3)), dtype=float)
+        for unit in (*UNITS, 3.8):
+            found = lambda sites, order, cell=None, cells=(): _estimate_spatial_orthogonal_matrix(unit * sites, order, None if cell is None else unit * cell, cells)
+            with self.subTest(unit=unit):
+                for (matrix, mirrored), wanted in (
+                    (found(corners, (1, 2, 3, 0)), turned), (found(corners, (1, 0, 3, 2)), np.diag([-1.0, 1.0, 1.0])),
+                    (found(grid, tuple(np.roll(np.arange(9), 3)), np.eye(2), (3, 3)), np.eye(3)),
+                ):  # fmt: skip
+                    np.testing.assert_allclose(matrix, wanted, atol=1.0e-9)
+                    self.assertEqual(mirrored, bool(np.linalg.det(wanted) < 0.0))
+                self.assertEqual(found(0.0 * corners, (1, 0, 3, 2)), (None, False))
 
 
 if __name__ == "__main__":

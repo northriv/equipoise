@@ -97,6 +97,7 @@ from .thermo_dynamics import (
     _NV_INDEX,
     _warn_if_the_broadening_sets_the_rate,
     _warn_if_the_times_are_short_for_eta,
+    _same_for_the_cluster,
     _wightman_tensor_time_to_frequency_spectra,
     _wightman_time_to_frequency_spectra,
 )
@@ -106,6 +107,7 @@ from .units import (
     R_GAS_J_PER_MOL_K,
     energy_to_mev,
     read_observable,
+    shortest_distance,
 )
 
 _SYMMETRY_CPP_MOD: Any = None
@@ -1009,19 +1011,22 @@ def _estimate_spatial_orthogonal_matrix(
 ) -> Tuple[np.ndarray | None, bool]:
     """
     Estimates `O_g in O(3)` (`det O_g = +-1`) relating local bond vectors `dr_{pi(u), pi(v)} = O_g dr_{u, v}`
-    (modulo supercell periodic wrapping when `bravais_vectors` are present).
+    (modulo supercell periodic wrapping when `bravais_vectors` are present). All lengths are in units of the shortest distance.
     """
     n = pos.shape[0]
     if n < 2:
         return np.eye(3, dtype=np.float64), False
+    unit = shortest_distance(pos)
+    if not math.isfinite(unit):
+        return None, False
     d_sp = min(3, pos.shape[1])
     pos3 = np.zeros((n, 3), dtype=np.float64)
-    pos3[:, :d_sp] = pos[:, :d_sp]
+    pos3[:, :d_sp] = pos[:, :d_sp] / unit
 
     super_lat: np.ndarray | None = None
     super_inv: np.ndarray | None = None
     if bravais_vectors is not None and len(periods) == bravais_vectors.shape[0]:
-        bv = np.asarray(bravais_vectors, dtype=np.float64)
+        bv = np.asarray(bravais_vectors, dtype=np.float64) / unit
         bv3 = np.zeros((bv.shape[0], 3), dtype=np.float64)
         bv3[:, : min(3, bv.shape[1])] = bv[:, : min(3, bv.shape[1])]
         scaled = np.array([float(max(1, periods[k])) * bv3[k] for k in range(bv3.shape[0])], dtype=np.float64)
@@ -4072,20 +4077,17 @@ class SymmetryReducedSolver:
         #   - indices `0 .. n_q - 1`: user/default `qs`
         #   - `neg_q_eval_idx[iq]`: exact `-qs[iq]` for FDT `chi''(q, w) = 0.5 [S(q, w) - S^T(-q, -w)]`
         #   - `bravais_eval_idx[m]`: complete `n_s`-point commensurate Bravais mesh when transitive 1-site torus
+        # Wave vectors with the same phases at all sites are one and the same here, whatever the unit of length
         qs_eval_list: List[np.ndarray] = [qs[iq] for iq in range(n_q)]
+        phases_eval = [np.exp(-1.0j * (pos @ q)) for q in qs_eval_list]
         neg_q_eval_idx = np.empty(n_q, dtype=np.int64)
         for iq in range(n_q):
-            q_neg = -qs[iq]
-            found_j = -1
-            for jq, q_cand in enumerate(qs_eval_list):
-                if float(np.linalg.norm(q_cand - q_neg)) <= 1.0e-7:
-                    found_j = jq
-                    break
-            if found_j >= 0:
-                neg_q_eval_idx[iq] = found_j
-            else:
-                neg_q_eval_idx[iq] = len(qs_eval_list)
-                qs_eval_list.append(q_neg)
+            ph_neg = phases_eval[iq].conj()
+            found_j = next((jq for jq, ph in enumerate(phases_eval) if float(np.max(np.abs(ph - ph_neg))) <= 1.0e-7), len(phases_eval))
+            neg_q_eval_idx[iq] = found_j
+            if found_j == len(phases_eval):
+                qs_eval_list.append(-qs[iq])
+                phases_eval.append(ph_neg)
 
         has_bravais_mesh = False
         bravais_eval_idx = np.empty(0, dtype=np.int64)
@@ -4760,6 +4762,7 @@ class SymmetryReducedSolver:
             eta_meV=eta_val,
             vv_diag_emu_per_mol=vv_diag,
             wightman_neg_qt=gw_qt_neg_sel,
+            positions=pos,
         )
         sqw_tot = np.sum(sqw_c, axis=1)
         sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, ten_kms_err, chi_static = _wightman_tensor_time_to_frequency_spectra(
@@ -4771,11 +4774,11 @@ class SymmetryReducedSolver:
             eta_meV=eta_val,
             vv_tensor_emu_per_mol=vv_full33,
             wightman_tensor_neg_qt=gw_ten_neg_qt,
+            positions=pos,
         )
 
         # Replace broadened Kubo susceptibility at q = 0 with exact eigenstate Kubo susceptibility (V16-83)
-        q_norms_sym = np.linalg.norm(qs, axis=1)
-        if float(np.min(q_norms_sym)) <= 1.0e-7:
+        if _same_for_the_cluster(qs, np.zeros((1, qs.shape[1])), pos)[0] >= 0:
             th_eigs = self._ensure_thermo_eigenstates()
             e0_th = min(float(w[0]) for w, _ in th_eigs if w.size > 0)
             g_al_kubo = None if is_mag_obs else dyn_dec.discovery.u1_alignment_rotation_SO3

@@ -90,6 +90,7 @@ from .thermo_dynamics import (
     _g_tensor_of_spin_observable,
     _g_tensors_of_the_sites,
     _resolve_component_indices,
+    _same_for_the_cluster,
     _warn_if_lines_are_folded,
     _warn_if_sources_are_too_few_for_chi,
     _warn_if_the_broadening_sets_the_rate,
@@ -2595,7 +2596,7 @@ def run_tpq_dynamical_correlations(
 
     # Detailed balance as it comes out of the sampling, then the correlations that satisfy it
     db_err, ten_kms_err = (
-        _broadened_kms_residual(np.stack([gw_ten_qt[:, ax, ax] for ax in axes], axis=1), temps, times, omegas, qs, float(eta_val))
+        _broadened_kms_residual(np.stack([gw_ten_qt[:, ax, ax] for ax in axes], axis=1), temps, times, omegas, qs, float(eta_val), pos)
         for axes in (comp_idxs, (0, 1, 2))
     )
     gw_ten_qt, gw_ten_neg_qt = _with_detailed_balance(gw_ten_qt, gw_ten_neg_qt, times, temps)
@@ -2611,8 +2612,8 @@ def run_tpq_dynamical_correlations(
         axis=1,
     )
 
-    q0 = int(np.argmin(np.linalg.norm(qs, axis=1)))
-    if float(np.linalg.norm(qs[q0])) <= 1.0e-7:
+    q0 = int(_same_for_the_cluster(qs, np.zeros((1, qs.shape[1])), pos)[0])
+    if q0 >= 0:
         _warn_if_the_times_are_short_for_chi(gw_qt_sel[:, :, q0], times, temps, "run_tpq_dynamical_correlations")
 
     vv_full33 = (
@@ -2630,6 +2631,7 @@ def run_tpq_dynamical_correlations(
         eta_meV=eta_val,
         vv_diag_emu_per_mol=vv_diag,
         wightman_neg_qt=gw_qt_neg_sel,
+        positions=pos,
     )
     sqw_tot = np.sum(sqw_c, axis=1)
     sqw_ten_out, chi_im_ten_out, chi_sum_ten_out, _, chi_static = _wightman_tensor_time_to_frequency_spectra(
@@ -2641,6 +2643,7 @@ def run_tpq_dynamical_correlations(
         eta_meV=eta_val,
         vv_tensor_emu_per_mol=vv_full33,
         wightman_tensor_neg_qt=gw_ten_neg_qt,
+        positions=pos,
     )
     w3_full = np.stack([gw_ten_qt[:, a, a] for a in (0, 1, 2)], axis=1)
 
