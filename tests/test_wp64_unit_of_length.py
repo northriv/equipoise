@@ -146,8 +146,9 @@ class TestUnitOfLength(unittest.TestCase):
             lattice = thermo_dynamics._Lattice(6, unit * np.array([[3.0]]), (True,), positions=unit * sites, cell=unit * np.array([[1.0]]))
             alone = lattice._replace(cell=unit * np.array([[1.0]]), sites=3, positions=unit * sites[::2])
             with self.subTest(unit=unit):
-                for a, b in ((2, 2), (3, 2), (1, 4), (1, 1)):
-                    pair = thermo_dynamics._lookup_ti_spacetime_corr(run, unit * sites, lattice, {0: 0}, a, b, is_ti=True)
+                few_digits = sites + 0.004 * np.array([[0.0], [1.0], [-1.0], [0.0], [1.0], [-1.0]])
+                for a, b, places in ((2, 2, sites), (3, 2, sites), (1, 4, sites), (1, 1, sites), (3, 2, few_digits), (1, 4, few_digits), (1, 1, few_digits)):
+                    pair = thermo_dynamics._lookup_ti_spacetime_corr(run, unit * places, lattice, {0: 0}, a, b, is_ti=True)
                     self.assertEqual(pair is not None, kinds[b] == 0)
                     if pair is not None:  # analytic: the site as far from site 0 as `a` from `b`
                         self.assertEqual(pair[0, 0, 0, 0], 1.0 + (a - b) % 6)
