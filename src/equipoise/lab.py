@@ -918,14 +918,13 @@ class SpinModelSpec:
                 raise ValueError(f"metadata[{key!r}] must be a list of vectors, got {vectors!r}.") from None
             if key == "lattice_vectors" and vectors is not None and self.metadata.get("periodic_vectors") is not None:
                 extra_input_notes.append("metadata['lattice_vectors'] are not used next to metadata['periodic_vectors'].")
-        unit_cell = self.metadata.get("unit_cell_info") if self.is_custom_spin_lattice and self.site_positions is not None else None
-        if isinstance(unit_cell, Mapping) and len(unit_cell.get("cell_coords") or ()) == len(self.site_positions):
+        unit_cells = [self.metadata[key] for key in ("unit_cell_as_made", "unit_cell_info") if isinstance(self.metadata.get(key), Mapping)]
+        if self.is_custom_spin_lattice and self.site_positions is not None and unit_cells and len(unit_cells[0].get("cell_coords") or ()) == len(self.site_positions):
             from .lattice_graph import unit_cell_of_sites
 
             joined = [_ends(bond) for bond in self.custom_bonds or ()]
-            self.metadata["unit_cell_info"], told = unit_cell_of_sites(self.metadata, self.site_positions, joined)
-            if self.metadata["unit_cell_info"] is None:
-                del self.metadata["unit_cell_info"]
+            read, told = unit_cell_of_sites(self.metadata, self.site_positions, joined)
+            self.metadata = {key: note for key, note in {**self.metadata, **read}.items() if key not in read or note is not None}
             for text, is_warning in told:
                 extra_input_notes.append(text)
                 if is_warning:
@@ -1332,8 +1331,7 @@ class SpinModelSpec:
             has_periodic_wrap_multiedges=bool(meta.get("has_periodic_wrap_multiedges", False)),
             label=str(self.cluster_preset or meta.get("custom_label") or "custom_spin_lattice"),
         )
-        if isinstance(meta.get("unit_cell_info"), Mapping):
-            graph._take_unit_cell(meta["unit_cell_info"])
+        graph._take_unit_cell(meta)
         return self._with_notes(graph)
 
     def to_fermion_graph(self) -> Any:

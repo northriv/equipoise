@@ -406,7 +406,7 @@ def unit_cell_with_periods(
     now = _three_components(np.asarray(positions, dtype=np.float64).reshape(len(positions), -1))
     known = info.get("sublattices") is not None  # a file of an older version does not tell the places of the sites
     away = np.asarray(info["cell_coords"], dtype=np.float64) @ cell + _three_components(info["sublattice_positions"])[info["sublattices"]] if known else now
-    now, away = now - now[0], away - away[0]
+    now, away = now - np.mean(now, axis=0), away - np.mean(away, axis=0)  # no site counts more than the others, whatever their order
     numbers = (counts[wraps], 1.0) if or_of_one_cell else (1.0,)  # how many of the given vectors make the periods
     for number in numbers:
         if np.all(np.abs(given[: len(sides)] - sides / number) < 1.0e-9 * longest) and np.all(np.abs(now - away) < 1.0e-9 * longest):
@@ -425,8 +425,8 @@ def unit_cell_with_periods(
     along = np.linalg.pinv(sides) @ sides  # the part of a vector along the periods
 
     def displaced(change: np.ndarray) -> bool:
-        """Whether a map that leaves the periods as they were moves sites along them. Another distance between legs or layers does not."""
-        return _strain(change) > 3.0e-2 and largest((away @ change - away) @ along) > 1.0e-2 * longest
+        """Whether a map that leaves the periods as they were moves legs or layers along them. Another distance between these does not."""
+        return _strain(change) > 3.0e-2 and largest(np.ptp((away - away @ along) @ change @ along, axis=0)) > 1.0e-2 * longest
 
     def sums(wanted: np.ndarray, some: np.ndarray, within: float) -> np.ndarray | None:
         """The sums of the vectors `some` that are the vectors `wanted`, if these make the same lattice."""
@@ -441,28 +441,33 @@ def unit_cell_with_periods(
         if places > 2:
             return 0 if not same_form else 2 if places > 3 or size > 5.0 * expected else 1
         further = size > expected > 0.0 and largest(now - size / expected * away @ change) < 1.0e-2 * size
-        return 2 if largest((now - sites) @ np.linalg.pinv(spans)) > 2.5 else int(further)
+        return 2 if largest(np.ptp((now - sites) @ np.linalg.pinv(spans), axis=0)) > 2.5 else int(further)
 
-    def fitted(spans: np.ndarray, number: Any, nearly: bool) -> Tuple[np.ndarray, bool, int, bool] | None:
+    def fitted(spans: np.ndarray, number: Any, nearly: bool) -> Tuple[np.ndarray, bool, int, bool, float] | None:
         """
         The map that leads the periods to `spans` and the sites to the positions, or to those copies of them that the cell had. These count if the positions
-        do not fit, or fit only a sheared lattice while the copies need no strain: a row at a free end that is written in the next cluster. The last value
-        tells whether they would need much less strain.
+        do not fit, or fit only a sheared lattice while the copies need no strain: a row at a free end that is written in the next cluster. The fourth value
+        tells whether they would need much less strain, and the last one how far the sites are from where they should be.
         """
-        found: Tuple[np.ndarray, bool, int, bool] | None = None
+        found: Tuple[np.ndarray, bool, int, bool, float] | None = None
         for copies in (False, True):
-            sites = now - np.rint(now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)) @ spans if copies else now
+            sites = now
+            if copies:
+                shifts = now @ np.linalg.pinv(spans) - away @ np.linalg.pinv(sides)  # in periods, all with the same fraction if nothing was moved
+                sites = now - np.rint(shifts - np.angle(np.mean(np.exp(2.0j * np.pi * shifts), axis=0)) / (2.0 * np.pi)) @ spans
+                sites = sites - np.mean(sites, axis=0)
             change, left = _stretched(np.vstack((sides / number, away)), np.vstack((spans / number, sites)))
-            if largest(left @ np.linalg.pinv(spans / counts[wraps])) < 0.1 if nearly else largest(left) < 1.0e-2 * longest * unit_of(change):
+            off = largest(left) / (longest * unit_of(change)) if unit_of(change) > 0.0 else math.inf
+            if largest(left @ np.linalg.pinv(spans / counts[wraps])) < 0.1 if nearly else off < 1.0e-2:
                 if found is None or _strain(change) < 3.0e-2:
-                    found = change, copies, other_unit(change, spans, sites) if copies else 0, False
+                    found = change, copies, other_unit(change, spans, sites) if copies else 0, False, off
                 elif _strain(change) < 0.1 * _strain(found[0]):
-                    found = *found[:3], True
+                    found = *found[:3], True, found[4]
                 if _strain(found[0]) < 3.0e-2:
                     break
         return found
 
-    def read(some: np.ndarray, number: Any, nearly: bool) -> Tuple[Tuple[np.ndarray, bool, int, bool], np.ndarray, str, bool] | None:
+    def read(some: np.ndarray, number: Any, nearly: bool) -> Tuple[Tuple[np.ndarray, bool, int, bool, float], np.ndarray, str, bool] | None:
         """What the vectors `some` make of the lattice: the map (see `fitted`), the periods in the order of the cell, a word, and whether it is the lattice before."""
         whole = sums(sides / number, some, 1.0e-2 * longest)
         new = fitted(number * some, number, nearly)
@@ -473,11 +478,11 @@ def unit_cell_with_periods(
         new = None if new is None or new[2] == 2 else new
         turned = new is not None and _strain(new[0]) < 3.0e-2
         if old is not None and not old[1] and not as_listed:
-            as_before, as_turned = largest(old[0] - np.eye(3)), _strain(new[0]) if turned else math.inf
+            as_before, as_turned = largest([largest(old[0] - np.eye(3)), old[4]]), largest([_strain(new[0]), new[4]]) if turned else math.inf
             if as_before < 3.0 * as_turned + 1.0e-3:  # else the lengths of the vectors tell that they are in the order of the cell
                 noted = [*(info.get("explicit_bonds") or ()), *(info.get("bonds_to_own_copies") or ())]
-                either = as_turned < 3.0 * as_before + 1.0e-3  # both readings fit
-                doubt = displaced(old[0]) and not in_rows or either and not shown and _other_bonds(noted, old[0], new[0], 1.0e-2 * longest)
+                either = as_turned < 3.0 * as_before + 1.0e-3 and not (shown and new[1])  # both readings fit, the sites as they are given do not tell which
+                doubt = displaced(old[0]) and not in_rows or either and _other_bonds(noted, old[0], new[0], 1.0e-2 * longest)
                 return old, number * (whole @ some), "turn" if doubt else "sheared" if displaced(old[0]) else "" if shown or either else "same", True
         whose = sums(sides / number @ alone, some, 1.0e-2 * longest * unit_of(alone)) if shown else None
         told = None if whose is None else fitted(number * (whose @ some), number, nearly)
@@ -513,9 +518,9 @@ def unit_cell_with_periods(
                 if reading is not None:
                     outside = bool(np.any(np.linalg.norm(some - some @ along, axis=1) > 3.0e-2 * np.linalg.norm(some, axis=1)))
                     in_place = chosen == by_index or len(given) != len(cell) or not or_of_one_cell
-                    found.append(((not in_place, not reading[3], outside, _strain(reading[0][0]) > 0.15, place), chosen, reading))
+                    found.append(((not in_place, outside, _strain(reading[0][0]) > 0.15, place), chosen, reading))
             if found:
-                _, chosen, ((change, _, _, or_copies), spans, word, before) = min(found, key=lambda x: x[0])
+                _, chosen, ((change, _, _, or_copies, _), spans, word, before) = min(found, key=lambda x: x[0])
                 word = "copies" if or_copies and word in ("", "same", "order", "sheared", "moved") else word
                 if before and (nearly or largest(spans - sides) < 1.0e-9 * longest and largest(change - np.eye(3)) < 1.0e-9):
                     return dict(info), "moved" if nearly else word, chosen
@@ -527,15 +532,17 @@ def unit_cell_with_periods(
     return None, "", ()
 
 
-def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequence[Tuple[int, int]]) -> Tuple[Dict[str, Any] | None, List[Tuple[str, bool]]]:
+def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequence[Tuple[int, int]]) -> Tuple[Dict[str, Any], List[Tuple[str, bool]]]:
     """
-    The notes of `CrystalSpinGraph.from_unit_cell` (`notes["unit_cell_info"]`) for a specification with these `positions` of the sites and, if they are
-    given, its periods in `notes["periodic_vectors"]` or the vectors of its cell in `notes["lattice_vectors"]`. They are None if the periods are others.
+    What the notes of `CrystalSpinGraph.from_unit_cell` become for a specification with these `positions` of the sites and, if they are given, its periods
+    in `notes["periodic_vectors"]` or the vectors of its cell in `notes["lattice_vectors"]`: "unit_cell_info" for this lattice, None if its periods are
+    others, and "unit_cell_as_made", the unit cell as it was made, if the lattice has another one. It is always the latter that is read, so that a copy of a
+    specification, or a file, tells what was told at first, and its periods can still be put right.
     The second value tells what was made of the vectors: texts, and whether each of them is a warning. `joined` are the pairs of sites with a bond.
     """
-    before = notes["unit_cell_info"]
+    before = notes.get("unit_cell_as_made") or notes["unit_cell_info"]
     if not all(key in before for key in ("bravais_vectors", "shape", "bc")):
-        return dict(before), []
+        return {}, []
     key = next((k for k in ("periodic_vectors", "lattice_vectors") if notes.get(k) is not None), None)
     noted = [(float(n) * np.asarray(v)).tolist() for v, n, b in zip(before["bravais_vectors"], before["shape"], before["bc"]) if b == "periodic"]
     listed = [(k, v) for k, v in enumerate(noted if key is None else notes[key], start=1) if np.any(np.asarray(v, dtype=np.float64))]  # zeros: no period
@@ -561,7 +568,7 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
         told.append((text, True))
     elif cell is None:
         text = (
-            "metadata['periodic_vectors'] are not the periods of the unit cell that this lattice was made of (metadata['unit_cell_info']). They are used all the "
+            "metadata['periodic_vectors'] are not the periods of the unit cell that this lattice was made of (metadata['unit_cell_as_made']). They are used all the "
             "same: each bond leads to the nearest copy of its site, which can be another one for bonds longer than half the lattice. "
             + "Those from a site to its own copy, which no list of bonds has, are left out. " * bool(before.get("bonds_to_own_copies"))
             + "CrystalSpinGraph.from_unit_cell notes where each bond leads."
@@ -574,7 +581,7 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
         size = float(np.max(np.abs(before["bravais_vectors"])))
         if np.any(np.abs(_three_components(cell["bravais_vectors"]) - _three_components(before["bravais_vectors"])) > 1.0e-2 * size):
             text = (
-                "The sites are in the places of the unit cell (metadata['unit_cell_info']) turned so that its periods are the same. If the lattice was turned in "
+                "The sites are in the places of the unit cell (metadata['unit_cell_as_made']) turned so that its periods are the same. If the lattice was turned in "
                 "another way, give its periods as metadata['periodic_vectors'] as well."
             )
             told.append((text, False))
@@ -601,7 +608,7 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
         told.append((text, True))
     elif word in ("copies", "sheared", "sheared far"):
         text = (
-            "The sites fit the unit cell (metadata['unit_cell_info']) if it was "
+            "The sites fit the unit cell (metadata['unit_cell_as_made']) if it was "
             + ("sheared, and with much less strain if some of them are written in other copies" if word == "copies" else "stretched or sheared")
             + ". They were taken as they are given. If this is not meant, give them in the copies that the unit cell has."
         )
@@ -621,7 +628,8 @@ def unit_cell_of_sites(notes: Mapping[str, Any], positions: Any, joined: Sequenc
             )
         )
         told.append((text, True))
-    return cell, told
+    as_made = cell is not None and all(cell.get(key) == before.get(key) for key in ("bravais_vectors", "sublattice_positions"))
+    return {"unit_cell_info": cell, "unit_cell_as_made": None if as_made else before}, told
 
 
 class CrystalSpinGraph(SpecificationNotes):
@@ -640,6 +648,7 @@ class CrystalSpinGraph(SpecificationNotes):
     """
 
     unit_cell_info: Dict[str, Any] | None = None  # what `from_unit_cell` notes about the crystal
+    unit_cell_as_made: Dict[str, Any] | None = None  # the same before the sites and periods were changed in a specification
     _listed: Sequence[Tuple[int, int, np.ndarray, str]] = ()  # the bonds one by one, if the list named some pairs of sites more than once
 
     def __init__(
@@ -802,13 +811,17 @@ class CrystalSpinGraph(SpecificationNotes):
         left = [bond for bond in noted_bonds(info, self.site_positions)[0] if bond[0] not in gone and bond[1] not in gone]
         return left if add_up_to(left, self.bonds) else None
 
-    def _take_unit_cell(self, info: Mapping[str, Any]) -> None:
+    def _take_unit_cell(self, notes: Mapping[str, Any]) -> None:
         """Keeps what `from_unit_cell` noted about the crystal, with its numbers of the sites changed to those of this graph."""
-        new: Dict[str, Any] = {key: [info[key][int(k)] for k in self.mps_to_orig] for key in ("cell_coords", "sublattices") if info.get(key) is not None}
-        for key in ("explicit_bonds", "bonds_to_own_copies"):
-            if info.get(key) is not None:
-                new[key] = [[int(self.orig_to_mps[int(u)]), int(self.orig_to_mps[int(v)]), j, step] for u, v, j, step in info[key]]
-        self.unit_cell_info = {**info, **new}
+        for name in ("unit_cell_info", "unit_cell_as_made"):
+            info = notes.get(name)
+            if not isinstance(info, Mapping):
+                continue
+            new: Dict[str, Any] = {key: [info[key][int(k)] for k in self.mps_to_orig] for key in ("cell_coords", "sublattices") if info.get(key) is not None}
+            for key in ("explicit_bonds", "bonds_to_own_copies"):
+                if info.get(key) is not None:
+                    new[key] = [[int(self.orig_to_mps[int(u)]), int(self.orig_to_mps[int(v)]), j, step] for u, v, j, step in info[key]]
+            setattr(self, name, {**info, **new})
 
     @property
     def eff_field_uniform(self) -> np.ndarray:
@@ -1200,8 +1213,9 @@ class CrystalSpinGraph(SpecificationNotes):
             geometry_tag=self.label,
         )
         model.spec_metadata = self.spec_metadata
-        if self.unit_cell_info is not None and not np.any(self.site_positions[:, 2:]):  # the model has no heights of its sites
-            model.spec_metadata = {**self.spec_metadata, "unit_cell_info": self.unit_cell_info}
+        if not np.any(self.site_positions[:, 2:]):  # the model has no heights of its sites
+            cells = {"unit_cell_info": self.unit_cell_info, "unit_cell_as_made": self.unit_cell_as_made}
+            model.spec_metadata = {**self.spec_metadata, **{key: cell for key, cell in cells.items() if cell is not None}}
         return model
 
     def to_classical_spin_lattice(
@@ -1315,6 +1329,7 @@ class CrystalSpinGraph(SpecificationNotes):
                     "has_periodic_wrap_multiedges": self.has_periodic_wrap_multiedges,
                     "g_tensor_override": self.g_tensor.tolist() if self.g_tensor_given else None,
                     "unit_cell_info": self.unit_cell_info,
+                    "unit_cell_as_made": self.unit_cell_as_made,
                     **{key: note for key, note in self.spec_metadata.items() if key != "boundary"},
                 }
             ),
@@ -1442,18 +1457,17 @@ class CrystalSpinGraph(SpecificationNotes):
             optimize_1d_ordering=optimize_1d_ordering,
             label=label,
         )
-        g_inst._take_unit_cell(
-            {
-                "bravais_vectors": a_vecs.tolist(),
-                "sublattice_positions": taus.tolist(),
-                "shape": list(shp),
-                "bc": list(bc_norm),
-                "cell_coords": [list(r_tup) for r_tup in cells for _ in range(m_sub)],
-                "sublattices": list(range(m_sub)) * len(cells),
-                "explicit_bonds": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in raw_explicit_bonds],
-                "bonds_to_own_copies": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in to_own_copies],
-            }
-        )
+        info = {
+            "bravais_vectors": a_vecs.tolist(),
+            "sublattice_positions": taus.tolist(),
+            "shape": list(shp),
+            "bc": list(bc_norm),
+            "cell_coords": [list(r_tup) for r_tup in cells for _ in range(m_sub)],
+            "sublattices": list(range(m_sub)) * len(cells),
+            "explicit_bonds": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in raw_explicit_bonds],
+            "bonds_to_own_copies": [[u_s, v_s, jm.tolist(), dv.tolist()] for u_s, v_s, jm, dv in to_own_copies],
+        }
+        g_inst._take_unit_cell({"unit_cell_info": info})
         return g_inst
 
     @classmethod
