@@ -1503,10 +1503,11 @@ class TestLatticeObjects(unittest.TestCase):
                 higher = np.outer(np.array(graph.sublattice_labels) == 1, across)
                 for notes in ({}, {"periodic_vectors": periods.tolist()})[0 if name == "layer" else 1 :]:
                     with self.subTest(name, moved="second sublattice", notes=notes):
-                        spec = graph.to_spec(site_positions=(sites + higher).tolist(), metadata=notes)
-                        moved = [higher[b] - higher[a] for a, b, *_ in graph.to_spec().to_spin_graph().single_bonds]
-                        np.testing.assert_allclose(steps_of(spec), np.array(before) + np.array(moved), atol=1.0e-9)
-                        self.assertEqual(spec._unused_input_notes, ())
+                        for much in (1.0, -0.36) if name == "layer" else (1.0,):  # the second sublattice 3.5 times as high, or a tenth
+                            spec = graph.to_spec(site_positions=(sites + much * higher).tolist(), metadata=notes)
+                            moved = [much * (higher[b] - higher[a]) for a, b, *_ in graph.to_spec().to_spin_graph().single_bonds]
+                            np.testing.assert_allclose(steps_of(spec), np.array(before) + np.array(moved), atol=1.0e-9)
+                            self.assertEqual(spec._unused_input_notes, ())
         for along, warns in ((0.011, False), (0.015, True)):  # definition: a second row is moved if it is 1 % of the cell off and the shear is more than 3 %
             further = np.outer(np.array(chain.sublattice_labels) == 1, [along, 0.0, 0.0])
             with self.subTest("second row moved along the chain", by=along), warnings.catch_warnings(record=True) as seen:

@@ -522,14 +522,16 @@ def unit_cell_with_periods(
         """
         Whether the sites, perhaps relaxed or in other copies, have the form of the cell in another unit of length than the periods. With one cell along a period
         sites that were turned or stretched, or are in another unit, look like rows that were moved, or are further apart. Nobody moves rows so far apart that
-        their distance, compared with the periods, is three times that of before, or a third of it.
+        their distance, compared with the periods, is three times that of before, or a third of it. A layer can be buckled that much more: its sites stay where
+        they were along the periods, which those in another unit do not.
         """
         across = lambda rows, spans: float(np.linalg.norm(rows - rows @ np.linalg.pinv(spans) @ spans))
         before, after, within = across(away, sides), across(now, reading.spans), 0.1 if reading.strain > 0.5 else 3.0e-2
         if same_form or before < 1.0e-6 * longest or after == 0.0:
             return same_form
         wider = after / before * np.linalg.norm(sides) / np.linalg.norm(reading.spans)
-        if not 1.0 / 3.0 < wider < 3.0:
+        part, part_before = now @ np.linalg.pinv(reading.spans), away @ np.linalg.pinv(sides)  # along the periods, as they are written
+        if not 1.0 / 3.0 < wider < 3.0 and not np.linalg.norm(part - part_before) < 0.5 * np.linalg.norm(part_before):
             return True
         periods = wider * reading.spans  # in the unit of the sites
         change, left = _stretched(np.vstack((sides, away)), np.vstack((periods, as_in_the_cell(periods))))
