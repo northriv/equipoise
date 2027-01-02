@@ -34,7 +34,7 @@ from equipoise.tj_model import TJLatticeModel  # noqa: E402
 from equipoise.sse_qmc import continue_sse_dynamical_structure_factor, run_sse_thermodynamics  # noqa: E402
 import test_wp64_bond_steps as bond_steps  # noqa: E402
 from test_random_ed_tj import Model as Electrons  # noqa: E402
-from test_wp64_bond_steps import TRIANGULAR, flipped_spin, spin_waves  # noqa: E402
+from test_wp64_bond_steps import S3, TRIANGULAR, flipped_spin, spin_waves  # noqa: E402
 
 UNITS = (1.0, 1.0e-10, 1.0e-5, 1.0e7)  # definition: of length, in the distance of two sites; the second one is about the metre
 
@@ -152,7 +152,7 @@ class TestUnitOfLength(unittest.TestCase):
                     self.assertEqual(pair is not None, kinds[b] == 0)
                     if pair is not None:  # analytic: the site as far from site 0 as `a` from `b`
                         self.assertEqual(pair[0, 0, 0, 0], 1.0 + (a - b) % 6)
-                self.assertEqual([thermo_dynamics._sites_are_alike(unit * x, y) for x, y in ((sites, lattice), (sites[::2], alone))], [False, True])
+                self.assertEqual([thermo_dynamics._sites_are_alike(unit * x, y) for x, y in ((sites, lattice), (sites[::2], alone), (few_digits[::2], alone))], [False, True, True])
                 twice = np.repeat(np.arange(3.0)[:, None], 2, axis=0)
                 for waves, whole in ((mesh, True), (0.9 * mesh, False), (np.sqrt(mesh), False)):
                     self.assertEqual(thermo_dynamics._is_complete_reciprocal_mesh(waves / unit, unit * twice, 6), whole)
@@ -372,6 +372,28 @@ class TestUnitOfLength(unittest.TestCase):
             second = [k for k, place in enumerate(bent.site_positions) if abs(place[0] - 1.0) < 1.0e-9]
             eq.exact_lehmann_dynamical_spin_correlations(bent, [20.0], hyperfine_bonds=[([0.0], 0.1), ([1.0], 0.08), ([-1.04], 0.01)], **{**grid, "source_sites": second})
 
+    def test_digits_of_a_nucleus(self):
+        """
+        How many places a nucleus between two sites has if all numbers are rounded: all four of a honeycomb lattice in nm, also with three decimals, which is
+        said. Negative control: distances of 1 and 1.01, or of 3.0 and 3.1, are two kinds of places although the numbers have few digits.
+        """
+        cells = np.array([[i, j] for i in range(2) for j in range(2)]) @ np.array([[1.0, 0.0], [0.5, S3 / 2]])
+        honeycomb = 0.345 * np.array([x + k * np.array([0.5, 0.5 / S3]) for x in cells for k in range(2)])  # nm
+        half, pairs = 0.345 * np.array([0.25, 0.25 / S3]), lambda short, long: np.array([[k // 2 * (short + long) + k % 2 * short] for k in range(6)])
+        for name, sites, end, digits, number, told in (
+            ("honeycomb", honeycomb, half, 3, 4, "only within 0.0014, which their last digits can explain"), ("honeycomb", honeycomb, half, 4, 4, None),
+            ("honeycomb", honeycomb, half, 9, 4, None), ("1 and 1.01", pairs(1.0, 1.01), [0.5], 9, 3, "at 2 more"), ("3.0 and 3.1", pairs(3.0, 3.1), [1.5], 9, 3, "at 2 more"),
+            ("1 and 1", pairs(1.0, 1.0), [0.5], 9, 5, None),
+        ):  # fmt: skip
+            for unit in (1.0, 1.0e-9):
+                with self.subTest(name, digits=digits, unit=unit), warnings.catch_warnings(record=True) as seen:
+                    warnings.simplefilter("always")
+                    bonds = [(unit * np.round(sign * np.array(end), digits), 0.1) for sign in (-1.0, 1.0)]
+                    found = thermo_dynamics._resolve_hyperfine_site_clusters(unit * np.round(sites, digits), [0], len(sites), bonds, [])
+                    self.assertEqual(len(found), number)
+                    texts = [str(w.message).replace(f"{0.0014 * unit:.2g},", "0.0014,") for w in seen]
+                    self.assertEqual([told in text for text in texts], [True] if told else [])
+
     def test_plain_lists_of_positions(self):
         """Positions as a plain list of numbers are a chain, also in the description of the result. Self-consistency: as rows with one number."""
         for family, lists in (
@@ -416,6 +438,13 @@ class TestUnitOfLength(unittest.TestCase):
                     self.assertAlmostEqual(found["staggered_afm_structure_factor"], factor(signs), places=8)
                     other = model.permuted_sites([3, 0, 5, 2, 1, 4]).exact_sector_ed()
                     self.assertAlmostEqual(other["staggered_afm_structure_factor"], factor(signs), places=8)
+            shifted = 0.02 * np.array([[0, 1], [1, 0], [-1, 1], [0, -1], [1, 1], [-1, 0]])
+            for name, places in (  # legs that are further apart than others, if the exchange does not run from leg to leg only, and sites that are a little off
+                ("uneven", [[(0.0, 1.0, 3.0)[k // 2], k % 2] for k in range(6)]), ("relaxed", np.array([[k // 2, k % 2] for k in range(6)]) + shifted),
+            )[crossed == "no rungs" :]:  # fmt: skip
+                with self.subTest(name, crossed=crossed):
+                    found = solve(hops, exchange, pairs, site_positions=np.array(places).tolist()).exact_sector_ed()
+                    self.assertAlmostEqual(found["staggered_afm_structure_factor"], factor(signs), places=8)
             self.assertIsNone(solve(hops, exchange).exact_sector_ed()["staggered_afm_structure_factor"])
         corners = [[math.cos(k * math.pi / 3.0), math.sin(k * math.pi / 3.0)] for k in range(6)]
         ring = {"custom_hoppings": [(k, (k + 1) % 6, 1.0) for k in range(6)], "custom_bonds": [(k, (k + 1) % 6, 0.4) for k in range(6)], "site_positions": corners}
@@ -426,6 +455,10 @@ class TestUnitOfLength(unittest.TestCase):
         triangle = {(0, 1): 1.0, (1, 2): 1.0, (0, 2): 1.0, (1, 3): 1.0, (2, 3): 1.0}
         places = [[0.0, 0.0], [1.0, 0.0], [0.5, 0.75**0.5], [1.5, 0.75**0.5]]
         self.assertIsNone(solve(triangle, triangle, site_positions=places).exact_sector_ed()["staggered_afm_structure_factor"])
+        on_a_slope = (np.array([[k // 2, k % 2] for k in range(6)]) @ [[0.8, 0.6], [-0.6, 0.8]]).tolist()
+        mixed = dict.fromkeys(legs + rungs + diagonals, 0.3)
+        for places in (on_a_slope, [[0.0, 0.0]] * 6):  # no rows along the axes, no distance at all, and an exchange with odd rings
+            self.assertIsNone(solve(hops, mixed, site_positions=places).exact_sector_ed()["staggered_afm_structure_factor"])
 
     def test_wave_vectors_of_long_units(self):
         """
@@ -453,16 +486,17 @@ class TestUnitOfLength(unittest.TestCase):
         for unit in (1.0, 3.8):
             spec = pairs.to_spec(site_positions=[[x * unit for x in row] for row in pairs.to_spec().site_positions], metadata={"periodic_vectors": [[3.0 * unit]]})
             waves = [[q / unit] for q in (math.pi, -math.pi, 2.0 * math.pi, 2.0 * math.pi / 3.0, 8.0 * math.pi / 3.0, 0.4)]
-            errors.append(eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves, source_sites="all", **grid).detailed_balance_max_rel_error)
-        np.testing.assert_allclose(errors, errors[0], rtol=1.0e-6)
-        self.assertLess(errors[0], 1.0e-2)
+            run = eq.exact_lehmann_dynamical_spin_correlations(spec, [20.0], q_vectors=waves, source_sites="all", **grid)
+            errors.append([run.detailed_balance_max_rel_error, run.tensor_kms_antisym_error])
+        np.testing.assert_allclose(errors, np.full((2, 2), errors[0][0]), rtol=1.0e-6)
+        self.assertLess(np.max(errors), 1.0e-2)
 
     def test_many_wave_vectors(self):
         """
         Which wave vector of a long list is -q, against a table of all pairs of phases. The memory grows with the number of wave vectors, not with its square.
         Negative control: that table would be larger than the limit, and some wave vectors have no partner.
         """
-        sites, number = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [2.0, 1.0]]), 40
+        sites, number = np.array([[0.3, 0.1], [1.3, 0.1], [0.3, 1.1], [2.3, 1.1]]), 40  # the phases count from site to site, not from the origin
         for unit in (1.0, 1.0e-10):
             mesh = 2.0 * math.pi * np.array(list(itertools.product(range(-10, number - 10), repeat=2))) / number / unit
             waves = np.vstack((mesh, mesh[:50] + [0.01 / unit, 0.0]))[np.random.default_rng(3).permutation(len(mesh) + 50)]
@@ -474,7 +508,7 @@ class TestUnitOfLength(unittest.TestCase):
                 tracemalloc.stop()
             with self.subTest(unit=unit):
                 self.assertLess(peak, 0.2 * 8 * len(waves) ** 2)  # definition: 8 bytes for each pair
-                phases = np.exp(1.0j * (waves @ (unit * sites).T))
+                phases = np.exp(1.0j * (waves @ (unit * (sites - sites[0])).T))
                 same = np.all(np.abs(phases[:, None] * phases[None] - 1.0) < 1.0e-9, axis=2)  # of q and q' = -q
                 np.testing.assert_array_equal(partner >= 0, np.any(same, axis=1))
                 self.assertTrue(np.all(same[np.flatnonzero(partner >= 0), partner[partner >= 0]]))
@@ -523,6 +557,7 @@ class TestUnitOfLength(unittest.TestCase):
                 for (matrix, mirrored), wanted in (
                     (found(corners, (1, 2, 3, 0)), turned), (found(corners, (1, 0, 3, 2)), np.diag([-1.0, 1.0, 1.0])),
                     (found(grid, tuple(np.roll(np.arange(9), 3)), np.eye(2), (3, 3)), np.eye(3)),
+                    (found(grid, tuple(np.roll(np.arange(9).reshape(3, 3), (1, 1), (0, 1)).ravel()), np.eye(2), (3, 3)), np.eye(3)),
                 ):  # fmt: skip
                     np.testing.assert_allclose(matrix, wanted, atol=1.0e-9)
                     self.assertEqual(mirrored, bool(np.linalg.det(wanted) < 0.0))
