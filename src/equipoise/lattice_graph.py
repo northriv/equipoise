@@ -502,8 +502,9 @@ def unit_cell_with_periods(
         if number is numbers[-1]:  # the sites tell the periods better than few digits of the vectors of one cell
             new_cell[wraps] = spans / counts[wraps]
         for key in ("explicit_bonds", "bonds_to_own_copies"):
-            if info.get(key) is not None:
-                steps[key] = [[i, j, tensor, (_three_components(step) @ change).tolist()] for i, j, tensor, step in info[key]]
+            if info.get(key):
+                moved = _three_components([bond[3] for bond in info[key]]) @ change
+                steps[key] = [[i, j, tensor, step] for (i, j, tensor, _), step in zip(info[key], moved.tolist())]
         basis = _three_components(info["sublattice_positions"]) @ change
         return {**info, "bravais_vectors": new_cell.tolist(), "sublattice_positions": basis.tolist(), **steps}
 
