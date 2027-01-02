@@ -2176,7 +2176,7 @@ def compute_rixs_spectrum(
     pot_meV_val = float(core_hole_potential_meV) if use_pot_meV else 0.0
     alpha_c = float(core_exchange_mod_alpha)
     graph = sp.to_spin_graph() if use_pot_meV and sp.family == "custom_spin_lattice" else None
-    if graph is not None and graph.single_bonds is None:
+    if graph is not None:
         strengths: Dict[Tuple[int, int], List[float]] = {}
         for u, v, j_mat, _ in graph.listed_bonds:
             strengths.setdefault((u, v), []).append(float(np.linalg.norm(j_mat)))

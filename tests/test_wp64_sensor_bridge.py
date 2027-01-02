@@ -791,6 +791,7 @@ class TestResultsWithoutFunctionsInSpace(unittest.TestCase):
             ("hexagon", hexagon, triangular, None), ("part of a hexagon", hexagon[~outside], triangular, partly),
             ("longer", longer, triangular, None), ("longer, no zero", by_length[1:], triangular, "have no q = 0"),
             ("longer, zero twice", np.vstack((by_length[:1], by_length)), triangular, partly), ("longer, one missing", by_length[:-1], triangular, partly),
+            ("longer, zero twice and one missing", np.vstack((by_length[:1], by_length[:-1])), triangular, partly),
         ):
             with self.subTest(name):
                 steps = cell if cell is not triangular else np.array([*cell, cell[1] - cell[0]])

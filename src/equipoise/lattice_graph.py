@@ -337,51 +337,102 @@ def noted_bonds(info: Mapping[str, Any], positions: Any) -> Tuple[List[Tuple[int
     return [(int(b[0]), int(b[1]), j, step) for b, j, step in zip(noted, tensors, now if change > 1.0e-9 else steps)], change
 
 
-def unit_cell_with_periods(info: Mapping[str, Any], positions: Any, periods: Sequence[Any], or_of_one_cell: bool = False) -> Dict[str, Any] | None:
+def _images_of_periods(periods: np.ndarray, given: np.ndarray, within: float) -> List[np.ndarray]:
     """
-    The `unit_cell_info` of a lattice for which a user gives `periods`: the same one if they are its own (or those of one cell, if this is allowed),
-    one with all displacements changed alike if the sites and the periods were turned together or are in another unit, and None if they are others.
+    Every choice of sums of the `given` periods that has about the lengths and angles of `periods` (each vector may be wrong by the length `within`), times one
+    unit of length: what a rotation or a reflection of the crystal, which can also be written in another unit, makes of them.
+    """
+    from .thermo_dynamics import _short_periods
+
+    if not len(periods):
+        return [given]
+    if np.linalg.matrix_rank(given, tol=1.0e-9 * float(np.max(np.abs(given)))) < len(given):  # no periods, which is said elsewhere
+        return []
+    short, other = _short_periods(periods), _short_periods(given)
+    unit = math.sqrt(float(np.linalg.det(other @ other.T) / np.linalg.det(short @ short.T))) ** (1.0 / len(short))
+    lengths = np.linalg.norm(short, axis=1)
+    products, errors = unit**2 * (short @ short.T), 2.0 * unit**2 * within * (lengths[:, None] + lengths + within)
+    vectors = (np.array(list(np.ndindex(*(7,) * len(other))), dtype=np.float64) - 3.0) @ other
+    found: List[List[np.ndarray]] = [[]]
+    for i in range(len(short)):
+        alike = vectors[np.abs(np.sum(vectors**2, axis=1) - products[i, i]) < errors[i, i]]
+        found = [[*chosen, v] for chosen in found for v in alike if all(abs(float(v @ w) - products[i, j]) < errors[i, j] for j, w in enumerate(chosen))]
+    return [np.rint(periods @ np.linalg.pinv(short)) @ np.array(chosen) for chosen in found]
+
+
+def _other_bonds(noted: Sequence[Any], first: np.ndarray, second: np.ndarray, within: float) -> bool:
+    """Whether two changes of the displacements (3 x 3 matrices) make different lattices of the `noted` bonds `(u, v, J, step)`."""
+    bonds: Dict[Tuple[int, int], List[Tuple[np.ndarray, np.ndarray]]] = {}
+    for u, v, tensor, step in noted:
+        j, way = np.asarray(tensor, dtype=np.float64).reshape(3, 3), _three_components(step)
+        bonds.setdefault((int(u), int(v)), []).append((j, way))
+        bonds.setdefault((int(v), int(u)), []).append((j.T, -way))
+    return any(
+        not any(np.max(np.abs(way @ first - other @ second)) < within and np.allclose(j, k) for k, other in alike) for alike in bonds.values() for j, way in alike
+    )
+
+
+def unit_cell_with_periods(info: Mapping[str, Any], positions: Any, periods: Sequence[Any], or_of_one_cell: bool = False) -> Tuple[Dict[str, Any] | None, str]:
+    """
+    The `unit_cell_info` of a lattice for which a user gives `periods`, or those of one cell if this is allowed. It is the same one if these are its periods,
+    in any order and as any sums, and one with all displacements changed alike if sites and periods were turned together or are in another unit. It is None if
+    the periods are others. The second value is a word if some bonds depend on what the sites do not show: "order" (how the lattice was turned; the periods
+    are taken in the order of those of the cell) or "turn" (whether it was turned at all, or how).
     """
     cell, own = _three_components(info["bravais_vectors"]), _three_components(np.asarray(positions, dtype=np.float64).reshape(len(positions), -1))
     given = np.array([_three_components(np.ravel(v)) for v in periods], dtype=np.float64).reshape(-1, 3)
     counts, wraps = np.asarray(info["shape"], dtype=np.float64)[:, None], [b == "periodic" for b in info["bc"]]
     sides, longest = (counts * cell)[wraps], float(np.max(np.linalg.norm(cell, axis=1)))
+    if len(given) != len(sides) or not np.all(np.isfinite(given)):
+        return None, ""
 
-    def as_sums(vectors: np.ndarray, within: float) -> np.ndarray | None:
-        """These vectors as sums of the given periods, None if that is no other choice of the same periods."""
-        if len(vectors) != len(given):
-            return None
-        whole = np.rint(vectors @ np.linalg.pinv(given)) if len(given) else np.zeros((0, 0))
-        same = bool(np.all(np.abs(whole @ given - vectors) < within)) and abs(abs(float(np.linalg.det(whole))) - 1.0) < 1.0e-6
-        return whole @ given if same else None
+    def for_periods(number: Any) -> Tuple[Dict[str, Any] | None, str]:
+        """The same for given vectors that `number` cells make the periods of."""
+        whole = np.rint(sides / number @ np.linalg.pinv(given))
+        same = bool(np.all(np.abs(whole @ given - sides / number) < 1.0e-2 * longest)) and abs(abs(float(np.linalg.det(whole))) - 1.0) < 1.0e-6
+        if info.get("sublattices") is None:  # saved by an older version: the places of the sites are not known
+            return dict(info) if same else None, ""
+        places = np.asarray(info["cell_coords"], dtype=np.float64) @ cell + _three_components(info["sublattice_positions"])[info["sublattices"]]
+        away, now = places - places[0], own - own[0]
+        if np.all(np.abs(number * given - sides) < 1.0e-9 * longest) and np.all(np.abs(now - away) < 1.0e-9 * longest):
+            return dict(info), ""
 
-    if not np.all(np.isfinite(given)):
-        return None
-    if or_of_one_cell and as_sums(cell[wraps], 1.0e-2 * longest) is not None:
-        return dict(info)
-    if info.get("sublattices") is None or as_sums(sides, 1.0e-9 * longest) is not None:  # few digits are enough if nothing else is known
-        return dict(info) if as_sums(sides, 1.0e-2 * longest) is not None else None
-    basis = _three_components(info["sublattice_positions"])
-    sites = np.asarray(info["cell_coords"], dtype=np.float64) @ cell + basis[info["sublattices"]]
-    middle, own_middle = np.mean(sites, axis=0), np.mean(own, axis=0)
-    with_periods = [(np.vstack((sides, sites - middle)), np.vstack((given, own - own_middle)))] if len(sides) == len(given) else []
-    for before, after in (*with_periods, (sites - middle, own - own_middle)):
-        # the best rotation or reflection and unit of length, within the plane or the line of the lattice
-        used = np.any(np.abs(np.vstack((before, after, cell))) > 1.0e-9 * longest, axis=0)
-        u, sizes, v = np.linalg.svd(before[:, used].T @ after[:, used])
-        unit = float(np.sum(sizes)) / max(1.0e-300, float(np.sum(before**2)))
-        change = np.diag(np.full(3, unit))
-        change[np.ix_(used, used)] = unit * (u @ v)
-        new_sides = as_sums(sides @ change, 1.0e-2 * unit * longest)
-        if new_sides is None or np.any(np.abs(before @ change - after) > 1.0e-2 * unit * longest):
-            continue
-        new_cell, turned = cell @ change, {}
-        new_cell[wraps] = new_sides / counts[wraps]
+        ways: List[Tuple[Tuple[bool, bool, bool, float], np.ndarray, np.ndarray]] = []  # (what speaks against it, its periods, the change of each vector)
+        for image in (number * x for x in _images_of_periods(sides / number, given, 1.0e-2 * longest)):
+            copies = np.rint(now @ np.linalg.pinv(image) - away @ np.linalg.pinv(sides)) @ image
+            for other_copies in (False, True):  # a site can be written in any of its copies
+                before, after = np.vstack((sides, away)), np.vstack((image, now - copies if other_copies else now))
+                used = np.any(np.abs(np.vstack((before, after, cell))) > 1.0e-9 * longest, axis=0)  # the plane or the line of the lattice
+                u, sizes, v = np.linalg.svd(before[:, used].T @ after[:, used])
+                unit = float(np.sum(sizes)) / max(1.0e-300, float(np.sum(before**2))) or 1.0
+                change = np.diag(np.full(3, unit))
+                change[np.ix_(used, used)] = unit * (u @ v)
+                misfit = float(np.max(np.abs(before @ change - after))) / (unit * longest)
+                if misfit < 1.0e-2:
+                    as_before, in_order = (bool(np.all(np.abs(image - x) < 1.0e-2 * longest)) for x in (sides, number * given))
+                    ways.append(((other_copies, not as_before, not in_order, misfit), image, change))
+                    break
+        best = min((way[0][3] for way in ways), default=0.0)
+        ways = sorted((way for way in ways if way[0][3] < 3.0 * best + 1.0e-3), key=lambda way: way[0])
+        if not ways:  # some sites were moved, or the periods are others
+            return dict(info) if same else None, ""
+        (other_copies, turned, other_order, _), image, change = ways[0]
+        noted = [*(info.get("explicit_bonds") or ()), *(info.get("bonds_to_own_copies") or ())]
+        others = [way[2] for way in ways[1:] if way[0][0] == other_copies and (turned or (other_order and not way[0][2]))]
+        doubt = any(_other_bonds(noted, change, x, 1.0e-2 * float(np.linalg.norm(change)) * longest) for x in others)
+        word = ("turn" if other_order else "order") if doubt else ""
+        if not turned and np.all(np.abs(image - sides) < 1.0e-9 * longest):
+            return dict(info), word
+        new_cell, steps = cell @ change, {}
+        new_cell[wraps] = image / counts[wraps]
         for key in ("explicit_bonds", "bonds_to_own_copies"):
             if info.get(key) is not None:
-                turned[key] = [[i, j, tensor, (_three_components(step) @ change).tolist()] for i, j, tensor, step in info[key]]
-        return {**info, "bravais_vectors": new_cell.tolist(), "sublattice_positions": ((basis - middle) @ change + own_middle).tolist(), **turned}
-    return None
+                steps[key] = [[i, j, tensor, (_three_components(step) @ change).tolist()] for i, j, tensor, step in info[key]]
+        basis = _three_components(info["sublattice_positions"]) @ change
+        return {**info, "bravais_vectors": new_cell.tolist(), "sublattice_positions": basis.tolist(), **steps}, word
+
+    found = for_periods(counts[wraps]) if or_of_one_cell else (None, "")
+    return found if found[0] is not None else for_periods(1.0)
 
 
 class CrystalSpinGraph(SpecificationNotes):

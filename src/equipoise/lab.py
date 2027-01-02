@@ -919,10 +919,24 @@ class SpinModelSpec:
             from .lattice_graph import noted_bonds, unit_cell_with_periods
 
             key = next((k for k in ("periodic_vectors", "lattice_vectors") if self.metadata.get(k) is not None), None)
-            own_copies = bool(unit_cell.get("bonds_to_own_copies"))
+            own_copies, doubt = bool(unit_cell.get("bonds_to_own_copies")), ""
             if key is not None:
-                unit_cell = unit_cell_with_periods(unit_cell, self.site_positions, self.metadata[key], or_of_one_cell=key == "lattice_vectors")
+                unit_cell, doubt = unit_cell_with_periods(unit_cell, self.site_positions, self.metadata[key], or_of_one_cell=key == "lattice_vectors")
                 self.metadata["unit_cell_info"] = unit_cell
+            if doubt == "order":
+                extra_input_notes.append(
+                    f"The site positions do not show how this lattice was turned. metadata[{key!r}] were taken in the order of the vectors of its unit cell."
+                )
+            elif doubt:
+                import warnings
+
+                turn_note = (
+                    f"metadata[{key!r}] are in another order, or have other signs, than the vectors of the unit cell (metadata['unit_cell_info']), and the "
+                    "site positions do not show whether the lattice was turned. Some bonds lead to other copies if it was. Give the vectors in the order of "
+                    "those of the unit cell, or make the lattice again with CrystalSpinGraph.from_unit_cell."
+                )
+                extra_input_notes.append(turn_note)
+                warnings.warn(turn_note, UserWarning, stacklevel=2)
             if unit_cell is None:
                 import warnings
 
@@ -935,8 +949,10 @@ class SpinModelSpec:
                 )
                 extra_input_notes.append(period_note)
                 warnings.warn(period_note, UserWarning, stacklevel=2)
-            elif unit_cell.get("explicit_bonds") and noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(
-                np.max(np.abs(unit_cell["bravais_vectors"]))
+            elif (
+                "periodic" in unit_cell["bc"]  # without periods the steps of the bonds are those between the sites
+                and unit_cell.get("explicit_bonds")
+                and noted_bonds(unit_cell, self.site_positions)[1] > 1.0e-3 * float(np.max(np.abs(unit_cell["bravais_vectors"])))
             ):
                 import warnings
 
